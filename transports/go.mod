@@ -18,6 +18,7 @@ require (
 	github.com/maximhq/bifrost/plugins/governance v1.5.18
 	github.com/maximhq/bifrost/plugins/logging v1.5.18
 	github.com/maximhq/bifrost/plugins/maxim v1.6.18
+	github.com/maximhq/bifrost/plugins/modelcatalogresolver v0.0.0-20260531215024-856c9963e662
 	github.com/maximhq/bifrost/plugins/otel v1.2.18
 	github.com/maximhq/bifrost/plugins/prompts v1.0.18
 	github.com/maximhq/bifrost/plugins/semanticcache v1.5.18
