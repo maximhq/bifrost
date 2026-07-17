@@ -1724,18 +1724,28 @@ func convertParamsToGenerationConfig(params *schemas.ChatParameters, responseMod
 			}
 		}
 	}
-	// Handle response_format to response_schema conversion
+	// Handle OpenAI response formats and Gemini-native per-modality formats.
 	if rf, ok := schemas.ParseChatResponseFormat(params.ResponseFormat); ok {
 		switch rf.Type {
 		case "json_schema":
-			// OpenAI Structured Outputs: {"type": "json_schema", "json_schema": {...}}
 			if schemaMap := extractSchemaMapFromResponseFormat(params.ResponseFormat); schemaMap != nil {
 				config.ResponseMIMEType = "application/json"
 				config.ResponseJSONSchema = schemaMap
 			}
 		case "json_object":
-			// Maps to Gemini's responseMimeType without schema
 			config.ResponseMIMEType = "application/json"
+		}
+	} else if params.ResponseFormat != nil {
+		if formatMap, ok := (*params.ResponseFormat).(map[string]interface{}); ok {
+			_, hasType := formatMap["type"]
+			_, hasText := formatMap["text"]
+			_, hasImage := formatMap["image"]
+			_, hasAudio := formatMap["audio"]
+			if !hasType && (hasText || hasImage || hasAudio) {
+				if rf, ok := safeExtractGeminiStruct[ResponseFormatConfig](formatMap); ok {
+					config.ResponseFormat = rf
+				}
+			}
 		}
 	}
 	if params.ExtraParams != nil {
