@@ -97,6 +97,7 @@ import PluginLogsView from "../views/pluginLogsView";
 import SpeechView from "../views/speechView";
 import TranscriptionView from "../views/transcriptionView";
 import VideoView from "../views/videoView";
+import { getTimeoutDetails } from "../utils/timeoutDetails";
 import {
 	decisionQuestions,
 	extractProviderErrorMessage,
@@ -756,6 +757,7 @@ export function LogDetailView({
 	};
 
 	if (!log) return null;
+	const timeoutDetails = getTimeoutDetails(log.error_details);
 
 	const selectedPromptDisplayName = resolvedSelectedPromptName ?? log.selected_prompt_name ?? "";
 
@@ -3300,6 +3302,16 @@ export function LogDetailView({
 							</CollapsibleBox>
 						)}
 
+						{timeoutDetails.length > 0 && (
+							<dl className="text-sm">
+								{timeoutDetails.map(({ label, value }) => (
+									<div key={label} className="flex gap-2">
+										<dt className="font-medium">{label}</dt>
+										<dd>{value}</dd>
+									</div>
+								))}
+							</dl>
+						)}
 						{(displayErrorMessage || log.error_details?.error.error != null || log.status === "error") && (
 							<LogErrorCard
 								message={

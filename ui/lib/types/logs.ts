@@ -695,6 +695,16 @@ export interface BifrostErrorExtraFields {
 	raw_response?: unknown;
 	raw_request?: unknown;
 	latency?: number;
+	timeout_source?:
+		| "bifrost_context_deadline"
+		| "bifrost_http_client_timeout"
+		| "upstream_connection_timeout"
+		| "upstream_connection_error"
+		| "upstream_http_504"
+		| "unknown_timeout";
+	configured_timeout_seconds?: number;
+	elapsed_ms?: number;
+	upstream_response_received?: boolean;
 }
 
 // Citation and Annotation types
