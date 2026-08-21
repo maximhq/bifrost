@@ -584,35 +584,23 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	updatedConfig := &copied
 	before := lib.AuditSnapshot(currentConfig.Redacted())
 
-	// Validate first-admin setup before anything is saved below.
-	var existingAuthConfig *configstore.AuthConfig
-	var initialPasswordHash string
+	// Classify and authorize the password against the same snapshot used for
+	// the write. A refused credential change must leave other settings alone.
+	var existingAuthConfig, authToSave *configstore.AuthConfig
+	var authChanged bool
 	if payload.AuthConfig != nil {
-		var err error
 		existingAuthConfig, err = h.store.ConfigStore.GetAuthConfig(ctx)
 		if err != nil && !errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get auth config from store: %v", err))
 			return
 		}
-		if existingAuthConfig == nil && payload.AuthConfig.IsEnabled {
-			if !isSetupTokenAuthenticated(ctx) && !h.manager.ValidateSetupToken(payload.AuthConfig.SetupToken) {
-				SendError(ctx, fasthttp.StatusForbidden, "a valid setup token is required to create the initial admin account")
+		if existingAuthConfig != nil || payload.AuthConfig.IsEnabled {
+			var ok bool
+			authChanged, ok = h.prepareAuthConfig(ctx, payload.AuthConfig, existingAuthConfig)
+			if !ok {
 				return
 			}
-			if payload.AuthConfig.AdminUserName == nil || payload.AuthConfig.AdminUserName.GetValue() == "" ||
-				payload.AuthConfig.AdminPassword == nil || payload.AuthConfig.AdminPassword.GetValue() == "" || payload.AuthConfig.AdminPassword.ShouldPreserveStored() {
-				SendError(ctx, fasthttp.StatusBadRequest, "auth username and password must be provided")
-				return
-			}
-			if failures := getPasswordPolicyFailures(payload.AuthConfig.AdminPassword.GetValue()); len(failures) > 0 {
-				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("auth password must include %s", strings.Join(failures, ", ")))
-				return
-			}
-			initialPasswordHash, err = encrypt.Hash(payload.AuthConfig.AdminPassword.GetValue())
-			if err != nil {
-				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("invalid auth password: %v", err))
-				return
-			}
+			authToSave = &payload.AuthConfig.AuthConfig
 		}
 	}
 
@@ -1347,143 +1335,18 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			failures, notLoaded = append(failures, reloadFailure("Framework config updated")), true
 		}
 	}
-	// Checking auth config and trying to update if required
-	if payload.AuthConfig != nil {
-		authConfig := existingAuthConfig
-		authWritten := false
-
-		// Check if auth config has changed
-		authChanged := false
-		if authConfig == nil {
-			// No existing config, any enabled state is a change
-			if payload.AuthConfig.IsEnabled {
-				authChanged = true
-			}
-		} else {
-			// Compare with existing config using value comparison (not pointer comparison)
-			// Password is considered changed when it was intentionally submitted —
-			// ShouldPreserveStored() returns false for both plain values and secret refs.
-			passwordChanged := payload.AuthConfig.AdminPassword != nil &&
-				!payload.AuthConfig.AdminPassword.ShouldPreserveStored()
-			usernameChanged := payload.AuthConfig.AdminUserName != nil &&
-				!payload.AuthConfig.AdminUserName.Equals(authConfig.AdminUserName)
-			if payload.AuthConfig.IsEnabled != authConfig.IsEnabled ||
-				usernameChanged ||
-				passwordChanged {
-				authChanged = true
-			}
+	if authToSave != nil {
+		if err := h.writeAuthConfig(ctx, authToSave); err != nil {
+			logger.Warn("failed to update auth config: %v", err)
+			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update auth config: %v", err))
+			return
 		}
+		recordAuthConfigChange(ctx, existingAuthConfig, authToSave)
 
-		if payload.AuthConfig.IsEnabled {
-			// Initialize nil pointers to empty SecretVar to prevent nil-pointer dereference
-			if payload.AuthConfig.AdminUserName == nil {
-				payload.AuthConfig.AdminUserName = &schemas.SecretVar{}
-			}
-			if payload.AuthConfig.AdminPassword == nil {
-				payload.AuthConfig.AdminPassword = &schemas.SecretVar{}
-			}
-
-			// Validate env variables are set if referenced
-			if payload.AuthConfig.AdminUserName.IsFromSecret() && payload.AuthConfig.AdminUserName.GetValue() == "" {
-				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("external reference %s for admin_username resolved to an empty value", payload.AuthConfig.AdminUserName.GetRawRef()))
-				return
-			}
-			if payload.AuthConfig.AdminPassword.IsFromSecret() && payload.AuthConfig.AdminPassword.GetValue() == "" {
-				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("external reference %s for admin_password resolved to an empty value", payload.AuthConfig.AdminPassword.GetRawRef()))
-				return
-			}
-
-			if authConfig == nil && (payload.AuthConfig.AdminUserName.GetValue() == "" || payload.AuthConfig.AdminPassword.GetValue() == "") {
-				SendError(ctx, fasthttp.StatusBadRequest, "auth username and password must be provided")
-				return
-			}
-
-			// Creating the very first admin account is the one config write this
-			// endpoint allows while genuinely unauthenticated (no admin exists yet to
-			// authenticate as). Require the operator-configured setup token (config.json
-			// setup_token or BIFROST_SETUP_TOKEN env var) so that action can't be taken by
-			// an unauthenticated network caller racing the real operator to a freshly
-			// exposed instance.
-			if authConfig == nil && !isSetupTokenAuthenticated(ctx) && !h.manager.ValidateSetupToken(payload.AuthConfig.SetupToken) {
-				SendError(ctx, fasthttp.StatusForbidden, "a valid setup token is required to create the initial admin account; configure setup_token in config.json (or the BIFROST_SETUP_TOKEN env var) and pass it in this request")
-				return
-			}
-			// Stored credentials with auth switched off: the caller was admitted without any
-			// credential check, so switching auth back on (or replacing the credentials in
-			// the same request) must first prove control of the instance.
-			if authConfig != nil && isAuthBypassed(ctx) && !h.verifyStoredAdminCredential(ctx, authConfig, payload.AuthConfig) {
-				return
-			}
-			// Fetching current Auth config
-			if payload.AuthConfig.AdminUserName.GetValue() != "" {
-				if payload.AuthConfig.AdminPassword.ShouldPreserveStored() {
-					if authConfig == nil || authConfig.AdminPassword.GetValue() == "" {
-						SendError(ctx, fasthttp.StatusBadRequest, "auth password must be provided")
-						return
-					}
-					// Assuming that password hasn't been changed
-					payload.AuthConfig.AdminPassword = authConfig.AdminPassword
-				} else {
-					hashed, ok := h.hashAdminPassword(ctx, payload.AuthConfig.AdminPassword)
-					if !ok {
-						return
-					}
-					// First-time setup pre-hashed the password while validating the request
-					// (initialPasswordHash); reuse that hash rather than computing a second one.
-					if initialPasswordHash != "" {
-						hashed.Val = initialPasswordHash
-					}
-					payload.AuthConfig.AdminPassword = hashed
-				}
-			}
-			// Save auth config - this handles both first-time creation and updates
-			if err := h.writeAuthConfig(ctx, &payload.AuthConfig.AuthConfig); err != nil {
-				logger.Warn("failed to update auth config: %v", err)
-				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update auth config: %v", err))
-				return
-			}
-			recordAuthConfigChange(ctx, authConfig, &payload.AuthConfig.AuthConfig)
-			authWritten = true
-		} else if authConfig != nil {
-			// Auth is being disabled (or kept disabled) over an existing config - preserve the
-			// credentials that were not resubmitted and update the disabled state.
-			passwordReplaced := !payload.AuthConfig.AdminPassword.ShouldPreserveStored()
-			if !passwordReplaced {
-				payload.AuthConfig.AdminPassword = authConfig.AdminPassword
-			}
-			if payload.AuthConfig.AdminUserName == nil || payload.AuthConfig.AdminUserName.GetValue() == "" {
-				payload.AuthConfig.AdminUserName = authConfig.AdminUserName
-			}
-			// Replacing the stored credentials while auth stays off is the same exposure as
-			// re-enabling with new ones, so it needs the same proof of control.
-			credentialsReplaced := passwordReplaced || !payload.AuthConfig.AdminUserName.Equals(authConfig.AdminUserName)
-			if credentialsReplaced && isAuthBypassed(ctx) && !h.verifyStoredAdminCredential(ctx, authConfig, payload.AuthConfig) {
-				return
-			}
-			if passwordReplaced {
-				hashed, ok := h.hashAdminPassword(ctx, payload.AuthConfig.AdminPassword)
-				if !ok {
-					return
-				}
-				payload.AuthConfig.AdminPassword = hashed
-			}
-			if err := h.writeAuthConfig(ctx, &payload.AuthConfig.AuthConfig); err != nil {
-				logger.Warn("failed to update auth config: %v", err)
-				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update auth config: %v", err))
-				return
-			}
-			recordAuthConfigChange(ctx, authConfig, &payload.AuthConfig.AuthConfig)
-			authWritten = true
-		}
-
-		// The auth middleware follows the stored rows. The session flush runs whatever the reload
-		// returned: sessions opened under replaced credentials end with the save. A flush that fails
-		// leaves the saved settings in force.
-		var reloadErr error
-		if authWritten {
-			if reloadErr = h.manager.ReloadAuthConfig(ctx); reloadErr != nil {
-				logger.Warn("failed to reload auth config: %v", reloadErr)
-			}
+		// Sessions opened under replaced credentials must end even if reload fails.
+		reloadErr := h.manager.ReloadAuthConfig(ctx)
+		if reloadErr != nil {
+			logger.Warn("failed to reload auth config: %v", reloadErr)
 		}
 		// Flush all existing sessions if auth details have been changed
 		var flushErr error
@@ -1929,26 +1792,106 @@ func (h *ConfigHandler) writeAuthConfig(ctx context.Context, authConfig *configs
 	return h.store.ConfigStore.UpdateAuthConfig(ctx, authConfig)
 }
 
-// hashAdminPassword applies the password policy to a newly submitted admin password and
-// returns its hash, keeping env/vault reference metadata so the stored value still records
-// where the password came from. On failure it sends the response and returns false.
-func (h *ConfigHandler) hashAdminPassword(ctx *fasthttp.RequestCtx, password *schemas.SecretVar) (*schemas.SecretVar, bool) {
-	if failures := getPasswordPolicyFailures(password.GetValue()); len(failures) > 0 {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("auth password must include %s", strings.Join(failures, ", ")))
-		return nil, false
+// shouldPreserveAdminPassword recognizes only empty inputs and fixed placeholders.
+// getConfig never returns a partial mask for the admin password.
+func shouldPreserveAdminPassword(password *schemas.SecretVar) bool {
+	return !password.IsFromSecret() && (password.GetValue() == "" || schemas.IsRedactionSentinel(password.GetValue()))
+}
+
+type adminPasswordAction uint8
+
+const (
+	adminPasswordPreserve adminPasswordAction = iota
+	adminPasswordRehashLegacy
+	adminPasswordReplace
+)
+
+// getAdminPasswordAction distinguishes a new password from an echoed secret
+// when disabling auth. The old reference may no longer resolve, or its value
+// may predate the current password policy.
+func getAdminPasswordAction(password, stored *schemas.SecretVar, enabled bool) adminPasswordAction {
+	if shouldPreserveAdminPassword(password) {
+		return adminPasswordPreserve
 	}
-	hashed, err := encrypt.Hash(password.GetValue())
+	if enabled || !password.IsFromSecret() {
+		return adminPasswordReplace
+	}
+	value := password.GetValue()
+	if value == "" {
+		return adminPasswordPreserve
+	}
+	saved := stored.GetValue()
+	if encrypt.IsPasswordHash(saved) {
+		if match, err := encrypt.CompareHash(saved, value); err == nil && match {
+			return adminPasswordPreserve
+		}
+	} else if saved == value {
+		return adminPasswordRehashLegacy
+	}
+	return adminPasswordReplace
+}
+
+// prepareAuthConfig checks control of the account and prepares the credentials
+// before any settings are saved. It reports whether to end existing sessions.
+// On failure it sends the error response and returns ok=false.
+func (h *ConfigHandler) prepareAuthConfig(ctx *fasthttp.RequestCtx, auth *authConfigWithSetupToken, stored *configstore.AuthConfig) (changed, ok bool) {
+	action := adminPasswordReplace
+	if stored == nil {
+		if !isSetupTokenAuthenticated(ctx) && !h.manager.ValidateSetupToken(auth.SetupToken) {
+			SendError(ctx, fasthttp.StatusForbidden, "a valid setup token is required to create the initial admin account")
+			return false, false
+		}
+		if auth.AdminUserName.GetValue() == "" || auth.AdminPassword.GetValue() == "" || shouldPreserveAdminPassword(auth.AdminPassword) {
+			SendError(ctx, fasthttp.StatusBadRequest, "auth username and password must be provided")
+			return false, false
+		}
+		changed = true
+	} else {
+		if auth.AdminUserName.GetValue() == "" {
+			if auth.IsEnabled && auth.AdminUserName.IsFromSecret() {
+				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("external reference %s for admin_username resolved to an empty value", auth.AdminUserName.GetRawRef()))
+				return false, false
+			}
+			auth.AdminUserName = stored.AdminUserName
+		}
+		action = getAdminPasswordAction(auth.AdminPassword, stored.AdminPassword, auth.IsEnabled)
+		credentialsReplaced := action == adminPasswordReplace || !auth.AdminUserName.Equals(stored.AdminUserName)
+		// A bypassed request must prove control to re-enable auth or replace
+		// credentials. Rehashing the same legacy password changes only its storage.
+		if isAuthBypassed(ctx) && (auth.IsEnabled || credentialsReplaced) && !h.verifyStoredAdminCredential(ctx, stored, auth) {
+			return false, false
+		}
+		changed = credentialsReplaced || auth.IsEnabled != stored.IsEnabled
+	}
+
+	switch action {
+	case adminPasswordPreserve:
+		if auth.IsEnabled && stored.AdminPassword.GetValue() == "" {
+			SendError(ctx, fasthttp.StatusBadRequest, "auth password must be provided")
+			return false, false
+		}
+		auth.AdminPassword = stored.AdminPassword
+		return changed, true
+	case adminPasswordReplace:
+		if auth.AdminPassword.IsFromSecret() && auth.AdminPassword.GetValue() == "" {
+			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("external reference %s for admin_password resolved to an empty value", auth.AdminPassword.GetRawRef()))
+			return false, false
+		}
+		if failures := getPasswordPolicyFailures(auth.AdminPassword.GetValue()); len(failures) > 0 {
+			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("auth password must include %s", strings.Join(failures, ", ")))
+			return false, false
+		}
+	}
+
+	// Only replacements must meet today's policy. Both replacements and
+	// legacy plaintext need a hash, retaining any env or vault reference.
+	hashed, err := encrypt.Hash(auth.AdminPassword.GetValue())
 	if err != nil {
-		logger.Warn("failed to hash password: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to hash password: %v", err))
-		return nil, false
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("invalid auth password: %v", err))
+		return false, false
 	}
-	if password.IsFromSecret() {
-		sv := *password
-		sv.Val = hashed
-		return &sv, true
-	}
-	return &schemas.SecretVar{Val: hashed}, true
+	auth.AdminPassword.Val = hashed
+	return changed, true
 }
 
 // verifyStoredAdminCredential authorizes an auth_config change made while dashboard auth is
