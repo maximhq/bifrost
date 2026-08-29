@@ -6405,6 +6405,17 @@ func updateGovernanceConfigInStore(
 				return fmt.Errorf("failed to update pricing override %s: %w", override.ID, err)
 			}
 		}
+		// Release the budgets the file takes off a model config before any link below is checked, so a
+		// budget can change owner in one edit whatever order the two owners are declared in.
+		for i := range modelConfigsToUpdate {
+			if governed.skipModelConfig(&modelConfigsToUpdate[i]) {
+				continue
+			}
+			if err := releaseDroppedModelConfigBudgets(tx, &modelConfigsToUpdate[i], governanceInConfigJSON); err != nil {
+				return err
+			}
+		}
+
 		// Create model configs (new from config.json)
 		for _, modelConfig := range modelConfigsToAdd {
 			if governed.skipModelConfig(&modelConfig) {
@@ -6610,6 +6621,43 @@ func linkModelConfigBudgets(tx *gorm.DB, mcID string, budgetIDs []string) error 
 	return nil
 }
 
+// releaseDroppedModelConfigBudgets unlinks from modelConfig the budgets governance.budgets declares but
+// the file no longer gives it. A budget the file does not declare (added in the dashboard), or whose own
+// entry names an owner, is left as it is, and so is a virtual key's tier, whose budgets the key declares.
+func releaseDroppedModelConfigBudgets(tx *gorm.DB, modelConfig *configstoreTables.TableModelConfig, governanceInConfigJSON *configstore.GovernanceConfig) error {
+	if governanceInConfigJSON == nil {
+		return nil
+	}
+	if _, isTier := virtualKeyTierKey(*modelConfig); isTier {
+		return nil
+	}
+	kept := make(map[string]bool, len(modelConfig.BudgetIDs)+1)
+	for _, id := range modelConfig.BudgetIDs {
+		kept[strings.TrimSpace(id)] = true
+	}
+	if modelConfig.BudgetID != nil {
+		kept[strings.TrimSpace(*modelConfig.BudgetID)] = true
+	}
+	dropped := make([]string, 0)
+	for i := range governanceInConfigJSON.Budgets {
+		b := &governanceInConfigJSON.Budgets[i]
+		namesOwner := b.TeamID != nil || b.VirtualKeyID != nil || b.ProviderConfigID != nil ||
+			b.ModelConfigID != nil || b.CustomerID != nil || b.BusinessUnitID != nil
+		if b.ID != "" && !kept[b.ID] && !namesOwner {
+			dropped = append(dropped, b.ID)
+		}
+	}
+	if len(dropped) == 0 {
+		return nil
+	}
+	if err := tx.Model(&configstoreTables.TableBudget{}).
+		Where("model_config_id = ? AND id IN ?", modelConfig.ID, dropped).
+		UpdateColumn("model_config_id", nil).Error; err != nil {
+		return fmt.Errorf("failed to release budgets dropped from model config %q: %w", modelConfig.ID, err)
+	}
+	return nil
+}
+
 func validateProviderGovernanceOwnership(tx *gorm.DB, provider configstoreTables.TableProvider) error {
 	if err := validateBudgetLinkOwnership(tx, provider.BudgetID, "provider", provider.Name); err != nil {
 		return err
@@ -6629,15 +6677,25 @@ func validateBudgetLinkOwnership(tx *gorm.DB, budgetID *string, ownerType, owner
 		return nil
 	}
 
+	// Checks every owner column TableBudget.BeforeSave counts, so a budget that
+	// already has an owner is not linked to a second one.
 	var budget configstoreTables.TableBudget
-	if err := tx.Select("id", "team_id", "virtual_key_id", "provider_config_id").Where("id = ?", id).First(&budget).Error; err != nil {
+	if err := tx.Select("id", "team_id", "virtual_key_id", "provider_config_id", "model_config_id", "customer_id", "business_unit_id").Where("id = ?", id).First(&budget).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return fmt.Errorf("budget_id %q referenced by %s %q does not exist", id, ownerType, ownerID)
 		}
 		return fmt.Errorf("failed to validate budget ownership for %s %q: %w", ownerType, ownerID, err)
 	}
 
-	if budget.TeamID != nil || budget.VirtualKeyID != nil || budget.ProviderConfigID != nil {
+	// A budget's own model_config_id marks a BudgetIDs-list linkage
+	// (linkModelConfigBudgets); on config reload the same model config
+	// re-validates its own entries, so its own linkage must not self-conflict,
+	// mirroring the `id <> ?` exclusion on the follow-up query below.
+	modelConfigOwnedElsewhere := budget.ModelConfigID != nil &&
+		!(ownerType == "model config" && *budget.ModelConfigID == ownerID)
+
+	if budget.TeamID != nil || budget.VirtualKeyID != nil || budget.ProviderConfigID != nil ||
+		budget.CustomerID != nil || budget.BusinessUnitID != nil || modelConfigOwnedElsewhere {
 		return fmt.Errorf("budget_id %q is already owned by another governance entity and cannot be linked to %s %q", id, ownerType, ownerID)
 	}
 

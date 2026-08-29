@@ -28967,6 +28967,263 @@ func TestIgnoreBudgetBusinessUnitIDs(t *testing.T) {
 	ignoreBudgetBusinessUnitIDs(&ConfigData{}, func(string, ...any) { t.Fatal("no warning without governance") })
 }
 
+// TestValidateBudgetLinkOwnershipCoversAllOwnerColumns pins that a budget already owned through an
+// owner column, or referenced by another model config's budget_id, cannot be linked to a second
+// entity, while an unowned budget and a model config's own link pass.
+func TestValidateBudgetLinkOwnershipCoversAllOwnerColumns(t *testing.T) {
+	initTestLogger()
+	db := setupTestDB(t)
+	if err := db.AutoMigrate(
+		&configstoreTables.TableBudget{},
+		&configstoreTables.TableModelConfig{},
+		&configstoreTables.TableProvider{},
+	); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	sp := func(s string) *string { return &s }
+
+	t.Run("customer-owned budget is rejected", func(t *testing.T) {
+		if err := db.Create(&configstoreTables.TableBudget{
+			ID:            "budget-cust",
+			MaxLimit:      100,
+			ResetDuration: "1d",
+			CustomerID:    sp("customer-1"),
+		}).Error; err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if err := validateBudgetLinkOwnership(db, sp("budget-cust"), "provider", "openai"); err == nil {
+			t.Error("customer-owned budget must be rejected as already owned")
+		}
+	})
+
+	t.Run("business-unit-owned budget is rejected", func(t *testing.T) {
+		if err := db.Create(&configstoreTables.TableBudget{
+			ID:             "budget-bu",
+			MaxLimit:       100,
+			ResetDuration:  "1d",
+			BusinessUnitID: sp("bu-1"),
+		}).Error; err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if err := validateBudgetLinkOwnership(db, sp("budget-bu"), "provider", "openai"); err == nil {
+			t.Error("business-unit-owned budget must be rejected as already owned")
+		}
+	})
+
+	t.Run("budget owned via its own model_config_id is rejected", func(t *testing.T) {
+		// The linkage linkModelConfigBudgets writes for BudgetIDs lists: the
+		// budget's own model_config_id column, with no TableModelConfig.budget_id
+		// row pointing back, so the follow-up query alone cannot catch it.
+		if err := db.Create(&configstoreTables.TableBudget{
+			ID:            "budget-mc",
+			MaxLimit:      100,
+			ResetDuration: "1d",
+			ModelConfigID: sp("mc-1"),
+		}).Error; err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if err := validateBudgetLinkOwnership(db, sp("budget-mc"), "provider", "openai"); err == nil {
+			t.Error("budget owned through model_config_id must be rejected as already owned")
+		}
+	})
+
+	t.Run("model config re-validating its own BudgetIDs link passes", func(t *testing.T) {
+		// Config reload re-validates existing links; a model config's own
+		// linkage must not self-conflict (mirrors the id <> ? exclusion on the
+		// follow-up query).
+		if err := db.Create(&configstoreTables.TableBudget{
+			ID:            "budget-mc-self",
+			MaxLimit:      100,
+			ResetDuration: "1d",
+			ModelConfigID: sp("mc-self"),
+		}).Error; err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if err := validateBudgetLinkOwnership(db, sp("budget-mc-self"), "model config", "mc-self"); err != nil {
+			t.Errorf("self re-validation must pass, got: %v", err)
+		}
+		if err := validateBudgetLinkOwnership(db, sp("budget-mc-self"), "model config", "mc-other"); err == nil {
+			t.Error("another model config linking the same budget must be rejected")
+		}
+	})
+
+	t.Run("team-owned budget still rejected", func(t *testing.T) {
+		if err := db.Create(&configstoreTables.TableBudget{
+			ID:            "budget-team",
+			MaxLimit:      100,
+			ResetDuration: "1d",
+			TeamID:        sp("team-1"),
+		}).Error; err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if err := validateBudgetLinkOwnership(db, sp("budget-team"), "provider", "openai"); err == nil {
+			t.Error("team-owned budget must be rejected")
+		}
+	})
+
+	t.Run("unowned budget still links", func(t *testing.T) {
+		if err := db.Create(&configstoreTables.TableBudget{
+			ID:            "budget-free",
+			MaxLimit:      100,
+			ResetDuration: "1d",
+		}).Error; err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if err := validateBudgetLinkOwnership(db, sp("budget-free"), "provider", "openai"); err != nil {
+			t.Errorf("unowned budget must be linkable, got: %v", err)
+		}
+	})
+
+	t.Run("reverse model-config direction still caught", func(t *testing.T) {
+		if err := db.Create(&configstoreTables.TableModelConfig{
+			ID:        "mc-2",
+			ModelName: "gpt-4o",
+			BudgetID:  sp("budget-mc2"),
+		}).Error; err != nil {
+			t.Fatalf("create model config: %v", err)
+		}
+		if err := db.Create(&configstoreTables.TableBudget{
+			ID:            "budget-mc2",
+			MaxLimit:      100,
+			ResetDuration: "1d",
+		}).Error; err != nil {
+			t.Fatalf("create budget: %v", err)
+		}
+		if err := validateBudgetLinkOwnership(db, sp("budget-mc2"), "provider", "openai"); err == nil {
+			t.Error("budget referenced by a model config's budget_id must be rejected")
+		}
+	})
+}
+
+// A budget config.json moves off a model config follows the file to its new owner, whatever order the
+// two are declared in. One the file does not reassign stays where it is, and one the file gives to two
+// owners is refused.
+func TestSQLite_ModelConfigBudgetFollowsConfigFile(t *testing.T) {
+	type modelConfig struct {
+		id      string
+		budgets []string
+	}
+	const shared, spare = "budget-shared", "budget-spare"
+	tests := []struct {
+		name string
+		// Each step is one boot of the file; the first declares the starting owner.
+		steps [][]modelConfig
+		// provider is given budget-shared through budget_id on the last boot.
+		provider bool
+		// namedOwner is the model_config_id budget-shared states on its own entry.
+		namedOwner string
+		wantOwner  string
+		wantFatal  bool
+	}{
+		{name: "only budget, old owner first", steps: [][]modelConfig{{{"mc-a", []string{shared}}, {"mc-b", nil}}, {{"mc-a", nil}, {"mc-b", []string{shared}}}}, wantOwner: "mc-b"},
+		{name: "only budget, new owner first", steps: [][]modelConfig{{{"mc-b", nil}, {"mc-a", []string{shared}}}, {{"mc-b", []string{shared}}, {"mc-a", nil}}}, wantOwner: "mc-b"},
+		{name: "one of two budgets, new owner first", steps: [][]modelConfig{{{"mc-b", nil}, {"mc-a", []string{shared, spare}}}, {{"mc-b", []string{shared}}, {"mc-a", []string{spare}}}}, wantOwner: "mc-b"},
+		{name: "new owner added by the same edit", steps: [][]modelConfig{{{"mc-a", []string{shared}}}, {{"mc-a", nil}, {"mc-b", []string{shared}}}}, wantOwner: "mc-b"},
+		{name: "dropped in one edit, claimed in the next", steps: [][]modelConfig{{{"mc-a", []string{shared}}, {"mc-b", nil}}, {{"mc-a", nil}, {"mc-b", nil}}, {{"mc-a", nil}, {"mc-b", []string{shared}}}}, wantOwner: "mc-b"},
+		{name: "moved to a provider", steps: [][]modelConfig{{{"mc-a", []string{shared}}}, {{"mc-a", nil}}}, provider: true},
+		{name: "listed by both", steps: [][]modelConfig{{{"mc-a", []string{shared}}, {"mc-b", nil}}, {{"mc-a", []string{shared}}, {"mc-b", []string{shared}}}}, wantOwner: "mc-a", wantFatal: true},
+		{name: "owner named on the budget entry", steps: [][]modelConfig{{{"mc-a", []string{shared}}}, {{"mc-a", nil}}}, namedOwner: "mc-a", wantOwner: "mc-a"},
+	}
+	for _, sourceOfTruth := range []string{"", SourceOfTruthConfigJSON} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("source_of_truth=%s/%s", sourceOfTruth, tt.name), func(t *testing.T) {
+				initTestLogger()
+				ctx := context.Background()
+				dir := createTempDir(t)
+				recorder := &fatalRecordingLogger{}
+				SetLogger(recorder)
+				defer initTestLogger()
+
+				var config *Config
+				for i, step := range tt.steps {
+					last := i == len(tt.steps)-1
+					configData := makeConfigDataWithProvidersAndDir(map[string]providerFileEntry{
+						"openai": {Keys: []schemas.Key{{ID: "key-1", Name: "key-1", Value: *schemas.NewSecretVar("sk-test"), Weight: 1}}},
+					}, dir)
+					configData.SourceOfTruth = sourceOfTruth
+					budgets := []tables.TableBudget{
+						{ID: shared, MaxLimit: 10, ResetDuration: "1M"},
+						{ID: spare, MaxLimit: 10, ResetDuration: "1M"},
+					}
+					if last && tt.namedOwner != "" {
+						budgets[0].ModelConfigID = &tt.namedOwner
+					}
+					configData.Governance = &configstore.GovernanceConfig{Budgets: budgets}
+					for _, mc := range step {
+						configData.Governance.ModelConfigs = append(configData.Governance.ModelConfigs, tables.TableModelConfig{
+							ID: mc.id, ModelName: "model-of-" + mc.id, Scope: tables.ModelConfigScopeGlobal, BudgetIDs: mc.budgets,
+						})
+					}
+					if last && tt.provider {
+						configData.Governance.Providers = []tables.TableProvider{{Name: "openai", BudgetID: schemas.Ptr(shared)}}
+					}
+					createConfigFile(t, dir, configData)
+					var err error
+					config, err = LoadConfig(ctx, dir)
+					require.NoError(t, err)
+					if !last {
+						require.Empty(t, recorder.fatals, "setup boot %d failed", i+1)
+						config.Close(ctx)
+					}
+				}
+				defer config.Close(ctx)
+
+				if tt.wantFatal {
+					require.NotEmpty(t, recorder.fatals, "a budget with two owners was accepted")
+					assert.Contains(t, recorder.fatals[0], "already owned by another governance entity")
+				} else {
+					require.Empty(t, recorder.fatals, "the sync refused a budget with one owner in the file")
+				}
+				budget, err := config.ConfigStore.GetBudget(ctx, shared)
+				require.NoError(t, err)
+				if tt.wantOwner == "" {
+					assert.Nil(t, budget.ModelConfigID, "the old model config still holds the budget")
+				} else {
+					require.NotNil(t, budget.ModelConfigID, "the budget funds nothing")
+					assert.Equal(t, tt.wantOwner, *budget.ModelConfigID)
+				}
+			})
+		}
+	}
+}
+
+// A budget the file does not declare, such as one added in the dashboard, stays on its model config
+// when an edit to that model config says nothing about budgets.
+func TestSQLite_ModelConfigUpdateKeepsUndeclaredBudget(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	dir := createTempDir(t)
+	max, dur := int64(50), "1m"
+	boot := func(rateLimitID *string) *Config {
+		t.Helper()
+		configData := makeConfigDataWithProvidersAndDir(nil, dir)
+		configData.Governance = &configstore.GovernanceConfig{
+			RateLimits:   []tables.TableRateLimit{{ID: "rl", RequestMaxLimit: &max, RequestResetDuration: &dur}},
+			ModelConfigs: []tables.TableModelConfig{{ID: "mc-a", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeGlobal, RateLimitID: rateLimitID}},
+		}
+		createConfigFile(t, dir, configData)
+		config, err := LoadConfig(ctx, dir)
+		require.NoError(t, err)
+		return config
+	}
+
+	first := boot(nil)
+	require.NoError(t, first.ConfigStore.CreateBudget(ctx, &tables.TableBudget{
+		ID: "dashboard-budget", MaxLimit: 10, ResetDuration: "1M", ModelConfigID: schemas.Ptr("mc-a"),
+	}))
+	first.Close(ctx)
+
+	second := boot(schemas.Ptr("rl"))
+	defer second.Close(ctx)
+	mc, err := second.ConfigStore.GetModelConfigByID(ctx, "mc-a")
+	require.NoError(t, err)
+	require.NotNil(t, mc.RateLimitID, "setup: the edit should have been synced")
+	budget, err := second.ConfigStore.GetBudget(ctx, "dashboard-budget")
+	require.NoError(t, err)
+	require.NotNil(t, budget.ModelConfigID, "an unrelated edit left the model unmetered")
+	assert.Equal(t, "mc-a", *budget.ModelConfigID)
+}
+
 func routingConfigFile(t *testing.T, file string) map[string]any {
 	t.Helper()
 	var raw map[string]any
