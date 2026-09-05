@@ -336,6 +336,7 @@ jobs:
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
+            api.thegrid.ai:443
             api.perplexity.ai:443
             api.replicate.com:443
             api.tokenfactory.nebius.com:443
@@ -434,6 +435,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PARASAIL_API_KEY: ${{ secrets.PARASAIL_API_KEY }}
+          THEGRID_API_KEY: ${{ secrets.THEGRID_API_KEY }}
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
@@ -552,6 +554,7 @@ jobs:
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
+            api.thegrid.ai:443
             api.perplexity.ai:443
             api.replicate.com:443
             api.tokenfactory.nebius.com:443
@@ -661,6 +664,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PARASAIL_API_KEY: ${{ secrets.PARASAIL_API_KEY }}
+          THEGRID_API_KEY: ${{ secrets.THEGRID_API_KEY }}
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
@@ -930,6 +934,7 @@ jobs:
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
+            api.thegrid.ai:443
             api.tokenfactory.nebius.com:443
             azure.archive.ubuntu.com:80
             esm.ubuntu.com:443
@@ -1028,6 +1033,7 @@ jobs:
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PARASAIL_API_KEY: ${{ secrets.PARASAIL_API_KEY }}
+          THEGRID_API_KEY: ${{ secrets.THEGRID_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           REPLICATE_API_KEY: ${{ secrets.REPLICATE_API_KEY }}
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
@@ -1161,6 +1167,7 @@ jobs:
             api.groq.com:443
             api.mistral.ai:443
             api.parasail.io:443
+            api.thegrid.ai:443
             api.tokenfactory.nebius.com:443
             auth.docker.io:443
             cluster.qdrant.io:443
@@ -1228,6 +1235,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PARASAIL_API_KEY: ${{ secrets.PARASAIL_API_KEY }}
+          THEGRID_API_KEY: ${{ secrets.THEGRID_API_KEY }}
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
@@ -1278,6 +1286,7 @@ jobs:
             api.groq.com:443
             api.mistral.ai:443
             api.parasail.io:443
+            api.thegrid.ai:443
             api.tokenfactory.nebius.com:443
             generativelanguage.googleapis.com:443
             openrouter.ai:443
@@ -1355,6 +1364,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PARASAIL_API_KEY: ${{ secrets.PARASAIL_API_KEY }}
+          THEGRID_API_KEY: ${{ secrets.THEGRID_API_KEY }}
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
@@ -1411,6 +1421,7 @@ jobs:
             api.groq.com:443
             api.mistral.ai:443
             api.parasail.io:443
+            api.thegrid.ai:443
             api.tokenfactory.nebius.com:443
             generativelanguage.googleapis.com:443
             iojs.org:443
@@ -1524,6 +1535,7 @@ jobs:
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
+            api.thegrid.ai:443
             api.tokenfactory.nebius.com:443
             auth.docker.io:443
             downloads.getmaxim.ai:443
@@ -1633,6 +1645,7 @@ jobs:
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
+            api.thegrid.ai:443
             api.perplexity.ai:443
             api.replicate.com:443
             api.x.ai:443
@@ -1740,6 +1753,7 @@ jobs:
           GITHUB_COPILOT_PRIVATE_KEY: ${{ secrets.GITHUB_COPILOT_PRIVATE_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PARASAIL_API_KEY: ${{ secrets.PARASAIL_API_KEY }}
+          THEGRID_API_KEY: ${{ secrets.THEGRID_API_KEY }}
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
           HUGGING_FACE_API_KEY: ${{ secrets.HUGGING_FACE_API_KEY }}
@@ -1800,6 +1814,7 @@ jobs:
             api.groq.com:443
             api.mistral.ai:443
             api.parasail.io:443
+            api.thegrid.ai:443
             api.tokenfactory.nebius.com:443
             auth.docker.io:443
             codeload.github.com:443
@@ -1897,6 +1912,7 @@ jobs:
             api.groq.com:443
             api.mistral.ai:443
             api.parasail.io:443
+            api.thegrid.ai:443
             api.tokenfactory.nebius.com:443
             bedrock.us-east-1.amazonaws.com:443
             codeload.github.com:443
@@ -2004,6 +2020,7 @@ jobs:
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
+            api.thegrid.ai:443
             api.perplexity.ai:443
             api.replicate.com:443
             api.tokenfactory.nebius.com:443
@@ -2090,6 +2107,7 @@ jobs:
           GITHUB_COPILOT_PRIVATE_KEY: ${{ secrets.GITHUB_COPILOT_PRIVATE_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PARASAIL_API_KEY: ${{ secrets.PARASAIL_API_KEY }}
+          THEGRID_API_KEY: ${{ secrets.THEGRID_API_KEY }}
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
           HUGGING_FACE_API_KEY: ${{ secrets.HUGGING_FACE_API_KEY }}
@@ -2154,6 +2172,7 @@ jobs:
             api.mistral.ai:443
             api.openai.com:443
             api.parasail.io:443
+            api.thegrid.ai:443
             api.perplexity.ai:443
             api.replicate.com:443
             api.tokenfactory.nebius.com:443
@@ -2240,6 +2259,7 @@ jobs:
           GITHUB_COPILOT_PRIVATE_KEY: ${{ secrets.GITHUB_COPILOT_PRIVATE_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PARASAIL_API_KEY: ${{ secrets.PARASAIL_API_KEY }}
+          THEGRID_API_KEY: ${{ secrets.THEGRID_API_KEY }}
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
           HUGGING_FACE_API_KEY: ${{ secrets.HUGGING_FACE_API_KEY }}
@@ -2352,6 +2372,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PARASAIL_API_KEY: ${{ secrets.PARASAIL_API_KEY }}
+          THEGRID_API_KEY: ${{ secrets.THEGRID_API_KEY }}
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
@@ -2472,6 +2493,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PARASAIL_API_KEY: ${{ secrets.PARASAIL_API_KEY }}
+          THEGRID_API_KEY: ${{ secrets.THEGRID_API_KEY }}
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}
@@ -2608,6 +2630,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PARASAIL_API_KEY: ${{ secrets.PARASAIL_API_KEY }}
+          THEGRID_API_KEY: ${{ secrets.THEGRID_API_KEY }}
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           SGL_API_KEY: ${{ secrets.SGL_API_KEY }}

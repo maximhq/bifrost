@@ -457,8 +457,24 @@ func makeRequestWithDoFunc(ctx context.Context, do func() error) (time.Duration,
 // path it blocks until the background client.Do goroutine finishes, preventing a data race
 // between the still-running goroutine and the caller's release of req/resp.
 func MakeRequestWithContext(ctx context.Context, client *fasthttp.Client, req *fasthttp.Request, resp *fasthttp.Response) (time.Duration, *schemas.BifrostError, func()) {
+	if shouldFollowRedirects(ctx) {
+		return MakeRequestWithContextFollowRedirects(ctx, client, req, resp, defaultMaxRedirects)
+	}
 	latency, bifrostErr, wait := makeRequestWithDoFunc(ctx, func() error { return client.Do(req, resp) })
 	return latency, bifrostErr, wait
+}
+
+// defaultMaxRedirects bounds redirect following for providers that opt in.
+const defaultMaxRedirects = 5
+
+// shouldFollowRedirects reports whether the request should follow redirects,
+// which providers opt into with schemas.BifrostContextKeyFollowRedirects.
+func shouldFollowRedirects(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	follow, ok := ctx.Value(schemas.BifrostContextKeyFollowRedirects).(bool)
+	return ok && follow
 }
 
 // MakeRequestWithContextFollowRedirects is like MakeRequestWithContext but follows up to
@@ -481,7 +497,12 @@ func MakeRequestWithContextFollowRedirects(ctx context.Context, client *fasthttp
 // classification and latency bookkeeping.
 func DoStreamingRequest(ctx context.Context, client *fasthttp.Client, req *fasthttp.Request, resp *fasthttp.Response) error {
 	startTime := time.Now()
-	err := client.Do(req, resp)
+	var err error
+	if shouldFollowRedirects(ctx) {
+		err = client.DoRedirects(req, resp, defaultMaxRedirects)
+	} else {
+		err = client.Do(req, resp)
+	}
 	schemas.AddUpstreamLatency(ctx, time.Since(startTime))
 	return err
 }

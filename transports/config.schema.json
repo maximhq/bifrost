@@ -439,6 +439,9 @@
         "parasail": {
           "$ref": "#/$defs/provider"
         },
+        "thegrid": {
+          "$ref": "#/$defs/provider"
+        },
         "perplexity": {
           "$ref": "#/$defs/provider"
         },
@@ -2640,6 +2643,7 @@
                         "deepseek",
                         "vllm",
                         "parasail",
+                        "thegrid",
                         "perplexity",
                         "replicate",
                         "sgl",
@@ -8393,6 +8397,7 @@
             "opencode-zen",
             "sgl",
             "parasail",
+            "thegrid",
             "perplexity",
             "cerebras",
             "deepseek",

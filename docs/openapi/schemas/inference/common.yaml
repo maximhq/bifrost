@@ -19,6 +19,7 @@ ModelProvider:
     - opencode-zen
     - openai
     - parasail
+    - thegrid
     - perplexity
     - sgl
     - vertex

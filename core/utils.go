@@ -104,6 +104,7 @@ var dynamicallyConfigurableProviders = []schemas.ModelProvider{
 	schemas.OpenAI,
 	schemas.OpenRouter,
 	schemas.Parasail,
+	schemas.TheGrid,
 	schemas.Perplexity,
 	schemas.Sarvam,
 	schemas.Vertex,

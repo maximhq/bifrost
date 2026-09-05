@@ -1,0 +1,170 @@
+---
+title: "The Grid"
+description: "The Grid API conversion guide - OpenAI-compatible format, market instruments, native Responses API, streaming, and tool calling"
+icon: "grid"
+---
+
+## Overview
+
+[The Grid](https://thegrid.ai) is a spot market for AI inference, exposed as an **OpenAI-compatible provider**. Instead of a vendor rate card, callers select a market instrument and the request is filled by whichever supplier is competitive at the time. Key characteristics:
+- **Market instruments, not fixed models** - a task type (`text`, `code`, `agent`) and a quality tier (`standard`, `prime`, `max`), plus lab-scoped markets such as `claude-opus-latest`
+- **Full tool calling** - function definitions and parallel tool execution
+- **Streaming support** - Server-Sent Events with token usage tracking
+- **Native Responses API** - `/v1/responses` is served upstream, so Bifrost calls it directly rather than converting to Chat Completions
+- **Structured output** - `response_format: json_schema` is supported
+
+<Note>
+**The `model` field of a response names the model that actually served the request**, not the instrument that was requested. Asking for `text-standard` may return `openai/gpt-oss-120b`. This is expected, not a bug.
+</Note>
+
+### Supported Operations
+
+| Operation | Non-Streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/v1/responses` |
+| List Models | ✅ | - | `/v1/models` |
+| Text Completions | ❌ | ❌ | - |
+| Embeddings | ❌ | ❌ | - |
+| Image Generation | ❌ | ❌ | - |
+| Speech (TTS) | ❌ | ❌ | - |
+| Transcriptions (STT) | ❌ | ❌ | - |
+| Files | ❌ | ❌ | - |
+| Batch | ❌ | ❌ | - |
+
+<Note>
+**Unsupported Operations** (❌): The upstream API returns `404` for `/v1/completions` and `/v1/embeddings`; the remaining operations are not offered. These return `UnsupportedOperationError`.
+</Note>
+
+### Instruments
+
+`/v1/models` is the source of truth. At the time of writing there are 17 instruments:
+
+| Family | Instruments |
+|--------|-------------|
+| Text | `text-standard`, `text-prime`, `text-max` |
+| Code | `code-standard`, `code-prime`, `code-max` |
+| Agent | `agent-standard`, `agent-prime`, `agent-max` |
+| Lab-scoped | `claude-opus-latest`, `gpt-sol-latest`, `gemini-pro-latest`, `kimi-latest`, `deepseek-pro-latest`, `glm-latest`, `minimax-latest`, `bytedance-pro-latest` |
+
+Image input is available on the `max` tier and on most lab-scoped instruments. Each entry in `/v1/models` reports its own `architecture.input_modalities`, so check there rather than assuming.
+
+## Setup & Configuration
+
+Configure The Grid as a provider.
+
+<Tabs>
+<Tab title="Web UI">
+
+1. Navigate to **Models** > **Model Providers**. Look for **The Grid** under **Configured Providers**. If it is missing, click on **Add New Provider** and select **The Grid**.
+2. Click **Add Key** or edit an existing key.
+3. Set a name for your key.
+4. Paste your API key directly or use an environment variable (for example, `env.THEGRID_API_KEY`).
+5. Set **Allowed Models** to **All Models** (default) or the specific instrument allowlist you want this key to serve.
+6. Save the provider configuration.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "thegrid": {
+      "keys": [
+        {
+          "name": "thegrid-key-1",
+          "value": "env.THEGRID_API_KEY",
+          "models": [
+            "*"
+          ],
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="API">
+Refer to the API documentation for [Provider Keys Management](https://docs.getbifrost.ai/api-reference/providers/create-a-key-for-a-provider).
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.TheGrid:
+    return []schemas.Key{{
+        Name:   "thegrid-key-1",
+        Value:  *schemas.NewSecretVar("env.THEGRID_API_KEY"),
+        Models: []string{"*"},
+        Weight: 1.0,
+    }}, nil
+```
+
+</Tab>
+</Tabs>
+
+---
+
+# 1. Chat Completions
+
+## Request Parameters
+
+The Grid supports the standard OpenAI chat completion parameters. For full parameter reference and behavior, see [OpenAI Chat Completions](/providers/supported-providers/openai#1-chat-completions).
+
+The Grid supports all standard OpenAI message types, tools, responses, and streaming formats. For details on message handling, tool conversion, responses, and streaming, refer to [OpenAI Chat Completions](/providers/supported-providers/openai#1-chat-completions).
+
+---
+
+# 2. Responses API
+
+Unlike providers that fall back to Chat Completions, The Grid serves `/v1/responses` natively, so Bifrost forwards the request to that endpoint:
+
+```
+BifrostResponsesRequest
+  → HandleOpenAIResponsesRequest → /v1/responses
+```
+
+---
+
+# 3. List Models
+
+Lists the instruments available to the key, along with context length, input modalities and per-instrument metadata. Because instruments are market-backed, the set can change without a Bifrost release.
+
+---
+
+## Unsupported Features
+
+| Feature | Reason |
+|---------|--------|
+| Text Completions | `/v1/completions` returns `404` |
+| Embedding | `/v1/embeddings` returns `404` |
+| Image Generation | Not offered by The Grid API |
+| Speech/TTS | Not offered by The Grid API |
+| Transcription/STT | Not offered by The Grid API |
+| Batch Operations | Not offered by The Grid API |
+| File Management | Not offered by The Grid API |
+
+---
+
+## Caveats
+
+<Accordion title="Responses name the serving model, not the instrument">
+**Severity**: Low
+**Behavior**: `response.model` reports the supplier model that filled the order (for example `openai/gpt-oss-120b`) rather than the requested instrument (`text-standard`)
+**Impact**: Logging, cost attribution and dashboards keyed on the requested model name will not match
+**Reason**: Instruments are market-backed and routed per request
+</Accordion>
+
+<Accordion title="n > 1 returns a single choice">
+**Severity**: Low
+**Behavior**: A request with `n > 1` is accepted with `200` but only one choice is returned
+**Impact**: Callers relying on multiple completions silently receive one
+</Accordion>
+
+<Accordion title="Routing redirect">
+**Severity**: Informational
+**Behavior**: Inference requests receive a `307` to The Grid's routing layer on the same host, which is where inference is fulfilled
+**Impact**: None for callers. `fasthttp`'s `Client.Do` does not follow redirects, so this provider opts into redirect following via `schemas.BifrostContextKeyFollowRedirects`; the transport then uses `DoRedirects`. No other provider's behavior changes.
+**Reference**: [Request routing and redirects](https://thegrid.ai/docs/api-reference/request-routing-and-redirects)
+</Accordion>

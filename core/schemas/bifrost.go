@@ -57,6 +57,7 @@ const (
 	Groq          ModelProvider = "groq"
 	SGL           ModelProvider = "sgl"
 	Parasail      ModelProvider = "parasail"
+	TheGrid       ModelProvider = "thegrid"
 	Perplexity    ModelProvider = "perplexity"
 	Cerebras      ModelProvider = "cerebras"
 	DeepSeek      ModelProvider = "deepseek"
@@ -105,6 +106,7 @@ var StandardProviders = []ModelProvider{
 	OpencodeZen,
 	OpenAI,
 	Parasail,
+	TheGrid,
 	Perplexity,
 	SGL,
 	Vertex,
@@ -243,6 +245,11 @@ const (
 	BifrostContextKeyDirectKey         BifrostContextKey = "x-bf-direct-key"       // schemas.Key (raw key supplied via x-bf-direct-key: true header; bypasses registered key pool)
 	BifrostContextKeyRequestID         BifrostContextKey = "request-id"            // string
 	BifrostContextKeyFallbackRequestID BifrostContextKey = "fallback-request-id"   // string
+	// BifrostContextKeyFollowRedirects makes the transport follow HTTP redirects
+	// for this request. Set by providers whose API routes through a redirect (The
+	// Grid answers inference requests with a 307 to its routing layer); without it
+	// the 3xx is returned as the provider response and cannot be parsed.
+	BifrostContextKeyFollowRedirects BifrostContextKey = "bifrost-follow-redirects" // bool
 
 	// NOTE: []string is used for both keys, and by default all clients/tools are included (when nil).
 	// If "*" is present, all clients/tools are included, and [] means no clients/tools are included.
