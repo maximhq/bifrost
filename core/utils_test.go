@@ -492,6 +492,87 @@ func TestStampRequestedRoute(t *testing.T) {
 	})
 }
 
+// TestValidateKeyBedrockProfile pins the profile exclusivity rules on the public Go SDK path:
+// a Bedrock key cannot carry both an API key (or explicit AWS credentials) and a profile.
+func TestValidateKeyBedrockProfile(t *testing.T) {
+	region := schemas.NewSecretVar("us-east-1")
+	cases := []struct {
+		name    string
+		key     schemas.Key
+		wantErr string
+	}{
+		{
+			name: "profile only",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("team-a"), Region: region,
+			}},
+		},
+		{
+			name: "profile with assume role",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("team-a"), Region: region, RoleARN: schemas.NewSecretVar("arn:aws:iam::123456789012:role/Bedrock"),
+			}},
+		},
+		{
+			name: "profile through environment reference",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("env.BIFROST_BEDROCK_PROFILE"), Region: region,
+			}},
+		},
+		{
+			name: "blank profile",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar(""), Region: region,
+			}},
+			wantErr: "bedrock_key_config.profile",
+		},
+		{
+			name: "whitespace-only profile",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("   "), Region: region,
+			}},
+			wantErr: "bedrock_key_config.profile",
+		},
+		{
+			name: "profile with static credentials",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("team-a"), Region: region,
+				AccessKey: *schemas.NewSecretVar("AKIAEXAMPLE"), SecretKey: *schemas.NewSecretVar("secret"),
+			}},
+			wantErr: "bedrock_key_config.profile",
+		},
+		{
+			name: "profile with explicit session token",
+			key: schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Profile: schemas.NewSecretVar("team-a"), Region: region, SessionToken: schemas.NewSecretVar("temporary-token"),
+			}},
+			wantErr: "bedrock_key_config.profile",
+		},
+		{
+			name: "profile with Bedrock API key",
+			key: schemas.Key{
+				Value: *schemas.NewSecretVar("bedrock-api-key"),
+				BedrockKeyConfig: &schemas.BedrockKeyConfig{
+					Profile: schemas.NewSecretVar("team-a"), Region: region,
+				},
+			},
+			wantErr: "bedrock_key_config.profile",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			key := tc.key
+			err := validateKey(schemas.Bedrock, &key)
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
 // TestValidateKeyGithubCopilot pins that a GitHub Copilot key without a token is refused at
 // setup rather than at the first inference call.
 func TestValidateKeyGithubCopilot(t *testing.T) {
