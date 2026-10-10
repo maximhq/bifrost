@@ -2525,6 +2525,48 @@ func TestGeminiInteractionsStreamConnectFailureIsUpstream(t *testing.T) {
 	assert.Equal(t, schemas.ProviderConnectionFailed, *bErr.Error.Type)
 }
 
+func TestGeminiInteractionsStreamRejectedBody(t *testing.T) {
+	const payload = `{"error":{"code":"rate_limited","message":"quota exhausted"}}`
+	for _, tc := range []struct {
+		name      string
+		truncated bool
+	}{
+		{"complete", false},
+		{"truncated", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+				w.Header().Set("Retry-After", "7")
+				w.WriteHeader(http.StatusTooManyRequests)
+				if tc.truncated {
+					_, _ = io.WriteString(w, payload[:len(payload)/2])
+					return
+				}
+				_, _ = io.WriteString(w, payload)
+			}))
+			t.Cleanup(server.Close)
+			provider := NewGeminiProvider(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL}}, nil)
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyInteractionsAPI, true)
+			ch, bErr := provider.ResponsesStream(ctx, nil, nil, schemas.Key{Value: schemas.SecretVar{Val: "k"}}, &schemas.BifrostResponsesRequest{
+				Model: "gemini-3.8-flash", Input: []schemas.ResponsesMessage{interactionsUserText("hi")},
+			})
+			require.Nil(t, ch)
+			require.NotNil(t, bErr)
+			require.Equal(t, schemas.Ptr(http.StatusTooManyRequests), bErr.StatusCode)
+			require.NotNil(t, bErr.Error)
+			if tc.truncated {
+				require.ErrorIs(t, bErr.Error.Error, io.ErrUnexpectedEOF)
+				assert.EqualValues(t, 7000, bErr.ExtraFields.RetryAfter)
+			} else {
+				assert.Equal(t, "quota exhausted", bErr.Error.Message)
+				assert.Equal(t, schemas.Ptr("rate_limited"), bErr.Error.Code)
+			}
+		})
+	}
+}
+
 // A failed mcp_call with no output still reports its failure: the result step carries is_error
 // and the error text. A pending call with no result stays a call alone.
 func TestGeminiInteractionsFailedMCPCallWithoutOutput(t *testing.T) {
