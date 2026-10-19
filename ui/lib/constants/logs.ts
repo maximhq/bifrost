@@ -44,6 +44,7 @@ export const KnownProvidersNames = [
 	"github-copilot",
 	"typesafe",
 	"soniox",
+	"nearai",
 ] as const;
 
 // Local Provider type derived from KNOWN_PROVIDERS constant
@@ -84,6 +85,7 @@ export const EmbeddingSupportedProviders: readonly ProviderName[] = [
 	"baseten",
 	"kimchi",
 	"github-copilot",
+	"nearai",
 ] as const;
 
 // Built-in providers whose Bifrost implementation rejects chat requests (Chat
@@ -214,6 +216,7 @@ export const ProviderLabels: Record<ProviderName, string> = {
 	"github-copilot": "GitHub Copilot",
 	typesafe: "TypeSafe",
 	soniox: "Soniox",
+	nearai: "NEAR AI",
 } as const;
 
 // Helper function to get provider label, supporting custom providers
