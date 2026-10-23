@@ -475,6 +475,7 @@
 				"image_variation": "影象變體",
 				"count_tokens": "統計 token 數",
 				"decisions": "決策",
+				"extraction": "擷取",
 				"live": "即時",
 				"passthrough": "直通",
 				"passthrough_stream": "直通串流"
@@ -2472,6 +2473,7 @@
 				"count_tokens": "計算 Token 數",
 				"rerank": "重排序",
 				"decisions": "決策",
+				"extraction": "擷取",
 				"video_generation": "影片生成"
 			},
 			"fields": {

@@ -1332,6 +1332,7 @@
 		"embedding": "Embedding",
 		"rerank": "Reranking",
 		"decisions": "Entscheidungen",
+		"extraction": "Extraktion",
 		"speech": "Sprachsynthese",
 		"speech_stream": "Sprachsynthese-Stream",
 		"speech_session": "Sprachsynthese-Sitzung",

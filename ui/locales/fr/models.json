@@ -475,6 +475,7 @@
 				"image_variation": "Variation d’images",
 				"count_tokens": "Compter les jetons",
 				"decisions": "Décisions",
+				"extraction": "Extraction",
 				"live": "En direct",
 				"passthrough": "Transmission directe",
 				"passthrough_stream": "Flux en transmission directe"
@@ -2496,6 +2497,7 @@
 				"count_tokens": "Comptage de jetons",
 				"rerank": "Reclassement",
 				"decisions": "Décisions",
+				"extraction": "Extraction",
 				"video_generation": "Génération de vidéos"
 			},
 			"fields": {

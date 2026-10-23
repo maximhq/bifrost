@@ -1,0 +1,1 @@
+- [feat]: log extraction requests: the input text and images, the requested fields and settings, and the answers [@barisuraz](https://github.com/barisuraz)

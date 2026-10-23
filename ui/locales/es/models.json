@@ -475,6 +475,7 @@
 				"image_variation": "Variación de imagen",
 				"count_tokens": "Conde Tokens",
 				"decisions": "Decisiones",
+				"extraction": "Extracción",
 				"live": "En vivo",
 				"passthrough": "Transferencia directa",
 				"passthrough_stream": "Transferencia directa en streaming"
@@ -2496,6 +2497,7 @@
 				"count_tokens": "Contar tokens",
 				"rerank": "Rerank",
 				"decisions": "Decisiones",
+				"extraction": "Extracción",
 				"video_generation": "Generación de vídeo"
 			},
 			"fields": {

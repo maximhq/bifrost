@@ -475,6 +475,7 @@
 				"image_variation": "画像のバリエーション",
 				"count_tokens": "トークンを数える",
 				"decisions": "決定",
+				"extraction": "抽出",
 				"live": "ライブ",
 				"passthrough": "パススルー",
 				"passthrough_stream": "パススルーストリーム"
@@ -2494,6 +2495,7 @@
 				"count_tokens": "トークン数カウント",
 				"rerank": "リランク",
 				"decisions": "判断",
+				"extraction": "抽出",
 				"video_generation": "動画生成"
 			},
 			"fields": {

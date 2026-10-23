@@ -1332,6 +1332,7 @@
 		"embedding": "Embedding",
 		"rerank": "Rerank",
 		"decisions": "Decisions",
+		"extraction": "Extraction",
 		"speech": "Speech",
 		"speech_stream": "Speech Stream",
 		"speech_session": "Speech Session",

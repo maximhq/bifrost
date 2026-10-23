@@ -1325,6 +1325,7 @@
 		"embedding": "埋め込み",
 		"rerank": "再ランキング",
 		"decisions": "決定",
+		"extraction": "抽出",
 		"speech": "スピーチ",
 		"speech_stream": "音声ストリーム",
 		"speech_session": "音声セッション",
