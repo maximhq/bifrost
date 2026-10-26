@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -4595,6 +4598,149 @@ func TestHybridRoutes_RetryAfterUpdateFillsStoredObject(t *testing.T) {
 	assert.Contains(t, copied["input_history"], "the question")
 }
 
+// failingPutObjectStore refuses every write.
+type failingPutObjectStore struct{ objectstore.ObjectStore }
+
+func (failingPutObjectStore) Put(context.Context, string, []byte, map[string]string) error {
+	return errors.New("put refused")
+}
+
+// TestHybridRoutes_DiscardedUploadCountsRouteDrop checks that an upload
+// discarded before its copy reaches the routes is counted on each route the
+// log matches, and on no other: the copy rides on the upload, so losing one
+// loses the other.
+func TestHybridRoutes_DiscardedUploadCountsRouteDrop(t *testing.T) {
+	routes := map[string]ObjectStorageRouteMatch{
+		"chat":       {RequestTypes: []string{"chat.completion"}},
+		"flagged":    {GuardrailOutcomes: []string{GuardrailOutcomeBlocked}},
+		"rate-limit": {StatusCodes: []int{429}},
+	}
+	dropped := func(h *HybridLogStore) map[string]int64 {
+		out := map[string]int64{}
+		for _, s := range h.ObjectStorageRouteStats() {
+			out[s.Name] = s.Dropped
+		}
+		return out
+	}
+	// A blocked chat log matches chat and flagged, not rate-limit.
+	blocked := func(id string) *Log { return inputBlock(chatEntry(id, time.Now().UTC(), "error", "q")) }
+	want := map[string]int64{"chat": 1, "flagged": 1, "rate-limit": 0}
+
+	t.Run("byte budget reached", func(t *testing.T) {
+		hybrid, _, _, _ := newTestHybridWithRoutes(t, nil, routes)
+		hybrid.pendingBytes.Store(defaultMaxUploadQueueBytes)
+		require.NoError(t, hybrid.Create(context.Background(), blocked("over-budget")))
+		hybrid.pendingBytes.Store(0)
+		assert.Equal(t, want, dropped(hybrid))
+		assert.EqualValues(t, 1, hybrid.DroppedUploads())
+	})
+	t.Run("queue full", func(t *testing.T) {
+		hybrid, inner, _, _ := newTestHybridWithRoutes(t, nil, routes)
+		release := make(chan struct{})
+		hybrid.objects = &gatedPutObjectStore{ObjectStore: hybrid.objects, release: release}
+		shard := hybrid.uploadShard("same-shard")
+		t.Cleanup(func() {
+			// Empty the queue before the worker is let go, so shutdown has one upload to finish.
+			for len(shard) > 0 {
+				work := <-shard
+				hybrid.pendingBytes.Add(-int64(len(work.payload)) - work.routeBytes)
+			}
+			close(release)
+		})
+		row := blocked("same-shard")
+		require.NoError(t, inner.Create(context.Background(), row))
+		// One upload is held in the worker and the shard's queue is filled behind it.
+		queued := cap(shard) + 1
+		for i := 0; i < queued+1; i++ {
+			hybrid.submitUpload(&uploadWork{logID: "same-shard", timestamp: row.Timestamp, key: hybrid.logKey(row.Timestamp, "same-shard"), kind: uploadKindLog, payload: []byte(`{"input_history":"q"}`), routeRow: row})
+			if i == 0 {
+				require.Eventually(t, func() bool { return len(shard) == 0 }, 5*time.Second, time.Millisecond, "the worker takes the first upload")
+			}
+		}
+		assert.Equal(t, want, dropped(hybrid))
+		assert.EqualValues(t, 1, hybrid.DroppedUploads())
+	})
+	t.Run("store closed", func(t *testing.T) {
+		hybrid, _, _, _ := newTestHybridWithRoutes(t, nil, routes)
+		// Close can land between a row's insert and its upload being queued:
+		// the row is saved, and the upload finds the store closed.
+		hybrid.closed.Store(true)
+		require.NoError(t, hybrid.Create(context.Background(), blocked("closed-mid-write")))
+		hybrid.closed.Store(false)
+		assert.Equal(t, want, dropped(hybrid))
+	})
+	t.Run("primary write fails", func(t *testing.T) {
+		hybrid, _, _, _ := newTestHybridWithRoutes(t, nil, routes)
+		ctx := context.Background()
+		hybrid.objects = failingPutObjectStore{hybrid.objects}
+		require.NoError(t, hybrid.Create(ctx, blocked("put-refused")))
+		require.NoError(t, hybrid.Close(ctx))
+		assert.Equal(t, want, dropped(hybrid))
+		assert.EqualValues(t, 1, hybrid.DroppedUploads())
+	})
+	t.Run("a hidden log is matched on what its payload holds", func(t *testing.T) {
+		hybrid, _, _, _ := newTestHybridWithRoutes(t, nil, routes)
+		hybrid.pendingBytes.Store(defaultMaxUploadQueueBytes)
+		hidden := blocked("hidden-over-budget")
+		hidden.ContentHidden = true
+		require.NoError(t, hybrid.Create(context.Background(), hidden))
+		hybrid.pendingBytes.Store(0)
+		assert.Equal(t, want, dropped(hybrid), "the row of a hidden log has no guardrail metadata; the payload does")
+	})
+	t.Run("a delivered copy is not counted when only the row's flag is lost", func(t *testing.T) {
+		hybrid, _, _, stores := newTestHybridWithRoutes(t, nil, routes)
+		ctx := context.Background()
+		at := time.Now().UTC()
+		hybrid.inner = flipFailingInner{hybrid.inner}
+		hybrid.marker, hybrid.markQueue = nil, nil
+		require.NoError(t, hybrid.Create(ctx, inputBlock(chatEntry("flag-lost", at, "error", "q"))))
+		routeCopy(t, stores["chat"], "chat", at, "flag-lost", func(map[string]string) bool { return true })
+		require.Eventually(t, func() bool { return hybrid.DroppedUploads() == 1 }, 10*time.Second, 20*time.Millisecond, "the lost flag is counted as a dropped upload")
+		assert.Equal(t, map[string]int64{"chat": 0, "flagged": 0, "rate-limit": 0}, dropped(hybrid))
+	})
+}
+
+// TestEveryUploadDropGoesThroughTheRouteCount walks hybrid.go: a function
+// that counts a dropped upload on its own, past the helpers that also count
+// the routes, must be listed here with the reason no route copy is lost.
+func TestEveryUploadDropGoesThroughTheRouteCount(t *testing.T) {
+	allowed := map[string]string{
+		"dropLogUpload":  "the helper: it counts the routes",
+		"flushMarks":     "the object and its copy are written; only the row's has_object flag is lost",
+		"UpdateRelayLog": "relay logs have no routes",
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), "hybrid.go", nil, 0)
+	require.NoError(t, err)
+	found := map[string]bool{}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			add, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || add.Sel.Name != "Add" {
+				return true
+			}
+			if counter, ok := add.X.(*ast.SelectorExpr); ok && counter.Sel.Name == "droppedUploads" {
+				found[fn.Name.Name] = true
+			}
+			return true
+		})
+	}
+	require.True(t, found["dropLogUpload"], "the helper counts dropped uploads")
+	for name := range found {
+		assert.Contains(t, allowed, name, "%s counts a dropped upload without counting its routes: call dropUpload or dropLogUpload, or list it here with the reason", name)
+	}
+	for name := range allowed {
+		assert.True(t, found[name], "%s no longer counts a dropped upload: remove it from the list", name)
+	}
+}
+
 // TestHybridRoutes_FailedLookupLeavesNoRecoveryState checks an insert whose
 // existence lookup and write both fail: whether the log had a row is unknown,
 // so its next retry is not taken for the first copy of a partly committed
@@ -5149,6 +5295,15 @@ func TestHybridRoutes_LogMatchingSeveralRoutes(t *testing.T) {
 	routeCopy(t, stores["bad-request"], "bad-request", at, "multi", func(map[string]string) bool { return true })
 	hybrid.Close(ctx)
 	assert.Zero(t, stores["rate-limit"].Len())
+	stats := map[string]ObjectStorageRouteStats{}
+	for _, s := range hybrid.ObjectStorageRouteStats() {
+		stats[s.Name] = s
+	}
+	require.Len(t, stats, 3, "every configured route is reported, idle ones included")
+	require.Contains(t, stats, "rate-limit")
+	assert.EqualValues(t, 1, stats["flagged"].Written)
+	assert.EqualValues(t, 1, stats["bad-request"].Written)
+	assert.Zero(t, stats["rate-limit"].Written)
 }
 
 // TestNewLogStoreRoutesRequireObjectStorage checks that routes without a

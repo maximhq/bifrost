@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -183,6 +184,54 @@ func TestObjectMirrorCountsFailedWrites(t *testing.T) {
 
 	assert.EqualValues(t, 1, route.dropped.Load())
 	assert.Zero(t, route.written.Load())
+	assert.Equal(t, []ObjectStorageRouteStats{{Name: "flagged", Dropped: 1}}, mirror.stats())
+}
+
+// warnCapturingLogger records every warning, formatted.
+type warnCapturingLogger struct {
+	hybridTestLogger
+	mu    sync.Mutex
+	warns []string
+}
+
+func (l *warnCapturingLogger) Warn(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warns = append(l.warns, fmt.Sprintf(format, args...))
+}
+
+// TestObjectMirrorCloseWarnsPerRouteThatDropped checks the shutdown summary:
+// one warning for each route that dropped copies, naming the route, the
+// dropped count and the copies attempted, and none for a route that did not.
+func TestObjectMirrorCloseWarnsPerRouteThatDropped(t *testing.T) {
+	failingStore, healthyStore := objectstore.NewInMemoryObjectStore(), objectstore.NewInMemoryObjectStore()
+	match := ObjectStorageRouteMatch{GuardrailOutcomes: []string{GuardrailOutcomeBlocked}}
+	failing := testMirrorRoute("failing", match, failingStore, "")
+	healthy := testMirrorRoute("healthy", match, healthyStore, "")
+	logger := &warnCapturingLogger{}
+	mirror := newObjectMirror([]*mirrorRoute{failing, healthy}, logger)
+
+	copyTo := func(id string) {
+		l := blockedLog(id, time.Now())
+		mirror.enqueue(mirror.matching(l), l, ExtractPayload(l))
+	}
+	copyTo("written")
+	require.Eventually(t, func() bool { return failing.written.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+	failingStore.PutErr = errors.New("bucket unavailable")
+	copyTo("lost-1")
+	copyTo("lost-2")
+	mirror.close(context.Background())
+
+	logger.mu.Lock()
+	defer logger.mu.Unlock()
+	var summaries []string
+	for _, warn := range logger.warns {
+		if strings.Contains(warn, "copies since startup") {
+			summaries = append(summaries, warn)
+		}
+	}
+	assert.Equal(t, []string{"objectstore mirror: route failing dropped 2 of 3 copies since startup"}, summaries)
+	assert.EqualValues(t, 3, healthy.written.Load(), "the healthy route wrote every copy and is not named")
 }
 
 // TestObjectMirrorDropsWhenQueueFull checks that a stalled bucket fills the
@@ -264,6 +313,7 @@ func TestObjectMirrorAfterClose(t *testing.T) {
 
 	var none *objectMirror
 	assert.Nil(t, newObjectMirror(nil, hybridTestLogger{}))
+	assert.Nil(t, none.stats())
 	assert.Empty(t, none.matching(l))
 	none.enqueue(nil, l, nil)
 	none.close(context.Background())
