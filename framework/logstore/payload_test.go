@@ -2,6 +2,7 @@ package logstore
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -695,4 +696,22 @@ func TestAgentRawOnlyPayloadOffload(t *testing.T) {
 	var hydrated AgentLog
 	require.NoError(t, MergeAgentLogPayloadFromJSON(&hydrated, data))
 	require.Equal(t, raw, *hydrated.RawResponse)
+}
+
+// TestPayloadTextBytesCountsEveryPayloadField pins payloadTextBytes to
+// payloadFields: a field added to the list without being counted would leave
+// retained rows under-charged against the upload byte budget.
+func TestPayloadTextBytesCountsEveryPayloadField(t *testing.T) {
+	assert.Zero(t, payloadTextBytes(nil))
+	assert.Zero(t, payloadTextBytes(&Log{Provider: "openai", Model: "gpt-4o", Status: "success"}), "only payload columns are counted")
+
+	for i, field := range payloadFields {
+		// A distinct length per field, so a field counted twice cannot stand in for one left out.
+		value := strings.Repeat("v", i+1)
+		payload, err := sonic.Marshal(map[string]string{field: value})
+		require.NoError(t, err)
+		var l Log
+		require.NoError(t, MergePayloadFromJSON(&l, payload))
+		assert.Equal(t, int64(len(value)), payloadTextBytes(&l), "payload field %s", field)
+	}
 }
