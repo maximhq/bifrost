@@ -278,4 +278,46 @@ deleteResults, err := store.DeleteAll(ctx, namespace, queries)
 - Monitor memory usage and set appropriate TTL values
 </Warning>
 
+### Semantic-Cache Indexes
+
+For new semantic-cache namespaces, Bifrost creates an HNSW `embedding` field
+and TAG indexes on `cache_key`, `provider`, `model`, `params_hash`, and
+`from_bifrost_semantic_cache_plugin`. Serialized `response`, `stream_chunks`,
+and `expires_at` remain in the hashes but are not indexed. A search projects
+only indexed fields through `FT.SEARCH ... RETURN` and reads payload-only fields
+from the matching hashes with `HMGET`, so a cache hit carries its response on
+engines whose `RETURN` covers indexed fields only, such as Amazon MemoryDB.
+Expiry is checked after retrieval.
+
+The same creation path is used for Redis and Valkey with compatible search
+support. Other vector-store callers without `Filterable` annotations keep
+indexing all declared properties, including NUMERIC fields for integer filters.
+
+Existing search indexes are not rebuilt or modified on startup. Upgrading
+therefore does not reclaim indexes on payload-only fields that already exist;
+that requires an operator-managed index rebuild. If an existing index lacks a
+field the cache filters on, Bifrost logs a warning naming the missing fields.
+Bifrost does not drop indexes or delete hash data automatically.
+
+If the index itself disappears while Bifrost is running (a Redis restart without
+persistence, `FLUSHALL`, `FT.DROPINDEX`, or a failover that lost it), the next
+search recreates it from the namespace's schema and retries once. The recreated
+index picks up the hashes still stored under the namespace prefix. Clearing
+cache entries does not recreate it: on a standalone server, while the index is
+missing, a clear fails with the missing-index error rather than reporting
+nothing to delete. A clear finds matching entries with `SCAN` instead of the
+index while the index is still indexing existing keys, when a search cannot
+return every match, and always on a cluster, where a missing index does not fail
+the clear. A recreated index keeps the dimension Bifrost is running with, so to
+change the dimension use a fresh `vector_store_namespace`, or drop the index
+only after the plugin is disabled or Bifrost is stopped on every replica.
+Several Bifrost replicas creating the same index at startup do not fail each
+other; a replica that loses the race checks the index the winner created, as it
+would any existing index, and refuses one with another dimension.
+
+On RediSearch 2.6 (Redis Stack 6.2), `FT.INFO` does not report vector
+dimensions, so a dimension change on an existing index is not detected.
+valkey-search 1.0 answers only KNN searches; filter-only reads and deletes fall
+back to scanning the namespace's keys.
+
 For the VectorStore interface API and usage examples, see [Vector Store Architecture](/architecture/framework/vector-store). For semantic caching setup, see [Semantic Caching](/features/semantic-caching).

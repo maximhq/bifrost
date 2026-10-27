@@ -2,6 +2,7 @@ package semanticcache
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -159,6 +160,19 @@ func TestClearCacheForKey_FiltersByCacheKeyAndPluginMarker(t *testing.T) {
 	}
 	if !gotMarker {
 		t.Errorf("expected from_bifrost_semantic_cache_plugin=true filter, got %+v", queries)
+	}
+}
+
+func TestClearCacheForKey_ReportsFailedDeletes(t *testing.T) {
+	store := newObservableStore()
+	store.deleteAllResults = []vectorstore.DeleteResult{
+		{ID: "a", Status: vectorstore.DeleteStatusSuccess},
+		{ID: "b", Status: vectorstore.DeleteStatusError, Error: "NOPERM"},
+	}
+	err := newTestPlugin(t, store).ClearCacheForKey("session-42")
+	var partial *PartialClearError
+	if !errors.As(err, &partial) || partial.DeletedEntries() != 1 || partial.Failed != 1 {
+		t.Fatalf("expected a PartialClearError with 1 deleted and 1 failed, got %v", err)
 	}
 }
 

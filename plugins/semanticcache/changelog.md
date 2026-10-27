@@ -1,1 +1,2 @@
 - fix: cache entries are treated as expired at their deadline second instead of one second later; requires a framework release with Redis native expiry for Redis/Valkey entries to be removed without another lookup
+- fix: clearing the cache by key returns an error when an entry could not be deleted
