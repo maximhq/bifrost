@@ -40,13 +40,15 @@ type Store struct {
 	logger schemas.Logger
 }
 
-// compiledRule is a rule's compiled program, the expression it was compiled from, and whether that
+// compiledRule is a rule's compiled program, the expression it was compiled from, whether that
 // expression reads complexity_tier, which decides whether evaluating it may need the complexity
-// analyzer.
+// analyzer, and whether it reads current_time, which decides whether evaluating it needs the
+// request's clock.
 type compiledRule struct {
-	expr                 string
-	program              cel.Program
-	referencesComplexity bool
+	expr                  string
+	program               cel.Program
+	referencesComplexity  bool
+	referencesCurrentTime bool
 }
 
 // NewStore serves the routing rules of live. It compiles every rule's program up front, so the
@@ -223,9 +225,10 @@ func (rs *Store) compile(rule *configstoreTables.TableRoutingRule) (*compiledRul
 	}
 
 	compiled := &compiledRule{
-		expr:                 rule.CelExpression,
-		program:              program,
-		referencesComplexity: celExpressionReferencesIdentifier(rule.CelExpression, "complexity_tier"),
+		expr:                  rule.CelExpression,
+		program:               program,
+		referencesComplexity:  celExpressionReferencesIdentifier(rule.CelExpression, "complexity_tier"),
+		referencesCurrentTime: celASTReferencesIdentifier(ast, currentTimeVar),
 	}
 	rs.programs.Put(rule.ID, compiled)
 	return compiled, nil

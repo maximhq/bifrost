@@ -176,6 +176,12 @@ func (re *Engine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routingCtx *
 	var finalDecision *Decision
 	var complexityResult *complexity.ComplexityResult
 	ComputeComplexity := routingCtx.ComputeComplexity
+	// One instant for this call, including every chain step. Stays unset until a
+	// rule actually references current_time.
+	var (
+		currentTime      any
+		currentTimeReady bool
+	)
 
 	for chainStep := 0; ; chainStep++ {
 		// TERMINATION 4: Chain exceeded configured max depth.
@@ -242,6 +248,17 @@ func (re *Engine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routingCtx *
 					re.logger.Warn("[Engine] Failed to compile rule %s: %v", rule.Name, err)
 					ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelError, fmt.Sprintf("Rule '%s' skipped: compile error: %v", rule.Name, err))
 					continue
+				}
+
+				// Lazy clock: one UTC timestamp per evaluation, and only when this
+				// rule reads current_time. Overwrites the zero placeholder so the
+				// rule cannot match against year-one.
+				if compiled.referencesCurrentTime {
+					if !currentTimeReady {
+						currentTime = nowFunc().UTC()
+						currentTimeReady = true
+					}
+					variables[currentTimeVar] = currentTime
 				}
 
 				// Lazy complexity: compute only when the rule's outcome depends on complexity and it hasn't been computed yet
@@ -562,8 +579,23 @@ func extractRoutingVariables(ctx *EvaluationContext) (map[string]interface{}, er
 	// evaluated as a CEL unknown so negative predicates do not accidentally match.
 	variables["complexity_tier"] = ""
 
+	// Placeholder only. The zero Time is preboxed, so rules that never mention
+	// current_time do not allocate for it. EvaluateRoutingRules overwrites it
+	// before any referencing rule is evaluated.
+	variables[currentTimeVar] = currentTimeUnset
+
 	return variables, nil
 }
+
+// nowFunc is the clock behind current_time. Tests replace it. Production leaves time.Now.
+var nowFunc = time.Now
+
+// currentTimeUnset is the zero timestamp stored until a rule references current_time.
+// Boxed once so the per-request map write does not allocate.
+var currentTimeUnset any = time.Time{}
+
+// currentTimeVar names the variable a rule or model router condition reads the request time through.
+const currentTimeVar = "current_time"
 
 // scopeChainToStrings converts a scope chain to a string representation for logging
 func scopeChainToStrings(chain []ScopeLevel) []string {
@@ -706,5 +738,10 @@ func createCELEnvironment() (*cel.Env, error) {
 		// Complexity tier. When analysis is unavailable, evaluation marks this
 		// variable as CEL unknown so complexity-dependent predicates do not match.
 		cel.Variable("complexity_tier", cel.StringType),
+
+		// Request time. A CEL timestamp, so getHours/getDayOfWeek and the other
+		// timestamp methods take a timezone name. Filled only when a rule
+		// references it, once per evaluation.
+		cel.Variable("current_time", cel.TimestampType),
 	)
 }
