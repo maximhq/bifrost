@@ -5358,6 +5358,13 @@ func HandleMultipleListModelsRequests(
 
 	// Aggregate all successful responses
 	response := aggregateListModelsResponses(successfulResponses)
+	// Internal single-key discovery must not lose a provider's incompleteness marker
+	// before deciding whether its response can replace a last-known-good snapshot.
+	if request.KeyID != nil && request.PageSize <= 0 && request.PageToken == "" &&
+		len(successfulResponses) == 1 && successfulResponses[0] != nil {
+		response.NextPageToken = successfulResponses[0].NextPageToken
+		response.HasMore = successfulResponses[0].HasMore
+	}
 	response = response.ApplyPagination(request.PageSize, request.PageToken)
 
 	// Attach key statuses to response
