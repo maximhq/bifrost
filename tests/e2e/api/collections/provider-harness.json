@@ -379237,11 +379237,11 @@
       ]
     },
     {
-      "name": "453. Live model listings survive discovery failures (live-listing-fallback)",
-      "description": "Offline fixture regression using provider-error-fixture.mjs (providerErrorFixture=1). A run-scoped OpenAI-based provider discovers two synthetic models, with a regex allowlist exposing only one. The fixture then fails discovery without changing the provider configuration or credentials. A manual refresh keeps its existing 200 response and failed key status; GET /api/models retains the filtered model and unfiltered=true retains both models. No paid provider calls. This pins the HTTP fallback contract; SQL durability and cold database reload are covered by TestPersistentLiveDiscovery.",
+      "name": "453. Live model listings survive discovery failures (PR #9321)",
+      "description": "Offline fixture regression using provider-error-fixture.mjs (providerErrorFixture=1). A run-scoped OpenAI-based provider discovers two synthetic models, with a regex allowlist exposing only one. The fixture then fails discovery without changing the provider configuration or credentials. A manual refresh keeps its existing 200 response and failed key status; GET /api/models retains the filtered model and unfiltered=true retains both models. No paid provider calls. This guards the single-process HTTP fallback contract and is green before and after the persistence change; the change itself (snapshots that survive a restart, and peers or a closed sync gate reloading from the database without discovery) cannot be reached by one harness run and is pinned by TestPersistentLiveDiscovery.",
       "item": [
         {
-          "name": "openai custom provider /api/models keeps filtered and unfiltered listings after failed refresh - live-listing-fallback",
+          "name": "openai/persist-visible custom provider /api/models keeps filtered and unfiltered listings after failed refresh - PR #9321",
           "event": [
             {
               "listen": "prerequest",
@@ -379252,7 +379252,7 @@
                   "var BASE = pm.variables.get('baseUrl');",
                   "var FX = pm.variables.get('providerErrorFixtureUrl') || 'http://127.0.0.1:8791';",
                   "var name = 'harness-persist-run-' + Date.now();",
-                  "pm.collectionVariables.set('persistedListingProvider', name);",
+                  "pm.collectionVariables.unset('persistedListingProvider');",
                   "function call(method, url, body, cb) {",
                   "  var req = { url: url, method: method, header: { 'Content-Type': 'application/json' } };",
                   "  if (body !== null) req.body = { mode: 'raw', raw: JSON.stringify(body) };",
@@ -379271,6 +379271,7 @@
                   "  proxy_config: { type: 'environment', url: '' },",
                   "  network_config: { base_url: FX + '/catalog/' + name, allow_private_network: true, max_retries: 0 }",
                   "}, function () {",
+                  "  pm.collectionVariables.set('persistedListingProvider', name);",
                   "  // A pattern, rather than an exact allowlist, prevents configuration backfill from hiding a missing catalog.",
                   "  call('POST', BASE + '/api/providers/' + name + '/keys', {",
                   "    name: name + '-key', value: 'synthetic-credential', weight: 1, models: ['regex:^persist-visible$']",
@@ -379306,6 +379307,8 @@
                   "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
                   "  pm.expect(pm.response.json().models.map(function (m) { return m.name; })).to.eql(['persist-visible']);",
                   "});",
+                  "// The provider name is recorded only once it was created, so a failed setup reports its own failure alone.",
+                  "if (!name) { return; }",
                   "pm.sendRequest(BASE + '/api/models?provider=' + name + '&unfiltered=true&limit=100', function (err, res) {",
                   "  pm.test('unfiltered HTTP listing retains its separate complete snapshot', function () {",
                   "    pm.expect(err, String(err)).to.eql(null);",
