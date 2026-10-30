@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
@@ -43,6 +44,8 @@ func LiveModelSourceHash(provider schemas.ModelProvider, config *ProviderConfig,
 	}
 	key.Name, key.ConfigHash, key.Description, key.Status = "", "", "", ""
 	key.Weight, key.Enabled, key.UseForBatchAPI = 0, nil, nil
+	// Content logging and the enforced service tier apply to inference, not to what a listing sends or keeps.
+	key.DisableContentLogging, key.ServiceTier = nil, nil
 	// SQL stores unset endpoint preferences as false; both representations select the same route.
 	if key.UseAnthropicEndpoints != nil && !*key.UseAnthropicEndpoints {
 		key.UseAnthropicEndpoints = nil
@@ -54,7 +57,7 @@ func LiveModelSourceHash(provider schemas.ModelProvider, config *ProviderConfig,
 		key.OAuthKeyConfig = oauthKeyConfigHashView(key.OAuthKeyConfig)
 	}
 	var headers map[string]string
-	var endpoint string
+	var endpoint, listPath string
 	if config != nil && config.NetworkConfig != nil {
 		if len(config.NetworkConfig.ExtraHeaders) > 0 {
 			headers = make(map[string]string, len(config.NetworkConfig.ExtraHeaders))
@@ -66,6 +69,10 @@ func LiveModelSourceHash(provider schemas.ModelProvider, config *ProviderConfig,
 			endpoint = config.NetworkConfig.BaseURL
 		}
 	}
+	if keyless {
+		// A keyless listing is identified by where it was fetched from, so the list-models path counts too.
+		listPath = config.CustomProviderConfig.RequestPathOverrides[schemas.ListModelsRequest]
+	}
 	return hashLiveModelValue(struct {
 		Provider   schemas.ModelProvider
 		Keyless    bool
@@ -73,7 +80,8 @@ func LiveModelSourceHash(provider schemas.ModelProvider, config *ProviderConfig,
 		Credential string
 		Headers    map[string]string
 		Endpoint   string
-	}{provider, keyless, key, key.Value.GetValue(), headers, endpoint})
+		ListPath   string
+	}{provider, keyless, key, key.Value.GetValue(), headers, endpoint, listPath})
 }
 
 // LiveModelProviderHash fences request-producing provider changes during a fetch.
@@ -81,12 +89,17 @@ func LiveModelProviderHash(config *ProviderConfig) (string, error) {
 	if config == nil {
 		return "", ErrNotFound
 	}
+	// Storage omits empty proxy secrets, so hash the same representation on both sides of a reload.
+	proxy, err := config.ProxyConfig.MarshalForStorage()
+	if err != nil {
+		return "", err
+	}
 	return hashLiveModelValue(struct {
 		Network *schemas.NetworkConfig
-		Proxy   *schemas.ProxyConfig
+		Proxy   json.RawMessage
 		Custom  *schemas.CustomProviderConfig
 		OpenAI  *schemas.OpenAIConfig
-	}{config.NetworkConfig, config.ProxyConfig, config.CustomProviderConfig, config.OpenAIConfig})
+	}{config.NetworkConfig, json.RawMessage(proxy), config.CustomProviderConfig, config.OpenAIConfig})
 }
 
 // hashLiveModelValue uses canonical JSON so map ordering cannot invalidate a successful listing.

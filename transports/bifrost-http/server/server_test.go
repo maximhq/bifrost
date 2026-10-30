@@ -98,7 +98,9 @@ func persistentDiscoveryServer(t *testing.T, cfg *lib.Config) *BifrostHTTPServer
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)
 	cfg.SetBifrostClient(client)
-	return &BifrostHTTPServer{Config: cfg, Client: client}
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	t.Cleanup(ctx.Cancel)
+	return &BifrostHTTPServer{Config: cfg, Client: client, Ctx: ctx}
 }
 
 // TestPersistentLiveDiscovery exercises provider filtering, durable fallback, statuses, and DB-only peer reload through real HTTP discovery.
@@ -106,6 +108,7 @@ func TestPersistentLiveDiscovery(t *testing.T) {
 	previousLogger := logger
 	logger = noopTestLogger{}
 	t.Cleanup(func() { logger = previousLogger })
+	handlers.SetLogger(bifrost.NewNoOpLogger())
 	for _, keyless := range []bool{false, true} {
 		t.Run(fmt.Sprintf("keyless=%t", keyless), func(t *testing.T) {
 			var calls, authenticated atomic.Int32
@@ -147,6 +150,27 @@ func TestPersistentLiveDiscovery(t *testing.T) {
 			}}, map[schemas.ModelProvider][]schemas.Key{provider: keys})
 			store := leader.ConfigStore
 			server := persistentDiscoveryServer(t, leader)
+			checkHTTPModels := func(gateway *BifrostHTTPServer, unfiltered bool, want []string) {
+				t.Helper()
+				routes := router.New()
+				providerHandler, err := handlers.NewProviderHandler(gateway, gateway.Config, gateway.Client)
+				require.NoError(t, err)
+				providerHandler.RegisterRoutes(routes)
+				var request fasthttp.Request
+				request.SetRequestURI(fmt.Sprintf("/api/models?provider=%s&unfiltered=%t&limit=100", provider, unfiltered))
+				var ctx fasthttp.RequestCtx
+				ctx.Init(&request, nil, nil)
+				routes.Handler(&ctx)
+				require.Equal(t, http.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+				var body handlers.ListModelsResponse
+				require.NoError(t, json.Unmarshal(ctx.Response.Body(), &body))
+				names := make([]string, 0, len(body.Models))
+				for _, model := range body.Models {
+					require.Equal(t, string(provider), model.Provider)
+					names = append(names, model.Name)
+				}
+				require.ElementsMatch(t, want, names, string(ctx.Response.Body()))
+			}
 			var notifications atomic.Int32
 			server.Config.ModelCatalog.SetAfterLiveModelsSyncHook(func(context.Context, schemas.ModelProvider, string) { notifications.Add(1) })
 			require.NoError(t, server.RefreshLiveModelsForAllKeys(t.Context(), provider))
@@ -156,7 +180,12 @@ func TestPersistentLiveDiscovery(t *testing.T) {
 				require.Zero(t, authenticated.Load(), "residual credentials must not reach a keyless provider")
 			}
 			require.Equal(t, wantCalls, calls.Load())
-			require.ElementsMatch(t, wantModels, server.Config.ModelCatalog.GetModelsForProvider(provider))
+			checkHTTPModels(server, false, wantModels)
+			wantUnfiltered := slices.Clone(wantModels)
+			if !keyless {
+				wantUnfiltered = append(wantUnfiltered, "blocked")
+			}
+			checkHTTPModels(server, true, wantUnfiltered)
 			repo := store.(configstore.LiveModelListingStore)
 			before, err := repo.GetLiveModelListings(t.Context(), provider, nil)
 			require.NoError(t, err)
@@ -177,17 +206,32 @@ func TestPersistentLiveDiscovery(t *testing.T) {
 			}
 			fail.Store(true)
 			require.NoError(t, server.RefreshLiveModelsForAllKeys(t.Context(), provider), "provider failure retains existing refresh response behavior")
-			require.ElementsMatch(t, wantModels, server.Config.ModelCatalog.GetModelsForProvider(provider))
+			checkHTTPModels(server, false, wantModels)
+			checkHTTPModels(server, true, wantUnfiltered)
 			after, err := repo.GetLiveModelListings(t.Context(), provider, nil)
 			require.NoError(t, err)
 			require.ElementsMatch(t, before, after, "a failed fetch must not change either snapshot")
 			require.Equal(t, wantCalls, notifications.Load(), "usable fallback still notifies peers")
 			follower := persistentDiscoveryServer(t, libtest.FromStore(t, &lib.Config{ConfigStore: store}))
 			follower.Config.ModelCatalog.SetShouldSyncGate(func(context.Context) bool { return false })
+			// The follower's first listing read fails; the reload reads again and applies the listings.
+			failures := &readFailures{table: "model_catalog_live_models"}
+			failures.left.Store(1)
+			failures.install(t, store.DB())
 			beforeCalls := calls.Load()
 			follower.RefreshAllLiveModels(t.Context())
+			require.Zero(t, failures.left.Load(), "the listing read must have failed once")
 			require.Equal(t, beforeCalls, calls.Load(), "closed gate must reload without provider discovery")
-			require.ElementsMatch(t, wantModels, follower.Config.ModelCatalog.GetModelsForProvider(provider))
+			checkHTTPModels(follower, false, wantModels)
+			checkHTTPModels(follower, true, wantUnfiltered)
+			// When every listing read fails, the reload reports it and the follower keeps its listings.
+			failures.left.Store(-1)
+			reloadCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+			require.Error(t, follower.ReloadLiveModelsFromDB(reloadCtx, provider))
+			cancel()
+			failures.left.Store(0)
+			checkHTTPModels(follower, false, wantModels)
+			checkHTTPModels(follower, true, wantUnfiltered)
 			if keyless {
 				stored, ok := follower.Config.LiveStore.Collections.Providers.Get(string(provider))
 				require.True(t, ok)
