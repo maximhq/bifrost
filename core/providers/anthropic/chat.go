@@ -441,6 +441,11 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 				promotedBlockBinding = copyThinkingBlockBinding(thinking.BlockBinding)
 			}
 		}
+		// Display without an effort or a budget turns adaptive thinking on, and the model
+		// keeps its own default effort.
+		displayOnlyThinking := reasoningParams != nil && reasoningParams.Display != nil &&
+			reasoningParams.Effort == nil && reasoningParams.MaxTokens == nil &&
+			caps.SupportsAdaptiveThinking(DefaultSupportsAdaptiveThinking(caps.Model()))
 
 		if bifrostReq.Params.MaxCompletionTokens != nil {
 			anthropicReq.MaxTokens = clampToModelOutputCeiling(caps, *bifrostReq.Params.MaxCompletionTokens)
@@ -646,7 +651,7 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 					anthropicReq.Tools = append(anthropicReq.Tools, *responseFormatTool)
 					// Anthropic rejects forced tool_choice when extended thinking is active.
 					// Skip forcing tool_choice in that case; the model may still call the tool.
-					thinkingEnabled := (reasoningParams != nil &&
+					thinkingEnabled := displayOnlyThinking || (reasoningParams != nil &&
 						(reasoningParams.MaxTokens != nil ||
 							(reasoningParams.Effort != nil && *reasoningParams.Effort != "none"))) ||
 						promotedThinking != nil
@@ -853,6 +858,8 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 						BudgetTokens: schemas.Ptr(budgetTokens),
 					}
 				}
+			} else if displayOnlyThinking {
+				anthropicReq.Thinking = &AnthropicThinking{Type: "adaptive"}
 			} else if caps.CanDisableReasoning(DefaultCanDisableReasoning(capModel)) {
 				// Fable/Mythos reject thinking:{type:"disabled"} with a 400 —
 				// adaptive thinking is always on and cannot be disabled. Omit

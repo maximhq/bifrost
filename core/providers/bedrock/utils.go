@@ -665,6 +665,14 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 		return nil
 	}
 
+	// Display without an effort or a budget turns adaptive thinking on, and the model
+	// keeps its own default effort.
+	displayOnlyThinking := bifrostReq.Params.Reasoning != nil &&
+		bifrostReq.Params.Reasoning.Display != nil &&
+		bifrostReq.Params.Reasoning.Effort == nil &&
+		bifrostReq.Params.Reasoning.MaxTokens == nil &&
+		schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) &&
+		caps.SupportsAdaptiveThinking(anthropic.DefaultSupportsAdaptiveThinking(caps.Model()))
 	// Convert inference config
 	if inferenceConfig := convertInferenceConfig(bifrostReq.Params, caps); inferenceConfig != nil {
 		if inferenceConfig.MaxTokens == nil {
@@ -937,6 +945,13 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 			} else if config := resolveConverseReasoningEffort(ctx, caps); config.field != "" {
 				config.set(bedrockReq.AdditionalModelRequestFields, caps, bifrostReq.Params.Reasoning.Effort)
 			}
+		} else if displayOnlyThinking {
+			thinkingConfig := map[string]any{
+				"type":    "adaptive",
+				"display": *bifrostReq.Params.Reasoning.Display,
+			}
+			applyBedrockThinkingDisplayUpdates(bedrockReq, caps, thinkingConfig)
+			bedrockReq.AdditionalModelRequestFields.Set("thinking", thinkingConfig)
 		} else {
 			if schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
 				if caps.CanDisableReasoning(anthropic.DefaultCanDisableReasoning(caps.Model())) {
@@ -972,7 +987,7 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 		// and the langchain-aws ChatBedrockConverse implementation at
 		// https://github.com/langchain-ai/langchain-aws/blob/main/libs/aws/langchain_aws/chat_models/bedrock_converse.py
 		// (supports_tool_choice_values), which ships the same model-family gate.
-		thinkingEnabled := bifrostReq.Params.Reasoning != nil &&
+		thinkingEnabled := displayOnlyThinking || bifrostReq.Params.Reasoning != nil &&
 			(bifrostReq.Params.Reasoning.MaxTokens != nil ||
 				(bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none"))
 		// Fable 5.1+ rejects a forced tool_choice outright, so the synthetic tool
