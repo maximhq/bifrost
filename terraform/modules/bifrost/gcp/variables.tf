@@ -203,3 +203,10 @@ variable "generate_secrets" {
   type        = bool
   default     = false
 }
+
+variable "setup_token" {
+  description = "Bootstrap token for the first admin account. The root bifrost module inserts this value into config_json automatically; direct callers of this sub-module must include it in config_json themselves — this sub-module does not modify config_json. When set, no token is generated or stored in Secret Manager. When null and generate_secrets is true, a token is generated, stored in Secret Manager as BIFROST_SETUP_TOKEN, and returned in the output."
+  type        = string
+  default     = null
+  sensitive   = true
+}
