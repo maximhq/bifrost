@@ -201,6 +201,7 @@
 		"maxConnectionsMustBeAWholeNumber": "最大連線數必須是整數",
 		"maxConnectionsMustBeAtLeast1": "最大連線數至少為 1",
 		"maxConnectionsMustBeAtMost10000": "最大連線數最多為 10000",
+		"evalConcurrencyMustBeAtMost256": "評估並行數最多為 256",
 		"http2PingIntervalMustBeAWholeNumberOf": "HTTP/2 ping 間隔必須是整數秒",
 		"http2PingIntervalMustBeAtLeast0Seconds": "HTTP/2 ping 間隔至少為 0 秒",
 		"http2PingIntervalMustBeAtMost3600Seconds": "HTTP/2 ping 間隔最多為 3600 秒，即 60 分鐘",

@@ -1393,6 +1393,307 @@ def test_access_programs_contract():
     assert not problems, "access_programs contract drift:\n    " + "\n    ".join(problems)
 
 
+def test_key_eval_concurrency_is_a_nullable_integer_in_31_form():
+    """Key.eval_concurrency and TableKey.eval_concurrency accept null (an update clears the stored
+    cap with it). The bundles are OpenAPI 3.1, where `nullable` is ignored, so null must be in the
+    type list itself. Both write paths refuse values outside 1..256, so both schemas carry the bounds."""
+    sources = {
+        "providers.yaml Key": load(HERE / "schemas" / "management" / "providers.yaml")["Key"]["properties"]["eval_concurrency"],
+        "governance.yaml TableKey": load(HERE / "schemas" / "management" / "governance.yaml")["TableKey"]["properties"]["eval_concurrency"],
+    }
+    for name in ("openapi.json", "openapi-oss.json"):
+        bundle = json.loads((HERE / name).read_text(encoding="utf-8"))
+        for schema_name in ("Key", "TableKey"):
+            sources[f"{name} {schema_name}"] = bundle["components"]["schemas"][schema_name]["properties"]["eval_concurrency"]
+    problems = []
+    for where, schema in sources.items():
+        types = schema.get("type")
+        if not isinstance(types, list) or "integer" not in types or "null" not in types:
+            problems.append(f"{where}: type is {types!r}, want a list holding integer and null")
+        if "nullable" in schema:
+            problems.append(f"{where}: carries nullable, which 3.1 ignores")
+        if schema.get("minimum") != 1 or schema.get("maximum") != 256:
+            problems.append(f"{where}: bounds are {schema.get('minimum')}..{schema.get('maximum')}, want 1..256")
+    assert not problems, "Key.eval_concurrency drift:\n    " + "\n    ".join(problems)
+
+
+def _evals_bundle_schemas(bundle):
+    """The evals request schemas as inlined in a bundle: the create body, the update body, and the
+    entry-level Criterion the create body's config carries."""
+    evaluators = bundle["paths"]["/api/evals/evaluators"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+    update = bundle["paths"]["/api/evals/evaluators/{id}"]["put"]["requestBody"]["content"]["application/json"]["schema"]
+    criterion = evaluators["properties"]["config"]["properties"]["pass_criteria"]["properties"]["entry_level"]
+    return criterion, evaluators, update
+
+
+def test_evals_criterion_models_the_server_validation():
+    """validateCriterion takes a number for the ordering operators, a string, number or boolean for
+    = and != at entry level, and a non-empty string list for `is one of`. The entry name must be
+    `score` (an empty name is filled with it)."""
+    want = {
+        (">", "<", ">=", "<="): {"type": "number"},
+        ("=", "!="): {"type": ["string", "number", "boolean"]},
+        ("is one of",): {"type": "array", "items": {"type": "string"}, "minItems": 1},
+    }
+    sources = {"evals.yaml Criterion": load(HERE / "schemas" / "management" / "evals.yaml")["Criterion"]}
+    for name in ("openapi.json", "openapi-oss.json"):
+        bundle = json.loads((HERE / name).read_text(encoding="utf-8"))
+        sources[f"{name} Criterion"] = _evals_bundle_schemas(bundle)[0]
+    problems = []
+    for where, schema in sources.items():
+        enum = (schema.get("properties", {}).get("name") or {}).get("enum")
+        if sorted(enum or []) != sorted(["score", ""]):
+            problems.append(f"{where}: name enum is {enum!r}, want [score, '']")
+        got = {}
+        for cond in schema.get("allOf") or []:
+            op = ((cond.get("if") or {}).get("properties") or {}).get("operator") or {}
+            ops = tuple(op.get("enum") or ([op["const"]] if "const" in op else []))
+            value = ((cond.get("then") or {}).get("properties") or {}).get("value")
+            got[ops] = value
+        for ops, value in want.items():
+            if got.get(ops) != value:
+                problems.append(f"{where}: operators {ops} constrain value to {got.get(ops)!r}, want {value!r}")
+    assert not problems, "Criterion drift:\n    " + "\n    ".join(problems)
+
+
+def test_evals_create_requires_config_and_update_does_not():
+    """Every type create accepts fails on an empty config, so create requires config. Update keeps
+    config optional (an omitted config keeps the stored one)."""
+    create = {"evals.yaml": load(HERE / "schemas" / "management" / "evals.yaml")["CreateEvaluatorRequest"]}
+    update = {"evals.yaml": load(HERE / "schemas" / "management" / "evals.yaml")["UpdateEvaluatorRequest"]}
+    for name in ("openapi.json", "openapi-oss.json"):
+        bundle = json.loads((HERE / name).read_text(encoding="utf-8"))
+        _, create[name], update[name] = _evals_bundle_schemas(bundle)
+    problems = []
+    for where, schema in create.items():
+        if sorted(schema.get("required") or []) != ["config", "name", "type"]:
+            problems.append(f"{where} create: required is {schema.get('required')!r}, want [name, type, config]")
+    for where, schema in update.items():
+        if "config" in (schema.get("required") or []):
+            problems.append(f"{where} update: requires config")
+    assert not problems, "evaluator request drift:\n    " + "\n    ".join(problems)
+
+
+def _request_schemas(source_file, source_name, path, method):
+    """A request body schema in its source file and as inlined in both bundles."""
+    out = {f"{source_file} {source_name}": load(HERE / "schemas" / "management" / source_file)[source_name]}
+    for name in ("openapi.json", "openapi-oss.json"):
+        bundle = json.loads((HERE / name).read_text(encoding="utf-8"))
+        out[name] = bundle["paths"][path][method]["requestBody"]["content"]["application/json"]["schema"]
+    return out
+
+
+def test_commit_session_request_refuses_empty_values():
+    """commitSession answers 400 to an empty commit_message and to an empty message_indices list
+    (it selects nothing), so the schema refuses both."""
+    problems = []
+    for where, schema in _request_schemas("prompts.yaml", "CommitSessionRequest", "/api/prompt-repo/sessions/{id}/commit", "post").items():
+        props = schema.get("properties") or {}
+        if (props.get("commit_message") or {}).get("minLength") != 1:
+            problems.append(f"{where}: commit_message minLength is {(props.get('commit_message') or {}).get('minLength')!r}, want 1")
+        if (props.get("message_indices") or {}).get("minItems") != 1:
+            problems.append(f"{where}: message_indices minItems is {(props.get('message_indices') or {}).get('minItems')!r}, want 1")
+    assert not problems, "CommitSessionRequest drift:\n    " + "\n    ".join(problems)
+
+
+def test_evals_validate_request_needs_type_or_evaluator_id():
+    """With evaluator_id the handler uses the saved evaluator's type when type is empty, so type is
+    required only without evaluator_id."""
+    problems = []
+    for where, schema in _request_schemas("evals.yaml", "ValidateRequest", "/api/evals/evaluators/validate", "post").items():
+        if schema.get("required"):
+            problems.append(f"{where}: top-level required is {schema.get('required')!r}, want none")
+        branches = sorted(tuple(branch.get("required") or []) for branch in schema.get("anyOf") or [])
+        if branches != [("evaluator_id",), ("type",)]:
+            problems.append(f"{where}: anyOf requires {branches!r}, want [type] or [evaluator_id]")
+    assert not problems, "ValidateRequest drift:\n    " + "\n    ".join(problems)
+
+
+def test_evals_install_pass_criteria_replaces_the_whole_rule_set():
+    """InstallConfig replaces the built-in's pass rules with the override as a whole and validates
+    it without filling defaults, so an override that gives only entry_level answers 400. The schema
+    requires both levels whenever pass_criteria is given."""
+    try:
+        import jsonschema
+    except ImportError as exc:
+        raise AssertionError("needs the jsonschema package: pip install jsonschema") from exc
+
+    entry = {"name": "score", "operator": ">=", "value": 0.5}
+    run = {"name": "mean_score", "operator": ">=", "value": 0.5}
+    cases = [
+        ("an entry-only override", {"pass_criteria": {"entry_level": entry}}, False),
+        ("a run-only override", {"pass_criteria": {"run_level": run}}, False),
+        ("both levels", {"pass_criteria": {"entry_level": entry, "run_level": run}}, True),
+        ("no override", {}, True),
+    ]
+    problems = []
+    for name in ("openapi.json", "openapi-oss.json"):
+        bundle = json.loads((HERE / name).read_text(encoding="utf-8"))
+        schema = bundle["paths"]["/api/evals/catalog/{key}/install"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        validator = jsonschema.Draft202012Validator(schema)
+        for label, body, want in cases:
+            if validator.is_valid(body) != want:
+                problems.append(f"{name}: {label} is {'refused' if want else 'accepted'}, want {'accepted' if want else 'refused'}")
+    assert not problems, "InstallRequest.pass_criteria drift:\n    " + "\n    ".join(problems)
+
+
+def _evals_validators():
+    """Validators for the evals operation schemas as inlined in each bundle, keyed by bundle name
+    and then by a short label: request bodies by operation, and responses by operation and status."""
+    try:
+        import jsonschema
+    except ImportError as exc:
+        raise AssertionError("needs the jsonschema package: pip install jsonschema") from exc
+
+    def body(op):
+        return op["requestBody"]["content"]["application/json"]["schema"]
+
+    def response(op, status):
+        return op["responses"][status]["content"]["application/json"]["schema"]
+
+    out = {}
+    for name in ("openapi.json", "openapi-oss.json"):
+        p = json.loads((HERE / name).read_text(encoding="utf-8"))["paths"]
+        schemas = {
+            "create": body(p["/api/evals/evaluators"]["post"]),
+            "update": body(p["/api/evals/evaluators/{id}"]["put"]),
+            "duplicate": body(p["/api/evals/evaluators/{id}/duplicate"]["post"]),
+            "validate": body(p["/api/evals/evaluators/validate"]["post"]),
+            "validate 200": response(p["/api/evals/evaluators/validate"]["post"], "200"),
+            "install": body(p["/api/evals/catalog/{key}/install"]["post"]),
+            "execute 200": response(p["/api/evals/evaluators/{id}/execute"]["post"], "200"),
+            "execute 202": response(p["/api/evals/evaluators/{id}/execute"]["post"], "202"),
+            "draft 200": response(p["/api/evals/evaluators/execute"]["post"], "200"),
+            "draft 202": response(p["/api/evals/evaluators/execute"]["post"], "202"),
+            "get execution 200": response(p["/api/evals/executions/{id}"]["get"], "200"),
+        }
+        out[name] = {label: jsonschema.Draft202012Validator(schema) for label, schema in schemas.items()}
+    return out
+
+
+def _check_cases(cases):
+    """Runs (label, body, want) cases against every bundle and returns the mismatches."""
+    problems = []
+    for bundle, validators in _evals_validators().items():
+        for schema, label, body, want in cases:
+            if validators[schema].is_valid(body) != want:
+                problems.append(f"{bundle} {schema}: {label} is {'refused' if want else 'accepted'}, want {'accepted' if want else 'refused'}")
+    return problems
+
+
+def test_evals_request_bodies_refuse_unknown_fields():
+    """The handlers ignore fields they do not know, so a misspelt field reads as omitted: on update
+    that clears the stored tags, and on duplicate it names the copy by default. The fixed request
+    objects are closed; config and the variable maps stay open."""
+    cases = [
+        ("update", "a misspelt tags", {"tag": ["a"]}, False),
+        ("update", "tags", {"tags": ["a"]}, True),
+        ("update", "a config with its own fields", {"config": {"instructions": "x", "anything": 1}}, True),
+        ("duplicate", "a misspelt name", {"nmae": "Custom copy"}, False),
+        ("duplicate", "a name", {"name": "Custom copy"}, True),
+        ("duplicate", "an empty body", {}, True),
+    ]
+    problems = _check_cases(cases)
+    assert not problems, "evals request drift:\n    " + "\n    ".join(problems)
+
+
+def test_evals_create_models_the_server_validation():
+    """Create trims the name and refuses a blank one, and each type refuses a config without its
+    required fields, so the schema does too."""
+    ai = {"instructions": "Grade it", "grading_style": "yes_no", "provider": "openai", "model": "gpt-4o-mini"}
+    cases = [
+        ("create", "a blank name", {"name": "   ", "type": "human", "config": {"evaluation_type": "yes_no"}}, False),
+        ("create", "a padded name", {"name": " Reviewer ", "type": "human", "config": {"evaluation_type": "yes_no"}}, True),
+        ("create", "an empty AI config", {"name": "Quality", "type": "ai", "config": {}}, False),
+        ("create", "a complete AI config", {"name": "Quality", "type": "ai", "config": ai}, True),
+        ("create", "a programmatic config without code", {"name": "Q", "type": "programmatic", "config": {"response_type": "yes_no"}}, False),
+        ("create", "an API config without a url", {"name": "Q", "type": "api", "config": {"method": "POST", "output_mapping": {"score": "s"}}}, False),
+        ("create", "a human config without an evaluation type", {"name": "Q", "type": "human", "config": {}}, False),
+        ("create", "an entry rule with an operator and no value", {"name": "Q", "type": "ai", "config": {**ai, "pass_criteria": {"entry_level": {"operator": ">="}}}}, False),
+        ("create", "an entry rule with a value and no operator", {"name": "Q", "type": "ai", "config": {**ai, "pass_criteria": {"entry_level": {"value": 1}}}}, False),
+        ("create", "an entry rule with only a name", {"name": "Q", "type": "ai", "config": {**ai, "pass_criteria": {"entry_level": {"name": "score"}}}}, True),
+        ("create", "a run rule with a name only", {"name": "Q", "type": "ai", "config": {**ai, "pass_criteria": {"run_level": {"name": "mean_score"}}}}, False),
+        ("create", "a run rule without its value", {"name": "Q", "type": "ai", "config": {**ai, "pass_criteria": {"run_level": {"name": "mean_score", "operator": ">="}}}}, False),
+        ("create", "empty rules", {"name": "Q", "type": "ai", "config": {**ai, "pass_criteria": {"entry_level": {}, "run_level": {}}}}, True),
+        ("create", "a complete run rule at zero", {"name": "Q", "type": "ai", "config": {**ai, "pass_criteria": {"run_level": {"name": "queries_passed", "operator": ">=", "value": 0}}}}, True),
+    ]
+    problems = _check_cases(cases)
+    assert not problems, "CreateEvaluatorRequest drift:\n    " + "\n    ".join(problems)
+
+
+def test_evals_validate_takes_what_it_reports_on():
+    """Validate answers valid:false for a config that would not save, so its body takes any config
+    object. A nonempty evaluator_id stands in for type; an empty one does not. Its answer always
+    carries valid."""
+    cases = [
+        ("validate", "a string threshold", {"type": "ai", "config": {"pass_criteria": {"entry_level": {"operator": ">=", "value": "0.8"}}}}, True),
+        ("validate", "a saved evaluator without type", {"evaluator_id": "ev-1", "config": {}}, True),
+        ("validate", "an empty evaluator_id without type", {"evaluator_id": "", "config": {}}, False),
+        ("validate", "no type and no evaluator_id", {"config": {}}, False),
+        ("validate 200", "an answer without valid", {"error": "instructions is required", "variables": []}, False),
+        ("validate 200", "an invalid answer", {"valid": False, "error": "instructions is required", "variables": []}, True),
+    ]
+    problems = _check_cases(cases)
+    assert not problems, "ValidateRequest drift:\n    " + "\n    ".join(problems)
+
+
+def test_evals_execution_responses_match_the_handler():
+    """Execute answers 200 only with a result and 202 without one, and both carry the execution ID to
+    poll. A result always has a score, and pass only on an ok score. GET returns an execution in any
+    state."""
+    ok = {"status": "ok", "bool": True}
+    done = {"id": "x", "status": "completed", "result": {"score": ok, "pass": True, "latency_ms": 3}}
+    cases = []
+    for op in ("execute", "draft"):
+        cases += [
+            (f"{op} 200", "a completed execution", {"execution": done}, True),
+            (f"{op} 200", "an execution without a result", {"execution": {"id": "x", "status": "queued"}}, False),
+            (f"{op} 202", "an accepted execution", {"execution": {"id": "x", "status": "queued"}}, True),
+            (f"{op} 202", "an execution without an ID", {"execution": {"status": "queued"}}, False),
+            (f"{op} 202", "an execution with its result", {"execution": done}, False),
+        ]
+    cases += [
+        ("get execution 200", "a queued execution", {"execution": {"id": "x", "status": "queued"}}, True),
+        ("get execution 200", "a result without a score", {"execution": {"id": "x", "status": "completed", "result": {"latency_ms": 3}}}, False),
+        ("get execution 200", "pass on an na score", {"execution": {"id": "x", "status": "completed", "result": {"score": {"status": "na"}, "pass": True}}}, False),
+        ("get execution 200", "pass false on an ok score", {"execution": {"id": "x", "status": "completed", "result": {"score": ok, "pass": False}}}, True),
+        ("get execution 200", "an ok score without pass", {"execution": {"id": "x", "status": "completed", "result": {"score": ok}}}, True),
+    ]
+    problems = _check_cases(cases)
+    assert not problems, "execution response drift:\n    " + "\n    ".join(problems)
+
+
+def test_evals_install_override_rules_are_complete():
+    """InstallConfig fills no default into an override, so each rule needs its name, operator and
+    value."""
+    entry = {"name": "score", "operator": ">=", "value": 0.5}
+    run = {"name": "mean_score", "operator": ">=", "value": 0.5}
+    cases = [
+        ("install", "an entry rule without its value", {"pass_criteria": {"entry_level": {"name": "score", "operator": ">="}, "run_level": run}}, False),
+        ("install", "an empty run rule", {"pass_criteria": {"entry_level": entry, "run_level": {}}}, False),
+        ("install", "complete rules", {"pass_criteria": {"entry_level": entry, "run_level": run}}, True),
+        ("install", "no override", {}, True),
+        ("install", "a misspelt field", {"modle": "gpt-4o"}, False),
+    ]
+    problems = _check_cases(cases)
+    assert not problems, "InstallRequest drift:\n    " + "\n    ".join(problems)
+
+
+def test_key_use_for_evals_accepts_null():
+    """A key update applies an explicit null for use_for_evals as a reset, apart from omitting it, so
+    the Key schema takes null as well as a boolean."""
+    sources = {"providers.yaml Key": load(HERE / "schemas" / "management" / "providers.yaml")["Key"]["properties"]["use_for_evals"]}
+    for name in ("openapi.json", "openapi-oss.json"):
+        bundle = json.loads((HERE / name).read_text(encoding="utf-8"))
+        sources[f"{name} Key"] = bundle["components"]["schemas"]["Key"]["properties"]["use_for_evals"]
+    problems = []
+    for where, schema in sources.items():
+        types = schema.get("type")
+        if not isinstance(types, list) or sorted(types) != ["boolean", "null"]:
+            problems.append(f"{where}: type is {types!r}, want [boolean, null]")
+    assert not problems, "Key.use_for_evals drift:\n    " + "\n    ".join(problems)
+
+
 check("legacy aliases are mounted and their successors documented", test_legacy_aliases_mount_legacy_fragments)
 check("secret-capable values accept bare strings (EnvVar oneOf)", test_secret_capable_values_accept_bare_strings)
 check("vertex aws_workload_identity matches config.schema.json", test_vertex_aws_workload_identity_contract)
@@ -1420,5 +1721,17 @@ check("pricing patch OpenAI 12h cache-creation rates are non-negative numbers in
 check("clamped list endpoints document limit maximum 100 and default 25", test_clamped_list_endpoints_document_the_page_bounds)
 check("genai interactions input types match the decoder", test_genai_interactions_input_types_match_the_decoder)
 check("access_programs schema: cyber programs, forwarded unknown members, one component on every Responses body", test_access_programs_contract)
+check("Key and TableKey eval_concurrency are [integer, null] with bounds 1..256 in source and bundles", test_key_eval_concurrency_is_a_nullable_integer_in_31_form)
+check("evals Criterion name enum and per-operator value types match validateCriterion", test_evals_criterion_models_the_server_validation)
+check("evals create requires config and update does not", test_evals_create_requires_config_and_update_does_not)
+check("CommitSessionRequest refuses an empty commit_message and an empty message_indices", test_commit_session_request_refuses_empty_values)
+check("evals ValidateRequest requires type or evaluator_id", test_evals_validate_request_needs_type_or_evaluator_id)
+check("evals InstallRequest pass_criteria requires both levels", test_evals_install_pass_criteria_replaces_the_whole_rule_set)
+check("evals fixed request bodies refuse unknown fields", test_evals_request_bodies_refuse_unknown_fields)
+check("evals create refuses blank names, incomplete configs and partial rules", test_evals_create_models_the_server_validation)
+check("evals validate takes any config, needs a nonempty evaluator_id or a type, and answers valid", test_evals_validate_takes_what_it_reports_on)
+check("evals execute 200 carries a result, 202 an ID without one; results carry a score", test_evals_execution_responses_match_the_handler)
+check("evals install override rules carry name, operator and value", test_evals_install_override_rules_are_complete)
+check("Key.use_for_evals accepts null", test_key_use_for_evals_accepts_null)
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(0 if failed == 0 else 1)

@@ -435,6 +435,7 @@
 		"maxConnectionsMustBeAWholeNumber": "Il numero massimo di connessioni deve essere un numero intero",
 		"maxConnectionsMustBeAtLeast1": "Il numero massimo di connessioni deve essere almeno 1",
 		"maxConnectionsMustBeAtMost10000": "Il numero massimo di connessioni non può superare 10000",
+		"evalConcurrencyMustBeAtMost256": "La concorrenza di valutazione non può superare 256",
 		"http2PingIntervalMustBeAWholeNumberOf": "L'intervallo ping HTTP/2 deve essere un numero intero di secondi",
 		"http2PingIntervalMustBeAtLeast0Seconds": "L'intervallo ping HTTP/2 deve essere di almeno 0 secondi",
 		"http2PingIntervalMustBeAtMost3600Seconds": "L'intervallo ping HTTP/2 non può superare 3600 secondi, cioè 60 minuti",

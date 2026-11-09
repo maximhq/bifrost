@@ -83,6 +83,7 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 		{"config", "manager", constructorErr(NewConfigHandler(nil, config))},
 		{"config", "store", constructorErr(NewConfigHandler(configManager, nil))},
 		{"config", "store.LiveStore", constructorErr(NewConfigHandler(configManager, config))},
+		{"evals", "service", constructorErr(NewEvalsHandler(nil))},
 		{"feature flags", "store", constructorErr(NewFeatureFlagsHandler(nil, nil))},
 		{"governance", "manager", constructorErr(NewGovernanceHandler(nil, nil, nil, nil, nil, nil, nil))},
 		{"governance", "live", constructorErr(NewGovernanceHandler(governanceManager, nil, nil, nil, nil, nil, nil))},

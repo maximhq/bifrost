@@ -574,6 +574,11 @@ bifrost:
   #       models: ["gpt-4o", "gpt-4o-mini"]  # Restrict key to specific models
   #       use_for_batch_api: false    # Whether this key can be used for batch API
   #       # service_tier: priority          # tier enforced on chat/responses requests over the request's own (also settable per-alias)
+  #       use_for_evals: false        # Whether evaluators may call models with this key. Evaluations only
+  #                                   # ever use keys with this set; such a key still serves other requests
+  #       eval_concurrency: 4         # Max evaluations in flight on this key: across all replicas with a
+  #                                   # Postgres or ClickHouse log store, per replica otherwise
+  #                                   # (1 to 256, default 4; only applies when use_for_evals is true)
   #       # use_anthropic_endpoints: false  # deepseek/fireworks/vllm/sgl keys only: route chat completions
   #                                         # and responses through Anthropic-compatible endpoints (also
   #                                         # settable per-alias alongside use_deployments_endpoint)

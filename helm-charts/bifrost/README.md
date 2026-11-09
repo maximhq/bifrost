@@ -43,6 +43,8 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 - Added `client_credentials` to `bifrost.mcp.clientConfigs[].authType`, with a `clientCredentials` block that renders into `client_credentials`: Bifrost requests one token with credentials registered at the server's authorization server.
 - Added `aws_sigv4` to `bifrost.mcp.clientConfigs[].authType`, with an `awsSigV4` block (`region`, `service`, `roleArn`, `externalId`, `sessionName`) that renders into `aws_sigv4`: Bifrost signs requests with its own AWS identity, for Amazon Bedrock AgentCore Gateway and other IAM-protected servers.
 - `aws_sigv4` is accepted for `http`, `sse` and `openapi` clients, and `client_credentials` for `http` and `sse`. The chart refuses both on `stdio`.
+- Added `bifrost.providers.<provider>.keys[].use_for_evals` (`use_for_evals`): let evaluators call models with this key. Evaluations only use keys with this set. Off by default.
+- Added `bifrost.providers.<provider>.keys[].eval_concurrency` (`eval_concurrency`): the most evaluations in flight on the key: across all replicas with a Postgres or ClickHouse log store, per replica otherwise. 1 to 256, defaults to 4.
 
 ### 2.1.49
 

@@ -9174,6 +9174,17 @@
           "enum": ["auto", "default", "flex", "priority", "fast", "ultrafast"],
           "description": "Service tier sent on chat completions and responses requests served by this key, in place of any service_tier the request sets; the request's own tier applies only when neither the key nor the alias sets one. An alias's service_tier overrides the key's. Allowed values by provider: openai auto, default, flex, priority, fast, ultrafast; azure auto, default, flex, priority; anthropic auto, default; vertex and gemini default, flex, priority. Other providers reject it. A provider still drops a tier the requested model does not support."
         },
+        "use_for_evals": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether this key can serve evaluation model calls (LLM-as-judge and embedding-based evaluators). Evaluations only ever use keys with this set, so they never compete with production traffic on other keys."
+        },
+        "eval_concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "description": "Maximum number of evaluations in flight on this key at once. With a Postgres or ClickHouse log store it counts every Bifrost instance that shares that store; otherwise each instance applies it on its own. Only applies when use_for_evals is true. Defaults to 4 when omitted."
+        },
         "use_anthropic_endpoints": {
           "type": "boolean",
           "description": "For deepseek, fireworks, vllm, and sgl keys: route chat completions and responses requests through Anthropic-compatible endpoints.",

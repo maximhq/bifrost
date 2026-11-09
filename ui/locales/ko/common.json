@@ -435,6 +435,7 @@
 		"maxConnectionsMustBeAWholeNumber": "최대 연결 수는 정수여야 해요",
 		"maxConnectionsMustBeAtLeast1": "최대 연결 수는 1 이상이어야 해요",
 		"maxConnectionsMustBeAtMost10000": "최대 연결 수는 10000 이하여야 해요",
+		"evalConcurrencyMustBeAtMost256": "평가 동시 실행 수는 256 이하여야 해요",
 		"http2PingIntervalMustBeAWholeNumberOf": "HTTP/2 ping 간격은 정수(초)여야 해요",
 		"http2PingIntervalMustBeAtLeast0Seconds": "HTTP/2 ping 간격은 0초 이상이어야 해요",
 		"http2PingIntervalMustBeAtMost3600Seconds": "HTTP/2 ping 간격은 3600초(60분) 이하여야 해요",

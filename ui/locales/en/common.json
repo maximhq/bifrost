@@ -201,6 +201,7 @@
 		"maxConnectionsMustBeAWholeNumber": "Max connections must be a whole number",
 		"maxConnectionsMustBeAtLeast1": "Max connections must be at least 1",
 		"maxConnectionsMustBeAtMost10000": "Max connections must be at most 10000",
+		"evalConcurrencyMustBeAtMost256": "Eval concurrency must be at most 256",
 		"http2PingIntervalMustBeAWholeNumberOf": "HTTP/2 ping interval must be a whole number of seconds",
 		"http2PingIntervalMustBeAtLeast0Seconds": "HTTP/2 ping interval must be at least 0 seconds",
 		"http2PingIntervalMustBeAtMost3600Seconds": "HTTP/2 ping interval must be at most 3600 seconds i.e. 60 minutes",

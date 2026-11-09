@@ -1034,6 +1034,14 @@ export const modelProviderKeySchema = z
 		use_for_batch_api: z.boolean().optional(),
 		// Tri-state: null/absent inherits, true forces content off, false forces it on.
 		disable_content_logging: z.boolean().nullable().optional(),
+		use_for_evals: z.boolean().optional(),
+		eval_concurrency: z
+			.number(msg("validation.valueMustBeAPositiveWholeNumber"))
+			.int(msg("validation.valueMustBeAPositiveWholeNumber"))
+			.min(1, msg("validation.valueMustBeAPositiveWholeNumber"))
+			.max(256, msg("validation.evalConcurrencyMustBeAtMost256"))
+			.nullable()
+			.optional(),
 		use_anthropic_endpoints: z.boolean().optional(),
 		use_openai_endpoints: z.boolean().optional(),
 		// null clears a stored tier: the key update API keeps every field the payload omits.
