@@ -129,7 +129,10 @@ def triggered(rel):
 checked_files = ["app.json", "heroku.yml", "render.yaml", ".do/deploy.template.yaml", "deploy/config.postgres.json",
                  "deploy/koyeb/README.md", "deploy/templates.test.sh", "README.md", "docs/quickstart/gateway/setting-up.mdx",
                  "docs/deployment-guides/platforms/koyeb.mdx", "docs/deployment-guides/platforms/digitalocean.mdx",
-                 "docs/deployment-guides/platforms/heroku.mdx"]
+                 "docs/deployment-guides/platforms/heroku.mdx",
+                 "docs/deployment-guides/platforms/eks.mdx",
+                 "docs/deployment-guides/platforms/gke.mdx",
+                 "docs/deployment-guides/platforms/aks.mdx"]
 for rel in checked_files:
     if (root / rel).exists() and not triggered(rel):
         fail(f"{rel} is checked by this test but does not trigger .github/workflows/workflow-lint.yml; add it to pull_request.paths")
@@ -197,6 +200,46 @@ if do_guide.exists():
                 break
         if not dump_para or "stop" not in dump_para.lower():
             fail("digitalocean.mdx migration paragraph must tell readers to stop writes (or Bifrost) before pg_dump; a 'stop' mention elsewhere in the doc is not sufficient")
+
+# deploy/README.md must mention image_tag alongside image_repository for the AKS enterprise path.
+# Terraform appends image_tag (defaults to latest) to form the image reference; an enterprise
+# image imported under a different tag fails to pull when only image_repository is set.
+readme = (root / "deploy/README.md").read_text()
+aks_enterprise_start = readme.find("on AKS in an ACR attached with")
+if aks_enterprise_start != -1:
+    aks_ctx = readme[aks_enterprise_start : aks_enterprise_start + 400]
+    if "image_tag" not in aks_ctx:
+        fail("deploy/README.md enterprise AKS step must mention image_tag alongside image_repository; Terraform appends image_tag (defaults to latest) and an imported enterprise image tagged differently fails to pull")
+
+# eks.mdx must warn in the ClusterIP-switch context that the switch removes the LoadBalancer
+# Service and its NLB. If the user attached an ACM certificate directly to the Service's NLB,
+# switching to ClusterIP deletes that NLB and the HTTPS endpoint on it. The guide must distinguish
+# between (a) separate ALB/ingress carrying TLS (safe to switch) and (b) ACM on the Service's NLB
+# (keep LoadBalancer, remove the HTTP listener instead).
+eks_guide = root / "docs/deployment-guides/platforms/eks.mdx"
+if eks_guide.exists():
+    eks_text = eks_guide.read_text()
+    idx = eks_text.find('service_type = "ClusterIP"')
+    if idx == -1:
+        idx = eks_text.find("service_type = 'ClusterIP'")
+    if idx != -1:
+        # Span the whole paragraph: from the first NLB mention before the ClusterIP
+        # instruction to 200 chars after it, so we can check whether the guide
+        # distinguishes a separate ALB/ingress (safe to switch) from an ACM cert on
+        # the Service's own NLB (switch removes that NLB and its HTTPS endpoint).
+        section_start = eks_text.rfind("NLB", 0, idx)
+        ctx = eks_text[max(0, section_start if section_start != -1 else idx - 300) : idx + 200]
+        if "NLB" in ctx and "separate" not in ctx and "independently" not in ctx:
+            fail("eks.mdx ClusterIP switch instruction mentions NLB but does not clarify that the switch is safe only when a separate load balancer or ingress serves HTTPS; switching removes the Service's NLB and any ACM/HTTPS endpoint on it")
+
+# gke.mdx must document that cluster deletion_protection must be disabled before terraform destroy.
+# The google_container_cluster resource defaults deletion_protection to true, so destroy
+# fails without this step.
+gke_guide = root / "docs/deployment-guides/platforms/gke.mdx"
+if gke_guide.exists():
+    gke_text = gke_guide.read_text()
+    if "terraform destroy" in gke_text and "deletion_protection" not in gke_text:
+        fail("gke.mdx documents terraform destroy but does not mention deletion_protection; the google_container_cluster defaults to deletion_protection=true and destroy fails without disabling it first")
 
 sys.exit(1 if failed else 0)
 PY

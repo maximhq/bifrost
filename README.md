@@ -32,7 +32,7 @@ docker run -p 8080:8080 maximhq/bifrost
 
 Or deploy to the cloud in one click. Railway, Render, DigitalOcean, Koyeb and Heroku host the gateway and PostgreSQL for you; AWS, GCP and Azure open Cloud Shell and deploy ECS + RDS, Cloud Run + Cloud SQL or Container Instances + Flexible Server into your account with Terraform; Fly.io runs one line from your terminal (see [deploy/](deploy/README.md)):
 
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template/RAILWAY_TEMPLATE_CODE?utm_medium=integration&utm_source=button&utm_campaign=bifrost)
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template/blue-dark?utm_medium=integration&utm_source=button&utm_campaign=bifrost)
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/maximhq/bifrost)
 [![Deploy to DO](https://www.deploytodo.com/do-btn-blue.svg)](https://cloud.digitalocean.com/apps/new?repo=https://github.com/maximhq/bifrost/tree/main)
 [![Deploy to Koyeb](https://www.koyeb.com/static/images/deploy/button.svg)](https://app.koyeb.com/deploy?type=docker&image=docker.io%2Fmaximhq%2Fbifrost%3Alatest&name=bifrost&service_type=web&instance_type=small&region=fra&ports=8080%3Bhttp%3B%2F&env[APP_HOST]=0.0.0.0&env[BIFROST_CONFIG_B64]=ewogICIkc2NoZW1hIjogImh0dHBzOi8vd3d3LmdldGJpZnJvc3QuYWkvc2NoZW1hIiwKICAiZW5jcnlwdGlvbl9rZXkiOiAiZW52LkJJRlJPU1RfRU5DUllQVElPTl9LRVkiLAogICJzZXR1cF90b2tlbiI6ICJlbnYuQklGUk9TVF9TRVRVUF9UT0tFTiIsCiAgImNsaWVudCI6IHsKICAgICJlbmZvcmNlX2F1dGhfb25faW5mZXJlbmNlIjogdHJ1ZQogIH0sCiAgImNvbmZpZ19zdG9yZSI6IHsKICAgICJlbmFibGVkIjogdHJ1ZSwKICAgICJ0eXBlIjogInBvc3RncmVzIiwKICAgICJjb25maWciOiB7CiAgICAgICJob3N0IjogImVudi5QR19IT1NUIiwKICAgICAgInBvcnQiOiAiZW52LlBHX1BPUlQiLAogICAgICAidXNlciI6ICJlbnYuUEdfVVNFUiIsCiAgICAgICJwYXNzd29yZCI6ICJlbnYuUEdfUEFTU1dPUkQiLAogICAgICAiZGJfbmFtZSI6ICJlbnYuUEdfREFUQUJBU0UiLAogICAgICAic3NsX21vZGUiOiAiZW52LlBHX1NTTF9NT0RFIgogICAgfQogIH0sCiAgImxvZ3Nfc3RvcmUiOiB7CiAgICAiZW5hYmxlZCI6IHRydWUsCiAgICAidHlwZSI6ICJwb3N0Z3JlcyIsCiAgICAiY29uZmlnIjogewogICAgICAiaG9zdCI6ICJlbnYuUEdfSE9TVCIsCiAgICAgICJwb3J0IjogImVudi5QR19QT1JUIiwKICAgICAgInVzZXIiOiAiZW52LlBHX1VTRVIiLAogICAgICAicGFzc3dvcmQiOiAiZW52LlBHX1BBU1NXT1JEIiwKICAgICAgImRiX25hbWUiOiAiZW52LlBHX0RBVEFCQVNFIiwKICAgICAgInNzbF9tb2RlIjogImVudi5QR19TU0xfTU9ERSIKICAgIH0KICB9Cn0K&env[BIFROST_ENCRYPTION_KEY]=CHANGE_ME_LONG_RANDOM_STRING&env[BIFROST_SETUP_TOKEN]=CHANGE_ME_RANDOM_STRING&env[DATABASE_URL]=CHANGE_ME_postgres%3A%2F%2Fuser%3Apassword%40host%3A5432%2Fdb%3Fsslmode%3Drequire)
@@ -46,11 +46,11 @@ The AWS, GCP and Azure buttons open Cloud Shell; paste the matching line there t
 
 ```bash
 # AWS CloudShell: ECS Fargate + RDS + ALB
-git clone --depth 1 https://github.com/maximhq/bifrost && bifrost/deploy/aws/deploy.sh
+( git -C bifrost pull --ff-only || git clone --depth 1 https://github.com/maximhq/bifrost ) && bifrost/deploy/aws/deploy.sh
 # Google Cloud Shell: Cloud Run + Cloud SQL
-git clone --depth 1 https://github.com/maximhq/bifrost && bifrost/deploy/gcp/deploy.sh
+( git -C bifrost pull --ff-only || git clone --depth 1 https://github.com/maximhq/bifrost ) && bifrost/deploy/gcp/deploy.sh
 # Azure Cloud Shell: Container Instances + PostgreSQL Flexible Server
-git clone --depth 1 https://github.com/maximhq/bifrost && bifrost/deploy/azure/deploy.sh
+( git -C bifrost pull --ff-only || git clone --depth 1 https://github.com/maximhq/bifrost ) && bifrost/deploy/azure/deploy.sh
 ```
 
 After any cloud deployment, use its URL wherever the steps below say `http://localhost:8080`; the setup token each path prints is what the first admin account is created with (Render and Railway generate it as the `BIFROST_SETUP_TOKEN` environment variable, shown in the service's environment settings). The AWS and Azure endpoints are plain HTTP until you add TLS, so follow the guide's "Before you open the dashboard" step before creating the admin account or pasting provider keys. Cloud deployments require a virtual key on inference routes, so Step 3 becomes the request below. Put TLS in front before you enter any credential, as each guide describes, and use that HTTPS URL. Narrowing `allowed_cidr` (on AWS and the Kubernetes paths; it does not restrict the Azure Container Instances endpoint) limits who can connect but encrypts nothing, so it adds to TLS rather than replacing it.
