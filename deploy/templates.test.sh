@@ -166,6 +166,40 @@ else:
             text = path.read_text()
             if "app.koyeb.com/deploy" in text and url not in text:
                 fail(f"{rel} carries a Koyeb button URL that differs from the generator output; regenerate it")
+
+# Koyeb guide must warn that a healthy deployment does not prove BOTH secret placeholders
+# were replaced. A mere mention of "healthy deployment" would still pass if someone rewrote
+# the warning without naming the variables or the replacement step.
+koyeb_guide = root / "docs/deployment-guides/platforms/koyeb.mdx"
+if koyeb_guide.exists():
+    koyeb_text = koyeb_guide.read_text()
+    if "healthy deployment" not in koyeb_text:
+        fail("koyeb.mdx must warn that a healthy deployment does not prove the secret placeholders were replaced (matches the DigitalOcean guide warning)")
+    # The warning must name both variables and instruct replacement so readers know
+    # what to check even if the doc is restructured.
+    warn_block = koyeb_text[koyeb_text.find("healthy deployment"):]
+    if "BIFROST_ENCRYPTION_KEY" not in warn_block or "BIFROST_SETUP_TOKEN" not in warn_block:
+        fail("koyeb.mdx warning must name both BIFROST_ENCRYPTION_KEY and BIFROST_SETUP_TOKEN so readers know exactly which placeholders to check")
+    if "replace" not in warn_block.lower():
+        fail("koyeb.mdx warning must include a replacement instruction (e.g. 'replace' or 'replaced') so readers know to substitute the CHANGE_ME values")
+
+# DigitalOcean migration steps must mention stopping writes or Bifrost specifically
+# in the same sentence or clause as pg_dump, not merely elsewhere in the doc.
+# A bare search for "stop" anywhere would match unrelated phrases like
+# "The service stopped unexpectedly" and not catch a missing stop-before-dump step.
+do_guide = root / "docs/deployment-guides/platforms/digitalocean.mdx"
+if do_guide.exists():
+    do_text = do_guide.read_text()
+    if "pg_dump" in do_text:
+        # Find the paragraph/block that contains pg_dump and require "stop" in it.
+        dump_para = ""
+        for para in re.split(r"\n\n+", do_text):
+            if "pg_dump" in para:
+                dump_para = para
+                break
+        if not dump_para or "stop" not in dump_para.lower():
+            fail("digitalocean.mdx migration paragraph must tell readers to stop writes (or Bifrost) before pg_dump; a 'stop' mention elsewhere in the doc is not sufficient")
+
 sys.exit(1 if failed else 0)
 PY
 
