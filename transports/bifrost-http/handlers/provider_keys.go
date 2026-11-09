@@ -18,6 +18,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/utils/tokencache"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/evals"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
@@ -632,6 +633,8 @@ func decodeKeyUpdate(body []byte, oldRawKey schemas.Key) (schemas.Key, error) {
 		"oauth_key_config":          func() { updateKey.OAuthKeyConfig = oldRawKey.OAuthKeyConfig },
 		"enabled":                   func() { updateKey.Enabled = oldRawKey.Enabled },
 		"use_for_batch_api":         func() { updateKey.UseForBatchAPI = oldRawKey.UseForBatchAPI },
+		"use_for_evals":             func() { updateKey.UseForEvals = oldRawKey.UseForEvals },
+		"eval_concurrency":          func() { updateKey.EvalConcurrency = oldRawKey.EvalConcurrency },
 		"use_anthropic_endpoints":   func() { updateKey.UseAnthropicEndpoints = oldRawKey.UseAnthropicEndpoints },
 		"use_openai_endpoints":      func() { updateKey.UseOpenAIEndpoints = oldRawKey.UseOpenAIEndpoints },
 		"service_tier":              func() { updateKey.ServiceTier = oldRawKey.ServiceTier },
@@ -1013,6 +1016,15 @@ func validateProviderKeyServerURLs(key schemas.Key) error {
 	type serverURL struct {
 		name string
 		v    *schemas.SecretVar
+	}
+	// An eval concurrency that is set is at least 1. Zero or less used to be stored and
+	// then read as the default, so the key ran at a limit nobody had asked for.
+	if key.EvalConcurrency != nil && *key.EvalConcurrency < 1 {
+		return fmt.Errorf("eval_concurrency: must be at least 1; leave it unset to use the default")
+	}
+	// Each slot starts a queue worker on every instance.
+	if key.EvalConcurrency != nil && *key.EvalConcurrency > evals.MaxEvalKeyConcurrency {
+		return fmt.Errorf("eval_concurrency: must be at most %d", evals.MaxEvalKeyConcurrency)
 	}
 	var urls []serverURL
 	if c := key.OllamaKeyConfig; c != nil {
