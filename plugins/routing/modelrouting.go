@@ -109,6 +109,10 @@ func (p *RoutingPlugin) applyModelRouters(ctx *schemas.BifrostContext, req *sche
 	if !p.routerMatcher.HasRoutes() {
 		return ""
 	}
+	// An evaluation call stays on its eval key, provider and model: a router may not move it.
+	if pinLocked(ctx) {
+		return ""
+	}
 	arrivedProvider, arrivedModel, _ := req.GetRequestFields()
 	if arrivedModel == "" {
 		return ""

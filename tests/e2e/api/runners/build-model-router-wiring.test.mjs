@@ -42,12 +42,16 @@ test("every router id fits a router id's 255 characters with the longest run id 
   }
 });
 
-test("every router a scenario creates reads its own run-scoped header, so it never takes another scenario's requests", () => {
+// A router whose requests carry no x-mr-case header (an evaluator's judge calls) is scoped to one of the
+// scenario's run-scoped providers instead, which no other scenario or run sends to.
+test("every router a scenario creates reads its own run-scoped header or provider, so it never takes another scenario's requests", () => {
   for (const folder of scenarios) {
     for (const r of requestsOf(folder).filter((r) => r.method === "POST" && r.path === "api/routing/model-routers")) {
       const body = JSON.parse(r.body);
-      assert.ok(body.routing.cel_expression.startsWith(`headers["x-mr-case"] == "${folder.id}-{{run_id}}"`) || body.routing.cel_expression === "model ==",
-        `${folder.id}: router ${body.id} reads ${body.routing.cel_expression}`);
+      const cel = body.routing.cel_expression;
+      const ownProvider = new RegExp(`^provider == "mr-${folder.id}-[a-z0-9-]+-\\{\\{run_id\\}\\}" && `);
+      assert.ok(cel.startsWith(`headers["x-mr-case"] == "${folder.id}-{{run_id}}"`) || ownProvider.test(cel) || cel === "model ==",
+        `${folder.id}: router ${body.id} reads ${cel}`);
     }
   }
 });

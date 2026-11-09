@@ -55,6 +55,14 @@ const tierVector = (text) => {
 	return vector;
 };
 
+// upstream-judge answers as an evaluator's judge model does: a JSON verdict with a yes score and its reasoning,
+// so an AI evaluator run through the fixture scores ok.
+behaviours["upstream-judge"] = () => {
+	const response = completionResponse("upstream-judge");
+	const completion = JSON.parse(response.body);
+	completion.choices[0].message.content = JSON.stringify({ score: "Yes", reasoning: "fixture verdict" });
+	return { ...response, body: JSON.stringify(completion) };
+};
 // upstream-slow answers as upstream-ok does, after SLOW_MS.
 behaviours["upstream-slow"] = () => ({ ...behaviours["upstream-ok"](), delayMs: SLOW_MS });
 // upstream-usage-truncated answers a non-streamed request as upstream-ok does. A streamed one gets the role,

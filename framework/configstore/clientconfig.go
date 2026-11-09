@@ -943,6 +943,13 @@ func RedactedKey(key schemas.Key) schemas.Key {
 	} else {
 		redacted.UseForBatchAPI = new(false)
 	}
+	// Add back the eval flag and its concurrency
+	if key.UseForEvals != nil {
+		redacted.UseForEvals = key.UseForEvals
+	} else {
+		redacted.UseForEvals = new(false)
+	}
+	redacted.EvalConcurrency = key.EvalConcurrency
 	// Add back use anthropic endpoints
 	if key.UseAnthropicEndpoints != nil {
 		redacted.UseAnthropicEndpoints = key.UseAnthropicEndpoints
@@ -1743,6 +1750,19 @@ func generateKeyHash(key schemas.Key, aliases []byte) (string, error) {
 	}
 	if useForBatchAPI {
 		hash.Write([]byte("useForBatchAPI:true"))
+	}
+	// Hash UseForEvals and EvalConcurrency (nil = default). An explicit false is hashed, so
+	// a config.json that adds it reads as changed and the file's value wins, while an
+	// unchanged file keeps what the dashboard or API set since.
+	if key.UseForEvals != nil {
+		if *key.UseForEvals {
+			hash.Write([]byte("useForEvals:true"))
+		} else {
+			hash.Write([]byte("useForEvals:false"))
+		}
+	}
+	if key.EvalConcurrency != nil {
+		hash.Write([]byte("evalConcurrency:" + strconv.Itoa(*key.EvalConcurrency)))
 	}
 	// Hash UseAnthropicEndpoints (nil = default false for new keys)
 	useAnthropicEndpoints := false

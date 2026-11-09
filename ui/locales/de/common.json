@@ -435,6 +435,7 @@
 		"maxConnectionsMustBeAWholeNumber": "Die maximale Anzahl an Verbindungen muss eine ganze Zahl sein",
 		"maxConnectionsMustBeAtLeast1": "Die maximale Anzahl an Verbindungen muss mindestens 1 betragen",
 		"maxConnectionsMustBeAtMost10000": "Die maximale Anzahl an Verbindungen darf höchstens 10000 betragen",
+		"evalConcurrencyMustBeAtMost256": "Die Eval-Parallelität darf höchstens 256 betragen",
 		"http2PingIntervalMustBeAWholeNumberOf": "Das HTTP/2-Ping-Intervall muss eine ganze Zahl in Sekunden sein",
 		"http2PingIntervalMustBeAtLeast0Seconds": "Das HTTP/2-Ping-Intervall muss mindestens 0 Sekunden betragen",
 		"http2PingIntervalMustBeAtMost3600Seconds": "Das HTTP/2-Ping-Intervall darf höchstens 3600 Sekunden betragen, also 60 Minuten",

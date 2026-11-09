@@ -54,6 +54,15 @@ test("a model that is not a string is an unknown model and the fixture keeps ser
   assert.equal(ok.status, 200, "a valid request after the malformed ones");
 });
 
+// An evaluator's judge model answers a JSON verdict an AI evaluator can score.
+test("the judge model answers a JSON verdict with a score and its reasoning", async (t) => {
+  const post = await startFixture(t);
+  const res = await post({ model: "upstream-judge~tag", messages: [{ role: "user", content: "hi" }] });
+  assert.equal(res.status, 200);
+  const verdict = JSON.parse((await res.json()).choices[0].message.content);
+  assert.deepEqual(verdict, { score: "Yes", reasoning: "fixture verdict" });
+});
+
 test("filtered Live create checks accounting events and unchanged command permissions", async (t) => {
   const post = await startFixture(t);
   const top = ["session.started", "session.updated", "session.closed", "session.usage.updated", "session.delegation.created", "session.input_transcript.delta", "session.output_transcript.delta", "error"];
