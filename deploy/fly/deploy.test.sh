@@ -255,6 +255,58 @@ else
     || fail "secrets-order: error must mention secrets; got: $(cat "$WORK/log")"
 fi
 
+# 11. The Fly.io deployment guide must not say the setup token is "inert afterwards";
+#    it stays active until dashboard auth is enabled in Settings.
+grep -q 'inert' "$SCRIPT_DIR/../../docs/deployment-guides/fly.mdx" \
+  && fail "fly-docs-token: fly.mdx must not say the setup token is 'inert'; update to say it stays active until dashboard auth is enabled" || true
+
+# 12. The Enterprise script invocation example must include FLY_ORG so a team-org deploy
+#     doesn't silently fall back to the personal org and fail on a name-collision create.
+#     The fix is a single line containing both FLY_APP_NAME and FLY_ORG.
+grep 'FLY_APP_NAME' "$SCRIPT_DIR/../../docs/deployment-guides/fly.mdx" | grep -q 'FLY_ORG' \
+  || fail "fly-docs-org: the fly.mdx Enterprise example that sets FLY_APP_NAME must also set FLY_ORG=<org>"
+
+# 13. has_secret must recognise padded output: flyctl versions that add leading
+#     whitespace to column values ("  BIFROST_ENCRYPTION_KEY ..."). If it does
+#     not, a rerun treats the existing key as missing and stages a new one,
+#     overwriting the key that encrypts the existing database configuration.
+mkdir -p "$WORK/pad-bin"
+cat > "$WORK/pad-bin/fly" <<'PAD_STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "fly $*" >> "$STATE/pad-calls"
+case "$1 ${2:-}" in
+  "auth whoami") echo dev@example.com ;;
+  "apps list") echo '[{"Name": "acme-bifrost"},{"Name": "acme-bifrost-db"},{"Name": "-"}]' ;;
+  "secrets list")
+    echo "  NAME DIGEST CREATED"
+    echo "  DATABASE_URL          abcd   1m ago"
+    echo "  BIFROST_ENCRYPTION_KEY  abcd   1m ago"
+    echo "  BIFROST_SETUP_TOKEN   abcd   1m ago" ;;
+  "secrets import")
+    app=""; shift 2; while [ $# -gt 0 ]; do case "$1" in --app) app="$2"; shift 2 ;; --stage) shift ;; *) shift ;; esac; done
+    cat > "$STATE/pad-import-stdin" ;;
+  "secrets set") ;;
+  "machine list") echo '[{"state":"started"}]' ;;
+  "deploy "*|"deploy") ;;
+  *) echo "unexpected: fly $*" >&2; exit 1 ;;
+esac
+PAD_STUB
+chmod +x "$WORK/pad-bin/fly"
+: > "$WORK/state/pad-calls"
+if PATH="$WORK/pad-bin:$PATH" STATE="$WORK/state" FLY_APP_NAME=acme-bifrost FLY_ORG=acme \
+   bash "$WORK/repo/deploy/fly/deploy.sh" > "$WORK/log" 2>&1; then
+  grep -c '^fly secrets import' "$WORK/state/pad-calls" | grep -qxF '1' \
+    || fail "padded-secrets: expected exactly one 'secrets import' call (token only); encryption key must not be regenerated when it already exists in padded output"
+  # Verify what was imported: when the key already exists the import must not
+  # carry BIFROST_ENCRYPTION_KEY (that would silently replace the live key and
+  # make existing encrypted credentials unreadable).
+  grep -qF 'BIFROST_ENCRYPTION_KEY=' "$WORK/state/pad-import-stdin" \
+    && fail "padded-secrets: existing BIFROST_ENCRYPTION_KEY must not be re-imported; has_secret must recognise padded output" || true
+else
+  cat "$WORK/log" >&2; fail "padded-secrets: script must not fail when all secrets already exist in padded output"
+fi
+
 if [[ $FAILED -ne 0 ]]; then
   exit 1
 fi
