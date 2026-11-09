@@ -89,12 +89,12 @@ if [ -f terraform.tfvars ]; then
   if ! sed 's|/\*.*\*/||g; /\/\*/,/\*\//d; s|//.*||; s|#.*||' terraform.tfvars | grep > /dev/null '^[[:space:]]*region[[:space:]]*='; then
     # The existing stack has no explicit region: it deployed with the Terraform
     # variable default (eastus).  Write that same default so future applies are
-    # explicit without changing the effective region.  Never write $LOCATION
-    # here: a different AZURE_LOCATION would change the region and replace all
-    # regional resources (Flexible Server, container group, VNet) on the next
-    # apply.  To move a stack to a different region, edit the file manually.
-    printf '\nregion           = "eastus"\n' >> terraform.tfvars
-    echo "Added region = \"eastus\" to terraform.tfvars (preserving the existing stack's default region)."
+    # explicit without changing the effective region.  TF_VAR_region takes
+    # precedence when set (it was used at deploy time).  Sync LOCATION so the
+    # displayed settings match what Terraform will actually use on this run.
+    LOCATION="${TF_VAR_region:-eastus}"
+    printf '\nregion           = "%s"\n' "$LOCATION" >> terraform.tfvars
+    echo "Added region = \"$LOCATION\" to terraform.tfvars (preserving the existing stack's default region)."
   fi
 else
   # An existing tfstate without a tfvars means the stack was already deployed by
@@ -138,7 +138,46 @@ terraform init -input=false >/dev/null
 
 log "Creating the stack (the Flexible Server takes about 10 minutes)"
 if [ "${BIFROST_AUTO_APPROVE:-0}" = "1" ]; then
-  terraform apply -input=false -auto-approve
+  # Store the plan in a temp file outside the checkout to avoid committing sensitive
+  # plan data (all resolved variable values, including secrets) with git add -A.
+  TFPLAN=$(mktemp)
+  trap 'rm -f "$TFPLAN"' EXIT
+  terraform plan -input=false -out="$TFPLAN"
+  # AzureRM 4.30+ can plan a replacement when the Flexible Server's storage grew
+  # beyond the configured size. Auto-approving a replacement deletes the populated
+  # server. Inspect the saved plan and abort if that happens; require the operator
+  # to match the configured size to live capacity and re-plan.
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to inspect the Terraform plan. Install python3 and rerun, or run terraform apply manually."
+  INSPECT_ERR=$(mktemp)
+  if terraform show -json "$TFPLAN" | python3 -c "
+import json, sys
+try:
+    plan = json.load(sys.stdin)
+except json.JSONDecodeError as e:
+    print('plan inspection error: failed to parse terraform show output: ' + str(e), file=sys.stderr)
+    sys.exit(2)
+replacements = [
+    r['address'] for r in plan.get('resource_changes', [])
+    if r.get('type') == 'azurerm_postgresql_flexible_server'
+    and any(a in ('delete', 'replace') for a in r.get('change', {}).get('actions', []))
+]
+if replacements:
+    print('\\n'.join(replacements), file=sys.stderr)
+    sys.exit(1)
+" 2>"$INSPECT_ERR"; then
+    rm -f "$INSPECT_ERR"
+    terraform apply -input=false -auto-approve "$TFPLAN"
+  else
+    EXIT_CODE=$?
+    if [ "$EXIT_CODE" = "2" ]; then
+      INSPECT_MSG=$(cat "$INSPECT_ERR")
+      rm -f "$INSPECT_ERR"
+      die "BIFROST_AUTO_APPROVE blocked: could not inspect the Terraform plan. $INSPECT_MSG"
+    fi
+    rm -f "$INSPECT_ERR"
+    die "BIFROST_AUTO_APPROVE blocked: the plan would replace the Flexible Server (possibly because auto-growth increased its storage above the configured size).
+Check the current storage in the Azure portal, update database_storage_gb in terraform/examples/azure-aci-postgres/terraform.tfvars to match, then rerun."
+  fi
 else
   terraform apply
 fi
