@@ -307,6 +307,7 @@ else
   cat "$WORK/log" >&2; fail "padded-secrets: script must not fail when all secrets already exist in padded output"
 fi
 
+
 if [[ $FAILED -ne 0 ]]; then
   exit 1
 fi
