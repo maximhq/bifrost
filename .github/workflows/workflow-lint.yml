@@ -26,6 +26,11 @@ on:
       - "docs/deployment-guides/platforms/koyeb.mdx"
       - "docs/deployment-guides/platforms/digitalocean.mdx"
       - "docs/deployment-guides/platforms/heroku.mdx"
+      - "docs/deployment-guides/ecs.mdx"
+      - "docs/deployment-guides/platforms/cloud-run.mdx"
+      - "docs/deployment-guides/platforms/eks.mdx"
+      - "docs/deployment-guides/platforms/gke.mdx"
+      - "docs/deployment-guides/platforms/aks.mdx"
 
 permissions:
   contents: read
@@ -114,6 +119,9 @@ jobs:
 
       - name: Check the Heroku, DigitalOcean and Koyeb templates
         run: bash ./deploy/templates.test.sh
+
+      - name: Check the Cloud Shell checkout one-liners
+        run: bash ./deploy/checkout.test.sh
 
       - name: Check the EKS one-click deploy script
         run: bash ./deploy/eks/deploy.test.sh
