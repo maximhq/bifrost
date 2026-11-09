@@ -288,8 +288,15 @@ locals {
 resource "random_password" "database" {
   count = local.manage_database ? 1 : 0
 
-  length  = 32
-  special = false
+  length      = 32
+  special     = false
+  # Azure Flexible Server requires characters from at least 3 of 4 classes
+  # (uppercase, lowercase, digit, special). With special = false the pool has
+  # exactly 3 classes; pin one character from each so the constraint is met
+  # on every generation, not just with high probability.
+  min_upper   = 1
+  min_lower   = 1
+  min_numeric = 1
 }
 
 resource "random_password" "encryption_key" {

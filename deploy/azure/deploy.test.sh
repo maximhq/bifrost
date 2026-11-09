@@ -28,7 +28,13 @@ cat > "$WORK/bin/terraform" <<'STUB'
 echo "terraform $*" >> "$TF_CALLS"
 case "$1" in
   version) echo '{"terraform_version":"1.17.1"}' ;;
-  init|apply) ;;
+  init|plan|apply) ;;
+  show)
+    if [ "${TEST_DB_REPLACEMENT:-0}" = "1" ]; then
+      echo '{"resource_changes":[{"address":"azurerm_postgresql_flexible_server.bifrost[0]","type":"azurerm_postgresql_flexible_server","change":{"actions":["delete","create"]}}]}'
+    else
+      echo '{"resource_changes":[]}'
+    fi ;;
   output) case "${3:-}" in service_url) echo http://aci.example ;; setup_token) echo tok-789 ;; esac ;;
   *) echo "unexpected: terraform $*" >&2; exit 1 ;;
 esac
@@ -303,6 +309,158 @@ if run; then
     || fail "region-display: rerun without AZURE_LOCATION must show the saved region (westeurope), not the env default; got: $(grep 'Location' "$WORK/log" || echo none)"
 else
   cat "$WORK/log" >&2; fail "region-display: rerun exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+
+# 20. TF_VAR_region is preserved when the missing region is written to a kept tfvars.
+#     An older version of this script (or a manual terraform apply) may have deployed
+#     with TF_VAR_region set but no region line in terraform.tfvars. Writing "eastus"
+#     unconditionally would override TF_VAR_region (tfvars has higher precedence) and
+#     trigger ForceNew replacements on all regional resources. The script must write
+#     the effective region instead.
+printf 'name_prefix = "my-deploy"\nimage_repository = "maximhq/bifrost"\n' > "$EXAMPLE/terraform.tfvars"
+if run TF_VAR_region=westeurope; then
+  grep -q '^region[[:space:]]*=[[:space:]]*"westeurope"' "$EXAMPLE/terraform.tfvars" || \
+    fail "TF_VAR_region: when TF_VAR_region is set and region is absent from kept tfvars, the effective region (westeurope) must be written, not eastus; got: $(grep region "$EXAMPLE/terraform.tfvars" || echo none)"
+else
+  cat "$WORK/log" >&2; fail "TF_VAR_region: script exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+
+# 21. BIFROST_AUTO_APPROVE=1 must stop before applying when the plan would replace
+#     the Flexible Server (e.g. after AzureRM auto-growth increases storage above
+#     the configured size).  A non-replacement plan must still succeed.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if TEST_DB_REPLACEMENT=1 run; then
+  fail "auto-grow: script should exit non-zero when plan shows Flexible Server replacement"
+else
+  grep -qiE "replace|storage|auto.?grow|destroy" "$WORK/log" \
+    || fail "auto-grow: log must explain the Flexible Server would be replaced; got: $(cat "$WORK/log")"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+if run; then : ; else
+  cat "$WORK/log" >&2; fail "auto-grow: normal (no-replacement) plan must succeed"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+
+# 22. When a kept tfvars has no region and TF_VAR_region is set, the displayed
+#     Location must reflect what was written to tfvars, not the AZURE_LOCATION default.
+#     Scenario: a manual first deploy wrote no 'region =' line in tfvars; a rerun with
+#     TF_VAR_region=westeurope should display westeurope (not eastus).
+printf 'name_prefix = "my-deploy"\nimage_repository = "maximhq/bifrost"\n' > "$EXAMPLE/terraform.tfvars"
+if TF_VAR_region=westeurope run; then
+  grep -q 'Location:.*westeurope' "$WORK/log" \
+    || fail "location-var: when TF_VAR_region=westeurope fills a missing region, displayed Location must be westeurope, not eastus; got: $(grep 'Location' "$WORK/log" || echo none)"
+else
+  cat "$WORK/log" >&2; fail "location-var: script exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+
+# 23. The terraform plan file (tfplan) must not be left behind in the example dir
+#     after a successful auto-approve run: it is not gitignored and can expose
+#     sensitive plan values (e.g. registry_password) if committed.  An exit trap
+#     must clean it up unconditionally.
+cat > "$WORK/bin/terraform" <<'PLAN_FILE_STUB'
+#!/usr/bin/env bash
+echo "terraform $*" >> "$TF_CALLS"
+case "$1" in
+  version) echo '{"terraform_version":"1.17.1"}' ;;
+  init) ;;
+  plan)
+    # Simulate the binary plan file that terraform plan -out=<path> creates.
+    # Extract the -out= argument so the file lands wherever the script asked.
+    for arg in "$@"; do
+      case "$arg" in -out=*) touch "${arg#-out=}" ;; esac
+    done
+    ;;
+  apply) ;;
+  show) echo '{"resource_changes":[]}' ;;
+  output) case "${3:-}" in service_url) echo http://aci.example ;; setup_token) echo tok-789 ;; esac ;;
+  *) echo "unexpected: terraform $*" >&2; exit 1 ;;
+esac
+PLAN_FILE_STUB
+chmod +x "$WORK/bin/terraform"
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run; then
+  [ -f "$EXAMPLE/tfplan" ] \
+    && fail "tfplan-cleanup: tfplan must not exist in the example dir after a successful run (use a temp file + exit trap)"
+else
+  cat "$WORK/log" >&2; fail "tfplan-cleanup: script exited non-zero on a normal run"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+# Restore normal terraform stub
+cat > "$WORK/bin/terraform" <<'STUB'
+#!/usr/bin/env bash
+echo "terraform $*" >> "$TF_CALLS"
+case "$1" in
+  version) echo '{"terraform_version":"1.17.1"}' ;;
+  init|plan|apply) ;;
+  show)
+    if [ "${TEST_DB_REPLACEMENT:-0}" = "1" ]; then
+      echo '{"resource_changes":[{"address":"azurerm_postgresql_flexible_server.bifrost[0]","type":"azurerm_postgresql_flexible_server","change":{"actions":["delete","create"]}}]}'
+    else
+      echo '{"resource_changes":[]}'
+    fi ;;
+  output) case "${3:-}" in service_url) echo http://aci.example ;; setup_token) echo tok-789 ;; esac ;;
+  *) echo "unexpected: terraform $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/bin/terraform"
+
+# 24. When terraform show or Python fails (not a replacement, just an inspection error),
+#     the script must report the inspection failure and exit non-zero, NOT tell the
+#     operator to update storage_mb.  The 2>/dev/null redirect must not hide parse errors.
+cat > "$WORK/bin/terraform" <<'BAD_SHOW_STUB'
+#!/usr/bin/env bash
+echo "terraform $*" >> "$TF_CALLS"
+case "$1" in
+  version) echo '{"terraform_version":"1.17.1"}' ;;
+  init|plan|apply) ;;
+  show) echo 'not-valid-json' ;;
+  output) case "${3:-}" in service_url) echo http://aci.example ;; setup_token) echo tok-789 ;; esac ;;
+  *) echo "unexpected: terraform $*" >&2; exit 1 ;;
+esac
+BAD_SHOW_STUB
+chmod +x "$WORK/bin/terraform"
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run; then
+  fail "inspection-error: script must exit non-zero when terraform show output is not valid JSON"
+else
+  grep -qiE "storage.?mb|database_storage_gb|storage_gb|storage in|azure portal|auto.?grow" "$WORK/log" \
+    && fail "inspection-error: script must NOT show storage replacement instructions on a JSON parse failure; got: $(cat "$WORK/log")"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
+# Restore normal terraform stub
+cat > "$WORK/bin/terraform" <<'STUB'
+#!/usr/bin/env bash
+echo "terraform $*" >> "$TF_CALLS"
+case "$1" in
+  version) echo '{"terraform_version":"1.17.1"}' ;;
+  init|plan|apply) ;;
+  show)
+    if [ "${TEST_DB_REPLACEMENT:-0}" = "1" ]; then
+      echo '{"resource_changes":[{"address":"azurerm_postgresql_flexible_server.bifrost[0]","type":"azurerm_postgresql_flexible_server","change":{"actions":["delete","create"]}}]}'
+    else
+      echo '{"resource_changes":[]}'
+    fi ;;
+  output) case "${3:-}" in service_url) echo http://aci.example ;; setup_token) echo tok-789 ;; esac ;;
+  *) echo "unexpected: terraform $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/bin/terraform"
+
+# 25. When BIFROST_AUTO_APPROVE is blocked because the plan would replace the
+#     Flexible Server, the error message must tell the operator to update
+#     database_storage_gb (the actual variable in the example), not storage_mb
+#     (which is not a variable in the azure-aci-postgres example).
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if TEST_DB_REPLACEMENT=1 run; then
+  fail "storage-variable: script should exit non-zero when plan shows Flexible Server replacement"
+else
+  grep -q 'database_storage_gb' "$WORK/log" \
+    || fail "storage-variable: recovery message must mention database_storage_gb (the terraform variable), not storage_mb; got: $(cat "$WORK/log")"
+  grep -qF 'storage_mb' "$WORK/log" \
+    && fail "storage-variable: recovery message must not say storage_mb; it is not a variable in the azure-aci-postgres example; got: $(cat "$WORK/log")"
 fi
 rm -f "$EXAMPLE/terraform.tfvars"
 
