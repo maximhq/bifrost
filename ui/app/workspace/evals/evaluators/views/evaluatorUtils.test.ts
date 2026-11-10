@@ -13,7 +13,8 @@ import {
 	missingEvalKeyProviders,
 	numberInputChange,
 	scoreText,
-	testVariables,
+	sentVariables,
+	testBatch,
 	withGradingStyle,
 	withNumber,
 	pageOffset,
@@ -198,19 +199,41 @@ describe("pageOffset", () => {
 		expect(pageOffset(25.9)).toBe(25);
 	});
 });
-describe("testVariables", () => {
+
+describe("testBatch", () => {
+	const batch = { datasetId: "d1", total: 3 };
+
+	it("keeps the chosen batch while the evaluator reads a variable", () => {
+		expect(testBatch(batch, ["output"], [])).toBe(batch);
+		expect(testBatch(batch, [], ["expected_output"])).toBe(batch);
+	});
+
+	it("drops the batch once the evaluator reads no variable, since the dataset control is gone", () => {
+		expect(testBatch(batch, [], [])).toBeNull();
+	});
+
+	it("stays null when nothing is chosen", () => {
+		expect(testBatch(null, ["output"], [])).toBeNull();
+	});
+});
+describe("sentVariables", () => {
+	it("keeps a row's variables the evaluator does not declare, for templates in its config", () => {
+		const row = { expected_tool_calls: '[{"name":"weather","arguments":"{\\"city\\":\\"{{city}}\\"}"}]', tool_calls: "[]", city: "Paris" };
+		expect(sentVariables(row)).toEqual(row);
+	});
+
+	it("leaves out empty values", () => {
+		expect(sentVariables({ output: "yes", expected_output: "" })).toEqual({ output: "yes" });
+	});
+
 	it("sends a required variable left empty, so the evaluator runs on the empty value", () => {
-		expect(testVariables({}, ["output"], [])).toEqual({ output: "" });
-		expect(testVariables({ output: "" }, ["output"], [])).toEqual({ output: "" });
+		expect(sentVariables({}, ["output"])).toEqual({ output: "" });
+		expect(sentVariables({ output: "" }, ["output"])).toEqual({ output: "" });
 	});
 
 	it("leaves out an optional variable left empty, so the evaluator sees it as not given", () => {
-		expect(testVariables({ context: "" }, ["output"], ["context"])).toEqual({ output: "" });
-		expect(testVariables({ output: "a", context: "b" }, ["output"], ["context"])).toEqual({ output: "a", context: "b" });
-	});
-
-	it("sends nothing the evaluator does not read", () => {
-		expect(testVariables({ output: "a", stale: "x" }, ["output"], [])).toEqual({ output: "a" });
+		expect(sentVariables({ context: "" }, ["output"])).toEqual({ output: "" });
+		expect(sentVariables({ output: "a", context: "b" }, ["output"])).toEqual({ output: "a", context: "b" });
 	});
 });
 

@@ -1762,33 +1762,91 @@ func (h *HybridLogStore) FindByID(ctx context.Context, id string) (*Log, error) 
 	return log, nil
 }
 
+// FindByIDStrict is FindByID for callers that need the log's content, such as
+// adding it to an evaluation dataset. An offloaded log always had a payload (empty
+// ones are never uploaded), so a failed fetch or merge is returned, wrapped in
+// ErrPayloadUnreadable, instead of a metadata-only row that reads as a log without
+// content. A hidden log is returned without its content and with no error, as
+// FindByID returns it.
+func (h *HybridLogStore) FindByIDStrict(ctx context.Context, id string) (*Log, error) {
+	log, err := h.inner.FindByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.hydrateLogErr(ctx, log); err != nil {
+		return nil, fmt.Errorf("%w: log %s: %w", ErrPayloadUnreadable, id, err)
+	}
+	if err := CheckContentDecodes(log); err != nil {
+		return nil, err
+	}
+	return log, nil
+}
+
+// CheckContentDecodes returns ErrPayloadUnreadable when a content field of the log is
+// stored but does not decode: the conversation (input_history, responses_input_history),
+// the reply (output_message, responses_output) and the tool calls. DeserializeFields
+// leaves such a field empty without an error, which a reader of the content would take
+// for a log without it. Absent fields and a hidden log are not errors.
+func CheckContentDecodes(log *Log) error {
+	if log == nil || log.ContentHidden {
+		return nil
+	}
+	fields := []struct {
+		name, raw string
+		into      any
+	}{
+		{"input_history", log.InputHistory, &[]schemas.ChatMessage{}},
+		{"responses_input_history", log.ResponsesInputHistory, &[]schemas.ResponsesMessage{}},
+		{"output_message", log.OutputMessage, &schemas.ChatMessage{}},
+		{"responses_output", log.ResponsesOutput, &[]schemas.ResponsesMessage{}},
+		{"tool_calls", log.ToolCalls, &[]schemas.ChatAssistantMessageToolCall{}},
+	}
+	for _, field := range fields {
+		if field.raw == "" {
+			continue
+		}
+		if err := sonic.Unmarshal([]byte(field.raw), field.into); err != nil {
+			return fmt.Errorf("%w: log %s: %s does not decode: %w", ErrPayloadUnreadable, log.ID, field.name, err)
+		}
+	}
+	return nil
+}
+
 // hydrateLog fetches the offloaded payload from object storage and merges it
-// back into the Log struct. It is a no-op when HasObject is false.
+// back into the Log struct. It is a no-op when HasObject is false. A failure is
+// logged and the row is left as the database holds it (graceful degradation for
+// the serving paths).
 //
 // When requestedFields is non-empty, only the payload fields present in that
 // projection are kept after merge — unrequested payload fields are cleared to
 // honour projection semantics and avoid pulling large blobs unnecessarily.
 func (h *HybridLogStore) hydrateLog(ctx context.Context, log *Log, requestedFields ...string) {
+	if err := h.hydrateLogErr(ctx, log, requestedFields...); err != nil {
+		h.logger.Warn("objectstore: %v", err)
+	}
+}
+
+// hydrateLogErr is hydrateLog returning the fetch or merge error instead of
+// logging it. On error the log keeps its database fields.
+func (h *HybridLogStore) hydrateLogErr(ctx context.Context, log *Log, requestedFields ...string) error {
 	// ContentHidden is the read-side enforcement for hidden logs: the payload
 	// stays in object storage and is never fetched back into the serving path.
 	if log == nil || !log.HasObject || log.ContentHidden {
-		return
+		return nil
 	}
 	store := h.storeFor(log.ObjectStoreID)
 	if store == nil {
-		h.logger.Warn("%v", unknownStoreError(log.ObjectStoreID, log.ID))
-		return
+		return unknownStoreError(log.ObjectStoreID, log.ID)
 	}
 	data, _, err := store.getPayload(ctx, store.logKey(log.Timestamp, log.ID))
 	if err != nil {
-		h.logger.Warn("objectstore: failed to fetch payload for log %s: %v", log.ID, err)
-		return // Graceful degradation
+		return fmt.Errorf("failed to fetch payload for log %s: %w", log.ID, err)
 	}
 	if mergeErr := MergePayloadFromJSON(log, data); mergeErr != nil {
-		h.logger.Warn("objectstore: failed to merge payload for log %s: %v", log.ID, mergeErr)
-		return
+		return fmt.Errorf("failed to merge payload for log %s: %w", log.ID, mergeErr)
 	}
 	pruneUnrequestedPayloadFields(log, requestedFields)
+	return nil
 }
 
 // hydrateMCPToolLog fetches the offloaded payload from object storage and

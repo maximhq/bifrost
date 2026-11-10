@@ -391483,6 +391483,166 @@
           }
         }
       ]
+    },
+    {
+      "name": "451. Datasets API: create, append a row, read it back, delete (evals datasets)",
+      "description": "The dataset management API (/api/evals/datasets) had no harness case. These cases need no provider spend and no log store: a dataset is created with one input column, a row is appended by column name, read back from the draft, and the dataset is deleted, after which it is not found.",
+      "item": [
+        {
+          "name": "openai evals datasets: POST /api/evals/datasets creates a dataset with an input column",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// createEvalDataset answers 200 with the dataset, its columns and no rows; the ID is kept for the cases below.",
+                  "pm.test('evals datasets: the dataset is created', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var dataset = pm.response.json().dataset;",
+                  "  pm.expect(dataset, 'dataset: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(dataset.id, 'id: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "  pm.expect(dataset.row_count, 'row_count: ' + pm.response.text()).to.equal(0);",
+                  "  pm.expect(dataset.columns.map(function (c) { return c.name; }), 'columns: ' + pm.response.text()).to.eql(['input']);",
+                  "  pm.collectionVariables.set('evalsDatasetId', dataset.id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/evals/datasets",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness dataset {{$guid}}\",\"columns\":[{\"name\":\"input\",\"type\":\"input\"}]}"
+            }
+          }
+        },
+        {
+          "name": "openai evals datasets: POST /api/evals/datasets/{id}/rows appends a row by column name",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// addEvalDatasetRows answers 200 with the rows it wrote, each cell keyed by column ID, and the count.",
+                  "pm.test('evals datasets: the row is appended', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.count, 'count: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(body.rows, 'rows: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  var cells = body.rows[0].cells || {};",
+                  "  pm.expect(Object.keys(cells).map(function (k) { return cells[k]; }), 'cells: ' + pm.response.text()).to.include('what is the capital of France?');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsDatasetId}}/rows",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"rows\":[{\"input\":\"what is the capital of France?\"}]}"
+            }
+          }
+        },
+        {
+          "name": "openai evals datasets: GET /api/evals/datasets/{id}/rows reads the row back",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// listEvalDatasetRows reads the draft: one row, total 1, no next page.",
+                  "pm.test('evals datasets: the row reads back', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.total, 'total: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(body.rows, 'rows: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(JSON.stringify(body.rows[0].cells), 'cells: ' + pm.response.text()).to.include('what is the capital of France?');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsDatasetId}}/rows"
+          }
+        },
+        {
+          "name": "openai evals datasets: DELETE /api/evals/datasets/{id} deletes the dataset",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// deleteEvalDataset answers 200 deleted true; a read afterwards is not found.",
+                  "pm.test('evals datasets: the dataset is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().deleted, 'deleted: ' + pm.response.text()).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsDatasetId}}"
+          }
+        },
+        {
+          "name": "[EXPECT-404] openai evals datasets: GET /api/evals/datasets/{id} after the delete is not found",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// getEvalDataset answers 404 for a deleted dataset.",
+                  "pm.test('evals datasets: a deleted dataset is not found', function () {",
+                  "  pm.expect(pm.response.code, 'expected 404: ' + pm.response.text()).to.equal(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsDatasetId}}"
+          }
+        }
+      ]
     }
   ]
 }
