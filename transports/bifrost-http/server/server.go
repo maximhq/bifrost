@@ -3313,6 +3313,9 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	if evalsHandler := s.setupEvals(s.Ctx); evalsHandler != nil {
 		evalsHandler.RegisterRoutes(s.Router, configRoutes...)
 	}
+	if datasetsHandler := s.setupEvalDatasets(); datasetsHandler != nil {
+		datasetsHandler.RegisterRoutes(s.Router, configRoutes...)
+	}
 	if h, ok := CreateHandler(handlers.NewFeatureFlagsHandler(s.Config.FeatureFlags, s.Config.ConfigStore)); ok {
 		h.RegisterRoutes(s.Router, configRoutes...)
 	}
