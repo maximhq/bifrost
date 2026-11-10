@@ -230,6 +230,17 @@ func TestBifrostJudge_UsesParametersEncodedOnce(t *testing.T) {
 	assert.Equal(t, first.Params.Temperature, plain.Params.Temperature)
 }
 
+// A judge sends the parameters ChatParameters does not declare as ExtraParams, whether
+// they were encoded once or are encoded by the call.
+func TestBifrostJudge_KeepsUnknownParameters(t *testing.T) {
+	params := map[string]any{"temperature": 0.25, "min_p": 0.05}
+	for _, encoded := range [][]byte{encodeJudgeParams(params), nil} {
+		req, err := buildJudgeChatRequest(JudgeRequest{Provider: "openai", Model: "gpt-4o", User: "u", Params: params, ParamsJSON: encoded})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"min_p": 0.05}, req.Params.ExtraParams)
+	}
+}
+
 // Judge parameters encode with sorted keys at every depth, so the same evaluator sends
 // the same bytes on every call and provider prompt caches stay warm.
 func TestEncodeJudgeParamsSortsKeys(t *testing.T) {

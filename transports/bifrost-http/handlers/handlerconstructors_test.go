@@ -159,6 +159,7 @@ func TestHandlerConstructorsRefuseMissingDependencies(t *testing.T) {
 		{"ws realtime", "config", constructorErr(NewWSRealtimeHandler(client, nil, pool))},
 		{"ws realtime", "pool", constructorErr(NewWSRealtimeHandler(client, config, nil))},
 		{"ws realtime", "config.WebSocketConfig", constructorErr(NewWSRealtimeHandler(client, config, pool))},
+		{"eval runs", "service", constructorErr(NewEvalsRunsHandler(nil))},
 		{"webhook", "manager", constructorErr(NewWebhookHandler(nil, config, nil))},
 		{"webhook", "store", constructorErr(NewWebhookHandler(struct{ WebhookEndpointManager }{}, nil, nil))},
 		{"webrtc realtime", "client", constructorErr(NewWebRTCRealtimeHandler(nil, config))},
