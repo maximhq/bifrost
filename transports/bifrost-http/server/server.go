@@ -3310,8 +3310,12 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	if h, ok := CreateHandler(handlers.NewPromptsHandler(s.Config.ConfigStore, managers)); ok {
 		h.RegisterRoutes(s.Router, configRoutes...)
 	}
-	if evalsHandler := s.setupEvals(s.Ctx); evalsHandler != nil {
+	evalsHandler, evalRunsHandler := s.setupEvals(s.Ctx)
+	if evalsHandler != nil {
 		evalsHandler.RegisterRoutes(s.Router, configRoutes...)
+	}
+	if evalRunsHandler != nil {
+		evalRunsHandler.RegisterRoutes(s.Router, configRoutes...)
 	}
 	if datasetsHandler := s.setupEvalDatasets(); datasetsHandler != nil {
 		datasetsHandler.RegisterRoutes(s.Router, configRoutes...)
