@@ -379584,6 +379584,705 @@
       ]
     },
     {
+      "name": "451. Datasets API: create, append a row, read it back, delete (evals datasets)",
+      "description": "The dataset management API (/api/evals/datasets) had no harness case. These cases need no provider spend and no log store: a dataset is created with one input column, a row is appended by column name, read back from the draft, and the dataset is deleted, after which it is not found.",
+      "item": [
+        {
+          "name": "openai evals datasets: POST /api/evals/datasets creates a dataset with an input column",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// createEvalDataset answers 200 with the dataset, its columns and no rows; the ID is kept for the cases below.",
+                  "// It is stored before any assertion, so the delete case removes a dataset even when a later check fails.",
+                  "var created = null; try { created = pm.response.json().dataset; } catch (e) { created = null; }",
+                  "if (created && typeof created.id === 'string' && created.id) { pm.collectionVariables.set('evalsDatasetId', created.id); }",
+                  "pm.test('evals datasets: the dataset is created', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var dataset = pm.response.json().dataset;",
+                  "  pm.expect(dataset, 'dataset: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(dataset.id, 'id: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "  pm.expect(dataset.row_count, 'row_count: ' + pm.response.text()).to.equal(0);",
+                  "  pm.expect(dataset.columns.map(function (c) { return c.name; }), 'columns: ' + pm.response.text()).to.eql(['input']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/evals/datasets",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness dataset {{$guid}}\",\"columns\":[{\"name\":\"input\",\"type\":\"input\"}]}"
+            }
+          }
+        },
+        {
+          "name": "openai evals datasets: POST /api/evals/datasets/{id}/rows appends a row by column name",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// addEvalDatasetRows answers 200 with the rows it wrote, each cell keyed by column ID, and the count.",
+                  "pm.test('evals datasets: the row is appended', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.count, 'count: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(body.rows, 'rows: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  var cells = body.rows[0].cells || {};",
+                  "  pm.expect(Object.keys(cells).map(function (k) { return cells[k]; }), 'cells: ' + pm.response.text()).to.include('what is the capital of France?');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsDatasetId}}/rows",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"rows\":[{\"input\":\"what is the capital of France?\"}]}"
+            }
+          }
+        },
+        {
+          "name": "openai evals datasets: GET /api/evals/datasets/{id}/rows reads the row back",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// listEvalDatasetRows reads the draft: one row, total 1, no next page.",
+                  "pm.test('evals datasets: the row reads back', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.total, 'total: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(body.rows, 'rows: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(JSON.stringify(body.rows[0].cells), 'cells: ' + pm.response.text()).to.include('what is the capital of France?');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsDatasetId}}/rows"
+          }
+        },
+        {
+          "name": "openai evals datasets: DELETE /api/evals/datasets/{id} deletes the dataset",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// deleteEvalDataset answers 200 deleted true; a read afterwards is not found.",
+                  "pm.test('evals datasets: the dataset is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().deleted, 'deleted: ' + pm.response.text()).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsDatasetId}}"
+          }
+        },
+        {
+          "name": "[EXPECT-404] openai evals datasets: GET /api/evals/datasets/{id} after the delete is not found",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// getEvalDataset answers 404 for a deleted dataset.",
+                  "pm.test('evals datasets: a deleted dataset is not found', function () {",
+                  "  pm.expect(pm.response.code, 'expected 404: ' + pm.response.text()).to.equal(404);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsDatasetId}}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "454. Tool Call Accuracy built-in: install from the catalog, score a matching and a wrong call, delete (evals tool call accuracy)",
+      "description": "The tool_call_accuracy built-in is installed from the evaluator catalog and run through the evaluator execute API, with no provider spend: a tool call that matches the expected one scores 1 and passes, the same call with another argument scores 0 and fails, and the evaluator is deleted.",
+      "item": [
+        {
+          "name": "openai evals tool call accuracy: POST /api/evals/catalog/tool_call_accuracy/install installs the built-in",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// installBuiltin answers 200 with the evaluator; its ID is kept for the cases below before any assertion,",
+                  "// so the delete case removes it even when a later check fails.",
+                  "var installed = null; try { installed = pm.response.json().evaluator; } catch (e) { installed = null; }",
+                  "if (installed && typeof installed.id === 'string' && installed.id) { pm.collectionVariables.set('toolCallAccuracyEvaluatorId', installed.id); }",
+                  "pm.test('tool call accuracy: the built-in is installed', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var evaluator = pm.response.json().evaluator;",
+                  "  pm.expect(evaluator, 'evaluator: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(evaluator.id, 'id: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "  pm.expect(evaluator.builtin_key, 'builtin_key: ' + pm.response.text()).to.equal('tool_call_accuracy');",
+                  "  pm.expect(evaluator.type, 'type: ' + pm.response.text()).to.equal('statistical');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/evals/catalog/tool_call_accuracy/install",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness tool call accuracy {{$guid}}\"}"
+            }
+          }
+        },
+        {
+          "name": "openai evals tool call accuracy: POST /api/evals/evaluators/{id}/execute scores the expected call 1",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// executeEvaluator answers 200 with the finished execution; a statistical built-in needs no key and no model.",
+                  "pm.test('tool call accuracy: the run scores 1', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var execution = pm.response.json().execution || {};",
+                  "  pm.expect(execution.status, 'status: ' + pm.response.text()).to.equal('completed');",
+                  "  pm.expect(execution.result && execution.result.score && execution.result.score.number, 'score: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(execution.result.pass, 'pass: ' + pm.response.text()).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/evals/evaluators/{{toolCallAccuracyEvaluatorId}}/execute",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"variables\":{\"expected_tool_calls\":\"[{\\\"name\\\":\\\"get_weather\\\",\\\"arguments\\\":{\\\"city\\\":\\\"Paris\\\"}}]\",\"tool_calls\":\"[{\\\"name\\\":\\\"get_weather\\\",\\\"arguments\\\":{\\\"city\\\":\\\"Paris\\\"}}]\"}}"
+            }
+          }
+        },
+        {
+          "name": "openai evals tool call accuracy: POST /api/evals/evaluators/{id}/execute scores a call with another argument 0",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// executeEvaluator answers 200 with the finished execution; a statistical built-in needs no key and no model.",
+                  "pm.test('tool call accuracy: the run scores 0', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var execution = pm.response.json().execution || {};",
+                  "  pm.expect(execution.status, 'status: ' + pm.response.text()).to.equal('completed');",
+                  "  pm.expect(execution.result && execution.result.score && execution.result.score.number, 'score: ' + pm.response.text()).to.equal(0);",
+                  "  pm.expect(execution.result.pass, 'pass: ' + pm.response.text()).to.equal(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/evals/evaluators/{{toolCallAccuracyEvaluatorId}}/execute",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"variables\":{\"expected_tool_calls\":\"[{\\\"name\\\":\\\"get_weather\\\",\\\"arguments\\\":{\\\"city\\\":\\\"Paris\\\"}}]\",\"tool_calls\":\"[{\\\"name\\\":\\\"get_weather\\\",\\\"arguments\\\":{\\\"city\\\":\\\"Rome\\\"}}]\"}}"
+            }
+          }
+        },
+        {
+          "name": "openai evals tool call accuracy: DELETE /api/evals/evaluators/{id} deletes the evaluator",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// deleteEvaluator answers 200 once the evaluator is gone.",
+                  "pm.test('tool call accuracy: the evaluator is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/evaluators/{{toolCallAccuracyEvaluatorId}}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "455. Datasets CSV import and export, and rows from logs and sessions (evals datasets curation) [SERIAL]",
+      "description": "The dataset CSV import and export routes and the two curation routes (rows from logs, rows from sessions) had no harness case. A dataset with an input and an expected_output column is created; a two-line CSV is imported and the dataset is exported as CSV with the imported cell in it. One gpt-4o-mini request is sent under a fresh session and waited for in the log listing; its log is then added as a row, its session is added as a row, and an unknown session is skipped with its reason. The draft then holds three rows. The seeded log and the dataset are deleted at the end.",
+      "item": [
+        {
+          "name": "openai evals datasets curation: POST /api/evals/datasets creates a dataset with input and expected_output columns",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Stored before any assertion, so the delete at the end removes the dataset even when a later check fails.",
+                  "var created = null; try { created = pm.response.json().dataset; } catch (e) { created = null; }",
+                  "if (created && typeof created.id === 'string' && created.id) { pm.collectionVariables.set('evalsCurateDatasetId', created.id); }",
+                  "pm.test('evals datasets curation: the dataset is created', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().dataset.columns.map(function (c) { return c.name; }), 'columns: ' + pm.response.text()).to.eql(['input', 'expected_output']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/evals/datasets",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness curation {{$guid}}\",\"columns\":[{\"name\":\"input\",\"type\":\"input\"},{\"name\":\"expected_output\",\"type\":\"expected_output\"}]}"
+            }
+          }
+        },
+        {
+          "name": "openai evals datasets curation: POST /api/evals/datasets/{id}/import adds the CSV's row by header",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// importEvalDatasetCSV reads the body as CSV; has_header maps the fields to columns by name.",
+                  "pm.test('evals datasets curation: the CSV row is imported', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().rows_added, 'rows_added: ' + pm.response.text()).to.equal(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "text/csv"
+              }
+            ],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsCurateDatasetId}}/import?has_header=true",
+            "body": {
+              "mode": "raw",
+              "raw": "input,expected_output\nhello from csv,hi back\n"
+            }
+          }
+        },
+        {
+          "name": "openai evals datasets curation: GET /api/evals/datasets/{id}/export?format=csv carries the header and the imported cells",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('evals datasets curation: the CSV export holds the imported row', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var lines = pm.response.text().replace(/^\\uFEFF/, '').split(/\\r?\\n/);",
+                  "  pm.expect(lines[0], 'header: ' + pm.response.text()).to.equal('input,expected_output');",
+                  "  pm.expect(pm.response.text(), 'body: ' + pm.response.text()).to.include('hello from csv,hi back');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsCurateDatasetId}}/export?format=csv"
+          }
+        },
+        {
+          "name": "openai gpt-4o-mini evals datasets curation seed: one request in a fresh session",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A fresh session per run, so the wait below never sees an earlier run's row.",
+                  "pm.collectionVariables.set('evalsCurateSession', 'harness-evals-curate-' + pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('evalsCurateLogId', pm.response.headers.get('x-bifrost-request-id') || '');",
+                  "pm.test('evals datasets curation seed: request succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('evals datasets curation seed: request id returned', function () {",
+                  "  pm.expect(pm.collectionVariables.get('evalsCurateLogId'), 'no x-bifrost-request-id header').to.be.a('string').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-session-id",
+                "value": "{{evalsCurateSession}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"model\": \"openai/gpt-4o-mini\", \"messages\": [{\"role\": \"user\", \"content\": \"Reply with OK.\"}], \"max_tokens\": 5}"
+            }
+          }
+        },
+        {
+          "name": "openai evals datasets curation: wait for the seeded log row",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('evals datasets curation wait: list responds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { pm.collectionVariables.unset('evalsCurateTries'); return; }",
+                  "var logs = (pm.response.json().logs || []);",
+                  "var tries = Number(pm.collectionVariables.get('evalsCurateTries') || 0);",
+                  "if (logs.length < 1 && tries < 10) {",
+                  "  // The row is written by the async log writer (1s batches).",
+                  "  pm.collectionVariables.set('evalsCurateTries', tries + 1);",
+                  "  setTimeout(function () {}, 1500);",
+                  "  postman.setNextRequest(pm.info.requestName);",
+                  "  return;",
+                  "}",
+                  "pm.collectionVariables.unset('evalsCurateTries');",
+                  "pm.test('evals datasets curation wait: the seeded row is logged', function () {",
+                  "  pm.expect(logs.map(function (l) { return l.id; }), 'rows: ' + pm.response.text()).to.include(pm.collectionVariables.get('evalsCurateLogId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/logs?session_id={{evalsCurateSession}}&limit=10"
+          }
+        },
+        {
+          "name": "openai evals datasets curation: POST /api/evals/datasets/{id}/rows/from-logs adds the seeded log as a row",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('evals datasets curation: the log is added as one row', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.rows_added, 'rows_added: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(body.skipped, 'skipped: ' + pm.response.text()).to.eql([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsCurateDatasetId}}/rows/from-logs",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"log_ids\":[\"{{evalsCurateLogId}}\"]}"
+            }
+          }
+        },
+        {
+          "name": "openai evals datasets curation: POST /api/evals/datasets/{id}/rows/from-sessions adds the seeded session as a row",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('evals datasets curation: the session is added as one row', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.rows_added, 'rows_added: ' + pm.response.text()).to.equal(1);",
+                  "  pm.expect(body.skipped, 'skipped: ' + pm.response.text()).to.eql([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsCurateDatasetId}}/rows/from-sessions",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"session_ids\":[\"{{evalsCurateSession}}\"]}"
+            }
+          }
+        },
+        {
+          "name": "openai evals datasets curation: POST /api/evals/datasets/{id}/rows/from-sessions skips an unknown session with its reason",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('evals datasets curation: an unknown session is skipped, not added', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.rows_added, 'rows_added: ' + pm.response.text()).to.equal(0);",
+                  "  pm.expect(body.skipped, 'skipped: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(body.skipped[0].reason, 'reason: ' + pm.response.text()).to.equal('the session has no requests');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsCurateDatasetId}}/rows/from-sessions",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"session_ids\":[\"harness-evals-curate-missing-{{$guid}}\"]}"
+            }
+          }
+        },
+        {
+          "name": "openai evals datasets curation: GET /api/evals/datasets/{id}/rows holds the imported, log and session rows",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('evals datasets curation: the draft holds three rows', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().total, 'total: ' + pm.response.text()).to.equal(3);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsCurateDatasetId}}/rows"
+          }
+        },
+        {
+          "name": "openai evals datasets curation cleanup: delete the seeded log",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('evals datasets curation cleanup: log delete succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.collectionVariables.unset('evalsCurateLogId');",
+                  "pm.collectionVariables.unset('evalsCurateSession');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/logs",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"ids\":[\"{{evalsCurateLogId}}\"]}"
+            }
+          }
+        },
+        {
+          "name": "openai evals datasets curation cleanup: DELETE /api/evals/datasets/{id} deletes the dataset",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('evals datasets curation cleanup: dataset delete succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.collectionVariables.unset('evalsCurateDatasetId');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/evals/datasets/{{evalsCurateDatasetId}}"
+          }
+        }
+      ]
+    },
+    {
       "name": "453. CoreWeave Forge provider (coreweave_forge provider)",
       "description": "CoreWeave Forge is reached through its OpenAI-compatible serverless inference API for chat completions (sync, streaming, tools, structured outputs, vision, reasoning), text completions (sync and streaming), Responses (through chat completions), and list models. Keys support optional non-secret coreweave_forge_key_config.project routing metadata, and flat-shaped upstream errors surface their provider message. These cases pin chat completions, streaming, text completions, reasoning, flat upstream 404 error messaging, and provider key project config round-tripping.",
       "item": [
