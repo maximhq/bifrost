@@ -69,13 +69,49 @@ type SpanPart struct {
 	ReceivedAt time.Time `json:"-"`
 	ID         string    `json:"-"`
 
-	// contentAttributes names the keys of Attributes that hold content, removed when content is hidden.
-	contentAttributes []string
+	contentAttributes []string // keys of Attributes that hold content, removed when content is hidden
+	eventsKey         string   // key of Attributes the span events are stored under; empty means "events"
+	linksKey          string   // key of Attributes the span links are stored under; empty means no links
+	linkContentKeys   []string // keys of a link's attributes that hold content, as for the span's own
+}
+
+// eventsAttribute is the key of Attributes the span events are stored under.
+func (p *SpanPart) eventsAttribute() string {
+	if p.eventsKey != "" {
+		return p.eventsKey
+	}
+	return "events"
+}
+
+// mapLinkAttributes replaces the attributes of every stored span link in attributes with what
+// rewrite returns for them. The links are copied, so the maps the part was built from are not
+// changed.
+func (p *SpanPart) mapLinkAttributes(attributes map[string]any, rewrite func(map[string]any) map[string]any) {
+	if p.linksKey == "" || len(p.linkContentKeys) == 0 {
+		return
+	}
+	links, ok := attributes[p.linksKey].([]any)
+	if !ok {
+		return
+	}
+	rewritten := make([]any, len(links))
+	for i, link := range links {
+		if fields, isMap := link.(map[string]any); isMap {
+			if linkAttributes, hasAttributes := fields["attributes"].(map[string]any); hasAttributes {
+				copied := maps.Clone(fields)
+				copied["attributes"] = rewrite(linkAttributes)
+				link = copied
+			}
+		}
+		rewritten[i] = link
+	}
+	attributes[p.linksKey] = rewritten
 }
 
 // hideContent removes everything that carries content: the input, output and expected value, the
-// content attributes the mapping kept unused, and the attributes of span events, which carry the
-// messages of older GenAI instrumentation. Event names and times are kept.
+// content attributes the mapping kept unused, the attributes of span events, which carry the
+// messages of older GenAI instrumentation, and the content keys of link attributes. Event names and
+// times are kept.
 func (p *SpanPart) hideContent() {
 	p.Input, p.Output, p.Expected = nil, nil, nil
 	if len(p.Attributes) == 0 {
@@ -87,7 +123,16 @@ func (p *SpanPart) hideContent() {
 			attributes[key] = value
 		}
 	}
-	if events, ok := attributes["events"].([]any); ok {
+	p.mapLinkAttributes(attributes, func(linkAttributes map[string]any) map[string]any {
+		kept := make(map[string]any, len(linkAttributes))
+		for key, value := range linkAttributes {
+			if !slices.Contains(p.linkContentKeys, key) {
+				kept[key] = value
+			}
+		}
+		return kept
+	})
+	if events, ok := attributes[p.eventsAttribute()].([]any); ok {
 		kept := make([]any, len(events))
 		for i, event := range events {
 			if fields, isMap := event.(map[string]any); isMap {
@@ -96,7 +141,7 @@ func (p *SpanPart) hideContent() {
 				kept[i] = event
 			}
 		}
-		attributes["events"] = kept
+		attributes[p.eventsAttribute()] = kept
 	}
 	p.Attributes = attributes
 	p.contentAttributes = nil
@@ -120,7 +165,17 @@ func (p *SpanPart) MaskContent(mask func(any) any) {
 		}
 		attributes[key] = value
 	}
-	if events, ok := attributes["events"].([]any); ok {
+	p.mapLinkAttributes(attributes, func(linkAttributes map[string]any) map[string]any {
+		masked := make(map[string]any, len(linkAttributes))
+		for key, value := range linkAttributes {
+			if slices.Contains(p.linkContentKeys, key) {
+				value = mask(value)
+			}
+			masked[key] = value
+		}
+		return masked
+	})
+	if events, ok := attributes[p.eventsAttribute()].([]any); ok {
 		masked := make([]any, len(events))
 		for i, event := range events {
 			if fields, isMap := event.(map[string]any); isMap && fields["attributes"] != nil {
@@ -130,7 +185,7 @@ func (p *SpanPart) MaskContent(mask func(any) any) {
 			}
 			masked[i] = event
 		}
-		attributes["events"] = masked
+		attributes[p.eventsAttribute()] = masked
 	}
 	p.Attributes = attributes
 }
