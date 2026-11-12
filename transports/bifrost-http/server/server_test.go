@@ -45,6 +45,7 @@ import (
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/mcpdiscovery"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/traceingest"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/framework/warp"
 	"github.com/prometheus/client_golang/prometheus"
@@ -4628,6 +4629,28 @@ func TestAFailedBuildKeepsThePreviousRuntime(t *testing.T) {
 
 			require.NoError(t, c.repair())
 			require.Equal(t, "second", c.serving(), "the next reload builds the change")
+		})
+	}
+}
+
+// TestCloseTraceIngestStopsTheServiceOnEveryFailurePath pins that a failed boot or serve stops the
+// trace ingest workers: the helper every failure path calls closes the service and drops it, and a
+// second call is harmless.
+func TestCloseTraceIngestStopsTheServiceOnEveryFailurePath(t *testing.T) {
+	cases := map[string]func(*BifrostHTTPServer){
+		"failed serve": func(s *BifrostHTTPServer) { s.cleanupAfterServeError() },
+		"failed boot":  func(s *BifrostHTTPServer) { s.closeTraceIngest() },
+		"closed twice": func(s *BifrostHTTPServer) { s.closeTraceIngest(); s.closeTraceIngest() },
+	}
+	for name, fail := range cases {
+		t.Run(name, func(t *testing.T) {
+			service := traceingest.NewService(nil, nil, traceingest.Config{RollupInterval: time.Hour}, nil)
+			s := &BifrostHTTPServer{TraceIngest: service}
+			fail(s)
+			assert.Nil(t, s.TraceIngest)
+			err := service.Ingest(context.Background(), &traceingest.Principal{AllProjects: true}, &configstoreTables.TableTraceProject{ID: "p"}, "otel",
+				[]*traceingest.SpanPart{{TraceID: "t", SpanID: "s"}})
+			assert.ErrorIs(t, err, traceingest.ErrClosed, "the workers are stopped")
 		})
 	}
 }

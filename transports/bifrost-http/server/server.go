@@ -40,6 +40,7 @@ import (
 	"github.com/maximhq/bifrost/framework/rssfeed"
 	"github.com/maximhq/bifrost/framework/sidekiq"
 	"github.com/maximhq/bifrost/framework/temptoken"
+	"github.com/maximhq/bifrost/framework/traceingest"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/framework/warp"
@@ -236,8 +237,11 @@ type BifrostHTTPServer struct {
 
 	WebhookDispatcher *webhooks.Dispatcher
 
-	wsPool                 *bfws.Pool
-	agentGatewayCloseOnce  sync.Once
+	wsPool                *bfws.Pool
+	agentGatewayCloseOnce sync.Once
+	// TraceIngest receives traces pushed by observability SDKs. Nil without a logs store and a config store.
+	TraceIngest            *traceingest.Service
+	TraceIngestHandler     *handlers.TraceIngestHandler
 	endpointSweeperCancel  context.CancelFunc
 	endpointSweeperMu      sync.Mutex // serializes sweeper restarts from concurrent plugin reloads
 	agentGatewayGRPCServer *handlers.AgentGatewayGRPCServer
@@ -3064,6 +3068,39 @@ func (s *BifrostHTTPServer) AgentsConfig() *schemas.AgentsConfig {
 	return config
 }
 
+// RegisterTraceIngestRoutes starts the trace ingest service and mounts the /tracing routes. It is a
+// no-op without a logs store and a config store: there is nowhere to keep traces or tracing keys.
+func (s *BifrostHTTPServer) RegisterTraceIngestRoutes(middlewares ...schemas.BifrostHTTPMiddleware) {
+	if s.Config.LogsStore == nil || s.Config.ConfigStore == nil {
+		return
+	}
+	if s.Config.LiveStore == nil || s.Config.LiveStore.Singletons.ClientSettings.Get() == nil {
+		logger.Error("trace ingest not started: %v", livestore.ErrNoClientSettings)
+		return
+	}
+	s.TraceIngest = traceingest.NewService(s.Config.LogsStore, s.Config.ConfigStore, traceingest.Config{Live: s.Config.LiveStore}, logger)
+	h, ok := CreateHandler(handlers.NewTraceIngestHandler(s.TraceIngest, s.Config, logger))
+	if !ok {
+		// No route reaches the service, so its workers are stopped.
+		s.TraceIngest.Close()
+		s.TraceIngest = nil
+		return
+	}
+	s.TraceIngestHandler = h
+	h.RegisterRoutes(s.Router, middlewares...)
+}
+
+// closeTraceIngest stops the trace ingest service when one runs, after the batches it queued are
+// written, and drops it. Every path that abandons a started server calls it, so the committer and
+// rollup workers do not outlive a boot or serve that failed.
+func (s *BifrostHTTPServer) closeTraceIngest() {
+	if s.TraceIngest == nil {
+		return
+	}
+	s.TraceIngest.Close()
+	s.TraceIngest = nil
+}
+
 // RegisterAgentGatewayRoutes builds the Agent Gateway handler over managers, which reach the agent
 // runtime the client built, registers all of its routes and starts the shared gRPC binding. Its management routes take
 // the /api chain and its protocol and push routes the inference chain, so it runs once both chains
@@ -4176,6 +4213,9 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	}
 	s.setSettlementTracer()
 
+	// Tracing ingest sits outside the LLM pipeline: SDKs authenticate with a tracing key, which the
+	// handler checks itself, so neither dashboard auth nor virtual-key auth applies to these routes.
+	s.RegisterTraceIngestRoutes(commonMiddlewares...)
 	// Registering inference routes
 	// The pre-auth plugin phase runs immediately before the auth middlewares so a plugin can
 	// supply or translate the credentials they read (see schemas.HTTPTransportPreAuthHook).
@@ -4204,6 +4244,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		err = s.RegisterAgentGatewayRoutes(s, apiChain, inferenceMiddlewares)
 	}
 	if err != nil {
+		s.closeTraceIngest()
 		s.CloseAgentGateway()
 		if s.WSTicketStore != nil {
 			s.WSTicketStore.Stop()
@@ -4236,6 +4277,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// Register UI handler
 	s.RegisterUIRoutes()
 	if err := lib.CheckBasePathCollision(s.BasePath, s.Router.List(), s.UIContent); err != nil {
+		s.closeTraceIngest()
 		return err
 	}
 
@@ -4368,6 +4410,7 @@ func (s *BifrostHTTPServer) Start() error {
 	serverAddr := net.JoinHostPort(s.Host, s.Port)
 	ln, err := net.Listen("tcp", serverAddr)
 	if err != nil {
+		s.closeTraceIngest()
 		return fmt.Errorf("failed to create listener on %s: %v", serverAddr, err)
 	}
 	go func() {
@@ -4430,6 +4473,10 @@ func (s *BifrostHTTPServer) Start() error {
 			s.shutdownEvals()
 			logger.Info("closing agent gateway...")
 			s.CloseAgentGateway()
+			if s.TraceIngest != nil {
+				// Queued trace batches are written before the stores close.
+				s.TraceIngest.Close()
+			}
 			logger.Info("shutting down bifrost client...")
 			s.Client.Shutdown()
 			logger.Info("bifrost client shutdown completed")
@@ -4504,7 +4551,7 @@ func (s *BifrostHTTPServer) Start() error {
 // cleanupAfterServeError releases what Start had set up when Serve itself
 // fails: open realtime sessions, the websocket pool, and the skills serving
 // cache, whose exported bare repositories live in temp directories that only
-// Close removes. The graceful-shutdown path above does the same as part of
+// Close removes, and the trace ingest workers. The graceful-shutdown path above does the same as part of
 // its full teardown.
 func (s *BifrostHTTPServer) cleanupAfterServeError() {
 	if s.IntegrationHandler != nil {
@@ -4525,6 +4572,7 @@ func (s *BifrostHTTPServer) cleanupAfterServeError() {
 	if s.skillsServingHandler != nil {
 		s.skillsServingHandler.Close()
 	}
+	s.closeTraceIngest()
 	s.stopClientGateways()
 }
 

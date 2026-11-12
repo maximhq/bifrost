@@ -3,8 +3,10 @@ package configstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"gorm.io/gorm"
 )
@@ -192,6 +194,31 @@ func (s *RDBConfigStore) UpdateTracingKey(ctx context.Context, key *tables.Table
 // TouchTracingKey records that a key was just used.
 func (s *RDBConfigStore) TouchTracingKey(ctx context.Context, id string, at time.Time) error {
 	return s.DB().WithContext(ctx).Model(&tables.TableTracingKey{}).Where("id = ?", id).UpdateColumn("last_used_at", at).Error
+}
+
+// GrantTracingKeyProject adds a project to a tracing key's projects, ErrNotFound when the key does
+// not exist. The key is read and written in one transaction that holds its row (Postgres) or the
+// write lock (SQLite opens every transaction with it), so grants for one key run one after the
+// other and each is kept. A key that already holds the project is left as it is.
+func (s *RDBConfigStore) GrantTracingKeyProject(ctx context.Context, keyID, projectID string) error {
+	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var key tables.TableTracingKey
+		if err := dbForUpdate(tx).First(&key, "id = ?", keyID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if key.AllowsProject(projectID) {
+			return nil
+		}
+		data, err := schemas.MarshalSorted(append(key.ProjectIDs, projectID))
+		if err != nil {
+			return fmt.Errorf("failed to serialize tracing key projects: %w", err)
+		}
+		return tx.Model(&tables.TableTracingKey{}).Where("id = ?", keyID).
+			UpdateColumns(map[string]any{"project_ids_json": string(data), "updated_at": time.Now().UTC()}).Error
+	})
 }
 
 // DeleteTracingKey removes a tracing key, ErrNotFound when it does not exist.

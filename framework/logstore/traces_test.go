@@ -1284,6 +1284,36 @@ func TestExpiredRowCountsOnlyCommittedDeletes(t *testing.T) {
 	}
 }
 
+// TestTraceUploadBytesLiveOnTheRowWithoutAnObjectStore pins upload bytes on a SQL store: saved on
+// the row, read back whole.
+func TestTraceUploadBytesLiveOnTheRowWithoutAnObjectStore(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	assert.True(t, store.TraceUploadsAvailable())
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceLangfuse, ContentType: "image/png"}))
+	require.NoError(t, store.SaveTraceUploadBytes(ctx, "u1", []byte("png")))
+	upload, data, err := store.ReadTraceUploadBytes(ctx, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("png"), data)
+	assert.Equal(t, TraceUploadStatusDone, upload.Status)
+	assert.ErrorIs(t, store.SaveTraceUploadBytes(ctx, "missing", []byte("x")), ErrNotFound)
+}
+
+// TestTraceUploadTakesOneFile pins the single-use upload on the SQL stores: a second completion is
+// refused and leaves the first file's bytes, and an unknown upload is not found.
+func TestTraceUploadTakesOneFile(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceBraintrust}))
+	require.NoError(t, store.SaveTraceUploadBytes(ctx, "u1", []byte("first")))
+	assert.ErrorIs(t, store.SaveTraceUploadBytes(ctx, "u1", []byte("second file")), ErrTraceUploadClosed)
+	upload, data, err := store.ReadTraceUploadBytes(ctx, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("first"), data)
+	assert.Equal(t, int64(5), upload.SizeBytes)
+	assert.ErrorIs(t, store.SaveTraceUploadBytes(ctx, "missing", []byte("x")), ErrNotFound)
+}
+
 const evalQALogStoreDB = "evalsqa_logstore"
 
 // trySetupEvalQAPostgresLogDB opens a fresh schema in the dedicated evalsqa_logstore Postgres database.
