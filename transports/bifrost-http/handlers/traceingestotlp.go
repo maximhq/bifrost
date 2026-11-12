@@ -360,6 +360,13 @@ func decodeOTLP(body []byte, isJSON bool) ([]otlpResource, int, error) {
 	if err := proto.Unmarshal(body, &request); err != nil {
 		return nil, 0, err
 	}
+	resources, rejected := otlpResourcesOf(&request)
+	return resources, rejected, nil
+}
+
+// otlpResourcesOf converts a decoded OTLP export into Bifrost's span shape. The count is the spans
+// left out for lacking a trace or span id.
+func otlpResourcesOf(request *collectortrace.ExportTraceServiceRequest) ([]otlpResource, int) {
 	rejected := 0
 	resources := make([]otlpResource, 0, len(request.ResourceSpans))
 	for _, resourceSpans := range request.ResourceSpans {
@@ -392,7 +399,7 @@ func decodeOTLP(body []byte, isJSON bool) ([]otlpResource, int, error) {
 		}
 		resources = append(resources, resource)
 	}
-	return resources, rejected, nil
+	return resources, rejected
 }
 
 func otlpTime(unixNano uint64) time.Time {
