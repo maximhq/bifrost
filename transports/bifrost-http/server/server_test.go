@@ -4256,3 +4256,26 @@ func TestStopTraceIngestStopsTheServiceAndDropsIt(t *testing.T) {
 	assert.Nil(t, s.TraceIngestHandler)
 	assert.NotPanics(t, s.stopTraceIngest)
 }
+
+// The trace gRPC port is a port number distinct from the HTTP port: the optional listener never
+// takes the port the HTTP server is about to bind.
+func TestTraceGRPCPortMustDifferFromTheHTTPPort(t *testing.T) {
+	for _, tc := range []struct {
+		raw, httpPort string
+		port          int
+	}{
+		{"4317", "8080", 4317},
+		{" 4317 ", "8080", 4317},
+		{"8080", "8080", 0},
+		{"08080", "8080", 0},
+		{"0", "8080", 0},
+		{"70000", "8080", 0},
+		{"grpc", "8080", 0},
+	} {
+		port, reason := traceGRPCListenPort(tc.raw, tc.httpPort)
+		assert.Equal(t, tc.port, port, tc.raw)
+		if tc.port == 0 {
+			assert.NotEmpty(t, reason, tc.raw)
+		}
+	}
+}
