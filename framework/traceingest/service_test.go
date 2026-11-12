@@ -721,6 +721,13 @@ func TestRetentionAndRateLimit(t *testing.T) {
 	require.NoError(t, err)
 	assert.WithinDuration(t, time.Now().UTC().AddDate(0, 0, 7), *spans[0].ExpiresAt, time.Minute)
 
+	require.NoError(t, short.service.AddScores(ctx, short.key, short.project, []*logstore.TraceScore{{TraceID: "never-sent", Name: "quality", Value: new(1.0)}}))
+	scores, err := short.store.ListTraceScores(ctx, "p1", "never-sent")
+	require.NoError(t, err)
+	require.Len(t, scores, 1)
+	require.NotNil(t, scores[0].ExpiresAt, "a score expires with its project even when its trace never arrives")
+	assert.WithinDuration(t, time.Now().UTC().AddDate(0, 0, 7), *scores[0].ExpiresAt, time.Minute)
+
 	oneDay := newTestEnv(t, Config{Live: retentionLive(t, 90)})
 	oneDay.project.RetentionDays = new(1)
 	require.NoError(t, oneDay.service.Ingest(ctx, oneDay.key, oneDay.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t1", SpanID: "a", StartTime: at(0)}}))
@@ -1538,4 +1545,40 @@ func TestBarrierContextCancellationDuringSaturatedClose(t *testing.T) {
 	require.NoError(t, <-ingested)
 	require.NoError(t, <-blocked, "a sender admitted before Close still lands")
 	<-closed
+}
+
+// A span hook's edits to the parsed fields reach the stored row: a hook that empties metadata,
+// tags or attributes leaves those columns empty, not holding the values the fold serialized.
+func TestSpanHookThatClearsFieldsClearsTheirColumns(t *testing.T) {
+	env := newTestEnv(t, Config{})
+	env.service.AddSpanHook(func(_ context.Context, span *logstore.TraceSpan) {
+		span.MetadataParsed, span.TagsParsed, span.AttributesParsed = nil, nil, nil
+	})
+	require.NoError(t, env.service.Ingest(context.Background(), env.key, env.project, logstore.TraceSourceOTel, []*SpanPart{{
+		TraceID: "t1", SpanID: "s", Kind: logstore.TraceSpanKindTask, StartTime: at(0),
+		Metadata: map[string]any{"secret": "v"}, Tags: []string{"prod"}, Attributes: map[string]any{"k": "v"},
+	}}))
+	span := env.span(t, "t1", "s")
+	assert.Empty(t, span.MetadataParsed)
+	assert.Empty(t, span.TagsParsed)
+	assert.Empty(t, span.AttributesParsed)
+}
+
+// A comment stored on its own expires with its project, as a score does: it takes the project's
+// retention, else the global one, and keeps an expiry it was given.
+func TestAddCommentsTakeTheProjectsRetention(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, Config{Live: retentionLive(t, 90)})
+	require.NoError(t, env.service.AddComments(ctx, env.key, env.project, []*logstore.TraceComment{{TraceID: "never-sent", Text: "global"}}))
+	env.project.RetentionDays = new(7)
+	given := time.Now().UTC().AddDate(0, 0, 2).Truncate(time.Second)
+	require.NoError(t, env.service.AddComments(ctx, env.key, env.project, []*logstore.TraceComment{{TraceID: "never-sent", Text: "own"}, {TraceID: "never-sent", Text: "given", ExpiresAt: &given}}))
+	comments, err := env.store.ListTraceComments(ctx, "p1", "never-sent")
+	require.NoError(t, err)
+	require.Len(t, comments, 3)
+	want := map[string]time.Time{"global": time.Now().UTC().AddDate(0, 0, 90), "own": time.Now().UTC().AddDate(0, 0, 7), "given": given}
+	for _, comment := range comments {
+		require.NotNil(t, comment.ExpiresAt, comment.Text)
+		assert.WithinDuration(t, want[comment.Text], *comment.ExpiresAt, time.Minute, comment.Text)
+	}
 }

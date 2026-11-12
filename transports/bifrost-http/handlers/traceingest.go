@@ -2,16 +2,21 @@ package handlers
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/traceingest"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -26,6 +31,8 @@ const (
 	traceUploadWindow = 15 * time.Minute
 	// traceUploadMaxBytes caps one uploaded file.
 	traceUploadMaxBytes = 25 << 20
+	// traceDownloadWindow is how long a signed download URL handed to an SDK stays usable.
+	traceDownloadWindow = time.Hour
 )
 
 // TraceIngestAuthenticator resolves the credential on an ingest request. The default checks
@@ -42,6 +49,10 @@ type TraceIngestHandler struct {
 	config        *lib.Config
 	logger        schemas.Logger
 	authenticator TraceIngestAuthenticator
+	// downloadKey signs the download URLs handed to SDKs. It is set once, on first use, after the
+	// encryption key is loaded.
+	downloadKey     []byte
+	downloadKeyOnce sync.Once
 }
 
 // NewTraceIngestHandler builds the handler over the shared ingest service, which every route needs.
@@ -63,6 +74,7 @@ func (h *TraceIngestHandler) RegisterRoutes(rt *router.Router, middlewares ...sc
 	upload := lib.ChainMiddlewares(h.receiveUpload, middlewares...)
 	rt.PUT(tracingPrefix+"/uploads/{id}", upload)
 	rt.POST(tracingPrefix+"/uploads/{id}", upload)
+	rt.GET(tracingPrefix+"/uploads/{id}", lib.ChainMiddlewares(h.downloadUpload, middlewares...))
 	for _, register := range traceIngestAdapters {
 		register(h, rt, middlewares...)
 	}
@@ -217,6 +229,10 @@ func (h *TraceIngestHandler) receiveUpload(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusRequestEntityTooLarge, "upload is larger than the 25 MB limit")
 		return
 	}
+	if !uploadMatchesID(id, body) {
+		SendError(ctx, fasthttp.StatusBadRequest, "the bytes do not match the SHA-256 hash the upload was created for")
+		return
+	}
 	// The stored copy must outlive the request buffer, which fasthttp reuses.
 	if err := store.SaveTraceUploadBytes(storeCtx, id, append([]byte(nil), body...)); err != nil {
 		// Another request completed the upload first, or it expired meanwhile.
@@ -228,4 +244,92 @@ func (h *TraceIngestHandler) receiveUpload(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	SendJSON(ctx, map[string]any{"id": id, "status": logstore.TraceUploadStatusDone})
+}
+
+// uploadMatchesID checks the bytes of an upload whose id is derived from its content. A Langfuse
+// media id ("lf" + the base64 SHA-256 without +, / and =, cut short, then "-" + the project) can be
+// computed by anyone who knows the file, so the bytes must hash to it. Other ids are random tokens.
+func uploadMatchesID(id string, body []byte) bool {
+	hashed, ok := strings.CutPrefix(id, "lf")
+	if !ok {
+		return true
+	}
+	prefix, _, _ := strings.Cut(hashed, "-")
+	sum := sha256.Sum256(body)
+	encoded := strings.NewReplacer("+", "", "/", "", "=", "").Replace(base64.StdEncoding.EncodeToString(sum[:]))
+	return prefix != "" && strings.HasPrefix(encoded, prefix)
+}
+
+// downloadSigningKey is the key download URLs are signed with. It is derived from the encryption
+// key, so every gateway sharing that key accepts the URLs any of them hands out. Without an
+// encryption key it is random for this process, and a URL is accepted only by the gateway that
+// issued it.
+func (h *TraceIngestHandler) downloadSigningKey() []byte {
+	h.downloadKeyOnce.Do(func() {
+		if key := encrypt.Key(); len(key) > 0 {
+			sum := sha256.Sum256(append([]byte("bifrost-trace-upload-download:"), key...))
+			h.downloadKey = sum[:]
+			return
+		}
+		h.downloadKey = make([]byte, 32)
+		if _, err := rand.Read(h.downloadKey); err != nil {
+			// crypto/rand does not fail on supported platforms; a zero key would sign URLs anyone
+			// could forge, so refuse every URL instead.
+			h.downloadKey = nil
+		}
+	})
+	return h.downloadKey
+}
+
+// signDownload is the signature of a download URL for the upload id that expires at the given
+// Unix second. It is empty when no signing key is available.
+func (h *TraceIngestHandler) signDownload(id string, expires int64) string {
+	key := h.downloadSigningKey()
+	if len(key) == 0 {
+		return ""
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(id))
+	mac.Write([]byte{0})
+	mac.Write([]byte(strconv.FormatInt(expires, 10)))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// downloadURL is a short-lived signed URL an SDK fetches an upload's bytes from with no auth
+// header, as it would a presigned object-store URL, and when that URL expires.
+func (h *TraceIngestHandler) downloadURL(ctx *fasthttp.RequestCtx, id string) (string, time.Time) {
+	expiresAt := time.Now().UTC().Add(traceDownloadWindow).Truncate(time.Second)
+	expires := expiresAt.Unix()
+	query := "?exp=" + strconv.FormatInt(expires, 10) + "&sig=" + h.signDownload(id, expires)
+	return h.publicBaseURL(ctx) + tracingPrefix + "/uploads/" + id + query, expiresAt
+}
+
+// downloadUpload serves an upload's bytes to a URL from downloadURL. The signature is the
+// credential, so the route takes no auth header; a URL past its expiry or with another signature
+// is refused.
+func (h *TraceIngestHandler) downloadUpload(ctx *fasthttp.RequestCtx) {
+	id, _ := ctx.UserValue("id").(string)
+	args := ctx.QueryArgs()
+	expires, err := strconv.ParseInt(string(args.Peek("exp")), 10, 64)
+	want := h.signDownload(id, expires)
+	if err != nil || want == "" || time.Now().Unix() > expires || !hmac.Equal([]byte(want), args.Peek("sig")) {
+		SendError(ctx, fasthttp.StatusForbidden, "the download URL is invalid or has expired")
+		return
+	}
+	storeCtx, cancel := ingestContext()
+	defer cancel()
+	upload, data, err := h.runtime.Store().ReadTraceUploadBytes(storeCtx, id)
+	if err != nil {
+		if errors.Is(err, logstore.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusNotFound, "upload not found")
+			return
+		}
+		h.fail(ctx, err)
+		return
+	}
+	if upload.Status != logstore.TraceUploadStatusDone {
+		SendError(ctx, fasthttp.StatusNotFound, "upload has no content yet")
+		return
+	}
+	writeTraceUpload(ctx, upload, data)
 }

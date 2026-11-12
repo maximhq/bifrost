@@ -420,6 +420,46 @@ func TestRecomputeTraceRollupListsTraceBeforeItsRoot(t *testing.T) {
 	assert.Equal(t, created.UTC(), trace.CreatedAt.UTC(), "the first time the trace was seen is kept")
 }
 
+// TestRecomputeTraceRollupCompletesALangfuseTraceFromItsObservations pins the Langfuse trace
+// container: trace-create stores a root span with the trace's own id and no end time, so the trace
+// ends when every observation under it has ended. An ordinary root with no end time stays open.
+func TestRecomputeTraceRollupCompletesALangfuseTraceFromItsObservations(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	start := time.Now().UTC().Truncate(time.Millisecond)
+	end := start.Add(1100 * time.Millisecond)
+	container := &TraceSpan{ProjectID: "p1", TraceID: "tr-1", SpanID: "tr-1", Name: "chat-app", Kind: TraceSpanKindTask, Source: TraceSourceLangfuse, StartTime: start}
+
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{container,
+		{ProjectID: "p1", TraceID: "tr-1", SpanID: "gen-1", ParentSpanIDsParsed: []string{"tr-1"}, Kind: TraceSpanKindLLM, Source: TraceSourceLangfuse, StartTime: start.Add(100 * time.Millisecond)},
+	}))
+	trace, err := store.RecomputeTraceRollup(ctx, "p1", "tr-1")
+	require.NoError(t, err)
+	assert.True(t, trace.InProgress, "an observation is still running")
+	assert.Nil(t, trace.EndTime)
+
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "tr-1", SpanID: "gen-1", ParentSpanIDsParsed: []string{"tr-1"}, Kind: TraceSpanKindLLM, Source: TraceSourceLangfuse, StartTime: start.Add(100 * time.Millisecond), EndTime: &end},
+	}))
+	trace, err = store.RecomputeTraceRollup(ctx, "p1", "tr-1")
+	require.NoError(t, err)
+	assert.False(t, trace.InProgress, "every observation has ended")
+	require.NotNil(t, trace.EndTime)
+	assert.True(t, end.Equal(*trace.EndTime))
+	require.NotNil(t, trace.DurationMs)
+	assert.InDelta(t, 1100, *trace.DurationMs, 1)
+	assert.Equal(t, "tr-1", trace.RootSpanID)
+
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "t2", SpanID: "root", Kind: TraceSpanKindAgent, Source: TraceSourceOTel, StartTime: start},
+		{ProjectID: "p1", TraceID: "t2", SpanID: "child", ParentSpanIDsParsed: []string{"root"}, Kind: TraceSpanKindLLM, Source: TraceSourceOTel, StartTime: start, EndTime: &end},
+	}))
+	trace, err = store.RecomputeTraceRollup(ctx, "p1", "t2")
+	require.NoError(t, err)
+	assert.True(t, trace.InProgress, "a root span that has not ended keeps its trace open")
+	assert.Nil(t, trace.EndTime)
+}
+
 // TestMarkTracesDirtyAndListDirty pins the recompute queue: a fold, link or score marks its trace,
 // and the delayed pass finds exactly the marked traces.
 func TestMarkTracesDirtyAndListDirty(t *testing.T) {
@@ -1573,6 +1613,68 @@ func TestClearingALinkIgnoresAnExpiryMarkSentWithIt(t *testing.T) {
 	assert.False(t, found[0].LinkedLogExpired, "the expiry mark of a cleared link is not set")
 }
 
+// A score sent again under another trace moves to that trace, and the trace it left is queued for
+// a rollup, so its stored score aggregate does not keep counting it.
+func TestUpsertTraceScoresQueuesTheTraceAScoreLeaves(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "s", ProjectID: "p1", TraceID: "a", Name: "accuracy", Value: new(1.0), Source: "api"}}))
+	dirty, err := store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Empty(t, dirty, "a new score queues nothing itself")
+
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "s", ProjectID: "p1", TraceID: "b", Name: "accuracy", Value: new(0.5), Source: "api"}}))
+	dirty, err = store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, dirty, 1)
+	assert.Equal(t, TraceKey{ProjectID: "p1", TraceID: "a"}, dirty[0].TraceKey)
+	scores, err := store.ListTraceScores(ctx, "p1", "a")
+	require.NoError(t, err)
+	assert.Empty(t, scores)
+}
+
+// namedDialector reports another database's name over a real dialector.
+type namedDialector struct {
+	gorm.Dialector
+	name string
+}
+
+func (d namedDialector) Name() string { return d.name }
+
+// A row lock is a clause ClickHouse cannot run, so the score lookup asks for it on every other
+// database and never on ClickHouse.
+func TestLockTraceRowsSkipsClickHouse(t *testing.T) {
+	store := newTraceTestStore(t)
+	for name, locks := range map[string]bool{"postgres": true, "mysql": true, "sqlite": true, "clickhouse": false} {
+		db := store.db.Session(&gorm.Session{})
+		db.Dialector = namedDialector{Dialector: db.Dialector, name: name}
+		_, has := lockTraceRows(db).Statement.Clauses["FOR"]
+		assert.Equal(t, locks, has, name)
+	}
+}
+
+// A score that moves is written together with the mark on the trace it left: when the mark cannot
+// be written the move is undone, so the retry still finds the score under the trace it left.
+func TestUpsertTraceScoresMovesAScoreOnlyWithTheMarkOfTheTraceItLeft(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "s", ProjectID: "p1", TraceID: "a", Name: "accuracy", Value: new(1.0), Source: "api"}}))
+	require.NoError(t, store.db.Migrator().DropTable(&TraceDirtyMark{}))
+
+	moved := []*TraceScore{{ID: "s", ProjectID: "p1", TraceID: "b", Name: "accuracy", Value: new(0.5), Source: "api"}}
+	require.Error(t, store.UpsertTraceScores(ctx, moved))
+	scores, err := store.ListTraceScores(ctx, "p1", "a")
+	require.NoError(t, err)
+	assert.Len(t, scores, 1, "the failed write left the score where it was")
+
+	require.NoError(t, store.db.Migrator().CreateTable(&TraceDirtyMark{}))
+	require.NoError(t, store.UpsertTraceScores(ctx, moved))
+	dirty, err := store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, dirty, 1)
+	assert.Equal(t, TraceKey{ProjectID: "p1", TraceID: "a"}, dirty[0].TraceKey)
+}
+
 // An estimated cost is a fallback: it is written only where the span has no cost. A span whose SDK
 // cost was committed after the enrichment read keeps that cost.
 func TestEstimatedCostNeverReplacesAStoredCost(t *testing.T) {
@@ -2364,6 +2466,61 @@ func TestDeleteExpiredTraceRowsBatchPostgres(t *testing.T) {
 	assert.Empty(t, comments)
 	_, err = store.FindTraceUpload(ctx, "up-exp")
 	assert.ErrorIs(t, err, ErrNotFound)
+}
+
+// TestLockTraceRowsBlocksConcurrentPostgresTransaction proves that lockTraceRows (SELECT ... FOR UPDATE
+// in tracesScoresLeave) genuinely locks trace_scores rows on Postgres across two concurrent transactions.
+func TestLockTraceRowsBlocksConcurrentPostgresTransaction(t *testing.T) {
+	db := trySetupEvalQAPostgresLogDB(t, "evalsqa_trace_score_lock")
+	if db == nil {
+		t.Skip("Postgres not available")
+	}
+	require.NoError(t, db.AutoMigrate(traceModels()...))
+	store := &RDBLogStore{db: db, logger: testLogger{}}
+	ctx := context.Background()
+
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+		{ID: "sc-lock", ProjectID: "p1", TraceID: "t1", Name: "acc", Value: new(0.5), Source: TraceAuthorSDK},
+	}))
+
+	tx1 := db.Begin()
+	require.NoError(t, tx1.Error)
+	released := false
+	defer func() {
+		if !released {
+			tx1.Rollback()
+		}
+	}()
+
+	left, err := tracesScoresLeave(tx1, []*TraceScore{
+		{ID: "sc-lock", ProjectID: "p1", TraceID: "t2", Name: "acc", Value: new(0.5), Source: TraceAuthorSDK},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []TraceKey{{ProjectID: "p1", TraceID: "t1"}}, left)
+
+	// A second transaction attempting UpsertTraceScores on the same score must block until tx1 commits.
+	done := make(chan error, 1)
+	go func() {
+		done <- store.UpsertTraceScores(ctx, []*TraceScore{
+			{ID: "sc-lock", ProjectID: "p1", TraceID: "t3", Name: "acc", Value: new(0.9), Source: TraceAuthorSDK},
+		})
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("concurrent UpsertTraceScores did not block while FOR UPDATE lock was held (err=%v)", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	require.NoError(t, tx1.Commit().Error)
+	released = true
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("concurrent UpsertTraceScores did not unblock after tx1 committed")
+	}
 }
 
 // TestTraceHistogramPreEpochBackends checks GetTraceHistogram on pre-1970 timestamps
