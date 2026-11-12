@@ -199,6 +199,7 @@ type TraceLinkSnapshot struct {
 // that wrote it. A write built from a row read therefore beats that row and any copy of it, whatever
 // the clocks of the instances say. The ClickHouse enrichment copy keeps the version it read.
 func (s *TraceSpan) BeforeCreate(_ *gorm.DB) error {
+	s.StartTime = s.StartTime.UTC()
 	now := time.Now().UTC()
 	if s.CreatedAt.IsZero() {
 		s.CreatedAt = now
@@ -339,6 +340,7 @@ type Trace struct {
 func (Trace) TableName() string { return "traces" }
 
 func (t *Trace) BeforeCreate(_ *gorm.DB) error {
+	t.StartTime = t.StartTime.UTC()
 	now := time.Now().UTC()
 	if t.CreatedAt.IsZero() {
 		t.CreatedAt = now
@@ -470,6 +472,7 @@ type DirtyTrace struct {
 
 // TraceStore is the storage surface of the Tracing feature. Every LogStore implements it.
 type TraceStore interface {
+	TraceReadStore
 	BatchCreateTraceSpanParts(ctx context.Context, parts []*TraceSpanPart) (int, error)
 	ListTraceSpanParts(ctx context.Context, projectID, traceID, spanID string) ([]*TraceSpanPart, error)
 	ListTraceSpanPartsForSpans(ctx context.Context, projectID, traceID string, spanIDs []string) ([]*TraceSpanPart, error)
@@ -503,6 +506,11 @@ type TraceStore interface {
 	CompleteTraceUploadRow(ctx context.Context, upload *TraceUpload) error
 	ReadTraceUploadBytes(ctx context.Context, id string) (*TraceUpload, []byte, error)
 	DeleteTraces(ctx context.Context, keys []TraceKey) error
+	// DeleteProjectTraceUploads removes every upload of a project, with the bytes kept for them.
+	DeleteProjectTraceUploads(ctx context.Context, projectID string) error
+	// HasProjectTraceUploads reports whether a project still has an upload row, so a delete that
+	// failed after its traces were removed can finish.
+	HasProjectTraceUploads(ctx context.Context, projectID string) (bool, error)
 	MarkOverdueTraces(ctx context.Context, now time.Time, batchSize int) error
 	// UpdateTraceSpanEnrichment writes what the matcher and the cost resolver add to a span.
 	UpdateTraceSpanEnrichment(ctx context.Context, projectID, traceID, spanID string, enrichment TraceSpanEnrichment) error
@@ -1408,6 +1416,22 @@ var traceChildTables = []string{"trace_span_parts", "trace_spans", "trace_span_l
 func (s *RDBLogStore) DeleteTraces(ctx context.Context, keys []TraceKey) error {
 	_, err := s.deleteTraceRows(ctx, keys)
 	return err
+}
+
+// DeleteProjectTraceUploads removes every upload row of a project, bytes kept on the row included.
+func (s *RDBLogStore) DeleteProjectTraceUploads(ctx context.Context, projectID string) error {
+	_, err := s.traceDelete(ctx, "trace_uploads", "project_id = ?", projectID)
+	return err
+}
+
+// HasProjectTraceUploads reports whether a project has an upload row. Rows are removed after the
+// objects they name, so a row left behind is what a retried delete looks for.
+func (s *RDBLogStore) HasProjectTraceUploads(ctx context.Context, projectID string) (bool, error) {
+	var ids []string
+	if err := s.db.WithContext(ctx).Model(&TraceUpload{}).Where("project_id = ?", projectID).Limit(1).Pluck("id", &ids).Error; err != nil {
+		return false, err
+	}
+	return len(ids) > 0, nil
 }
 
 // deleteTraceRows deletes every row of the traces in keys and reports how many, the rollup

@@ -6486,6 +6486,99 @@ func TestHybridTraceUploadBytesGoToTheObjectStore(t *testing.T) {
 	assert.Equal(t, int64(10), upload.SizeBytes)
 }
 
+// TestHybridDeleteProjectTraceUploadsRemovesRowsAndObjects pins the project delete: every upload
+// of the project goes with its object, and another project's uploads stay.
+func TestHybridDeleteProjectTraceUploadsRemovesRowsAndObjects(t *testing.T) {
+	ctx := context.Background()
+	hybrid, inner, objects := newTestHybrid(t)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+	for _, project := range []string{"p1", "p2"} {
+		require.NoError(t, hybrid.CreateTraceUpload(ctx, &TraceUpload{ID: "u-" + project, ProjectID: project, Source: TraceSourceBraintrust}))
+		require.NoError(t, hybrid.SaveTraceUploadBytes(ctx, "u-"+project, []byte("file "+project)))
+	}
+	require.NoError(t, hybrid.CreateTraceUpload(ctx, &TraceUpload{ID: "pending", ProjectID: "p1", Source: TraceSourceBraintrust}))
+
+	require.NoError(t, hybrid.DeleteProjectTraceUploads(ctx, "p1"))
+	for _, id := range []string{"u-p1", "pending"} {
+		_, err := inner.FindTraceUpload(ctx, id)
+		assert.ErrorIs(t, err, ErrNotFound, id)
+	}
+	_, err := inner.FindTraceUpload(ctx, "u-p2")
+	require.NoError(t, err)
+	listed, err := objects.ListByPrefix(ctx, "test/trace-uploads/")
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.Contains(t, listed[0].Key, "/p2/")
+}
+
+// beforePutObjectStore runs a hook just before the next Put, as a project delete that runs to
+// completion after an upload's lookup and before its bytes are stored would.
+type beforePutObjectStore struct {
+	objectstore.ObjectStore
+	hook func()
+}
+
+func (s *beforePutObjectStore) Put(ctx context.Context, key string, data []byte, tags map[string]string) error {
+	if hook := s.hook; hook != nil {
+		s.hook = nil
+		hook()
+	}
+	return s.ObjectStore.Put(ctx, key, data, tags)
+}
+
+// TestHybridDeleteProjectTraceUploadsLeavesNoObjectForAnActiveUpload pins that an upload whose
+// lookup succeeded before its project was deleted cannot complete into an object nothing names:
+// the upload stores its bytes after the delete finished, its completion is refused because the row
+// is gone, and it removes its own object.
+func TestHybridDeleteProjectTraceUploadsLeavesNoObjectForAnActiveUpload(t *testing.T) {
+	ctx := context.Background()
+	mem := objectstore.NewInMemoryObjectStore()
+	inner, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "hybrid.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	wrapped := &beforePutObjectStore{ObjectStore: mem}
+	hybrid := newHybridLogStore(inner, wrapped, "test", hybridTestLogger{}, nil, nil)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+	require.NoError(t, hybrid.CreateTraceUpload(ctx, &TraceUpload{ID: "active", ProjectID: "p1", Source: TraceSourceBraintrust}))
+	var deleteErr error
+	deleted := false
+	wrapped.hook = func() {
+		deleteErr = hybrid.DeleteProjectTraceUploads(ctx, "p1")
+		_, findErr := inner.FindTraceUpload(ctx, "active")
+		deleted = errors.Is(findErr, ErrNotFound)
+	}
+
+	saveErr := hybrid.SaveTraceUploadBytes(ctx, "active", []byte("late"))
+	require.NoError(t, deleteErr)
+	require.True(t, deleted, "the project delete finished while the upload was between its lookup and its Put")
+	assert.Error(t, saveErr, "the active upload is refused once its project is deleted")
+	listed, err := mem.ListByPrefix(ctx, "test/trace-uploads/")
+	require.NoError(t, err)
+	assert.Empty(t, listed, "no object outlives the project's rows")
+}
+
+// TestHybridDeleteProjectTraceUploadsCanBeRetriedWhenObjectsRemain pins that a delete whose object
+// removal failed is still seen by a retry: the rows are already gone, so the leftover objects are
+// what HasProjectTraceUploads finds.
+func TestHybridDeleteProjectTraceUploadsCanBeRetriedWhenObjectsRemain(t *testing.T) {
+	ctx := context.Background()
+	hybrid, _, objects := newTestHybrid(t)
+	t.Cleanup(func() { _ = hybrid.Close(context.Background()) })
+	require.NoError(t, hybrid.CreateTraceUpload(ctx, &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceBraintrust}))
+	require.NoError(t, hybrid.SaveTraceUploadBytes(ctx, "u1", []byte("file")))
+	require.NoError(t, hybrid.TraceStore.DeleteProjectTraceUploads(ctx, "p1"), "the rows went, the object stayed")
+
+	has, err := hybrid.HasProjectTraceUploads(ctx, "p1")
+	require.NoError(t, err)
+	assert.True(t, has)
+	require.NoError(t, hybrid.DeleteProjectTraceUploads(ctx, "p1"))
+	listed, err := objects.ListByPrefix(ctx, "test/trace-uploads/")
+	require.NoError(t, err)
+	assert.Empty(t, listed)
+	has, err = hybrid.HasProjectTraceUploads(ctx, "p1")
+	require.NoError(t, err)
+	assert.False(t, has)
+}
+
 // TestHybridTraceUploadTakesOneFile pins the single-use upload URL with an object store: a second
 // file for the same upload is refused, the row keeps the first file's object and size, and the
 // refused file's object is removed.
