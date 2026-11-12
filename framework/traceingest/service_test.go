@@ -395,6 +395,41 @@ func TestKeysAreBoundToProjects(t *testing.T) {
 	assert.Contains(t, again.ProjectIDs, created.ID, "the key is bound to the project it created")
 }
 
+// failingGrantConfig fails every key grant.
+type failingGrantConfig struct{ *fakeConfig }
+
+func (failingGrantConfig) GrantTracingKeyProject(context.Context, string, string) error {
+	return errors.New("database went away")
+}
+
+// The hook on the context hears of a project the moment its row is committed, before the key is
+// bound to it, so a failed grant does not leave a created project unreported.
+func TestResolveProjectReportsACreatedProjectBeforeTheGrant(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, Config{})
+	env.config.addKey("bf-tr-maker", &tables.TableTracingKey{Name: "maker", CanCreateProjects: true, LogContent: true, Enabled: true})
+	maker, err := env.service.Authenticate(ctx, "bf-tr-maker")
+	require.NoError(t, err)
+
+	var created []string
+	hooked := WithProjectCreatedHook(ctx, func(project *tables.TableTraceProject) { created = append(created, project.Name) })
+	_, err = env.service.ResolveProject(hooked, maker, "brand-new")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"brand-new"}, created)
+	_, err = env.service.ResolveProject(hooked, maker, "brand-new")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"brand-new"}, created, "an existing project is not reported again")
+
+	failing := NewService(env.store, failingGrantConfig{env.config}, Config{}, testLogger{})
+	t.Cleanup(failing.Close)
+	failMaker, err := failing.Authenticate(ctx, "bf-tr-maker")
+	require.NoError(t, err)
+	created = nil
+	_, err = failing.ResolveProject(hooked, failMaker, "second")
+	require.Error(t, err, "the grant fails")
+	assert.Equal(t, []string{"second"}, created, "the committed project was reported before the grant ran")
+}
+
 // Two requests of one key that each create a project both keep their grant: a grant is added to
 // the key's current projects, not to a copy read before another request granted one.
 func TestConcurrentProjectCreationsKeepEveryGrant(t *testing.T) {

@@ -87,7 +87,7 @@ func (h *TraceIngestHandler) langfuseIngestion(ctx *fasthttp.RequestCtx) {
 	}
 	storeCtx, cancel := ingestContext()
 	defer cancel()
-	project, err := h.runtime.ResolveProject(storeCtx, principal, "")
+	project, err := h.resolveProject(ctx, storeCtx, principal, "")
 	if err != nil {
 		h.fail(ctx, err)
 		return
@@ -155,7 +155,7 @@ func (h *TraceIngestHandler) langfuseCreateScore(ctx *fasthttp.RequestCtx) {
 	}
 	storeCtx, cancel := ingestContext()
 	defer cancel()
-	project, err := h.runtime.ResolveProject(storeCtx, principal, "")
+	project, err := h.resolveProject(ctx, storeCtx, principal, "")
 	if err != nil {
 		h.fail(ctx, err)
 		return
@@ -187,7 +187,7 @@ func (h *TraceIngestHandler) langfuseCreateMedia(ctx *fasthttp.RequestCtx) {
 	}
 	storeCtx, cancel := ingestContext()
 	defer cancel()
-	project, err := h.runtime.ResolveProject(storeCtx, principal, "")
+	project, err := h.resolveProject(ctx, storeCtx, principal, "")
 	if err != nil {
 		h.fail(ctx, err)
 		return
@@ -216,7 +216,11 @@ func (h *TraceIngestHandler) langfuseCreateMedia(ctx *fasthttp.RequestCtx) {
 		if existing.Status == logstore.TraceUploadStatusDone || time.Since(existing.CreatedAt) < traceUploadWindow {
 			var uploadURL any
 			if existing.Status != logstore.TraceUploadStatusDone {
-				uploadURL = h.publicBaseURL(ctx) + tracingPrefix + "/uploads/" + mediaID
+				url := h.publicBaseURL(ctx) + tracingPrefix + "/uploads/" + mediaID
+				if existing.Token != "" {
+					url += "?token=" + existing.Token
+				}
+				uploadURL = url
 			}
 			writeJSONStatus(ctx, fasthttp.StatusCreated, map[string]any{"mediaId": mediaID, "uploadUrl": uploadURL})
 			return
@@ -279,7 +283,7 @@ func (h *TraceIngestHandler) langfuseProjects(ctx *fasthttp.RequestCtx) {
 	}
 	storeCtx, cancel := ingestContext()
 	defer cancel()
-	project, err := h.runtime.ResolveProject(storeCtx, principal, "")
+	project, err := h.resolveProject(ctx, storeCtx, principal, "")
 	if err != nil {
 		h.fail(ctx, err)
 		return
@@ -303,7 +307,7 @@ func (h *TraceIngestHandler) langfuseDeleteTrace(ctx *fasthttp.RequestCtx) {
 	id, _ := ctx.UserValue("id").(string)
 	storeCtx, cancel := ingestContext()
 	defer cancel()
-	project, err := h.runtime.ResolveProject(storeCtx, principal, "")
+	project, err := h.resolveProject(ctx, storeCtx, principal, "")
 	if err != nil {
 		h.fail(ctx, err)
 		return

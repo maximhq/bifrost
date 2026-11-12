@@ -32,6 +32,8 @@ var (
 	ErrBatchOverRateLimit = errors.New("request holds more spans than the per-second span cap")
 	// ErrClosed is returned once the service has been closed.
 	ErrClosed = errors.New("trace ingest is closed")
+	// ErrProjectNotFound is returned by FindProject when the request names no existing project.
+	ErrProjectNotFound = errors.New("trace project does not exist")
 )
 
 // ConfigStore is the part of the config store the ingest path reads and writes.
@@ -371,6 +373,16 @@ func (s *Service) touch(keyID string, now time.Time) {
 // principal's default project. A name that does not exist is created when the principal may create
 // projects, which is how the Braintrust and Langfuse SDKs register a project on first use.
 func (s *Service) ResolveProject(ctx context.Context, principal *Principal, ref string) (*tables.TableTraceProject, error) {
+	return s.resolveProject(ctx, principal, ref, true)
+}
+
+// FindProject is ResolveProject for a read: it creates nothing and binds the key to nothing, and a
+// project that does not exist is ErrProjectNotFound.
+func (s *Service) FindProject(ctx context.Context, principal *Principal, ref string) (*tables.TableTraceProject, error) {
+	return s.resolveProject(ctx, principal, ref, false)
+}
+
+func (s *Service) resolveProject(ctx context.Context, principal *Principal, ref string, create bool) (*tables.TableTraceProject, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		ref = principal.DefaultProjectID
@@ -392,6 +404,9 @@ func (s *Service) ResolveProject(ctx context.Context, principal *Principal, ref 
 			return found, "", err
 		})
 		if errors.Is(err, configstore.ErrNotFound) {
+			if !create {
+				return nil, fmt.Errorf("%w: %q", ErrProjectNotFound, ref)
+			}
 			return s.createProject(ctx, principal, ref)
 		}
 		if err != nil {
@@ -402,6 +417,15 @@ func (s *Service) ResolveProject(ctx context.Context, principal *Principal, ref 
 		return nil, ErrForbidden
 	}
 	return project, nil
+}
+
+type projectCreatedKey struct{}
+
+// WithProjectCreatedHook returns a context whose project creations are reported to hook. A request
+// handler uses it to record the creation as soon as the row is committed, before any later step of
+// the request can fail.
+func WithProjectCreatedHook(ctx context.Context, hook func(project *tables.TableTraceProject)) context.Context {
+	return context.WithValue(ctx, projectCreatedKey{}, hook)
 }
 
 // createProject makes the project a key named and binds the key to it.
@@ -420,6 +444,8 @@ func (s *Service) createProject(ctx context.Context, principal *Principal, name 
 			return nil, fmt.Errorf("failed to look up trace project: %w", findErr)
 		}
 		project = existing
+	} else if hook, ok := ctx.Value(projectCreatedKey{}).(func(*tables.TableTraceProject)); ok {
+		hook(project)
 	}
 	project, err := s.readBackProject(ctx, project.ID)
 	if err != nil {
