@@ -43,6 +43,7 @@ import (
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/mcpdiscovery"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/traceingest"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/framework/warp"
 	"github.com/prometheus/client_golang/prometheus"
@@ -4244,4 +4245,14 @@ func TestEnsureConfigDirCreatesOwnerOnlyDirectory(t *testing.T) {
 	if got := info.Mode().Perm(); got != 0o755 {
 		t.Fatalf("existing directory mode = %o, want it left at 755", got)
 	}
+}
+
+// A boot that fails after the trace ingest routes were built stops the service, and a second stop
+// has nothing left to do.
+func TestStopTraceIngestStopsTheServiceAndDropsIt(t *testing.T) {
+	s := &BifrostHTTPServer{TraceIngest: traceingest.NewService(nil, nil, traceingest.Config{}, noopTestLogger{}), TraceIngestHandler: &handlers.TraceIngestHandler{}}
+	s.stopTraceIngest()
+	assert.Nil(t, s.TraceIngest)
+	assert.Nil(t, s.TraceIngestHandler)
+	assert.NotPanics(t, s.stopTraceIngest)
 }

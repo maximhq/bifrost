@@ -45,10 +45,17 @@ func timestampBound(dialect string, t time.Time, side timeBoundSide) (string, an
 // queries in rdb.go share a single, dialect-correct expression instead of
 // branching inline (which previously routed ClickHouse into the Postgres
 // EXTRACT(EPOCH ...) path - invalid ClickHouse SQL).
+// sqliteFloorBucket buckets a timestamp column into unix buckets rounded down, as the other
+// dialects do: SQLite's integer division truncates toward zero, which would put a pre-1970 row one
+// bucket too high.
+func sqliteFloorBucket(column string, bucketSizeSeconds int64) string {
+	return fmt.Sprintf("(CAST(strftime('%%s', %[1]s) AS INTEGER) - ((CAST(strftime('%%s', %[1]s) AS INTEGER) %% %[2]d) + %[2]d) %% %[2]d)", column, bucketSizeSeconds)
+}
+
 func unixBucketExpr(dialect string, bucketSizeSeconds int64) string {
 	switch dialect {
 	case "sqlite":
-		return fmt.Sprintf("(CAST(strftime('%%s', timestamp) AS INTEGER) / %d) * %d", bucketSizeSeconds, bucketSizeSeconds)
+		return sqliteFloorBucket("timestamp", bucketSizeSeconds)
 	case "mysql":
 		return fmt.Sprintf("(FLOOR(UNIX_TIMESTAMP(timestamp) / %d) * %d)", bucketSizeSeconds, bucketSizeSeconds)
 	case "clickhouse":

@@ -1246,3 +1246,437 @@ func TestEstimatedCostIsWrittenOnlyForTheUsageItPriced(t *testing.T) {
 	require.NotNil(t, found[0].Cost)
 	assert.Equal(t, 1.0, *found[0].Cost)
 }
+
+// seedTraceRollups stores three rolled-up traces across two projects for the read-side tests.
+func seedTraceRollups(t *testing.T, store *RDBLogStore) time.Time {
+	t.Helper()
+	ctx := context.Background()
+	base := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
+	seed := func(project, trace string, offset time.Duration, mutate func(root, llm *TraceSpan)) {
+		start := base.Add(offset)
+		end := start.Add(2 * time.Second)
+		root := &TraceSpan{ProjectID: project, TraceID: trace, SpanID: "root", Source: TraceSourceBraintrust, Name: "agent " + trace, Kind: TraceSpanKindTask, StartTime: start, EndTime: &end, Input: "hello " + trace, SessionID: "sess-1", UserID: "u1", Environment: "prod", TagsParsed: []string{"nightly"}}
+		llm := &TraceSpan{ProjectID: project, TraceID: trace, SpanID: "llm", ParentSpanIDsParsed: []string{"root"}, Source: TraceSourceBraintrust, Name: "chat", Kind: TraceSpanKindLLM, Model: "gpt-4o", StartTime: start, EndTime: &end, PromptTokens: 80, CompletionTokens: 20, TotalTokens: 100, Cost: new(0.01), SessionID: "sess-1"}
+		if mutate != nil {
+			mutate(root, llm)
+		}
+		require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{root, llm}))
+		_, err := store.RecomputeTraceRollup(ctx, project, trace)
+		require.NoError(t, err)
+	}
+	seed("p1", "t1", 0, nil)
+	seed("p1", "t2", time.Hour, func(root, llm *TraceSpan) {
+		llm.Status, llm.Error = TraceSpanStatusError, "rate limited"
+		llm.LinkSnapshotParsed = &TraceLinkSnapshot{TotalTokens: 300, PromptTokens: 250, CompletionTokens: 50, Cost: new(0.05)}
+		root.SessionID, llm.SessionID, root.TagsParsed = "sess-2", "sess-2", nil
+	})
+	seed("p2", "t3", 2*time.Hour, func(root, llm *TraceSpan) {
+		root.Source, llm.Source, root.SessionID, llm.SessionID = TraceSourceLangfuse, TraceSourceLangfuse, "", ""
+		llm.Cost, llm.Model = nil, "house-model"
+	})
+	return base
+}
+
+// TestSearchTracesFiltersSortsAndPages pins the trace list.
+func TestSearchTracesFiltersSortsAndPages(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	base := seedTraceRollups(t, store)
+
+	all, err := store.SearchTraces(ctx, TraceFilters{}, PaginationOptions{Limit: 2})
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), all.Pagination.TotalCount)
+	require.Len(t, all.Traces, 2)
+	assert.Equal(t, "t3", all.Traces[0].TraceID, "newest first")
+
+	for name, tc := range map[string]struct {
+		filters TraceFilters
+		want    []string
+	}{
+		"project":     {TraceFilters{ProjectIDs: []string{"p1"}}, []string{"t2", "t1"}},
+		"source":      {TraceFilters{Sources: []string{TraceSourceLangfuse}}, []string{"t3"}},
+		"errors":      {TraceFilters{Status: TraceSpanStatusError}, []string{"t2"}},
+		"no errors":   {TraceFilters{Status: TraceSpanStatusOK}, []string{"t3", "t1"}},
+		"session":     {TraceFilters{SessionID: "sess-2"}, []string{"t2"}},
+		"tag":         {TraceFilters{Tags: []string{"nightly"}}, []string{"t3", "t1"}},
+		"search":      {TraceFilters{Search: "HELLO T1"}, []string{"t1"}},
+		"like escape": {TraceFilters{Search: "%"}, nil},
+		"time range":  {TraceFilters{StartTime: new(base.Add(30 * time.Minute)), EndTime: new(base.Add(90 * time.Minute))}, []string{"t2"}},
+		"min tokens":  {TraceFilters{MinTokens: new(200)}, []string{"t2"}},
+	} {
+		result, err := store.SearchTraces(ctx, tc.filters, PaginationOptions{})
+		require.NoError(t, err, name)
+		var got []string
+		for _, trace := range result.Traces {
+			got = append(got, trace.TraceID)
+		}
+		assert.Equal(t, tc.want, got, name)
+	}
+
+	byCost, err := store.SearchTraces(ctx, TraceFilters{ProjectIDs: []string{"p1"}}, PaginationOptions{SortBy: "cost", Order: "asc"})
+	require.NoError(t, err)
+	assert.Equal(t, "t1", byCost.Traces[0].TraceID)
+
+	spans, err := store.SearchTraceSpans(ctx, TraceFilters{Kinds: []string{TraceSpanKindLLM}, Models: []string{"gpt-4o"}}, PaginationOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), spans.Pagination.TotalCount)
+}
+
+// TestTraceStatsCountEachCallOnce pins the overview: a linked call is summed with the gateway's
+// numbers, and the link share and unpriced count are reported.
+func TestTraceStatsCountEachCallOnce(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	base := seedTraceRollups(t, store)
+
+	stats, err := store.GetTraceStats(ctx, TraceFilters{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), stats.TraceCount)
+	assert.Equal(t, int64(6), stats.SpanCount)
+	assert.Equal(t, int64(3), stats.LLMSpanCount)
+	assert.Equal(t, int64(1), stats.LinkedSpanCount)
+	assert.Equal(t, int64(1), stats.ErrorTraceCount)
+	assert.Equal(t, int64(500), stats.TotalTokens, "100 + 300 from the gateway snapshot + 100")
+	assert.InDelta(t, 0.06, stats.TotalCost, 1e-9)
+	assert.Equal(t, int64(1), stats.UnpricedSpanCount)
+	assert.InDelta(t, 2000, stats.AvgDurationMs, 1e-6)
+
+	histogram, err := store.GetTraceHistogram(ctx, TraceFilters{StartTime: &base, EndTime: new(base.Add(3 * time.Hour))}, 3600)
+	require.NoError(t, err)
+	require.Len(t, histogram.Buckets, 4, "empty buckets inside the range are zero-filled")
+	assert.Equal(t, int64(1), histogram.Buckets[0].Count)
+	assert.Equal(t, int64(1), histogram.Buckets[1].Errors)
+	assert.Zero(t, histogram.Buckets[3].Count)
+
+	bySource, err := store.GetTraceBreakdown(ctx, TraceFilters{}, "source")
+	require.NoError(t, err)
+	require.Len(t, bySource, 2)
+	assert.Equal(t, TraceSourceBraintrust, bySource[0].Key)
+	assert.Equal(t, int64(2), bySource[0].TraceCount)
+	_, err = store.GetTraceBreakdown(ctx, TraceFilters{}, "name; drop table traces")
+	assert.Error(t, err)
+
+	sessions, err := store.SearchTraceSessions(ctx, TraceFilters{}, PaginationOptions{})
+	require.NoError(t, err)
+	require.Len(t, sessions.Sessions, 2, "a trace with no session id is not a session")
+	assert.Equal(t, "sess-2", sessions.Sessions[0].SessionID, "most recently active first")
+	assert.Equal(t, int64(2), sessions.Pagination.TotalCount)
+
+	filterData, err := store.GetTraceFilterData(ctx, []string{"p1"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{TraceSourceBraintrust}, filterData.Sources)
+	assert.Equal(t, []string{"gpt-4o"}, filterData.Models)
+	assert.Equal(t, []string{TraceSpanKindLLM, TraceSpanKindTask}, filterData.Kinds)
+
+	keys, err := store.ListProjectTraceKeys(ctx, "p1", 10)
+	require.NoError(t, err)
+	assert.Len(t, keys, 2)
+}
+
+// Search edge cases: a tag with a quote or a backslash matches its stored JSON form, rows that
+// tie on the sort column page by their full identity, and the session count has no cap.
+func TestTraceSearchEdgeCases(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("tags with quotes and backslashes", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		root := &TraceSpan{ProjectID: "p1", TraceID: "t", SpanID: "root", Source: TraceSourceOTel, StartTime: time.Now(), TagsParsed: []string{`say "hi"`, `a\b`}}
+		require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{root}))
+		_, err := store.RecomputeTraceRollup(ctx, "p1", "t")
+		require.NoError(t, err)
+		for _, tag := range []string{`say "hi"`, `a\b`} {
+			result, err := store.SearchTraces(ctx, TraceFilters{Tags: []string{tag}}, PaginationOptions{})
+			require.NoError(t, err)
+			assert.Len(t, result.Traces, 1, "tag %q", tag)
+		}
+	})
+
+	t.Run("a tag matches whole elements only", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		for trace, tags := range map[string][]string{"inside": {`prefix "admin`}, "exact": {"x", "ADMIN"}} {
+			root := &TraceSpan{ProjectID: "p1", TraceID: trace, SpanID: "root", Source: TraceSourceOTel, StartTime: time.Now(), TagsParsed: tags}
+			require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{root}))
+			_, err := store.RecomputeTraceRollup(ctx, "p1", trace)
+			require.NoError(t, err)
+		}
+		traces, err := store.SearchTraces(ctx, TraceFilters{Tags: []string{"admin"}}, PaginationOptions{})
+		require.NoError(t, err)
+		require.Len(t, traces.Traces, 1)
+		assert.Equal(t, "exact", traces.Traces[0].TraceID)
+		spans, err := store.SearchTraceSpans(ctx, TraceFilters{Tags: []string{"admin"}}, PaginationOptions{})
+		require.NoError(t, err)
+		require.Len(t, spans.Spans, 1)
+		assert.Equal(t, "exact", spans.Spans[0].TraceID)
+	})
+
+	t.Run("ties page by project too", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		at := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
+		for _, project := range []string{"pa", "pb"} {
+			require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: project, TraceID: "same", SpanID: "root", Source: TraceSourceOTel, StartTime: at}}))
+			_, err := store.RecomputeTraceRollup(ctx, project, "same")
+			require.NoError(t, err)
+		}
+		first := func(order string) string {
+			result, err := store.SearchTraces(ctx, TraceFilters{}, PaginationOptions{Limit: 1, Order: order})
+			require.NoError(t, err)
+			require.Len(t, result.Traces, 1)
+			return result.Traces[0].ProjectID
+		}
+		assert.Equal(t, "pa", first("asc"))
+		assert.Equal(t, "pb", first("desc"), "the tiebreak includes the project, in the sort's direction")
+	})
+
+	t.Run("session ties page by project too", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		at := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
+		for _, project := range []string{"pa", "pb"} {
+			require.NoError(t, store.db.Create(&Trace{ProjectID: project, TraceID: "t", SessionID: "same", StartTime: at}).Error)
+		}
+		var got []string
+		for offset := range 2 {
+			result, err := store.SearchTraceSessions(ctx, TraceFilters{}, PaginationOptions{Limit: 1, Offset: offset})
+			require.NoError(t, err)
+			require.Len(t, result.Sessions, 1)
+			got = append(got, result.Sessions[0].ProjectID)
+		}
+		assert.Equal(t, []string{"pb", "pa"}, got, "sessions that tie on time and id are ordered by project")
+	})
+
+	t.Run("a span with no end time is in progress", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		end := time.Now().Add(time.Second)
+		require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+			{ProjectID: "p1", TraceID: "t", SpanID: "running", Source: TraceSourceOTel, StartTime: time.Now()},
+			{ProjectID: "p1", TraceID: "t", SpanID: "done", Source: TraceSourceOTel, StartTime: time.Now(), EndTime: &end},
+		}))
+		result, err := store.SearchTraceSpans(ctx, TraceFilters{Status: "in_progress"}, PaginationOptions{})
+		require.NoError(t, err)
+		require.Len(t, result.Spans, 1)
+		assert.Equal(t, "running", result.Spans[0].SpanID)
+	})
+
+	t.Run("the session count is exact past ten thousand", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		traces := make([]Trace, 10_001)
+		for i := range traces {
+			traces[i] = Trace{ProjectID: "p1", TraceID: fmt.Sprintf("t%05d", i), SessionID: fmt.Sprintf("s%05d", i), StartTime: time.Now()}
+		}
+		require.NoError(t, store.db.CreateInBatches(&traces, 500).Error)
+		result, err := store.SearchTraceSessions(ctx, TraceFilters{}, PaginationOptions{Limit: 1})
+		require.NoError(t, err)
+		assert.Equal(t, int64(10_001), result.Pagination.TotalCount)
+	})
+}
+
+// A project's traces are listed from every table that holds their rows, not only from rollups:
+// spans are stored before the first rollup runs, and a delete right after ingest must reach them.
+func TestListProjectTraceKeysFindsTracesWithoutARollup(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: "p1", TraceID: "fresh", SpanID: "s", Source: TraceSourceOTel, StartTime: time.Now()}}))
+	_, err := store.BatchCreateTraceSpanParts(ctx, []*TraceSpanPart{{ProjectID: "p1", TraceID: "parts-only", SpanID: "s", Source: TraceSourceOTel, Payload: "x"}})
+	require.NoError(t, err)
+	keys, err := store.ListProjectTraceKeys(ctx, "p1", 10)
+	require.NoError(t, err)
+	var got []string
+	for _, key := range keys {
+		got = append(got, key.TraceID)
+	}
+	assert.ElementsMatch(t, []string{"fresh", "parts-only"}, got)
+
+	// Scores and comments can outlive every other row of their trace, so a project delete must
+	// still find a trace that has only those left.
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "sc", ProjectID: "p1", TraceID: "score-only", Name: "accuracy", Value: new(1.0), Source: "human"}}))
+	require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: "cm", ProjectID: "p1", TraceID: "comment-only", Text: "note", Source: "human"}))
+	keys, err = store.ListProjectTraceKeys(ctx, "p1", 10)
+	require.NoError(t, err)
+	got = got[:0]
+	for _, key := range keys {
+		got = append(got, key.TraceID)
+	}
+	assert.ElementsMatch(t, []string{"fresh", "parts-only", "score-only", "comment-only"}, got)
+
+	// Links are deleted after spans, so a delete that failed between the two leaves a trace with
+	// only its links: a retry must still find it.
+	require.NoError(t, store.CreateTraceSpanLinks(ctx, []*TraceSpanLink{{ProjectID: "p1", TraceID: "links-only", SpanID: "s", LogKind: TraceLinkedLogKindLLM, LogID: "l1", Method: "header"}}))
+	keys, err = store.ListProjectTraceKeys(ctx, "p1", 10)
+	require.NoError(t, err)
+	got = got[:0]
+	for _, key := range keys {
+		got = append(got, key.TraceID)
+	}
+	assert.Contains(t, got, "links-only")
+}
+
+// A bounded histogram is capped from its aligned range before anything is read: the first bucket
+// starts at the boundary at or before the lower bound and the last holds the upper bound.
+func TestTraceHistogramCapsABoundedRange(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	from, to := time.Unix(59, 0).UTC(), time.Unix(120000, 0).UTC()
+	_, err := store.GetTraceHistogram(ctx, TraceFilters{StartTime: &from, EndTime: &to}, 60)
+	assert.ErrorIs(t, err, ErrTooManyHistogramBuckets, "2001 aligned buckets")
+
+	from, to = time.Unix(0, 0).UTC(), time.Unix(119999, 0).UTC()
+	result, err := store.GetTraceHistogram(ctx, TraceFilters{StartTime: &from, EndTime: &to}, 60)
+	require.NoError(t, err)
+	assert.Len(t, result.Buckets, MaxTraceHistogramBuckets)
+
+	// Bounds far enough apart to saturate a time.Duration are counted in seconds.
+	from, to = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+	_, err = store.GetTraceHistogram(ctx, TraceFilters{StartTime: &from, EndTime: &to}, 365*24*3600)
+	assert.ErrorIs(t, err, ErrTooManyHistogramBuckets)
+}
+
+// The zero-filled buckets of a range that starts before 1970 begin at the bucket that holds the
+// start, the same boundary traceHistogramBucketCount counts from.
+func TestGenerateBucketTimestampsAlignsBeforeTheEpoch(t *testing.T) {
+	start, end := time.Unix(-30, 0).UTC(), time.Unix(-10, 0).UTC()
+	assert.Equal(t, []int64{-60}, generateBucketTimestamps(&start, &end, 60))
+	assert.EqualValues(t, 1, traceHistogramBucketCount(start, end, 60))
+
+	start, end = time.Unix(-90, 0).UTC(), time.Unix(70, 0).UTC()
+	assert.Equal(t, []int64{-120, -60, 0, 60}, generateBucketTimestamps(&start, &end, 60))
+}
+
+// Rows before 1970 land in the bucket the zero-filled list starts from: SQLite floors the bucket
+// like the other dialects, so a pre-epoch trace is counted, not dropped.
+func TestTraceHistogramCountsPreEpochTraces(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	require.NoError(t, store.db.Create(&Trace{ProjectID: "p1", TraceID: "old", StartTime: time.Unix(-30, 0).UTC()}).Error)
+	from, to := time.Unix(-30, 0).UTC(), time.Unix(-10, 0).UTC()
+	result, err := store.GetTraceHistogram(ctx, TraceFilters{StartTime: &from, EndTime: &to}, 60)
+	require.NoError(t, err)
+	require.Len(t, result.Buckets, 1)
+	assert.EqualValues(t, -60, result.Buckets[0].Timestamp.Unix())
+	assert.EqualValues(t, 1, result.Buckets[0].Count)
+
+	var bucket int64
+	require.NoError(t, store.db.Raw("SELECT "+unixBucketExpr("sqlite", 60)+" FROM (SELECT '1969-12-31 23:59:30' AS timestamp)").Scan(&bucket).Error)
+	assert.EqualValues(t, -60, bucket, "the log bucket expression floors too")
+}
+
+// A bucket size that aligns the range outside the years a JSON timestamp can encode is refused
+// before any query, instead of returning a bucket the response cannot serialize.
+func TestTraceHistogramRefusesUnencodableBucketTimestamps(t *testing.T) {
+	store := newTraceTestStore(t)
+	from, to := time.Date(1969, 12, 31, 23, 59, 30, 0, time.UTC), time.Date(1969, 12, 31, 23, 59, 50, 0, time.UTC)
+	_, err := store.GetTraceHistogram(context.Background(), TraceFilters{StartTime: &from, EndTime: &to}, 100000000000)
+	assert.ErrorIs(t, err, ErrHistogramRangeOutOfBounds)
+	_, err = store.GetTraceHistogram(context.Background(), TraceFilters{StartTime: &from, EndTime: &to}, 3600)
+	assert.NoError(t, err)
+}
+
+// Search and tag filters fold case the same way for stored values and typed terms, non-ASCII
+// letters included, on SQLite, whose LOWER only folds ASCII.
+func TestTraceSearchFoldsUnicodeCase(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	root := &TraceSpan{ProjectID: "p1", TraceID: "t", SpanID: "root", Name: "Échec 100%", Source: TraceSourceOTel, StartTime: time.Now(), TagsParsed: []string{"Échec"}}
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{root}))
+	_, err := store.RecomputeTraceRollup(ctx, "p1", "t")
+	require.NoError(t, err)
+	for _, filters := range []TraceFilters{
+		{Search: "échec"}, {Search: "ÉCHEC"}, {Search: "Échec 100%"}, {Tags: []string{"échec"}}, {Tags: []string{"ÉCHEC"}},
+	} {
+		result, err := store.SearchTraces(ctx, filters, PaginationOptions{})
+		require.NoError(t, err)
+		assert.Len(t, result.Traces, 1, "%+v", filters)
+	}
+	for _, filters := range []TraceFilters{{Search: "échec 1000%"}, {Search: "_"}, {Search: "é*"}, {Tags: []string{"éch"}}} {
+		result, err := store.SearchTraces(ctx, filters, PaginationOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, result.Traces, "%+v", filters)
+	}
+}
+
+// A project's uploads are deleted by project, rows with inline bytes included.
+func TestDeleteProjectTraceUploads(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	for _, project := range []string{"p1", "p2"} {
+		require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "u-" + project, ProjectID: project, Source: TraceSourceBraintrust}))
+		require.NoError(t, store.SaveTraceUploadBytes(ctx, "u-"+project, []byte("file")))
+	}
+	require.NoError(t, store.DeleteProjectTraceUploads(ctx, "p1"))
+	_, err := store.FindTraceUpload(ctx, "u-p1")
+	assert.ErrorIs(t, err, ErrNotFound)
+	_, err = store.FindTraceUpload(ctx, "u-p2")
+	assert.NoError(t, err)
+}
+
+// The filter bar's values are capped after they are ordered, so the same data gives the same menu.
+func TestTraceFilterDataCapKeepsTheFirstValuesInOrder(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	base := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
+	spans := make([]TraceSpan, 201)
+	for i := range spans {
+		spans[i] = TraceSpan{ProjectID: "p1", TraceID: "t1", SpanID: fmt.Sprintf("s%03d", 200-i), Model: fmt.Sprintf("m%03d", 200-i), StartTime: base}
+	}
+	require.NoError(t, store.db.CreateInBatches(&spans, 100).Error)
+	data, err := store.GetTraceFilterData(ctx, []string{"p1"})
+	require.NoError(t, err)
+	require.Len(t, data.Models, 200)
+	assert.Equal(t, "m000", data.Models[0])
+	assert.Equal(t, "m199", data.Models[199], "the value left out is the last in order")
+}
+
+// A start-time bound is an instant: a trace is in or out of the range by when it started, whatever
+// offset the bound is written in or the start time was given in.
+func TestTraceStartTimeBoundsCompareInstants(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	plusTwo := time.FixedZone("plus2", 2*3600)
+	zone := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
+	require.NoError(t, store.db.Create(&Trace{ProjectID: "p1", TraceID: "utc", StartTime: zone}).Error)
+	require.NoError(t, store.db.Create(&Trace{ProjectID: "p1", TraceID: "offset", StartTime: time.Date(2026, 11, 12, 13, 0, 0, 0, plusTwo)}).Error) // 11:00Z
+	require.NoError(t, store.db.Create(&TraceSpan{ProjectID: "p1", TraceID: "utc", SpanID: "s1", StartTime: zone}).Error)
+	require.NoError(t, store.db.Create(&TraceSpan{ProjectID: "p1", TraceID: "offset", SpanID: "s2", StartTime: time.Date(2026, 11, 12, 13, 0, 0, 0, plusTwo)}).Error)
+
+	ids := func(result *TraceSearchResult) []string {
+		var out []string
+		for _, trace := range result.Traces {
+			out = append(out, trace.TraceID)
+		}
+		return out
+	}
+	// 11:00+02:00 is 09:00Z, before both; 12:30+02:00 is 10:30Z, between them.
+	from := time.Date(2026, 11, 12, 11, 0, 0, 0, plusTwo)
+	result, err := store.SearchTraces(ctx, TraceFilters{StartTime: &from}, PaginationOptions{SortBy: "timestamp", Order: "asc"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"utc", "offset"}, ids(result))
+	between := time.Date(2026, 11, 12, 12, 30, 0, 0, plusTwo)
+	result, err = store.SearchTraces(ctx, TraceFilters{StartTime: &between}, PaginationOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"offset"}, ids(result))
+	result, err = store.SearchTraces(ctx, TraceFilters{EndTime: &between}, PaginationOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"utc"}, ids(result))
+
+	spans, err := store.SearchTraceSpans(ctx, TraceFilters{StartTime: &between}, PaginationOptions{})
+	require.NoError(t, err)
+	require.Len(t, spans.Spans, 1)
+	assert.Equal(t, "offset", spans.Spans[0].TraceID)
+}
+
+// A histogram with no time range is capped at MaxTraceHistogramBuckets buckets: the handler's range
+// check needs both bounds, so a one-second bucket over unbounded data must fail here instead.
+func TestTraceHistogramWithoutBoundsIsCapped(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	base := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
+	traces := make([]Trace, MaxTraceHistogramBuckets+1)
+	for i := range traces {
+		traces[i] = Trace{ProjectID: "p1", TraceID: fmt.Sprintf("t%05d", i), StartTime: base.Add(time.Duration(i) * time.Second)}
+	}
+	require.NoError(t, store.db.CreateInBatches(&traces, 500).Error)
+	_, err := store.GetTraceHistogram(ctx, TraceFilters{}, 1)
+	assert.ErrorIs(t, err, ErrTooManyHistogramBuckets)
+
+	result, err := store.GetTraceHistogram(ctx, TraceFilters{}, 2)
+	require.NoError(t, err)
+	assert.Len(t, result.Buckets, (MaxTraceHistogramBuckets+2)/2, "a bucket size that fits is unchanged")
+}

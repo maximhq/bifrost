@@ -740,3 +740,103 @@ func TestCommitWaitsForAnEnrichmentWrite(t *testing.T) {
 	env.service.spanWriteMu.Unlock()
 	require.NoError(t, <-done)
 }
+
+// blockingPartsStore holds the first commit inside its write until released. Its entered channel
+// closes once the committer has taken that commit off the queue.
+type blockingPartsStore struct {
+	logstore.TraceStore
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingPartsStore) BatchCreateTraceSpanParts(ctx context.Context, parts []*logstore.TraceSpanPart) (int, error) {
+	b.once.Do(func() {
+		close(b.entered)
+		<-b.release
+	})
+	return b.TraceStore.BatchCreateTraceSpanParts(ctx, parts)
+}
+
+// newBlockedCommit starts one ingest on a service whose first commit blocks in its write, and
+// returns once the committer holds it.
+func newBlockedCommit(t *testing.T) (*Service, *blockingPartsStore, *testEnv, chan error) {
+	t.Helper()
+	env := newTestEnv(t, Config{})
+	store := &blockingPartsStore{TraceStore: env.store, entered: make(chan struct{}), release: make(chan struct{})}
+	service := NewService(store, env.config, Config{}, testLogger{})
+	principal, err := service.Authenticate(context.Background(), "bf-tr-test")
+	require.NoError(t, err)
+	ingested := make(chan error, 1)
+	go func() {
+		ingested <- service.Ingest(context.Background(), principal, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t1", SpanID: "s", Kind: logstore.TraceSpanKindLLM, StartTime: at(0)}})
+	}()
+	<-store.entered
+	return service, store, env, ingested
+}
+
+// Barrier returns only once every request queued before it is written. A project delete waits on
+// it, so a commit already queued when the project row goes is written before the traces are
+// listed. A request that resolved the project but had not queued yet is not covered.
+func TestBarrierWaitsForEarlierCommits(t *testing.T) {
+	service, store, env, ingested := newBlockedCommit(t)
+	t.Cleanup(service.Close)
+	barrier := make(chan error, 1)
+	go func() { barrier <- service.Barrier(context.Background()) }()
+	select {
+	case <-barrier:
+		close(store.release)
+		t.Fatal("the barrier returned while an earlier commit was still being written")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(store.release)
+	require.NoError(t, <-ingested)
+	require.NoError(t, <-barrier)
+	spans, err := env.store.ListTraceSpans(context.Background(), "p1", "t1")
+	require.NoError(t, err)
+	assert.Len(t, spans, 1, "the earlier commit is stored when the barrier returns")
+}
+
+// A barrier that meets a closing service does not return before the requests queued ahead of it
+// are written, and every request the service accepted is answered: a caller can treat ErrClosed as
+// "everything earlier is written".
+func TestBarrierDuringCloseWaitsForTheDrain(t *testing.T) {
+	service, store, env, ingested := newBlockedCommit(t)
+	closed := make(chan struct{})
+	go func() {
+		service.Close()
+		close(closed)
+	}()
+	// Wait until Close has started refusing new requests.
+	require.Eventually(t, func() bool {
+		service.sendMu.RLock()
+		defer service.sendMu.RUnlock()
+		return service.closed
+	}, 5*time.Second, time.Millisecond)
+	const barriers = 20
+	results := make(chan error, barriers)
+	for range barriers {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			results <- service.Barrier(ctx)
+		}()
+	}
+	select {
+	case <-results:
+		close(store.release)
+		t.Fatal("a barrier returned while an earlier commit was still being written")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(store.release)
+	require.NoError(t, <-ingested)
+	for range barriers {
+		err := <-results
+		assert.True(t, err == nil || errors.Is(err, ErrClosed), "a barrier is answered, not left to time out: %v", err)
+	}
+	<-closed
+	assert.ErrorIs(t, service.Barrier(context.Background()), ErrClosed)
+	principal, err := env.service.Authenticate(context.Background(), "bf-tr-test")
+	require.NoError(t, err)
+	assert.ErrorIs(t, service.Ingest(context.Background(), principal, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t2", SpanID: "s", Kind: logstore.TraceSpanKindLLM, StartTime: at(0)}}), ErrClosed)
+}

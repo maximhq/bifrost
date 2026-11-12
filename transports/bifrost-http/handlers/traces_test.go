@@ -1,0 +1,429 @@
+package handlers
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bytedance/sonic"
+	"github.com/fasthttp/router"
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/logstore"
+	"github.com/maximhq/bifrost/framework/traceingest"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+)
+
+type tracesAPITestEnv struct {
+	router  *router.Router
+	store   logstore.LogStore
+	config  configstore.ConfigStore
+	service *traceingest.Service
+}
+
+// newTracesAPITestEnv builds the dashboard API and the ingest handler over real SQLite stores, the
+// way the server wires them.
+func newTracesAPITestEnv(t *testing.T) *tracesAPITestEnv {
+	t.Helper()
+	return newTracesAPITestEnvWith(t, nil)
+}
+
+// newTracesAPITestEnvWith is newTracesAPITestEnv with the log store wrapped by wrap, when set.
+func newTracesAPITestEnvWith(t *testing.T, wrap func(logstore.LogStore) logstore.LogStore) *tracesAPITestEnv {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := logstore.NewLogStore(ctx, &logstore.Config{Type: logstore.LogStoreTypeSQLite, Config: &logstore.SQLiteConfig{Path: filepath.Join(dir, "logs.db")}}, logger)
+	require.NoError(t, err)
+	if wrap != nil {
+		store = wrap(store)
+	}
+	config, err := configstore.NewConfigStore(ctx, &configstore.Config{Enabled: true, Type: configstore.ConfigStoreTypeSQLite, Config: &configstore.SQLiteConfig{Path: filepath.Join(dir, "config.db")}}, logger)
+	require.NoError(t, err)
+	service := traceingest.NewService(store, config, traceingest.Config{}, logger)
+	t.Cleanup(func() {
+		service.Close()
+		_ = store.Close(ctx)
+		_ = config.Close(ctx)
+	})
+	ingest, err := NewTraceIngestHandler(service, nil, logger)
+	require.NoError(t, err)
+	rt := router.New()
+	ingest.RegisterRoutes(rt)
+	tracesHandler, err := NewTracesHandler(store, config, ingest, logger)
+	require.NoError(t, err)
+	tracesHandler.RegisterRoutes(rt)
+	return &tracesAPITestEnv{router: rt, store: store, config: config, service: service}
+}
+
+func (e *tracesAPITestEnv) call(t *testing.T, method, uri string, body any, out any) int {
+	t.Helper()
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(method)
+	ctx.Request.SetRequestURI(uri)
+	ctx.Request.Header.SetHost("bifrost.test")
+	if body != nil {
+		data, err := schemas.MarshalSorted(body)
+		require.NoError(t, err)
+		ctx.Request.SetBody(data)
+	}
+	e.router.Handler(ctx)
+	if out != nil && ctx.Response.StatusCode() == fasthttp.StatusOK {
+		require.NoError(t, sonic.Unmarshal(ctx.Response.Body(), out), string(ctx.Response.Body()))
+	}
+	return ctx.Response.StatusCode()
+}
+
+// TestTracingKeysAndProjectsAPI pins the management API: a key's value is returned once and never
+// again, a key must be bound to real projects, an edit reaches the ingest path at once, and
+// deleting a project removes its traces and the bindings keys held to it.
+func TestTracingKeysAndProjectsAPI(t *testing.T) {
+	ctx := context.Background()
+	env := newTracesAPITestEnv(t)
+
+	var created struct {
+		Project tables.TableTraceProject `json:"project"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "agent", "retention_days": 30}, &created))
+	projectID := created.Project.ID
+	require.NotEmpty(t, projectID)
+	assert.Equal(t, fasthttp.StatusConflict, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "agent"}, nil))
+	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": " "}, nil))
+	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "x", "retention_days": 0}, nil))
+
+	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "ci"}, nil), "a key with no project and no create permission can write nowhere")
+	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "ci", "project_ids": []string{"missing"}}, nil))
+	var keyResponse struct {
+		Key   map[string]any `json:"key"`
+		Value string         `json:"value"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "ci", "project_ids": []string{projectID}, "default_project_id": projectID}, &keyResponse))
+	require.Contains(t, keyResponse.Value, tables.TracingKeyPrefix)
+	assert.NotContains(t, keyResponse.Key, "key_hash", "the hash is never sent to the dashboard")
+	keyID, _ := keyResponse.Key["id"].(string)
+
+	var listed struct {
+		Keys []map[string]any `json:"keys"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "GET", "/api/traces/keys", nil, &listed))
+	require.Len(t, listed.Keys, 1)
+	raw, err := schemas.MarshalSorted(listed)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), keyResponse.Value, "the value is shown once, at creation")
+	assert.Equal(t, true, listed.Keys[0]["log_content"], "content is stored unless the key says otherwise")
+
+	principal, err := env.service.Authenticate(ctx, keyResponse.Value)
+	require.NoError(t, err)
+	start := time.Now().UTC().Add(-time.Minute)
+	end := start.Add(time.Second)
+	require.NoError(t, env.service.Ingest(ctx, principal, &created.Project, logstore.TraceSourceOTel, []*traceingest.SpanPart{
+		{TraceID: "t1", SpanID: "root", Name: "agent run", Kind: logstore.TraceSpanKindTask, StartTime: &start, EndTime: &end, SessionID: "s1"},
+		{TraceID: "t1", SpanID: "llm", ParentSpanIDs: []string{"root"}, Name: "chat", Kind: logstore.TraceSpanKindLLM, StartTime: &start, EndTime: &end, PromptTokens: 5, CompletionTokens: 2},
+	}))
+
+	// The trace opens before its first rollup has run.
+	var detail struct {
+		Trace logstore.Trace        `json:"trace"`
+		Spans []*logstore.TraceSpan `json:"spans"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "GET", "/api/traces/trace/"+projectID+"/t1", nil, &detail))
+	assert.Equal(t, "agent run", detail.Trace.Name)
+	assert.Len(t, detail.Spans, 2)
+	assert.Equal(t, fasthttp.StatusNotFound, env.call(t, "GET", "/api/traces/trace/"+projectID+"/absent", nil, nil))
+
+	require.NoError(t, env.service.FlushRollups(ctx))
+	var page logstore.TraceSearchResult
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "GET", "/api/traces?project_ids="+projectID+"&search=agent&limit=10", nil, &page))
+	require.Len(t, page.Traces, 1)
+	assert.Equal(t, 7, page.Traces[0].TotalTokens)
+	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "GET", "/api/traces?start_time=yesterday", nil, nil), "a time bound that does not parse is refused, not dropped")
+	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "GET", "/api/traces?limit=100000", nil, nil))
+	var overview struct {
+		Stats     logstore.TraceStats          `json:"stats"`
+		ByProject []logstore.TraceBreakdownRow `json:"by_project"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "GET", "/api/traces/stats", nil, &overview))
+	assert.Equal(t, int64(1), overview.Stats.TraceCount)
+	require.Len(t, overview.ByProject, 1)
+	for _, uri := range []string{"/api/traces/spans?kinds=llm", "/api/traces/histogram?bucket_size_seconds=60", "/api/traces/sessions", "/api/traces/filterdata", "/api/traces/connect", "/api/traces/projects"} {
+		assert.Equal(t, fasthttp.StatusOK, env.call(t, "GET", uri, nil, nil), uri)
+	}
+	var connect struct {
+		Endpoints map[string]string `json:"endpoints"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "GET", "/api/traces/connect", nil, &connect))
+	assert.Equal(t, "http://bifrost.test/tracing/braintrust", connect.Endpoints["braintrust"])
+
+	// Disabling the key in the dashboard stops ingest on the next request.
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "PUT", "/api/traces/keys/"+keyID, map[string]any{"name": "ci", "project_ids": []string{projectID}, "enabled": false}, nil))
+	_, err = env.service.Authenticate(ctx, keyResponse.Value)
+	assert.ErrorIs(t, err, traceingest.ErrUnauthorized)
+
+	require.NoError(t, env.store.CreateTraceUpload(ctx, &logstore.TraceUpload{ID: "upload-1", ProjectID: projectID, Source: logstore.TraceSourceBraintrust}))
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "DELETE", "/api/traces/projects/"+projectID, nil, nil))
+	_, err = env.store.FindTraceUpload(ctx, "upload-1")
+	assert.ErrorIs(t, err, logstore.ErrNotFound, "the project's uploads go with it")
+	spans, err := env.store.ListTraceSpans(ctx, projectID, "t1")
+	require.NoError(t, err)
+	assert.Empty(t, spans, "the project's traces go with it")
+	key, err := env.config.GetTracingKey(ctx, keyID)
+	require.NoError(t, err)
+	assert.Empty(t, key.ProjectIDs, "the key no longer points at the deleted project")
+	assert.Equal(t, fasthttp.StatusOK, env.call(t, "DELETE", "/api/traces/keys/"+keyID, nil, nil))
+	assert.Equal(t, fasthttp.StatusNotFound, env.call(t, "DELETE", "/api/traces/keys/"+keyID, nil, nil))
+}
+
+// failingDeleteStore fails the first DeleteTraces, as a database that drops mid-delete would.
+type failingDeleteStore struct {
+	logstore.LogStore
+	failed *atomic.Bool
+}
+
+func (s failingDeleteStore) DeleteTraces(ctx context.Context, keys []logstore.TraceKey) error {
+	if s.failed.CompareAndSwap(false, true) {
+		return errors.New("database went away")
+	}
+	return s.LogStore.DeleteTraces(ctx, keys)
+}
+
+// A project delete that fails partway can be retried. The project row is gone after the first
+// attempt, so the retry finds the leftover traces instead of answering 404 and leaving them.
+func TestDeleteProjectCanBeRetriedAfterAFailure(t *testing.T) {
+	env := newTracesAPITestEnv(t)
+	ctx := context.Background()
+	project := &tables.TableTraceProject{Name: "retried"}
+	require.NoError(t, env.config.CreateTraceProject(ctx, project))
+	require.NoError(t, env.store.UpsertTraceSpans(ctx, []*logstore.TraceSpan{{ProjectID: project.ID, TraceID: "t1", SpanID: "s", Source: logstore.TraceSourceOTel, StartTime: time.Now()}}))
+	_, err := env.store.RecomputeTraceRollup(ctx, project.ID, "t1")
+	require.NoError(t, err)
+
+	rt := router.New()
+	tracesHandler, err := NewTracesHandler(failingDeleteStore{LogStore: env.store, failed: &atomic.Bool{}}, env.config, mustTraceIngestHandler(t, env.service), logger)
+	require.NoError(t, err)
+	tracesHandler.RegisterRoutes(rt)
+	retry := &tracesAPITestEnv{router: rt, store: env.store, config: env.config, service: env.service}
+	assert.Equal(t, fasthttp.StatusInternalServerError, retry.call(t, "DELETE", "/api/traces/projects/"+project.ID, nil, nil))
+	assert.Equal(t, fasthttp.StatusOK, retry.call(t, "DELETE", "/api/traces/projects/"+project.ID, nil, nil), "the retry finishes the delete")
+	keys, err := env.store.ListProjectTraceKeys(ctx, project.ID, 10)
+	require.NoError(t, err)
+	assert.Empty(t, keys)
+	assert.Equal(t, fasthttp.StatusNotFound, retry.call(t, "DELETE", "/api/traces/projects/"+project.ID, nil, nil), "with nothing left it is not found")
+}
+
+// overflowingHistogramStore answers every histogram the way a store does when the bucket size splits
+// unbounded data into too many buckets.
+type overflowingHistogramStore struct {
+	logstore.LogStore
+}
+
+func (overflowingHistogramStore) GetTraceHistogram(context.Context, logstore.TraceFilters, int64) (*logstore.TraceHistogramResult, error) {
+	return nil, logstore.ErrTooManyHistogramBuckets
+}
+
+// A histogram with no time range that would return too many buckets is the caller's mistake, the
+// same 400 a bounded range gets, not a server error.
+func TestHistogramWithTooManyBucketsIsABadRequest(t *testing.T) {
+	env := newTracesAPITestEnv(t)
+	rt := router.New()
+	tracesHandler, err := NewTracesHandler(overflowingHistogramStore{LogStore: env.store}, env.config, mustTraceIngestHandler(t, env.service), logger)
+	require.NoError(t, err)
+	tracesHandler.RegisterRoutes(rt)
+	overflow := &tracesAPITestEnv{router: rt, store: env.store, config: env.config, service: env.service}
+	assert.Equal(t, fasthttp.StatusBadRequest, overflow.call(t, "GET", "/api/traces/histogram?bucket_size_seconds=1", nil, nil))
+}
+
+// A large bucket over a long range needs few buckets and is answered, however large the bucket:
+// the range check does not overflow.
+func TestHistogramAcceptsALargeBucket(t *testing.T) {
+	env := newTracesAPITestEnv(t)
+	assert.Equal(t, fasthttp.StatusOK, env.call(t, "GET", "/api/traces/histogram?start_time=2026-01-01T00:00:00Z&end_time=2026-01-02T00:00:00Z&bucket_size_seconds=3600", nil, nil), "hourly buckets over a day")
+	for _, bucket := range []string{"5000000", "7776000"} {
+		assert.Equal(t, fasthttp.StatusOK, env.call(t, "GET", "/api/traces/histogram?start_time=2026-01-01T00:00:00Z&end_time=2026-12-31T00:00:00Z&bucket_size_seconds="+bucket, nil, nil), bucket)
+	}
+	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "GET", "/api/traces/histogram?start_time=2026-01-01T00:00:00Z&end_time=2026-12-31T00:00:00Z&bucket_size_seconds=60", nil, nil), "a range of more than the bucket cap is refused")
+}
+
+// A bucket size that aligns the range outside the encodable years is a bad request, not a 500
+// from the response encoder.
+func TestHistogramRefusesAnUnencodableAlignedRange(t *testing.T) {
+	env := newTracesAPITestEnv(t)
+	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "GET", "/api/traces/histogram?start_time=1969-12-31T23:59:30Z&end_time=1969-12-31T23:59:50Z&bucket_size_seconds=100000000000", nil, nil))
+}
+
+// A bounded range is counted in Unix seconds, so bounds far enough apart to saturate a duration are
+// refused instead of building a zero-filled list of every bucket between them.
+func TestHistogramRefusesARangeTooLongForADuration(t *testing.T) {
+	env := newTracesAPITestEnv(t)
+	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "GET", "/api/traces/histogram?start_time=0001-01-01T00:00:00Z&end_time=9999-12-31T00:00:00Z&bucket_size_seconds=31536000", nil, nil))
+}
+
+// blockingSpanStore holds span writes until released, so a commit stays pending.
+type blockingSpanStore struct {
+	logstore.LogStore
+	entered chan struct{}
+	release chan struct{}
+	once    atomic.Bool
+}
+
+func (b *blockingSpanStore) UpsertTraceSpans(ctx context.Context, spans []*logstore.TraceSpan) error {
+	if b.once.CompareAndSwap(false, true) {
+		close(b.entered)
+		<-b.release
+	}
+	return b.LogStore.UpsertTraceSpans(ctx, spans)
+}
+
+// A retried project delete (the row is already gone) waits for commits still pending before it
+// lists and removes the project's traces, so a commit that lands late leaves nothing behind.
+func TestDeleteProjectRetryWaitsForPendingCommits(t *testing.T) {
+	ctx := context.Background()
+	blocking := &blockingSpanStore{entered: make(chan struct{}), release: make(chan struct{})}
+	env := newTracesAPITestEnvWith(t, func(store logstore.LogStore) logstore.LogStore {
+		blocking.LogStore = store
+		return blocking
+	})
+	var created struct {
+		Project tables.TableTraceProject `json:"project"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "agent"}, &created))
+	var keyResponse struct {
+		Value string `json:"value"`
+	}
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "ci", "project_ids": []string{created.Project.ID}, "default_project_id": created.Project.ID}, &keyResponse))
+	principal, err := env.service.Authenticate(ctx, keyResponse.Value)
+	require.NoError(t, err)
+
+	// The writer is released on every exit, before the service closes, so a failed step does not
+	// leave the committer waiting.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(blocking.release) }) }
+	t.Cleanup(release)
+
+	start := time.Now().UTC().Add(-time.Minute)
+	ingested := make(chan error, 1)
+	go func() {
+		ingested <- env.service.Ingest(ctx, principal, &created.Project, logstore.TraceSourceOTel, []*traceingest.SpanPart{{TraceID: "late", SpanID: "root", Name: "run", StartTime: &start}})
+	}()
+	select {
+	case <-blocking.entered:
+	case err := <-ingested:
+		t.Fatalf("the ingest ended before its write reached the blocker: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the ingest's write never reached the blocker")
+	}
+	// A first delete removed the row and failed before its barrier returned.
+	require.NoError(t, env.config.DeleteTraceProject(ctx, created.Project.ID))
+	deleted := make(chan int, 1)
+	go func() {
+		deleted <- env.call(t, "DELETE", "/api/traces/projects/"+created.Project.ID, nil, nil)
+	}()
+	select {
+	case code := <-deleted:
+		t.Fatalf("the delete answered %d while a commit was still pending", code)
+	case <-time.After(300 * time.Millisecond):
+	}
+	release()
+	select {
+	case code := <-deleted:
+		assert.Equal(t, fasthttp.StatusOK, code)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the delete did not answer once the commit was released")
+	}
+	require.NoError(t, <-ingested)
+	keys, err := env.store.ListProjectTraceKeys(ctx, created.Project.ID, 10)
+	require.NoError(t, err)
+	assert.Empty(t, keys, "the late commit's spans are removed too")
+}
+
+// failingListStore fails every ListProjectTraceKeys.
+type failingListStore struct {
+	logstore.LogStore
+}
+
+func (failingListStore) ListProjectTraceKeys(context.Context, string, int) ([]logstore.TraceKey, error) {
+	return nil, errors.New("database went away")
+}
+
+// When the project row is gone and the lookup for its leftover traces fails, the delete answers a
+// server error: whether traces are left is unknown, so it is not a 404.
+func TestDeleteProjectReportsAFailedLeftoverLookup(t *testing.T) {
+	env := newTracesAPITestEnv(t)
+	rt := router.New()
+	tracesHandler, err := NewTracesHandler(failingListStore{LogStore: env.store}, env.config, mustTraceIngestHandler(t, env.service), logger)
+	require.NoError(t, err)
+	tracesHandler.RegisterRoutes(rt)
+	failing := &tracesAPITestEnv{router: rt, store: env.store, config: env.config, service: env.service}
+	assert.Equal(t, fasthttp.StatusInternalServerError, failing.call(t, "DELETE", "/api/traces/projects/gone", nil, nil))
+}
+
+// callForAudit runs one request and returns the audit events it recorded.
+func (e *tracesAPITestEnv) callForAudit(t *testing.T, method, uri string, body any, out any) []string {
+	t.Helper()
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(method)
+	ctx.Request.SetRequestURI(uri)
+	if body != nil {
+		data, err := schemas.MarshalSorted(body)
+		require.NoError(t, err)
+		ctx.Request.SetBody(data)
+	}
+	e.router.Handler(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	if out != nil {
+		require.NoError(t, sonic.Unmarshal(ctx.Response.Body(), out))
+	}
+	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
+	var events []string
+	for _, change := range changes {
+		events = append(events, change.EventName)
+		assert.NotContains(t, string(change.After)+string(change.Before), "key_hash", "a snapshot never carries the key hash")
+	}
+	return events
+}
+
+// Every write to tracing projects and keys records its audit event once the write commits,
+// including the key bindings a project delete removes.
+func TestTracingConfigWritesAreAudited(t *testing.T) {
+	env := newTracesAPITestEnv(t)
+	var created struct {
+		Project tables.TableTraceProject `json:"project"`
+	}
+	assert.Equal(t, []string{"trace_project.created"}, env.callForAudit(t, "POST", "/api/traces/projects", map[string]any{"name": "agent"}, &created))
+	projectID := created.Project.ID
+	assert.Equal(t, []string{"trace_project.updated"}, env.callForAudit(t, "PUT", "/api/traces/projects/"+projectID, map[string]any{"name": "agent 2"}, nil))
+
+	var key struct {
+		Key map[string]any `json:"key"`
+	}
+	assert.Equal(t, []string{"tracing_key.created"}, env.callForAudit(t, "POST", "/api/traces/keys", map[string]any{"name": "ci", "project_ids": []string{projectID}}, &key))
+	keyID, _ := key.Key["id"].(string)
+	assert.Equal(t, []string{"tracing_key.updated"}, env.callForAudit(t, "PUT", "/api/traces/keys/"+keyID, map[string]any{"name": "ci 2", "project_ids": []string{projectID}}, nil))
+	assert.Equal(t, []string{"tracing_key.updated", "trace_project.deleted"}, env.callForAudit(t, "DELETE", "/api/traces/projects/"+projectID, nil, nil), "the key's binding to the project is removed first")
+	assert.Equal(t, []string{"tracing_key.deleted"}, env.callForAudit(t, "DELETE", "/api/traces/keys/"+keyID, nil, nil))
+}
+
+// The constructor refuses a missing store or config store, and accepts a missing ingest handler.
+func TestNewTracesHandlerRefusesMissingDependencies(t *testing.T) {
+	env := newTracesAPITestEnv(t)
+	_, err := NewTracesHandler(nil, env.config, nil, logger)
+	assert.ErrorIs(t, err, ErrMissingDependency)
+	_, err = NewTracesHandler(env.store, nil, nil, logger)
+	assert.ErrorIs(t, err, ErrMissingDependency)
+	_, err = NewTracesHandler(env.store, env.config, nil, logger)
+	assert.NoError(t, err)
+}
+
+// mustTraceIngestHandler builds the ingest handler a traces handler test passes along.
+func mustTraceIngestHandler(t *testing.T, service *traceingest.Service) *TraceIngestHandler {
+	t.Helper()
+	h, err := NewTraceIngestHandler(service, nil, logger)
+	require.NoError(t, err)
+	return h
+}

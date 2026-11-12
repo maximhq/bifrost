@@ -158,7 +158,7 @@ func generateBucketTimestamps(startTime, endTime *time.Time, bucketSizeSeconds i
 	endUnix := endTime.Unix()
 
 	// Align start time to bucket boundary
-	alignedStart := (startUnix / bucketSizeSeconds) * bucketSizeSeconds
+	alignedStart := startUnix - bucketRemainder(startUnix, bucketSizeSeconds)
 
 	// Generate all bucket timestamps
 	var timestamps []int64

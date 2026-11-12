@@ -2244,13 +2244,18 @@ func TestParseBucketSizeOverride(t *testing.T) {
 	// An aligned start and 5000 ten-minute buckets, with the end halfway into the last one.
 	capStart := end.Add(-(4999*600 + 300) * time.Second)
 	overCapStart := capStart.Add(-600 * time.Second)
+	// The first bucket of a pre-epoch window starts at the floor boundary (-60), so these
+	// bounds span 5001 buckets and a window one second shorter spans 5000.
+	preEpochStart, preEpochEnd := time.Unix(-30, 0).UTC(), time.Unix(299940, 0).UTC()
 	cases := []struct {
 		name    string
 		raw     string
 		start   *time.Time
+		end     *time.Time
 		want    int64
 		wantErr bool
 	}{
+		{name: "pre-epoch window over the cap", raw: "60", start: &preEpochStart, end: &preEpochEnd, wantErr: true},
 		{name: "empty value", raw: "", start: &week, wantErr: true},
 		{name: "reversed window", raw: "600", start: &after, wantErr: true},
 		{name: "exactly the bucket cap", raw: "600", start: &capStart, want: 600},
@@ -2266,8 +2271,8 @@ func TestParseBucketSizeOverride(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var endPtr *time.Time
-			if tc.start != nil {
+			endPtr := tc.end
+			if endPtr == nil && tc.start != nil {
 				endPtr = &end
 			}
 			got, err := parseBucketSizeOverride(tc.raw, tc.start, endPtr)
