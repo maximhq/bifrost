@@ -682,6 +682,25 @@ func TestConcurrentProjectCreationsKeepEveryGrant(t *testing.T) {
 	assert.ElementsMatch(t, []string{"p1", first.ID, second.ID}, key.ProjectIDs, "both grants are kept")
 }
 
+// TestIngestRefusesAnInvalidSpanBeforeCountingItsRate pins that a span with an ID over its column
+// width is refused as invalid, an error no retry fixes, and spends none of the key's span cap.
+func TestIngestRefusesAnInvalidSpanBeforeCountingItsRate(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, Config{MaxSpansPerSecond: 1})
+	env.service.now = newFakeClock().Now // every request counts in one second
+	for name, part := range map[string]*SpanPart{
+		"trace id":  {TraceID: strings.Repeat("t", 129), SpanID: "a", StartTime: at(0)},
+		"span id":   {TraceID: "t1", SpanID: strings.Repeat("s", 129), StartTime: at(0)},
+		"parent id": {TraceID: "t1", SpanID: "a", ParentSpanIDs: []string{strings.Repeat("p", 129)}, StartTime: at(0)},
+	} {
+		err := env.service.Ingest(ctx, env.key, env.project, logstore.TraceSourceOTel, []*SpanPart{part})
+		assert.ErrorIs(t, err, ErrInvalidSpan, name)
+		assert.NotErrorIs(t, err, ErrRateLimited, name)
+	}
+	require.NoError(t, env.service.Ingest(ctx, env.key, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t1", SpanID: "ok", StartTime: at(0)}}),
+		"the refused requests did not use the cap")
+}
+
 // TestRetentionAndRateLimit pins per-project retention and the per-key span cap.
 func TestRetentionAndRateLimit(t *testing.T) {
 	ctx := context.Background()
@@ -887,6 +906,84 @@ func TestContentAttributesFollowTheContentSwitchAndMasks(t *testing.T) {
 	require.Len(t, parts, 1)
 	for _, stored := range []string{fmt.Sprint(spans[0].AttributesParsed), parts[0].Payload} {
 		assert.NotContains(t, stored, "a@b.co")
+	}
+}
+
+// TestEventContentFollowsTheContentSwitchUnderAnyKey pins that the content controls reach the
+// span events also when a span attribute named events moves them to otel.events, and leave
+// that attribute as the span sent it.
+func TestEventContentFollowsTheContentSwitchUnderAnyKey(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, Config{})
+	clash := func(traceID string) *SpanPart {
+		return MapOTelSpan(&OTelSpan{TraceID: traceID, SpanID: "s", Name: "chat", StartTime: *at(0),
+			Attributes: map[string]any{"events": "tag"},
+			Events:     []OTelEvent{{Name: "gen_ai.user.message", Time: *at(1), Attributes: map[string]any{"content": "secret from a@b.co"}}},
+		})
+	}
+	quiet := *env.key
+	quiet.LogContent = false
+	require.NoError(t, env.service.Ingest(ctx, &quiet, env.project, logstore.TraceSourceOTel, []*SpanPart{clash("t1")}))
+
+	env.project.MaskingRules = []tables.TraceMaskingRule{{Name: "email", Pattern: `[\w.]+@[\w.]+`, Replacement: "[email]"}}
+	env.project.UpdatedAt = time.Now()
+	require.NoError(t, env.service.Ingest(ctx, env.key, env.project, logstore.TraceSourceOTel, []*SpanPart{clash("t2")}))
+
+	for traceID, hidden := range map[string]string{"t1": "secret", "t2": "a@b.co"} {
+		spans, err := env.store.ListTraceSpans(ctx, "p1", traceID)
+		require.NoError(t, err)
+		require.Len(t, spans, 1)
+		parts, err := env.store.ListTraceSpanParts(ctx, "p1", traceID, "s")
+		require.NoError(t, err)
+		require.Len(t, parts, 1)
+		for _, stored := range []string{fmt.Sprint(spans[0].AttributesParsed), parts[0].Payload} {
+			assert.NotContains(t, stored, hidden, "trace %s", traceID)
+		}
+		assert.Equal(t, "tag", spans[0].AttributesParsed["events"], "trace %s keeps the span's own attribute", traceID)
+		events, _ := spans[0].AttributesParsed["otel.events"].([]any)
+		require.Len(t, events, 1, "trace %s keeps the event", traceID)
+		assert.Equal(t, "gen_ai.user.message", events[0].(map[string]any)["name"])
+	}
+}
+
+// TestLinkAttributesFollowTheContentSwitchAndMasks pins that a content key in a span link's
+// attributes is hidden and masked like the same key on the span, under any key the links are stored
+// under, while a link's other attributes stay as sent.
+func TestLinkAttributesFollowTheContentSwitchAndMasks(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, Config{})
+	linked := func(traceID string) *SpanPart {
+		return MapOTelSpan(&OTelSpan{TraceID: traceID, SpanID: "s", Name: "chat", StartTime: *at(0),
+			Attributes: map[string]any{"links": "tag"},
+			Links: []OTelLink{{TraceID: "other", SpanID: "o", Attributes: map[string]any{
+				"gen_ai.input.messages": "secret from a@b.co", "retry.count": "3",
+				// Content families count on a link whether or not the span itself has the family.
+				"llm.input_messages.0.message.content": "secret from a@b.co", "gen_ai.completion.0.content": "secret from a@b.co",
+			}}},
+		})
+	}
+	quiet := *env.key
+	quiet.LogContent = false
+	require.NoError(t, env.service.Ingest(ctx, &quiet, env.project, logstore.TraceSourceOTel, []*SpanPart{linked("t1")}))
+	env.project.MaskingRules = []tables.TraceMaskingRule{{Name: "email", Pattern: `[\w.]+@[\w.]+`, Replacement: "[email]"}}
+	env.project.UpdatedAt = time.Now()
+	require.NoError(t, env.service.Ingest(ctx, env.key, env.project, logstore.TraceSourceOTel, []*SpanPart{linked("t2")}))
+
+	for traceID, hidden := range map[string]string{"t1": "secret", "t2": "a@b.co"} {
+		spans, err := env.store.ListTraceSpans(ctx, "p1", traceID)
+		require.NoError(t, err)
+		require.Len(t, spans, 1)
+		parts, err := env.store.ListTraceSpanParts(ctx, "p1", traceID, "s")
+		require.NoError(t, err)
+		require.Len(t, parts, 1)
+		for _, stored := range []string{fmt.Sprint(spans[0].AttributesParsed), parts[0].Payload} {
+			assert.NotContains(t, stored, hidden, "trace %s", traceID)
+		}
+		assert.Equal(t, "tag", spans[0].AttributesParsed["links"], "trace %s keeps the span's own attribute", traceID)
+		links, _ := spans[0].AttributesParsed["otel.links"].([]any)
+		require.Len(t, links, 1, "trace %s keeps the link", traceID)
+		attributes, _ := links[0].(map[string]any)["attributes"].(map[string]any)
+		assert.Equal(t, "3", attributes["retry.count"], "trace %s keeps the link's metadata", traceID)
 	}
 }
 

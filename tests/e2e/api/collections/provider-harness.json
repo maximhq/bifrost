@@ -380785,6 +380785,381 @@
       ]
     },
     {
+      "name": "458. Tracing ingest: OTLP export routes (tracing)",
+      "description": "The OTLP trace ingest routes (/tracing/otel/v1/traces and /tracing/arize) had no harness case. These cases need no provider spend: a project and an ingest key are created, an OTLP/JSON export is posted to each route and its span is read back from the dashboard API, an unknown key answers 401, an export holding a span with an oversized trace id stores the valid span and reports the other in partial_success.rejected_spans, and the key and project are deleted at the end.",
+      "item": [
+        {
+          "name": "openai tracing ingest: POST /api/traces/projects creates the project the export lands in",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('tracingOtlpRunId', pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var created = null; try { created = pm.response.json().project; } catch (e) { created = null; }",
+                  "if (created && typeof created.id === 'string' && created.id) { pm.collectionVariables.set('tracingOtlpProjectId', created.id); }",
+                  "pm.test('tracing: the ingest project is created', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(created && created.id, 'project.id: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/traces/projects",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness otlp project {{tracingOtlpRunId}}\"}"
+            }
+          }
+        },
+        {
+          "name": "openai tracing ingest: POST /api/traces/keys issues an ingest key for the project",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = null; try { body = pm.response.json(); } catch (e) { body = null; }",
+                  "if (body && body.key && body.key.id) { pm.collectionVariables.set('tracingOtlpKeyId', body.key.id); }",
+                  "if (body && typeof body.value === 'string') { pm.collectionVariables.set('tracingOtlpKeyValue', body.value); }",
+                  "pm.test('tracing: an ingest key is issued', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text().replace(/\"value\":\"[^\"]*\"/, '\"value\":\"...\"')).to.equal(200);",
+                  "  pm.expect(body.value, 'the secret is returned once').to.be.a('string').that.is.not.empty;",
+                  "  pm.expect(body.key.id, 'key.id').to.be.a('string').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/traces/keys",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"name\":\"harness otlp key {{tracingOtlpRunId}}\",\"project_ids\":[\"{{tracingOtlpProjectId}}\"],\"default_project_id\":\"{{tracingOtlpProjectId}}\",\"log_content\":true,\"enabled\":true}"
+            }
+          }
+        },
+        {
+          "name": "[NO-CONTENT] openai tracing ingest: POST /tracing/otel/v1/traces stores an OTLP/JSON export",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: an OTLP/JSON export is acknowledged with nothing rejected', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.partialSuccess, 'partialSuccess: ' + pm.response.text()).to.equal(undefined);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tracingOtlpKeyValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/tracing/otel/v1/traces",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"harness otlp\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"harness\"},\"spans\":[{\"traceId\":\"5b8efff798038103d269b633813fc60c\",\"spanId\":\"a1b2c3d4e5f60718\",\"name\":\"harness otel span\",\"kind\":1,\"startTimeUnixNano\":\"1700000000000000000\",\"endTimeUnixNano\":\"1700000001000000000\"}]}]}]}"
+            }
+          }
+        },
+        {
+          "name": "openai tracing: GET /api/traces/trace/{project}/{trace} returns the span exported to /tracing/otel/v1/traces",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the exported span is stored and readable', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.spans, 'spans: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(body.spans[0].span_id, 'span_id: ' + pm.response.text()).to.equal('a1b2c3d4e5f60718');",
+                  "  pm.expect(body.spans[0].trace_id).to.equal('5b8efff798038103d269b633813fc60c');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/trace/{{tracingOtlpProjectId}}/5b8efff798038103d269b633813fc60c"
+          }
+        },
+        {
+          "name": "[NO-CONTENT] openai tracing ingest: POST /tracing/arize stores an OTLP/JSON export",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: an Arize-route export is acknowledged with nothing rejected', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.partialSuccess, 'partialSuccess: ' + pm.response.text()).to.equal(undefined);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tracingOtlpKeyValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/tracing/arize",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"harness otlp\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"harness\"},\"spans\":[{\"traceId\":\"6c9f00a8a9149214e37ac744924ad71d\",\"spanId\":\"b2c3d4e5f6071829\",\"name\":\"harness arize span\",\"kind\":1,\"startTimeUnixNano\":\"1700000000000000000\",\"endTimeUnixNano\":\"1700000001000000000\"}]}]}]}"
+            }
+          }
+        },
+        {
+          "name": "openai tracing: GET /api/traces/trace/{project}/{trace} returns the span exported to /tracing/arize",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the exported span is stored and readable', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.spans, 'spans: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(body.spans[0].span_id, 'span_id: ' + pm.response.text()).to.equal('b2c3d4e5f6071829');",
+                  "  pm.expect(body.spans[0].trace_id).to.equal('6c9f00a8a9149214e37ac744924ad71d');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/trace/{{tracingOtlpProjectId}}/6c9f00a8a9149214e37ac744924ad71d"
+          }
+        },
+        {
+          "name": "[EXPECT-401] openai tracing ingest: POST /tracing/otel/v1/traces with an unknown key is refused",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: an unknown ingest key is refused', function () {",
+                  "  pm.expect(pm.response.code, 'expected 401: ' + pm.response.text()).to.equal(401);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer bf-tr-harness-not-a-key"
+              }
+            ],
+            "url": "{{baseUrl}}/tracing/otel/v1/traces",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"harness otlp\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"harness\"},\"spans\":[{\"traceId\":\"5b8efff798038103d269b633813fc60c\",\"spanId\":\"c3d4e5f607182930\",\"name\":\"never stored\",\"kind\":1,\"startTimeUnixNano\":\"1700000000000000000\",\"endTimeUnixNano\":\"1700000001000000000\"}]}]}]}"
+            }
+          }
+        },
+        {
+          "name": "[NO-CONTENT] openai tracing ingest: POST /tracing/otel/v1/traces leaves out a span with an oversized trace id",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the oversized span is reported as rejected, not retried', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.partialSuccess, 'partialSuccess: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(String(body.partialSuccess.rejectedSpans), 'rejectedSpans: ' + pm.response.text()).to.equal('1');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tracingOtlpKeyValue}}"
+              }
+            ],
+            "url": "{{baseUrl}}/tracing/otel/v1/traces",
+            "body": {
+              "mode": "raw",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              },
+              "raw": "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"7da111b9ba25a325f48bd855a35be82e\",\"spanId\":\"d4e5f60718293a4b\",\"name\":\"kept\",\"startTimeUnixNano\":\"1700000000000000000\",\"endTimeUnixNano\":\"1700000001000000000\"},{\"traceId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"spanId\":\"e5f60718293a4b5c\",\"name\":\"oversized trace id\",\"startTimeUnixNano\":\"1700000000000000000\"}]}]}]}"
+            }
+          }
+        },
+        {
+          "name": "openai tracing: GET /api/traces/trace/{project}/{trace} returns the span exported to /tracing/otel/v1/traces beside an oversized span",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the exported span is stored and readable', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.spans, 'spans: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(body.spans[0].span_id, 'span_id: ' + pm.response.text()).to.equal('d4e5f60718293a4b');",
+                  "  pm.expect(body.spans[0].trace_id).to.equal('7da111b9ba25a325f48bd855a35be82e');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/trace/{{tracingOtlpProjectId}}/7da111b9ba25a325f48bd855a35be82e"
+          }
+        },
+        {
+          "name": "openai tracing ingest: DELETE /api/traces/keys/{id} removes the ingest key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the ingest key is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().deleted, 'deleted: ' + pm.response.text()).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/keys/{{tracingOtlpKeyId}}"
+          }
+        },
+        {
+          "name": "openai tracing ingest: DELETE /api/traces/projects/{id} removes the project and its spans",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tracing: the ingest project is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(pm.response.json().deleted, 'deleted: ' + pm.response.text()).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/traces/projects/{{tracingOtlpProjectId}}"
+          }
+        }
+      ]
+    },
+    {
       "name": "455. Datasets CSV import and export, and rows from logs and sessions (evals datasets curation) [SERIAL]",
       "description": "The dataset CSV import and export routes and the two curation routes (rows from logs, rows from sessions) had no harness case. A dataset with an input and an expected_output column is created; a two-line CSV is imported and the dataset is exported as CSV with the imported cell in it. One gpt-4o-mini request is sent under a fresh session and waited for in the log listing; its log is then added as a row, its session is added as a row, and an unknown session is skipped with its reason. The draft then holds three rows. The seeded log and the dataset are deleted at the end.",
       "item": [
