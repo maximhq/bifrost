@@ -722,3 +722,14 @@ func TestImageGenToolUsageLogRoundTrip(t *testing.T) {
 	require.NoError(t, zero.SerializeFields())
 	assert.NotContains(t, zero.TokenUsage, "tool_usage")
 }
+
+// The input fingerprint is a matching key for the trace linker: a log row served through the API
+// never carries it, so a reader cannot test guesses against a hash of a prompt that was not logged.
+func TestLogJSONOmitsTheInputFingerprint(t *testing.T) {
+	fingerprint := "abc123"
+	traceID := "t1"
+	data, err := json.Marshal(&Log{ID: "l1", InputFingerprint: &fingerprint, TraceID: &traceID})
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "input_fingerprint")
+	assert.Contains(t, string(data), `"trace_id":"t1"`)
+}
