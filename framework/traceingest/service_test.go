@@ -1243,3 +1243,63 @@ func TestNewSpanOfSeveralRequestsInABatchOutlivesNoneOfItsParts(t *testing.T) {
 		}
 	}
 }
+
+// blockingEnrichStore holds an enrichment write until release is closed, and reports when a
+// commit starts storing parts.
+type blockingEnrichStore struct {
+	logstore.TraceStore
+	entered       chan struct{}
+	release       chan struct{}
+	commitStarted chan struct{}
+	enterOnce     sync.Once
+	commitOnce    sync.Once
+}
+
+// UpdateTraceSpanEnrichment signals that the enrichment write runs and waits for release.
+func (s *blockingEnrichStore) UpdateTraceSpanEnrichment(ctx context.Context, projectID, traceID, spanID string, enrichment logstore.TraceSpanEnrichment) error {
+	s.enterOnce.Do(func() { close(s.entered) })
+	<-s.release
+	return s.TraceStore.UpdateTraceSpanEnrichment(ctx, projectID, traceID, spanID, enrichment)
+}
+
+// BatchCreateTraceSpanParts signals that a commit started writing.
+func (s *blockingEnrichStore) BatchCreateTraceSpanParts(ctx context.Context, parts []*logstore.TraceSpanPart) (int, error) {
+	s.commitOnce.Do(func() { close(s.commitStarted) })
+	return s.TraceStore.BatchCreateTraceSpanParts(ctx, parts)
+}
+
+// The fold commit and enrichment write spans one at a time. On ClickHouse an enrichment reads a
+// span, patches it and inserts it again; a commit in between would be replaced by the stale copy.
+func TestCommitWaitsForAnEnrichmentWrite(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, Config{RollupInterval: time.Hour})
+	store := &blockingEnrichStore{TraceStore: env.store, entered: make(chan struct{}), release: make(chan struct{}), commitStarted: make(chan struct{})}
+	service := NewService(store, env.config, Config{RollupInterval: time.Hour}, testLogger{})
+	t.Cleanup(service.Close)
+	principal, err := service.Authenticate(ctx, "bf-tr-test")
+	require.NoError(t, err)
+
+	enriched := make(chan error, 1)
+	go func() {
+		enriched <- service.updateEnrichment(ctx, "p1", "t1", "s", logstore.TraceSpanEnrichment{LinkMethod: new(LinkMethodHeader)})
+	}()
+	<-store.entered
+	ingested := make(chan error, 1)
+	go func() {
+		ingested <- service.Ingest(ctx, principal, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t1", SpanID: "s", Kind: logstore.TraceSpanKindLLM, StartTime: at(0)}})
+	}()
+	select {
+	case <-store.commitStarted:
+		close(store.release)
+		t.Fatal("the commit wrote while an enrichment write was running")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(store.release)
+	<-enriched
+	select {
+	case <-store.commitStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the commit did not run once the enrichment write finished")
+	}
+	require.NoError(t, <-ingested)
+}

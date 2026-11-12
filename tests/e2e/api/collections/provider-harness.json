@@ -380660,6 +380660,198 @@
       ]
     },
     {
+      "name": "456. Gateway log rows record the trace a request names (trace-link)",
+      "description": "A gateway request can name the trace an observability SDK pushes, so the trace matcher links the SDK's model span to the gateway call and counts its usage once. The log row records the named trace and parent span (trace_id, parent_span_id) and the provider's own response id (provider_response_id), which SDK spans also record. The fingerprint of the last user message the matcher falls back on is stored on the row but never served in the log's JSON.\n\n456.1 names the trace with x-bf-trace-id and x-bf-parent-span-id. 456.2 names it with a W3C traceparent header. 456.3 is a control: a request that names no trace records no trace_id or parent_span_id, and still records its provider_response_id.",
+      "item": [
+        {
+          "name": "456.1 openai/gpt-4o-mini /v1/chat/completions with x-bf-trace-id and x-bf-parent-span-id records the trace link (trace-link)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "pm.test('x-bf-trace-id: chat succeeded', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                  "var reqId = pm.response.headers.get('x-request-id');",
+                  "pm.test('x-bf-trace-id: x-request-id echoed', function () { pm.expect(reqId, 'x-request-id header').to.be.a('string').and.not.empty; });",
+                  "// The log row is written by the batching writer, so poll the logs API for it. Bounded: ten reads a second apart.",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      pm.test('x-bf-trace-id: trace_id and parent_span_id are the named ones', function () { pm.expect(j.trace_id, JSON.stringify(j)).to.eql('4bf92f3577b34da6a3ce929d0e0e4736'); pm.expect(j.parent_span_id, JSON.stringify(j)).to.eql('00f067aa0ba902b7'); });",
+                  "      pm.test('x-bf-trace-id: provider_response_id is the response id', function () { pm.expect(j.provider_response_id, JSON.stringify(j)).to.be.a('string').and.not.empty; pm.expect(j.provider_response_id, JSON.stringify(j)).to.eql(body.id); });",
+                  "      pm.test('x-bf-trace-id: the input fingerprint is never served', function () { pm.expect(j, JSON.stringify(j)).to.not.have.property('input_fingerprint'); });",
+                  "      return;",
+                  "    }",
+                  "    // Only a 404 means the batching writer has not written the row yet.",
+                  "    if (!err && res.code === 404 && attempt < 10) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('x-bf-trace-id: log row appeared', function () { pm.expect.fail('log ' + reqId + (err ? ' lookup failed: ' + String(err) : (res.code === 404 ? ' never appeared' : ' lookup returned ' + res.code + ': ' + res.text()))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-trace-id",
+                "value": "4bf92f3577b34da6a3ce929d0e0e4736"
+              },
+              {
+                "key": "x-bf-parent-span-id",
+                "value": "00f067aa0ba902b7"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [{\"role\":\"user\",\"content\":\"Say hi\"}],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "456.2 openai/gpt-4o-mini /v1/chat/completions with traceparent records the trace link (trace-link)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "pm.test('traceparent: chat succeeded', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                  "var reqId = pm.response.headers.get('x-request-id');",
+                  "pm.test('traceparent: x-request-id echoed', function () { pm.expect(reqId, 'x-request-id header').to.be.a('string').and.not.empty; });",
+                  "// The log row is written by the batching writer, so poll the logs API for it. Bounded: ten reads a second apart.",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      pm.test('traceparent: trace_id and parent_span_id come from traceparent', function () { pm.expect(j.trace_id, JSON.stringify(j)).to.eql('4bf92f3577b34da6a3ce929d0e0e4736'); pm.expect(j.parent_span_id, JSON.stringify(j)).to.eql('00f067aa0ba902b7'); });",
+                  "      pm.test('traceparent: provider_response_id is the response id', function () { pm.expect(j.provider_response_id, JSON.stringify(j)).to.be.a('string').and.not.empty; pm.expect(j.provider_response_id, JSON.stringify(j)).to.eql(body.id); });",
+                  "      pm.test('traceparent: the input fingerprint is never served', function () { pm.expect(j, JSON.stringify(j)).to.not.have.property('input_fingerprint'); });",
+                  "      return;",
+                  "    }",
+                  "    // Only a 404 means the batching writer has not written the row yet.",
+                  "    if (!err && res.code === 404 && attempt < 10) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('traceparent: log row appeared', function () { pm.expect.fail('log ' + reqId + (err ? ' lookup failed: ' + String(err) : (res.code === 404 ? ' never appeared' : ' lookup returned ' + res.code + ': ' + res.text()))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "traceparent",
+                "value": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [{\"role\":\"user\",\"content\":\"Say hi\"}],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "456.3 openai/gpt-4o-mini /v1/chat/completions naming no trace records no trace link (trace-link)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = {};",
+                  "try { body = pm.response.json(); } catch (e) {}",
+                  "pm.test('no trace: chat succeeded', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                  "var reqId = pm.response.headers.get('x-request-id');",
+                  "pm.test('no trace: x-request-id echoed', function () { pm.expect(reqId, 'x-request-id header').to.be.a('string').and.not.empty; });",
+                  "// The log row is written by the batching writer, so poll the logs API for it. Bounded: ten reads a second apart.",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    if (!err && res.code === 200) {",
+                  "      var j = res.json();",
+                  "      pm.test('no trace: trace_id and parent_span_id are absent', function () { pm.expect(j.trace_id, JSON.stringify(j)).to.be.undefined; pm.expect(j.parent_span_id, JSON.stringify(j)).to.be.undefined; });",
+                  "      pm.test('no trace: provider_response_id is the response id', function () { pm.expect(j.provider_response_id, JSON.stringify(j)).to.be.a('string').and.not.empty; pm.expect(j.provider_response_id, JSON.stringify(j)).to.eql(body.id); });",
+                  "      pm.test('no trace: the input fingerprint is never served', function () { pm.expect(j, JSON.stringify(j)).to.not.have.property('input_fingerprint'); });",
+                  "      return;",
+                  "    }",
+                  "    // Only a 404 means the batching writer has not written the row yet.",
+                  "    if (!err && res.code === 404 && attempt < 10) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('no trace: log row appeared', function () { pm.expect.fail('log ' + reqId + (err ? ' lookup failed: ' + String(err) : (res.code === 404 ? ' never appeared' : ' lookup returned ' + res.code + ': ' + res.text()))); });",
+                  "  });",
+                  "}",
+                  "checkLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [{\"role\":\"user\",\"content\":\"Say hi\"}],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "453. CoreWeave Forge provider (coreweave_forge provider)",
       "description": "CoreWeave Forge is reached through its OpenAI-compatible serverless inference API for chat completions (sync, streaming, tools, structured outputs, vision, reasoning), text completions (sync and streaming), Responses (through chat completions), and list models. Keys support optional non-secret coreweave_forge_key_config.project routing metadata, and flat-shaped upstream errors surface their provider message. These cases pin chat completions, streaming, text completions, reasoning, flat upstream 404 error messaging, and provider key project config round-tripping.",
       "item": [

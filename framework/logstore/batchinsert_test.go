@@ -207,3 +207,33 @@ func TestBatchUpdateWritesFinalVisibility(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, hidden.ContentHidden, "a final hidden decision sets the flag")
 }
+
+// TestBatchUpdateClearsTheFingerprintOfAHiddenCompletion: a row stored visible with an input
+// fingerprint and completed as hidden ends with no fingerprint, since the update skips nil fields.
+func TestBatchUpdateClearsTheFingerprintOfAHiddenCompletion(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "fingerprint.db")}, testLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+
+	now := time.Now().UTC()
+	for _, id := range []string{"hidden-at-completion", "visible-at-completion"} {
+		require.NoError(t, store.CreateIfNotExists(ctx, &Log{
+			ID: id, Timestamp: now, CreatedAt: now, Object: "chat.completion", Provider: "openai", Model: "gpt-4o",
+			Status: "processing", InputFingerprint: new("fp-1"),
+		}))
+	}
+	require.NoError(t, store.BatchUpdate(ctx, []*Log{
+		{ID: "hidden-at-completion", Status: "success", ContentHidden: true},
+		{ID: "visible-at-completion", Status: "success"},
+	}))
+
+	hidden, err := store.FindByID(ctx, "hidden-at-completion")
+	require.NoError(t, err)
+	require.True(t, hidden.ContentHidden)
+	require.Nil(t, hidden.InputFingerprint, "a hidden row keeps no input hash")
+	visible, err := store.FindByID(ctx, "visible-at-completion")
+	require.NoError(t, err)
+	require.NotNil(t, visible.InputFingerprint)
+	require.Equal(t, "fp-1", *visible.InputFingerprint, "a visible row keeps its input hash")
+}

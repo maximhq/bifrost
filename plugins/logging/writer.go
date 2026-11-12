@@ -916,6 +916,7 @@ func (p *LoggerPlugin) persistEvictedPartial(key any, pending *PendingLogData) {
 		dropCapturedInput(partial)
 	}
 	partial.ContentHidden = !policy.visible()
+	dropHiddenFingerprint(partial)
 	if !p.tryEnqueueLogEntry(partial, nil) {
 		// Nothing persisted: keep the entry so its input survives. The next sweep
 		// retries the insert, or a completion takes the entry and writes the full
@@ -1415,6 +1416,7 @@ func buildInitialLogEntry(pending *PendingLogData) *logstore.Log {
 	entry.ClientIP = optionalString(pending.InitialData.ClientIP)
 	applyApp(entry, pending.InitialData.App)
 	applyAgentCorrelationID(entry, pending.InitialData.AgentCorrelationID)
+	applyTraceLink(entry, pending.InitialData.TraceLink)
 	return entry
 }
 
@@ -1456,6 +1458,7 @@ func buildCompleteLogEntryFromPending(pending *PendingLogData) *logstore.Log {
 	entry.ClientIP = optionalString(pending.InitialData.ClientIP)
 	applyApp(entry, pending.InitialData.App)
 	applyAgentCorrelationID(entry, pending.InitialData.AgentCorrelationID)
+	applyTraceLink(entry, pending.InitialData.TraceLink)
 	return entry
 }
 

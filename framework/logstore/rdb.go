@@ -1264,6 +1264,13 @@ func (s *RDBLogStore) BatchUpdate(ctx context.Context, entries []*Log) error {
 			if err := tx.Model(&Log{}).Where("id = ?", entry.ID).UpdateColumn("content_hidden", entry.ContentHidden).Error; err != nil {
 				return err
 			}
+			// Updates also skips a nil pointer, so the cleared fingerprint of a hidden row is
+			// written explicitly: a hidden row keeps no hash of its input.
+			if entry.ContentHidden {
+				if err := tx.Model(&Log{}).Where("id = ?", entry.ID).UpdateColumn("input_fingerprint", nil).Error; err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	})
