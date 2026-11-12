@@ -72,8 +72,11 @@ func (h *TracesHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.
 var tracesHandlerExtensions []func(h *TracesHandler, r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware)
 
 // storeContext bounds one dashboard query.
+// traceStoreTimeout bounds one dashboard request's store work.
+var traceStoreTimeout = 30 * time.Second
+
 func (h *TracesHandler) storeContext() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), 30*time.Second)
+	return context.WithTimeout(context.Background(), traceStoreTimeout)
 }
 
 func (h *TracesHandler) fail(ctx *fasthttp.RequestCtx, action string, err error) {
