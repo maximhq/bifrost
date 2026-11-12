@@ -1,0 +1,1555 @@
+package logstore
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func newTraceTestStore(t *testing.T) *RDBLogStore {
+	t.Helper()
+	store, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "traces.db")}, testLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+	return store
+}
+
+// newPostgresTraceTestStore returns a store on fresh trace tables in the package's Postgres test
+// schema, and skips when Postgres is not reachable.
+func newPostgresTraceTestStore(t *testing.T) *RDBLogStore {
+	t.Helper()
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("Postgres not available, skipping")
+	}
+	for _, model := range traceModels() {
+		require.NoError(t, db.Migrator().DropTable(model))
+	}
+	require.NoError(t, db.AutoMigrate(traceModels()...))
+	return &RDBLogStore{db: db, logger: testLogger{}}
+}
+
+// TestTraceSpanPartsAreStoredOncePerContent pins the retry rule: an SDK that resends a batch stores
+// no second copy of a part, while a different payload for the same span is kept as its own part.
+func TestTraceSpanPartsAreStoredOncePerContent(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	base := &TraceSpanPart{ProjectID: "p1", TraceID: "t1", SpanID: "s1", RowID: "row-1", Source: TraceSourceBraintrust, ReceivedAt: now, Payload: `{"input":"hi"}`}
+	merge := &TraceSpanPart{ProjectID: "p1", TraceID: "t1", SpanID: "s1", RowID: "row-1", Source: TraceSourceBraintrust, ReceivedAt: now.Add(time.Second), IsMerge: true, Payload: `{"output":"hello"}`}
+	inserted, err := store.BatchCreateTraceSpanParts(ctx, []*TraceSpanPart{base, merge})
+	require.NoError(t, err)
+	assert.Equal(t, 2, inserted)
+
+	retry := &TraceSpanPart{ProjectID: "p1", TraceID: "t1", SpanID: "s1", RowID: "row-1", Source: TraceSourceBraintrust, ReceivedAt: now.Add(time.Minute), Payload: `{"input":"hi"}`}
+	inserted, err = store.BatchCreateTraceSpanParts(ctx, []*TraceSpanPart{retry})
+	require.NoError(t, err)
+	assert.Zero(t, inserted, "a resent part with the same content is not stored twice")
+
+	parts, err := store.ListTraceSpanParts(ctx, "p1", "t1", "s1")
+	require.NoError(t, err)
+	require.Len(t, parts, 2)
+	assert.False(t, parts[0].IsMerge, "parts come back in receive order")
+	assert.True(t, parts[1].IsMerge)
+	assert.Equal(t, now, parts[0].ReceivedAt.UTC(), "the first receive time is kept, not the retry's")
+
+	other, err := store.ListTraceSpanParts(ctx, "p2", "t1", "s1")
+	require.NoError(t, err)
+	assert.Empty(t, other, "parts are scoped to their project")
+}
+
+// TestTraceSpanIdentityIsProjectTraceSpan pins the span key. OTLP span ids are unique only inside
+// one trace, so the same span id in two traces, or in two projects, must stay two rows.
+func TestTraceSpanIdentityIsProjectTraceSpan(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	start := time.Now().UTC().Truncate(time.Millisecond)
+
+	spans := []*TraceSpan{
+		{ProjectID: "p1", TraceID: "t1", SpanID: "s1", Name: "root", Kind: TraceSpanKindTask, Source: TraceSourceOTel, StartTime: start},
+		{ProjectID: "p1", TraceID: "t2", SpanID: "s1", Name: "other trace", Kind: TraceSpanKindTask, Source: TraceSourceOTel, StartTime: start},
+		{ProjectID: "p2", TraceID: "t1", SpanID: "s1", Name: "other project", Kind: TraceSpanKindTask, Source: TraceSourceOTel, StartTime: start},
+	}
+	require.NoError(t, store.UpsertTraceSpans(ctx, spans))
+
+	for _, want := range spans {
+		got, err := store.ListTraceSpans(ctx, want.ProjectID, want.TraceID)
+		require.NoError(t, err)
+		require.Len(t, got, 1, "%s/%s holds its own span", want.ProjectID, want.TraceID)
+		assert.Equal(t, want.Name, got[0].Name, "%s/%s keeps its own row", want.ProjectID, want.TraceID)
+	}
+}
+
+// TestUpsertTraceSpanReplacesTheFoldedRow pins the refold write: a later fold of the same span
+// replaces the stored row, and parsed fields round-trip through their stored columns.
+func TestUpsertTraceSpanReplacesTheFoldedRow(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	start := time.Now().UTC().Truncate(time.Millisecond)
+	end := start.Add(250 * time.Millisecond)
+
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "t1", SpanID: "root", Name: "agent", Kind: TraceSpanKindTask, Source: TraceSourceBraintrust, StartTime: start},
+		{ProjectID: "p1", TraceID: "t1", SpanID: "llm", ParentSpanIDsParsed: []string{"root"}, Name: "chat", Kind: TraceSpanKindLLM, Source: TraceSourceBraintrust, StartTime: start.Add(10 * time.Millisecond), Partial: true},
+	}))
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "t1", SpanID: "llm", ParentSpanIDsParsed: []string{"root", "extra"}, Name: "chat", Kind: TraceSpanKindLLM, Source: TraceSourceBraintrust,
+			StartTime: start.Add(10 * time.Millisecond), EndTime: &end, Model: "gpt-4o", Provider: "openai", PromptTokens: 320, CompletionTokens: 72, TotalTokens: 392, CachedReadTokens: 64,
+			TagsParsed: []string{"demo", "full-trace"}, MetadataParsed: map[string]any{"finish_reason": "tool_calls"}, Input: `[{"role":"user","content":"hi"}]`, Output: `{"content":"hello"}`},
+	}))
+
+	got, err := store.ListTraceSpans(ctx, "p1", "t1")
+	require.NoError(t, err)
+	require.Len(t, got, 2, "the refold replaced the span, it did not add a row")
+	assert.Equal(t, "root", got[0].SpanID, "spans come back in start order")
+	llm := got[1]
+	assert.False(t, llm.Partial)
+	require.NotNil(t, llm.EndTime)
+	assert.Equal(t, end, llm.EndTime.UTC())
+	assert.Equal(t, 392, llm.TotalTokens)
+	assert.Equal(t, 64, llm.CachedReadTokens)
+	assert.Equal(t, []string{"root", "extra"}, llm.ParentSpanIDsParsed, "every parent a Braintrust span names is kept")
+	assert.Equal(t, "root", llm.ParentSpanID, "the tree parent is the first one")
+	assert.Equal(t, []string{"demo", "full-trace"}, llm.TagsParsed)
+	assert.Equal(t, "tool_calls", llm.MetadataParsed["finish_reason"])
+	assert.Equal(t, 240.0, *llm.DurationMs, "duration is derived from start and end")
+}
+
+// TestRecomputeTraceRollupCountsEachCallOnce pins the no-double-count rule. A span linked to a
+// gateway row is counted with the gateway's snapshot, never with the numbers the SDK reported for
+// the same call, and an unlinked span is counted with its own.
+func TestRecomputeTraceRollupCountsEachCallOnce(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	start := time.Now().UTC().Truncate(time.Millisecond)
+	end := start.Add(800 * time.Millisecond)
+	llmEnd := start.Add(300 * time.Millisecond)
+
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "t1", SpanID: "root", Name: "agent", Kind: TraceSpanKindTask, Source: TraceSourceBraintrust, StartTime: start, EndTime: &end,
+			Input: `"question"`, Output: `"answer"`, TagsParsed: []string{"demo"}, SessionID: "sess-1", UserID: "user-1"},
+		// Went through the gateway: the SDK says 100 tokens, the gateway says 120 and priced it.
+		{ProjectID: "p1", TraceID: "t1", SpanID: "linked", ParentSpanIDsParsed: []string{"root"}, Name: "chat", Kind: TraceSpanKindLLM, Source: TraceSourceBraintrust,
+			StartTime: start.Add(10 * time.Millisecond), EndTime: &llmEnd, PromptTokens: 80, CompletionTokens: 20, TotalTokens: 100,
+			LinkMethod: "header", LinkSnapshotParsed: &TraceLinkSnapshot{PromptTokens: 90, CompletionTokens: 30, TotalTokens: 120, CachedReadTokens: 10, Cost: new(0.004)}},
+		// Called the provider directly, SDK sent no cost, Bifrost estimated one.
+		{ProjectID: "p1", TraceID: "t1", SpanID: "direct", ParentSpanIDsParsed: []string{"root"}, Name: "chat", Kind: TraceSpanKindLLM, Source: TraceSourceBraintrust,
+			StartTime: start.Add(400 * time.Millisecond), EndTime: &end, PromptTokens: 40, CompletionTokens: 10, TotalTokens: 50, Cost: new(0.001), CostEstimated: true},
+		// Has tokens but no price could be found.
+		{ProjectID: "p1", TraceID: "t1", SpanID: "unpriced", ParentSpanIDsParsed: []string{"root"}, Name: "chat", Kind: TraceSpanKindLLM, Source: TraceSourceBraintrust,
+			StartTime: start.Add(500 * time.Millisecond), EndTime: &end, PromptTokens: 5, CompletionTokens: 5, TotalTokens: 10, Status: TraceSpanStatusError},
+	}))
+
+	trace, err := store.RecomputeTraceRollup(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Equal(t, "root", trace.RootSpanID)
+	assert.Equal(t, "agent", trace.Name)
+	assert.False(t, trace.InProgress)
+	assert.Equal(t, `"question"`, trace.Input)
+	assert.Equal(t, `"answer"`, trace.Output)
+	assert.Equal(t, "sess-1", trace.SessionID)
+	assert.Equal(t, []string{"demo"}, trace.TagsParsed)
+	assert.Equal(t, 800.0, *trace.DurationMs)
+	assert.Equal(t, 4, trace.SpanCount)
+	assert.Equal(t, 3, trace.LLMSpanCount)
+	assert.Equal(t, 1, trace.LinkedSpanCount)
+	assert.Equal(t, 1, trace.ErrorCount)
+	assert.Equal(t, 180, trace.TotalTokens, "120 from the gateway, 50 and 10 from the unlinked spans; the linked span's own 100 is not added")
+	assert.Equal(t, 135, trace.PromptTokens)
+	assert.Equal(t, 45, trace.CompletionTokens)
+	assert.Equal(t, 10, trace.CachedReadTokens)
+	assert.InDelta(t, 0.005, *trace.Cost, 1e-9)
+	assert.InDelta(t, 0.001, *trace.EstimatedCost, 1e-9, "only the Bifrost-priced share is marked estimated")
+	assert.Equal(t, 1, trace.UnpricedSpanCount)
+
+	stored, err := store.FindTrace(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Equal(t, 180, stored.TotalTokens, "the rollup is persisted")
+	_, err = store.FindTrace(ctx, "p1", "missing")
+	require.ErrorIs(t, err, ErrNotFound)
+}
+
+// TestRecomputeTraceRollupListsTraceBeforeItsRoot pins the rootless case. OTel exports only
+// finished spans, so children land before the root: the trace is listed at once, marked in
+// progress, and completes when the root arrives.
+func TestRecomputeTraceRollupListsTraceBeforeItsRoot(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	start := time.Now().UTC().Truncate(time.Millisecond)
+	childEnd := start.Add(100 * time.Millisecond)
+
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "t1", SpanID: "child", ParentSpanIDsParsed: []string{"root"}, Name: "retrieve", Kind: TraceSpanKindRetriever, Source: TraceSourceOTel, StartTime: start.Add(5 * time.Millisecond), EndTime: &childEnd},
+	}))
+	trace, err := store.RecomputeTraceRollup(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.True(t, trace.InProgress, "no span without a missing parent has arrived yet")
+	assert.Empty(t, trace.RootSpanID)
+	assert.Equal(t, "retrieve", trace.Name, "the earliest span names the trace until the root lands")
+	assert.Equal(t, 1, trace.SpanCount)
+	created := trace.CreatedAt
+
+	rootEnd := start.Add(time.Second)
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "t1", SpanID: "root", Name: "agent", Kind: TraceSpanKindAgent, Source: TraceSourceOTel, StartTime: start, EndTime: &rootEnd},
+	}))
+	trace, err = store.RecomputeTraceRollup(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.False(t, trace.InProgress)
+	assert.Equal(t, "root", trace.RootSpanID)
+	assert.Equal(t, "agent", trace.Name)
+	assert.Equal(t, 2, trace.SpanCount)
+	assert.Equal(t, created.UTC(), trace.CreatedAt.UTC(), "the first time the trace was seen is kept")
+}
+
+// TestMarkTracesDirtyAndListDirty pins the recompute queue: a fold, link or score marks its trace,
+// and the delayed pass finds exactly the marked traces.
+func TestMarkTracesDirtyAndListDirty(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	start := time.Now().UTC()
+	for _, traceID := range []string{"t1", "t2"} {
+		require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: "p1", TraceID: traceID, SpanID: "root", Name: "agent", Kind: TraceSpanKindTask, Source: TraceSourceOTel, StartTime: start}}))
+		_, err := store.RecomputeTraceRollup(ctx, "p1", traceID)
+		require.NoError(t, err)
+	}
+	dirty, err := store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	assert.Empty(t, dirty, "nothing is queued until a trace is marked")
+
+	keys := []TraceKey{{ProjectID: "p1", TraceID: "t2"}, {ProjectID: "p1", TraceID: "never-seen"}}
+	require.NoError(t, store.MarkTracesDirty(ctx, keys))
+	dirty, err = store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, dirty, 2, "a trace marked before its first rollup is queued too")
+	assert.ElementsMatch(t, keys, []TraceKey{dirty[0].TraceKey, dirty[1].TraceKey})
+
+	// A trace marked again after it was listed stays queued: the clear names the mark it saw, and
+	// a clear for an older mark queues the trace once more.
+	stale := dirty[0]
+	stale.MarkedAt = stale.MarkedAt.Add(-time.Minute)
+	require.NoError(t, store.ClearTraceDirty(ctx, stale))
+	remaining, err := store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, remaining, 2, "a clear for an older mark leaves the trace queued")
+
+	var relisted DirtyTrace
+	for _, mark := range remaining {
+		if mark.TraceKey == dirty[0].TraceKey {
+			relisted = mark
+		}
+	}
+	require.Equal(t, dirty[0].TraceKey, relisted.TraceKey)
+	require.NoError(t, store.ClearTraceDirty(ctx, relisted))
+	remaining, err = store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, remaining, 1)
+	assert.Equal(t, dirty[1].TraceKey, remaining[0].TraceKey)
+}
+
+// TestTraceSpanLinksAreStoredOncePerGatewayRow pins the link rule: a span holds one link per
+// gateway row, a repeat link is a no-op, and links are found again from the gateway side.
+func TestTraceSpanLinksAreStoredOncePerGatewayRow(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	link := func(logID string) *TraceSpanLink {
+		return &TraceSpanLink{ProjectID: "p1", TraceID: "t1", SpanID: "s1", LogKind: TraceLinkedLogKindLLM, LogID: logID, Method: "header"}
+	}
+	require.NoError(t, store.CreateTraceSpanLinks(ctx, []*TraceSpanLink{link("log-1"), link("log-2")}))
+	require.NoError(t, store.CreateTraceSpanLinks(ctx, []*TraceSpanLink{link("log-1")}), "a repeat link is a no-op")
+
+	links, err := store.ListTraceSpanLinks(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Len(t, links, 2, "the fallback chain keeps one link per gateway row")
+
+	byLog, err := store.FindTraceSpanLinksByLog(ctx, TraceLinkedLogKindLLM, []string{"log-2", "log-9"})
+	require.NoError(t, err)
+	require.Len(t, byLog, 1)
+	assert.Equal(t, "s1", byLog[0].SpanID)
+}
+
+// TestTraceScoresFeedTheRollup pins scores: a score written again under the same id replaces the
+// first, and the trace rollup carries the mean of each numeric score name.
+func TestTraceScoresFeedTheRollup(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	end := now.Add(time.Second)
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: "p1", TraceID: "t1", SpanID: "root", Source: TraceSourceBraintrust, Name: "root", Kind: TraceSpanKindTask, StartTime: now, EndTime: &end}}))
+
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+		{ID: "sc1", ProjectID: "p1", TraceID: "t1", SpanID: "root", Name: "accuracy", Value: new(0.5), Source: "sdk"},
+		{ID: "sc2", ProjectID: "p1", TraceID: "t1", Name: "accuracy", Value: new(1.0), Source: "human", Author: "reviewer"},
+		{ID: "sc3", ProjectID: "p1", TraceID: "t1", Name: "label", StringValue: "good", Source: "human"},
+	}))
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "sc1", ProjectID: "p1", TraceID: "t1", SpanID: "root", Name: "accuracy", Value: new(0.0), Source: "sdk"}}))
+
+	scores, err := store.ListTraceScores(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Len(t, scores, 3, "the rewritten score replaced its first version")
+
+	trace, err := store.RecomputeTraceRollup(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"accuracy": 0.5}, trace.ScoresParsed, "numeric scores are averaged by name; text scores are left out")
+
+	require.NoError(t, store.DeleteTraceScore(ctx, "p1", "sc2"))
+	trace, err = store.RecomputeTraceRollup(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"accuracy": 0}, trace.ScoresParsed)
+	stored, err := store.FindTrace(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"accuracy": 0}, stored.ScoresParsed, "a score that drops to zero is still stored")
+}
+
+// TestTraceCommentsRoundTrip pins comments: listed oldest first, removed by id.
+func TestTraceCommentsRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: "c2", ProjectID: "p1", TraceID: "t1", Text: "second", Source: "human", CreatedAt: now.Add(time.Second)}))
+	require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: "c1", ProjectID: "p1", TraceID: "t1", SpanID: "s1", Text: "first", Source: "sdk", CreatedAt: now}))
+	comments, err := store.ListTraceComments(ctx, "p1", "t1")
+	require.NoError(t, err)
+	require.Len(t, comments, 2)
+	assert.Equal(t, "first", comments[0].Text)
+	require.NoError(t, store.DeleteTraceComment(ctx, "p1", "c1"))
+	comments, err = store.ListTraceComments(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Len(t, comments, 1)
+}
+
+// TestTraceUploadLifecycle pins uploads: created pending, completed with bytes, found by id.
+func TestTraceUploadLifecycle(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceBraintrust, Status: TraceUploadStatusPending, ContentType: "image/png"}))
+	_, err := store.FindTraceUpload(ctx, "missing")
+	assert.ErrorIs(t, err, ErrNotFound)
+	require.NoError(t, store.CompleteTraceUpload(ctx, "u1", TraceUploadStatusDone, "", []byte("png-bytes")))
+	upload, err := store.FindTraceUpload(ctx, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, TraceUploadStatusDone, upload.Status)
+	assert.Equal(t, []byte("png-bytes"), upload.Data)
+	assert.Equal(t, int64(9), upload.SizeBytes)
+	assert.ErrorIs(t, store.CompleteTraceUpload(ctx, "missing", TraceUploadStatusDone, "", nil), ErrNotFound)
+}
+
+// TestCompleteTraceUploadDoesNotRecreateASweptUpload pins that a completion racing the retention
+// sweep does not bring the expired upload back: the row is gone between the read and the write.
+func TestCompleteTraceUploadDoesNotRecreateASweptUpload(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceBraintrust}))
+	fired := false
+	var sweepErr error
+	require.NoError(t, store.db.Callback().Query().After("gorm:query").Register("sweep_after_upload_read", func(tx *gorm.DB) {
+		if fired || tx.Statement.Table != "trace_uploads" {
+			return
+		}
+		fired = true
+		sweepErr = tx.Session(&gorm.Session{NewDB: true}).Exec("DELETE FROM trace_uploads WHERE id = 'u1'").Error
+	}))
+	t.Cleanup(func() { _ = store.db.Callback().Query().Remove("sweep_after_upload_read") })
+	err := store.CompleteTraceUpload(ctx, "u1", TraceUploadStatusDone, "", []byte("bytes"))
+	require.True(t, fired)
+	require.NoError(t, sweepErr)
+	assert.ErrorIs(t, err, ErrNotFound, "the completion finds the upload gone")
+	_, err = store.FindTraceUpload(ctx, "u1")
+	assert.ErrorIs(t, err, ErrNotFound, "the swept upload is not recreated with its bytes")
+}
+
+// TestTraceRetentionDeletesOnlyExpiredRows pins per-row retention: a row past its own expires_at is
+// deleted, a row with a later expiry or none is kept, and scores, comments and links go with their
+// trace.
+func TestTraceRetentionDeletesOnlyExpiredRows(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	// The recompute runs before "old" expires, as it does in production; the sweep runs after.
+	soon, sweep, future := now.Add(time.Hour), now.Add(2*time.Hour), now.Add(3*time.Hour)
+	for _, tc := range []struct {
+		trace   string
+		expires *time.Time
+	}{{"old", &soon}, {"new", &future}, {"forever", nil}} {
+		_, err := store.BatchCreateTraceSpanParts(ctx, []*TraceSpanPart{{ProjectID: "p1", TraceID: tc.trace, SpanID: "s", Source: TraceSourceOTel, Payload: tc.trace, ExpiresAt: tc.expires}})
+		require.NoError(t, err)
+		require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: "p1", TraceID: tc.trace, SpanID: "s", Source: TraceSourceOTel, StartTime: now, ExpiresAt: tc.expires}}))
+		require.NoError(t, store.CreateTraceSpanLinks(ctx, []*TraceSpanLink{{ProjectID: "p1", TraceID: tc.trace, SpanID: "s", LogKind: TraceLinkedLogKindLLM, LogID: "log-" + tc.trace, Method: "header"}}))
+		require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "score-" + tc.trace, ProjectID: "p1", TraceID: tc.trace, Name: "n", Value: new(1.0), Source: "sdk"}}))
+		require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: "comment-" + tc.trace, ProjectID: "p1", TraceID: tc.trace, Text: "x", Source: "human"}))
+		_, err = store.RecomputeTraceRollup(ctx, "p1", tc.trace)
+		require.NoError(t, err)
+	}
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "u-old", ProjectID: "p1", Source: TraceSourceOTel, Status: TraceUploadStatusDone, ExpiresAt: &soon}))
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "u-new", ProjectID: "p1", Source: TraceSourceOTel, Status: TraceUploadStatusDone, ExpiresAt: &future}))
+
+	deleted, err := store.DeleteExpiredTraceRowsBatch(ctx, sweep, 100)
+	require.NoError(t, err)
+	assert.Equal(t, int64(7), deleted, "one part, span, trace, link, score, comment and upload")
+	again, err := store.DeleteExpiredTraceRowsBatch(ctx, sweep, 100)
+	require.NoError(t, err)
+	assert.Zero(t, again)
+
+	for _, kept := range []string{"new", "forever"} {
+		spans, err := store.ListTraceSpans(ctx, "p1", kept)
+		require.NoError(t, err)
+		assert.Len(t, spans, 1, kept)
+		scores, err := store.ListTraceScores(ctx, "p1", kept)
+		require.NoError(t, err)
+		assert.Len(t, scores, 1, kept)
+	}
+	_, err = store.FindTrace(ctx, "p1", "old")
+	assert.ErrorIs(t, err, ErrNotFound)
+	links, err := store.ListTraceSpanLinks(ctx, "p1", "old")
+	require.NoError(t, err)
+	assert.Empty(t, links)
+	_, err = store.FindTraceUpload(ctx, "u-old")
+	assert.ErrorIs(t, err, ErrNotFound)
+}
+
+// TestDeleteTraceRemovesEveryRowOfTheTrace pins deletion: parts, spans, links, scores, comments and
+// the rollup row all go, and another trace of the same project is untouched.
+func TestDeleteTraceRemovesEveryRowOfTheTrace(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	for _, trace := range []string{"gone", "kept"} {
+		_, err := store.BatchCreateTraceSpanParts(ctx, []*TraceSpanPart{{ProjectID: "p1", TraceID: trace, SpanID: "s", Source: TraceSourceOTel, Payload: trace}})
+		require.NoError(t, err)
+		require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: "p1", TraceID: trace, SpanID: "s", Source: TraceSourceOTel, StartTime: now}}))
+		require.NoError(t, store.CreateTraceSpanLinks(ctx, []*TraceSpanLink{{ProjectID: "p1", TraceID: trace, SpanID: "s", LogKind: TraceLinkedLogKindLLM, LogID: "l-" + trace, Method: "header"}}))
+		require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "sc-" + trace, ProjectID: "p1", TraceID: trace, Name: "n", Value: new(1.0), Source: "sdk"}}))
+		require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: "c-" + trace, ProjectID: "p1", TraceID: trace, Text: "x", Source: "human"}))
+		_, err = store.RecomputeTraceRollup(ctx, "p1", trace)
+		require.NoError(t, err)
+	}
+	require.NoError(t, store.DeleteTraces(ctx, []TraceKey{{ProjectID: "p1", TraceID: "gone"}}))
+	_, err := store.FindTrace(ctx, "p1", "gone")
+	assert.ErrorIs(t, err, ErrNotFound)
+	for _, model := range []any{&TraceSpanPart{}, &TraceSpan{}, &TraceSpanLink{}, &Trace{}, &TraceScore{}, &TraceComment{}} {
+		var count int64
+		require.NoError(t, store.db.Model(model).Where("trace_id = ?", "gone").Count(&count).Error)
+		assert.Zero(t, count, "%T", model)
+		require.NoError(t, store.db.Model(model).Where("trace_id = ?", "kept").Count(&count).Error)
+		assert.Equal(t, int64(1), count, "%T", model)
+	}
+}
+
+// assertAnnotationsKeepTheExpiryTheyAreWrittenWith pins that a score or comment keeps the expiry
+// its writer gave it, from the project's retention, whether it arrives before its trace's first
+// rollup or after it: a recompute writes no annotation row, and no annotation takes its trace's
+// expiry. A nil expiry, a project kept forever, stays nil.
+func assertAnnotationsKeepTheExpiryTheyAreWrittenWith(t *testing.T, store *RDBLogStore) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	traceID := fmt.Sprintf("annotation-expiry-%d", now.UnixNano())
+	spanExpiry, annotationExpiry := now.Add(time.Hour), now.Add(2*time.Hour)
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+		{ID: traceID + "-early", ProjectID: "p1", TraceID: traceID, Name: "n", Value: new(1.0), Source: TraceAuthorSDK, ExpiresAt: &annotationExpiry},
+		{ID: traceID + "-early-forever", ProjectID: "p1", TraceID: traceID, Name: "n", Value: new(1.0), Source: TraceAuthorSDK},
+	}))
+	require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: traceID + "-early", ProjectID: "p1", TraceID: traceID, Text: "early", Source: TraceAuthorSDK, ExpiresAt: &annotationExpiry}))
+	require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: traceID + "-early-forever", ProjectID: "p1", TraceID: traceID, Text: "early", Source: TraceAuthorSDK}))
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: "p1", TraceID: traceID, SpanID: "s", Source: TraceSourceOTel, StartTime: now, ExpiresAt: &spanExpiry}}))
+
+	var writes []string
+	record := func(db *gorm.DB) {
+		sql := db.Statement.SQL.String()
+		for _, table := range []string{"trace_scores", "trace_comments"} {
+			if db.Statement.Table == table || strings.HasPrefix(sql, "UPDATE "+table) || strings.HasPrefix(sql, "INSERT INTO "+table) {
+				writes = append(writes, table)
+			}
+		}
+	}
+	require.NoError(t, store.db.Callback().Create().Before("gorm:create").Register("record_annotation_create", record))
+	require.NoError(t, store.db.Callback().Update().Before("gorm:update").Register("record_annotation_update", record))
+	require.NoError(t, store.db.Callback().Raw().After("gorm:raw").Register("record_annotation_raw", record))
+	t.Cleanup(func() {
+		_ = store.db.Callback().Create().Remove("record_annotation_create")
+		_ = store.db.Callback().Update().Remove("record_annotation_update")
+		_ = store.db.Callback().Raw().Remove("record_annotation_raw")
+	})
+	trace, err := store.RecomputeTraceRollup(ctx, "p1", traceID)
+	require.NoError(t, err)
+	require.NotNil(t, trace.ExpiresAt)
+	assert.Empty(t, writes, "a recompute writes no score or comment row")
+	require.NoError(t, store.db.Callback().Create().Remove("record_annotation_create"))
+	require.NoError(t, store.db.Callback().Update().Remove("record_annotation_update"))
+	require.NoError(t, store.db.Callback().Raw().Remove("record_annotation_raw"))
+
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: traceID + "-late-forever", ProjectID: "p1", TraceID: traceID, Name: "n", Value: new(1.0), Source: TraceAuthorSDK}}))
+	require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: traceID + "-late-forever", ProjectID: "p1", TraceID: traceID, Text: "late", Source: TraceAuthorSDK}))
+
+	want := map[string]*time.Time{traceID + "-early": &annotationExpiry, traceID + "-early-forever": nil, traceID + "-late-forever": nil}
+	scores, err := store.ListTraceScores(ctx, "p1", traceID)
+	require.NoError(t, err)
+	require.Len(t, scores, 3)
+	for _, score := range scores {
+		assertExpiry(t, want[score.ID], score.ExpiresAt, "score "+score.ID)
+	}
+	comments, err := store.ListTraceComments(ctx, "p1", traceID)
+	require.NoError(t, err)
+	require.Len(t, comments, 3)
+	for _, comment := range comments {
+		assertExpiry(t, want[comment.ID], comment.ExpiresAt, "comment "+comment.ID)
+	}
+}
+
+// assertExpiry checks a stored expiry against the expected one, nil meaning kept forever.
+func assertExpiry(t *testing.T, want, got *time.Time, row string) {
+	t.Helper()
+	if want == nil {
+		assert.Nil(t, got, "%s keeps no expiry", row)
+		return
+	}
+	if assert.NotNil(t, got, "%s keeps its expiry", row) {
+		assert.True(t, got.Equal(*want), "%s expires %s, want %s", row, got, want)
+	}
+}
+
+// TestAnnotationsKeepTheExpiryTheyAreWrittenWith runs the annotation expiry rule on SQLite and Postgres.
+func TestAnnotationsKeepTheExpiryTheyAreWrittenWith(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) { assertAnnotationsKeepTheExpiryTheyAreWrittenWith(t, newTraceTestStore(t)) })
+	t.Run("postgres", func(t *testing.T) { assertAnnotationsKeepTheExpiryTheyAreWrittenWith(t, newPostgresTraceTestStore(t)) })
+}
+
+// TestAnAnnotationOfATraceThatNeverGetsARollupExpires pins that a score or comment written before
+// its trace's first rollup is swept at its own expiry when every span expired before a rollup was
+// ever built.
+func TestAnAnnotationOfATraceThatNeverGetsARollupExpires(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	past, soon, sweep := now.Add(-time.Hour), now.Add(time.Hour), now.Add(2*time.Hour)
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "s", ProjectID: "p1", TraceID: "t", Name: "n", Value: new(1.0), Source: TraceAuthorSDK, ExpiresAt: &soon}}))
+	require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: "c", ProjectID: "p1", TraceID: "t", Text: "x", Source: TraceAuthorSDK, ExpiresAt: &soon}))
+	seedTraceSpan(t, store, "t", "s", now, &past)
+	_, err := store.RecomputeTraceRollup(ctx, "p1", "t")
+	require.NoError(t, err)
+	_, err = store.FindTrace(ctx, "p1", "t")
+	require.ErrorIs(t, err, ErrNotFound, "no rollup is built from expired spans")
+	for range 3 {
+		_, err = store.DeleteExpiredTraceRowsBatch(ctx, sweep, 100)
+		require.NoError(t, err)
+	}
+	scores, err := store.ListTraceScores(ctx, "p1", "t")
+	require.NoError(t, err)
+	assert.Empty(t, scores)
+	comments, err := store.ListTraceComments(ctx, "p1", "t")
+	require.NoError(t, err)
+	assert.Empty(t, comments)
+}
+
+// TestUpsertTraceScoresCollapsesDuplicateIDs pins that one call naming the same score twice stores
+// the last one. Postgres rejects a multi-row ON CONFLICT that touches one row twice, and AddScores
+// derives one id for two id-less scores with the same trace, span, name and source.
+func TestUpsertTraceScoresCollapsesDuplicateIDs(t *testing.T) {
+	stores := map[string]func(*testing.T) *RDBLogStore{"sqlite": newTraceTestStore, "postgres": newPostgresTraceTestStore}
+	for name, open := range stores {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store := open(t)
+			require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+				{ID: "dup", ProjectID: "p1", TraceID: "t", Name: "n", Value: new(1.0), Source: TraceAuthorSDK},
+				{ID: "other", ProjectID: "p1", TraceID: "t", Name: "m", Value: new(5.0), Source: TraceAuthorSDK},
+				{ID: "dup", ProjectID: "p1", TraceID: "t", Name: "n", Value: new(2.0), Source: TraceAuthorSDK},
+				{ID: "dup", ProjectID: "p2", TraceID: "t", Name: "n", Value: new(3.0), Source: TraceAuthorSDK},
+			}))
+			scores, err := store.ListTraceScores(ctx, "p1", "t")
+			require.NoError(t, err)
+			values := map[string]float64{}
+			for _, score := range scores {
+				values[score.ID] = *score.Value
+			}
+			assert.Equal(t, map[string]float64{"dup": 2.0, "other": 5.0}, values, "one row per id, the last one wins")
+			other, err := store.ListTraceScores(ctx, "p2", "t")
+			require.NoError(t, err)
+			require.Len(t, other, 1, "the same id in another project is its own row")
+			assert.Equal(t, 3.0, *other[0].Value)
+		})
+	}
+}
+
+// assertPastNextExpiryMarksPage pins that one retention pass queues every trace whose next expiry
+// has passed, not only the first page: ClickHouse runs retention once a day, so a single page would
+// build a backlog that never drains. Two traces share an expiry to cover the cursor's tie-break.
+func assertPastNextExpiryMarksPage(t *testing.T, store *RDBLogStore) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	prefix := fmt.Sprintf("paged-%d-", now.UnixNano())
+	expiries := []time.Duration{-5 * time.Hour, -4*time.Hour - 300*time.Millisecond, -4*time.Hour - 300*time.Millisecond, -3*time.Hour + 250*time.Millisecond, -time.Minute}
+	want := map[string]bool{}
+	for i, offset := range expiries {
+		next := now.Add(offset)
+		traceID := fmt.Sprintf("%s%d", prefix, i)
+		want[traceID] = true
+		require.NoError(t, store.db.Create(&Trace{ProjectID: "p1", TraceID: traceID, StartTime: now, NextExpiry: &next}).Error)
+	}
+	require.NoError(t, store.markTracesPastNextExpiry(ctx, now, 2))
+	// The read is scoped to this run's traces: marks left by earlier runs must not crowd them out.
+	var marks []TraceDirtyMark
+	require.NoError(t, store.db.WithContext(ctx).Where("dirty = ? AND project_id = ? AND trace_id LIKE ?", true, "p1", prefix+"%").Find(&marks).Error)
+	got := map[string]bool{}
+	for _, mark := range marks {
+		got[mark.TraceID] = true
+	}
+	assert.Equal(t, want, got, "every overdue trace is queued in one pass")
+}
+
+func TestMarkTracesPastNextExpiryPages(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) { assertPastNextExpiryMarksPage(t, newTraceTestStore(t)) })
+	t.Run("postgres", func(t *testing.T) { assertPastNextExpiryMarksPage(t, newPostgresTraceTestStore(t)) })
+}
+
+// seedTraceSpan stores one span (and its part) with the given expiry.
+func seedTraceSpan(t *testing.T, store *RDBLogStore, trace, span string, at time.Time, expires *time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	_, err := store.BatchCreateTraceSpanParts(ctx, []*TraceSpanPart{{ProjectID: "p1", TraceID: trace, SpanID: span, Source: TraceSourceOTel, Payload: span, ExpiresAt: expires}})
+	require.NoError(t, err)
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: "p1", TraceID: trace, SpanID: span, Source: TraceSourceOTel, StartTime: at, ExpiresAt: expires}}))
+}
+
+// Retention goes by each row's own expiry, in bounded batches, and never removes a row
+// that has not expired: not a span that arrived after the trace was picked, not a score
+// that outlives its trace, and an expired span is removed even from a trace kept forever.
+func TestTraceRetentionGoesByEachRowsOwnExpiry(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	past := now.Add(-time.Hour)
+
+	t.Run("a span that arrives before the rollup catches up survives", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		soon, sweep, later := now.Add(time.Hour), now.Add(2*time.Hour), now.Add(3*time.Hour)
+		seedTraceSpan(t, store, "t", "old", now, &soon)
+		_, err := store.RecomputeTraceRollup(ctx, "p1", "t")
+		require.NoError(t, err)
+		seedTraceSpan(t, store, "t", "late", now, &later) // the rollup still says "expired" at the sweep
+
+		_, err = store.DeleteExpiredTraceRowsBatch(ctx, sweep, 100)
+		require.NoError(t, err)
+		spans, err := store.ListTraceSpans(ctx, "p1", "t")
+		require.NoError(t, err)
+		require.Len(t, spans, 1, "only the expired span goes")
+		assert.Equal(t, "late", spans[0].SpanID)
+		_, err = store.FindTrace(ctx, "p1", "t")
+		assert.NoError(t, err, "the rollup stays while the trace has spans")
+	})
+
+	t.Run("a large trace drains in bounded batches", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		const batch = 10
+		soon, sweep := now.Add(time.Hour), now.Add(2*time.Hour)
+		for i := range 3 * batch {
+			seedTraceSpan(t, store, "big", fmt.Sprintf("s%02d", i), now, &soon)
+		}
+		_, err := store.RecomputeTraceRollup(ctx, "p1", "big")
+		require.NoError(t, err)
+		_, err = store.FindTrace(ctx, "p1", "big")
+		require.NoError(t, err, "the rollup exists before the spans expire")
+
+		for range 3 {
+			before, err := store.ListTraceSpans(ctx, "p1", "big")
+			require.NoError(t, err)
+			deleted, err := store.DeleteExpiredTraceRowsBatch(ctx, sweep, batch)
+			require.NoError(t, err)
+			assert.LessOrEqual(t, deleted, int64(batch), "a batch reports at most its size, or the drain stops early")
+			after, err := store.ListTraceSpans(ctx, "p1", "big")
+			require.NoError(t, err)
+			assert.GreaterOrEqual(t, len(after), len(before)-batch, "a batch deletes at most its size of spans")
+		}
+		// Drive the drain as the cleaner does: it stops at the first batch that deletes nothing.
+		for range 10 {
+			deleted, err := store.DeleteExpiredTraceRowsBatch(ctx, sweep, batch)
+			require.NoError(t, err)
+			if deleted == 0 {
+				break
+			}
+		}
+		spans, err := store.ListTraceSpans(ctx, "p1", "big")
+		require.NoError(t, err)
+		assert.Empty(t, spans)
+		_, err = store.FindTrace(ctx, "p1", "big")
+		assert.ErrorIs(t, err, ErrNotFound, "the rollup goes once its spans are gone")
+	})
+
+	t.Run("a score that outlives its trace stays", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		spanExpiry, sweep, scoreExpiry := now.Add(time.Hour), now.Add(2*time.Hour), now.Add(3*time.Hour)
+		seedTraceSpan(t, store, "t", "s", now, &spanExpiry)
+		require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "keep", ProjectID: "p1", TraceID: "t", Name: "n", Value: new(1.0), Source: "human", ExpiresAt: &scoreExpiry}}))
+		_, err := store.RecomputeTraceRollup(ctx, "p1", "t")
+		require.NoError(t, err)
+		_, err = store.FindTrace(ctx, "p1", "t")
+		require.NoError(t, err, "the rollup exists before the sweep")
+
+		for range 3 {
+			_, err = store.DeleteExpiredTraceRowsBatch(ctx, sweep, 100)
+			require.NoError(t, err)
+		}
+		_, err = store.FindTrace(ctx, "p1", "t")
+		assert.ErrorIs(t, err, ErrNotFound, "the expired rollup goes")
+		scores, err := store.ListTraceScores(ctx, "p1", "t")
+		require.NoError(t, err)
+		assert.Len(t, scores, 1, "the score has its own expiry")
+	})
+
+	t.Run("an expired span goes even from a trace kept forever", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		seedTraceSpan(t, store, "t", "forever", now, nil)
+		seedTraceSpan(t, store, "t", "expired", now, &past)
+		_, err := store.RecomputeTraceRollup(ctx, "p1", "t")
+		require.NoError(t, err)
+		before, err := store.ListDirtyTraces(ctx, 10)
+		require.NoError(t, err)
+		require.Empty(t, before, "nothing is waiting to be recomputed yet")
+
+		_, err = store.DeleteExpiredTraceRowsBatch(ctx, now, 100)
+		require.NoError(t, err)
+		spans, err := store.ListTraceSpans(ctx, "p1", "t")
+		require.NoError(t, err)
+		require.Len(t, spans, 1)
+		assert.Equal(t, "forever", spans[0].SpanID)
+		dirty, err := store.ListDirtyTraces(ctx, 10)
+		require.NoError(t, err)
+		require.Len(t, dirty, 1, "the trace that lost a span is recomputed")
+		assert.Equal(t, "t", dirty[0].TraceID)
+	})
+}
+
+// Retention and rollups keep a deleted or expired trace gone, write each trace's cleanup as one
+// unit, and mark a trace for a recompute whenever something counted in it expires.
+func TestTraceRetentionCleanupIsWhole(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	past, future := now.Add(-time.Hour), now.Add(time.Hour)
+	dirty := func(t *testing.T, store *RDBLogStore, traceID string) bool {
+		t.Helper()
+		marks, err := store.ListDirtyTraces(ctx, 100)
+		require.NoError(t, err)
+		for _, mark := range marks {
+			if mark.TraceID == traceID {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("a recompute of a trace with no spans left does not bring its rollup back", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		soon, sweep := now.Add(time.Hour), now.Add(2*time.Hour)
+		seedTraceSpan(t, store, "gone", "s", now, &soon)
+		_, err := store.RecomputeTraceRollup(ctx, "p1", "gone")
+		require.NoError(t, err)
+		_, err = store.DeleteExpiredTraceRowsBatch(ctx, sweep, 100)
+		require.NoError(t, err)
+		_, err = store.RecomputeTraceRollup(ctx, "p1", "gone") // the worker's pass for the dirty mark
+		require.NoError(t, err)
+		_, err = store.DeleteExpiredTraceRowsBatch(ctx, sweep, 100)
+		require.NoError(t, err)
+		_, err = store.FindTrace(ctx, "p1", "gone")
+		assert.ErrorIs(t, err, ErrNotFound)
+	})
+
+	t.Run("a score or comment id is scoped to its project", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		for _, project := range []string{"pa", "pb"} {
+			require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "same", ProjectID: project, TraceID: "t", Name: "n", Value: new(1.0), Source: TraceAuthorSDK, ExpiresAt: &future}}))
+			require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: "same", ProjectID: project, TraceID: "t", Text: project, Source: TraceAuthorSDK, ExpiresAt: &future}))
+		}
+		scores, err := store.ListTraceScores(ctx, "pa", "t")
+		require.NoError(t, err)
+		assert.Len(t, scores, 1, "project B's write does not move project A's score")
+		comments, err := store.ListTraceComments(ctx, "pa", "t")
+		require.NoError(t, err)
+		assert.Len(t, comments, 1)
+	})
+
+	t.Run("an expired comment does not take another project's comment with the same id", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: "same", ProjectID: "pa", TraceID: "t", Text: "old", Source: TraceAuthorHuman, ExpiresAt: &past}))
+		require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: "same", ProjectID: "pb", TraceID: "t", Text: "live", Source: TraceAuthorHuman, ExpiresAt: &future}))
+		_, err := store.DeleteExpiredTraceRowsBatch(ctx, now, 1)
+		require.NoError(t, err)
+		gone, err := store.ListTraceComments(ctx, "pa", "t")
+		require.NoError(t, err)
+		assert.Empty(t, gone, "the expired comment goes")
+		kept, err := store.ListTraceComments(ctx, "pb", "t")
+		require.NoError(t, err)
+		assert.Len(t, kept, 1, "project B's unexpired comment with the same id stays")
+	})
+
+	t.Run("an expired score marks its trace for a recompute", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		soon, cutoff := now.Add(30*time.Minute), now.Add(45*time.Minute)
+		seedTraceSpan(t, store, "scored", "s", now, &future)
+		require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+			{ID: "low", ProjectID: "p1", TraceID: "scored", Name: "accuracy", Value: new(0.0), Source: TraceAuthorSDK, ExpiresAt: &soon},
+			{ID: "high", ProjectID: "p1", TraceID: "scored", Name: "accuracy", Value: new(1.0), Source: TraceAuthorSDK, ExpiresAt: &future},
+		}))
+		_, err := store.RecomputeTraceRollup(ctx, "p1", "scored")
+		require.NoError(t, err)
+		before, err := store.FindTrace(ctx, "p1", "scored")
+		require.NoError(t, err)
+		assert.Equal(t, 0.5, before.ScoresParsed["accuracy"], "the rollup counts the score that has not expired yet")
+		marks, err := store.ListDirtyTraces(ctx, 100)
+		require.NoError(t, err)
+		for _, mark := range marks {
+			require.NoError(t, store.ClearTraceDirty(ctx, mark))
+		}
+		require.False(t, dirty(t, store, "scored"))
+		deleted, err := store.deleteExpiredScoresBatch(ctx, cutoff, 100)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), deleted)
+		scores, err := store.ListTraceScores(ctx, "p1", "scored")
+		require.NoError(t, err)
+		require.Len(t, scores, 1)
+		assert.Equal(t, "high", scores[0].ID)
+		assert.True(t, dirty(t, store, "scored"), "the score sweep marks the trace whose rollup counted the score")
+		_, err = store.RecomputeTraceRollup(ctx, "p1", "scored")
+		require.NoError(t, err)
+		stored, err := store.FindTrace(ctx, "p1", "scored")
+		require.NoError(t, err)
+		assert.Equal(t, 1.0, stored.ScoresParsed["accuracy"])
+	})
+
+	t.Run("a span stored after the empty-trace check keeps its trace's scores and comments", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		require.NoError(t, store.db.Create(&Trace{ProjectID: "p1", TraceID: "revived", StartTime: now, ExpiresAt: &past}).Error)
+		require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "kept", ProjectID: "p1", TraceID: "revived", Name: "accuracy", Value: new(1.0), Source: TraceAuthorSDK}}))
+		require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: "kept", ProjectID: "p1", TraceID: "revived", Text: "note", Source: TraceAuthorHuman}))
+		fired := false
+		var spanErr error
+		require.NoError(t, store.db.Callback().Raw().After("gorm:raw").Register("span_after_rollup_delete", func(tx *gorm.DB) {
+			if fired || !strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM traces ") {
+				return
+			}
+			fired = true
+			// The span commits after the rollup delete's no-span check and before the child deletes.
+			spanErr = tx.Session(&gorm.Session{NewDB: true}).Create(&TraceSpan{ProjectID: "p1", TraceID: "revived", SpanID: "late", Source: TraceSourceOTel, StartTime: now}).Error
+		}))
+		t.Cleanup(func() { _ = store.db.Callback().Raw().Remove("span_after_rollup_delete") })
+
+		_, err := store.deleteEmptyExpiredTraces(ctx, now, 100)
+		require.NoError(t, err)
+		require.True(t, fired)
+		require.NoError(t, spanErr)
+		scores, err := store.ListTraceScores(ctx, "p1", "revived")
+		require.NoError(t, err)
+		assert.Len(t, scores, 1, "a score with no expiry stays on a trace that has a span again")
+		comments, err := store.ListTraceComments(ctx, "p1", "revived")
+		require.NoError(t, err)
+		assert.Len(t, comments, 1, "a comment with no expiry stays on a trace that has a span again")
+	})
+
+	t.Run("the empty-trace cleanup deletes scores and comments before dirty marks", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		require.NoError(t, store.db.Create(&Trace{ProjectID: "p1", TraceID: "ordered", StartTime: now, ExpiresAt: &past}).Error)
+		require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "s", ProjectID: "p1", TraceID: "ordered", Name: "accuracy", Value: new(1.0), Source: TraceAuthorSDK}}))
+		require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{ID: "c", ProjectID: "p1", TraceID: "ordered", Text: "note", Source: TraceAuthorHuman}))
+		require.NoError(t, store.db.Create(&TraceDirtyMark{ProjectID: "p1", TraceID: "ordered", MarkedAt: past, Dirty: true}).Error)
+		var order []string
+		require.NoError(t, store.db.Callback().Raw().After("gorm:raw").Register("record_cleanup_order", func(tx *gorm.DB) {
+			sql := tx.Statement.SQL.String()
+			for _, table := range []string{"trace_scores", "trace_comments", "trace_span_links", "trace_dirty_marks"} {
+				if strings.HasPrefix(sql, "DELETE FROM "+table+" ") {
+					order = append(order, table)
+				}
+			}
+		}))
+		t.Cleanup(func() { _ = store.db.Callback().Raw().Remove("record_cleanup_order") })
+
+		deleted, err := store.deleteEmptyExpiredTraces(ctx, now, 100)
+		require.NoError(t, err)
+		assert.Equal(t, int64(3), deleted, "the rollup, score and comment")
+		require.Equal(t, []string{"trace_scores", "trace_comments", "trace_span_links", "trace_dirty_marks"}, order,
+			"every cleaner locks scores before marks")
+	})
+
+	t.Run("a delete that lands between the recompute's read and its write leaves no rollup", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		seedTraceSpan(t, store, "raced", "s", now, nil)
+		fired := false
+		var deleteErr error
+		require.NoError(t, store.db.Callback().Query().After("gorm:query").Register("delete_after_span_read", func(tx *gorm.DB) {
+			if fired || tx.Statement.Table != "trace_spans" {
+				return
+			}
+			fired = true
+			deleteErr = store.DeleteTraces(context.Background(), []TraceKey{{ProjectID: "p1", TraceID: "raced"}})
+		}))
+		t.Cleanup(func() { _ = store.db.Callback().Query().Remove("delete_after_span_read") })
+		_, err := store.RecomputeTraceRollup(ctx, "p1", "raced")
+		require.True(t, fired)
+		require.NoError(t, deleteErr)
+		assert.ErrorIs(t, err, ErrNotFound, "the recompute reports the trace gone")
+		_, err = store.FindTrace(ctx, "p1", "raced")
+		assert.ErrorIs(t, err, ErrNotFound, "a rollup with no spans would outlive the trace forever")
+	})
+
+	t.Run("a span past its expiry is not counted before the sweep removes it", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+			{ProjectID: "p1", TraceID: "overdue", SpanID: "gone", Source: TraceSourceOTel, Kind: TraceSpanKindLLM, StartTime: now, TotalTokens: 100, ExpiresAt: &past},
+			{ProjectID: "p1", TraceID: "overdue", SpanID: "kept", Source: TraceSourceOTel, Kind: TraceSpanKindLLM, StartTime: now, TotalTokens: 50},
+		}))
+		trace, err := store.RecomputeTraceRollup(ctx, "p1", "overdue")
+		require.NoError(t, err)
+		assert.Equal(t, 50, trace.TotalTokens, "the expired span is left out")
+		assert.Nil(t, trace.NextExpiry)
+	})
+
+	t.Run("a span's cleanup is one write: a failed link delete keeps the span", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		seedTraceSpan(t, store, "linked", "old", now, &past)
+		seedTraceSpan(t, store, "linked", "live", now, &future)
+		require.NoError(t, store.CreateTraceSpanLinks(ctx, []*TraceSpanLink{{ProjectID: "p1", TraceID: "linked", SpanID: "old", LogKind: TraceLinkedLogKindLLM, LogID: "log-1"}}))
+		require.NoError(t, store.db.Exec("CREATE TRIGGER fail_link_delete BEFORE DELETE ON trace_span_links BEGIN SELECT RAISE(ABORT, 'boom'); END").Error)
+		_, err := store.DeleteExpiredTraceRowsBatch(ctx, now, 100)
+		require.Error(t, err)
+		spans, err := store.ListTraceSpans(ctx, "p1", "linked")
+		require.NoError(t, err)
+		assert.Len(t, spans, 2, "the span delete rolled back with the failed link delete")
+	})
+
+	t.Run("a trace's cleanup is one write: a failed child delete keeps the rollup", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		soon, sweep := now.Add(time.Hour), now.Add(2*time.Hour)
+		seedTraceSpan(t, store, "empty", "s", now, &soon)
+		_, err := store.RecomputeTraceRollup(ctx, "p1", "empty")
+		require.NoError(t, err)
+		require.NoError(t, store.db.Create(&TraceComment{ID: "note", ProjectID: "p1", TraceID: "empty", Text: "kept", Source: TraceAuthorHuman, CreatedAt: now}).Error)
+		require.NoError(t, store.db.Exec("CREATE TRIGGER fail_comment_delete BEFORE DELETE ON trace_comments BEGIN SELECT RAISE(ABORT, 'boom'); END").Error)
+		_, err = store.DeleteExpiredTraceRowsBatch(ctx, sweep, 100)
+		require.Error(t, err)
+		_, err = store.FindTrace(ctx, "p1", "empty")
+		assert.NoError(t, err, "the rollup delete rolled back with the failed comment delete")
+	})
+
+	t.Run("a mark written after the empty-trace delete stays", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		soon, sweep := now.Add(time.Hour), now.Add(2*time.Hour)
+		reborn := sweep.Add(time.Hour) // ingest stamps its mark after the cleanup's now
+		seedTraceSpan(t, store, "reborn", "s", now, &soon)
+		_, err := store.RecomputeTraceRollup(ctx, "p1", "reborn")
+		require.NoError(t, err)
+		fired := false
+		var markErr error
+		require.NoError(t, store.db.Callback().Raw().After("gorm:raw").Register("mark_after_trace_delete", func(tx *gorm.DB) {
+			if fired || !strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM traces ") {
+				return
+			}
+			fired = true
+			// The mark goes through the cleanup's own transaction, so it lands before the child deletes.
+			markErr = dirtyMarkUpsert(tx.Session(&gorm.Session{NewDB: true})).Create(&TraceDirtyMark{ProjectID: "p1", TraceID: "reborn", Dirty: true, MarkedAt: reborn}).Error
+		}))
+		t.Cleanup(func() { _ = store.db.Callback().Raw().Remove("mark_after_trace_delete") })
+		_, err = store.DeleteExpiredTraceRowsBatch(ctx, sweep, 100)
+		require.NoError(t, err)
+		require.True(t, fired)
+		require.NoError(t, markErr)
+		var marks []TraceDirtyMark
+		require.NoError(t, store.db.Where("project_id = ? AND trace_id = ?", "p1", "reborn").Find(&marks).Error)
+		require.Len(t, marks, 1, "the new mark is not taken by the cleanup")
+		assert.True(t, marks[0].Dirty)
+		assert.True(t, marks[0].MarkedAt.Equal(reborn), "the stored mark is the one written after the delete: %s, want %s", marks[0].MarkedAt, reborn)
+	})
+
+	t.Run("a mark of a span stored after the empty-trace delete stays whatever clock stamped it", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		soon, sweep := now.Add(time.Hour), now.Add(2*time.Hour)
+		later := sweep.Add(time.Hour)
+		lagging := sweep.Add(-time.Second) // a node whose clock is behind the cleanup's now
+		seedTraceSpan(t, store, "laggard", "s", now, &soon)
+		_, err := store.RecomputeTraceRollup(ctx, "p1", "laggard")
+		require.NoError(t, err)
+		fired := false
+		var writeErr error
+		require.NoError(t, store.db.Callback().Raw().After("gorm:raw").Register("span_after_trace_delete", func(tx *gorm.DB) {
+			if fired || !strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM traces ") {
+				return
+			}
+			fired = true
+			fresh := tx.Session(&gorm.Session{NewDB: true})
+			writeErr = fresh.Create(&TraceSpan{ProjectID: "p1", TraceID: "laggard", SpanID: "new", Source: TraceSourceOTel, StartTime: now, ExpiresAt: &later}).Error
+			if writeErr == nil {
+				writeErr = dirtyMarkUpsert(fresh).Create(&TraceDirtyMark{ProjectID: "p1", TraceID: "laggard", Dirty: true, MarkedAt: lagging}).Error
+			}
+		}))
+		t.Cleanup(func() { _ = store.db.Callback().Raw().Remove("span_after_trace_delete") })
+		_, err = store.DeleteExpiredTraceRowsBatch(ctx, sweep, 100)
+		require.NoError(t, err)
+		require.True(t, fired)
+		require.NoError(t, writeErr)
+		var marks []TraceDirtyMark
+		require.NoError(t, store.db.Where("project_id = ? AND trace_id = ?", "p1", "laggard").Find(&marks).Error)
+		require.Len(t, marks, 1, "the span's pending mark is not taken by the cleanup")
+		assert.True(t, marks[0].Dirty)
+	})
+
+	t.Run("a score moved to another trace between pick and delete is swept under its new trace", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		seedTraceSpan(t, store, "from", "s", now, &future)
+		seedTraceSpan(t, store, "to", "s", now, &future)
+		require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "moved", ProjectID: "p1", TraceID: "from", Name: "n", Value: new(1.0), Source: TraceAuthorSDK, ExpiresAt: &past}}))
+		for _, traceID := range []string{"from", "to"} {
+			_, err := store.RecomputeTraceRollup(ctx, "p1", traceID)
+			require.NoError(t, err)
+		}
+		marks, err := store.ListDirtyTraces(ctx, 100)
+		require.NoError(t, err)
+		for _, mark := range marks {
+			require.NoError(t, store.ClearTraceDirty(ctx, mark))
+		}
+		fired := false
+		var moveErr error
+		// The score is written again under another trace after the pick and before the delete.
+		require.NoError(t, store.db.Callback().Raw().Before("gorm:raw").Register("move_score_after_pick", func(tx *gorm.DB) {
+			if fired || !strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM trace_scores ") {
+				return
+			}
+			fired = true
+			moveErr = tx.Session(&gorm.Session{NewDB: true}).Exec("UPDATE trace_scores SET trace_id = 'to' WHERE id = 'moved'").Error
+		}))
+		t.Cleanup(func() { _ = store.db.Callback().Raw().Remove("move_score_after_pick") })
+		_, err = store.deleteExpiredScoresBatch(ctx, now, 100)
+		require.NoError(t, err)
+		require.True(t, fired)
+		require.NoError(t, moveErr)
+		scores, err := store.ListTraceScores(ctx, "p1", "to")
+		require.NoError(t, err)
+		assert.Len(t, scores, 1, "the score picked under its old trace is not deleted under its new one")
+		assert.False(t, dirty(t, store, "from"), "the old trace lost no score")
+
+		_, err = store.deleteExpiredScoresBatch(ctx, now, 100)
+		require.NoError(t, err)
+		scores, err = store.ListTraceScores(ctx, "p1", "to")
+		require.NoError(t, err)
+		assert.Empty(t, scores, "the next pass sweeps the score under its new trace")
+		assert.True(t, dirty(t, store, "to"), "the trace whose rollup counted the score is recomputed")
+	})
+
+	t.Run("a link whose span arrives after the empty-trace delete stays", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		soon, sweep := now.Add(time.Hour), now.Add(2*time.Hour)
+		seedTraceSpan(t, store, "relinked", "s", now, &soon)
+		_, err := store.RecomputeTraceRollup(ctx, "p1", "relinked")
+		require.NoError(t, err)
+		fired := false
+		var ingestErr error
+		require.NoError(t, store.db.Callback().Raw().After("gorm:raw").Register("link_after_trace_delete", func(tx *gorm.DB) {
+			if fired || !strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM traces ") {
+				return
+			}
+			fired = true
+			// Ingest stores a new span and its link through the cleanup's own transaction, so both
+			// land after the no-span check and before the child deletes.
+			db := tx.Session(&gorm.Session{NewDB: true})
+			if ingestErr = db.Create(&TraceSpan{ProjectID: "p1", TraceID: "relinked", SpanID: "new", Source: TraceSourceOTel, StartTime: now}).Error; ingestErr != nil {
+				return
+			}
+			ingestErr = db.Create(&TraceSpanLink{ProjectID: "p1", TraceID: "relinked", SpanID: "new", LogKind: TraceLinkedLogKindLLM, LogID: "log-new", Method: "header", CreatedAt: now}).Error
+		}))
+		t.Cleanup(func() { _ = store.db.Callback().Raw().Remove("link_after_trace_delete") })
+		for range 3 {
+			_, err = store.DeleteExpiredTraceRowsBatch(ctx, sweep, 100)
+			require.NoError(t, err)
+		}
+		require.True(t, fired)
+		require.NoError(t, ingestErr)
+		links, err := store.ListTraceSpanLinks(ctx, "p1", "relinked")
+		require.NoError(t, err)
+		require.Len(t, links, 1, "the new span's link is not taken by the cleanup")
+		assert.Equal(t, "log-new", links[0].LogID)
+	})
+
+	t.Run("a span kept alive between pick and delete keeps its links", func(t *testing.T) {
+		store := newTraceTestStore(t)
+		seedTraceSpan(t, store, "refold", "s", now, &past)
+		require.NoError(t, store.CreateTraceSpanLinks(ctx, []*TraceSpanLink{{ProjectID: "p1", TraceID: "refold", SpanID: "s", LogKind: TraceLinkedLogKindLLM, LogID: "log-1"}}))
+		fired := false
+		var refoldErr error
+		// The refold lands after the pick and before the span delete.
+		require.NoError(t, store.db.Callback().Raw().Before("gorm:raw").Register("refold_after_pick", func(tx *gorm.DB) {
+			if fired || !strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM trace_spans ") {
+				return
+			}
+			fired = true
+			refoldErr = tx.Session(&gorm.Session{NewDB: true}).Exec("UPDATE trace_spans SET expires_at = ? WHERE span_id = 's'", future).Error
+		}))
+		t.Cleanup(func() { _ = store.db.Callback().Raw().Remove("refold_after_pick") })
+		_, err := store.DeleteExpiredTraceRowsBatch(ctx, now, 100)
+		require.NoError(t, err)
+		require.True(t, fired)
+		require.NoError(t, refoldErr, "the refold lands")
+		spans, err := store.ListTraceSpans(ctx, "p1", "refold")
+		require.NoError(t, err)
+		require.Len(t, spans, 1, "the refolded span survives the sweep")
+		require.NotNil(t, spans[0].ExpiresAt)
+		assert.True(t, spans[0].ExpiresAt.Equal(future), "the span keeps the refold's expiry: %s, want %s", spans[0].ExpiresAt, future)
+		links, err := store.ListTraceSpanLinks(ctx, "p1", "refold")
+		require.NoError(t, err)
+		assert.Len(t, links, 1, "the span stayed, so its link stays")
+	})
+}
+
+// TestRecomputeTraceRollupCountsOnlyModelCallsAsLLMSpans pins that a linked span is counted as a
+// model call only when it is one: a tool span linked to an MCP row adds its cost but is not an LLM
+// span, while an untyped span linked to a gateway model call is.
+func TestRecomputeTraceRollupCountsOnlyModelCallsAsLLMSpans(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	start := time.Now().UTC().Truncate(time.Millisecond)
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "t1", SpanID: "root", Name: "agent", Kind: TraceSpanKindTask, Source: TraceSourceOTel, StartTime: start},
+		{ProjectID: "p1", TraceID: "t1", SpanID: "model", ParentSpanIDsParsed: []string{"root"}, Kind: TraceSpanKindUnknown, Source: TraceSourceOTel, StartTime: start,
+			LinkMethod: "header", LinkSnapshotParsed: &TraceLinkSnapshot{Model: "gpt-4o", Provider: "openai", TotalTokens: 10, Cost: new(0.002)}},
+		{ProjectID: "p1", TraceID: "t1", SpanID: "tool-1", ParentSpanIDsParsed: []string{"root"}, Kind: TraceSpanKindTool, Source: TraceSourceOTel, StartTime: start,
+			LinkMethod: "header", LinkSnapshotParsed: &TraceLinkSnapshot{Cost: new(0.001)}},
+		{ProjectID: "p1", TraceID: "t1", SpanID: "tool-2", ParentSpanIDsParsed: []string{"root"}, Kind: TraceSpanKindTool, Source: TraceSourceOTel, StartTime: start,
+			LinkMethod: "header", LinkSnapshotParsed: &TraceLinkSnapshot{Cost: new(0.001)}},
+	}))
+	trace, err := store.RecomputeTraceRollup(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Equal(t, 1, trace.LLMSpanCount, "only the model call is an LLM span")
+	assert.Equal(t, 3, trace.LinkedSpanCount)
+	require.NotNil(t, trace.Cost)
+	assert.InDelta(t, 0.004, *trace.Cost, 1e-9, "linked tool calls still add their cost")
+}
+
+// assertSupersededClearRequeuesTheTrace pins the recompute queue across workers. A worker that
+// clears an older mark after another worker listed a newer one may have written its older totals
+// last, whichever of the two clears comes first, so a trace is left queued once both clears ran.
+func assertSupersededClearRequeuesTheTrace(t *testing.T, store *RDBLogStore) {
+	t.Helper()
+	ctx := context.Background()
+	for _, order := range []struct {
+		name       string
+		newerFirst bool
+	}{{"newer clear first", true}, {"older clear first", false}} {
+		key := TraceKey{ProjectID: "p1", TraceID: fmt.Sprintf("superseded-%d", time.Now().UnixNano())}
+		pending := func() []TraceDirtyMark {
+			var marks []TraceDirtyMark
+			require.NoError(t, store.db.WithContext(ctx).Where("project_id = ? AND trace_id = ? AND dirty = ?", key.ProjectID, key.TraceID, true).Find(&marks).Error)
+			return marks
+		}
+		listMark := func() DirtyTrace {
+			marks := pending()
+			require.Len(t, marks, 1, "the trace is queued")
+			return DirtyTrace{TraceKey: key, MarkedAt: marks[0].MarkedAt}
+		}
+		require.NoError(t, store.MarkTracesDirty(ctx, []TraceKey{key}))
+		older := listMark() // worker A picks the trace
+		time.Sleep(2 * time.Millisecond)
+		require.NoError(t, store.MarkTracesDirty(ctx, []TraceKey{key})) // ingest adds a span
+		newer := listMark()                                             // worker B picks it again
+		require.True(t, newer.MarkedAt.After(older.MarkedAt))
+		if order.newerFirst {
+			require.NoError(t, store.ClearTraceDirty(ctx, newer)) // B finishes first
+			require.NoError(t, store.ClearTraceDirty(ctx, older)) // A's older totals may have landed last
+		} else {
+			require.NoError(t, store.ClearTraceDirty(ctx, older)) // A's older totals land after B's write
+			require.NoError(t, store.ClearTraceDirty(ctx, newer))
+		}
+		assert.Len(t, pending(), 1, "%s: the trace is queued again so its totals are rebuilt from the current spans", order.name)
+	}
+}
+
+func TestSupersededClearRequeuesTheTrace(t *testing.T) {
+	assertSupersededClearRequeuesTheTrace(t, newTraceTestStore(t))
+}
+
+// A SQL store replaces a stored mark with the node's own time, which can be earlier than the
+// mark it replaces when that node's clock runs behind. A clear of the listing the replacement
+// superseded still queues the trace again, since its rollup may have landed after the
+// replacement's.
+func TestClearOfAMarkAnEarlierClockReplacedRequeuesTheTrace(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	t.Cleanup(func() { traceMarkClock = time.Now })
+	key := TraceKey{ProjectID: "p1", TraceID: fmt.Sprintf("behind-%d", time.Now().UnixNano())}
+	listed := func() DirtyTrace {
+		var marks []TraceDirtyMark
+		require.NoError(t, store.db.WithContext(ctx).Where("project_id = ? AND trace_id = ? AND dirty = ?", key.ProjectID, key.TraceID, true).Find(&marks).Error)
+		require.Len(t, marks, 1, "the trace is queued")
+		return DirtyTrace{TraceKey: key, MarkedAt: marks[0].MarkedAt}
+	}
+	later := time.Now().UTC()
+	traceMarkClock = func() time.Time { return later }
+	require.NoError(t, store.MarkTracesDirty(ctx, []TraceKey{key}))
+	first := listed() // worker A picks the trace
+
+	traceMarkClock = func() time.Time { return later.Add(-time.Hour) } // a node whose clock is behind
+	require.NoError(t, store.MarkTracesDirty(ctx, []TraceKey{key}))
+	second := listed() // worker B picks the replacement
+	require.True(t, second.MarkedAt.Before(first.MarkedAt))
+
+	require.NoError(t, store.ClearTraceDirty(ctx, second))
+	dirty, err := store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Empty(t, dirty, "the replacement's clear leaves nothing queued")
+	require.NoError(t, store.ClearTraceDirty(ctx, first))
+	dirty, err = store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, dirty, 1, "the clear of the superseded listing queues the trace again")
+	assert.Equal(t, key, dirty[0].TraceKey)
+}
+
+// assertRecomputeRemovesAnOrphanRollup pins the repair of a rollup left with no span, as a
+// recompute that raced a trace delete leaves it when its post-write check fails: the next
+// recompute removes it, since a rollup with no expiry would otherwise outlive the trace forever.
+func assertRecomputeRemovesAnOrphanRollup(t *testing.T, store *RDBLogStore) {
+	t.Helper()
+	ctx := context.Background()
+	traceID := fmt.Sprintf("orphan-%d", time.Now().UnixNano())
+	require.NoError(t, store.db.WithContext(ctx).Create(&Trace{ProjectID: "p1", TraceID: traceID, StartTime: time.Now().UTC()}).Error)
+	_, err := store.RecomputeTraceRollup(ctx, "p1", traceID)
+	require.NoError(t, err)
+	_, err = store.FindTrace(ctx, "p1", traceID)
+	assert.ErrorIs(t, err, ErrNotFound, "a rollup with no span left is removed")
+}
+
+func TestRecomputeRemovesAnOrphanRollup(t *testing.T) {
+	assertRecomputeRemovesAnOrphanRollup(t, newTraceTestStore(t))
+}
+
+// TestExpiredRowCountsOnlyCommittedDeletes pins that a retention pass reports only deletes that
+// committed: a trace whose transaction rolls back adds nothing to the count.
+func TestExpiredRowCountsOnlyCommittedDeletes(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	past := now.Add(-time.Hour)
+	cases := []struct {
+		name  string
+		seed  func(t *testing.T, store *RDBLogStore)
+		last  string // the last statement of the trace's transaction
+		sweep func(store *RDBLogStore, ctx context.Context) (int64, error)
+	}{
+		{
+			name: "spans",
+			seed: func(t *testing.T, store *RDBLogStore) { seedTraceSpan(t, store, "t", "s", now, &past) },
+			last: "trace_dirty_marks",
+			sweep: func(store *RDBLogStore, ctx context.Context) (int64, error) {
+				return store.deleteExpiredSpansBatch(ctx, now, 100)
+			},
+		},
+		{
+			name: "empty traces",
+			seed: func(t *testing.T, store *RDBLogStore) {
+				require.NoError(t, store.db.Create(&Trace{ProjectID: "p1", TraceID: "t", StartTime: now, ExpiresAt: &past}).Error)
+			},
+			last: "DELETE FROM trace_dirty_marks",
+			sweep: func(store *RDBLogStore, ctx context.Context) (int64, error) {
+				return store.deleteEmptyExpiredTraces(ctx, now, 100)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTraceTestStore(t)
+			tc.seed(t, store)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			// Cancelling once the last statement ran makes the commit fail and roll back.
+			cancelled := false
+			cancelAfter := func(db *gorm.DB) {
+				if db.Statement.Table == tc.last || strings.HasPrefix(db.Statement.SQL.String(), tc.last) {
+					cancelled = true
+					cancel()
+				}
+			}
+			require.NoError(t, store.db.Callback().Raw().After("gorm:raw").Register("cancel_before_commit_raw", cancelAfter))
+			require.NoError(t, store.db.Callback().Create().After("gorm:create").Register("cancel_before_commit_create", cancelAfter))
+			t.Cleanup(func() {
+				_ = store.db.Callback().Raw().Remove("cancel_before_commit_raw")
+				_ = store.db.Callback().Create().Remove("cancel_before_commit_create")
+			})
+			deleted, err := tc.sweep(store, ctx)
+			require.True(t, cancelled, "the transaction ran its last statement before the cancel")
+			require.Error(t, err, "the commit fails")
+			assert.Zero(t, deleted, "a rolled-back delete is not counted")
+		})
+	}
+}
+
+const evalQALogStoreDB = "evalsqa_logstore"
+
+// trySetupEvalQAPostgresLogDB opens a fresh schema in the dedicated evalsqa_logstore Postgres database.
+func trySetupEvalQAPostgresLogDB(t *testing.T, schema string) *gorm.DB {
+	t.Helper()
+	admin, err := gorm.Open(postgres.Open(postgresDSN), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		return nil
+	}
+	adminSQL, err := admin.DB()
+	if err != nil || adminSQL.Ping() != nil {
+		return nil
+	}
+	defer adminSQL.Close()
+
+	var exists bool
+	require.NoError(t, admin.Raw("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = ?)", evalQALogStoreDB).Scan(&exists).Error)
+	if !exists {
+		if err := admin.Exec("CREATE DATABASE " + evalQALogStoreDB).Error; err != nil {
+			require.NoError(t, admin.Raw("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = ?)", evalQALogStoreDB).Scan(&exists).Error)
+			require.True(t, exists, "create %s: %v", evalQALogStoreDB, err)
+		}
+	}
+
+	dsn := strings.Replace(postgresDSN, "dbname=bifrost ", "dbname="+evalQALogStoreDB+" ", 1)
+	dsn = strings.Replace(dsn, "search_path="+pgTestSchema, "search_path="+schema, 1)
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		return nil
+	}
+	sqlDB, err := db.DB()
+	if err != nil || sqlDB.Ping() != nil {
+		return nil
+	}
+	t.Cleanup(func() {
+		_ = db.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE").Error
+		_ = sqlDB.Close()
+	})
+	require.NoError(t, db.Exec("DROP SCHEMA IF EXISTS "+schema+" CASCADE").Error)
+	require.NoError(t, db.Exec("CREATE SCHEMA "+schema).Error)
+	return db
+}
+
+type traceQABackend struct {
+	name  string
+	setup func(t *testing.T) *RDBLogStore
+}
+
+func traceQABackends(schema string) []traceQABackend {
+	return []traceQABackend{
+		{
+			name:  "sqlite",
+			setup: func(t *testing.T) *RDBLogStore { return newTraceTestStore(t) },
+		},
+		{
+			name: "postgres",
+			setup: func(t *testing.T) *RDBLogStore {
+				t.Helper()
+				db := trySetupEvalQAPostgresLogDB(t, schema)
+				if db == nil {
+					t.Skip("Postgres not available")
+				}
+				require.NoError(t, db.AutoMigrate(traceModels()...))
+				return &RDBLogStore{db: db, logger: testLogger{}}
+			},
+		},
+		{
+			name: "clickhouse",
+			setup: func(t *testing.T) *RDBLogStore {
+				t.Helper()
+				ch := trySetupClickHouseStore(t)
+				for _, table := range []string{
+					"trace_span_parts", "trace_spans", "trace_span_links", "traces",
+					"trace_scores", "trace_comments", "trace_uploads", "trace_dirty_marks",
+				} {
+					require.NoError(t, ch.db.Exec("TRUNCATE TABLE "+table).Error)
+				}
+				return ch.RDBLogStore
+			},
+		},
+	}
+}
+
+// scoreIDs returns the ids of scores, in their order.
+func scoreIDs(scores []*TraceScore) []string {
+	ids := make([]string, len(scores))
+	for i, score := range scores {
+		ids[i] = score.ID
+	}
+	return ids
+}
+
+// TestUpsertTraceScoresMultiBatchAndMultiProjectBackends checks UpsertTraceScores when
+// a single call spans >200 scores (multiple CreateInBatches chunks) or multiple projects.
+func TestUpsertTraceScoresMultiBatchAndMultiProjectBackends(t *testing.T) {
+	for _, backend := range traceQABackends("evalsqa_trace_score_batch") {
+		t.Run(backend.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := backend.setup(t)
+			now := time.Now().UTC().Truncate(time.Millisecond)
+
+			t.Run("multi_project_scores", func(t *testing.T) {
+				require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+					{ID: "mp-1", ProjectID: "p1", TraceID: "t1", Name: "acc", Value: new(1.0), Source: TraceAuthorSDK, CreatedAt: now},
+					{ID: "mp-2", ProjectID: "p2", TraceID: "t1", Name: "acc", Value: new(0.5), Source: TraceAuthorSDK, CreatedAt: now},
+				}), "multi-project UpsertTraceScores must succeed")
+				p1, err := store.ListTraceScores(ctx, "p1", "t1")
+				require.NoError(t, err)
+				assert.Equal(t, []string{"mp-1"}, scoreIDs(p1), "project p1 holds its own score")
+				p2, err := store.ListTraceScores(ctx, "p2", "t1")
+				require.NoError(t, err)
+				assert.Equal(t, []string{"mp-2"}, scoreIDs(p2), "project p2 holds its own score")
+			})
+
+			t.Run("multi_batch_scores_over_200", func(t *testing.T) {
+				batch := make([]*TraceScore, 205)
+				for i := range batch {
+					batch[i] = &TraceScore{
+						ID: fmt.Sprintf("b-%03d", i), ProjectID: "p1", TraceID: "t1",
+						Name: "acc", Value: new(1.0), Source: TraceAuthorSDK, CreatedAt: now,
+					}
+				}
+				require.NoError(t, store.UpsertTraceScores(ctx, batch), "multi-batch (>200) UpsertTraceScores must succeed")
+				stored, err := store.ListTraceScores(ctx, "p1", "t1")
+				require.NoError(t, err)
+				ids := scoreIDs(stored)
+				for i := range batch {
+					assert.Contains(t, ids, fmt.Sprintf("b-%03d", i), "every chunk is stored")
+				}
+			})
+
+			t.Run("multi_batch_parts_over_200", func(t *testing.T) {
+				parts := make([]*TraceSpanPart, 205)
+				for i := range parts {
+					parts[i] = &TraceSpanPart{
+						ProjectID: "p1", TraceID: "t-batch", SpanID: fmt.Sprintf("sp-%03d", i),
+						Source: TraceSourceOTel, Payload: fmt.Sprintf(`{"i":%d}`, i), ReceivedAt: now,
+					}
+				}
+				_, err := store.BatchCreateTraceSpanParts(ctx, parts)
+				require.NoError(t, err, "multi-batch (>200) BatchCreateTraceSpanParts must succeed")
+				for _, spanID := range []string{"sp-000", "sp-204"} {
+					stored, err := store.ListTraceSpanParts(ctx, "p1", "t-batch", spanID)
+					require.NoError(t, err)
+					assert.Len(t, stored, 1, "the part of %s is stored", spanID)
+				}
+			})
+
+			t.Run("multi_batch_spans_over_100", func(t *testing.T) {
+				spans := make([]*TraceSpan, 105)
+				for i := range spans {
+					spans[i] = &TraceSpan{
+						ProjectID: "p1", TraceID: "t-batch", SpanID: fmt.Sprintf("sp-%03d", i),
+						Source: TraceSourceOTel, StartTime: now,
+					}
+				}
+				require.NoError(t, store.UpsertTraceSpans(ctx, spans), "multi-batch (>100) UpsertTraceSpans must succeed")
+				stored, err := store.ListTraceSpans(ctx, "p1", "t-batch")
+				require.NoError(t, err)
+				require.Len(t, stored, 105, "every chunk is stored")
+				assert.Equal(t, "sp-104", stored[len(stored)-1].SpanID)
+			})
+
+			t.Run("multi_batch_dirty_marks_over_200", func(t *testing.T) {
+				dirtyKeys := make([]TraceKey, 205)
+				for i := range dirtyKeys {
+					dirtyKeys[i] = TraceKey{ProjectID: "p1", TraceID: fmt.Sprintf("td-%03d", i)}
+				}
+				require.NoError(t, store.MarkTracesDirty(ctx, dirtyKeys), "multi-batch (>200) MarkTracesDirty must succeed")
+				marks, err := store.ListDirtyTraces(ctx, 1000)
+				require.NoError(t, err)
+				queued := map[string]bool{}
+				for _, mark := range marks {
+					queued[mark.TraceID] = true
+				}
+				for _, key := range dirtyKeys {
+					assert.True(t, queued[key.TraceID], "%s is queued", key.TraceID)
+				}
+			})
+
+			t.Run("multi_batch_span_links_over_200", func(t *testing.T) {
+				links := make([]*TraceSpanLink, 205)
+				for i := range links {
+					links[i] = &TraceSpanLink{
+						ProjectID: "p1", TraceID: "t-batch", SpanID: "sp-001",
+						LogKind: TraceLinkedLogKindLLM, LogID: fmt.Sprintf("log-%03d", i), Method: "header",
+					}
+				}
+				require.NoError(t, store.CreateTraceSpanLinks(ctx, links), "multi-batch (>200) CreateTraceSpanLinks must succeed")
+				stored, err := store.ListTraceSpanLinks(ctx, "p1", "t-batch")
+				require.NoError(t, err)
+				require.Len(t, stored, 205, "every chunk is stored")
+				logIDs := make([]string, len(stored))
+				for i, link := range stored {
+					logIDs[i] = link.LogID
+				}
+				assert.Contains(t, logIDs, "log-204")
+			})
+		})
+	}
+}
+
+// TestDeleteExpiredTraceRowsBatchPostgres checks the SQL retention delete paths on Postgres: a
+// trace whose rollup was built while its span was live loses its span, link, score, comment, part,
+// upload and rollup once they all expired.
+func TestDeleteExpiredTraceRowsBatchPostgres(t *testing.T) {
+	db := trySetupEvalQAPostgresLogDB(t, "evalsqa_trace_expired_pg")
+	if db == nil {
+		t.Skip("Postgres not available")
+	}
+	require.NoError(t, db.AutoMigrate(traceModels()...))
+	store := &RDBLogStore{db: db, logger: testLogger{}}
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	soon, sweep := now.Add(time.Hour), now.Add(2*time.Hour)
+
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{
+		{ProjectID: "p1", TraceID: "t-exp", SpanID: "s1", Source: TraceSourceOTel, StartTime: now, ExpiresAt: &soon},
+	}))
+	_, err := store.RecomputeTraceRollup(ctx, "p1", "t-exp")
+	require.NoError(t, err)
+	trace, err := store.FindTrace(ctx, "p1", "t-exp")
+	require.NoError(t, err, "the rollup is built while the span is live")
+	require.NotNil(t, trace.ExpiresAt)
+	require.True(t, trace.ExpiresAt.Equal(soon), "the rollup expires with its span: %s, want %s", trace.ExpiresAt, soon)
+	require.NoError(t, store.CreateTraceSpanLinks(ctx, []*TraceSpanLink{
+		{ProjectID: "p1", TraceID: "t-exp", SpanID: "s1", LogKind: TraceLinkedLogKindLLM, LogID: "log-1", Method: "header", ExpiresAt: &soon},
+	}))
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+		{ID: "sc-exp", ProjectID: "p1", TraceID: "t-exp", Name: "acc", Value: new(1.0), Source: TraceAuthorSDK, ExpiresAt: &soon},
+	}))
+	require.NoError(t, store.CreateTraceComment(ctx, &TraceComment{
+		ID: "cm-exp", ProjectID: "p1", TraceID: "t-exp", Text: "old", Source: TraceAuthorHuman, ExpiresAt: &soon,
+	}))
+	_, err = store.BatchCreateTraceSpanParts(ctx, []*TraceSpanPart{{ProjectID: "p1", TraceID: "t-exp", SpanID: "s1", Source: TraceSourceOTel, Payload: "{}", ExpiresAt: &soon}})
+	require.NoError(t, err)
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "up-exp", ProjectID: "p1", Source: TraceSourceOTel, ExpiresAt: &soon}))
+
+	var total int64
+	for range 10 {
+		deleted, err := store.DeleteExpiredTraceRowsBatch(ctx, sweep, 100)
+		require.NoError(t, err)
+		if deleted == 0 {
+			break
+		}
+		total += deleted
+	}
+	assert.Equal(t, int64(7), total, "one span, link, score, comment, part, upload and rollup")
+
+	_, err = store.FindTrace(ctx, "p1", "t-exp")
+	assert.ErrorIs(t, err, ErrNotFound, "the rollup goes once its spans are gone")
+	spans, err := store.ListTraceSpans(ctx, "p1", "t-exp")
+	require.NoError(t, err)
+	assert.Empty(t, spans)
+	parts, err := store.ListTraceSpanParts(ctx, "p1", "t-exp", "s1")
+	require.NoError(t, err)
+	assert.Empty(t, parts)
+	links, err := store.ListTraceSpanLinks(ctx, "p1", "t-exp")
+	require.NoError(t, err)
+	assert.Empty(t, links)
+	scores, err := store.ListTraceScores(ctx, "p1", "t-exp")
+	require.NoError(t, err)
+	assert.Empty(t, scores)
+	comments, err := store.ListTraceComments(ctx, "p1", "t-exp")
+	require.NoError(t, err)
+	assert.Empty(t, comments)
+	_, err = store.FindTraceUpload(ctx, "up-exp")
+	assert.ErrorIs(t, err, ErrNotFound)
+}
