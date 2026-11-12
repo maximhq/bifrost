@@ -3,6 +3,8 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -307,4 +309,41 @@ func BenchmarkTraceUploadReceive(b *testing.B) {
 			b.Fatalf("upload refused: %d %s", resp.Response.StatusCode(), resp.Response.Body())
 		}
 	}
+}
+
+// A request whose spans were stored under several projects is replayed to no upstream: the body is
+// one blob, so each upstream would receive the spans of the other projects too. A request stored
+// under one project is replayed to its upstream.
+func TestTraceForwardNeverReplaysOneRequestToSeveralProjects(t *testing.T) {
+	var calls sync.Mutex
+	received := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Lock()
+		received++
+		calls.Unlock()
+	}))
+	defer upstream.Close()
+	env := newTraceIngestTestEnv(t)
+	forwarder := traceingest.NewForwarder(nil, logger)
+	defer forwarder.Close()
+	env.handler.SetForwarder(forwarder)
+	forwarding := &tables.TableTraceProject{ID: "p1", Name: "agent", Forward: &tables.TraceForwardTarget{Vendor: logstore.TraceSourceLangfuse, BaseURL: upstream.URL, Enabled: true}}
+	other := &tables.TableTraceProject{ID: "p2", Name: "other"}
+	replay := func(projects ...*tables.TableTraceProject) {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetBody([]byte("export"))
+		env.handler.forward(ctx, logstore.TraceSourceLangfuse, "/api/public/ingestion", projects...)
+	}
+	count := func() int {
+		calls.Lock()
+		defer calls.Unlock()
+		return received
+	}
+
+	replay(forwarding, other)
+	replay(other, forwarding, forwarding)
+	time.Sleep(200 * time.Millisecond)
+	assert.Zero(t, count(), "two projects share one body, so nothing is replayed")
+	replay(forwarding, forwarding)
+	require.Eventually(t, func() bool { return count() == 1 }, 3*time.Second, 10*time.Millisecond, "one project is replayed once")
 }
