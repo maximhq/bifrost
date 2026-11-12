@@ -139,10 +139,9 @@ func overlay(dst, src *SpanPart) {
 	dst.Expected = mergeValue(dst.Expected, src.Expected)
 	dst.Metadata = mergeMap(dst.Metadata, src.Metadata)
 	dst.Attributes = mergeMap(dst.Attributes, src.Attributes)
+	seenTags := tagSet(dst.Tags, len(src.Tags))
 	for _, tag := range src.Tags {
-		if !slices.Contains(dst.Tags, tag) {
-			dst.Tags = append(dst.Tags, tag)
-		}
+		seenTags.add(&dst.Tags, tag)
 	}
 	slices.Sort(dst.Tags)
 	for name, value := range src.Scores {

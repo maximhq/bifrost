@@ -75,6 +75,21 @@ func otlpTestExport(t *testing.T, resourceAttributes ...*commonpb.KeyValue) []by
 	return body
 }
 
+// otlpTestSplitExport is an export whose root span and its child sit in two resources.
+func otlpTestSplitExport(t *testing.T) []byte {
+	t.Helper()
+	resource := func(span *tracepb.Span) *tracepb.ResourceSpans {
+		return &tracepb.ResourceSpans{ScopeSpans: []*tracepb.ScopeSpans{{Spans: []*tracepb.Span{span}}}}
+	}
+	request := &collectortrace.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{
+		resource(&tracepb.Span{TraceId: hexBytes(t, otlpTestTrace), SpanId: hexBytes(t, otlpTestRoot), Name: "agent", StartTimeUnixNano: 1_700_000_000_000_000_000, EndTimeUnixNano: 1_700_000_002_000_000_000}),
+		resource(&tracepb.Span{TraceId: hexBytes(t, otlpTestTrace), SpanId: hexBytes(t, otlpTestLLM), ParentSpanId: hexBytes(t, otlpTestRoot), Name: "child", StartTimeUnixNano: 1_700_000_000_500_000_000, EndTimeUnixNano: 1_700_000_001_500_000_000}),
+	}}
+	body, err := proto.Marshal(request)
+	require.NoError(t, err)
+	return body
+}
+
 // TestOTLPProtobufExportIsStoredAndAcknowledged pins the OTLP wire for Arize, Phoenix and generic
 // exporters: a protobuf export answers with an empty protobuf ExportTraceServiceResponse, every
 // span is stored, including one no LLM convention explains, and the trace rolls up.

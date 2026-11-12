@@ -26,12 +26,20 @@ type traceTestConfig struct {
 	projects  map[string]*tables.TableTraceProject
 	keys      map[string]*tables.TableTracingKey
 	lookupErr map[string]error // project names whose lookup fails, as a database error would
+	// afterGetProject, when set, runs after each lookup of a project by id, outside the lock, so a
+	// test can change the store between two lookups of one request.
+	afterGetProject func(id string)
 }
 
 func (f *traceTestConfig) GetTraceProject(_ context.Context, id string) (*tables.TableTraceProject, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if project, ok := f.projects[id]; ok {
+	project, ok := f.projects[id]
+	hook := f.afterGetProject
+	f.mu.Unlock()
+	if hook != nil {
+		defer hook(id)
+	}
+	if ok {
 		return project, nil
 	}
 	return nil, configstore.ErrNotFound

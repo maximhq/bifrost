@@ -120,7 +120,7 @@ type TraceSpan struct {
 
 	ParentSpanID  string  `gorm:"type:varchar(128)" json:"parent_span_id,omitempty"` // the tree parent: the first of ParentSpanIDsParsed
 	ParentSpanIDs *string `gorm:"type:text" json:"-"`
-	RowID         string  `gorm:"type:varchar(255)" json:"row_id,omitempty"`
+	RowID         string  `gorm:"type:varchar(255);index:idx_trace_spans_row_id" json:"row_id,omitempty"`
 	Source        string  `gorm:"type:varchar(32);not null" json:"source"`
 	Name          string  `gorm:"type:text" json:"name"`
 	Kind          string  `gorm:"type:varchar(32);not null;default:'unknown'" json:"kind"`
@@ -425,6 +425,10 @@ type TraceComment struct {
 
 func (TraceComment) TableName() string { return "trace_comments" }
 
+// TraceUploadWindow is how long an upload URL handed to an SDK stays usable after the upload is
+// created or refreshed.
+const TraceUploadWindow = 15 * time.Minute
+
 // TraceUpload is a file an SDK uploads beside its spans: a Braintrust attachment or overflow body,
 // Langfuse media, an Arize blob. The bytes live in the object store when one is configured, and in
 // Data otherwise.
@@ -437,6 +441,7 @@ type TraceUpload struct {
 	SizeBytes   int64      `json:"size_bytes"`
 	Status      string     `gorm:"type:varchar(16);not null" json:"status"` // pending | done | error
 	ObjectKey   string     `gorm:"type:text" json:"object_key,omitempty"`
+	Token       string     `gorm:"type:varchar(64)" json:"-"` // required in the upload URL when the id is derived, not random
 	Data        []byte     `json:"-"`
 	ExpiresAt   *time.Time `gorm:"index:idx_trace_uploads_expires_at" json:"expires_at,omitempty"`
 	CreatedAt   time.Time  `gorm:"not null" json:"created_at"`
@@ -481,6 +486,7 @@ type TraceStore interface {
 	UpsertTraceSpans(ctx context.Context, spans []*TraceSpan) error
 	ListTraceSpans(ctx context.Context, projectID, traceID string) ([]*TraceSpan, error)
 	FindTraceSpans(ctx context.Context, projectID string, keys []TraceSpanKey) ([]*TraceSpan, error)
+	FindTraceSpansByRowIDs(ctx context.Context, projectID string, rowIDs []string) ([]*TraceSpan, error)
 	FindTrace(ctx context.Context, projectID, traceID string) (*Trace, error)
 	RecomputeTraceRollup(ctx context.Context, projectID, traceID string) (*Trace, error)
 	MarkTracesDirty(ctx context.Context, keys []TraceKey) error
@@ -712,6 +718,32 @@ func (s *RDBLogStore) FindTraceSpans(ctx context.Context, projectID string, keys
 	}
 	return found, nil
 }
+
+// FindTraceSpansByRowIDs loads the spans stored under the given vendor row ids. Braintrust
+// addresses a span by its row id when it sends feedback or a comment. A row id is unique only inside
+// one experiment, so every span holding one is returned and the caller picks by experiment.
+func (s *RDBLogStore) FindTraceSpansByRowIDs(ctx context.Context, projectID string, rowIDs []string) ([]*TraceSpan, error) {
+	var spans []*TraceSpan
+	// A statement binds one variable per id, and backends cap that (SQLite at 32766), so the ids are
+	// looked up in chunks.
+	for start := 0; start < len(rowIDs); start += traceRowIDLookupChunk {
+		chunk := rowIDs[start:min(start+traceRowIDLookupChunk, len(rowIDs))]
+		query := s.db.WithContext(ctx).Where("row_id IN ?", chunk)
+		if projectID != "" {
+			query = query.Where("project_id = ?", projectID)
+		}
+		var found []*TraceSpan
+		if err := query.Find(&found).Error; err != nil {
+			return nil, err
+		}
+		spans = append(spans, found...)
+	}
+	return spans, nil
+}
+
+// traceRowIDLookupChunk is how many row ids one lookup statement binds, well under every backend's
+// variable limit.
+const traceRowIDLookupChunk = 1000
 
 // countsTokens reports whether a span of this kind carries token usage of its own. Only model calls
 // do. Frameworks often copy a child's usage onto the chain or agent span above it, so summing every
@@ -1370,7 +1402,11 @@ func (s *RDBLogStore) DeleteTraceComment(ctx context.Context, projectID, id stri
 	return err
 }
 
-// CreateTraceUpload records an upload an SDK is about to send.
+// CreateTraceUpload records an upload an SDK is about to send. An upload issued again after its
+// window closed while it is still pending, for the same project, gets a fresh window and token, so
+// the new URL works. Any other stored upload with the id is kept as it is (one whose window is still
+// open, so the URL handed out first keeps working; a finished one; another project's), and upload is
+// filled with it, so the caller sees the project, status and token that hold.
 func (s *RDBLogStore) CreateTraceUpload(ctx context.Context, upload *TraceUpload) error {
 	if upload.ID == "" {
 		return fmt.Errorf("trace upload has no id")
@@ -1382,7 +1418,42 @@ func (s *RDBLogStore) CreateTraceUpload(ctx context.Context, upload *TraceUpload
 		upload.Status = TraceUploadStatusPending
 	}
 	upload.SizeBytes = max(upload.SizeBytes, int64(len(upload.Data)))
-	return s.traceUpsert(s.db.WithContext(ctx), &TraceUpload{}, []string{"id"}).Create(upload).Error
+	if s.replacesOnInsert() {
+		// ClickHouse has no conditional upsert: an insert replaces the row. The stored row is read
+		// first so a finished upload, or another project's, is not replaced. Two concurrent issues of
+		// one pending id can still both insert; the later token wins, as on the SQL path.
+		stored, err := s.FindTraceUpload(ctx, upload.ID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if stored != nil && (stored.Status != TraceUploadStatusPending || stored.ProjectID != upload.ProjectID ||
+			time.Since(stored.CreatedAt) < TraceUploadWindow) {
+			*upload = *stored
+			return nil
+		}
+		return s.db.WithContext(ctx).Create(upload).Error
+	}
+	result := s.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"created_at", "token", "content_type", "filename", "expires_at"}),
+		Where: clause.Where{Exprs: []clause.Expression{
+			clause.Eq{Column: clause.Column{Table: "trace_uploads", Name: "status"}, Value: TraceUploadStatusPending},
+			clause.Eq{Column: clause.Column{Table: "trace_uploads", Name: "project_id"}, Value: upload.ProjectID},
+			clause.Lte{Column: clause.Column{Table: "trace_uploads", Name: "created_at"}, Value: time.Now().UTC().Add(-TraceUploadWindow)},
+		}},
+	}).Create(upload)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected > 0 {
+		return nil
+	}
+	stored, err := s.FindTraceUpload(ctx, upload.ID)
+	if err != nil {
+		return err
+	}
+	*upload = *stored
+	return nil
 }
 
 // FindTraceUpload loads one upload, ErrNotFound when it does not exist.
@@ -1430,7 +1501,7 @@ func (s *RDBLogStore) saveTraceUpload(ctx context.Context, upload *TraceUpload) 
 		if stored.Status != TraceUploadStatusPending {
 			return ErrTraceUploadClosed
 		}
-		return s.db.WithContext(ctx).Create(upload).Error
+		return s.db.WithContext(ctx).Create(completedUploadRow(stored, upload)).Error
 	}
 	// An update, never Save: Save inserts when the update matches no row, so a completion that
 	// races the retention sweep would recreate the expired upload with its bytes. Select writes
@@ -1448,6 +1519,15 @@ func (s *RDBLogStore) saveTraceUpload(ctx context.Context, upload *TraceUpload) 
 		return ErrTraceUploadClosed
 	}
 	return nil
+}
+
+// completedUploadRow is the stored row with the outcome of a completion laid over it: the status,
+// where the bytes are and their size. Everything else stays as stored, so a completion that read
+// its row before the upload URL was issued again cannot bring back the old token or window.
+func completedUploadRow(stored, completion *TraceUpload) *TraceUpload {
+	row := *stored
+	row.Status, row.ObjectKey, row.Data, row.SizeBytes = completion.Status, completion.ObjectKey, completion.Data, completion.SizeBytes
+	return &row
 }
 
 // ErrTraceUploadClosed is returned when an upload is completed after it was already completed: an
