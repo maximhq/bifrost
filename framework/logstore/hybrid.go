@@ -112,6 +112,9 @@ type objectTarget struct {
 //     Update, DeleteLog, DeleteLogs, DeleteLogsBatch, Close
 type HybridLogStore struct {
 	inner LogStore
+	// TraceStore forwards every trace method to inner: trace rows are not offloaded.
+	TraceStore
+
 	// objectTarget is the local store: every upload goes here.
 	objectTarget
 	// peers are other nodes' stores, read and deleted from by a row's object_store_id, never written to.
@@ -186,6 +189,7 @@ func newHybridLogStore(inner LogStore, objects objectstore.ObjectStore, prefix s
 	}
 	h := &HybridLogStore{
 		inner:                 inner,
+		TraceStore:            inner,
 		objectTarget:          objectTarget{objects: objects, prefix: prefix, objectExt: jsonObjectExt},
 		logger:                logger,
 		uploadQueues:          make([]chan *uploadWork, defaultUploadWorkers),

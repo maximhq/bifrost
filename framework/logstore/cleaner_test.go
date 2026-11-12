@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -609,4 +610,46 @@ func TestCleanupOldLogsSkipsReclaimWhenPassCancelled(t *testing.T) {
 	cleaner.cleanupOldLogs(ctx)
 
 	require.Zero(t, manager.reclaims.Load())
+}
+
+// A retention pass queues each overdue trace once, however many batches its trace rows take
+// to drain: the overdue set does not change between batches, and marking it again would give
+// the worker's listed mark a newer time and queue the trace for another recompute.
+func TestTraceRetentionPassMarksOverdueTracesOnce(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	overdue, past := now.Add(-time.Hour), now.Add(-time.Minute)
+	require.NoError(t, store.db.Create(&Trace{ProjectID: "p1", TraceID: "overdue", StartTime: now, NextExpiry: &overdue}).Error)
+	const batch = 5
+	for i := range 4 * batch {
+		seedTraceSpan(t, store, "draining", fmt.Sprintf("s%02d", i), now, &past)
+	}
+
+	marks := 0
+	name := "test:count-overdue-marks"
+	require.NoError(t, store.db.Callback().Create().Before("gorm:create").Register(name, func(db *gorm.DB) {
+		if db.Statement.Table != "trace_dirty_marks" {
+			return
+		}
+		value := db.Statement.ReflectValue
+		for i := range value.Len() {
+			if mark, ok := value.Index(i).Interface().(*TraceDirtyMark); ok && mark.TraceID == "overdue" {
+				marks++
+			}
+		}
+	}))
+	t.Cleanup(func() { _ = store.db.Callback().Create().Remove(name) })
+
+	cleaner := NewLogsCleaner(store, CleanerConfig{RetentionDays: 30}, testLogger{})
+	cleaner.setBatchSize("trace rows", batch)
+	cleaner.cleanupOldLogs(ctx)
+
+	spans, err := store.ListTraceSpans(ctx, "p1", "draining")
+	require.NoError(t, err)
+	require.Empty(t, spans, "the pass drains every expired span, in several batches")
+	assert.Equal(t, 1, marks, "the overdue trace is queued once per pass")
+	dirty, err := store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	assert.True(t, slices.ContainsFunc(dirty, func(d DirtyTrace) bool { return d.TraceID == "overdue" }))
 }
