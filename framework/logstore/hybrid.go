@@ -2,6 +2,8 @@ package logstore
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -4511,4 +4513,70 @@ func (h *HybridLogStore) ListComplexityReplayUsage(ctx context.Context, logIDs [
 // timestamps live in the index store.
 func (h *HybridLogStore) EachComplexityRouterLog(ctx context.Context, routerID string, from, to time.Time, fn func([]ComplexityRouterLog) error) error {
 	return h.inner.EachComplexityRouterLog(ctx, routerID, from, to, fn)
+}
+
+// TraceUploadsAvailable is always true here: upload bytes go to the object store.
+func (h *HybridLogStore) TraceUploadsAvailable() bool { return true }
+
+// SaveTraceUploadBytes stores an upload's bytes as an object and marks its row done. The row keeps
+// the object key and the size, never the bytes.
+//
+// Each attempt writes an object of its own, so a competing attempt never overwrites the object a
+// completed row names, and the row's size is always its object's. An attempt whose completion is
+// refused (the upload was completed by another attempt, or its row expired) removes its object,
+// since no row will name it.
+//
+// Objects live under <prefix>/trace-uploads/. Retention deletes an upload's row and leaves its
+// object, as it does for log payloads, so the bucket needs a lifecycle rule on that prefix.
+func (h *HybridLogStore) SaveTraceUploadBytes(ctx context.Context, id string, data []byte) error {
+	upload, err := h.inner.FindTraceUpload(ctx, id)
+	if err != nil {
+		return err
+	}
+	if upload.Status != TraceUploadStatusPending {
+		return ErrTraceUploadClosed
+	}
+	attempt := make([]byte, 8)
+	if _, err := rand.Read(attempt); err != nil {
+		return err
+	}
+	key := h.prefix + "/trace-uploads/" + upload.ProjectID + "/" + upload.ID + "/" + hex.EncodeToString(attempt)
+	if err := h.objects.Put(ctx, key, data, nil); err != nil {
+		return fmt.Errorf("objectstore: failed to store trace upload %s: %w", id, err)
+	}
+	upload.Status, upload.ObjectKey, upload.Data, upload.SizeBytes = TraceUploadStatusDone, key, nil, int64(len(data))
+	err = h.inner.CompleteTraceUploadRow(ctx, upload)
+	if err != nil && h.completionLeftNoReference(ctx, id, key, err) {
+		if deleteErr := h.objects.Delete(ctx, key); deleteErr != nil {
+			h.logger.Warn("objectstore: failed to remove the object of refused trace upload %s: %v", id, deleteErr)
+		}
+	}
+	return err
+}
+
+// completionLeftNoReference reports whether no upload row names key after its completion failed
+// with err. A refusal says so itself. Any other failure may have committed before it was reported,
+// so the row is read back: the object stays when the row names it or when the row cannot be read.
+func (h *HybridLogStore) completionLeftNoReference(ctx context.Context, id, key string, err error) bool {
+	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrTraceUploadClosed) {
+		return true
+	}
+	row, readErr := h.inner.FindTraceUpload(context.WithoutCancel(ctx), id)
+	if errors.Is(readErr, ErrNotFound) {
+		return true
+	}
+	return readErr == nil && row.ObjectKey != key
+}
+
+// ReadTraceUploadBytes loads an upload and its bytes, from the object store when they live there.
+func (h *HybridLogStore) ReadTraceUploadBytes(ctx context.Context, id string) (*TraceUpload, []byte, error) {
+	upload, data, err := h.inner.ReadTraceUploadBytes(ctx, id)
+	if err != nil || upload.ObjectKey == "" {
+		return upload, data, err
+	}
+	data, err = h.objects.Get(ctx, upload.ObjectKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("objectstore: failed to read trace upload %s: %w", id, err)
+	}
+	return upload, data, nil
 }

@@ -904,7 +904,7 @@ func assertSupersededClearRequeuesTheTrace(t *testing.T, store *RDBLogStore) {
 	older := listMark() // worker A picks the trace
 	time.Sleep(2 * time.Millisecond)
 	require.NoError(t, store.MarkTracesDirty(ctx, []TraceKey{key})) // ingest adds a span
-	newer := listMark()                                              // worker B picks it again
+	newer := listMark()                                             // worker B picks it again
 	require.True(t, newer.MarkedAt.After(older.MarkedAt))
 	require.NoError(t, store.ClearTraceDirty(ctx, newer)) // B finishes first
 	require.NoError(t, store.ClearTraceDirty(ctx, older)) // A's older totals may have landed last
@@ -1034,4 +1034,34 @@ func TestExpiredRowCountsOnlyCommittedDeletes(t *testing.T) {
 			assert.Zero(t, deleted, "a rolled-back delete is not counted")
 		})
 	}
+}
+
+// TestTraceUploadBytesLiveOnTheRowWithoutAnObjectStore pins upload bytes on a SQL store: saved on
+// the row, read back whole.
+func TestTraceUploadBytesLiveOnTheRowWithoutAnObjectStore(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	assert.True(t, store.TraceUploadsAvailable())
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceLangfuse, ContentType: "image/png"}))
+	require.NoError(t, store.SaveTraceUploadBytes(ctx, "u1", []byte("png")))
+	upload, data, err := store.ReadTraceUploadBytes(ctx, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("png"), data)
+	assert.Equal(t, TraceUploadStatusDone, upload.Status)
+	assert.ErrorIs(t, store.SaveTraceUploadBytes(ctx, "missing", []byte("x")), ErrNotFound)
+}
+
+// TestTraceUploadTakesOneFile pins the single-use upload on the SQL stores: a second completion is
+// refused and leaves the first file's bytes, and an unknown upload is not found.
+func TestTraceUploadTakesOneFile(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	require.NoError(t, store.CreateTraceUpload(ctx, &TraceUpload{ID: "u1", ProjectID: "p1", Source: TraceSourceBraintrust}))
+	require.NoError(t, store.SaveTraceUploadBytes(ctx, "u1", []byte("first")))
+	assert.ErrorIs(t, store.SaveTraceUploadBytes(ctx, "u1", []byte("second file")), ErrTraceUploadClosed)
+	upload, data, err := store.ReadTraceUploadBytes(ctx, "u1")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("first"), data)
+	assert.Equal(t, int64(5), upload.SizeBytes)
+	assert.ErrorIs(t, store.SaveTraceUploadBytes(ctx, "missing", []byte("x")), ErrNotFound)
 }
