@@ -780,6 +780,68 @@ func TestAnnotationsKeepTheExpiryTheyAreWrittenWith(t *testing.T) {
 	t.Run("postgres", func(t *testing.T) { assertAnnotationsKeepTheExpiryTheyAreWrittenWith(t, newPostgresTraceTestStore(t)) })
 }
 
+// assertAnSDKScoreDoesNotReplaceAReviewersScore pins that a score from an SDK or an evaluator
+// sent with the id of a reviewer's score is skipped, also when it names another trace, while the
+// rest of its batch is written and a reviewer's own edit still replaces the score.
+func assertAnSDKScoreDoesNotReplaceAReviewersScore(t *testing.T, store *RDBLogStore) {
+	ctx := context.Background()
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "review", ProjectID: "p1", TraceID: "t1", Name: "q", Value: new(1.0), Source: TraceAuthorHuman, Author: "alice"}}))
+	// assertReviewKept checks the reviewer's score is as written and sits on t1 alone.
+	assertReviewKept := func(step string) {
+		t.Helper()
+		scores, err := store.ListTraceScores(ctx, "p1", "t1")
+		require.NoError(t, err, step)
+		var review *TraceScore
+		for _, score := range scores {
+			if score.ID == "review" {
+				review = score
+			}
+		}
+		require.NotNil(t, review, step+": the reviewer's score stays on its trace")
+		assert.Equal(t, TraceAuthorHuman, review.Source, step)
+		assert.Equal(t, 1.0, *review.Value, step)
+		moved, err := store.ListTraceScores(ctx, "p1", "t2")
+		require.NoError(t, err, step)
+		assert.Empty(t, moved, step+": the reviewer's score is not moved to another trace")
+	}
+	// Each source is written in a call of its own: a batch keeps one score per id.
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "review", ProjectID: "p1", TraceID: "t1", Name: "q", Value: new(0.0), Source: TraceAuthorSDK}}))
+	assertReviewKept("an SDK score")
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "review", ProjectID: "p1", TraceID: "t2", Name: "q", Value: new(0.0), Source: TraceAuthorEvaluator}}))
+	assertReviewKept("an evaluator score on another trace")
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+		{ID: "review", ProjectID: "p1", TraceID: "t2", Name: "q", Value: new(0.0), Source: TraceAuthorSDK},
+		{ID: "sdk", ProjectID: "p1", TraceID: "t1", Name: "auto", Value: new(0.5), Source: TraceAuthorSDK},
+	}))
+	assertReviewKept("a batch")
+	scores, err := store.ListTraceScores(ctx, "p1", "t1")
+	require.NoError(t, err)
+	byID := map[string]*TraceScore{}
+	for _, score := range scores {
+		byID[score.ID] = score
+	}
+	assert.Contains(t, byID, "sdk", "the rest of the batch is written")
+
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{{ID: "review", ProjectID: "p1", TraceID: "t1", Name: "q", Value: new(2.0), Source: TraceAuthorHuman, Author: "alice"}}))
+	scores, err = store.ListTraceScores(ctx, "p1", "t1")
+	require.NoError(t, err)
+	var edited *TraceScore
+	for _, score := range scores {
+		if score.ID == "review" {
+			edited = score
+		}
+	}
+	require.NotNil(t, edited, "the edited score stays on its trace")
+	require.NotNil(t, edited.Value)
+	assert.Equal(t, 2.0, *edited.Value, "a reviewer's edit replaces the score")
+}
+
+// TestAnSDKScoreDoesNotReplaceAReviewersScore runs the human-score guard on SQLite and Postgres.
+func TestAnSDKScoreDoesNotReplaceAReviewersScore(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) { assertAnSDKScoreDoesNotReplaceAReviewersScore(t, newTraceTestStore(t)) })
+	t.Run("postgres", func(t *testing.T) { assertAnSDKScoreDoesNotReplaceAReviewersScore(t, newPostgresTraceTestStore(t)) })
+}
+
 // TestAnAnnotationOfATraceThatNeverGetsARollupExpires pins that a score or comment written before
 // its trace's first rollup is swept at its own expiry when every span expired before a rollup was
 // ever built.
@@ -2571,7 +2633,7 @@ func TestLockTraceRowsBlocksConcurrentPostgresTransaction(t *testing.T) {
 		}
 	}()
 
-	left, err := tracesScoresLeave(tx1, []*TraceScore{
+	_, left, err := tracesScoresLeave(tx1, []*TraceScore{
 		{ID: "sc-lock", ProjectID: "p1", TraceID: "t2", Name: "acc", Value: new(0.5), Source: TraceAuthorSDK},
 	})
 	require.NoError(t, err)

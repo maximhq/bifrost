@@ -401,6 +401,7 @@ type TraceScore struct {
 	Comment     string    `gorm:"type:text" json:"comment,omitempty"`
 	Source      string    `gorm:"type:varchar(32);not null" json:"source"` // sdk | evaluator | human
 	Author      string    `gorm:"type:varchar(255)" json:"author,omitempty"`
+	AuthorID    string    `gorm:"type:varchar(255)" json:"-"` // a reviewer's user id, which ownership is checked against; Author is the name shown
 	CreatedAt   time.Time `gorm:"not null" json:"created_at"`
 	UpdatedAt   time.Time `gorm:"not null" json:"updated_at"`
 
@@ -416,6 +417,7 @@ type TraceComment struct {
 	TraceID   string    `gorm:"type:varchar(128);not null;index:idx_trace_comments_trace,priority:2" json:"trace_id"`
 	SpanID    string    `gorm:"type:varchar(128)" json:"span_id,omitempty"`
 	Author    string    `gorm:"type:varchar(255)" json:"author,omitempty"`
+	AuthorID  string    `gorm:"type:varchar(255)" json:"-"` // a reviewer's user id, which ownership is checked against; Author is the name shown
 	Text      string    `gorm:"type:text" json:"text"`
 	Source    string    `gorm:"type:varchar(32);not null" json:"source"` // sdk | human
 	CreatedAt time.Time `gorm:"not null" json:"created_at"`
@@ -1265,7 +1267,8 @@ func (s *RDBLogStore) FindTraceSpanLinksByLog(ctx context.Context, logKind strin
 // stored with the expiry it carries, which its writer computes from the project's retention when
 // it writes the score; nil keeps it until it is deleted. Nothing rewrites a score's expiry later.
 // A score written under another trace than the stored one moves, and the trace it leaves is
-// marked dirty.
+// marked dirty. A score that is not a reviewer's is skipped when the stored score of its id is a
+// reviewer's: an SDK or evaluator never replaces a human review.
 func (s *RDBLogStore) UpsertTraceScores(ctx context.Context, scores []*TraceScore) error {
 	if len(scores) == 0 {
 		return nil
@@ -1290,11 +1293,14 @@ func (s *RDBLogStore) UpsertTraceScores(ctx context.Context, scores []*TraceScor
 	// the score where it was and the retry finds the trace it leaves. ClickHouse has no
 	// multi-statement transactions, so there the steps run directly.
 	write := func(tx *gorm.DB) error {
-		left, err := tracesScoresLeave(tx, scores)
+		kept, left, err := tracesScoresLeave(tx, scores)
 		if err != nil {
 			return err
 		}
-		if err := traceCreateInBatches(s.traceUpsert(tx, &TraceScore{}, []string{"project_id", "id"}, "created_at"), scores, 200).Error; err != nil {
+		if len(kept) == 0 {
+			return nil
+		}
+		if err := traceCreateInBatches(s.traceUpsert(tx, &TraceScore{}, []string{"project_id", "id"}, "created_at"), kept, 200).Error; err != nil {
 			return err
 		}
 		return markTracesDirty(tx, left)
@@ -1305,30 +1311,49 @@ func (s *RDBLogStore) UpsertTraceScores(ctx context.Context, scores []*TraceScor
 	return s.db.WithContext(ctx).Transaction(write)
 }
 
-// tracesScoresLeave returns the traces that stored scores of these ids belong to now, when the
-// write moves the score to another trace. It reads through tx and locks the rows it reads.
-func tracesScoresLeave(tx *gorm.DB, scores []*TraceScore) ([]TraceKey, error) {
+// tracesScoresLeave reads the stored scores of these ids through tx, locking the rows it reads. It
+// returns the scores to write, which leaves out a score that is not a reviewer's when the stored
+// score of its id is a reviewer's, and the traces that stored scores belong to now when the write
+// moves a kept score to another trace.
+func tracesScoresLeave(tx *gorm.DB, scores []*TraceScore) ([]*TraceScore, []TraceKey, error) {
 	type scoreRef struct{ projectID, id string }
-	next := make(map[scoreRef]string, len(scores)) // the trace each score is written to
+	next := make(map[scoreRef]*TraceScore, len(scores)) // the score written to each id
 	idsByProject := make(map[string][]string)
 	for _, score := range scores {
-		next[scoreRef{score.ProjectID, score.ID}] = score.TraceID
+		next[scoreRef{score.ProjectID, score.ID}] = score
 		idsByProject[score.ProjectID] = append(idsByProject[score.ProjectID], score.ID)
 	}
-	var left []TraceKey
+	var stored []TraceScore
 	for projectID, ids := range idsByProject {
-		var stored []TraceScore
-		if err := lockTraceRows(tx).Select("project_id", "trace_id", "id").
-			Where("project_id = ? AND id IN ?", projectID, ids).Find(&stored).Error; err != nil {
-			return nil, fmt.Errorf("failed to read stored scores: %w", err)
+		var rows []TraceScore
+		if err := lockTraceRows(tx).Select("project_id", "trace_id", "id", "source").
+			Where("project_id = ? AND id IN ?", projectID, ids).Find(&rows).Error; err != nil {
+			return nil, nil, fmt.Errorf("failed to read stored scores: %w", err)
 		}
-		for _, row := range stored {
-			if traceID := next[scoreRef{row.ProjectID, row.ID}]; row.TraceID != traceID {
-				left = append(left, TraceKey{ProjectID: row.ProjectID, TraceID: row.TraceID})
-			}
+		stored = append(stored, rows...)
+	}
+	reviewed := make(map[scoreRef]bool)
+	for _, row := range stored {
+		if row.Source == TraceAuthorHuman {
+			reviewed[scoreRef{row.ProjectID, row.ID}] = true
 		}
 	}
-	return left, nil
+	skipped := func(score *TraceScore) bool {
+		return score.Source != TraceAuthorHuman && reviewed[scoreRef{score.ProjectID, score.ID}]
+	}
+	kept := make([]*TraceScore, 0, len(scores))
+	for _, score := range scores {
+		if !skipped(score) {
+			kept = append(kept, score)
+		}
+	}
+	var left []TraceKey
+	for _, row := range stored {
+		if score := next[scoreRef{row.ProjectID, row.ID}]; !skipped(score) && row.TraceID != score.TraceID {
+			left = append(left, TraceKey{ProjectID: row.ProjectID, TraceID: row.TraceID})
+		}
+	}
+	return kept, left, nil
 }
 
 // lockTraceRows asks for a row lock on the next read. ClickHouse has no row locks and rejects the
