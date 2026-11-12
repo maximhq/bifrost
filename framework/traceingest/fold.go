@@ -38,18 +38,50 @@ func Fold(stored *logstore.TraceSpan, parts []*SpanPart) *SpanPart {
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
-	hasBase := len(ordered) > 0 && !ordered[0].IsMerge
+	// A base row rebuilds the span. An upsert row is complete but is laid over the stored span, so
+	// a trace update that arrives after the first event's part expired keeps what it does not set.
+	hasBase := slices.ContainsFunc(ordered, func(part *SpanPart) bool { return !part.IsMerge && !part.Upsert })
 	acc := &SpanPart{IsMerge: true}
 	if !hasBase && stored != nil {
 		acc = partFromSpan(stored)
 	}
+	var defaultStart *time.Time
 	for _, part := range ordered {
 		overlay(acc, part)
 		if !part.IsMerge {
 			acc.IsMerge = false
 		}
+		if part.DefaultStartTime != nil && (defaultStart == nil || part.DefaultStartTime.Before(*defaultStart)) {
+			defaultStart = part.DefaultStartTime
+		}
+	}
+	if acc.StartTime == nil {
+		acc.StartTime = defaultStart
+	} else if stored != nil && !hasBase && defaultStart != nil && defaultStart.Before(*acc.StartTime) && startIsFallback(acc.StartTime, ordered) {
+		// The stored start came from an event time, not from a timestamp the SDK set: an earlier
+		// event stored after it moves the start back, as folding both together would.
+		acc.StartTime = defaultStart
+	}
+	if acc.CompletionStartTime != nil && acc.StartTime != nil {
+		acc.TimeToFirstToken = new(float64(acc.CompletionStartTime.Sub(*acc.StartTime)) / float64(time.Millisecond))
 	}
 	return acc
+}
+
+// startIsFallback reports whether start is the event time one of the parts fell back to, with no
+// part setting a start of its own. A start that equals a fallback time and was never set
+// explicitly is a derived one; an explicit start is never moved.
+func startIsFallback(start *time.Time, parts []*SpanPart) bool {
+	derived := false
+	for _, part := range parts {
+		if part.StartTime != nil {
+			return false
+		}
+		if part.DefaultStartTime != nil && part.DefaultStartTime.Sub(*start).Abs() < time.Millisecond {
+			derived = true
+		}
+	}
+	return derived
 }
 
 // overlay lays src over dst: a field src sets wins, a field it leaves empty is kept.
@@ -94,6 +126,13 @@ func overlay(dst, src *SpanPart) {
 	}
 	if src.TimeToFirstToken != nil {
 		dst.TimeToFirstToken = src.TimeToFirstToken
+		if src.CompletionStartTime == nil {
+			// A reported time to first token replaces the first-token instant it was read from.
+			dst.CompletionStartTime = nil
+		}
+	}
+	if src.CompletionStartTime != nil {
+		dst.CompletionStartTime = src.CompletionStartTime
 	}
 	dst.Input = mergeValue(dst.Input, src.Input)
 	dst.Output = mergeValue(dst.Output, src.Output)
@@ -176,6 +215,11 @@ func partFromSpan(span *logstore.TraceSpan) *SpanPart {
 	}
 	if !span.StartTime.IsZero() {
 		part.StartTime = &span.StartTime
+		if span.TimeToFirstTokenMs != nil {
+			// The first token arrived at a fixed instant: a later start correction moves the time to
+			// first token, not that instant.
+			part.CompletionStartTime = new(span.StartTime.Add(time.Duration(*span.TimeToFirstTokenMs * float64(time.Millisecond))))
+		}
 	}
 	if !span.CostEstimated {
 		part.Cost = span.Cost
@@ -237,6 +281,8 @@ func (p *SpanPart) Span(projectID, source string, stored *logstore.TraceSpan) *l
 			}
 		}
 	}
+	// Derive the tree parent and the duration now, so the span reads the same before it is stored.
+	_ = span.SerializeFields()
 	return span
 }
 

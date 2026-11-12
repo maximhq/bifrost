@@ -437,6 +437,13 @@ func TestRetentionAndRateLimit(t *testing.T) {
 	spans, err = short.store.ListTraceSpans(ctx, "p1", "t1")
 	require.NoError(t, err)
 	assert.WithinDuration(t, time.Now().AddDate(0, 0, 7), *spans[0].ExpiresAt, time.Minute)
+
+	require.NoError(t, short.service.AddScores(ctx, short.key, short.project, []*logstore.TraceScore{{TraceID: "never-sent", Name: "quality", Value: new(1.0)}}))
+	scores, err := short.store.ListTraceScores(ctx, "p1", "never-sent")
+	require.NoError(t, err)
+	require.Len(t, scores, 1)
+	require.NotNil(t, scores[0].ExpiresAt, "a score expires with its project even when its trace never arrives")
+	assert.WithinDuration(t, time.Now().AddDate(0, 0, 7), *scores[0].ExpiresAt, time.Minute)
 }
 
 // TestHiddenContentDropsEventAndAttributeContent pins the content switch on OTel spans: the
@@ -915,4 +922,21 @@ func TestBarrierDuringCloseWaitsForTheDrain(t *testing.T) {
 	principal, err := env.service.Authenticate(context.Background(), "bf-tr-test")
 	require.NoError(t, err)
 	assert.ErrorIs(t, service.Ingest(context.Background(), principal, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t2", SpanID: "s", Kind: logstore.TraceSpanKindLLM, StartTime: at(0)}}), ErrClosed)
+}
+
+// A span hook's edits to the parsed fields reach the stored row: a hook that empties metadata,
+// tags or attributes leaves those columns empty, not holding the values the fold serialized.
+func TestSpanHookThatClearsFieldsClearsTheirColumns(t *testing.T) {
+	env := newTestEnv(t, Config{})
+	env.service.AddSpanHook(func(_ context.Context, span *logstore.TraceSpan) {
+		span.MetadataParsed, span.TagsParsed, span.AttributesParsed = nil, nil, nil
+	})
+	require.NoError(t, env.service.Ingest(context.Background(), env.key, env.project, logstore.TraceSourceOTel, []*SpanPart{{
+		TraceID: "t1", SpanID: "s", Kind: logstore.TraceSpanKindTask, StartTime: at(0),
+		Metadata: map[string]any{"secret": "v"}, Tags: []string{"prod"}, Attributes: map[string]any{"k": "v"},
+	}}))
+	span := env.span(t, "t1", "s")
+	assert.Empty(t, span.MetadataParsed)
+	assert.Empty(t, span.TagsParsed)
+	assert.Empty(t, span.AttributesParsed)
 }
