@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2325,6 +2326,101 @@ func TestFindTraceSpansByRowIDsAcceptsMoreIDsThanABackendBindsAtOnce(t *testing.
 	assert.Len(t, found, 2)
 }
 
+// TestFindTraceSpansReadsKeysOfManyTracesInFewQueries pins that the named spans of many traces are
+// read in one statement per chunk of keys, match by trace and span together, and stay inside the project.
+func TestFindTraceSpansReadsKeysOfManyTracesInFewQueries(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	const traces = 1200
+	spans := make([]*TraceSpan, 0, traces+2)
+	keys := make([]TraceSpanKey, 0, traces)
+	for i := range traces {
+		traceID := fmt.Sprintf("t%d", i)
+		spans = append(spans, &TraceSpan{ProjectID: "p1", TraceID: traceID, SpanID: "root"}, &TraceSpan{ProjectID: "p1", TraceID: traceID, SpanID: "child"})
+		// Even traces name their root and odd ones their child, so separate trace and span filters
+		// would also return the span each trace was not asked for.
+		wanted := "root"
+		if i%2 == 1 {
+			wanted = "child"
+		}
+		keys = append(keys, TraceSpanKey{TraceID: traceID, SpanID: wanted})
+	}
+	spans = append(spans, &TraceSpan{ProjectID: "p2", TraceID: "t0", SpanID: "root"})
+	require.NoError(t, store.UpsertTraceSpans(ctx, spans))
+
+	var queries atomic.Int32
+	require.NoError(t, store.db.Callback().Query().Before("gorm:query").Register("count-find-trace-spans", func(*gorm.DB) { queries.Add(1) }))
+	found, err := store.FindTraceSpans(ctx, "p1", keys)
+	require.NoError(t, err)
+	assert.Len(t, found, traces, "only the named span of each trace, only in the project")
+	want := make(map[TraceSpanKey]bool, len(keys))
+	for _, key := range keys {
+		want[key] = true
+	}
+	got := make(map[TraceSpanKey]bool, len(found))
+	for _, span := range found {
+		assert.Equal(t, "p1", span.ProjectID)
+		got[TraceSpanKey{TraceID: span.TraceID, SpanID: span.SpanID}] = true
+	}
+	assert.Equal(t, want, got, "exactly the named pair of each trace")
+	assert.LessOrEqual(t, int(queries.Load()), 3, "1200 keys are read in chunks of 500")
+}
+
+// TestFindTraceSpansReturnsASpanOnceWhenItsKeyIsRepeatedAcrossChunks pins that a key named twice,
+// once in each chunk of keys, returns its row once.
+func TestFindTraceSpansReturnsASpanOnceWhenItsKeyIsRepeatedAcrossChunks(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: "p1", TraceID: "t", SpanID: "s"}}))
+	keys := make([]TraceSpanKey, 0, traceSpanKeyChunk+1)
+	keys = append(keys, TraceSpanKey{TraceID: "t", SpanID: "s"})
+	for i := 1; i < traceSpanKeyChunk; i++ {
+		keys = append(keys, TraceSpanKey{TraceID: "t", SpanID: fmt.Sprintf("absent-%d", i)})
+	}
+	keys = append(keys, TraceSpanKey{TraceID: "t", SpanID: "s"})
+	found, err := store.FindTraceSpans(ctx, "p1", keys)
+	require.NoError(t, err)
+	assert.Len(t, found, 1, "the span is returned once however often its key is named")
+}
+
+// TestDeleteTracesHandlesTheAcceptedBatchSize pins that a request naming a thousand traces is
+// deleted in a few statements per table, not one per trace and table, that every row of those
+// traces goes, and that another project's trace with the same id stays.
+func TestDeleteTracesHandlesTheAcceptedBatchSize(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	const traces = 1000
+	var spans []*TraceSpan
+	var scores []*TraceScore
+	keys := make([]TraceKey, 0, traces)
+	for i := range traces {
+		traceID := fmt.Sprintf("t%d", i)
+		spans = append(spans, &TraceSpan{ProjectID: "p1", TraceID: traceID, SpanID: "root"})
+		scores = append(scores, &TraceScore{ID: "sc-" + traceID, ProjectID: "p1", TraceID: traceID, Name: "q", DataType: "numeric", Value: new(1.0)})
+		keys = append(keys, TraceKey{ProjectID: "p1", TraceID: traceID})
+	}
+	spans = append(spans, &TraceSpan{ProjectID: "p2", TraceID: "t0", SpanID: "root"})
+	require.NoError(t, store.UpsertTraceSpans(ctx, spans))
+	require.NoError(t, store.UpsertTraceScores(ctx, scores))
+
+	var statements atomic.Int32
+	require.NoError(t, store.db.Callback().Raw().Before("gorm:raw").Register("count-delete-traces", func(*gorm.DB) { statements.Add(1) }))
+	require.NoError(t, store.DeleteTraces(ctx, keys))
+	assert.LessOrEqual(t, int(statements.Load()), len(traceChildTables)*2, "two chunks of 500, one statement per table each")
+
+	for _, traceID := range []string{"t0", "t499", "t500", "t999"} {
+		remaining, err := store.ListTraceSpans(ctx, "p1", traceID)
+		require.NoError(t, err)
+		assert.Empty(t, remaining, traceID)
+		kept, err := store.ListTraceScores(ctx, "p1", traceID)
+		require.NoError(t, err)
+		assert.Empty(t, kept, traceID)
+	}
+	other, err := store.ListTraceSpans(ctx, "p2", "t0")
+	require.NoError(t, err)
+	assert.Len(t, other, 1, "the same trace id in another project is untouched")
+}
+
 // TestCompletedUploadRowKeepsTheStoredToken pins that a completion which read its row before the
 // upload URL was issued again lays only its outcome over the stored row, so it cannot bring back
 // the old token or window.
@@ -2429,6 +2525,36 @@ func scoreIDs(scores []*TraceScore) []string {
 		ids[i] = score.ID
 	}
 	return ids
+}
+
+// TestUpsertTraceScoresKeepsTheFirstCreationDateBackends pins that rewriting a score under its id
+// updates its value and keeps the date it was first written, whichever database holds it, and that
+// a score written for the first time with no date gets one.
+func TestUpsertTraceScoresKeepsTheFirstCreationDateBackends(t *testing.T) {
+	for _, backend := range traceQABackends("evalsqa_trace_score_first_date") {
+		t.Run(backend.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := backend.setup(t)
+			first := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
+			require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+				{ID: "s1", ProjectID: "p1", TraceID: "t1", Name: "acc", Value: new(1.0), Source: TraceAuthorSDK, CreatedAt: first},
+			}))
+			require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+				{ID: "s1", ProjectID: "p1", TraceID: "t1", Name: "acc", Value: new(0.25), Source: TraceAuthorSDK, CreatedAt: first.Add(5 * time.Minute)},
+				{ID: "s2", ProjectID: "p1", TraceID: "t1", Name: "acc", Value: new(0.5), Source: TraceAuthorSDK},
+			}))
+			scores, err := store.ListTraceScores(ctx, "p1", "t1")
+			require.NoError(t, err)
+			byID := map[string]*TraceScore{}
+			for _, score := range scores {
+				byID[score.ID] = score
+			}
+			require.Len(t, byID, 2)
+			assert.True(t, first.Equal(byID["s1"].CreatedAt), "the rewritten score keeps its first date, got %s", byID["s1"].CreatedAt)
+			assert.InDelta(t, 0.25, *byID["s1"].Value, 1e-9, "the value is the rewritten one")
+			assert.WithinDuration(t, time.Now(), byID["s2"].CreatedAt, time.Minute, "a new score with no date gets one")
+		})
+	}
 }
 
 // TestUpsertTraceScoresMultiBatchAndMultiProjectBackends checks UpsertTraceScores when

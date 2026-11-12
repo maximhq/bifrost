@@ -704,22 +704,36 @@ func (s *RDBLogStore) ListTraceSpans(ctx context.Context, projectID, traceID str
 	return spans, nil
 }
 
-// FindTraceSpans loads the stored rows of the named spans. A span not stored yet is left out.
+// FindTraceSpans loads the stored rows of the named spans. A span not stored yet is left out, and a
+// span named more than once is returned once. The keys are read in chunks of traceSpanKeyChunk, one
+// statement each, whatever number of traces they span.
 func (s *RDBLogStore) FindTraceSpans(ctx context.Context, projectID string, keys []TraceSpanKey) ([]*TraceSpan, error) {
-	byTrace := make(map[string][]string)
-	for _, key := range keys {
-		byTrace[key.TraceID] = append(byTrace[key.TraceID], key.SpanID)
-	}
+	// A key repeated across two chunks would come back from both statements.
+	seen := make(map[TraceSpanKey]struct{}, len(keys))
+	keys = slices.DeleteFunc(slices.Clone(keys), func(key TraceSpanKey) bool {
+		_, repeated := seen[key]
+		seen[key] = struct{}{}
+		return repeated
+	})
 	var found []*TraceSpan
-	for traceID, spanIDs := range byTrace {
+	for start := 0; start < len(keys); start += traceSpanKeyChunk {
+		chunk := keys[start:min(start+traceSpanKeyChunk, len(keys))]
+		pairs := make([][]any, len(chunk))
+		for i, key := range chunk {
+			pairs[i] = []any{key.TraceID, key.SpanID}
+		}
 		var spans []*TraceSpan
-		if err := s.db.WithContext(ctx).Where("project_id = ? AND trace_id = ? AND span_id IN ?", projectID, traceID, spanIDs).Find(&spans).Error; err != nil {
+		if err := s.db.WithContext(ctx).Where("project_id = ? AND (trace_id, span_id) IN ?", projectID, pairs).Find(&spans).Error; err != nil {
 			return nil, err
 		}
 		found = append(found, spans...)
 	}
 	return found, nil
 }
+
+// traceSpanKeyChunk is how many span keys one FindTraceSpans statement binds: two variables each,
+// well under every backend's limit.
+const traceSpanKeyChunk = 500
 
 // FindTraceSpansByRowIDs loads the spans stored under the given vendor row ids. Braintrust
 // addresses a span by its row id when it sends feedback or a comment. A row id is unique only inside
@@ -1314,7 +1328,7 @@ func (s *RDBLogStore) UpsertTraceScores(ctx context.Context, scores []*TraceScor
 // tracesScoresLeave reads the stored scores of these ids through tx, locking the rows it reads. It
 // returns the scores to write, which leaves out a score that is not a reviewer's when the stored
 // score of its id is a reviewer's, and the traces that stored scores belong to now when the write
-// moves a kept score to another trace.
+// moves a kept score to another trace. A kept score that is already stored takes its stored creation date.
 func tracesScoresLeave(tx *gorm.DB, scores []*TraceScore) ([]*TraceScore, []TraceKey, error) {
 	type scoreRef struct{ projectID, id string }
 	next := make(map[scoreRef]*TraceScore, len(scores)) // the score written to each id
@@ -1326,7 +1340,7 @@ func tracesScoresLeave(tx *gorm.DB, scores []*TraceScore) ([]*TraceScore, []Trac
 	var stored []TraceScore
 	for projectID, ids := range idsByProject {
 		var rows []TraceScore
-		if err := lockTraceRows(tx).Select("project_id", "trace_id", "id", "source").
+		if err := lockTraceRows(tx).Select("project_id", "trace_id", "id", "source", "created_at").
 			Where("project_id = ? AND id IN ?", projectID, ids).Find(&rows).Error; err != nil {
 			return nil, nil, fmt.Errorf("failed to read stored scores: %w", err)
 		}
@@ -1345,6 +1359,13 @@ func tracesScoresLeave(tx *gorm.DB, scores []*TraceScore) ([]*TraceScore, []Trac
 	for _, score := range scores {
 		if !skipped(score) {
 			kept = append(kept, score)
+		}
+	}
+	// A score keeps the date it was first written. The SQL upsert already leaves the stored date
+	// alone; ClickHouse replaces the whole row, so the stored date is carried into the new one.
+	for _, row := range stored {
+		if score := next[scoreRef{row.ProjectID, row.ID}]; !skipped(score) && !row.CreatedAt.IsZero() {
+			score.CreatedAt = row.CreatedAt
 		}
 	}
 	var left []TraceKey
@@ -1613,45 +1634,64 @@ func (s *RDBLogStore) HasProjectTraceUploads(ctx context.Context, projectID stri
 	return len(ids) > 0, nil
 }
 
+// traceDeleteChunk is how many traces one delete statement names, well under every backend's
+// variable limit and small enough that a statement stays short.
+const traceDeleteChunk = 500
+
 // deleteTraceRows deletes every row of the traces in keys and reports how many, the rollup
-// marks excluded. On ClickHouse a trace's scores go by id as well as by trace: a score keyed by
-// (project_id, id) can move to another trace, which leaves its older version stored under the
-// first one, where a delete by trace alone would let it show again.
+// marks excluded. Traces are grouped by project and deleted in chunks, one statement per table per
+// chunk, so a large request needs a handful of statements rather than one per trace and table. On
+// ClickHouse a trace's scores go by id as well as by trace: a score keyed by (project_id, id) can
+// move to another trace, which leaves its older version stored under the first one, where a delete
+// by trace alone would let it show again.
 func (s *RDBLogStore) deleteTraceRows(ctx context.Context, keys []TraceKey) (int64, error) {
-	var deleted int64
+	byProject := make(map[string][]string)
+	var projects []string
 	for _, key := range keys {
-		for _, table := range traceChildTables {
-			if table == "trace_scores" && s.replacesOnInsert() {
-				count, err := s.deleteOwnedScoresByID(ctx, key)
-				if err != nil {
-					return deleted, fmt.Errorf("failed to delete %s of trace %s: %w", table, key.TraceID, err)
+		if _, seen := byProject[key.ProjectID]; !seen {
+			projects = append(projects, key.ProjectID)
+		}
+		byProject[key.ProjectID] = append(byProject[key.ProjectID], key.TraceID)
+	}
+	var deleted int64
+	for _, projectID := range projects {
+		traceIDs := byProject[projectID]
+		for start := 0; start < len(traceIDs); start += traceDeleteChunk {
+			chunk := traceIDs[start:min(start+traceDeleteChunk, len(traceIDs))]
+			for _, table := range traceChildTables {
+				if table == "trace_scores" && s.replacesOnInsert() {
+					count, err := s.deleteOwnedScoresByID(ctx, projectID, chunk)
+					if err != nil {
+						return deleted, fmt.Errorf("failed to delete %s of %d traces: %w", table, len(chunk), err)
+					}
+					deleted += count
 				}
-				deleted += count
-			}
-			count, err := s.traceDelete(ctx, table, "project_id = ? AND trace_id = ?", key.ProjectID, key.TraceID)
-			if err != nil {
-				return deleted, fmt.Errorf("failed to delete %s of trace %s: %w", table, key.TraceID, err)
-			}
-			if table != "trace_dirty_marks" {
-				deleted += count
+				count, err := s.traceDelete(ctx, table, "project_id = ? AND trace_id IN ?", projectID, chunk)
+				if err != nil {
+					return deleted, fmt.Errorf("failed to delete %s of %d traces: %w", table, len(chunk), err)
+				}
+				if table != "trace_dirty_marks" {
+					deleted += count
+				}
 			}
 		}
 	}
 	return deleted, nil
 }
 
-// deleteOwnedScoresByID deletes every version of the scores a trace currently owns, found by
-// reading the latest version of each id, and reports how many ids it deleted. It is for ClickHouse.
-func (s *RDBLogStore) deleteOwnedScoresByID(ctx context.Context, key TraceKey) (int64, error) {
+// deleteOwnedScoresByID deletes every version of the scores the given traces of a project currently
+// own, found by reading the latest version of each id, and reports how many ids it deleted. It is
+// for ClickHouse.
+func (s *RDBLogStore) deleteOwnedScoresByID(ctx context.Context, projectID string, traceIDs []string) (int64, error) {
 	db := s.db.WithContext(ctx)
 	var ids []string
-	if err := db.Raw("SELECT id FROM trace_scores FINAL WHERE project_id = ? AND trace_id = ?", key.ProjectID, key.TraceID).Scan(&ids).Error; err != nil {
+	if err := db.Raw("SELECT id FROM trace_scores FINAL WHERE project_id = ? AND trace_id IN ?", projectID, traceIDs).Scan(&ids).Error; err != nil {
 		return 0, err
 	}
 	const chunk = 1000
 	for start := 0; start < len(ids); start += chunk {
 		batch := ids[start:min(start+chunk, len(ids))]
-		if err := db.Exec("DELETE FROM trace_scores WHERE project_id = ? AND id IN ? SETTINGS lightweight_deletes_sync = 1", key.ProjectID, batch).Error; err != nil {
+		if err := db.Exec("DELETE FROM trace_scores WHERE project_id = ? AND id IN ? SETTINGS lightweight_deletes_sync = 1", projectID, batch).Error; err != nil {
 			return 0, err
 		}
 	}

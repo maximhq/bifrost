@@ -29,6 +29,7 @@ type LangfuseScore struct {
 	StringValue   string
 	DataType      string
 	Comment       string
+	Timestamp     *time.Time // the time the client gave the score, nil when it gave none
 }
 
 // MapLangfuseEvent maps one batch event. It returns a span part, a score, or neither for an event
@@ -65,6 +66,7 @@ func MapLangfuseEvent(event *LangfuseEvent) (*SpanPart, *LangfuseScore, error) {
 		score := &LangfuseScore{
 			ID: body.str("id"), TraceID: body.str("traceId"), ObservationID: body.str("observationId"), Name: body.str("name"),
 			DataType: strings.ToLower(body.str("dataType")), Comment: body.str("comment"),
+			Timestamp: langfuseTime(body.str("timestamp"), event.Timestamp),
 		}
 		if score.TraceID == "" || score.Name == "" {
 			return nil, nil, fmt.Errorf("score event needs traceId and name")
@@ -93,6 +95,10 @@ func MapLangfuseEvent(event *LangfuseEvent) (*SpanPart, *LangfuseScore, error) {
 		id, traceID := body.str("id"), body.str("traceId")
 		if id == "" || traceID == "" {
 			return nil, nil, fmt.Errorf("%s event needs id and traceId", kind)
+		}
+		if id == traceID {
+			// The trace's own row has this id pair, so an observation with it would be read as the trace.
+			return nil, nil, fmt.Errorf("%s event id must differ from its traceId", kind)
 		}
 		if kind == "observation" {
 			kind = strings.ToLower(body.str("type"))
@@ -145,7 +151,7 @@ func MapLangfuseEvent(event *LangfuseEvent) (*SpanPart, *LangfuseScore, error) {
 			part.TimeToFirstToken = new(float64(part.CompletionStartTime.Sub(*part.StartTime)) / float64(time.Millisecond))
 		}
 		if parameters, ok := event.Body["modelParameters"].(map[string]any); ok && len(parameters) > 0 {
-			part.Attributes = map[string]any{"langfuse.model_parameters": parameters}
+			part.Attributes = map[string]any{LangfuseModelParametersAttribute: parameters}
 		}
 		return part, nil, nil
 	}
@@ -242,7 +248,11 @@ func (s *Service) AddComments(ctx context.Context, principal *Principal, project
 	return nil
 }
 
-// TraceScore turns a Langfuse score into a stored score.
+// LangfuseModelParametersAttribute is the span attribute a generation's modelParameters are kept in.
+const LangfuseModelParametersAttribute = "langfuse.model_parameters"
+
+// TraceScore turns a Langfuse score into a stored score. The score is dated at the time the client
+// gave it, or when it is stored when the client gave none; a stored score keeps its first date.
 func (score *LangfuseScore) TraceScore(source string) *logstore.TraceScore {
 	spanID := score.ObservationID
 	dataType := score.DataType
@@ -252,5 +262,9 @@ func (score *LangfuseScore) TraceScore(source string) *logstore.TraceScore {
 			dataType = "categorical"
 		}
 	}
-	return &logstore.TraceScore{ID: score.ID, TraceID: score.TraceID, SpanID: spanID, Name: score.Name, Value: score.Value, StringValue: score.StringValue, DataType: dataType, Comment: score.Comment, Source: source}
+	stored := &logstore.TraceScore{ID: score.ID, TraceID: score.TraceID, SpanID: spanID, Name: score.Name, Value: score.Value, StringValue: score.StringValue, DataType: dataType, Comment: score.Comment, Source: source}
+	if score.Timestamp != nil {
+		stored.CreatedAt = *score.Timestamp
+	}
+	return stored
 }

@@ -180,3 +180,19 @@ func TestLangfuseTimeToFirstTokenAfterTheStartMoves(t *testing.T) {
 	require.NotNil(t, reported.TimeToFirstToken)
 	assert.InDelta(t, 50, *reported.TimeToFirstToken, 1e-6)
 }
+
+// An observation whose id equals its trace id would take the place of the trace's own row, so it
+// is refused, while a trace may use its own id for both.
+func TestLangfuseObservationWithTraceIDAsIDIsRejected(t *testing.T) {
+	for _, eventType := range []string{"span-create", "generation-create", "event-create", "generation-update"} {
+		_, _, err := MapLangfuseEvent(&LangfuseEvent{Type: eventType, Body: map[string]any{"id": "tr-1", "traceId": "tr-1"}})
+		assert.Error(t, err, eventType)
+	}
+	_, _, err := MapLangfuseEvent(&LangfuseEvent{Type: "observation-create", Body: map[string]any{"id": "tr-1", "traceId": "tr-1", "type": "SPAN"}})
+	assert.Error(t, err)
+	_, _, err = MapLangfuseEvent(&LangfuseEvent{Type: "generation-create", Body: map[string]any{"id": "gen-1", "traceId": "tr-1"}})
+	assert.NoError(t, err)
+	part, _, err := MapLangfuseEvent(&LangfuseEvent{Type: "trace-create", Body: map[string]any{"id": "tr-1"}})
+	require.NoError(t, err)
+	assert.Equal(t, "tr-1", part.SpanID)
+}

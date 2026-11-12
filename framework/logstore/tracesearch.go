@@ -16,23 +16,36 @@ import (
 // TraceFilters narrows the trace list, the span list and the Tracing overview. ProjectIDs is the
 // caller's visible projects; an empty list means every project.
 type TraceFilters struct {
-	ProjectIDs   []string   `json:"project_ids,omitempty"`
-	Sources      []string   `json:"sources,omitempty"`
-	Kinds        []string   `json:"kinds,omitempty"`  // span list only
-	Models       []string   `json:"models,omitempty"` // span list only
-	Environments []string   `json:"environments,omitempty"`
-	Tags         []string   `json:"tags,omitempty"`
-	SessionID    string     `json:"session_id,omitempty"`
-	UserID       string     `json:"user_id,omitempty"`
-	ExperimentID string     `json:"experiment_id,omitempty"`
-	TraceID      string     `json:"trace_id,omitempty"`
-	Status       string     `json:"status,omitempty"` // "error" = with errors, "ok" = without, "in_progress"
-	Search       string     `json:"search,omitempty"` // name, input and output
-	StartTime    *time.Time `json:"start_time,omitempty"`
-	EndTime      *time.Time `json:"end_time,omitempty"`
-	MinCost      *float64   `json:"min_cost,omitempty"`
-	MinTokens    *int       `json:"min_tokens,omitempty"`
-	MinDuration  *float64   `json:"min_duration_ms,omitempty"`
+	ProjectIDs   []string `json:"project_ids,omitempty"`
+	Sources      []string `json:"sources,omitempty"`
+	Kinds        []string `json:"kinds,omitempty"`  // span list only
+	Models       []string `json:"models,omitempty"` // span list only
+	Environments []string `json:"environments,omitempty"`
+	Tags         []string `json:"tags,omitempty"`
+	SessionID    string   `json:"session_id,omitempty"`
+	UserID       string   `json:"user_id,omitempty"`
+	ExperimentID string   `json:"experiment_id,omitempty"`
+	TraceID      string   `json:"trace_id,omitempty"`
+	Name         string   `json:"name,omitempty"`           // exact name
+	ParentSpanID string   `json:"parent_span_id,omitempty"` // span list only
+	RootOnly     bool     `json:"-"`                        // span list only: spans with no parent span
+	NonRootOnly  bool     `json:"-"`                        // span list only: spans with a parent span
+	// ExcludeErrors leaves out error spans, keeping those whose status is ok or not set.
+	ExcludeErrors bool `json:"-"`
+	// ExcludeTraceRows leaves out the span that stands for a Langfuse trace object: a Langfuse span
+	// whose span id is the trace id.
+	ExcludeTraceRows bool `json:"-"`
+	// TraceAttribution makes SessionID and UserID also match a span whose Langfuse trace row
+	// carries them (span list only): Langfuse sets both on the trace, not on each observation.
+	TraceAttribution bool       `json:"-"`
+	Status           string     `json:"status,omitempty"` // "error" = with errors, "ok" = without, "in_progress"
+	Search           string     `json:"search,omitempty"` // name, input and output
+	StartTime        *time.Time `json:"start_time,omitempty"`
+	EndTime          *time.Time `json:"end_time,omitempty"`
+	EndTimeExclusive bool       `json:"-"` // EndTime is an exclusive bound: start_time < EndTime
+	MinCost          *float64   `json:"min_cost,omitempty"`
+	MinTokens        *int       `json:"min_tokens,omitempty"`
+	MinDuration      *float64   `json:"min_duration_ms,omitempty"`
 }
 
 // TraceSearchResult is one page of traces.
@@ -130,6 +143,58 @@ type TraceReadStore interface {
 	GetTraceFilterData(ctx context.Context, projectIDs []string) (*TraceFilterData, error)
 	ListTraceUploads(ctx context.Context, projectID string, ids []string) ([]*TraceUpload, error)
 	ListProjectTraceKeys(ctx context.Context, projectID string, limit int) ([]TraceKey, error)
+	SearchTraceScores(ctx context.Context, filters TraceScoreFilters, limit, offset int) ([]*TraceScore, error)
+}
+
+// TraceScoreFilters narrows a listing of scores across the traces of one project.
+type TraceScoreFilters struct {
+	ProjectID string
+	IDs       []string
+	Names     []string
+	Sources   []string
+	TraceIDs  []string
+	SpanIDs   []string
+	From      *time.Time
+	To        *time.Time // exclusive: created_at < To
+	// DataTypes is any of the TraceScoreType* values. Values and StringValues match exactly; ValueMin
+	// and ValueMax bound the numeric value, inclusive.
+	DataTypes    []string
+	Values       []float64
+	StringValues []string
+	ValueMin     *float64
+	ValueMax     *float64
+	// BoolValues matches a value the way a boolean score is rendered: true for any value but zero,
+	// false for zero.
+	BoolValues []bool
+}
+
+// Score types, as a score is rendered: a boolean carries a numeric value and the boolean data type,
+// a numeric score any other value; a text score carries the text data type, a categorical score
+// any other string.
+const (
+	TraceScoreTypeNumeric     = "numeric"
+	TraceScoreTypeBoolean     = "boolean"
+	TraceScoreTypeCategorical = "categorical"
+	TraceScoreTypeText        = "text"
+	TraceScoreTypeCorrection  = "correction"
+)
+
+// traceScoreTypeClause is the predicate that selects one score type.
+func traceScoreTypeClause(scoreType string) string {
+	const dataType = "LOWER(COALESCE(data_type, ''))"
+	switch scoreType {
+	case TraceScoreTypeNumeric:
+		return "(value IS NOT NULL AND " + dataType + " <> 'boolean')"
+	case TraceScoreTypeBoolean:
+		return "(value IS NOT NULL AND " + dataType + " = 'boolean')"
+	case TraceScoreTypeText:
+		return "(value IS NULL AND " + dataType + " = 'text')"
+	case TraceScoreTypeCorrection:
+		return "(value IS NULL AND " + dataType + " = 'correction')"
+	case TraceScoreTypeCategorical:
+		return "(value IS NULL AND " + dataType + " NOT IN ('text', 'correction'))"
+	}
+	return "1 = 0"
 }
 
 // MaxTraceSearchRunes caps a search term or tag in a trace filter. On SQLite each letter becomes a
@@ -235,6 +300,9 @@ func (s *RDBLogStore) applyTraceFilters(query *gorm.DB, filters TraceFilters) *g
 	if filters.TraceID != "" {
 		query = query.Where("trace_id = ?", filters.TraceID)
 	}
+	if filters.Name != "" {
+		query = query.Where("name = ?", filters.Name)
+	}
 	switch filters.Status {
 	case TraceSpanStatusError:
 		query = query.Where("error_count > 0")
@@ -246,7 +314,7 @@ func (s *RDBLogStore) applyTraceFilters(query *gorm.DB, filters TraceFilters) *g
 	if filters.Search != "" {
 		query = s.traceLike(query, filters.Search, "name", "input", "output")
 	}
-	query = s.applyStartTimeBounds(query, filters)
+	query = s.traceTimeRange(query, "start_time", filters.StartTime, filters.EndTime, filters.EndTimeExclusive)
 	if filters.MinCost != nil {
 		query = query.Where("cost >= ?", *filters.MinCost)
 	}
@@ -261,22 +329,6 @@ func (s *RDBLogStore) applyTraceFilters(query *gorm.DB, filters TraceFilters) *g
 
 // traceSortColumns maps the API's sort keys onto columns. Anything else sorts by start time.
 var traceSortColumns = map[string]string{"timestamp": "start_time", "duration": "duration_ms", "latency": "duration_ms", "tokens": "total_tokens", "cost": "cost", "name": "name"}
-
-// applyStartTimeBounds limits rows to the filters' time range by start time. The bounds go through
-// timestampBound, which keeps their milliseconds on ClickHouse, where a bound time.Time argument is
-// cut to whole seconds. SQLite compares times as the text it stores, offset included, so the bounds
-// are UTC, as the stored start times are (see Trace.BeforeCreate).
-func (s *RDBLogStore) applyStartTimeBounds(query *gorm.DB, filters TraceFilters) *gorm.DB {
-	if filters.StartTime != nil {
-		placeholder, arg := timestampBound(s.db.Dialector.Name(), filters.StartTime.UTC(), lowerTimeBound)
-		query = query.Where("start_time >= "+placeholder, arg)
-	}
-	if filters.EndTime != nil {
-		placeholder, arg := timestampBound(s.db.Dialector.Name(), filters.EndTime.UTC(), upperTimeBound)
-		query = query.Where("start_time <= "+placeholder, arg)
-	}
-	return query
-}
 
 // traceOrder sorts by the requested column, then by every column of the row's identity in the
 // same direction, so rows that tie on the sort column keep one order across pages.
@@ -351,16 +403,40 @@ func (s *RDBLogStore) applyTraceSpanFilters(query *gorm.DB, filters TraceFilters
 		query = s.traceTagMatch(query, tag)
 	}
 	if filters.SessionID != "" {
-		query = query.Where("session_id = ?", filters.SessionID)
+		query = traceAttributed(query, "session_id", filters.SessionID, filters)
 	}
 	if filters.UserID != "" {
-		query = query.Where("user_id = ?", filters.UserID)
+		query = traceAttributed(query, "user_id", filters.UserID, filters)
 	}
 	if filters.ExperimentID != "" {
 		query = query.Where("experiment_id = ?", filters.ExperimentID)
 	}
 	if filters.TraceID != "" {
 		query = query.Where("trace_id = ?", filters.TraceID)
+	}
+	if filters.Name != "" {
+		query = query.Where("name = ?", filters.Name)
+	}
+	if filters.ParentSpanID != "" {
+		// A Langfuse observation with no parent observation sits under its trace's own row, which is
+		// not an observation, so that id is no parent here. A Braintrust root with the trace's id is.
+		query = query.Where("parent_span_id = ? AND NOT (parent_span_id = trace_id AND source = ?)", filters.ParentSpanID, TraceSourceLangfuse)
+	}
+	if filters.RootOnly {
+		// A Langfuse trace is stored as a root span whose id is the trace id: a Langfuse span under it
+		// is still a root. A Braintrust root can also carry its trace's id, and is a real parent.
+		query = query.Where("(parent_span_id IS NULL OR parent_span_id = '' OR (parent_span_id = trace_id AND source = ?))", TraceSourceLangfuse)
+	}
+	if filters.NonRootOnly {
+		query = query.Where("(parent_span_id IS NOT NULL AND parent_span_id <> '' AND (parent_span_id <> trace_id OR source <> ?))", TraceSourceLangfuse)
+	}
+	if filters.ExcludeTraceRows {
+		// Only a Langfuse trace object is stored as a span whose id is the trace id: a Braintrust
+		// root can carry its trace's id and is a real span.
+		query = query.Where("(span_id <> trace_id OR source <> ?)", TraceSourceLangfuse)
+	}
+	if filters.ExcludeErrors {
+		query = query.Where("(status IS NULL OR status <> ?)", TraceSpanStatusError)
 	}
 	switch filters.Status {
 	case TraceSpanStatusError, TraceSpanStatusOK:
@@ -372,7 +448,7 @@ func (s *RDBLogStore) applyTraceSpanFilters(query *gorm.DB, filters TraceFilters
 	if filters.Search != "" {
 		query = s.traceLike(query, filters.Search, "name", "input", "output")
 	}
-	query = s.applyStartTimeBounds(query, filters)
+	query = s.traceTimeRange(query, "start_time", filters.StartTime, filters.EndTime, filters.EndTimeExclusive)
 	if filters.MinCost != nil {
 		query = query.Where("cost >= ?", *filters.MinCost)
 	}
@@ -383,6 +459,24 @@ func (s *RDBLogStore) applyTraceSpanFilters(query *gorm.DB, filters TraceFilters
 		query = query.Where("duration_ms >= ?", *filters.MinDuration)
 	}
 	return query
+}
+
+// traceAttributed matches spans whose column holds value. With filters.TraceAttribution it also
+// matches the spans of a trace whose Langfuse trace row (the span whose id is the trace id) holds
+// it, since Langfuse sets the session and user on the trace rather than on each observation. A
+// span that holds a value of its own is matched by that value only, as the observation reports it.
+// column is one of the fixed column names the span filters pass, never request input.
+func traceAttributed(query *gorm.DB, column, value string, filters TraceFilters) *gorm.DB {
+	if !filters.TraceAttribution {
+		return query.Where(column+" = ?", value)
+	}
+	traceRows := "SELECT project_id, trace_id FROM trace_spans WHERE " + column + " = ? AND span_id = trace_id AND source = ?"
+	args := []any{value, value, TraceSourceLangfuse}
+	if len(filters.ProjectIDs) > 0 {
+		traceRows += " AND project_id IN ?"
+		args = append(args, filters.ProjectIDs)
+	}
+	return query.Where("("+column+" = ? OR (("+column+" IS NULL OR "+column+" = '') AND (project_id, trace_id) IN ("+traceRows+")))", args...)
 }
 
 // SearchTraceSpans returns one page of spans across traces, newest first by default.
@@ -696,4 +790,73 @@ func (s *RDBLogStore) ListProjectTraceKeys(ctx context.Context, projectID string
 		}
 	}
 	return keys, nil
+}
+
+// traceTimeRange bounds a timestamp column: inclusive below, and inclusive or exclusive above. The
+// bounds go through timestampBound, so a bound inside a second keeps its fraction on ClickHouse.
+// They are bound in UTC, as the trace tables store their times: SQLite compares the text, so a
+// bound written with another offset would compare its clock reading rather than its instant.
+func (s *RDBLogStore) traceTimeRange(query *gorm.DB, column string, from, to *time.Time, toExclusive bool) *gorm.DB {
+	dialect := s.db.Dialector.Name()
+	if from != nil {
+		placeholder, arg := timestampBound(dialect, from.UTC(), lowerTimeBound)
+		query = query.Where(column+" >= "+placeholder, arg)
+	}
+	if to != nil {
+		if toExclusive {
+			// column < to holds for a whole-millisecond column exactly when column < to rounded up.
+			placeholder, arg := timestampBound(dialect, to.UTC(), lowerTimeBound)
+			query = query.Where(column+" < "+placeholder, arg)
+		} else {
+			placeholder, arg := timestampBound(dialect, to.UTC(), upperTimeBound)
+			query = query.Where(column+" <= "+placeholder, arg)
+		}
+	}
+	return query
+}
+
+// SearchTraceScores lists a project's scores, newest first.
+func (s *RDBLogStore) SearchTraceScores(ctx context.Context, filters TraceScoreFilters, limit, offset int) ([]*TraceScore, error) {
+	query := s.db.WithContext(ctx).Where("project_id = ?", filters.ProjectID)
+	for column, values := range map[string][]string{"id": filters.IDs, "name": filters.Names, "source": filters.Sources, "trace_id": filters.TraceIDs, "span_id": filters.SpanIDs} {
+		if len(values) > 0 {
+			query = query.Where(column+" IN ?", values)
+		}
+	}
+	query = s.traceTimeRange(query, "created_at", filters.From, filters.To, true)
+	if len(filters.DataTypes) > 0 {
+		clauses := make([]string, len(filters.DataTypes))
+		for i, scoreType := range filters.DataTypes {
+			clauses[i] = traceScoreTypeClause(scoreType)
+		}
+		query = query.Where("(" + strings.Join(clauses, " OR ") + ")")
+	}
+	if len(filters.Values) > 0 {
+		query = query.Where("value IN ?", filters.Values)
+	}
+	if len(filters.StringValues) > 0 {
+		query = query.Where("string_value IN ?", filters.StringValues)
+	}
+	if len(filters.BoolValues) > 0 {
+		clauses := make([]string, 0, 2)
+		for _, value := range filters.BoolValues {
+			if value {
+				clauses = append(clauses, "value <> 0")
+			} else {
+				clauses = append(clauses, "value = 0")
+			}
+		}
+		query = query.Where("(" + strings.Join(clauses, " OR ") + ")")
+	}
+	if filters.ValueMin != nil {
+		query = query.Where("value >= ?", *filters.ValueMin)
+	}
+	if filters.ValueMax != nil {
+		query = query.Where("value <= ?", *filters.ValueMax)
+	}
+	var scores []*TraceScore
+	if err := query.Order("created_at DESC, id DESC").Limit(limit).Offset(offset).Find(&scores).Error; err != nil {
+		return nil, fmt.Errorf("failed to search trace scores: %w", err)
+	}
+	return scores, nil
 }

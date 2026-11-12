@@ -1625,3 +1625,74 @@ func TestAddCommentsTakeTheProjectsRetention(t *testing.T) {
 		assert.WithinDuration(t, want[comment.Text], *comment.ExpiresAt, time.Minute, comment.Text)
 	}
 }
+
+// enrichmentHoldingStore reads a span, then stops before writing the enrichment until released, as
+// a ClickHouse read-patch-insert does between its read and its insert.
+type enrichmentHoldingStore struct {
+	logstore.LogStore
+	reading chan struct{}
+	release chan struct{}
+}
+
+// UpdateTraceSpanEnrichment copies the stored span, waits to be released and writes the copy back.
+func (h enrichmentHoldingStore) UpdateTraceSpanEnrichment(ctx context.Context, projectID, traceID, spanID string, _ logstore.TraceSpanEnrichment) error {
+	spans, err := h.LogStore.ListTraceSpans(ctx, projectID, traceID)
+	close(h.reading)
+	if err != nil {
+		return err
+	}
+	<-h.release
+	return h.LogStore.UpsertTraceSpans(ctx, spans)
+}
+
+// TestDeleteTracesWaitsForTheEnrichmentWriteHoldingASpanCopy pins that a delete issued while an
+// enrichment write holds a copy of a span runs after that write, so the span is gone afterwards
+// instead of being written back by the copy.
+func TestDeleteTracesWaitsForTheEnrichmentWriteHoldingASpanCopy(t *testing.T) {
+	ctx := context.Background()
+	reading, release := make(chan struct{}), make(chan struct{})
+	// The hold is lifted before the fixture closes the service, so a failed assertion cannot leave
+	// the enrichment write blocked.
+	var lift sync.Once
+	liftHold := func() { lift.Do(func() { close(release) }) }
+	env := newTestEnvWithStore(t, Config{}, func(store logstore.LogStore) logstore.TraceStore {
+		return enrichmentHoldingStore{LogStore: store, reading: reading, release: release}
+	})
+	t.Cleanup(liftHold)
+	require.NoError(t, env.service.Ingest(ctx, env.key, env.project, logstore.TraceSourceBraintrust, []*SpanPart{
+		{TraceID: "t1", SpanID: "s1", Name: "chat", Kind: logstore.TraceSpanKindLLM, StartTime: at(0), EndTime: at(100)},
+	}))
+
+	enriched := make(chan error, 1)
+	go func() {
+		enriched <- env.service.updateEnrichment(ctx, "p1", "t1", "s1", logstore.TraceSpanEnrichment{})
+	}()
+	select {
+	case <-reading:
+	case err := <-enriched:
+		t.Fatalf("the enrichment write ended before it held a copy of the span: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the enrichment write never read the span")
+	}
+	deleted := make(chan error, 1)
+	go func() {
+		deleted <- env.service.DeleteTraces(ctx, []logstore.TraceKey{{ProjectID: "p1", TraceID: "t1"}})
+	}()
+	select {
+	case <-deleted:
+		t.Fatal("the delete ran while an enrichment write held a copy of the span")
+	case <-time.After(100 * time.Millisecond):
+	}
+	liftHold()
+	for _, result := range []chan error{enriched, deleted} {
+		select {
+		case err := <-result:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("a write did not finish after the hold was lifted")
+		}
+	}
+	spans, err := env.store.ListTraceSpans(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Empty(t, spans, "the enrichment copy did not bring the deleted span back")
+}

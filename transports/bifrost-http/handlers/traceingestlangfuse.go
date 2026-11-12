@@ -323,7 +323,7 @@ func (h *TraceIngestHandler) langfuseDeleteTrace(ctx *fasthttp.RequestCtx) {
 		h.fail(ctx, err)
 		return
 	}
-	if err := h.runtime.Store().DeleteTraces(storeCtx, []logstore.TraceKey{{ProjectID: project.ID, TraceID: id}}); err != nil {
+	if err := h.runtime.DeleteTraces(storeCtx, []logstore.TraceKey{{ProjectID: project.ID, TraceID: id}}); err != nil {
 		h.fail(ctx, err)
 		return
 	}
