@@ -16,10 +16,63 @@ type ToolCall struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
-// historyMessage is one earlier message in a conversation_history cell.
+// historyMessage is one message in a conversation_history cell. ToolCalls (in the chat shape) and
+// ToolCallID keep a tool exchange replayable: a chat request needs both to pair a tool reply with
+// its call.
 type historyMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string          `json:"role"`
+	Content    string          `json:"content"`
+	ToolCalls  json.RawMessage `json:"tool_calls,omitempty"`
+	ToolCallID string          `json:"tool_call_id,omitempty"`
+}
+
+// HistoryInputSlot is the conversation_history message that stands for the row's input. A row
+// built from a request that continued after its last user message (an assistant's tool calls and
+// the tool replies) keeps those messages after the slot, so a run sends the history before the
+// slot, the input in its place, and the messages after it, in the order they were logged.
+// Logged text is stored with its braces escaped (escapeTemplateBraces), so a logged message never
+// reads as the slot.
+const HistoryInputSlot = `{"role":"user","content":"{{input}}"}`
+
+// IsHistoryInputSlot reports whether one message of a conversation_history cell, as stored, is
+// the input slot: a user message whose content is the {{input}} placeholder written with literal
+// braces, and nothing else.
+func IsHistoryInputSlot(raw json.RawMessage) bool {
+	if !strings.Contains(string(raw), `"{{input}}"`) {
+		return false
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) != 2 {
+		return false
+	}
+	return fields["role"] == string(schemas.ChatMessageRoleUser) && fields["content"] == "{{input}}"
+}
+
+// historyCell encodes the conversation_history cell of a row whose input is messages[last]: the
+// messages before it and, when the logged request continued after the input, the input slot
+// (HistoryInputSlot) followed by the messages after it. It is empty when there is nothing besides
+// the input.
+func historyCell[M any](messages []M, last int) string {
+	if last < 0 || last >= len(messages) {
+		return ""
+	}
+	before := escapeTemplateBraces(marshalString(messages[:last]))
+	if last == len(messages)-1 {
+		if last == 0 {
+			return ""
+		}
+		return before
+	}
+	after := escapeTemplateBraces(marshalString(messages[last+1:]))
+	if len(before) < 2 || len(after) < 2 {
+		return "" // a list that cannot be encoded
+	}
+	items := make([]string, 0, 3)
+	if last > 0 {
+		items = append(items, before[1:len(before)-1])
+	}
+	items = append(items, HistoryInputSlot, after[1:len(after)-1])
+	return "[" + strings.Join(items, ",") + "]"
 }
 
 // SessionTurn is one request and reply of a session, as the agent evaluators read it.
@@ -204,6 +257,42 @@ func responsesToolCall(item schemas.ResponsesMessage) (name, arguments string, o
 	return name, arguments, true
 }
 
+// responsesToolTurn reads a function call or a function call output item of a Responses input as
+// the chat message a replayed request carries: an assistant message with the call, or a tool reply
+// keyed by the call's id. Any other item is not a message of the conversation.
+func responsesToolTurn(item schemas.ResponsesMessage) (historyMessage, bool) {
+	tool := item.ResponsesToolMessage
+	if item.Type == nil || tool == nil || tool.CallID == nil {
+		return historyMessage{}, false
+	}
+	switch *item.Type {
+	case schemas.ResponsesMessageTypeFunctionCall:
+		function := map[string]any{"name": "", "arguments": ""}
+		if tool.Name != nil {
+			function["name"] = *tool.Name
+		}
+		if tool.Arguments != nil {
+			function["arguments"] = *tool.Arguments
+		}
+		encoded, err := json.Marshal([]any{map[string]any{"id": *tool.CallID, "type": "function", "function": function}})
+		if err != nil {
+			return historyMessage{}, false
+		}
+		return historyMessage{Role: string(schemas.ChatMessageRoleAssistant), ToolCalls: encoded}, true
+	case schemas.ResponsesMessageTypeFunctionCallOutput:
+		text := ""
+		if output := tool.Output; output != nil {
+			if output.ResponsesToolCallOutputStr != nil {
+				text = *output.ResponsesToolCallOutputStr
+			} else {
+				text = responsesText(&schemas.ResponsesMessageContent{ContentBlocks: output.ResponsesFunctionToolCallOutputBlocks})
+			}
+		}
+		return historyMessage{Role: string(schemas.ChatMessageRoleTool), Content: text, ToolCallID: *tool.CallID}, true
+	}
+	return historyMessage{}, false
+}
+
 // readExchange pulls the conversation out of a log, whichever API shape it was logged in.
 func readExchange(log *logstore.Log) exchange {
 	var ex exchange
@@ -215,13 +304,25 @@ func readExchange(log *logstore.Log) exchange {
 				ex.finalUserTextless = text == ""
 				ex.historyEnd = len(ex.messages)
 			}
-			if text != "" {
-				ex.messages = append(ex.messages, historyMessage{Role: string(message.Role), Content: text})
+			kept := historyMessage{Role: string(message.Role), Content: text}
+			if message.ChatAssistantMessage != nil && len(message.ChatAssistantMessage.ToolCalls) > 0 {
+				if encoded, err := json.Marshal(message.ChatAssistantMessage.ToolCalls); err == nil {
+					kept.ToolCalls = encoded
+				}
+			}
+			if message.ChatToolMessage != nil && message.ChatToolMessage.ToolCallID != nil {
+				kept.ToolCallID = *message.ChatToolMessage.ToolCallID
+			}
+			if text != "" || kept.ToolCalls != nil || kept.ToolCallID != "" {
+				ex.messages = append(ex.messages, kept)
 			}
 		}
 	case len(log.ResponsesInputHistoryParsed) > 0:
 		for _, message := range log.ResponsesInputHistoryParsed {
 			if message.Role == nil {
+				if kept, ok := responsesToolTurn(message); ok {
+					ex.messages = append(ex.messages, kept)
+				}
 				continue
 			}
 			text := responsesText(message.Content)
@@ -284,7 +385,7 @@ func (ex exchange) lastUser() int {
 func (ex exchange) textBytes() int {
 	n := len(ex.response)
 	for _, message := range ex.messages {
-		n += len(message.Content)
+		n += len(message.Content) + len(message.ToolCalls)
 	}
 	for _, call := range ex.toolCalls {
 		n += len(call.Name) + len(call.Arguments)
@@ -342,11 +443,13 @@ func exchangeCells(ex exchange, columns []Column) (map[string]string, string) {
 			}
 		case ColumnConversationHistory:
 			switch {
-			case last > 0:
-				cells[column.ID] = marshalString(ex.messages[:last])
+			case last >= 0:
+				if history := historyCell(ex.messages, last); history != "" {
+					cells[column.ID] = history
+				}
 			case ex.finalUserTextless && ex.historyEnd > 0:
 				// Only the kept messages read before the textless last turn are its history.
-				cells[column.ID] = marshalString(ex.messages[:ex.historyEnd])
+				cells[column.ID] = escapeTemplateBraces(marshalString(ex.messages[:ex.historyEnd]))
 			}
 		case ColumnOutput:
 			cells[column.ID] = ex.response

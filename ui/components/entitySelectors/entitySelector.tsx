@@ -38,6 +38,8 @@ const ENTITY_NOUN_KEYS: Partial<Record<string, ParseKeys<"common">>> = {
 	agents: "entities.agents",
 	relay: "entities.relay",
 	relays: "entities.relays",
+	dataset: "entities.dataset",
+	datasets: "entities.datasets",
 };
 
 import { Button } from "@/components/ui/button";
@@ -133,7 +135,7 @@ export interface EntitySelectorCommonProps {
 	 * leads to, typically "create a new one". Single/add only.
 	 */
 	footer?: ReactNode;
-	/** Multi mode: data-testid for the trigger; chip X gets `<testid>-chip-remove-<id>`, clear-all `<testid>-clear`, Retry `<testid>-retry`. */
+	/** data-testid for the trigger. Multi mode: chip X gets `<testid>-chip-remove-<id>`, clear-all `<testid>-clear`, Retry `<testid>-retry`. */
 	"data-testid"?: string;
 }
 
@@ -602,7 +604,14 @@ export function EntitySelector(props: EntitySelectorProps) {
 	// placeholder) for surfaces that want the picker to span the row.
 	const defaultTrigger =
 		isAdd && !fullWidth ? (
-			<Button type="button" variant="outline" size="sm" disabled={disabled} className="h-7.5 gap-1.5 px-2 py-1 text-sm font-medium">
+			<Button
+				type="button"
+				variant="outline"
+				size="sm"
+				disabled={disabled}
+				data-testid={testId}
+				className="h-7.5 gap-1.5 px-2 py-1 text-sm font-medium"
+			>
 				<PlusIcon className="size-4" />
 				{placeholder ?? t("addEntity", { entity })}
 			</Button>
@@ -613,6 +622,7 @@ export function EntitySelector(props: EntitySelectorProps) {
 				role="combobox"
 				id={id}
 				disabled={disabled}
+				data-testid={testId}
 				className={cn(
 					"h-8 w-full justify-between !bg-transparent font-normal active:scale-none",
 					!triggerLabel && "text-muted-foreground",

@@ -605,3 +605,41 @@ func TestLogCellsCurationMatchesTheScorer(t *testing.T) {
 		})
 	}
 }
+
+// A logged request that continues after its last user message keeps the assistant's tool calls
+// and the tool replies after the input slot, with their call ids, in chat and in Responses logs.
+func TestLogCellsKeepTheToolTurnsAfterTheLastUserMessage(t *testing.T) {
+	columns := []Column{{ID: "in", Type: ColumnInput}, {ID: "hist", Type: ColumnConversationHistory}}
+	call := schemas.ChatAssistantMessageToolCall{ID: new("call_1"), Type: new("function"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: new("weather"), Arguments: `{"city":"Paris"}`}}
+	chat := chatLog("chat", []schemas.ChatMessage{
+		chatMessage(schemas.ChatMessageRoleUser, "weather in Paris?"),
+		{Role: schemas.ChatMessageRoleAssistant, ChatAssistantMessage: &schemas.ChatAssistantMessage{ToolCalls: []schemas.ChatAssistantMessageToolCall{call}}},
+		{Role: schemas.ChatMessageRoleTool, Content: &schemas.ChatMessageContent{ContentStr: new("sunny")}, ChatToolMessage: &schemas.ChatToolMessage{ToolCallID: new("call_1")}},
+	}, "It is sunny.")
+	cells, skip := LogCells(chat, columns)
+	require.Empty(t, skip)
+	assert.Equal(t, "weather in Paris?", cells["in"])
+	var history []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(cells["hist"]), &history))
+	require.Len(t, history, 3)
+	assert.Equal(t, map[string]any{"role": "user", "content": "{{input}}"}, history[0], "the input slot")
+	assert.Equal(t, "assistant", history[1]["role"])
+	calls, _ := history[1]["tool_calls"].([]any)
+	require.Len(t, calls, 1)
+	assert.Equal(t, "call_1", calls[0].(map[string]any)["id"])
+	assert.Equal(t, map[string]any{"role": "tool", "content": "sunny", "tool_call_id": "call_1"}, history[2])
+
+	user := schemas.ResponsesInputMessageRoleUser
+	functionCall, functionOutput := schemas.ResponsesMessageTypeFunctionCall, schemas.ResponsesMessageTypeFunctionCallOutput
+	responses := &logstore.Log{ID: "responses", ResponsesInputHistoryParsed: []schemas.ResponsesMessage{
+		{Role: &user, Content: &schemas.ResponsesMessageContent{ContentStr: new("weather in Paris?")}},
+		{Type: &functionCall, ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: new("fc_1"), Name: new("weather"), Arguments: new(`{"city":"Paris"}`)}},
+		{Type: &functionOutput, ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: new("fc_1"), Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: new("sunny")}}},
+	}}
+	cells, skip = LogCells(responses, columns)
+	require.Empty(t, skip)
+	assert.Equal(t, "weather in Paris?", cells["in"])
+	assert.JSONEq(t, `[`+HistoryInputSlot+`,
+		{"role":"assistant","content":"","tool_calls":[{"id":"fc_1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Paris\"}"}}]},
+		{"role":"tool","content":"sunny","tool_call_id":"fc_1"}]`, cells["hist"])
+}

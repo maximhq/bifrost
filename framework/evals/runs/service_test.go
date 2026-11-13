@@ -8057,3 +8057,68 @@ func TestPlanFailureOnAStoppedRunIsRetriedWhenItsStateCannotBeRead(t *testing.T)
 	err = h.svc.planFailure(ctx, run.ID, run.Generation, planErr)
 	require.ErrorIs(t, err, planErr, "the delivery is retried")
 }
+
+// A row's history that holds the input slot is replayed in its logged order: the history before
+// the slot, the input in its place, then the tool calls and tool replies that followed it, with
+// the input not sent again at the end. A prompt that reads {{input}} drops the slot, and a history
+// without one still ends with the input.
+func TestRenderReplaysTheToolTurnsAfterTheInput(t *testing.T) {
+	history := `[{"role":"system","content":"be brief"},` + datasets.HistoryInputSlot + `,` +
+		`{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"weather","arguments":"{}"}}]},` +
+		`{"role":"tool","content":"sunny","tool_call_id":"call_1"}]`
+	model, err := compilePrompt(Target{Type: TargetModel})
+	require.NoError(t, err)
+	messages, err := model.render(map[string]string{VariableInput: "weather in Paris?", VariableHistory: history})
+	require.NoError(t, err)
+	require.Len(t, messages, 4)
+	roles := make([]schemas.ChatMessageRole, 0, len(messages))
+	for _, message := range messages {
+		roles = append(roles, message.Role)
+	}
+	assert.Equal(t, []schemas.ChatMessageRole{schemas.ChatMessageRoleSystem, schemas.ChatMessageRoleUser, schemas.ChatMessageRoleAssistant, schemas.ChatMessageRoleTool}, roles)
+	assert.Equal(t, "weather in Paris?", *messages[1].Content.ContentStr, "the input takes the slot's place")
+	require.NotNil(t, messages[2].ChatAssistantMessage)
+	require.Len(t, messages[2].ChatAssistantMessage.ToolCalls, 1)
+	assert.Equal(t, "call_1", *messages[2].ChatAssistantMessage.ToolCalls[0].ID)
+	require.NotNil(t, messages[3].ChatToolMessage)
+	assert.Equal(t, "call_1", *messages[3].ChatToolMessage.ToolCallID)
+
+	readsInput, err := compilePrompt(Target{Type: TargetPrompt, Messages: []json.RawMessage{json.RawMessage(`{"role":"user","content":"Answer: {{input}}"}`)}})
+	require.NoError(t, err)
+	messages, err = readsInput.render(map[string]string{VariableInput: "q", VariableHistory: history})
+	require.NoError(t, err)
+	require.Len(t, messages, 4, "the prompt's message, then the history without the slot")
+	assert.Equal(t, "Answer: q", *messages[0].Content.ContentStr)
+	assert.Equal(t, schemas.ChatMessageRoleSystem, messages[1].Role)
+
+	messages, err = model.render(map[string]string{VariableInput: "q", VariableHistory: `[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]`})
+	require.NoError(t, err)
+	require.Len(t, messages, 3)
+	assert.Equal(t, "q", *messages[2].Content.ContentStr, "without a slot the input is sent last")
+}
+
+// A prompt that reads {{history}} receives the history as text with the input slot replaced by the
+// input message, and the input is not sent again after the prompt. A prompt that also reads
+// {{input}} places the input itself, so the slot is dropped from the text.
+func TestRenderFillsTheInputSlotOfAHistoryThePromptReads(t *testing.T) {
+	history := `[{"role":"system","content":"be brief"},` + datasets.HistoryInputSlot + `,{"role":"assistant","content":"sunny"}]`
+	readsHistory, err := compilePrompt(Target{Type: TargetPrompt, Messages: []json.RawMessage{json.RawMessage(`{"role":"user","content":"Conversation: {{history}}"}`)}})
+	require.NoError(t, err)
+	messages, err := readsHistory.render(map[string]string{VariableInput: "weather in Paris?", VariableHistory: history})
+	require.NoError(t, err)
+	require.Len(t, messages, 1, "the input is part of the history text, not a message after the prompt")
+	text := *messages[0].Content.ContentStr
+	assert.NotContains(t, text, "{{input}}", "the slot is not sent as it is stored")
+	assert.Equal(t, 1, strings.Count(text, "weather in Paris?"), "the input appears once")
+	assert.Less(t, strings.Index(text, "be brief"), strings.Index(text, "weather in Paris?"))
+	assert.Less(t, strings.Index(text, "weather in Paris?"), strings.Index(text, "sunny"), "the input keeps the slot's place")
+
+	readsBoth, err := compilePrompt(Target{Type: TargetPrompt, Messages: []json.RawMessage{json.RawMessage(`{"role":"user","content":"History: {{history}} Question: {{input}}"}`)}})
+	require.NoError(t, err)
+	messages, err = readsBoth.render(map[string]string{VariableInput: "q-input", VariableHistory: history})
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	text = *messages[0].Content.ContentStr
+	assert.NotContains(t, text, "{{input}}")
+	assert.Equal(t, 1, strings.Count(text, "q-input"), "the input appears where the prompt places it, not in the history too")
+}
