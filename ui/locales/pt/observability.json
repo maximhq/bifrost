@@ -2055,6 +2055,13 @@
 			"deleteTraceConfirm": "Excluir este trace? Isso não pode ser desfeito.",
 			"noProjects": "Ainda não há nenhum projeto. Crie primeiro uma chave de tracing."
 		},
+		"player": {
+			"play": "Play conversation",
+			"pause": "Pause",
+			"previous": "Previous",
+			"next": "Next",
+			"position": "{{current}} of {{total}}"
+		},
 		"attachments": {
 			"heading": "Attachments ({{count}})",
 			"missing": "The file was not uploaded",
@@ -2163,7 +2170,8 @@
 			"descriptionOpen": "Admin auth is not set up on this gateway, so SDKs send no API key: leave the key unset. If an SDK refuses to start without one, any value works.",
 			"descriptionEnterprise": "SDKs authenticate with an API key. Create one for tracing and use it as the SDK's API key.",
 			"createApiKey": "Create a tracing API key",
-			"connectInfoFailed": "Não foi possível carregar os detalhes de configuração deste gateway."
+			"connectInfoFailed": "Não foi possível carregar os detalhes de configuração deste gateway.",
+			"copySetup": "Copiar a configuração do {{sdk}}"
 		},
 		"viewer": {
 			"untitled": "Untitled trace",
