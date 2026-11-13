@@ -2033,6 +2033,8 @@
 			"create": "Create",
 			"created": "Project {{name}} created",
 			"traffic": "{{traces}} traces \u00b7 {{tokens}} tokens \u00b7 {{cost}} in 30 days",
+			"trafficUnavailable": "Traffic unavailable",
+			"trafficFailed": "Traffic could not be loaded.",
 			"metricsWindow": "Metrics for the last {{days}} days",
 			"viewTraces": "View traces",
 			"details": "Details",
@@ -2200,6 +2202,7 @@
 			"parentSpan": "Parent span"
 		},
 		"refresh": "Refresh",
+		"setupSdk": "Set up an SDK",
 		"filters": {
 			"reset": "Reset",
 			"projects": "Project",

@@ -263,6 +263,8 @@ type BifrostHTTPServer struct {
 	endpointSweeperCancel  context.CancelFunc
 	endpointSweeperMu      sync.Mutex // serializes sweeper restarts from concurrent plugin reloads
 	agentGatewayGRPCServer *handlers.AgentGatewayGRPCServer
+	// shutdownHooks run first in the shutdown drain, while the client and the stores are open.
+	shutdownHooks []func()
 }
 
 var logger schemas.Logger
@@ -4311,6 +4313,64 @@ func (s *BifrostHTTPServer) CloseAgentGateway() {
 	})
 }
 
+// AddShutdownHook registers work that must finish while the bifrost client, the evals runner and
+// the stores are still open, such as background jobs that call the client or write to a store. Hooks
+// run, in the order they were added, before the server context is cancelled and the shutdown drain
+// starts. Call it before Start.
+func (s *BifrostHTTPServer) AddShutdownHook(hook func()) {
+	s.shutdownHooks = append(s.shutdownHooks, hook)
+}
+
+// endServerContext runs the shutdown hooks, then cancels the server context. The hooks run first
+// because the evals runner takes jobs on subscriptions bound to that context: a hook that waits for a
+// queued evaluation would otherwise never see it run. A hook still running when ctx ends is left
+// behind and the context is cancelled anyway, so a stuck hook cannot hold the shutdown.
+func (s *BifrostHTTPServer) endServerContext(ctx context.Context) {
+	hooksDone := make(chan struct{})
+	go func() {
+		defer close(hooksDone)
+		for _, hook := range s.shutdownHooks {
+			hook()
+		}
+	}()
+	select {
+	case <-hooksDone:
+	case <-ctx.Done():
+		logger.Warn("shutdown hooks did not finish before the shutdown deadline")
+	}
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
+// drainClientUsers stops everything that still calls the bifrost client or writes to a store, so the
+// shutdown drain can close the client and the stores after it returns.
+func (s *BifrostHTTPServer) drainClientUsers() {
+	// Shutdown hooks have already run, in endServerContext.
+	// Warp first. Its indexer workers call s.Client.EmbeddingRequest (and its
+	// chat turns s.Client.ResponsesRequest), and
+	// LogIndexer.Close waits for them - so shutting the client down first
+	// cancelled its context underneath work that was still being waited on,
+	// and pending indexing failed during an orderly shutdown.
+	if s.WarpHandler != nil {
+		logger.Info("shutting down warp...")
+		s.WarpHandler.Shutdown()
+		logger.Info("warp shutdown completed")
+	}
+	// Evals next, for the same reason as Warp: its jobs call the client.
+	logger.Info("shutting down evals...")
+	s.shutdownEvals()
+	logger.Info("closing agent gateway...")
+	s.CloseAgentGateway()
+	if s.traceGRPCServer != nil {
+		s.traceGRPCServer.Stop()
+	}
+	if s.TraceIngest != nil {
+		// Queued trace batches are written before the stores close.
+		s.TraceIngest.Close()
+	}
+}
+
 // Start starts the HTTP server at the specified host and port
 // Also watches signals and errors
 func (s *BifrostHTTPServer) Start() error {
@@ -4371,36 +4431,12 @@ func (s *BifrostHTTPServer) Start() error {
 		if err := s.bifrostMCPExec.Shutdown(shutdownCtx); err != nil {
 			logger.Warn("error closing the Bifrost MCP executor: %v", err)
 		}
-		// Cancelling main context
-		if s.cancel != nil {
-			s.cancel()
-		}
+		s.endServerContext(shutdownCtx)
 		// Wait for shutdown to complete or timeout
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			// Warp first. Its indexer workers call s.Client.EmbeddingRequest (and its
-			// chat turns s.Client.ResponsesRequest), and
-			// LogIndexer.Close waits for them - so shutting the client down first
-			// cancelled its context underneath work that was still being waited on,
-			// and pending indexing failed during an orderly shutdown.
-			if s.WarpHandler != nil {
-				logger.Info("shutting down warp...")
-				s.WarpHandler.Shutdown()
-				logger.Info("warp shutdown completed")
-			}
-			// Evals next, for the same reason as Warp: its jobs call the client.
-			logger.Info("shutting down evals...")
-			s.shutdownEvals()
-			logger.Info("closing agent gateway...")
-			s.CloseAgentGateway()
-			if s.traceGRPCServer != nil {
-				s.traceGRPCServer.Stop()
-			}
-			if s.TraceIngest != nil {
-				// Queued trace batches are written before the stores close.
-				s.TraceIngest.Close()
-			}
+			s.drainClientUsers()
 			logger.Info("shutting down bifrost client...")
 			s.Client.Shutdown()
 			logger.Info("bifrost client shutdown completed")

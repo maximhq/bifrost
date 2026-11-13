@@ -13,6 +13,7 @@ import {
 	navigationIndex,
 	paginationForSort,
 	playerSource,
+	projectTraffic,
 	rowIndent,
 	shouldPollTrace,
 	spanAttachments,
@@ -892,6 +893,29 @@ describe("view helpers", () => {
 		expect(continuesConversation([], ["a"])).toBe(false);
 		expect(continuesConversation(["a", "b"], ["a", "c"])).toBe(false);
 		expect(continuesConversation(["a", "b"], ["a"])).toBe(false);
+	});
+
+	it("tells a project's missing traffic apart from no traffic", () => {
+		const row = (key: string, traces: number) => ({
+			key,
+			trace_count: traces,
+			total_tokens: traces * 10,
+			total_cost: traces / 100,
+			error_trace_count: 0,
+			llm_span_count: 0,
+			linked_span_count: 0,
+		});
+		const stats = { by_project: [row("a", 3)] };
+		expect(projectTraffic("a", undefined, { isLoading: true, isError: false })).toEqual({ state: "loading" });
+		// A failed request is not zero traffic.
+		expect(projectTraffic("a", undefined, { isLoading: false, isError: true })).toEqual({ state: "unavailable" });
+		expect(projectTraffic("a", stats, { isLoading: false, isError: false })).toEqual({ state: "known", traces: 3, tokens: 30, cost: 0.03 });
+		expect(projectTraffic("b", stats, { isLoading: false, isError: false })).toEqual({ state: "known", traces: 0, tokens: 0, cost: 0 });
+		// The breakdown lists the busiest 100 projects: one it leaves out has unknown traffic.
+		const full = { by_project: Array.from({ length: 100 }, (_, i) => row(`p${i}`, 200 - i)) };
+		expect(projectTraffic("p5", full, { isLoading: false, isError: false })).toMatchObject({ state: "known", traces: 195 });
+		expect(projectTraffic("quiet", full, { isLoading: false, isError: false })).toEqual({ state: "unavailable" });
+		expect(projectTraffic("b", { by_project: null }, { isLoading: false, isError: false })).toMatchObject({ state: "known", traces: 0 });
 	});
 
 	it("clears a draft only when it still holds what was submitted", () => {
