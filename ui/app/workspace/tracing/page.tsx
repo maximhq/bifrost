@@ -3,6 +3,7 @@ import { TracingFilterSidebar, type TracingSidebarFilters } from "@/components/f
 import FullPageLoader from "@/components/fullPageLoader";
 import { ColumnConfigDropdown, useColumnConfig } from "@/components/table";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -16,8 +17,8 @@ import {
 	useGetTraceStatsQuery,
 	useGetTracesQuery,
 } from "@/lib/store";
-import type { TraceFilters, TracePagination } from "@/lib/types/traces";
-import { RefreshCw, Search } from "lucide-react";
+import type { TraceFilters, TracePagination, TraceProject } from "@/lib/types/traces";
+import { Plug, RefreshCw, Search } from "lucide-react";
 import { parseAsInteger, useQueryStates } from "nuqs";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -82,7 +83,11 @@ export default function TracingPage() {
 		span: parseAsSafeString.withDefault(""),
 	});
 	const [projectsOpen, setProjectsOpen] = useState(false);
-	const [sheetProjectId, setSheetProjectId] = useState<string | null>(null);
+	// The project whose sheet is open, as it was when opened. The sheet shows the list's copy when the
+	// list has it, and this one otherwise: a project just created is opened even when the list refresh
+	// after the creation failed.
+	const [sheetProject, setSheetProject] = useState<TraceProject | null>(null);
+	const [setupOpen, setSetupOpen] = useState(false);
 	const [chartOpen, setChartOpen] = useState(true);
 	const [searchDraft, setSearchDraft] = useState(url.search);
 	const { data: projectsData, isLoading: projectsLoading } = useGetTraceProjectsQuery();
@@ -157,8 +162,12 @@ export default function TracingPage() {
 	const spans = useGetTraceSpansQuery({ filters, pagination }, { skip: url.view !== "spans", ...live });
 	const sessions = useGetTraceSessionsQuery({ filters, pagination }, { skip: url.view !== "sessions", ...live });
 	// Whether anything was ever received, independent of the filters: the empty state is for a gateway with no traces.
-	const anyTrace = useGetTraceStatsQuery({}, { pollingInterval: 10_000, skipPollingIfUnfocused: true });
+	// It is polled while the count is unknown (a failed first request) and while the gateway is empty,
+	// to notice the first trace; a delete refetches it through its tags.
+	const anyTrace = useGetTraceStatsQuery({});
 	const noTraces = anyTrace.data?.stats.trace_count === 0;
+	const pollAnyTrace = anyTrace.data === undefined || noTraces;
+	useGetTraceStatsQuery({}, { pollingInterval: pollAnyTrace ? 10_000 : 0, skip: !pollAnyTrace, skipPollingIfUnfocused: true });
 	// With no traces yet the list is still read, to tell a gateway that has registered experiments
 	// from one that has nothing.
 	const experiments = useGetTraceExperimentsQuery(experimentsQueryArgs(url.view, url.project_ids, url.offset), {
@@ -167,6 +176,12 @@ export default function TracingPage() {
 	});
 	const stats = useGetTraceStatsQuery(filters, live);
 	const histogram = useGetTraceHistogramQuery({ filters: chartFilters, bucketSizeSeconds: bucketFor(endSeconds - startSeconds) }, live);
+	// Each list, the strip and the chart show the answer for the current query only: after a filter or
+	// range change, the previous answer is not shown under the new one while it loads.
+	const traceRows = traces.currentData;
+	const spanRows = spans.currentData;
+	const sessionRows = sessions.currentData;
+	const experimentRows = experiments.currentData;
 
 	const sidebarFilters: TracingSidebarFilters = {
 		project_ids: url.project_ids,
@@ -228,8 +243,8 @@ export default function TracingPage() {
 	// The sheet steps through the rows of the list behind it, as the log sheets do.
 	const navigable =
 		url.view === "spans"
-			? (spans.data?.spans ?? []).map((span) => ({ project: span.project_id, trace: span.trace_id, span: span.span_id }))
-			: (traces.data?.traces ?? []).map((trace) => ({ project: trace.project_id, trace: trace.trace_id, span: "" }));
+			? (spanRows?.spans ?? []).map((span) => ({ project: span.project_id, trace: span.trace_id, span: span.span_id }))
+			: (traceRows?.traces ?? []).map((trace) => ({ project: trace.project_id, trace: trace.trace_id, span: "" }));
 	// A link with a trace and no project (older links, hand-edited URLs) finds the project by trace id,
 	// inside the one project the sidebar selects when it selects one. With no project to go by, a trace
 	// id two projects share is not guessed: the sheet stays closed.
@@ -357,6 +372,15 @@ export default function TracingPage() {
 						/>
 						<Button
 							variant="outline"
+							className="h-7.5 gap-1.5 px-2.5 text-xs"
+							data-testid="tracing-setup-sdk-button"
+							onClick={() => setSetupOpen(true)}
+						>
+							<Plug className="h-4 w-4" />
+							{t("tracing.setupSdk")}
+						</Button>
+						<Button
+							variant="outline"
 							size="icon"
 							className="size-7.5"
 							aria-label={t("tracing.refresh")}
@@ -383,12 +407,17 @@ export default function TracingPage() {
 						</div>
 					)}
 					<div className="shrink-0 px-4">
-						<TraceMetricStrip data={stats.data} histogram={histogram.data} loading={stats.isFetching} error={stats.error} />
+						<TraceMetricStrip
+							data={stats.currentData}
+							histogram={histogram.currentData}
+							loading={stats.isFetching && !stats.currentData}
+							error={stats.currentData ? undefined : stats.error}
+						/>
 					</div>
 					<div className="shrink-0 px-4">
 						<LogsVolumeChart
-							data={toVolumeHistogram(histogram.data)}
-							loading={histogram.isLoading}
+							data={toVolumeHistogram(histogram.currentData)}
+							loading={histogram.isFetching && !histogram.currentData}
 							onTimeRangeChange={(start, end) => setUrl({ start_time: start, end_time: end, offset: 0 })}
 							onResetZoom={() => setUrl({ start_time: null, end_time: null, offset: 0 })}
 							isZoomed={zoomed}
@@ -406,14 +435,14 @@ export default function TracingPage() {
 					{url.view === "traces" && (
 						<LogsDataTable
 							columns={traceColumns}
-							data={traces.data?.traces ?? []}
+							data={traceRows?.traces ?? []}
 							getRowId={(trace) => `${trace.project_id}/${trace.trace_id}`}
 							pageSizeStorageKey="bifrost.traces.pageSize"
 							testIdPrefix="traces"
 							waitingLabel={t("tracing.table.waiting")}
-							totalItems={totalOf(traces.data)}
-							loading={traces.isFetching && !traces.data}
-							loadFailed={traces.isError}
+							totalItems={totalOf(traceRows)}
+							loading={traces.isFetching && !traceRows}
+							loadFailed={traces.isError && !traceRows}
 							limitInUrl={pageSize !== null}
 							pagination={pagination}
 							onPaginationChange={onPaginationChange}
@@ -427,14 +456,14 @@ export default function TracingPage() {
 					{url.view === "spans" && (
 						<LogsDataTable
 							columns={spanColumns}
-							data={spans.data?.spans ?? []}
+							data={spanRows?.spans ?? []}
 							getRowId={(span) => `${span.project_id}/${span.trace_id}/${span.span_id}`}
 							pageSizeStorageKey="bifrost.traceSpans.pageSize"
 							testIdPrefix="trace-spans"
 							waitingLabel={t("tracing.table.waiting")}
-							totalItems={totalOf(spans.data)}
-							loading={spans.isFetching && !spans.data}
-							loadFailed={spans.isError}
+							totalItems={totalOf(spanRows)}
+							loading={spans.isFetching && !spanRows}
+							loadFailed={spans.isError && !spanRows}
 							limitInUrl={pageSize !== null}
 							pagination={pagination}
 							onPaginationChange={onPaginationChange}
@@ -448,14 +477,14 @@ export default function TracingPage() {
 					{url.view === "sessions" && (
 						<LogsDataTable
 							columns={sessionColumns}
-							data={sessions.data?.sessions ?? []}
+							data={sessionRows?.sessions ?? []}
 							getRowId={(session) => `${session.project_id}/${session.session_id}`}
 							pageSizeStorageKey="bifrost.traceSessions.pageSize"
 							testIdPrefix="trace-sessions"
 							waitingLabel={t("tracing.table.waiting")}
-							totalItems={totalOf(sessions.data)}
-							loading={sessions.isFetching && !sessions.data}
-							loadFailed={sessions.isError}
+							totalItems={totalOf(sessionRows)}
+							loading={sessions.isFetching && !sessionRows}
+							loadFailed={sessions.isError && !sessionRows}
 							limitInUrl={pageSize !== null}
 							pagination={pagination}
 							onPaginationChange={onPaginationChange}
@@ -476,14 +505,14 @@ export default function TracingPage() {
 					{url.view === "experiments" && (
 						<LogsDataTable
 							columns={experimentColumns}
-							data={experiments.data?.experiments ?? []}
+							data={experimentRows?.experiments ?? []}
 							getRowId={(experiment) => `${experiment.project_id}/${experiment.id}`}
 							pageSizeStorageKey="bifrost.traceExperiments.pageSize"
 							testIdPrefix="trace-experiments"
 							waitingLabel={t("tracing.table.waiting")}
-							totalItems={url.offset + (experiments.data?.experiments?.length ?? 0) + (experiments.data?.has_more ? 1 : 0)}
-							loading={experiments.isFetching && !experiments.data}
-							loadFailed={experiments.isError}
+							totalItems={url.offset + (experimentRows?.experiments?.length ?? 0) + (experimentRows?.has_more ? 1 : 0)}
+							loading={experiments.isFetching && !experimentRows}
+							loadFailed={experiments.isError && !experimentRows}
 							limitInUrl={pageSize !== null}
 							fixedPageSize
 							pagination={{ ...pagination, limit: 50, offset: url.offset }}
@@ -494,6 +523,9 @@ export default function TracingPage() {
 									view: "traces",
 									experiment: experiment.id,
 									project_ids: [experiment.project_id],
+									// The experiments list does not apply the exact trace filter, so it is dropped
+									// rather than left to match none of the experiment's traces.
+									trace_id: null,
 									range: ALL,
 									start_time: null,
 									end_time: null,
@@ -518,20 +550,29 @@ export default function TracingPage() {
 				}}
 				renderSpanExtras={renderTraceSpanExtras}
 			/>
+			<Dialog open={setupOpen} onOpenChange={setSetupOpen}>
+				<DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-3xl" data-testid="tracing-setup-sdk-dialog" data-radius="md">
+					<DialogHeader>
+						<DialogTitle>{t("tracing.setupSdk")}</DialogTitle>
+					</DialogHeader>
+					<TracingEmptyState inDialog />
+				</DialogContent>
+			</Dialog>
 			<ProjectsDialog
 				open={projectsOpen}
 				onOpenChange={setProjectsOpen}
 				projects={projects}
-				onOpenProject={(id) => {
+				onOpenProject={(project) => {
 					setProjectsOpen(false);
-					setSheetProjectId(id);
+					setSheetProject(project);
 				}}
 			/>
 			<ProjectSheet
-				project={projects.find((project) => project.id === sheetProjectId)}
-				onClose={() => setSheetProjectId(null)}
+				project={sheetProject ? (projects.find((project) => project.id === sheetProject.id) ?? sheetProject) : undefined}
+				onClose={() => setSheetProject(null)}
+				onDeleted={(id) => setSheetProject((current) => (current?.id === id ? null : current))}
 				onViewTraces={(id) => {
-					setSheetProjectId(null);
+					setSheetProject(null);
 					setUrl(viewTracesParams(id));
 				}}
 			/>
