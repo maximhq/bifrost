@@ -38,6 +38,8 @@ const ENTITY_NOUN_KEYS: Partial<Record<string, ParseKeys<"common">>> = {
 	agents: "entities.agents",
 	relay: "entities.relay",
 	relays: "entities.relays",
+	dataset: "entities.dataset",
+	datasets: "entities.datasets",
 };
 
 import { Button } from "@/components/ui/button";

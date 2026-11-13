@@ -97,7 +97,7 @@ func (s *TraceIngestGRPCServer) Export(ctx context.Context, request *collectortr
 	md, _ := metadata.FromIncomingContext(ctx)
 	storeCtx, cancel := ingestContext()
 	defer cancel()
-	principal, err := s.handler.service.Authenticate(storeCtx, grpcCredential(md))
+	principal, err := s.handler.runtime.Authenticate(storeCtx, grpcCredential(md))
 	if err != nil {
 		return nil, grpcIngestError(err)
 	}
@@ -107,7 +107,7 @@ func (s *TraceIngestGRPCServer) Export(ctx context.Context, request *collectortr
 	}
 	// The source is Arize: its SDKs are the ones that default to gRPC, and a span's own attributes
 	// still decide how it is read.
-	if _, err := s.handler.ingestOTLP(principal, logstore.TraceSourceArize, otlpResourcesOf(request), explicitProject, true); err != nil {
+	if _, err := s.handler.ingestOTLP(nil, principal, logstore.TraceSourceArize, otlpResourcesOf(request), explicitProject, true); err != nil {
 		if s.logger != nil && status.Code(grpcIngestError(err)) == codes.Unavailable {
 			s.logger.Error("trace ingest over gRPC failed: %v", err)
 		}

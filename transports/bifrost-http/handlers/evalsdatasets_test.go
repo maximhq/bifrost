@@ -701,3 +701,46 @@ func TestEvalsDatasetsHandler_RecordsEveryWrite(t *testing.T) {
 	require.Equal(t, fasthttp.StatusOK, upload.Response.StatusCode(), string(upload.Response.Body()))
 	recorded(upload, "dataset.file_uploaded")
 }
+
+// datasetTestSpans is a trace store holding a fixed set of spans, keyed project/trace/span.
+type datasetTestSpans map[string]*logstore.TraceSpan
+
+func (s datasetTestSpans) FindTraceSpans(_ context.Context, projectID string, keys []logstore.TraceSpanKey) ([]*logstore.TraceSpan, error) {
+	var found []*logstore.TraceSpan
+	for _, key := range keys {
+		if span, ok := s[projectID+"/"+key.TraceID+"/"+key.SpanID]; ok {
+			found = append(found, span)
+		}
+	}
+	return found, nil
+}
+
+// Rows curated from trace spans record their audit change like rows from logs and sessions.
+func TestEvalsDatasetsHandler_RecordsRowsAddedFromSpans(t *testing.T) {
+	store, err := configstore.NewConfigStore(context.Background(), &configstore.Config{
+		Enabled: true,
+		Type:    configstore.ConfigStoreTypeSQLite,
+		Config:  &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "datasets.db")},
+	}, &mockLogger{})
+	require.NoError(t, err)
+	service := datasets.NewService(store, nil)
+	service.SetSpanReader(datasetTestSpans{"p1/t1/s1": {ProjectID: "p1", TraceID: "t1", SpanID: "s1", Kind: logstore.TraceSpanKindTask, Input: "q", Output: "a"}})
+	r := router.New()
+	mustEvalsDatasetsHandler(t, service).RegisterRoutes(r)
+	api := &evalsTestAPI{t: t, router: r}
+	status, body := api.do("POST", "/api/evals/datasets", `{"name":"From spans","template":"qa"}`)
+	require.Equal(t, fasthttp.StatusOK, status, string(body))
+	id := gjson.GetBytes(body, "dataset.id").String()
+
+	var req fasthttp.Request
+	req.Header.SetMethod("POST")
+	req.SetRequestURI("/api/evals/datasets/" + id + "/rows/from-spans")
+	req.Header.SetContentType("application/json")
+	req.SetBodyString(`{"spans":[{"project_id":"p1","trace_id":"t1","span_id":"s1"}]}`)
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Init(&req, nil, nil)
+	r.Handler(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.Equal(t, int64(1), gjson.GetBytes(ctx.Response.Body(), "rows_added").Int(), string(ctx.Response.Body()))
+	requireSingleAuditChange(t, ctx, "dataset.rows_added_from_spans")
+}

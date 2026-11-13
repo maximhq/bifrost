@@ -115,12 +115,14 @@ func ingestContext() (context.Context, context.CancelFunc) {
 }
 
 // resolveProject resolves the project a request names, creating it when the key may. A project it
-// creates is recorded as soon as the row is committed, before the key is bound to it, so a failed
+// creates is recorded (when a request context is given) as soon as the row is committed, before the key is bound to it, so a failed
 // binding leaves the creation on record.
 func (h *TraceIngestHandler) resolveProject(ctx *fasthttp.RequestCtx, storeCtx context.Context, principal *traceingest.Principal, ref string) (*tables.TableTraceProject, error) {
-	storeCtx = traceingest.WithProjectCreatedHook(storeCtx, func(project *tables.TableTraceProject) {
-		lib.RecordAuditChange(ctx, "trace_project.created", "trace_project", project.ID, project.Name, nil, project)
-	})
+	if ctx != nil {
+		storeCtx = traceingest.WithProjectCreatedHook(storeCtx, func(project *tables.TableTraceProject) {
+			lib.RecordAuditChange(ctx, "trace_project.created", "trace_project", project.ID, project.Name, nil, project)
+		})
+	}
 	return h.runtime.ResolveProject(storeCtx, principal, ref)
 }
 

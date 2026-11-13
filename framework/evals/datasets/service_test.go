@@ -2667,3 +2667,292 @@ func TestServiceDuplicateRefusesACopyWrittenToMidCopy(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, listed, "the failed copy is removed")
 }
+
+// fakeSpans is an in-memory span reader.
+type fakeSpans map[string]*logstore.TraceSpan
+
+func (f fakeSpans) FindTraceSpans(_ context.Context, projectID string, keys []logstore.TraceSpanKey) ([]*logstore.TraceSpan, error) {
+	var found []*logstore.TraceSpan
+	for _, key := range keys {
+		if span, ok := f[projectID+"/"+key.TraceID+"/"+key.SpanID]; ok {
+			found = append(found, span)
+		}
+	}
+	return found, nil
+}
+
+// TestServiceAddFromSpans pins rows curated from pushed traces: a model call's last user message is
+// the input and the messages before it the history, any other span's input is copied whole, the
+// span's expected value fills the expected output, and a span with no content is skipped.
+func TestServiceAddFromSpans(t *testing.T) {
+	ctx := context.Background()
+	spans := fakeSpans{
+		"p1/t1/llm": {
+			ProjectID: "p1", TraceID: "t1", SpanID: "llm", Kind: logstore.TraceSpanKindLLM,
+			Input:    `[{"role":"system","content":"be brief"},{"role":"user","content":[{"type":"text","text":"capital of France?"}]}]`,
+			Output:   `[{"message":{"role":"assistant","content":"Paris"}}]`,
+			Expected: "Paris",
+		},
+		"p1/t1/task":   {ProjectID: "p1", TraceID: "t1", SpanID: "task", Kind: logstore.TraceSpanKindTask, Input: `{"query":"weather"}`, Output: "Sunny."},
+		"p1/t1/hidden": {ProjectID: "p1", TraceID: "t1", SpanID: "hidden", ContentHidden: true},
+	}
+	without := newTestService(t, nil)
+	bare, err := without.Create(ctx, DatasetInput{Name: "no-traces", Template: "qa"})
+	require.NoError(t, err)
+	_, err = without.AddFromSpans(ctx, bare.ID, []SpanRef{{ProjectID: "p1", TraceID: "t1", SpanID: "llm"}}, "", "tester")
+	require.ErrorIs(t, err, ErrNoTraceStore)
+
+	svc := newTestService(t, nil)
+	svc.SetSpanReader(spans)
+	view, err := svc.Create(ctx, DatasetInput{Name: "from-traces", Columns: []ColumnSpec{
+		{Name: "input", Type: ColumnInput}, {Name: "history", Type: ColumnConversationHistory},
+		{Name: "output", Type: ColumnOutput}, {Name: "expected", Type: ColumnExpectedOutput},
+	}})
+	require.NoError(t, err)
+	llm := SpanRef{ProjectID: "p1", TraceID: "t1", SpanID: "llm"}
+	result, err := svc.AddFromSpans(ctx, view.ID, []SpanRef{
+		llm, llm, {ProjectID: "p1", TraceID: "t1", SpanID: "task"}, {ProjectID: "p1", TraceID: "t1", SpanID: "hidden"},
+		{ProjectID: "p1", TraceID: "t1", SpanID: "missing"}, {ProjectID: "other-project", TraceID: "t1", SpanID: "llm"},
+	}, "", "tester")
+	require.NoError(t, err)
+	assert.Equal(t, 2, result.RowsAdded, "a repeated span is added once")
+	require.Len(t, result.Skipped, 3)
+	assert.Equal(t, "t1/missing", result.Skipped[0].ID)
+	assert.Equal(t, "span not found", result.Skipped[1].Reason, "a span is only read from the project it is named under")
+	assert.Contains(t, result.Skipped[2].Reason, "no content")
+
+	cells, skip := SpanCells(spans["p1/t1/llm"], []Column{{ID: "i", Type: ColumnInput}, {ID: "h", Type: ColumnConversationHistory}, {ID: "o", Type: ColumnOutput}, {ID: "e", Type: ColumnExpectedOutput}})
+	require.Empty(t, skip)
+	assert.Equal(t, "capital of France?", cells["i"])
+	assert.JSONEq(t, `[{"role":"system","content":"be brief"}]`, cells["h"])
+	assert.Equal(t, "Paris", cells["o"])
+	assert.Equal(t, "Paris", cells["e"])
+	plain, skip := SpanCells(spans["p1/t1/task"], []Column{{ID: "i", Type: ColumnInput}, {ID: "o", Type: ColumnOutput}})
+	require.Empty(t, skip)
+	assert.Equal(t, `{"query":"weather"}`, plain["i"], "input that is not a message list is copied as it is")
+	assert.Equal(t, "Sunny.", plain["o"])
+
+	_, err = svc.AddFromSpans(ctx, view.ID, []SpanRef{{TraceID: "t1", SpanID: "llm"}}, "", "tester")
+	assert.Error(t, err, "a span must name its project")
+
+	// A tool conversation keeps the assistant's tool_calls and the tool reply's tool_call_id, so
+	// the history replays as a valid chat request.
+	tools, skip := SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindLLM, Input: `[
+		{"role":"user","content":"weather in Paris?"},
+		{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Paris\"}"}}]},
+		{"role":"tool","tool_call_id":"call_1","content":"sunny"},
+		{"role":"user","content":"and tomorrow?"}]`, Output: "rain"}, []Column{{ID: "i", Type: ColumnInput}, {ID: "h", Type: ColumnConversationHistory}})
+	require.Empty(t, skip)
+	assert.Equal(t, "and tomorrow?", tools["i"])
+	assert.JSONEq(t, `[
+		{"role":"user","content":"weather in Paris?"},
+		{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Paris\"}"}}]},
+		{"role":"tool","tool_call_id":"call_1","content":"sunny"}]`, tools["h"])
+
+	// Only a model call's input is read as messages; a task span's message-shaped input is kept whole.
+	taskInput := `[{"role":"user","content":"original task input"}]`
+	task, skip := SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindTask, Input: taskInput, Output: "done"}, []Column{{ID: "i", Type: ColumnInput}, {ID: "h", Type: ColumnConversationHistory}})
+	require.Empty(t, skip)
+	assert.Equal(t, taskInput, task["i"])
+	assert.NotContains(t, task, "h")
+}
+
+// The cap on spans counts the references as sent, repeats included, so a request over it
+// is refused however many of its references are the same span.
+func TestServiceAddFromSpansCapCountsTheRequestAsSent(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t, nil)
+	svc.SetSpanReader(fakeSpans{"p1/t1/task": {ProjectID: "p1", TraceID: "t1", SpanID: "task", Kind: logstore.TraceSpanKindTask, Input: "q", Output: "a"}})
+	view, err := svc.Create(ctx, DatasetInput{Name: "span-cap", Columns: []ColumnSpec{{Name: "input", Type: ColumnInput}, {Name: "output", Type: ColumnOutput}}})
+	require.NoError(t, err)
+	repeat := func(n int) []SpanRef {
+		refs := make([]SpanRef, n)
+		for i := range refs {
+			refs[i] = SpanRef{ProjectID: "p1", TraceID: "t1", SpanID: "task"}
+		}
+		return refs
+	}
+	_, err = svc.AddFromSpans(ctx, view.ID, repeat(MaxLogsPerRequest+1), "", "tester")
+	require.True(t, evals.IsInvalid(err), "one reference over the cap: %v", err)
+	result, err := svc.AddFromSpans(ctx, view.ID, repeat(MaxLogsPerRequest), "", "tester")
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.RowsAdded, "repeats at the cap are added once")
+}
+
+// failingSpans is a span reader whose store is down.
+type failingSpans struct{}
+
+func (failingSpans) FindTraceSpans(context.Context, string, []logstore.TraceSpanKey) ([]*logstore.TraceSpan, error) {
+	return nil, errors.New("connection refused")
+}
+
+// A store failure while reading spans fails the call; only a lookup that finds nothing is a skip.
+func TestServiceAddFromSpansReturnsLookupErrors(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t, nil)
+	svc.SetSpanReader(failingSpans{})
+	view, err := svc.Create(ctx, DatasetInput{Name: "down", Template: "qa"})
+	require.NoError(t, err)
+	_, err = svc.AddFromSpans(ctx, view.ID, []SpanRef{{ProjectID: "p1", TraceID: "t1", SpanID: "llm"}}, "", "tester")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "connection refused")
+}
+
+// A model call's reply tool calls fill the expected tool calls column, in the shape the tool call
+// accuracy evaluator reads; a call it cannot read as one is a skip, and NUL characters decoded from
+// the logged text are dropped, as they are from logs.
+func TestSpanCellsExpectedToolCallsAndNUL(t *testing.T) {
+	columns := []Column{{ID: "i", Type: ColumnInput}, {ID: "o", Type: ColumnOutput}, {ID: "c", Type: ColumnExpectedToolCalls}}
+	cells, skip := SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindLLM,
+		Input:  `[{"role":"user","content":"weather in Paris?\u0000"}]`,
+		Output: `[{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Paris\"}"}}]}]`,
+	}, columns)
+	require.Empty(t, skip)
+	assert.Equal(t, "weather in Paris?", cells["i"], "a NUL decoded from the logged text is dropped")
+	assert.JSONEq(t, `[{"name":"weather","arguments":{"city":"Paris"}}]`, cells["c"])
+
+	_, skip = SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindLLM,
+		Input:  `[{"role":"user","content":"hi"}]`,
+		Output: `[{"role":"assistant","tool_calls":[{"function":{"name":"weather","arguments":"[1]"}}]}]`,
+	}, columns)
+	assert.Contains(t, skip, "not a JSON object")
+	_, skip = SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindLLM,
+		Input:  `[{"role":"user","content":"hi"}]`,
+		Output: `[{"role":"assistant","tool_calls":[{"function":{"arguments":"{}"}}]}]`,
+	}, columns)
+	assert.Contains(t, skip, "has no name")
+
+	plain, skip := SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindLLM, Input: `[{"role":"user","content":"hi"}]`, Output: "hello"}, columns)
+	require.Empty(t, skip)
+	assert.NotContains(t, plain, "c", "a reply without tool calls leaves the column empty")
+}
+
+// The text of every span one AddFromSpans call reads shares the curate budget: past it the call
+// fails as invalid before anything is written.
+func TestServiceAddFromSpansBoundsText(t *testing.T) {
+	ctx := context.Background()
+	saved := maxCurateBytes
+	maxCurateBytes = 1000
+	t.Cleanup(func() { maxCurateBytes = saved })
+	spans := fakeSpans{
+		"p1/t1/a": {ProjectID: "p1", TraceID: "t1", SpanID: "a", Kind: logstore.TraceSpanKindTask, Input: strings.Repeat("q", 600), Output: "x"},
+		"p1/t1/b": {ProjectID: "p1", TraceID: "t1", SpanID: "b", Kind: logstore.TraceSpanKindTask, Input: strings.Repeat("q", 600), Output: "x"},
+	}
+	svc := newTestService(t, nil)
+	svc.SetSpanReader(spans)
+	view, err := svc.Create(ctx, DatasetInput{Name: "bounded", Template: "qa"})
+	require.NoError(t, err)
+	single, err := svc.AddFromSpans(ctx, view.ID, []SpanRef{{ProjectID: "p1", TraceID: "t1", SpanID: "a"}}, "", "tester")
+	require.NoError(t, err, "one span fits the budget")
+	require.Equal(t, 1, single.RowsAdded)
+	_, err = svc.AddFromSpans(ctx, view.ID, []SpanRef{{ProjectID: "p1", TraceID: "t1", SpanID: "a"}, {ProjectID: "p1", TraceID: "t1", SpanID: "b"}}, "", "tester")
+	require.True(t, evals.IsInvalid(err), "two spans over the budget: %v", err)
+	page, err := svc.Rows(ctx, view.ID, RowQuery{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, page.Total, "nothing is added past the budget")
+}
+
+// A model call's reply is read whether it was logged as a list of messages or as one message
+// object, and an OpenInference tool call is read through its tool_call wrapper.
+func TestSpanCellsReadOneReplyObjectAndOpenInferenceToolCalls(t *testing.T) {
+	columns := []Column{{ID: "i", Type: ColumnInput}, {ID: "o", Type: ColumnOutput}, {ID: "c", Type: ColumnExpectedToolCalls}}
+	cells, skip := SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindLLM,
+		Input:  `[{"role":"user","content":"capital of France?"}]`,
+		Output: `{"role":"assistant","content":"Paris","tool_calls":[{"function":{"name":"lookup","arguments":"{\"q\":\"France\"}"}}]}`,
+	}, columns)
+	require.Empty(t, skip)
+	assert.Equal(t, "Paris", cells["o"], "one reply object gives its text, not the whole object")
+	assert.JSONEq(t, `[{"name":"lookup","arguments":{"q":"France"}}]`, cells["c"])
+
+	cells, skip = SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindLLM,
+		Input:  `[{"role":"user","content":"weather?"}]`,
+		Output: `[{"message":{"role":"assistant","tool_calls":[{"tool_call":{"id":"call_1","function":{"name":"weather","arguments":"{\"city\":\"Paris\"}"}}}]}}]`,
+	}, columns)
+	require.Empty(t, skip)
+	assert.JSONEq(t, `[{"name":"weather","arguments":{"city":"Paris"}}]`, cells["c"])
+
+	task, skip := SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindTask, Input: "q", Output: `{"role":"assistant","content":"Paris"}`}, columns)
+	require.Empty(t, skip)
+	assert.Equal(t, `{"role":"assistant","content":"Paris"}`, task["o"], "a span that is not a model call keeps its output whole")
+}
+
+// A model call's reply read from a choices envelope whose message names no role is the assistant's
+// reply, and tool calls in its history are stored in the chat shape the runner reads, with the
+// call ID kept for the tool reply that answers it.
+func TestSpanCellsReadRoleLessRepliesAndChatShapedHistoryToolCalls(t *testing.T) {
+	columns := []Column{{ID: "i", Type: ColumnInput}, {ID: "h", Type: ColumnConversationHistory}, {ID: "o", Type: ColumnOutput}}
+	cells, skip := SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindLLM,
+		Input:  `[{"role":"user","content":"hi"}]`,
+		Output: `{"id":"chatcmpl-123","choices":[{"message":{"content":"hello"}}]}`,
+	}, columns)
+	require.Empty(t, skip)
+	assert.Equal(t, "hello", cells["o"], "a reply message without a role is the assistant's")
+
+	cells, skip = SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindLLM,
+		Input: `[{"message":{"role":"user","content":"weather?"}},` +
+			`{"message":{"role":"assistant","tool_calls":[{"tool_call":{"id":"call_1","function":{"name":"weather","arguments":{"city":"Paris"}}}},` +
+			`{"id":"call_2","type":"function","function":{"name":"time","arguments":"{}"}}]}},` +
+			`{"message":{"role":"tool","tool_call_id":"call_1","content":"sunny"}},` +
+			`{"message":{"role":"user","content":"and tomorrow?"}}]`,
+		Output: `[{"message":{"role":"assistant","content":"rain"}}]`,
+	}, columns)
+	require.Empty(t, skip)
+	assert.Equal(t, "and tomorrow?", cells["i"])
+	assert.JSONEq(t, `[{"role":"user","content":"weather?"},`+
+		`{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Paris\"}"}},`+
+		`{"id":"call_2","type":"function","function":{"name":"time","arguments":"{}"}}]},`+
+		`{"role":"tool","content":"sunny","tool_call_id":"call_1"}]`, cells["h"])
+
+	cells, skip = SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindLLM,
+		Input:  `[{"content":"no role"},{"role":"user","content":"q"}]`,
+		Output: "a",
+	}, columns)
+	require.Empty(t, skip)
+	assert.Equal(t, "q", cells["i"])
+	assert.Empty(t, cells["h"], "an input message without a role is still dropped")
+}
+
+// A model call's reply logged as text-completion choices ({"choices":[{"text":...}]}) gives the
+// choice's text as the output.
+func TestSpanCellsReadTextCompletionChoices(t *testing.T) {
+	columns := []Column{{ID: "i", Type: ColumnInput}, {ID: "o", Type: ColumnOutput}}
+	cells, skip := SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindLLM,
+		Input:  `[{"role":"user","content":"capital of France?"}]`,
+		Output: `{"choices":[{"text":"Paris"}]}`,
+	}, columns)
+	require.Empty(t, skip)
+	assert.Equal(t, "Paris", cells["o"])
+}
+
+// A span that holds only an expected output still becomes a row: the no-content skip applies only
+// when input, output and expected output are all empty.
+func TestSpanCellsKeepAnExpectedOnlySpan(t *testing.T) {
+	columns := []Column{{ID: "i", Type: ColumnInput}, {ID: "e", Type: ColumnExpectedOutput}}
+	cells, skip := SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindTask, Expected: "Paris"}, columns)
+	require.Empty(t, skip)
+	assert.Equal(t, "Paris", cells["e"])
+
+	_, skip = SpanCells(&logstore.TraceSpan{Kind: logstore.TraceSpanKindTask}, columns)
+	assert.Equal(t, skipNoSpanContent, skip)
+}
+
+// A span whose cells are all empty for the dataset's columns adds no row: an empty row is not
+// stored as one that was added.
+func TestServiceAddFromSpansSkipsASpanWithNoTextForTheColumns(t *testing.T) {
+	ctx := context.Background()
+	svc := newTestService(t, nil)
+	svc.SetSpanReader(fakeSpans{"p1/t1/img": {ProjectID: "p1", TraceID: "t1", SpanID: "img", Kind: logstore.TraceSpanKindLLM,
+		Input:  `[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]`,
+		Output: "a cat",
+	}})
+	view, err := svc.Create(ctx, DatasetInput{Name: "input-only", Columns: []ColumnSpec{{Name: "input", Type: ColumnInput}}})
+	require.NoError(t, err)
+	result, err := svc.AddFromSpans(ctx, view.ID, []SpanRef{{ProjectID: "p1", TraceID: "t1", SpanID: "img"}}, "", "tester")
+	require.NoError(t, err)
+	assert.Equal(t, 0, result.RowsAdded)
+	require.Len(t, result.Skipped, 1)
+	assert.Contains(t, result.Skipped[0].Reason, "no text")
+	page, err := svc.Rows(ctx, view.ID, RowQuery{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 0, page.Total)
+}

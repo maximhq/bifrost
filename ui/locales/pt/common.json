@@ -78,6 +78,8 @@
 		"agent": "agente",
 		"relay": "relay",
 		"relays": "relays",
+		"dataset": "conjunto de dados",
+		"datasets": "conjuntos de dados",
 		"modelRouters": "roteadores"
 	},
 	"aboutField": "Sobre {{field}}",
