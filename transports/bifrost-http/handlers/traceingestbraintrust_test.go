@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/fasthttp/router"
@@ -331,10 +332,11 @@ func TestBraintrustObjectRedirectOpensTheNamedExperiment(t *testing.T) {
 }
 
 // The span rate is charged once for a whole flush. Charged per project group, a retried flush would
-// store the first group again and be refused on the second, every time. A flush of exactly the cap,
-// split across two projects, is stored whole.
+// store the first group again and be refused on the second, every time. With a cap of three, a
+// two-span flush split across two projects leaves room for exactly one more span in the same second.
 func TestBraintrustFlushRateIsChargedOnce(t *testing.T) {
-	env := newTraceIngestTestEnvWith(t, traceingest.Config{MaxSpansPerSecond: 2})
+	clock := &fixedClock{at: time.Unix(1700000000, 0)}
+	env := newTraceIngestTestEnvWith(t, traceingest.Config{MaxSpansPerSecond: 3, Now: clock.Now})
 	ids := registerBraintrustProjects(t, env, "alpha", "beta")
 	body := `{"rows":[
 		{"id":"r1","span_id":"s1","root_span_id":"t1","project_id":"` + ids[0] + `","metrics":{"start":1700000000,"end":1700000001}},
@@ -343,6 +345,13 @@ func TestBraintrustFlushRateIsChargedOnce(t *testing.T) {
 	resp := env.do(fasthttp.MethodPost, "/tracing/braintrust/logs3", braintrustAuth(), []byte(body))
 	require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
 	assert.Equal(t, []any{"r1", "r2"}, decodeJSON(t, resp)["row_ids"], "both rows are stored")
+	one := func(id string) []byte {
+		return []byte(`{"rows":[{"id":"` + id + `","span_id":"` + id + `","root_span_id":"t3","project_id":"` + ids[0] + `","metrics":{"start":1700000000,"end":1700000001}}],"api_version":2}`)
+	}
+	resp = env.do(fasthttp.MethodPost, "/tracing/braintrust/logs3", braintrustAuth(), one("r3"))
+	assert.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), "the flush was charged two spans, not more: "+string(resp.Response.Body()))
+	resp = env.do(fasthttp.MethodPost, "/tracing/braintrust/logs3", braintrustAuth(), one("r4"))
+	assert.Equal(t, fasthttp.StatusTooManyRequests, resp.Response.StatusCode(), "the flush was charged two spans, not fewer: "+string(resp.Response.Body()))
 }
 
 // Two comment rows with the same text on one span are two comments. A resent row stays one.
@@ -426,18 +435,16 @@ func TestBraintrustAttachmentKeysDoNotCollide(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodPut, slashed, nil, []byte("slash")).Response.StatusCode())
 }
 
-// A key of another project asking for the same attachment key gets its own upload and cannot take
+// A credential of another project asking for the same attachment key gets its own upload and cannot take
 // over the first project's pending one.
 func TestBraintrustAttachmentsAreScopedToTheirProject(t *testing.T) {
 	ctx := context.Background()
 	env := newTraceIngestTestEnv(t)
 	env.config.projects["p2"] = &tables.TableTraceProject{ID: "p2", Name: "other"}
-	other := &tables.TableTracingKey{ID: "k2", Name: "other", ProjectIDs: []string{"p2"}, DefaultProjectID: "p2", LogContent: true, Enabled: true}
-	other.SetValue("bf-tr-other")
-	env.config.keys[other.KeyHash] = other
 
 	mine := braintrustRequestAttachment(t, env, braintrustAuth(), "shared-key")
-	theirs := braintrustRequestAttachment(t, env, map[string]string{"Authorization": "Bearer bf-tr-other"}, "shared-key")
+	env.handler.SetAuthenticator(scopedTraceAuthenticator{projectIDs: []string{"p2"}})
+	theirs := braintrustRequestAttachment(t, env, braintrustAuth(), "shared-key")
 	assert.NotEqual(t, strings.Split(mine, "?")[0], strings.Split(theirs, "?")[0])
 	require.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodPut, mine, nil, []byte("mine")).Response.StatusCode(), "the first project's URL still works")
 	require.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodPut, theirs, nil, []byte("theirs")).Response.StatusCode())
@@ -829,11 +836,7 @@ func TestBraintrustDeletedProjectIDIsNotResolvedByName(t *testing.T) {
 	// A project named like the id a stale SDK still sends.
 	env.config.mu.Lock()
 	env.config.projects["namesake"] = &tables.TableTraceProject{ID: "namesake", Name: "deleted-id"}
-	for _, key := range env.config.keys {
-		key.ProjectIDs = append(key.ProjectIDs, "namesake")
-	}
 	env.config.mu.Unlock()
-	env.service.InvalidateKeys()
 	row := `{"rows":[{"id":"r1","span_id":"s1","root_span_id":"t1","project_id":"deleted-id","metrics":{"start":1700000000,"end":1700000001}}],"api_version":2}`
 	resp := env.do(fasthttp.MethodPost, "/tracing/braintrust/logs3", auth, []byte(row))
 	require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
@@ -909,15 +912,10 @@ func TestBraintrustOTLPExperimentExportNeverMatchesAProjectByName(t *testing.T) 
 			delete(env.config.projects, projectID)
 			env.config.projects["namesake"] = &tables.TableTraceProject{ID: "namesake", Name: projectID}
 			env.config.mu.Unlock()
-			env.service.InvalidateKeys()
+			env.service.InvalidateProjects()
 		})
 	}
-	env.config.mu.Lock()
-	for _, key := range env.config.keys {
-		key.ProjectIDs = append(key.ProjectIDs, "namesake")
-	}
-	env.config.mu.Unlock()
-	env.service.InvalidateKeys() // the next lookup reads the config store, which fires the hook
+	env.service.InvalidateProjects() // the next lookup reads the config store, which fires the hook
 	headers := map[string]string{"Content-Type": "application/x-protobuf", "x-bt-parent": "experiment_id:" + experiment}
 	for name, value := range braintrustAuth() {
 		headers[name] = value
@@ -1084,26 +1082,18 @@ func TestBraintrustExperimentRegistrationFindsTheRunAnEnsureNewIssued(t *testing
 	assert.Equal(t, "p1", project)
 }
 
-// A logs3 row naming a project the key may not use is skipped like any row that cannot be stored:
-// the other rows of the flush are kept, so the SDK does not resend them forever. A row that names
-// no project, from a key with no project to file it under, still refuses the flush.
+// A logs3 row naming a project the principal may not use is skipped like any row that cannot be
+// stored: the other rows of the flush are kept, so the SDK does not resend them forever.
 func TestBraintrustLogs3SkipsARowForAForbiddenProject(t *testing.T) {
 	ctx := context.Background()
 	env := newTraceIngestTestEnv(t)
 	env.config.projects["p2"] = &tables.TableTraceProject{ID: "p2", Name: "theirs"}
-	scoped := &tables.TableTracingKey{ID: "k-scoped", Name: "scoped", ProjectIDs: []string{"p1"}, DefaultProjectID: "p1", LogContent: true, Enabled: true}
-	scoped.SetValue("bf-tr-scoped")
-	env.config.keys[scoped.KeyHash] = scoped
-	auth := map[string]string{"Authorization": "Bearer bf-tr-scoped"}
+	env.handler.SetAuthenticator(scopedTraceAuthenticator{projectIDs: []string{"p1"}})
 	row := func(id, project string) string {
-		named := ""
-		if project != "" {
-			named = `"project_id":"` + project + `",`
-		}
-		return `{"id":"` + id + `",` + named + `"span_id":"s-` + id + `","root_span_id":"t-` + id + `","span_attributes":{"name":"step","type":"task"},"metrics":{"start":1700000000,"end":1700000001}}`
+		return `{"id":"` + id + `","project_id":"` + project + `","span_id":"s-` + id + `","root_span_id":"t-` + id + `","span_attributes":{"name":"step","type":"task"},"metrics":{"start":1700000000,"end":1700000001}}`
 	}
 	flush := `{"rows":[` + row("a", "p1") + `,` + row("forbidden", "p2") + `,` + row("missing", "not-a-project") + `,` + row("b", "p1") + `],"api_version":2}`
-	resp := env.do(fasthttp.MethodPost, "/tracing/braintrust/logs3", auth, []byte(flush))
+	resp := env.do(fasthttp.MethodPost, "/tracing/braintrust/logs3", braintrustAuth(), []byte(flush))
 	require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
 	assert.Equal(t, []any{"a", "b"}, decodeJSON(t, resp)["row_ids"])
 	for _, trace := range []string{"t-a", "t-b"} {
@@ -1113,13 +1103,7 @@ func TestBraintrustLogs3SkipsARowForAForbiddenProject(t *testing.T) {
 	}
 	spans, err := env.store.ListTraceSpans(ctx, "p2", "t-forbidden")
 	require.NoError(t, err)
-	assert.Empty(t, spans, "nothing lands in the project the key may not use")
-
-	unplaced := &tables.TableTracingKey{ID: "k-unplaced", Name: "unplaced", ProjectIDs: []string{"p1", "p2"}, LogContent: true, Enabled: true}
-	unplaced.SetValue("bf-tr-unplaced")
-	env.config.keys[unplaced.KeyHash] = unplaced
-	resp = env.do(fasthttp.MethodPost, "/tracing/braintrust/logs3", map[string]string{"Authorization": "Bearer bf-tr-unplaced"}, []byte(`{"rows":[`+row("nowhere", "")+`],"api_version":2}`))
-	assert.Equal(t, fasthttp.StatusForbidden, resp.Response.StatusCode(), string(resp.Response.Body()))
+	assert.Empty(t, spans, "nothing lands in the project the principal may not use")
 }
 
 // otlpTestSpanExport is an OTLP export holding the given spans, one resource each.
@@ -1169,6 +1153,8 @@ func TestBraintrustOTLPAttachesAChildExportedBeforeItsRoot(t *testing.T) {
 // A key reads the summary only of an experiment in a project it may use.
 func TestBraintrustSummaryChecksTheProject(t *testing.T) {
 	env := newTraceIngestTestEnv(t)
+	// The dashboard credential may use every project; an enterprise scoped key may not.
+	env.handler.SetAuthenticator(scopedTraceAuthenticator{projectIDs: []string{"p1"}})
 	foreign := traceingest.BraintrustObjectID("exp", "p2", "theirs")
 	resp := env.do(fasthttp.MethodGet, "/tracing/braintrust/v1/experiment/"+foreign+"/summarize", braintrustAuth(), nil)
 	assert.Equal(t, fasthttp.StatusForbidden, resp.Response.StatusCode(), string(resp.Response.Body()))
@@ -1258,4 +1244,26 @@ func TestBraintrustExperimentRegistrationRacingProjectDelete(t *testing.T) {
 	experiments, err := env.store.ListTraceExperiments(context.Background(), []string{"p1"}, 10, 0)
 	require.NoError(t, err)
 	assert.Empty(t, experiments, "no experiment is left for the deleted project")
+}
+
+// scopedTraceAuthenticator stands in for enterprise scoped API keys: every request acts as a
+// principal limited to projectIDs.
+type scopedTraceAuthenticator struct{ projectIDs []string }
+
+func (a scopedTraceAuthenticator) AuthenticateTraceIngest(*fasthttp.RequestCtx) (*traceingest.Principal, error) {
+	return &traceingest.Principal{ProjectIDs: a.projectIDs, LogContent: true}, nil
+}
+
+// A scoped principal cannot store dataset records, so a flush that carries them is refused rather
+// than acknowledged for rows that were dropped. A flush of spans only is stored as before.
+func TestBraintrustDatasetRowsNeedAPrincipalThatMayStoreThem(t *testing.T) {
+	env := newTraceIngestTestEnv(t)
+	env.handler.SetAuthenticator(scopedTraceAuthenticator{projectIDs: []string{"p1"}})
+	withDataset := `{"rows":[{"id":"rec-1","dataset_id":"ds-1","input":"q","expected":"a"}],"api_version":2}`
+	resp := env.do(fasthttp.MethodPost, "/tracing/braintrust/logs3", braintrustAuth(), []byte(withDataset))
+	assert.Equal(t, fasthttp.StatusForbidden, resp.Response.StatusCode(), string(resp.Response.Body()))
+	assert.NotContains(t, string(resp.Response.Body()), "rec-1", "a refused row is never acknowledged")
+	spans := `{"rows":[{"id":"row-1","project_id":"p1","span_id":"s1","root_span_id":"s1","span_attributes":{"name":"task","type":"task"},"metrics":{"start":1700000000,"end":1700000001}}],"api_version":2}`
+	resp = env.do(fasthttp.MethodPost, "/tracing/braintrust/logs3", braintrustAuth(), []byte(spans))
+	assert.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
 }

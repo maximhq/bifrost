@@ -21,12 +21,12 @@ import (
 )
 
 var (
-	// ErrUnauthorized is returned when a request carries no tracing key or an unknown one.
-	ErrUnauthorized = errors.New("tracing key is missing or not valid")
-	// ErrForbidden is returned when a key names a project it is not bound to.
-	ErrForbidden = errors.New("tracing key cannot write to this project")
-	// ErrRateLimited is returned when a key sends spans faster than its cap.
-	ErrRateLimited = errors.New("tracing key is over its span rate limit")
+	// ErrUnauthorized is returned when dashboard auth is on and a request carries no valid credential.
+	ErrUnauthorized = errors.New("dashboard credentials are missing or not valid")
+	// ErrForbidden is returned when a scoped credential names a project it may not write to.
+	ErrForbidden = errors.New("this credential cannot write to this project")
+	// ErrRateLimited is returned when spans arrive faster than the configured cap.
+	ErrRateLimited = errors.New("trace ingest is over its span rate limit")
 	// ErrBatchOverRateLimit is returned when one request holds more spans than the per-second cap
 	// allows at all. Retrying it cannot succeed: the SDK must send smaller batches.
 	ErrBatchOverRateLimit = errors.New("request holds more spans than the per-second span cap")
@@ -47,10 +47,6 @@ type ConfigStore interface {
 	GetTraceProject(ctx context.Context, id string) (*tables.TableTraceProject, error)
 	GetTraceProjectByName(ctx context.Context, name string) (*tables.TableTraceProject, error)
 	CreateTraceProject(ctx context.Context, project *tables.TableTraceProject) error
-	GetTracingKey(ctx context.Context, id string) (*tables.TableTracingKey, error)
-	GetTracingKeyByHash(ctx context.Context, hash string) (*tables.TableTracingKey, error)
-	TouchTracingKey(ctx context.Context, id string, at time.Time) error
-	GrantTracingKeyProject(ctx context.Context, keyID, projectID string) error
 }
 
 // Config tunes the ingest path. The zero value is usable.
@@ -63,13 +59,14 @@ type Config struct {
 	RollupInterval time.Duration
 	// PartRetention is how long a received part is kept for refolds. A span outlives its parts.
 	PartRetention time.Duration
-	// MaxSpansPerSecond caps each key. Zero means no cap.
+	// MaxSpansPerSecond caps ingest across all callers. Zero means no cap.
 	MaxSpansPerSecond int
 	// Live is the live store the service keeps its caches in and reads the client settings from on
 	// each use: the log retention default, for projects that set none (zero keeps forever), and the
 	// global content switch, which stores no span content when on. Without one the service keeps its
 	// caches in a store of its own and reads no settings.
-	Live *livestore.Store
+	Live               *livestore.Store
+	DefaultProjectName string // the project a request that names none goes to, created on first use
 	// Pricer estimates the cost of spans whose SDK sent none. Nil leaves them unpriced.
 	Pricer Pricer
 	// Now is the clock the per-key rate windows count by. Nil means time.Now.
@@ -89,21 +86,30 @@ func (c Config) withDefaults() Config {
 	if c.PartRetention <= 0 {
 		c.PartRetention = 7 * 24 * time.Hour
 	}
+	if c.DefaultProjectName == "" {
+		c.DefaultProjectName = DefaultProjectName
+	}
 	return c
 }
 
-// Principal is who an ingest request acts as: a tracing key, or in enterprise a scoped API key.
+// DefaultProjectName is the project traces go to when the SDK names none.
+const DefaultProjectName = "default"
+
+// Principal is who an ingest request acts as. SDKs authenticate with the dashboard's own
+// credentials, which act as the admin: every project, created on first use. Enterprise can narrow a
+// principal to some projects, for a scoped API key: ProjectIDs lists them, and is ignored when
+// AllProjects is set.
 type Principal struct {
-	KeyID             string
 	ProjectIDs        []string
-	DefaultProjectID  string
-	VirtualKeyIDs     []string
 	LogContent        bool
 	CanCreateProjects bool
-	CanReadPrompts    bool
-	CanUseDatasets    bool
-	// AllProjects lets the principal write to any project. Tracing keys never have it.
-	AllProjects bool
+	AllProjects       bool
+}
+
+// AdminPrincipal is the principal of a request that passed dashboard auth, or of any request when
+// dashboard auth is off.
+func AdminPrincipal() *Principal {
+	return &Principal{LogContent: true, CanCreateProjects: true, AllProjects: true}
 }
 
 // Allows reports whether the principal may read and write the project.
@@ -150,13 +156,11 @@ type Service struct {
 
 	live     *livestore.Store
 	ownsLive bool
-	keys     *livestore.Cache[*Principal]                // by key hash; nil caches a key that does not exist
 	projects *livestore.Cache[*tables.TableTraceProject] // by project id or name
 	masks    *livestore.Table[string, cachedMask]        // by project id
-	rates    *livestore.Table[string, *rateWindow]       // by key id; a window lives two seconds
-	touched  *livestore.Table[string, time.Time]         // by key id; present while the key was used within keyTouchEvery
-	rateMu   sync.Mutex                                  // orders the count of one rate window
-	// now is the clock the rate windows count by; tests replace it to hold a window still.
+	rate     rateWindow                                  // the current second's count of spans
+	rateMu   sync.Mutex                                  // orders the count of the rate window
+	// now is the clock the rate window counts by; tests replace it to hold a window still.
 	now func() time.Time
 
 	// spanWriteMu serializes the fold commit with enrichment writes. See write and updateEnrichment.
@@ -193,8 +197,7 @@ type rateWindow struct {
 
 type commitRequest struct {
 	parts   []*logstore.TraceSpanPart
-	spans   []*SpanPart // same order as parts
-	keyID   string
+	spans   []*SpanPart               // same order as parts
 	project *tables.TableTraceProject // the project the request was resolved against
 	hidden  bool
 	// spanExpiry is the expiry read at admission, the one that caps the request's parts, so a new
@@ -206,10 +209,7 @@ type commitRequest struct {
 }
 
 const (
-	keyCacheTTL     = 30 * time.Second
-	missCacheTTL    = 5 * time.Second
 	projectCacheTTL = 30 * time.Second
-	keyTouchEvery   = time.Minute
 	// projectReadAttempts and projectReadWait bound how long a new project's read-back is retried.
 	projectReadAttempts = 3
 	projectReadWait     = 25 * time.Millisecond
@@ -247,18 +247,10 @@ func (s *Service) initLive() {
 	}
 	ctx := context.Background()
 	var err error
-	s.keys, err = s.live.NewCache[*Principal](ctx, "traceingest_keys",
-		livestore.WithCacheTTL(func(*Principal) time.Duration { return keyCacheTTL }),
-		livestore.WithCacheNegativeTTL(func(p *Principal) bool { return p == nil }, missCacheTTL))
-	s.must(err)
 	s.projects, err = s.live.NewCache[*tables.TableTraceProject](ctx, "traceingest_projects",
 		livestore.WithCacheTTL(func(*tables.TableTraceProject) time.Duration { return projectCacheTTL }))
 	s.must(err)
 	s.masks, err = s.live.NewTable[string, cachedMask](ctx, "traceingest_masks")
-	s.must(err)
-	s.rates, err = s.live.NewTable[string, *rateWindow](ctx, "traceingest_rates", livestore.WithTTL(2*time.Second))
-	s.must(err)
-	s.touched, err = s.live.NewTable[string, time.Time](ctx, "traceingest_touched", livestore.WithTTL(keyTouchEvery))
 	s.must(err)
 	s.retries, err = s.live.NewTable[logstore.TraceKey, matchRetry](ctx, "traceingest_retries")
 	s.must(err)
@@ -364,70 +356,15 @@ func (s *Service) send(ctx context.Context, request *commitRequest) error {
 	}
 }
 
-// Authenticate resolves a tracing key value to its principal.
-func (s *Service) Authenticate(ctx context.Context, value string) (*Principal, error) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return nil, ErrUnauthorized
-	}
-	hash := tables.HashTracingKey(value)
-	if cached, ok := s.keys.Get(hash); ok {
-		if cached == nil {
-			return nil, ErrUnauthorized
-		}
-		s.touch(cached.KeyID, time.Now())
-		return cached, nil
-	}
-	principal, err := s.keys.Fill(ctx, hash, func() (*Principal, string, error) {
-		key, err := s.config.GetTracingKeyByHash(ctx, hash)
-		if err != nil && !errors.Is(err, configstore.ErrNotFound) {
-			return nil, "", fmt.Errorf("failed to look up tracing key: %w", err)
-		}
-		if err != nil || !key.Enabled {
-			return nil, "", nil
-		}
-		return principalFromKey(key), "", nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if principal == nil {
-		return nil, ErrUnauthorized
-	}
-	s.touch(principal.KeyID, time.Now())
-	return principal, nil
-}
-
-func principalFromKey(key *tables.TableTracingKey) *Principal {
-	return &Principal{
-		KeyID: key.ID, ProjectIDs: key.ProjectIDs, DefaultProjectID: key.DefaultProjectID, VirtualKeyIDs: key.VirtualKeyIDs,
-		LogContent: key.LogContent, CanCreateProjects: key.CanCreateProjects, CanReadPrompts: key.CanReadPrompts, CanUseDatasets: key.CanUseDatasets,
-	}
-}
-
-// InvalidateKeys drops every cached key, so a key edited or deleted in the dashboard takes effect now.
-func (s *Service) InvalidateKeys() {
-	s.keys.Flush()
+// InvalidateProjects drops every cached project and mask, so an edit in the dashboard takes effect now.
+func (s *Service) InvalidateProjects() {
 	s.projects.Flush()
-}
-
-// touch records key use, at most once a minute per key, off the request path.
-func (s *Service) touch(keyID string, now time.Time) {
-	if !s.touched.PutIfAbsent(keyID, now, keyTouchEvery) {
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := s.config.TouchTracingKey(ctx, keyID, now.UTC()); err != nil && s.logger != nil {
-			s.logger.Debug("traceingest: failed to record tracing key use: %v", err)
-		}
-	}()
+	s.masks.Flush()
 }
 
 // ResolveProject finds the project a request names, by id or by name. An empty ref means the
-// principal's default project. A name that does not exist is created when the principal may create
-// projects, which is how the Braintrust and Langfuse SDKs register a project on first use.
+// default project. A name that does not exist is created when the principal may create projects,
+// which is how SDKs register a project on first use.
 func (s *Service) ResolveProject(ctx context.Context, principal *Principal, ref string) (*tables.TableTraceProject, error) {
 	return s.resolveProject(ctx, principal, ref, true)
 }
@@ -455,14 +392,11 @@ func (s *Service) FindProject(ctx context.Context, principal *Principal, ref str
 
 func (s *Service) resolveProject(ctx context.Context, principal *Principal, ref string, create bool) (*tables.TableTraceProject, error) {
 	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		ref = principal.DefaultProjectID
-	}
-	if ref == "" && len(principal.ProjectIDs) == 1 {
+	if ref == "" && !principal.AllProjects && len(principal.ProjectIDs) == 1 {
 		ref = principal.ProjectIDs[0]
 	}
 	if ref == "" {
-		return nil, fmt.Errorf("%w: the request names no project and the key has no default", ErrForbidden)
+		ref = s.cfg.DefaultProjectName
 	}
 	project, ok := s.projects.Get(ref)
 	if !ok {
@@ -507,10 +441,11 @@ func (s *Service) cachedProject(ctx context.Context, id string) (*tables.TableTr
 	})
 }
 
-// createProject makes the project a key named and binds the key to it.
+// createProject makes the project a request named.
 func (s *Service) createProject(ctx context.Context, principal *Principal, name string) (*tables.TableTraceProject, error) {
-	if !principal.CanCreateProjects {
-		return nil, fmt.Errorf("%w: project %q does not exist and the key may not create projects", ErrForbidden, name)
+	// A principal scoped to some projects could never use one it creates, so it creates none.
+	if !principal.CanCreateProjects || !principal.AllProjects {
+		return nil, fmt.Errorf("%w: project %q does not exist", ErrForbidden, name)
 	}
 	project := &tables.TableTraceProject{Name: name}
 	if err := s.config.CreateTraceProject(ctx, project); err != nil {
@@ -530,13 +465,8 @@ func (s *Service) createProject(ctx context.Context, principal *Principal, name 
 	if err != nil {
 		return nil, err
 	}
-	if !principal.AllProjects && !principal.allows(project.ID) {
-		if err := s.config.GrantTracingKeyProject(ctx, principal.KeyID, project.ID); err != nil {
-			return nil, fmt.Errorf("failed to bind tracing key to its new project: %w", err)
-		}
-		// The cached principal is shared by every request of this key, so it is replaced, not edited.
-		s.keys.Flush()
-		principal.ProjectIDs = append(append([]string{}, principal.ProjectIDs...), project.ID)
+	if !principal.allows(project.ID) {
+		return nil, ErrForbidden
 	}
 	return project, nil
 }
@@ -573,10 +503,10 @@ func (s *Service) readBackProject(ctx context.Context, id string) (*tables.Table
 	return nil, fmt.Errorf("%w: %w", ErrProjectNotLoaded, lastErr)
 }
 
-// allowRate counts spans against the key's per-second cap. A batch larger than the cap is refused
+// allowRate counts spans against the per-second cap. A batch larger than the cap is refused
 // outright, even in an empty window, since no wait would let it through.
-func (s *Service) allowRate(keyID string, spans int) error {
-	if s.cfg.MaxSpansPerSecond <= 0 || keyID == "" {
+func (s *Service) allowRate(spans int) error {
+	if s.cfg.MaxSpansPerSecond <= 0 {
 		return nil
 	}
 	if spans > s.cfg.MaxSpansPerSecond {
@@ -585,18 +515,15 @@ func (s *Service) allowRate(keyID string, spans int) error {
 	s.rateMu.Lock()
 	defer s.rateMu.Unlock()
 	// The clock is read under the lock: a request that waited for it counts in the second it runs
-	// in, so it cannot put an older window over a newer one. A stored window is shared and
-	// read-only, so the count is a new value.
+	// in, so it cannot reset a newer window to an older second.
 	second := s.now().Unix()
-	window, _ := s.rates.Get(keyID)
-	count := 0
-	if window != nil && window.second == second {
-		count = window.count
+	if s.rate.second != second {
+		s.rate = rateWindow{second: second}
 	}
-	if count+spans > s.cfg.MaxSpansPerSecond {
+	if s.rate.count+spans > s.cfg.MaxSpansPerSecond {
 		return ErrRateLimited
 	}
-	s.rates.Put(keyID, &rateWindow{second: second, count: count + spans})
+	s.rate.count += spans
 	return nil
 }
 
@@ -658,14 +585,14 @@ func (s *Service) Ingest(ctx context.Context, principal *Principal, project *tab
 	if !principal.allows(project.ID) {
 		return ErrForbidden
 	}
-	// A span that can never be stored is refused before it counts against the key's cap, so a
+	// A span that can never be stored is refused before it counts against the span cap, so a
 	// retry of the same request does not spend admission again.
 	for _, span := range spans {
 		if err := span.Validate(); err != nil {
 			return err
 		}
 	}
-	if err := s.allowRate(principal.KeyID, len(spans)); err != nil {
+	if err := s.allowRate(len(spans)); err != nil {
 		return err
 	}
 	return s.ingest(ctx, principal, project, source, spans)
@@ -678,7 +605,7 @@ func (s *Service) Admit(principal *Principal, spans int) error {
 	if spans <= 0 {
 		return nil
 	}
-	return s.allowRate(principal.KeyID, spans)
+	return s.allowRate(spans)
 }
 
 // IngestAdmitted is Ingest for spans already charged with Admit.
@@ -704,7 +631,7 @@ func (s *Service) ingest(ctx context.Context, principal *Principal, project *tab
 	if spanExpiry != nil && spanExpiry.Before(partExpiry) {
 		partExpiry = *spanExpiry
 	}
-	request := &commitRequest{keyID: principal.KeyID, project: project, hidden: hidden, spanExpiry: spanExpiry, result: make(chan error, 1)}
+	request := &commitRequest{project: project, hidden: hidden, spanExpiry: spanExpiry, result: make(chan error, 1)}
 	// Parts of one span in one request are a microsecond apart, in request order: the fold orders
 	// a span's parts by receive time, and the request's own order is the order the SDK meant.
 	perSpan := make(map[spanRef]int, len(spans))
@@ -1107,9 +1034,7 @@ func (s *Service) foldTrace(ctx context.Context, key logstore.TraceKey, spanIDs 
 		}
 		part := Fold(stored, inputs)
 		span := part.Span(key.ProjectID, source[ref], stored)
-		request := meta[ref]
 		if stored == nil {
-			span.TracingKeyID = request.keyID
 			span.ExpiresAt = expiry[ref]
 		} else if stored.Source != "" {
 			span.Source = stored.Source

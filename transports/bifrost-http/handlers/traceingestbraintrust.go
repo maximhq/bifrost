@@ -66,7 +66,7 @@ func init() {
 }
 
 func (h *TraceIngestHandler) braintrustPrincipal(ctx *fasthttp.RequestCtx) (*traceingest.Principal, bool) {
-	return h.authenticate(ctx, bearerCredential(string(ctx.Request.Header.Peek("Authorization"))))
+	return h.authenticate(ctx)
 }
 
 // braintrustLogin answers the SDK's login. org_info.api_url is where the SDK sends everything
@@ -676,7 +676,7 @@ func (h *TraceIngestHandler) braintrustAttachmentStatus(ctx *fasthttp.RequestCtx
 // is answered as an OTLP Status message in the request's encoding.
 func (h *TraceIngestHandler) braintrustOTLP(ctx *fasthttp.RequestCtx) {
 	isJSON := strings.HasPrefix(strings.ToLower(string(ctx.Request.Header.ContentType())), "application/json")
-	principal, err := h.authenticatePrincipal(ctx, bearerCredential(string(ctx.Request.Header.Peek("Authorization"))))
+	principal, err := h.authenticatePrincipal(ctx)
 	if err != nil {
 		h.failOTLP(ctx, isJSON, err)
 		return

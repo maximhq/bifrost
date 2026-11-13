@@ -2877,9 +2877,24 @@ func TestClickHouseTraceStore(t *testing.T) {
 	assert.Equal(t, "traces/u1", upload.ObjectKey)
 
 	// The dashboard's read queries run on ClickHouse SQL too.
-	listed, err := store.SearchTraces(ctx, TraceFilters{ProjectIDs: []string{"p1"}, Search: "AGENT", Tags: []string{"prod"}}, PaginationOptions{})
+	listed, err := store.SearchTraces(ctx, TraceFilters{ProjectIDs: []string{"p1"}, Search: "AGENT", Tags: []string{"prod"}, Models: []string{""}, Kinds: []string{TraceSpanKindLLM}}, PaginationOptions{})
 	require.NoError(t, err)
 	require.Len(t, listed.Traces, 1)
+	// The one trace matches each span filter alone and misses a value none of its spans hold, so a
+	// store that ignored Models or Kinds would fail one of these.
+	for name, tc := range map[string]struct {
+		filters TraceFilters
+		want    int
+	}{
+		"kind it has":     {TraceFilters{Kinds: []string{TraceSpanKindLLM}}, 1},
+		"kind it lacks":   {TraceFilters{Kinds: []string{TraceSpanKindRetriever}}, 0},
+		"model it lacks":  {TraceFilters{Models: []string{"no-such-model"}}, 0},
+		"kind and a miss": {TraceFilters{Kinds: []string{TraceSpanKindLLM}, Models: []string{"no-such-model"}}, 0},
+	} {
+		filtered, err := store.SearchTraces(ctx, tc.filters, PaginationOptions{})
+		require.NoError(t, err, name)
+		assert.Len(t, filtered.Traces, tc.want, name)
+	}
 	spanPage, err := store.SearchTraceSpans(ctx, TraceFilters{Kinds: []string{TraceSpanKindLLM}}, PaginationOptions{SortBy: "tokens"})
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), spanPage.Pagination.TotalCount, "the llm span and the estimated span")

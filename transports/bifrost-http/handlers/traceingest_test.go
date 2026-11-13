@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,8 +12,10 @@ import (
 	"time"
 
 	"github.com/fasthttp/router"
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/traceingest"
@@ -26,7 +29,6 @@ import (
 type traceTestConfig struct {
 	mu        sync.Mutex
 	projects  map[string]*tables.TableTraceProject
-	keys      map[string]*tables.TableTracingKey
 	lookupErr map[string]error // project names whose lookup fails, as a database error would
 	// afterGetProject, when set, runs after each lookup of a project by id, outside the lock, so a
 	// test can change the store between two lookups of one request.
@@ -71,51 +73,34 @@ func (f *traceTestConfig) CreateTraceProject(_ context.Context, project *tables.
 	return nil
 }
 
-func (f *traceTestConfig) GetTracingKey(_ context.Context, id string) (*tables.TableTracingKey, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, key := range f.keys {
-		if key.ID == id {
-			return key, nil
-		}
+// Dashboard credentials every handler test authenticates with.
+const (
+	traceTestUser     = "admin"
+	traceTestPassword = "secret"
+	// traceTestKey is base64("admin:secret"): the dashboard credentials in the form an SDK's API key field takes.
+	traceTestKey = "YWRtaW46c2VjcmV0"
+)
+
+// fakeDashboardAuth is a dashboard with auth on and one admin account. password replaces
+// traceTestPassword when set.
+type fakeDashboardAuth struct {
+	active        bool
+	password      string
+	sessionChecks int // how many times a session token was looked up
+}
+
+func (f *fakeDashboardAuth) IsDashboardAuthActive() bool { return f.active }
+func (f *fakeDashboardAuth) VerifyAdminCredentials(username, password string) bool {
+	want := traceTestPassword
+	if f.password != "" {
+		want = f.password
 	}
-	return nil, configstore.ErrNotFound
+	return username == traceTestUser && password == want
 }
-
-func (f *traceTestConfig) GetTracingKeyByHash(_ context.Context, hash string) (*tables.TableTracingKey, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if key, ok := f.keys[hash]; ok {
-		return key, nil
-	}
-	return nil, configstore.ErrNotFound
+func (f *fakeDashboardAuth) VerifySessionToken(token string) bool {
+	f.sessionChecks++
+	return token == "session-token"
 }
-
-func (f *traceTestConfig) UpdateTracingKey(_ context.Context, key *tables.TableTracingKey) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.keys[key.KeyHash] = key
-	return nil
-}
-
-func (f *traceTestConfig) TouchTracingKey(context.Context, string, time.Time) error { return nil }
-
-func (f *traceTestConfig) GrantTracingKeyProject(_ context.Context, keyID, projectID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, key := range f.keys {
-		if key.ID == keyID {
-			if !key.AllowsProject(projectID) {
-				key.ProjectIDs = append(key.ProjectIDs, projectID)
-			}
-			return nil
-		}
-	}
-	return configstore.ErrNotFound
-}
-
-// traceTestKey is the tracing key every handler test authenticates with.
-const traceTestKey = "bf-tr-handler-test"
 
 type traceIngestTestEnv struct {
 	handler *TraceIngestHandler
@@ -126,7 +111,7 @@ type traceIngestTestEnv struct {
 }
 
 // newTraceIngestTestEnv builds the ingest handler over a real SQLite trace store, with one project
-// "agent" (id p1) and one key bound to it that may also create projects.
+// "agent" (id p1) as the default, and dashboard auth on.
 func newTraceIngestTestEnv(t testing.TB) *traceIngestTestEnv {
 	t.Helper()
 	return newTraceIngestTestEnvWith(t, traceingest.Config{})
@@ -146,10 +131,10 @@ func newTraceIngestTestEnvOver(t testing.TB, cfg traceingest.Config, wrap func(l
 	ctx := context.Background()
 	store, err := logstore.NewLogStore(ctx, &logstore.Config{Type: logstore.LogStoreTypeSQLite, Config: &logstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "logs.db")}}, logger)
 	require.NoError(t, err)
-	config := &traceTestConfig{projects: map[string]*tables.TableTraceProject{"p1": {ID: "p1", Name: "agent"}}, keys: map[string]*tables.TableTracingKey{}}
-	key := &tables.TableTracingKey{ID: "k1", Name: "test", ProjectIDs: []string{"p1"}, DefaultProjectID: "p1", LogContent: true, CanCreateProjects: true, Enabled: true}
-	key.SetValue(traceTestKey)
-	config.keys[key.KeyHash] = key
+	config := &traceTestConfig{projects: map[string]*tables.TableTraceProject{"p1": {ID: "p1", Name: "agent"}}}
+	if cfg.DefaultProjectName == "" {
+		cfg.DefaultProjectName = "agent"
+	}
 	serviceStore := logstore.LogStore(store)
 	if wrap != nil {
 		serviceStore = wrap(store)
@@ -161,6 +146,7 @@ func newTraceIngestTestEnvOver(t testing.TB, cfg traceingest.Config, wrap func(l
 	})
 	handler, err := NewTraceIngestHandler(service, nil, logger)
 	require.NoError(t, err)
+	handler.SetCredentials(&fakeDashboardAuth{active: true})
 	rt := router.New()
 	handler.RegisterRoutes(rt)
 	return &traceIngestTestEnv{handler: handler, router: rt, store: store, service: service, config: config}
@@ -209,14 +195,78 @@ func TestTraceUploadURLWorksOnceWithinItsWindow(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusNotFound, late.Response.StatusCode(), "the upload window has closed")
 }
 
-// TestBearerCredentialReadsEveryAuthForm pins the credential forms SDKs send.
-func TestBearerCredentialReadsEveryAuthForm(t *testing.T) {
-	assert.Equal(t, "bf-tr-1", bearerCredential("Bearer bf-tr-1"))
-	assert.Equal(t, "bf-tr-1", bearerCredential("bearer  bf-tr-1"))
-	assert.Equal(t, "bf-tr-1", bearerCredential("bf-tr-1"), "Arize sends the bare key")
-	assert.Equal(t, "bf-tr-1", bearerCredential("Basic cGstbGYtYW55OmJmLXRyLTE="), "Langfuse sends public:secret, the secret is the key")
-	assert.Empty(t, bearerCredential("Basic not-base64!"))
-	assert.Empty(t, bearerCredential(""))
+// TestIngestAcceptsTheDashboardCredentialsInEveryForm pins ingest auth: SDKs send the dashboard's
+// own credentials in whichever form their API key field takes, and with dashboard auth off nothing
+// is needed.
+func TestIngestAcceptsTheDashboardCredentialsInEveryForm(t *testing.T) {
+	env := newTraceIngestTestEnv(t)
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:secret"))
+	for name, credential := range map[string]string{
+		"basic, as Langfuse sends public and secret key": basic,
+		"bearer base64, as the dashboard API takes it":   "Bearer " + traceTestKey,
+		"bare base64":              traceTestKey,
+		"bare username:password":   "admin:secret",
+		"bearer username:password": "Bearer admin:secret",
+		"unpadded base64":          "YWRtaW46c2VjcmV0",
+		"dashboard session":        "Bearer session-token",
+	} {
+		principal, err := env.handler.authorize([]string{credential})
+		require.NoError(t, err, name)
+		assert.True(t, principal.AllProjects, name)
+	}
+	for name, credential := range map[string]string{
+		"wrong password": "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:nope")),
+		"wrong user":     "someone:secret",
+		"garbage":        "Bearer not-a-credential",
+		"unknown scheme": "Digest admin:secret",
+		"empty":          "",
+	} {
+		_, err := env.handler.authorize([]string{credential})
+		assert.ErrorIs(t, err, traceingest.ErrUnauthorized, name)
+	}
+	_, err := env.handler.authorize(nil)
+	assert.ErrorIs(t, err, traceingest.ErrUnauthorized)
+	_, err = env.handler.authorize([]string{"junk", traceTestKey})
+	assert.NoError(t, err, "any one valid credential is enough")
+
+	// A password may hold spaces: only "Basic" and "Bearer" are read as a scheme.
+	env.handler.SetCredentials(&fakeDashboardAuth{active: true, password: "secret phrase"})
+	for _, credential := range []string{"admin:secret phrase", "Bearer admin:secret phrase", "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:secret phrase"))} {
+		_, err = env.handler.authorize([]string{credential})
+		assert.NoError(t, err, credential)
+	}
+	_, err = env.handler.authorize([]string{"Digest admin:secret phrase"})
+	assert.ErrorIs(t, err, traceingest.ErrUnauthorized, "an unknown scheme is still refused")
+
+	env.handler.SetCredentials(&fakeDashboardAuth{active: false})
+	_, err = env.handler.authorize(nil)
+	assert.NoError(t, err, "with dashboard auth off, no credential is needed")
+	env.handler.SetCredentials(nil)
+	_, err = env.handler.authorize(nil)
+	assert.NoError(t, err)
+}
+
+// TestIngestChecksCredentialsBeforeTheSessionStore pins the order of the checks: a credential that
+// is a username and password in any form is verified without a session lookup, so only a bearer
+// that is none of those reaches the database.
+func TestIngestChecksCredentialsBeforeTheSessionStore(t *testing.T) {
+	env := newTraceIngestTestEnv(t)
+	auth := &fakeDashboardAuth{active: true}
+	env.handler.SetCredentials(auth)
+	for _, credential := range []string{
+		"Basic " + base64.StdEncoding.EncodeToString([]byte("admin:secret")),
+		"Bearer " + traceTestKey,
+		traceTestKey,
+		"admin:secret",
+		"Bearer admin:secret",
+	} {
+		_, err := env.handler.authorize([]string{credential})
+		require.NoError(t, err, credential)
+		assert.Zero(t, auth.sessionChecks, "%q must not query the session store", credential)
+	}
+	_, err := env.handler.authorize([]string{"Bearer session-token"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, auth.sessionChecks, "a session token is looked up")
 }
 
 // TestNewTraceIngestHandlerRefusesAMissingService pins the constructor contract: the upload route
@@ -245,7 +295,7 @@ func TestTraceUploadTakesTheGlobalRetention(t *testing.T) {
 	ctx := context.Background()
 	store, err := logstore.NewLogStore(ctx, &logstore.Config{Type: logstore.LogStoreTypeSQLite, Config: &logstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "logs.db")}}, logger)
 	require.NoError(t, err)
-	service := traceingest.NewService(store, &traceTestConfig{projects: map[string]*tables.TableTraceProject{}, keys: map[string]*tables.TableTracingKey{}}, traceingest.Config{Live: livestoretest.WithClientSettings(t, configstore.ClientConfig{LogRetentionDays: 30})}, logger)
+	service := traceingest.NewService(store, &traceTestConfig{projects: map[string]*tables.TableTraceProject{}}, traceingest.Config{Live: livestoretest.WithClientSettings(t, configstore.ClientConfig{LogRetentionDays: 30})}, logger)
 	t.Cleanup(func() {
 		service.Close()
 		_ = store.Close(ctx)
@@ -346,4 +396,34 @@ func TestTraceForwardNeverReplaysOneRequestToSeveralProjects(t *testing.T) {
 	assert.Zero(t, count(), "two projects share one body, so nothing is replayed")
 	replay(forwarding, forwarding)
 	require.Eventually(t, func() bool { return count() == 1 }, 3*time.Second, 10*time.Millisecond, "one project is replayed once")
+}
+
+// BenchmarkTraceIngestAuthorize measures the credential check every ingest request makes, against
+// the real auth middleware: auth off, a Basic credential (one password verification) and a
+// dashboard session (one session lookup). Run with -benchmem.
+func BenchmarkTraceIngestAuthorize(b *testing.B) {
+	hash, err := encrypt.Hash("secret")
+	require.NoError(b, err)
+	am := newCookieOriginAuthMiddleware(&cookieOriginSessionStore{})
+	am.UpdateAuthConfig(&configstore.AuthConfig{AdminUserName: schemas.NewSecretVar("admin"), AdminPassword: schemas.NewSecretVar(hash), IsEnabled: true})
+	off := &TraceIngestHandler{credentials: &fakeDashboardAuth{active: false}}
+	on := &TraceIngestHandler{credentials: am}
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:secret"))
+	for name, run := range map[string]struct {
+		handler    *TraceIngestHandler
+		credential string
+	}{
+		"auth off":          {off, ""},
+		"basic credential":  {on, basic},
+		"dashboard session": {on, "Bearer admin-session"},
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := run.handler.authorize([]string{run.credential}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

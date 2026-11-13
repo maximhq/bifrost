@@ -173,3 +173,12 @@ export function spanUsage(span: TraceSpan): { tokens: number; cost?: number; est
 		linked: Boolean(linked),
 	};
 }
+/**
+ * The experiments list the tracing page reads. The Experiments tab shows the selected projects' page.
+ * Any other tab reads it only to tell a gateway with registered experiments from one with nothing, so
+ * it asks across every project: a project filter must not hide the navigation of a gateway that has
+ * experiments elsewhere.
+ */
+export function experimentsQueryArgs(view: string, projectIds: string[], offset: number): { projectIds?: string[]; offset?: number } {
+	return view === "experiments" ? { projectIds, offset } : {};
+}

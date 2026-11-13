@@ -1,6 +1,6 @@
 import type { TraceSpan } from "@/lib/types/traces";
 import { describe, expect, it } from "vitest";
-import { buildThread, buildTraceTree, spanUsage } from "./traceTree";
+import { buildThread, buildTraceTree, experimentsQueryArgs, spanUsage } from "./traceTree";
 
 function span(
 	id: string,
@@ -122,5 +122,14 @@ describe("spanUsage", () => {
 		const usage = spanUsage(span("llm", undefined, 0, 10, { total_tokens: 50, cost: 0.01, cost_estimated: true }));
 		expect(usage.estimated).toBe(true);
 		expect(usage.linked).toBe(false);
+	});
+});
+describe("experimentsQueryArgs", () => {
+	it("scopes the Experiments tab to the selected projects and page", () => {
+		expect(experimentsQueryArgs("experiments", ["p1"], 50)).toEqual({ projectIds: ["p1"], offset: 50 });
+	});
+
+	it("asks across every project on other tabs, so a project filter cannot hide experiments elsewhere", () => {
+		expect(experimentsQueryArgs("traces", ["p2"], 50)).toEqual({});
 	});
 });
