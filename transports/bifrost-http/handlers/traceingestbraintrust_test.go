@@ -5,9 +5,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bytedance/sonic"
+	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/logstore"
@@ -168,7 +170,12 @@ func TestBraintrustExperimentOverflowAndAttachments(t *testing.T) {
 
 	summary := env.do(fasthttp.MethodGet, "/tracing/braintrust/v1/experiment/"+experimentID+"/summarize?summarize_scores=true", auth, nil)
 	require.Equal(t, fasthttp.StatusOK, summary.Response.StatusCode())
-	assert.Contains(t, decodeJSON(t, summary), "scores")
+	summarized := decodeJSON(t, summary)
+	assert.Equal(t, "baseline", summarized["experiment_name"], "the summary names the experiment as it was registered")
+	exact := summarized["scores"].(map[string]any)["exact"].(map[string]any)
+	assert.Equal(t, 1.0, exact["score"], "the summary is the mean of the experiment's own scores")
+	assert.Nil(t, exact["diff"], "there is no base experiment to compare against")
+	assert.InDelta(t, 1.0, summarized["metrics"].(map[string]any)["duration"].(map[string]any)["metric"], 1e-9, "duration is reported in seconds")
 	assert.Equal(t, fasthttp.StatusBadRequest, env.do(fasthttp.MethodPost, "/tracing/braintrust/api/base_experiment/get_id", auth, []byte(`{"id":"`+experimentID+`"}`)).Response.StatusCode())
 	assert.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodGet, "/tracing/braintrust/experiment-comparison2?experiment_id="+experimentID, auth, nil).Response.StatusCode())
 
@@ -512,4 +519,47 @@ func TestBraintrustRedirectsKeepTheBasePath(t *testing.T) {
 		require.Equal(t, fasthttp.StatusFound, resp.Response.StatusCode(), uri)
 		assert.Contains(t, string(resp.Response.Header.Peek("Location")), "/bifrost/workspace/tracing?project=", uri)
 	}
+}
+
+// A key reads the summary only of an experiment in a project it may use.
+func TestBraintrustSummaryChecksTheProject(t *testing.T) {
+	env := newTraceIngestTestEnv(t)
+	foreign := traceingest.BraintrustObjectID("exp", "p2", "theirs")
+	resp := env.do(fasthttp.MethodGet, "/tracing/braintrust/v1/experiment/"+foreign+"/summarize", braintrustAuth(), nil)
+	assert.Equal(t, fasthttp.StatusForbidden, resp.Response.StatusCode(), string(resp.Response.Body()))
+}
+
+// dirtyListFailingStore is a trace store whose dirty-trace listing fails once failing is set, so
+// rolling traces up fails while every other read works.
+type dirtyListFailingStore struct {
+	logstore.LogStore
+	failing atomic.Bool
+}
+
+func (s *dirtyListFailingStore) ListDirtyTraces(ctx context.Context, limit int) ([]logstore.DirtyTrace, error) {
+	if s.failing.Load() {
+		return nil, errors.New("connection refused")
+	}
+	return s.LogStore.ListDirtyTraces(ctx, limit)
+}
+
+// The summary is built from the experiment's rolled-up traces, so a roll-up that fails fails the
+// summary instead of answering from older rollups.
+func TestBraintrustSummaryFailsWhenTheRollupFails(t *testing.T) {
+	env := newTraceIngestTestEnv(t)
+	failing := &dirtyListFailingStore{LogStore: env.store}
+	service := traceingest.NewService(failing, env.config, traceingest.Config{}, logger)
+	t.Cleanup(service.Close)
+	handler := mustTraceIngestHandler(t, service)
+	rt := router.New()
+	handler.RegisterRoutes(rt)
+	env.router = rt
+	auth := braintrustAuth()
+	registered := decodeJSON(t, env.do(fasthttp.MethodPost, "/tracing/braintrust/api/experiment/register", auth, []byte(`{"project_name":"agent","experiment_name":"rollup"}`)))
+	experimentID := registered["experiment"].(map[string]any)["id"].(string)
+	require.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodGet, "/tracing/braintrust/v1/experiment/"+experimentID+"/summarize", auth, nil).Response.StatusCode())
+
+	failing.failing.Store(true)
+	resp := env.do(fasthttp.MethodGet, "/tracing/braintrust/v1/experiment/"+experimentID+"/summarize", auth, nil)
+	assert.NotEqual(t, fasthttp.StatusOK, resp.Response.StatusCode(), "a summary is not served from rollups that could not be brought up to date")
 }

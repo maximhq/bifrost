@@ -457,6 +457,28 @@ func TestTraceScoresFeedTheRollup(t *testing.T) {
 	assert.Equal(t, map[string]float64{"accuracy": 0}, stored.ScoresParsed, "a score that drops to zero is still stored")
 }
 
+// An expired score is left out of the score means as it is out of the trace rollup, before
+// retention deletes it, so an experiment's summary agrees with its traces.
+func TestTraceScoreMeansLeaveOutExpiredScores(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	end := now.Add(time.Second)
+	require.NoError(t, store.UpsertTraceSpans(ctx, []*TraceSpan{{ProjectID: "p1", TraceID: "t1", SpanID: "root", Source: TraceSourceBraintrust, Name: "root", Kind: TraceSpanKindTask, StartTime: now, EndTime: &end}}))
+	past, future := now.Add(-time.Hour), now.Add(time.Hour)
+	require.NoError(t, store.UpsertTraceScores(ctx, []*TraceScore{
+		{ID: "live", ProjectID: "p1", TraceID: "t1", Name: "acc", Value: new(1.0), Source: "sdk"},
+		{ID: "later", ProjectID: "p1", TraceID: "t1", Name: "acc", Value: new(1.0), Source: "sdk", ExpiresAt: &future},
+		{ID: "expired", ProjectID: "p1", TraceID: "t1", Name: "acc", Value: new(0.0), Source: "sdk", ExpiresAt: &past},
+	}))
+	trace, err := store.RecomputeTraceRollup(ctx, "p1", "t1")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"acc": 1}, trace.ScoresParsed)
+	means, err := store.GetTraceScoreMeans(ctx, TraceFilters{ProjectIDs: []string{"p1"}})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"acc": 1}, means, "the expired score is left out; one with no expiry or a later one is kept")
+}
+
 // TestTraceCommentsRoundTrip pins comments: listed oldest first, removed by id.
 func TestTraceCommentsRoundTrip(t *testing.T) {
 	ctx := context.Background()
@@ -1806,4 +1828,39 @@ func TestCreateTraceUploadRefreshesAPendingUpload(t *testing.T) {
 	pending, err := store.FindTraceUpload(ctx, "bt-pending")
 	require.NoError(t, err)
 	assert.Equal(t, "mine", pending.Token)
+}
+
+// TestTraceExperimentsAreRegisteredOnce pins experiments: registering one again keeps the first
+// row, and experiments are listed newest first for the projects asked for.
+func TestTraceExperimentsAreRegisteredOnce(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	first := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
+	require.NoError(t, store.RegisterTraceExperiment(ctx, &TraceExperiment{ProjectID: "p1", ID: "exp-1", Name: "baseline", Source: TraceSourceBraintrust, CreatedAt: first}))
+	require.NoError(t, store.RegisterTraceExperiment(ctx, &TraceExperiment{ProjectID: "p1", ID: "exp-1", Name: "renamed", Source: TraceSourceBraintrust}))
+	require.NoError(t, store.RegisterTraceExperiment(ctx, &TraceExperiment{ProjectID: "p1", ID: "exp-2", Name: "candidate", Source: TraceSourceLangfuse, DatasetName: "golden"}))
+	require.NoError(t, store.RegisterTraceExperiment(ctx, &TraceExperiment{ProjectID: "p2", ID: "exp-1", Name: "other project", Source: TraceSourceBraintrust}))
+
+	found, err := store.FindTraceExperiment(ctx, "p1", "exp-1")
+	require.NoError(t, err)
+	assert.Equal(t, "baseline", found.Name, "a repeat registration keeps the stored row")
+	assert.Equal(t, first, found.CreatedAt.UTC())
+	_, err = store.FindTraceExperiment(ctx, "p1", "absent")
+	assert.ErrorIs(t, err, ErrNotFound)
+	listed, err := store.ListTraceExperiments(ctx, []string{"p1"}, 10, 0)
+	require.NoError(t, err)
+	require.Len(t, listed, 2)
+	assert.Equal(t, "candidate", listed[0].Name, "newest first")
+	everywhere, err := store.ListTraceExperiments(ctx, nil, 10, 0)
+	require.NoError(t, err)
+	assert.Len(t, everywhere, 3)
+
+	// A deleted project's experiments go with it; another project's stay.
+	require.NoError(t, store.DeleteTraceExperiments(ctx, "p1"))
+	listed, err = store.ListTraceExperiments(ctx, []string{"p1"}, 10, 0)
+	require.NoError(t, err)
+	assert.Empty(t, listed)
+	everywhere, err = store.ListTraceExperiments(ctx, nil, 10, 0)
+	require.NoError(t, err)
+	assert.Len(t, everywhere, 1)
 }

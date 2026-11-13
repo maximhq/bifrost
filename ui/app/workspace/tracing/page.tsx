@@ -4,6 +4,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { parseAsSafeString } from "@/lib/queryParamsParser";
 import {
+	useGetTraceExperimentsQuery,
 	useGetTraceHistogramQuery,
 	useGetTraceProjectsQuery,
 	useGetTraceSessionsQuery,
@@ -20,11 +21,11 @@ import { ConnectPanel } from "./views/connectPanel";
 import { ProjectSettings } from "./views/projectSettings";
 import { SOURCE_LABELS } from "./views/format";
 import { TraceOverview } from "./views/traceOverview";
-import { Pager, SessionsTable, SpansTable, TracesTable } from "./views/tracesTable";
+import { ExperimentsPager, ExperimentsTable, Pager, SessionsTable, SpansTable, TracesTable } from "./views/tracesTable";
 import { TraceViewer } from "./views/traceViewer";
 import { renderTraceSpanExtras } from "./views/traceExtras";
 
-const RANGE_KEYS = ["1h", "24h", "7d", "30d"] as const;
+const RANGE_KEYS = ["1h", "24h", "7d", "30d", "all"] as const;
 const RANGES: Record<string, number> = { "1h": 3600, "24h": 86400, "7d": 604800, "30d": 2592000 };
 const PAGE_SIZE = 50;
 const ALL = "all";
@@ -82,10 +83,10 @@ export default function TracingPage() {
 			session_id: url.session || undefined,
 			experiment_id: url.experiment || undefined,
 			search: url.search || undefined,
-			start_time: new Date(windowEnd - rangeSeconds * 1000).toISOString(),
+			start_time: url.range === ALL ? undefined : new Date(windowEnd - rangeSeconds * 1000).toISOString(),
 			end_time: new Date(windowEnd + 60_000).toISOString(),
 		}),
-		[projectId, url.source, url.status, url.session, url.experiment, url.search, windowEnd, rangeSeconds],
+		[projectId, url.source, url.status, url.session, url.experiment, url.search, url.range, windowEnd, rangeSeconds],
 	);
 	const pagination: TracePagination = {
 		limit: PAGE_SIZE,
@@ -98,8 +99,20 @@ export default function TracingPage() {
 	const traces = useGetTracesQuery({ filters, pagination }, { skip: url.view !== "traces", ...live });
 	const spans = useGetTraceSpansQuery({ filters, pagination }, { skip: url.view !== "spans", ...live });
 	const sessions = useGetTraceSessionsQuery({ filters, pagination }, { skip: url.view !== "sessions", ...live });
+	const experiments = useGetTraceExperimentsQuery(
+		{ projectIds: projectId ? [projectId] : undefined, offset: url.offset },
+		{ skip: url.view !== "experiments", ...live },
+	);
 	const stats = useGetTraceStatsQuery(filters, live);
-	const histogram = useGetTraceHistogramQuery({ filters, bucketSizeSeconds: bucketFor(rangeSeconds) }, live);
+	// The chart covers the widest preset window when the list is not time-bounded.
+	const chartFilters = useMemo(
+		() => (url.range === ALL ? { ...filters, start_time: new Date(windowEnd - RANGES["30d"] * 1000).toISOString() } : filters),
+		[filters, url.range, windowEnd],
+	);
+	const histogram = useGetTraceHistogramQuery(
+		{ filters: chartFilters, bucketSizeSeconds: bucketFor(url.range === ALL ? RANGES["30d"] : rangeSeconds) },
+		live,
+	);
 
 	const onSort = (sortBy: string) =>
 		setUrl({ sort_by: sortBy, order: url.sort_by === sortBy && url.order === "desc" ? "asc" : "desc", offset: 0 });
@@ -107,8 +120,16 @@ export default function TracingPage() {
 	const openTrace = (project: string, trace: string, span = "") => setUrl({ project: url.project || project, trace, span });
 	const [viewerProject, setViewerProject] = useState<string | null>(null);
 
+	const onExperiments = url.view === "experiments";
+	// Registered experiments stay reachable before any trace arrives.
 	const isEmpty =
-		!projectsLoading && (stats.data?.stats.trace_count ?? 0) === 0 && !url.search && !url.source && !url.status && !url.session;
+		!projectsLoading &&
+		url.view !== "experiments" &&
+		(stats.data?.stats.trace_count ?? 0) === 0 &&
+		!url.search &&
+		!url.source &&
+		!url.status &&
+		!url.session;
 	const loading = traces.isLoading || spans.isLoading || sessions.isLoading;
 
 	return (
@@ -118,22 +139,24 @@ export default function TracingPage() {
 					<h1 className="text-lg font-semibold">{t("tracing.title")}</h1>
 					<p className="text-muted-foreground text-xs">{t("tracing.subtitle")}</p>
 				</div>
-				<form
-					className="relative"
-					onSubmit={(event) => {
-						event.preventDefault();
-						setFilter({ search: searchDraft.trim() });
-					}}
-				>
-					<Search className="text-muted-foreground absolute top-2.5 left-2 h-4 w-4" />
-					<Input
-						data-testid="tracing-search-input"
-						className="w-64 pl-8"
-						placeholder={t("tracing.searchPlaceholder")}
-						value={searchDraft}
-						onChange={(event) => setSearchDraft(event.target.value)}
-					/>
-				</form>
+				{!onExperiments && (
+					<form
+						className="relative"
+						onSubmit={(event) => {
+							event.preventDefault();
+							setFilter({ search: searchDraft.trim() });
+						}}
+					>
+						<Search className="text-muted-foreground absolute top-2.5 left-2 h-4 w-4" />
+						<Input
+							data-testid="tracing-search-input"
+							className="w-64 pl-8"
+							placeholder={t("tracing.searchPlaceholder")}
+							value={searchDraft}
+							onChange={(event) => setSearchDraft(event.target.value)}
+						/>
+					</form>
+				)}
 				<Select value={projectId || ALL} onValueChange={(value) => setFilter({ project: value === ALL ? "" : value })}>
 					<SelectTrigger className="w-44" data-testid="tracing-project-select">
 						<SelectValue />
@@ -147,42 +170,48 @@ export default function TracingPage() {
 						))}
 					</SelectContent>
 				</Select>
-				<Select value={url.source || ALL} onValueChange={(value) => setFilter({ source: value === ALL ? "" : value })}>
-					<SelectTrigger className="w-40" data-testid="tracing-source-select">
-						<SelectValue />
-					</SelectTrigger>
-					<SelectContent>
-						<SelectItem value={ALL}>{t("tracing.allSources")}</SelectItem>
-						{Object.entries(SOURCE_LABELS).map(([value, label]) => (
-							<SelectItem key={value} value={value}>
-								{label}
-							</SelectItem>
-						))}
-					</SelectContent>
-				</Select>
-				<Select value={url.status || ALL} onValueChange={(value) => setFilter({ status: value === ALL ? "" : value })}>
-					<SelectTrigger className="w-36" data-testid="tracing-status-select">
-						<SelectValue />
-					</SelectTrigger>
-					<SelectContent>
-						<SelectItem value={ALL}>{t("tracing.status.any")}</SelectItem>
-						<SelectItem value="error">{t("tracing.status.error")}</SelectItem>
-						<SelectItem value="ok">{t("tracing.status.ok")}</SelectItem>
-						<SelectItem value="in_progress">{t("tracing.inProgress")}</SelectItem>
-					</SelectContent>
-				</Select>
-				<Select value={url.range} onValueChange={(value) => setFilter({ range: value })}>
-					<SelectTrigger className="w-28" data-testid="tracing-range-select">
-						<SelectValue />
-					</SelectTrigger>
-					<SelectContent>
-						{RANGE_KEYS.map((range) => (
-							<SelectItem key={range} value={range}>
-								{t(`tracing.range.${range}`)}
-							</SelectItem>
-						))}
-					</SelectContent>
-				</Select>
+				{!onExperiments && (
+					<Select value={url.source || ALL} onValueChange={(value) => setFilter({ source: value === ALL ? "" : value })}>
+						<SelectTrigger className="w-40" data-testid="tracing-source-select">
+							<SelectValue />
+						</SelectTrigger>
+						<SelectContent>
+							<SelectItem value={ALL}>{t("tracing.allSources")}</SelectItem>
+							{Object.entries(SOURCE_LABELS).map(([value, label]) => (
+								<SelectItem key={value} value={value}>
+									{label}
+								</SelectItem>
+							))}
+						</SelectContent>
+					</Select>
+				)}
+				{!onExperiments && (
+					<Select value={url.status || ALL} onValueChange={(value) => setFilter({ status: value === ALL ? "" : value })}>
+						<SelectTrigger className="w-36" data-testid="tracing-status-select">
+							<SelectValue />
+						</SelectTrigger>
+						<SelectContent>
+							<SelectItem value={ALL}>{t("tracing.status.any")}</SelectItem>
+							<SelectItem value="error">{t("tracing.status.error")}</SelectItem>
+							<SelectItem value="ok">{t("tracing.status.ok")}</SelectItem>
+							<SelectItem value="in_progress">{t("tracing.inProgress")}</SelectItem>
+						</SelectContent>
+					</Select>
+				)}
+				{!onExperiments && (
+					<Select value={url.range} onValueChange={(value) => setFilter({ range: value })}>
+						<SelectTrigger className="w-28" data-testid="tracing-range-select">
+							<SelectValue />
+						</SelectTrigger>
+						<SelectContent>
+							{RANGE_KEYS.map((range) => (
+								<SelectItem key={range} value={range}>
+									{t(`tracing.range.${range}`)}
+								</SelectItem>
+							))}
+						</SelectContent>
+					</Select>
+				)}
 				<Button
 					variant="outline"
 					size="icon"
@@ -229,7 +258,24 @@ export default function TracingPage() {
 						<TabsTrigger value="sessions" data-testid="tracing-sessions-tab">
 							{t("tracing.tabs.sessions")}
 						</TabsTrigger>
+						<TabsTrigger value="experiments" data-testid="tracing-experiments-tab">
+							{t("tracing.tabs.experiments")}
+						</TabsTrigger>
 					</TabsList>
+					{url.experiment && (
+						<div className="text-muted-foreground flex items-center gap-2 pt-2 text-xs">
+							{t("tracing.experiments.filtered", { experiment: url.experiment })}
+							<Button
+								variant="link"
+								size="sm"
+								className="h-auto p-0 text-xs"
+								data-testid="tracing-clear-experiment-button"
+								onClick={() => setFilter({ experiment: "" })}
+							>
+								{t("tracing.clear")}
+							</Button>
+						</div>
+					)}
 					{url.session && (
 						<div className="text-muted-foreground flex items-center gap-2 pt-2 text-xs">
 							{t("tracing.sessions.filtered", { session: url.session })}
@@ -288,6 +334,24 @@ export default function TracingPage() {
 							}
 						/>
 						<Pager pagination={sessions.data?.pagination ?? pagination} onPage={(offset) => setUrl({ offset })} />
+					</TabsContent>
+					<TabsContent value="experiments" className="min-h-0 flex-1 overflow-auto">
+						<p className="text-muted-foreground pb-2 text-xs">{t("tracing.experiments.hint")}</p>
+						<ExperimentsTable
+							experiments={experiments.data?.experiments ?? []}
+							onOpen={(experiment) =>
+								setUrl({
+									view: "traces",
+									experiment: experiment.id,
+									project: experiment.project_id,
+									range: ALL,
+									offset: 0,
+									sort_by: "timestamp",
+									order: "desc",
+								})
+							}
+						/>
+						<ExperimentsPager offset={url.offset} hasMore={experiments.data?.has_more ?? false} onPage={(offset) => setUrl({ offset })} />
 					</TabsContent>
 				</Tabs>
 			)}

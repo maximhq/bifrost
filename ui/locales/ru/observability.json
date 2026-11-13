@@ -2069,6 +2069,10 @@
 		"overCounted": "Измеренные спаны ({{measured}}) превышают рассчитанные накладные расходы ({{overhead}}); возможно, вышестоящий аккумулятор завышает значения."
 	},
 	"tracing": {
+		"experiments": {
+			"hint": "Braintrust experiments and Langfuse dataset runs. Scores are the mean across each experiment's traces.",
+			"filtered": "Showing experiment {{experiment}}"
+		},
 		"evals": {
 			"addToDataset": "Add to dataset",
 			"chooseDataset": "Choose a dataset",
@@ -2152,13 +2156,15 @@
 			"1h": "Last hour",
 			"24h": "Last 24h",
 			"7d": "Last 7 days",
-			"30d": "Last 30 days"
+			"30d": "Last 30 days",
+			"all": "За всё время"
 		},
 		"tabs": {
 			"overview": "Overview",
 			"traces": "Traces",
 			"spans": "Spans",
-			"sessions": "Trace sessions"
+			"sessions": "Trace sessions",
+			"experiments": "Experiments"
 		},
 		"columns": {
 			"timestamp": "Time",
