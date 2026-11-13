@@ -2,6 +2,15 @@ import { Column, ColumnPinningState } from "@tanstack/react-table";
 import { CSSProperties, useLayoutEffect, useRef, useState } from "react";
 
 /**
+ * The pinned columns that are shown. A hidden column leaves the header, so its width must not count
+ * in the offsets of the pins beside it. The saved pins are not changed: showing the column pins it again.
+ */
+export function visiblePinning(columnPinning: ColumnPinningState, columnVisibility: Record<string, boolean>): ColumnPinningState {
+	const shown = (id: string) => columnVisibility[id] !== false;
+	return { left: (columnPinning.left ?? []).filter(shown), right: (columnPinning.right ?? []).filter(shown) };
+}
+
+/**
  * Measures actual header cell DOM widths and computes pixel-perfect
  * sticky offsets for pinned columns.
  */

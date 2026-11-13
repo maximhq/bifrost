@@ -50,6 +50,11 @@ describe("deriveTitleFromPathname", () => {
 		expect(deriveTitleFromPathname("/workspace/scim?tab=mappings")).toBe("User Provisioning");
 	});
 
+	it("titles the tracing page Traces, not its slug", () => {
+		expect(deriveTitleFromPathname("/workspace/tracing")).toBe("Traces");
+		expect(deriveTitleFromPathname("/workspace/tracing/")).toBe("Traces");
+	});
+
 	it("leaves a child route alone when only its parent is overridden", () => {
 		// /workspace/logs is "LLM Logs", but its child must not inherit that.
 		expect(deriveTitleFromPathname("/workspace/logs")).toBe("LLM Logs");
@@ -62,5 +67,10 @@ describe("getRouteTitleI18nKey", () => {
 	it("translates the titles of the System Health pages for In-Memory Data and Settings", () => {
 		expect(getRouteTitleI18nKey("/workspace/cluster/memory")).toBe("nav.inMemoryData");
 		expect(getRouteTitleI18nKey("/workspace/cluster/settings")).toBe("titles.systemHealthSettings");
+	});
+
+	it("translates the Traces page title", () => {
+		expect(getRouteTitleI18nKey("/workspace/tracing")).toBe("titles.traces");
+		expect(getRouteTitleI18nKey("/workspace/tracing?view=spans")).toBe("titles.traces");
 	});
 });
