@@ -59,12 +59,14 @@ export function buildTraceTree(spans: TraceSpan[], showHTTP = false): TraceTree 
 		nodes.set(span.span_id, { span, depth: 0, children: [], offset: 0, width: 0, orphan: false, subtreeTokens: 0, subtreeCost: 0 });
 
 	const roots: TraceTreeNode[] = [];
+	const parentOf = new Map<TraceTreeNode, TraceTreeNode>();
 	for (const span of visible) {
 		const node = nodes.get(span.span_id)!;
 		const parent = shownParent(span);
 		const parentNode = parent.id && parent.id !== span.span_id ? nodes.get(parent.id) : undefined;
 		if (parentNode) {
 			parentNode.children.push(node);
+			parentOf.set(node, parentNode);
 		} else {
 			node.orphan = parent.missing;
 			roots.push(node);
@@ -75,6 +77,29 @@ export function buildTraceTree(spans: TraceSpan[], showHTTP = false): TraceTree 
 	const endMs = visible.length > 0 ? Math.max(...visible.map(endOf)) : 0;
 	const durationMs = Math.max(endMs - startMs, 0);
 	const byStart = (a: TraceTreeNode, b: TraceTreeNode) => startOf(a.span) - startOf(b.span) || a.span.span_id.localeCompare(b.span.span_id);
+
+	// Spans whose parent ids form a cycle are reached from no root. Following parent links finds each
+	// cycle; the earliest span on it loses its parent edge and becomes a root, so the cycle is shown
+	// and the tree has none. Spans that hang under a cycle stay under their parents.
+	const settled = new Set<TraceTreeNode>();
+	for (const start of nodes.values()) {
+		const path: TraceTreeNode[] = [];
+		const onPath = new Set<TraceTreeNode>();
+		for (let node: TraceTreeNode | undefined = start; node && !settled.has(node); node = parentOf.get(node)) {
+			if (onPath.has(node)) {
+				const cycle = path.slice(path.indexOf(node)).sort(byStart);
+				const head = cycle[0];
+				const parent = parentOf.get(head)!;
+				parent.children = parent.children.filter((child) => child !== head);
+				parentOf.delete(head);
+				roots.push(head);
+				break;
+			}
+			onPath.add(node);
+			path.push(node);
+		}
+		for (const node of path) settled.add(node);
+	}
 
 	const countsOnce = callCounter(visible);
 	const rows: TraceTreeNode[] = [];
@@ -186,6 +211,19 @@ function contentText(content: unknown): string {
 	return "";
 }
 
+/**
+ * The message list a payload holds: the list itself, the list under messages, input or choices, or
+ * one message object sent alone, read as a list of one.
+ */
+function messageListOf(parsed: unknown): unknown {
+	if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") return parsed;
+	const record = parsed as Record<string, unknown>;
+	const list = record.messages ?? record.input ?? record.choices;
+	if (list !== undefined) return list;
+	const isMessage = typeof record.role === "string" || (!!record.message && typeof record.message === "object");
+	return isMessage ? [record] : parsed;
+}
+
 export function messagesOf(value: unknown): { role: string; text: string; content?: unknown }[] {
 	let parsed = value;
 	if (typeof value === "string") {
@@ -195,10 +233,7 @@ export function messagesOf(value: unknown): { role: string; text: string; conten
 			return [];
 		}
 	}
-	if (parsed && !Array.isArray(parsed) && typeof parsed === "object") {
-		const record = parsed as Record<string, unknown>;
-		parsed = record.messages ?? record.input ?? record.choices ?? parsed;
-	}
+	parsed = messageListOf(parsed);
 	if (!Array.isArray(parsed)) return [];
 	const messages: { role: string; text: string; content?: unknown }[] = [];
 	for (const item of parsed) {
@@ -209,13 +244,56 @@ export function messagesOf(value: unknown): { role: string; text: string; conten
 		// A spoken reply (OpenAI audio output, realtime turns) has no content: its text is the
 		// transcript and its file is the audio object.
 		const audio = record.audio && typeof record.audio === "object" ? (record.audio as Record<string, unknown>) : undefined;
-		const content = record.content ?? record.contents ?? record.parts ?? (audio ? { audio } : undefined);
-		const text =
-			contentText(record.content ?? record.contents ?? record.parts) || (typeof audio?.transcript === "string" ? audio.transcript : "");
+		const base = record.content ?? record.contents ?? record.parts;
+		// Sibling audio is kept beside whatever content the message has, empty or text.
+		const content = audio ? (base === undefined || base === null ? { audio } : [base, { audio }]) : base;
+		const text = contentText(base) || (typeof audio?.transcript === "string" ? audio.transcript : "");
+		// String content can be a file too: a data URL or a Langfuse media token.
 		const hasFile = content !== undefined && content !== null && collectAttachments("", (c) => c.walk(content, "input")).length > 0;
 		if (role && (text || hasFile)) messages.push({ role, text, content });
 	}
 	return messages;
+}
+
+// Content parts the parsed view shows as text.
+const TEXT_PART_TYPES = new Set(["text", "input_text", "output_text"]);
+
+/** Whether the parsed view shows a content part: text, or a file it lists as an attachment. */
+function isShownPart(part: unknown): boolean {
+	if (typeof part === "string") return true;
+	if (!part || typeof part !== "object") return false;
+	const type = (part as Record<string, unknown>).type;
+	if (typeof type !== "string") return "text" in part;
+	return TEXT_PART_TYPES.has(type) || BINARY_PART_TYPES.has(type);
+}
+
+/** Whether the parsed view shows every field of one message: no tool calls and no part it cannot show. */
+function isFullyShownMessage(item: unknown): boolean {
+	if (!item || typeof item !== "object") return false;
+	let record = item as Record<string, unknown>;
+	if (record.message && typeof record.message === "object") record = record.message as Record<string, unknown>;
+	if (Array.isArray(record.tool_calls) ? record.tool_calls.length > 0 : record.tool_calls) return false;
+	if (record.function_call) return false;
+	const content = record.content ?? record.contents ?? record.parts;
+	return !Array.isArray(content) || content.every(isShownPart);
+}
+
+/**
+ * Whether messagesOf reads every item of a message list in full. A turn it skips (an assistant turn
+ * that only calls a tool), tool calls beside a turn's text, or a part it cannot show mean the parsed
+ * view alone would hide part of the payload.
+ */
+export function isCompleteMessageList(value: unknown): boolean {
+	let parsed = value;
+	if (typeof value === "string") {
+		try {
+			parsed = JSON.parse(value);
+		} catch {
+			return false;
+		}
+	}
+	parsed = messageListOf(parsed);
+	return Array.isArray(parsed) && parsed.length > 0 && messagesOf(value).length === parsed.length && parsed.every(isFullyShownMessage);
 }
 
 /**
@@ -225,16 +303,22 @@ export function messagesOf(value: unknown): { role: string; text: string; conten
 export function buildThread(spans: TraceSpan[]): ThreadMessage[] {
 	const calls = spans.filter((span) => span.kind === "llm").sort((a, b) => startOf(a) - startOf(b));
 	const thread: ThreadMessage[] = [];
-	const seen = new Set<string>();
+	// A message is history when this call has repeated it no more times than the thread already
+	// holds it. Counting occurrences, not unique texts, keeps a turn sent again later ("hi" twice).
+	const inThread = new Map<string, number>();
+	let inCall = new Map<string, number>();
 	const add = (role: string, rawText: string, call: TraceSpan, content?: unknown) => {
 		const attachments = content === undefined ? [] : collectAttachments(call.project_id, (c) => c.walk(content, "input"));
 		const text = withoutEmbeddedFiles(rawText);
 		const key = `${role}\u0000${text}\u0000${attachments.map((a) => a.uploadId ?? a.src).join(",")}`;
-		if (seen.has(key)) return;
-		seen.add(key);
+		const occurrence = (inCall.get(key) ?? 0) + 1;
+		inCall.set(key, occurrence);
+		if (occurrence <= (inThread.get(key) ?? 0)) return;
+		inThread.set(key, occurrence);
 		thread.push({ role, text, spanId: call.span_id, model: call.link_snapshot?.model || call.model, at: call.start_time, attachments });
 	};
 	for (const call of calls) {
+		inCall = new Map();
 		for (const message of messagesOf(call.input)) add(message.role, message.text, call, message.content);
 		const replies = messagesOf(call.output);
 		if (replies.length > 0) {
@@ -315,6 +399,8 @@ export type AttachmentMedia = "image" | "audio" | "video" | "file";
 export interface SpanAttachment {
 	kind: "upload" | "inline" | "url";
 	field: "input" | "output" | "expected" | "metadata" | "attributes";
+	/** The role of the message the file was found in, when the payload names one. */
+	role?: string;
 	/** The filename the SDK sent, empty when it sent none: the UI then names the file by media and position. */
 	name: string;
 	media: AttachmentMedia;
@@ -343,6 +429,103 @@ const EXTENSION_TYPES: Record<string, string> = {
 	webm: "video/webm",
 	pdf: "application/pdf",
 };
+
+// The formats OpenAI audio parts carry. An object with data and some other format is not audio.
+const AUDIO_FORMATS = new Set(["wav", "mp3", "flac", "opus", "aac", "ogg", "webm", "m4a", "pcm16", "pcm", "g711_ulaw", "g711_alaw"]);
+
+// The sample format OpenAI sends PCM audio in: 16-bit little-endian mono at 24 kHz.
+const PCM_SAMPLE_RATE = 24000;
+
+/** The first bytes of base64 data, enough to read a file signature. */
+function leadingBytes(base64: string): number[] {
+	try {
+		return Array.from(atob(base64.slice(0, 24)), (c) => c.charCodeAt(0));
+	} catch {
+		return [];
+	}
+}
+
+function startsWith(bytes: number[], signature: number[], at = 0): boolean {
+	return signature.every((byte, i) => bytes[at + i] === byte);
+}
+
+const ascii = (text: string) => Array.from(text, (c) => c.charCodeAt(0));
+
+/**
+ * Whether bytes open with an MPEG audio frame header: the 11 sync bits, then a version, layer,
+ * bitrate and sample rate that are not reserved. The sync bits alone also open raw PCM samples.
+ */
+function isMpegFrameHeader(bytes: number[]): boolean {
+	if (bytes.length < 4 || bytes[0] !== 0xff || (bytes[1] & 0xe0) !== 0xe0) return false;
+	const version = (bytes[1] >> 3) & 3;
+	const layer = (bytes[1] >> 1) & 3;
+	const bitrate = bytes[2] >> 4;
+	const sampleRate = (bytes[2] >> 2) & 3;
+	return version !== 1 && layer !== 0 && bitrate !== 0 && bitrate !== 15 && sampleRate !== 3;
+}
+
+/** Whether bytes open with an ADTS header, the framing of AAC audio: the 12 sync bits, layer 00 and a defined sampling rate. */
+function isAdtsFrameHeader(bytes: number[]): boolean {
+	return bytes.length >= 3 && bytes[0] === 0xff && (bytes[1] & 0xf6) === 0xf0 && ((bytes[2] >> 2) & 0xf) <= 12;
+}
+
+/** The media type base64 data's own signature names, or "" when it has none this reads. */
+function sniffType(base64: string): string {
+	const bytes = leadingBytes(base64);
+	if (startsWith(bytes, ascii("RIFF"))) {
+		if (startsWith(bytes, ascii("WAVE"), 8)) return "audio/wav";
+		if (startsWith(bytes, ascii("WEBP"), 8)) return "image/webp";
+		return "";
+	}
+	if (startsWith(bytes, [0xff, 0xd8, 0xff])) return "image/jpeg";
+	if (startsWith(bytes, [0x89, 0x50, 0x4e, 0x47])) return "image/png";
+	if (startsWith(bytes, ascii("GIF8"))) return "image/gif";
+	if (isAdtsFrameHeader(bytes)) return "audio/aac";
+	if (startsWith(bytes, ascii("ID3")) || isMpegFrameHeader(bytes)) return "audio/mpeg";
+	if (startsWith(bytes, ascii("OggS"))) return "audio/ogg";
+	if (startsWith(bytes, ascii("fLaC"))) return "audio/flac";
+	return "";
+}
+
+/** Raw 16-bit PCM samples, as base64, wrapped in a WAV header so a browser audio element can play them. */
+function pcm16ToWav(base64: string): string {
+	let samples: string;
+	try {
+		samples = atob(base64);
+	} catch {
+		return base64;
+	}
+	const header = new DataView(new ArrayBuffer(44));
+	const text = (at: number, value: string) => ascii(value).forEach((byte, i) => header.setUint8(at + i, byte));
+	text(0, "RIFF");
+	header.setUint32(4, 36 + samples.length, true);
+	text(8, "WAVE");
+	text(12, "fmt ");
+	header.setUint32(16, 16, true);
+	header.setUint16(20, 1, true); // PCM
+	header.setUint16(22, 1, true); // mono
+	header.setUint32(24, PCM_SAMPLE_RATE, true);
+	header.setUint32(28, PCM_SAMPLE_RATE * 2, true);
+	header.setUint16(32, 2, true);
+	header.setUint16(34, 16, true);
+	text(36, "data");
+	header.setUint32(40, samples.length, true);
+	let headerText = "";
+	for (let i = 0; i < 44; i++) headerText += String.fromCharCode(header.getUint8(i));
+	return btoa(headerText + samples);
+}
+
+/**
+ * The type and base64 bytes an OpenAI audio part plays as. PCM, named or (in a streamed reply, which
+ * drops the requested format) recognised by carrying no container signature, gets a WAV header.
+ */
+function playableAudio(data: string, format: string): { contentType: string; data: string } {
+	if (format === "pcm16" || format === "pcm") return { contentType: "audio/wav", data: pcm16ToWav(data) };
+	if (format) return { contentType: format === "mp3" ? "audio/mpeg" : `audio/${format}`, data };
+	const sniffed = sniffType(data);
+	if (sniffed.startsWith("audio/")) return { contentType: sniffed, data };
+	return { contentType: "audio/wav", data: pcm16ToWav(data) };
+}
 
 function typeFromURL(url: string): string {
 	const extension = url.split(/[?#]/)[0].split(".").pop()?.toLowerCase() ?? "";
@@ -427,6 +610,9 @@ export function spanAttachments(span: TraceSpan): SpanAttachment[] {
 	});
 }
 
+/** An attachment as a walk finds it: the collector numbers it, names it and reads its media. */
+type FoundAttachment = Omit<SpanAttachment, "media" | "position" | "name"> & { name?: string };
+
 interface AttachmentCollector {
 	walk: (value: unknown, field: SpanAttachment["field"]) => void;
 }
@@ -435,7 +621,7 @@ interface AttachmentCollector {
 function collectAttachments(projectId: string, fill: (collector: AttachmentCollector) => void): SpanAttachment[] {
 	const found: SpanAttachment[] = [];
 	const seen = new Set<string>();
-	const add = (attachment: Omit<SpanAttachment, "media" | "position" | "name"> & { name?: string }) => {
+	const addFound = (attachment: FoundAttachment) => {
 		const id = attachment.uploadId ?? attachment.src ?? "";
 		if (!id || seen.has(id)) return;
 		seen.add(id);
@@ -448,7 +634,8 @@ function collectAttachments(projectId: string, fill: (collector: AttachmentColle
 		});
 	};
 
-	const scanText = (text: string, field: SpanAttachment["field"]) => {
+	const scanText = (text: string, field: SpanAttachment["field"], role: string | undefined) => {
+		const add = (attachment: FoundAttachment) => addFound(role ? { ...attachment, role } : attachment);
 		for (const match of text.matchAll(LANGFUSE_MEDIA)) {
 			// Stored per project: see langfuseUploadID on the server.
 			add({ kind: "upload", field, contentType: match[1], uploadId: `lf-${projectId}-${match[2]}` });
@@ -458,21 +645,31 @@ function collectAttachments(projectId: string, fill: (collector: AttachmentColle
 		}
 	};
 
-	const walk = (value: unknown, field: SpanAttachment["field"], depth: number): void => {
+	// What a node inherits from the objects above it: the role of its message, and the output_format an
+	// image response gives beside its data list rather than in each item.
+	interface Context {
+		role?: string;
+		imageFormat?: string;
+	}
+	const walk = (value: unknown, field: SpanAttachment["field"], depth: number, context: Context): void => {
 		if (depth > 12 || value === null || value === undefined) return;
 		if (typeof value === "string") {
 			const decoded = decode(value);
-			if (decoded !== value) walk(decoded, field, depth + 1);
-			else scanText(value, field);
+			if (decoded !== value) walk(decoded, field, depth + 1, context);
+			else scanText(value, field, context.role);
 			return;
 		}
 		if (Array.isArray(value)) {
-			value.forEach((item) => walk(item, field, depth + 1));
+			value.forEach((item) => walk(item, field, depth + 1, context));
 			return;
 		}
 		if (typeof value !== "object") return;
 		const node = value as Record<string, unknown>;
 		const str = (key: string) => (typeof node[key] === "string" ? (node[key] as string) : "");
+		if (str("role")) context = { ...context, role: str("role") };
+		if (str("output_format")) context = { ...context, imageFormat: str("output_format") };
+		const role = context.role;
+		const add = (attachment: FoundAttachment) => addFound(role ? { ...attachment, role } : attachment);
 		const declaredType = str("content_type") || str("mime_type") || str("media_type") || str("contentType");
 		if (node.type === "braintrust_attachment" && str("key")) {
 			const contentType = declaredType || "application/octet-stream";
@@ -501,16 +698,31 @@ function collectAttachments(projectId: string, fill: (collector: AttachmentColle
 			});
 			return;
 		}
-		// OpenAI audio: an input_audio part {data, format} and a spoken reply {data, transcript}.
-		if (str("data") && (str("format") || "transcript" in node)) {
-			const format = str("format") || "wav";
-			const contentType = format === "mp3" ? "audio/mpeg" : `audio/${format}`;
-			add({ kind: "inline", field, contentType, src: `data:${contentType};base64,${str("data")}` });
+		// OpenAI audio: an input_audio part {data, format} and a spoken reply {data, transcript}. Other
+		// objects with data and format (a CSV export, say) are not audio and are walked on.
+		if (str("data") && ("transcript" in node || AUDIO_FORMATS.has(str("format")))) {
+			// Some SDKs log the audio as a data URL already: it plays as it is.
+			if (str("data").startsWith("data:")) {
+				const dataURL = str("data");
+				const declared = dataURL.slice(5).split(/[;,]/)[0];
+				add({ kind: "inline", field, contentType: declared || "audio/*", src: dataURL });
+				return;
+			}
+			const audio = playableAudio(str("data"), str("format"));
+			add({ kind: "inline", field, contentType: audio.contentType, src: `data:${audio.contentType};base64,${audio.data}` });
 			return;
+		}
+		// OpenInference keeps a call's audio in flat attributes: audio.url and audio.mime_type.
+		const flatAudio = str("audio.url");
+		if (flatAudio) {
+			const contentType = str("audio.mime_type") || typeFromURL(flatAudio) || "audio/*";
+			if (flatAudio.startsWith("data:")) add({ kind: "inline", field, contentType, src: flatAudio });
+			else if (/^https?:\/\//.test(flatAudio)) add({ kind: "url", field, contentType, src: flatAudio });
 		}
 		// A generated image returned as base64 (image generation and edits).
 		if (str("b64_json")) {
-			const contentType = `image/${str("output_format") || "png"}`;
+			const sniffed = sniffType(str("b64_json"));
+			const contentType = sniffed.startsWith("image/") ? sniffed : `image/${context.imageFormat || "png"}`;
 			add({ kind: "inline", field, contentType, src: `data:${contentType};base64,${str("b64_json")}` });
 			return;
 		}
@@ -522,18 +734,19 @@ function collectAttachments(projectId: string, fill: (collector: AttachmentColle
 				add({ kind: "url", field, contentType: typeFromURL(url) || "image/*", src: url });
 			}
 		}
-		// A URL in a field that names a file: OTel uri parts, image_url, OpenInference image.url.
-		for (const key of ["uri", "url"]) {
+		// A URL in a field that names a file: OTel uri parts, image_url (a string in the Responses API),
+		// OpenInference image.url.
+		for (const key of ["uri", "url", "image_url"]) {
 			const url = str(key);
 			if (/^https?:\/\//.test(url)) {
-				const contentType = declaredType || typeFromURL(url);
+				const contentType = declaredType || typeFromURL(url) || (key === "image_url" ? "image/*" : "");
 				if (contentType) add({ kind: "url", field, contentType, src: url, name: str("filename") });
 			}
 		}
-		for (const child of Object.values(node)) walk(child, field, depth + 1);
+		for (const child of Object.values(node)) walk(child, field, depth + 1, context);
 	};
 
-	fill({ walk: (value, field) => walk(value, field, 0) });
+	fill({ walk: (value, field) => walk(value, field, 0, {}) });
 	return found;
 }
 /** How long after its last change a finished trace is still polled: gateway links and prices land late. */
@@ -550,4 +763,84 @@ export function shouldPollTrace(trace: { in_progress: boolean; updated_at?: stri
 	if (!trace || trace.in_progress) return true;
 	if (!trace.updated_at) return false;
 	return nowMs + offsetMs - new Date(trace.updated_at).getTime() < TRACE_SETTLE_MS;
+}
+/** One audio part of a conversation, in the order the conversation plays. */
+export interface AudioTrack {
+	attachment: SpanAttachment;
+	messageIndex: number;
+	role: string;
+}
+
+/**
+ * The audio parts of one span's attachments as player tracks, in the order found. Each keeps the role
+ * of the message it came from; one found outside a message counts as the user's in the input and the
+ * assistant's in the output.
+ */
+export function attachmentTracks(attachments: SpanAttachment[]): AudioTrack[] {
+	return attachments
+		.filter((attachment) => attachment.contentType.startsWith("audio/"))
+		.map((attachment, i) => ({
+			attachment,
+			messageIndex: i,
+			role: attachment.role ?? (attachment.field === "output" ? "assistant" : "user"),
+		}));
+}
+
+/**
+ * Whether a player's tracks are the same conversation as before with tracks appended, as when a
+ * trace still arriving gains turns. Such a change keeps the player's place; any other starts over.
+ */
+export function continuesConversation(previous: string[], next: string[]): boolean {
+	return previous.length > 0 && previous.length <= next.length && previous.every((key, i) => key === next[i]);
+}
+
+/**
+ * The source the conversation player gives its audio element for a track. A track at an outside URL
+ * gets none until the viewer pressed Play: loading it on open would tell its host who viewed the
+ * trace and when, which the attachment card's "load" click also guards.
+ */
+export function playerSource(track: AudioTrack | undefined, src: string | undefined, consented: boolean): string | undefined {
+	if (track?.attachment.kind === "url" && !consented) return undefined;
+	return src;
+}
+
+/** Every audio part of a thread in message order: what "play conversation" plays, one after another. */
+export function audioTracks(messages: ThreadMessage[]): AudioTrack[] {
+	const tracks: AudioTrack[] = [];
+	messages.forEach((message, messageIndex) => {
+		for (const attachment of message.attachments) {
+			if (attachment.contentType.startsWith("audio/")) tracks.push({ attachment, messageIndex, role: message.role });
+		}
+	});
+	return tracks;
+}
+/** What a form field holds after its save returns: cleared when it still holds what was sent, kept when the user typed on. */
+export function clearIfUnchanged(current: string, submitted: string): string {
+	return current === submitted ? "" : current;
+}
+
+/** Whether the loaded trace is the one the sheet asks for, so a delete cannot hit the trace shown before it. */
+export function deletableTrace(trace: { project_id: string; trace_id: string } | undefined, projectId: string, traceId: string): boolean {
+	return !!trace && trace.project_id === projectId && trace.trace_id === traceId;
+}
+
+/** One row a trace sheet steps through. */
+export interface NavigationRow {
+	project: string;
+	trace: string;
+	span: string;
+}
+
+/**
+ * The position of the open trace (or span) in the list behind the sheet. The project is part of the
+ * identity, as in the list's row ids: two projects can hold the same trace id. An unknown project
+ * (a link without one) matches the first row with the trace.
+ */
+export function navigationIndex(rows: NavigationRow[], current: NavigationRow & { bySpan: boolean }): number {
+	return rows.findIndex(
+		(row) =>
+			row.trace === current.trace &&
+			(!current.project || row.project === current.project) &&
+			(!current.bySpan || row.span === current.span),
+	);
 }
