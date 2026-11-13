@@ -155,8 +155,13 @@ func TestLangfuseOTLPScoresMediaAndTraceURL(t *testing.T) {
 		UploadURL *string `json:"uploadUrl"`
 	}
 	require.NoError(t, sonic.Unmarshal(media.Response.Body(), &created))
+	// Langfuse 5 computes the id itself (url-safe base64 of the SHA-256, first 22 characters) and
+	// cancels the upload when the server answers with another one.
+	assert.Equal(t, "6oAzQ2Pu0UXf7uUeuufcPx", created.MediaID)
 	require.NotNil(t, created.UploadURL)
-	assert.True(t, strings.HasPrefix(*created.UploadURL, "http://bifrost.test/tracing/uploads/"+created.MediaID+"?token="), *created.UploadURL)
+	// The stored upload is scoped to the project, so one file in two projects is two uploads.
+	storedID := "lf-p1-" + created.MediaID
+	assert.True(t, strings.HasPrefix(*created.UploadURL, "http://bifrost.test/tracing/uploads/"+storedID+"?token="), *created.UploadURL)
 	require.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodPut, strings.TrimPrefix(*created.UploadURL, "http://bifrost.test"), map[string]string{"Content-Type": "image/png"}, []byte("png-bytes")).Response.StatusCode())
 	assert.Equal(t, fasthttp.StatusNoContent, env.do(fasthttp.MethodPatch, "/tracing/langfuse/api/public/media/"+created.MediaID, auth, []byte(`{"uploadedAt":"2026-11-12T10:00:00Z","uploadHttpStatus":200}`)).Response.StatusCode())
 	again := env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/media", auth, mediaBody)
@@ -168,7 +173,7 @@ func TestLangfuseOTLPScoresMediaAndTraceURL(t *testing.T) {
 	traces, err := NewTracesHandler(env.store, embeddedConfigStore{}, env.handler, logger)
 	require.NoError(t, err)
 	traces.RegisterRoutes(env.router)
-	download := env.do(fasthttp.MethodGet, "/api/traces/uploads/"+created.MediaID, nil, nil)
+	download := env.do(fasthttp.MethodGet, "/api/traces/uploads/"+storedID, nil, nil)
 	require.Equal(t, fasthttp.StatusOK, download.Response.StatusCode())
 	assert.Equal(t, "png-bytes", string(download.Response.Body()))
 	assert.Equal(t, "nosniff", string(download.Response.Header.Peek("X-Content-Type-Options")))
@@ -205,8 +210,8 @@ func TestLangfuseUploadAcceptsOnlyTheHashedBytes(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusOK, ok.Response.StatusCode(), string(ok.Response.Body()))
 }
 
-// A media id whose first upload never came is reopened under a new id, and a later request for the
-// same file finds that reopened upload: it is reused while open and not uploaded again once done.
+// A file whose first upload never came is reopened under the same media id, and a later request for
+// the same file finds that upload: it is reused while open and not uploaded again once done.
 func TestLangfuseReopenedMediaIsFoundByItsHash(t *testing.T) {
 	ctx := context.Background()
 	env := newTraceIngestTestEnv(t)
@@ -214,9 +219,8 @@ func TestLangfuseReopenedMediaIsFoundByItsHash(t *testing.T) {
 	real := []byte("an image whose first upload never came")
 	sum := sha256.Sum256(real)
 	hash := base64.StdEncoding.EncodeToString(sum[:])
-	baseID := "lf" + strings.NewReplacer("+", "", "/", "", "=", "").Replace(hash)
-	baseID = baseID[:min(len(baseID), 40)] + "-p1"
-	require.NoError(t, env.store.CreateTraceUpload(ctx, &logstore.TraceUpload{ID: baseID, ProjectID: "p1", Source: logstore.TraceSourceLangfuse,
+	staleID := langfuseUploadID("p1", langfuseMediaID(hash))
+	require.NoError(t, env.store.CreateTraceUpload(ctx, &logstore.TraceUpload{ID: staleID, ProjectID: "p1", Source: logstore.TraceSourceLangfuse,
 		Status: logstore.TraceUploadStatusPending, CreatedAt: time.Now().UTC().Add(-time.Hour)}))
 	body := []byte(`{"traceId":"` + otlpTestTrace + `","contentType":"image/png","contentLength":38,"sha256Hash":"` + hash + `","field":"input"}`)
 	request := func() (string, *string) {
@@ -230,16 +234,16 @@ func TestLangfuseReopenedMediaIsFoundByItsHash(t *testing.T) {
 		return created.MediaID, created.UploadURL
 	}
 
-	reopened, uploadURL := request()
-	assert.NotEqual(t, baseID, reopened, "the stale upload is reopened under a new id")
+	mediaID, uploadURL := request()
+	assert.Equal(t, langfuseMediaID(hash), mediaID, "the SDK's media id is kept when a stale upload is reopened")
 	require.NotNil(t, uploadURL)
 	again, uploadURL := request()
-	assert.Equal(t, reopened, again, "the open reopened upload is reused")
+	assert.Equal(t, mediaID, again, "the open reopened upload is reused")
 	require.NotNil(t, uploadURL)
 	uploadPath := strings.TrimPrefix(*uploadURL, "http://bifrost.test")
 	require.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodPut, uploadPath, map[string]string{"Content-Type": "image/png"}, real).Response.StatusCode())
 	done, uploadURL := request()
-	assert.Equal(t, reopened, done, "a finished reopened upload is found by the file's hash")
+	assert.Equal(t, mediaID, done, "a finished reopened upload is found by the file's hash")
 	assert.Nil(t, uploadURL, "a file the project already holds is not uploaded again")
 }
 

@@ -2045,6 +2045,25 @@
 			"deleteTraceConfirm": "Delete this trace? This cannot be undone.",
 			"noProjects": "There is no project yet. Create a tracing key first."
 		},
+		"attachments": {
+			"heading": "Attachments ({{count}})",
+			"missing": "The file was not uploaded",
+			"unknownType": "Unknown type",
+			"open": "Open",
+			"download": "Download",
+			"loadOutside": "미리보기 불러오기",
+			"name": {
+				"image": "이미지 {{index}}",
+				"audio": "오디오 {{index}}",
+				"video": "동영상 {{index}}",
+				"file": "파일 {{index}}"
+			},
+			"kind": {
+				"upload": "uploaded",
+				"inline": "inline",
+				"url": "link"
+			}
+		},
 		"review": {
 			"tab": "Review",
 			"activityTab": "Activity",
@@ -2151,6 +2170,7 @@
 			"threadTab": "Thread",
 			"showHTTP": "Show {{count}} HTTP spans",
 			"noThread": "This trace holds no model conversation.",
+			"openSpan": "Open span",
 			"noSpans": "No spans have arrived yet.",
 			"error": "Error",
 			"partial": "Still arriving",

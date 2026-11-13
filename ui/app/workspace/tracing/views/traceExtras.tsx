@@ -12,6 +12,7 @@ import {
 	useDeleteTraceScoreMutation,
 	useSaveTraceScoreMutation,
 } from "@/lib/store";
+import { getLocale } from "@/lib/i18n";
 import type { TraceDetail, TraceSpan } from "@/lib/types/traces";
 import i18n from "i18next";
 import { Trash2 } from "lucide-react";
@@ -228,7 +229,7 @@ function ActivityTab({ detail, span }: { detail: TraceDetail; span: TraceSpan })
 				<div key={comment.id} className="rounded-md border p-3 text-sm" data-testid={`trace-activity-comment-${comment.id}`}>
 					<div className="text-muted-foreground mb-1 flex items-center gap-2 text-xs">
 						<span>{comment.author || (comment.source === "sdk" ? t("tracing.review.sourceSdk") : t("tracing.review.sourceHuman"))}</span>
-						<span>{new Date(comment.created_at).toLocaleString()}</span>
+						<span>{new Date(comment.created_at).toLocaleString(getLocale())}</span>
 						{comment.source === "human" && (
 							<Button
 								variant="ghost"

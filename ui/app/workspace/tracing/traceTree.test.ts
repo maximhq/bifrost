@@ -6,6 +6,7 @@ import {
 	pageOffsets,
 	paginationForSort,
 	rowIndent,
+	spanAttachments,
 	spanUsage,
 	storedPageSize,
 	TIMELINE_MAX_INDENT_DEPTH,
@@ -236,5 +237,202 @@ describe("traceCostState", () => {
 
 	it("reads a zero amount next to unpriced calls as partial: a call priced at zero is priced", () => {
 		expect(traceCostState({ cost: 0, unpriced_span_count: 2 })).toBe("partial");
+	});
+});
+
+describe("spanAttachments", () => {
+	const png = "iVBORw0KGgo=";
+	it("gives Braintrust attachment keys that differ only in punctuation their own upload ids", () => {
+		const idOf = (key: string) =>
+			spanAttachments(span("a", undefined, 0, 1, { input: JSON.stringify({ file: { type: "braintrust_attachment", key } }) }))[0].uploadId;
+		expect(idOf("a.b")).toBe("bt-p1.a_2eb");
+		expect(idOf("a/b")).toBe("bt-p1.a_2fb");
+		expect(idOf("é")).toBe("bt-p1._c3_a9");
+	});
+	it("finds every attachment form an SDK sends, once each", () => {
+		const found = spanAttachments(
+			span("a", undefined, 0, 1, {
+				// Braintrust: an uploaded attachment and an external one.
+				input: JSON.stringify({
+					file: { type: "braintrust_attachment", key: "k1/report.pdf", filename: "report.pdf", content_type: "application/pdf" },
+					link: { type: "external_attachment", url: "https://example.com/cat.png", filename: "cat.png", content_type: "image/png" },
+					// OpenAI-style image part, Anthropic base64 image, OTel GenAI blob and uri parts.
+					messages: [
+						{ role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${png}` } }] },
+						{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: png } }] },
+						{ role: "user", parts: [{ type: "blob", modality: "audio", mime_type: "audio/wav", content: png }] },
+						{ role: "user", parts: [{ type: "uri", modality: "image", mime_type: "image/webp", uri: "https://example.com/dog.webp" }] },
+					],
+				}),
+				// Langfuse: media tokens inside text, and the same token twice.
+				output:
+					"see @@@langfuseMedia:type=image/png|id=lfabc-123|source=bytes@@@ and @@@langfuseMedia:type=image/png|id=lfabc-123|source=bytes@@@",
+				// OpenInference flattened image message, rebuilt into an object by the ingest mapper.
+				metadata: { image: { url: "https://example.com/chart.jpg" } },
+			}),
+		);
+		const summary = found.map((a) => [a.kind, a.field, a.contentType, a.uploadId ?? a.src?.slice(0, 22)]);
+		expect(summary).toEqual([
+			["upload", "input", "application/pdf", "bt-p1.k1_2freport_2epdf"],
+			["url", "input", "image/png", "https://example.com/ca"],
+			["inline", "input", "image/png", "data:image/png;base64,"],
+			["inline", "input", "image/jpeg", "data:image/jpeg;base64"],
+			["inline", "input", "audio/wav", "data:audio/wav;base64,"],
+			["url", "input", "image/webp", "https://example.com/do"],
+			["upload", "output", "image/png", "lf-p1-lfabc-123"],
+			["url", "metadata", "image/jpeg", "https://example.com/ch"],
+		]);
+		expect(found[0].name).toBe("report.pdf");
+	});
+
+	it("reads an image part's URL as an image when the URL has no file extension", () => {
+		const found = spanAttachments(
+			span("i", undefined, 0, 1, {
+				input: JSON.stringify([{ role: "user", content: [{ type: "image_url", image_url: { url: "https://example.com/image?id=123" } }] }]),
+			}),
+		);
+		expect(found.map((a) => [a.kind, a.contentType, a.src])).toEqual([["url", "image/*", "https://example.com/image?id=123"]]);
+	});
+
+	it("leaves generated names to the UI and keeps an SDK filename", () => {
+		const found = spanAttachments(
+			span("n", undefined, 0, 1, {
+				input: JSON.stringify({
+					file: { type: "braintrust_attachment", key: "k1", filename: "report.pdf", content_type: "application/pdf" },
+					parts: [{ type: "blob", mime_type: "image/png", content: png }],
+				}),
+				output: `data:audio/wav;base64,${png} data:text/plain;base64,${png}`,
+			}),
+		);
+		expect(found.map((a) => [a.name, a.media, a.position])).toEqual([
+			["report.pdf", "file", 1],
+			["", "image", 2],
+			["", "audio", 3],
+			["", "file", 4],
+		]);
+	});
+
+	it("does not read an inherited object property as a file type", () => {
+		const found = spanAttachments(
+			span("x", undefined, 0, 1, {
+				input: JSON.stringify({ link: { type: "external_attachment", url: "https://example.com/file.constructor" } }),
+			}),
+		);
+		expect(found.map((a) => [a.kind, a.contentType, a.media])).toEqual([["url", "", "file"]]);
+	});
+
+	it("finds nothing in a plain span", () => {
+		expect(spanAttachments(span("b", undefined, 0, 1, { input: '{"q": "hi"}', output: "hello https://example.com" }))).toEqual([]);
+	});
+});
+describe("buildThread attachments", () => {
+	it("keeps binary parts out of the text and attaches them to the message", () => {
+		const call = span("c", undefined, 0, 1, {
+			kind: "llm",
+			input: JSON.stringify([
+				{
+					role: "user",
+					parts: [
+						{ type: "text", content: "Weather where this photo was taken?" },
+						{ type: "blob", modality: "image", mime_type: "image/png", content: "iVBORw0KGgo=" },
+						{ type: "uri", modality: "image", mime_type: "image/png", uri: "https://example.com/a.png" },
+					],
+				},
+				{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } }] },
+			]),
+			output: "Oslo",
+		});
+		const thread = buildThread([call]);
+		expect(thread.map((m) => [m.role, m.text, m.attachments.map((a) => a.kind)])).toEqual([
+			["user", "Weather where this photo was taken?", ["inline", "url"]],
+			["user", "", ["inline"]],
+			["assistant", "Oslo", []],
+		]);
+	});
+
+	it("attaches the file a plain-string reply carries", () => {
+		const call = span("r", undefined, 0, 1, {
+			kind: "llm",
+			input: JSON.stringify([{ role: "user", content: "Draw a cat" }]),
+			output: "@@@langfuseMedia:type=image/png|id=cat-1|source=bytes@@@",
+		});
+		const reply = buildThread([call]).find((m) => m.role === "assistant");
+		expect(reply?.attachments.map((a) => [a.kind, a.uploadId])).toEqual([["upload", "lf-p1-cat-1"]]);
+		expect(reply?.text).toBe("");
+	});
+
+	it("shows a reply's words without the encoded file it carries", () => {
+		const png = "data:image/png;base64,iVBORw0KGgo=";
+		const call = span("d", undefined, 0, 1, {
+			kind: "llm",
+			input: JSON.stringify([{ role: "user", content: `Describe ${png}` }]),
+			output: `Here is the cat: ${png}`,
+		});
+		const thread = buildThread([call]);
+		expect(thread.map((m) => [m.role, m.text, m.attachments.map((a) => a.src)])).toEqual([
+			["user", "Describe", [png]],
+			["assistant", "Here is the cat:", [png]],
+		]);
+	});
+
+	it("keeps text that only starts with data: or contains it in a word", () => {
+		const yaml = "metadata:\n  outer:\n    inner: value";
+		const call = span("e", undefined, 0, 1, {
+			kind: "llm",
+			input: JSON.stringify([{ role: "user", content: "data: keep these values" }]),
+			output: yaml,
+		});
+		const thread = buildThread([call]);
+		expect(thread.map((m) => [m.role, m.text])).toEqual([
+			["user", "data: keep these values"],
+			["assistant", yaml],
+		]);
+	});
+
+	it("drops a message that is only an encoded file to its attachment", () => {
+		const png = "data:image/png;base64,iVBORw0KGgo=";
+		const call = span("g", undefined, 0, 1, { kind: "llm", input: JSON.stringify([{ role: "user", content: png }]) });
+		const [message] = buildThread([call]);
+		expect([message.text, message.attachments.map((a) => a.src)]).toEqual(["", [png]]);
+	});
+
+	it("keeps the spacing of a message around the encoded file it removes", () => {
+		const png = "data:image/png;base64,iVBORw0KGgo=";
+		const call = span("f", undefined, 0, 1, {
+			kind: "llm",
+			output: `config:\n  a:  1\nfile ${png}  here\n\n${png}\nend`,
+		});
+		const [reply] = buildThread([call]);
+		expect(reply.text).toBe("config:\n  a:  1\nfile here\n\nend");
+	});
+});
+describe("buildThread text around embedded files", () => {
+	const thread = (content: string) =>
+		buildThread([span("c", undefined, 0, 1, { kind: "llm", input: JSON.stringify([{ role: "user", content }]) })]);
+
+	it("keeps the words that follow a data URL in a string message", () => {
+		const [message] = thread("data:image/png;base64,aGVsbG8= Please describe it.");
+		expect(message.text).toBe("Please describe it.");
+		expect(message.attachments).toHaveLength(1);
+	});
+
+	it("keeps a data URL the attachment reader cannot extract as the message text", () => {
+		const [message] = thread("data:text/plain,hello");
+		expect(message.text).toBe("data:text/plain,hello");
+		expect(message.attachments).toHaveLength(0);
+	});
+
+	it("drops a message that is only a base64 data URL from the text, keeping its attachment", () => {
+		const [message] = thread("data:image/png;base64,aGVsbG8=");
+		expect(message.text).toBe("");
+		expect(message.attachments).toHaveLength(1);
+	});
+
+	it("finds the end of a long whitespace run in linear time", () => {
+		const text = "a" + " ".repeat(64 * 1024) + "x data:image/png;base64,aGVsbG8=";
+		const started = performance.now();
+		const [message] = thread(text);
+		expect(performance.now() - started).toBeLessThan(1000);
+		expect(message.attachments).toHaveLength(1);
 	});
 });
