@@ -45,6 +45,7 @@ ModelProvider:
     - kimchi
     - soniox
     - coreweave_forge
+    - voyage
 
 Fallback:
   type: object
