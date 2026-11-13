@@ -9,6 +9,7 @@ import {
 	spanUsage,
 	storedPageSize,
 	TIMELINE_MAX_INDENT_DEPTH,
+	traceCostState,
 	TREE_INDENT_PX,
 } from "./traceTree";
 
@@ -216,5 +217,24 @@ describe("rowIndent", () => {
 		expect(rowIndent(3, true)).toBe(3 * TREE_INDENT_PX);
 		expect(rowIndent(TIMELINE_MAX_INDENT_DEPTH, true)).toBe(TIMELINE_MAX_INDENT_DEPTH * TREE_INDENT_PX);
 		expect(rowIndent(10, true)).toBe(TIMELINE_MAX_INDENT_DEPTH * TREE_INDENT_PX);
+	});
+});
+
+describe("traceCostState", () => {
+	it("reads a trace with every call priced as priced", () => {
+		expect(traceCostState({ cost: 0.02, unpriced_span_count: 0 })).toBe("priced");
+		expect(traceCostState({ cost: 0, unpriced_span_count: 0 })).toBe("priced");
+	});
+
+	it("reads a trace with no priced call as unpriced", () => {
+		expect(traceCostState({ unpriced_span_count: 2 })).toBe("unpriced");
+	});
+
+	it("reads a priced amount next to unpriced calls as partial", () => {
+		expect(traceCostState({ cost: 0.02, unpriced_span_count: 1 })).toBe("partial");
+	});
+
+	it("reads a zero amount next to unpriced calls as partial: a call priced at zero is priced", () => {
+		expect(traceCostState({ cost: 0, unpriced_span_count: 2 })).toBe("partial");
 	});
 });
