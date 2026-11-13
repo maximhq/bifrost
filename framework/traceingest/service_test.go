@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -38,16 +37,14 @@ func (testLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEventBuild
 type fakeConfig struct {
 	mu              sync.Mutex
 	projects        map[string]*tables.TableTraceProject
-	keys            map[string]*tables.TableTracingKey
 	lookups         int
 	failGet         bool // GetTraceProject fails, as a config store outage would
 	failAfterCreate bool // GetTraceProject fails once a project was created, as a lagging read would
 	created         bool
-	onKeyRead       func() // runs once when a key is read for a grant, as a concurrent request would
 }
 
 func newFakeConfig() *fakeConfig {
-	return &fakeConfig{projects: map[string]*tables.TableTraceProject{}, keys: map[string]*tables.TableTracingKey{}}
+	return &fakeConfig{projects: map[string]*tables.TableTraceProject{}}
 }
 
 func (f *fakeConfig) GetTraceProject(_ context.Context, id string) (*tables.TableTraceProject, error) {
@@ -89,77 +86,6 @@ func (f *fakeConfig) CreateTraceProject(_ context.Context, project *tables.Table
 	return nil
 }
 
-// GetTracingKey returns a copy of the key, as the config store reads a row.
-func (f *fakeConfig) GetTracingKey(_ context.Context, id string) (*tables.TableTracingKey, error) {
-	f.mu.Lock()
-	var found *tables.TableTracingKey
-	for _, key := range f.keys {
-		if key.ID == id {
-			copied := *key
-			copied.ProjectIDs = slices.Clone(key.ProjectIDs)
-			found = &copied
-		}
-	}
-	hook := f.onKeyRead
-	f.onKeyRead = nil
-	f.mu.Unlock()
-	if found == nil {
-		return nil, configstore.ErrNotFound
-	}
-	if hook != nil {
-		hook()
-	}
-	return found, nil
-}
-
-func (f *fakeConfig) GetTracingKeyByHash(_ context.Context, hash string) (*tables.TableTracingKey, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.lookups++
-	if key, ok := f.keys[hash]; ok {
-		return key, nil
-	}
-	return nil, configstore.ErrNotFound
-}
-
-func (f *fakeConfig) UpdateTracingKey(_ context.Context, key *tables.TableTracingKey) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.keys[key.KeyHash] = key
-	return nil
-}
-
-func (f *fakeConfig) TouchTracingKey(context.Context, string, time.Time) error { return nil }
-
-func (f *fakeConfig) GrantTracingKeyProject(_ context.Context, keyID, projectID string) error {
-	f.mu.Lock()
-	hook := f.onKeyRead
-	f.onKeyRead = nil
-	f.mu.Unlock()
-	if hook != nil {
-		hook()
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, key := range f.keys {
-		if key.ID == keyID {
-			if !key.AllowsProject(projectID) {
-				key.ProjectIDs = append(slices.Clone(key.ProjectIDs), projectID)
-			}
-			return nil
-		}
-	}
-	return configstore.ErrNotFound
-}
-
-func (f *fakeConfig) addKey(value string, key *tables.TableTracingKey) {
-	key.SetValue(value)
-	if key.ID == "" {
-		key.ID = "key-" + key.Name
-	}
-	f.keys[key.KeyHash] = key
-}
-
 type testEnv struct {
 	service *Service
 	store   logstore.LogStore
@@ -176,15 +102,15 @@ func newTestEnv(t *testing.T, cfg Config) *testEnv {
 	config := newFakeConfig()
 	project := &tables.TableTraceProject{ID: "p1", Name: "agent"}
 	config.projects[project.ID] = project
-	config.addKey("bf-tr-test", &tables.TableTracingKey{Name: "ci", ProjectIDs: []string{"p1"}, DefaultProjectID: "p1", LogContent: true, Enabled: true})
+	if cfg.DefaultProjectName == "" {
+		cfg.DefaultProjectName = project.Name
+	}
 	service := NewService(store, config, cfg, testLogger{})
 	t.Cleanup(func() {
 		service.Close()
 		_ = store.Close(ctx)
 	})
-	principal, err := service.Authenticate(ctx, "bf-tr-test")
-	require.NoError(t, err)
-	return &testEnv{service: service, store: store, config: config, project: project, key: principal}
+	return &testEnv{service: service, store: store, config: config, project: project, key: AdminPrincipal()}
 }
 
 // retentionLive is a live store whose client settings keep logs for days.
@@ -211,7 +137,6 @@ func TestIngestStoresSpansBeforeItReturns(t *testing.T) {
 	stored, err := env.store.ListTraceSpans(ctx, "p1", "t1")
 	require.NoError(t, err)
 	require.Len(t, stored, 2, "both spans are stored when the ack is sent")
-	assert.Equal(t, "key-ci", stored[0].TracingKeyID)
 	parts, err := env.store.ListTraceSpanParts(ctx, "p1", "t1", "llm")
 	require.NoError(t, err)
 	require.Len(t, parts, 1)
@@ -350,114 +275,160 @@ func TestIngestAppliesContentSwitchAndMasking(t *testing.T) {
 	assert.NotContains(t, parts[0].Payload, "secret")
 }
 
-// TestKeysAreBoundToProjects pins isolation: no key is rejected, a disabled key is rejected, a key
-// cannot write outside its projects, and only a key allowed to create projects makes a new one.
-func TestKeysAreBoundToProjects(t *testing.T) {
+// TestProjectsResolveByNameAndScopedPrincipals pins project resolution: a request that names no
+// project goes to the default one, a name is created on first use, and a scoped principal (an
+// enterprise API key) writes only to its own projects.
+func TestProjectsResolveByNameAndScopedPrincipals(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t, Config{})
-	_, err := env.service.Authenticate(ctx, "")
-	assert.ErrorIs(t, err, ErrUnauthorized)
-	_, err = env.service.Authenticate(ctx, "bf-tr-unknown")
-	assert.ErrorIs(t, err, ErrUnauthorized)
-	env.config.addKey("bf-tr-off", &tables.TableTracingKey{Name: "off", ProjectIDs: []string{"p1"}, Enabled: false})
-	_, err = env.service.Authenticate(ctx, "bf-tr-off")
-	assert.ErrorIs(t, err, ErrUnauthorized)
+	admin := AdminPrincipal()
 
-	lookups := env.config.lookups
-	_, err = env.service.Authenticate(ctx, "bf-tr-test")
+	project, err := env.service.ResolveProject(ctx, admin, "")
 	require.NoError(t, err)
-	assert.Equal(t, lookups, env.config.lookups, "a verified key is served from the cache")
-
-	other := &tables.TableTraceProject{ID: "p2", Name: "billing"}
-	env.config.projects["p2"] = other
-	_, err = env.service.ResolveProject(ctx, env.key, "billing")
-	assert.ErrorIs(t, err, ErrForbidden)
-	assert.ErrorIs(t, env.service.Ingest(ctx, env.key, other, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t", SpanID: "s"}}), ErrForbidden)
-	_, err = env.service.ResolveProject(ctx, env.key, "brand-new")
-	assert.ErrorIs(t, err, ErrForbidden, "this key may not create projects")
-
-	project, err := env.service.ResolveProject(ctx, env.key, "")
-	require.NoError(t, err)
-	assert.Equal(t, "p1", project.ID, "no project named means the key's default")
-	byName, err := env.service.ResolveProject(ctx, env.key, "agent")
+	assert.Equal(t, "p1", project.ID, "no project named means the default project")
+	byName, err := env.service.ResolveProject(ctx, admin, "agent")
 	require.NoError(t, err)
 	assert.Equal(t, "p1", byName.ID)
+	created, err := env.service.ResolveProject(ctx, admin, "brand-new")
+	require.NoError(t, err)
+	assert.Equal(t, "brand-new", created.Name, "a project an SDK names is created on first use")
+	again, err := env.service.ResolveProject(ctx, admin, "brand-new")
+	require.NoError(t, err)
+	assert.Equal(t, created.ID, again.ID)
 
-	env.config.addKey("bf-tr-maker", &tables.TableTracingKey{Name: "maker", CanCreateProjects: true, LogContent: true, Enabled: true})
-	maker, err := env.service.Authenticate(ctx, "bf-tr-maker")
+	fresh := newTestEnv(t, Config{DefaultProjectName: DefaultProjectName})
+	defaulted, err := fresh.service.ResolveProject(ctx, admin, "")
 	require.NoError(t, err)
-	created, err := env.service.ResolveProject(ctx, maker, "brand-new")
+	assert.Equal(t, DefaultProjectName, defaulted.Name, "the default project is created on first use")
+
+	scoped := &Principal{ProjectIDs: []string{"p1"}, LogContent: true}
+	_, err = env.service.ResolveProject(ctx, scoped, "brand-new")
+	assert.ErrorIs(t, err, ErrForbidden, "a scoped principal cannot write to another project")
+	_, err = env.service.ResolveProject(ctx, scoped, "never-made")
+	assert.ErrorIs(t, err, ErrForbidden, "a scoped principal cannot create projects")
+	assert.ErrorIs(t, env.service.Ingest(ctx, scoped, created, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t", SpanID: "s"}}), ErrForbidden)
+	own, err := env.service.ResolveProject(ctx, scoped, "")
 	require.NoError(t, err)
-	assert.Equal(t, "brand-new", created.Name)
-	require.NoError(t, env.service.Ingest(ctx, maker, created, logstore.TraceSourceBraintrust, []*SpanPart{{TraceID: "t", SpanID: "s", StartTime: at(0)}}))
-	again, err := env.service.Authenticate(ctx, "bf-tr-maker")
-	require.NoError(t, err)
-	assert.Contains(t, again.ProjectIDs, created.ID, "the key is bound to the project it created")
+	assert.Equal(t, "p1", own.ID, "a principal scoped to one project defaults to it")
+
+	// A scoped principal could never use a project it creates, so it is refused before any write.
+	scopedCreator := &Principal{ProjectIDs: []string{"p1"}, LogContent: true, CanCreateProjects: true}
+	_, err = env.service.ResolveProject(ctx, scopedCreator, "orphan")
+	assert.ErrorIs(t, err, ErrForbidden)
+	_, err = env.config.GetTraceProjectByName(ctx, "orphan")
+	assert.ErrorIs(t, err, configstore.ErrNotFound, "a refused creation leaves no project behind")
 }
 
-// failingGrantConfig fails every key grant.
-type failingGrantConfig struct{ *fakeConfig }
-
-func (failingGrantConfig) GrantTracingKeyProject(context.Context, string, string) error {
-	return errors.New("database went away")
-}
-
-// The hook on the context hears of a project the moment its row is committed, before the key is
-// bound to it, so a failed grant does not leave a created project unreported.
-func TestResolveProjectReportsACreatedProjectBeforeTheGrant(t *testing.T) {
+// The hook on the context hears of a project the moment its row is committed.
+func TestResolveProjectReportsACreatedProject(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t, Config{})
-	env.config.addKey("bf-tr-maker", &tables.TableTracingKey{Name: "maker", CanCreateProjects: true, LogContent: true, Enabled: true})
-	maker, err := env.service.Authenticate(ctx, "bf-tr-maker")
-	require.NoError(t, err)
-
 	var created []string
 	hooked := WithProjectCreatedHook(ctx, func(project *tables.TableTraceProject) { created = append(created, project.Name) })
-	_, err = env.service.ResolveProject(hooked, maker, "brand-new")
+	_, err := env.service.ResolveProject(hooked, AdminPrincipal(), "brand-new")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"brand-new"}, created)
-	_, err = env.service.ResolveProject(hooked, maker, "brand-new")
+	_, err = env.service.ResolveProject(hooked, AdminPrincipal(), "brand-new")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"brand-new"}, created, "an existing project is not reported again")
-
-	failing := NewService(env.store, failingGrantConfig{env.config}, Config{}, testLogger{})
-	t.Cleanup(failing.Close)
-	failMaker, err := failing.Authenticate(ctx, "bf-tr-maker")
-	require.NoError(t, err)
-	created = nil
-	_, err = failing.ResolveProject(hooked, failMaker, "second")
-	require.Error(t, err, "the grant fails")
-	assert.Equal(t, []string{"second"}, created, "the committed project was reported before the grant ran")
 }
 
-// Two requests of one key that each create a project both keep their grant: a grant is added to
-// the key's current projects, not to a copy read before another request granted one.
-func TestConcurrentProjectCreationsKeepEveryGrant(t *testing.T) {
+// gatedConfig holds a project read until the test releases it.
+type gatedConfig struct {
+	*fakeConfig
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedConfig) GetTraceProject(ctx context.Context, id string) (*tables.TableTraceProject, error) {
+	g.entered <- struct{}{}
+	<-g.release
+	return g.fakeConfig.GetTraceProject(ctx, id)
+}
+
+// TestProjectReadBeforeAnInvalidationIsNotCached pins the project cache against an edit: a read that
+// started before InvalidateProjects must not publish its older copy after it.
+func TestProjectReadBeforeAnInvalidationIsNotCached(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t, Config{})
-	env.config.addKey("bf-tr-maker", &tables.TableTracingKey{Name: "maker", ProjectIDs: []string{"p1"}, CanCreateProjects: true, LogContent: true, Enabled: true})
-	maker, err := env.service.Authenticate(ctx, "bf-tr-maker")
-	require.NoError(t, err)
-	var second *tables.TableTraceProject
-	env.config.onKeyRead = func() {
-		other, err := env.service.Authenticate(ctx, "bf-tr-maker")
-		require.NoError(t, err)
-		second, err = env.service.ResolveProject(ctx, other, "second")
-		require.NoError(t, err)
-	}
-	first, err := env.service.ResolveProject(ctx, maker, "first")
-	require.NoError(t, err)
-	require.NotNil(t, second)
+	gated := &gatedConfig{fakeConfig: env.config, entered: make(chan struct{}), release: make(chan struct{})}
+	service := NewService(env.store, gated, Config{DefaultProjectName: env.project.Name}, testLogger{})
+	defer service.Close()
 
-	key, err := env.config.GetTracingKey(ctx, maker.KeyID)
-	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"p1", first.ID, second.ID}, key.ProjectIDs, "both grants are kept")
+	for name, load := range map[string]func() error{
+		"by id": func() error { _, err := service.cachedProject(ctx, "p1"); return err },
+		"resolve": func() error {
+			_, err := service.ResolveProject(ctx, AdminPrincipal(), "p1")
+			return err
+		},
+	} {
+		service.InvalidateProjects()
+		done := make(chan error, 1)
+		go func() { done <- load() }()
+		<-gated.entered
+		service.InvalidateProjects()
+		gated.release <- struct{}{}
+		require.NoError(t, <-done, name)
+		_, cached := service.projects.Get("p1")
+		assert.False(t, cached, "%s: a copy read before the invalidation stays out of the cache", name)
+	}
 }
 
-// TestRetentionAndRateLimit pins per-project retention and the per-key span cap.
+// scoreRecorder records each batch of scores handed to the store.
+type scoreRecorder struct {
+	logstore.LogStore
+	batches [][]*logstore.TraceScore
+}
+
+func (r *scoreRecorder) UpsertTraceScores(ctx context.Context, scores []*logstore.TraceScore) error {
+	r.batches = append(r.batches, scores)
+	return r.LogStore.UpsertTraceScores(ctx, scores)
+}
+
+// TestAddScoresWritesOneRowPerID pins that a batch naming one score id twice reaches the store once,
+// with the later copy: PostgreSQL refuses a multi-row upsert that touches the same row twice. Scores
+// sent without ids are never collapsed: each gets its own id.
+func TestAddScoresWritesOneRowPerID(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, Config{})
+	recorder := &scoreRecorder{LogStore: env.store}
+	service := NewService(recorder, env.config, Config{DefaultProjectName: env.project.Name}, testLogger{})
+	defer service.Close()
+
+	require.NoError(t, service.AddScores(ctx, env.key, env.project, []*logstore.TraceScore{
+		{ID: "dup", TraceID: "t1", Name: "quality", Value: new(1.0), Source: logstore.TraceAuthorSDK},
+		{ID: "other", TraceID: "t1", Name: "quality", Value: new(5.0), Source: logstore.TraceAuthorSDK},
+		{ID: "dup", TraceID: "t1", Name: "quality", Value: new(2.0), Source: logstore.TraceAuthorSDK},
+		{TraceID: "t2", Name: "derived", Value: new(3.0), Source: logstore.TraceAuthorSDK},
+		{TraceID: "t2", Name: "derived", Value: new(4.0), Source: logstore.TraceAuthorSDK},
+	}))
+	require.Len(t, recorder.batches, 1)
+	values := map[string]float64{}
+	for _, score := range recorder.batches[0] {
+		_, seen := values[score.ID]
+		require.False(t, seen, "score %s is written twice in one batch", score.ID)
+		values[score.ID] = *score.Value
+	}
+	assert.Len(t, values, 4, "the two id-less scores are both kept")
+	assert.Equal(t, 2.0, values["dup"], "the later copy wins")
+	assert.Equal(t, 5.0, values["other"])
+	var idless []float64
+	for id, value := range values {
+		if id != "dup" && id != "other" {
+			idless = append(idless, value)
+		}
+	}
+	assert.ElementsMatch(t, []float64{3.0, 4.0}, idless)
+}
+
+// TestRetentionAndRateLimit pins per-project retention and the span rate cap.
 func TestRetentionAndRateLimit(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t, Config{MaxSpansPerSecond: 2, Live: retentionLive(t, 90)})
+	// Both ingests land in one rate window.
+	for time.Now().Nanosecond() > 200_000_000 {
+		time.Sleep(10 * time.Millisecond)
+	}
 	require.NoError(t, env.service.Ingest(ctx, env.key, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t1", SpanID: "a", StartTime: at(0)}, {TraceID: "t1", SpanID: "b", StartTime: at(0)}}))
 	assert.ErrorIs(t, env.service.Ingest(ctx, env.key, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t1", SpanID: "c", StartTime: at(0)}}), ErrRateLimited)
 	spans, err := env.store.ListTraceSpans(ctx, "p1", "t1")
@@ -728,12 +699,10 @@ func TestOversizedBatchIsRefusedUnderTheCap(t *testing.T) {
 func TestCreatedProjectIsReadBackBeforeItIsUsed(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t, Config{})
-	env.config.addKey("bf-tr-maker", &tables.TableTracingKey{Name: "maker", CanCreateProjects: true, LogContent: true, Enabled: true})
-	maker, err := env.service.Authenticate(ctx, "bf-tr-maker")
-	require.NoError(t, err)
+	maker := AdminPrincipal()
 
 	env.config.failAfterCreate = true
-	_, err = env.service.ResolveProject(ctx, maker, "lagging")
+	_, err := env.service.ResolveProject(ctx, maker, "lagging")
 	require.ErrorIs(t, err, ErrProjectNotLoaded)
 	_, cached := env.service.projects.Get("lagging")
 	assert.False(t, cached, "a project that could not be read back is not cached")
@@ -747,23 +716,6 @@ func TestCreatedProjectIsReadBackBeforeItIsUsed(t *testing.T) {
 	byName, ok := env.service.projects.Get("second")
 	require.True(t, ok, "and under its name")
 	assert.Equal(t, project.ID, byName.ID)
-}
-
-// TestUnknownKeysAreNotKeptForever pins that a key hash that matched no key is cached as a miss that
-// expires and is bounded by the live store, not kept in a map until a full invalidation.
-func TestUnknownKeysAreNotKeptForever(t *testing.T) {
-	ctx := context.Background()
-	env := newTestEnv(t, Config{})
-	_, err := env.service.Authenticate(ctx, "bf-tr-unknown")
-	require.ErrorIs(t, err, ErrUnauthorized)
-	before := env.config.lookups
-	_, err = env.service.Authenticate(ctx, "bf-tr-unknown")
-	require.ErrorIs(t, err, ErrUnauthorized)
-	assert.Equal(t, before, env.config.lookups, "a miss is answered from the cache")
-	hash := tables.HashTracingKey("bf-tr-unknown")
-	expiry, ok := env.service.keys.Expiry(hash)
-	require.True(t, ok)
-	assert.WithinDuration(t, time.Now().Add(missCacheTTL), expiry, 2*time.Second, "a miss expires after missCacheTTL")
 }
 
 // TestIngestKeepsRepeatedValuesOfOneRequestInOrder pins the order of updates inside one request: a
@@ -823,14 +775,12 @@ func TestIngestRefoldsWhenAnotherWriterStoredPartsMeanWhile(t *testing.T) {
 	config := newFakeConfig()
 	project := &tables.TableTraceProject{ID: "p1", Name: "agent"}
 	config.projects[project.ID] = project
-	config.addKey("bf-tr-test", &tables.TableTracingKey{Name: "ci", ProjectIDs: []string{"p1"}, DefaultProjectID: "p1", LogContent: true, Enabled: true})
 	service := NewService(store, config, Config{}, testLogger{})
 	t.Cleanup(func() {
 		service.Close()
 		_ = inner.Close(ctx)
 	})
-	principal, err := service.Authenticate(ctx, "bf-tr-test")
-	require.NoError(t, err)
+	principal := AdminPrincipal()
 	require.NoError(t, service.Ingest(ctx, principal, project, logstore.TraceSourceBraintrust, []*SpanPart{
 		{TraceID: "t1", SpanID: "s", Name: "tool", StartTime: at(0), Output: "mine"},
 	}))
@@ -883,8 +833,7 @@ func newBlockedCommit(t *testing.T) (*Service, *blockingPartsStore, *testEnv, ch
 	env := newTestEnv(t, Config{})
 	store := &blockingPartsStore{TraceStore: env.store, entered: make(chan struct{}), release: make(chan struct{})}
 	service := NewService(store, env.config, Config{}, testLogger{})
-	principal, err := service.Authenticate(context.Background(), "bf-tr-test")
-	require.NoError(t, err)
+	principal := env.key
 	ingested := make(chan error, 1)
 	go func() {
 		ingested <- service.Ingest(context.Background(), principal, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t1", SpanID: "s", Kind: logstore.TraceSpanKindLLM, StartTime: at(0)}})
@@ -954,8 +903,7 @@ func TestBarrierDuringCloseWaitsForTheDrain(t *testing.T) {
 	}
 	<-closed
 	assert.ErrorIs(t, service.Barrier(context.Background()), ErrClosed)
-	principal, err := env.service.Authenticate(context.Background(), "bf-tr-test")
-	require.NoError(t, err)
+	principal := env.key
 	assert.ErrorIs(t, service.Ingest(context.Background(), principal, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t2", SpanID: "s", Kind: logstore.TraceSpanKindLLM, StartTime: at(0)}}), ErrClosed)
 }
 

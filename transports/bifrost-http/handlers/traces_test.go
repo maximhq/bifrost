@@ -56,7 +56,7 @@ func newTracesAPITestEnvWith(t *testing.T, wrap func(logstore.LogStore) logstore
 	}
 	config, err := configstore.NewConfigStore(ctx, &configstore.Config{Enabled: true, Type: configstore.ConfigStoreTypeSQLite, Config: &configstore.SQLiteConfig{Path: filepath.Join(dir, "config.db")}}, logger)
 	require.NoError(t, err)
-	service := traceingest.NewService(store, config, traceingest.Config{}, logger)
+	service := traceingest.NewService(store, config, traceingest.Config{DefaultProjectName: "agent"}, logger)
 	t.Cleanup(func() {
 		service.Close()
 		_ = store.Close(ctx)
@@ -90,10 +90,10 @@ func (e *tracesAPITestEnv) call(t *testing.T, method, uri string, body any, out 
 	return ctx.Response.StatusCode()
 }
 
-// TestTracingKeysAndProjectsAPI pins the management API: a key's value is returned once and never
-// again, a key must be bound to real projects, an edit reaches the ingest path at once, and
-// deleting a project removes its traces and the bindings keys held to it.
-func TestTracingKeysAndProjectsAPI(t *testing.T) {
+// TestTracingProjectsAndReadAPI pins the dashboard API: projects are created and validated, a trace
+// opens before its first rollup, the lists and overview read it, the connect info names each SDK's
+// URL and whether credentials are needed, and deleting a project removes its traces.
+func TestTracingProjectsAndReadAPI(t *testing.T) {
 	ctx := context.Background()
 	env := newTracesAPITestEnv(t)
 
@@ -107,29 +107,7 @@ func TestTracingKeysAndProjectsAPI(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": " "}, nil))
 	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "x", "retention_days": 0}, nil))
 
-	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "ci"}, nil), "a key with no project and no create permission can write nowhere")
-	assert.Equal(t, fasthttp.StatusBadRequest, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "ci", "project_ids": []string{"missing"}}, nil))
-	var keyResponse struct {
-		Key   map[string]any `json:"key"`
-		Value string         `json:"value"`
-	}
-	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "ci", "project_ids": []string{projectID}, "default_project_id": projectID}, &keyResponse))
-	require.Contains(t, keyResponse.Value, tables.TracingKeyPrefix)
-	assert.NotContains(t, keyResponse.Key, "key_hash", "the hash is never sent to the dashboard")
-	keyID, _ := keyResponse.Key["id"].(string)
-
-	var listed struct {
-		Keys []map[string]any `json:"keys"`
-	}
-	require.Equal(t, fasthttp.StatusOK, env.call(t, "GET", "/api/traces/keys", nil, &listed))
-	require.Len(t, listed.Keys, 1)
-	raw, err := schemas.MarshalSorted(listed)
-	require.NoError(t, err)
-	assert.NotContains(t, string(raw), keyResponse.Value, "the value is shown once, at creation")
-	assert.Equal(t, true, listed.Keys[0]["log_content"], "content is stored unless the key says otherwise")
-
-	principal, err := env.service.Authenticate(ctx, keyResponse.Value)
-	require.NoError(t, err)
+	principal := traceingest.AdminPrincipal()
 	start := time.Now().UTC().Add(-time.Minute)
 	end := start.Add(time.Second)
 	require.NoError(t, env.service.Ingest(ctx, principal, &created.Project, logstore.TraceSourceOTel, []*traceingest.SpanPart{
@@ -165,20 +143,20 @@ func TestTracingKeysAndProjectsAPI(t *testing.T) {
 		assert.Equal(t, fasthttp.StatusOK, env.call(t, "GET", uri, nil, nil), uri)
 	}
 	var connect struct {
-		Endpoints map[string]string `json:"endpoints"`
+		Endpoints    map[string]string `json:"endpoints"`
+		AuthRequired bool              `json:"auth_required"`
 	}
 	require.Equal(t, fasthttp.StatusOK, env.call(t, "GET", "/api/traces/connect", nil, &connect))
 	assert.Equal(t, "http://bifrost.test/tracing/braintrust", connect.Endpoints["braintrust"])
-
-	// Disabling the key in the dashboard stops ingest on the next request.
-	require.Equal(t, fasthttp.StatusOK, env.call(t, "PUT", "/api/traces/keys/"+keyID, map[string]any{"name": "ci", "project_ids": []string{projectID}, "enabled": false}, nil))
-	_, err = env.service.Authenticate(ctx, keyResponse.Value)
-	assert.ErrorIs(t, err, traceingest.ErrUnauthorized)
+	assert.False(t, connect.AuthRequired, "with no dashboard auth, SDKs send no credential")
+	env.ingest.SetCredentials(&fakeDashboardAuth{active: true})
+	require.Equal(t, fasthttp.StatusOK, env.call(t, "GET", "/api/traces/connect", nil, &connect))
+	assert.True(t, connect.AuthRequired)
 
 	require.NoError(t, env.store.CreateTraceUpload(ctx, &logstore.TraceUpload{ID: "upload-1", ProjectID: projectID, Source: logstore.TraceSourceBraintrust}))
 	require.NoError(t, env.store.RegisterTraceExperiment(ctx, &logstore.TraceExperiment{ProjectID: projectID, ID: "exp-1", Name: "baseline", Source: logstore.TraceSourceBraintrust}))
 	require.Equal(t, fasthttp.StatusOK, env.call(t, "DELETE", "/api/traces/projects/"+projectID, nil, nil))
-	_, err = env.store.FindTraceUpload(ctx, "upload-1")
+	_, err := env.store.FindTraceUpload(ctx, "upload-1")
 	assert.ErrorIs(t, err, logstore.ErrNotFound, "the project's uploads go with it")
 	spans, err := env.store.ListTraceSpans(ctx, projectID, "t1")
 	require.NoError(t, err)
@@ -186,11 +164,7 @@ func TestTracingKeysAndProjectsAPI(t *testing.T) {
 	experiments, err := env.store.ListTraceExperiments(ctx, []string{projectID}, 10, 0)
 	require.NoError(t, err)
 	assert.Empty(t, experiments, "the project's experiments go with it")
-	key, err := env.config.GetTracingKey(ctx, keyID)
-	require.NoError(t, err)
-	assert.Empty(t, key.ProjectIDs, "the key no longer points at the deleted project")
-	assert.Equal(t, fasthttp.StatusOK, env.call(t, "DELETE", "/api/traces/keys/"+keyID, nil, nil))
-	assert.Equal(t, fasthttp.StatusNotFound, env.call(t, "DELETE", "/api/traces/keys/"+keyID, nil, nil))
+	assert.Equal(t, fasthttp.StatusNotFound, env.call(t, "DELETE", "/api/traces/projects/"+projectID, nil, nil))
 }
 
 // failingDeleteStore fails the first DeleteTraces, as a database that drops mid-delete would.
@@ -343,12 +317,7 @@ func TestDeleteProjectRetryWaitsForPendingCommits(t *testing.T) {
 		Project tables.TableTraceProject `json:"project"`
 	}
 	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "agent"}, &created))
-	var keyResponse struct {
-		Value string `json:"value"`
-	}
-	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "ci", "project_ids": []string{created.Project.ID}, "default_project_id": created.Project.ID}, &keyResponse))
-	principal, err := env.service.Authenticate(ctx, keyResponse.Value)
-	require.NoError(t, err)
+	principal := traceingest.AdminPrincipal()
 
 	// The writer is released on every exit, before the service closes, so a failed step does not
 	// leave the committer waiting.
@@ -438,8 +407,7 @@ func (e *tracesAPITestEnv) callForAudit(t *testing.T, method, uri string, body a
 	return events
 }
 
-// Every write to tracing projects and keys records its audit event once the write commits,
-// including the key bindings a project delete removes.
+// Every write to tracing projects records its audit event once the write commits.
 func TestTracingConfigWritesAreAudited(t *testing.T) {
 	env := newTracesAPITestEnv(t)
 	var created struct {
@@ -449,14 +417,7 @@ func TestTracingConfigWritesAreAudited(t *testing.T) {
 	projectID := created.Project.ID
 	assert.Equal(t, []string{"trace_project.updated"}, env.callForAudit(t, "PUT", "/api/traces/projects/"+projectID, map[string]any{"name": "agent 2"}, nil))
 
-	var key struct {
-		Key map[string]any `json:"key"`
-	}
-	assert.Equal(t, []string{"tracing_key.created"}, env.callForAudit(t, "POST", "/api/traces/keys", map[string]any{"name": "ci", "project_ids": []string{projectID}}, &key))
-	keyID, _ := key.Key["id"].(string)
-	assert.Equal(t, []string{"tracing_key.updated"}, env.callForAudit(t, "PUT", "/api/traces/keys/"+keyID, map[string]any{"name": "ci 2", "project_ids": []string{projectID}}, nil))
-	assert.Equal(t, []string{"tracing_key.updated", "trace_project.deleted"}, env.callForAudit(t, "DELETE", "/api/traces/projects/"+projectID, nil, nil), "the key's binding to the project is removed first")
-	assert.Equal(t, []string{"tracing_key.deleted"}, env.callForAudit(t, "DELETE", "/api/traces/keys/"+keyID, nil, nil))
+	assert.Equal(t, []string{"trace_project.deleted"}, env.callForAudit(t, "DELETE", "/api/traces/projects/"+projectID, nil, nil))
 }
 
 // The constructor refuses a missing store or config store, and accepts a missing ingest handler.
@@ -743,17 +704,13 @@ func TestTraceProjectSettingsForwardAndDelete(t *testing.T) {
 	require.Len(t, stored.Evaluators, 1, "an edit that does not send evaluators leaves the rules in place")
 	assert.Equal(t, 0.25, stored.Evaluators[0].SampleRate)
 
-	var key struct {
-		Value string `json:"value"`
-	}
-	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "ci", "project_ids": []string{projectID}, "default_project_id": projectID}, &key))
 	forwarder := traceingest.NewForwarder(nil, logger)
 	defer forwarder.Close()
 	env.ingest.SetForwarder(forwarder)
 	reqCtx := &fasthttp.RequestCtx{}
 	reqCtx.Request.Header.SetMethod(fasthttp.MethodPost)
 	reqCtx.Request.SetRequestURI("/tracing/otel/v1/traces")
-	reqCtx.Request.Header.Set("Authorization", key.Value)
+	reqCtx.Request.Header.Set("Authorization", traceTestKey)
 	reqCtx.Request.Header.SetContentType("application/x-protobuf")
 	reqCtx.Request.SetBody(otlpTestExport(t))
 	env.router.Handler(reqCtx)
@@ -783,10 +740,10 @@ func TestTraceProjectSettingsForwardAndDelete(t *testing.T) {
 	assert.Empty(t, parts, "the received parts go with the trace")
 }
 
-// TestSDKPromptFetchesAreServedFromThePromptRepository pins prompt fetches: a key reads prompts only
-// when it was given that permission, Langfuse's get_prompt and Braintrust's load_prompt both get
-// the prompt repository's messages and model settings, a version can be pinned, and a tracing key
-// never creates a prompt.
+// TestSDKPromptFetchesAreServedFromThePromptRepository pins prompt fetches: they need the dashboard
+// credentials when dashboard auth is on, Langfuse's get_prompt and Braintrust's load_prompt both get
+// the prompt repository's messages and model settings, a version can be pinned, and an SDK never
+// creates a prompt.
 func TestSDKPromptFetchesAreServedFromThePromptRepository(t *testing.T) {
 	ctx := context.Background()
 	env := newTracesAPITestEnv(t)
@@ -808,13 +765,7 @@ func TestSDKPromptFetchesAreServedFromThePromptRepository(t *testing.T) {
 		Project tables.TableTraceProject `json:"project"`
 	}
 	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "agent"}, &project))
-	newKey := func(canRead bool) map[string]string {
-		var key struct {
-			Value string `json:"value"`
-		}
-		require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "k", "project_ids": []string{project.Project.ID}, "can_read_prompts": canRead}, &key))
-		return map[string]string{"Authorization": "Bearer " + key.Value}
-	}
+	env.ingest.SetCredentials(&fakeDashboardAuth{active: true})
 	get := func(uri string, headers map[string]string) (int, map[string]any) {
 		reqCtx := &fasthttp.RequestCtx{}
 		reqCtx.Request.Header.SetMethod(fasthttp.MethodGet)
@@ -828,12 +779,10 @@ func TestSDKPromptFetchesAreServedFromThePromptRepository(t *testing.T) {
 		return reqCtx.Response.StatusCode(), body
 	}
 
-	status, _ := get("/tracing/langfuse/api/public/v2/prompts/Support%20Reply", newKey(false))
-	assert.Equal(t, fasthttp.StatusForbidden, status, "a tracing key reads prompts only when given that permission")
-	status, _ = get("/tracing/langfuse/api/public/v2/prompts/Support%20Reply", nil)
-	assert.Equal(t, fasthttp.StatusUnauthorized, status)
+	status, _ := get("/tracing/langfuse/api/public/v2/prompts/Support%20Reply", nil)
+	assert.Equal(t, fasthttp.StatusUnauthorized, status, "with dashboard auth on, a prompt fetch needs the dashboard credentials")
 
-	reader := newKey(true)
+	reader := map[string]string{"Authorization": "Bearer " + traceTestKey}
 	status, latest := get("/tracing/langfuse/api/public/v2/prompts/Support%20Reply", reader)
 	require.Equal(t, fasthttp.StatusOK, status)
 	assert.Equal(t, "chat", latest["type"])
@@ -880,20 +829,13 @@ func TestSDKPromptFetchesAreServedFromThePromptRepository(t *testing.T) {
 	write.Request.Header.Set("Authorization", reader["Authorization"])
 	write.Request.SetBody([]byte(`{"name":"x","prompt":"y"}`))
 	env.router.Handler(write)
-	assert.Equal(t, fasthttp.StatusForbidden, write.Response.StatusCode(), "a tracing key never writes a prompt, even one that may read them")
+	assert.Equal(t, fasthttp.StatusForbidden, write.Response.StatusCode(), "an SDK never writes a prompt")
 }
 
-// sdkPromptReader returns the headers of a caller allowed to read prompts through the SDK routes.
-func sdkPromptReader(t *testing.T, env *tracesAPITestEnv) map[string]string {
-	var project struct {
-		Project tables.TableTraceProject `json:"project"`
-	}
-	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "prompt-readers"}, &project))
-	var key struct {
-		Value string `json:"value"`
-	}
-	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "reader", "project_ids": []string{project.Project.ID}, "can_read_prompts": true}, &key))
-	return map[string]string{"Authorization": "Bearer " + key.Value}
+// sdkPromptReader returns the headers of a caller allowed to read prompts through the SDK routes:
+// the dashboard credentials, which SDKs authenticate with.
+func sdkPromptReader(_ *testing.T, _ *tracesAPITestEnv) map[string]string {
+	return map[string]string{"Authorization": "Bearer " + traceTestKey}
 }
 
 // sdkPromptGet calls an SDK prompt route and decodes the JSON answer.
@@ -1099,6 +1041,8 @@ func TestSDKPromptFetchOfAVersionDeletedMidReadIsNotFound(t *testing.T) {
 
 // TestSDKDatasetCallsFillEvalsDatasets pins the SDK dataset routes: a key uses datasets only when
 // given that permission, Braintrust's init_dataset() and its rows land in an evals dataset, and
+// TestSDKDatasetCallsFillEvalsDatasets pins the SDK dataset routes: they need the dashboard
+// credentials when dashboard auth is on, Braintrust's init_dataset() and its rows land in an evals dataset, and
 // Langfuse's create_dataset(), create_dataset_item() and get_dataset() read and write the same kind.
 func TestSDKDatasetCallsFillEvalsDatasets(t *testing.T) {
 	ctx := context.Background()
@@ -1109,13 +1053,7 @@ func TestSDKDatasetCallsFillEvalsDatasets(t *testing.T) {
 		Project tables.TableTraceProject `json:"project"`
 	}
 	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "agent"}, &project))
-	newKey := func(allowed bool) string {
-		var key struct {
-			Value string `json:"value"`
-		}
-		require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "k", "project_ids": []string{project.Project.ID}, "default_project_id": project.Project.ID, "can_use_datasets": allowed}, &key))
-		return key.Value
-	}
+	env.ingest.SetCredentials(&fakeDashboardAuth{active: true})
 	send := func(method, uri, auth, body string) (int, map[string]any) {
 		reqCtx := &fasthttp.RequestCtx{}
 		reqCtx.Request.Header.SetMethod(method)
@@ -1128,10 +1066,10 @@ func TestSDKDatasetCallsFillEvalsDatasets(t *testing.T) {
 		return reqCtx.Response.StatusCode(), decoded
 	}
 
-	status, _ := send("POST", "/tracing/braintrust/api/dataset/register", "Bearer "+newKey(false), `{"project_name":"agent","dataset_name":"golden"}`)
-	assert.Equal(t, fasthttp.StatusForbidden, status, "a tracing key uses datasets only when given that permission")
+	status, _ := send("POST", "/tracing/braintrust/api/dataset/register", "Bearer wrong", `{"project_name":"agent","dataset_name":"golden"}`)
+	assert.Equal(t, fasthttp.StatusUnauthorized, status, "with dashboard auth on, dataset calls need the dashboard credentials")
 
-	auth := "Bearer " + newKey(true)
+	auth := "Bearer " + traceTestKey
 	status, registered := send("POST", "/tracing/braintrust/api/dataset/register", auth, `{"project_name":"agent","dataset_name":"golden","description":"regression set"}`)
 	require.Equal(t, fasthttp.StatusOK, status)
 	datasetID := registered["dataset"].(map[string]any)["id"].(string)
@@ -1151,7 +1089,7 @@ func TestSDKDatasetCallsFillEvalsDatasets(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, spans, "a dataset record is not stored as a trace")
 
-	lf := "Basic " + base64.StdEncoding.EncodeToString([]byte("pk:"+strings.TrimPrefix(auth, "Bearer ")))
+	lf := "Basic " + base64.StdEncoding.EncodeToString([]byte(traceTestUser+":"+traceTestPassword))
 	status, created := send("POST", "/tracing/langfuse/api/public/v2/datasets", lf, `{"name":"support cases","description":"from tickets"}`)
 	require.Equal(t, fasthttp.StatusOK, status)
 	for _, required := range []string{"id", "name", "projectId", "createdAt", "updatedAt"} {
@@ -1210,12 +1148,9 @@ func TestSDKDatasetCallsRefuseWhatTheyCannotServeWhole(t *testing.T) {
 		Project tables.TableTraceProject `json:"project"`
 	}
 	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "agent"}, &project))
-	var key struct {
-		Value string `json:"value"`
-	}
-	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "k", "project_ids": []string{project.Project.ID}, "default_project_id": project.Project.ID, "can_use_datasets": true}, &key))
-	auth := "Bearer " + key.Value
-	lf := "Basic " + base64.StdEncoding.EncodeToString([]byte("pk:"+key.Value))
+	env.ingest.SetCredentials(&fakeDashboardAuth{active: true})
+	auth := "Bearer " + traceTestKey
+	lf := "Basic " + base64.StdEncoding.EncodeToString([]byte(traceTestUser+":"+traceTestPassword))
 	send := func(method, uri, auth, body string) (int, map[string]any, *fasthttp.RequestCtx) {
 		reqCtx := &fasthttp.RequestCtx{}
 		reqCtx.Request.Header.SetMethod(method)
@@ -1261,17 +1196,31 @@ func TestSDKDatasetCallsRefuseWhatTheyCannotServeWhole(t *testing.T) {
 		fmt.Fprintf(&rows, `{"id":"rec-%d","dataset_id":"%s","span_id":"rec-%d","root_span_id":"rec-%d","input":"q%d","expected":"a"}`, i, datasetID, i, i, i)
 	}
 	rows.WriteString(`],"api_version":2}`)
-	status, _, _ = send("POST", "/tracing/braintrust/logs3", auth, rows.String())
+	status, _, flushCtx := send("POST", "/tracing/braintrust/logs3", auth, rows.String())
 	require.Equal(t, fasthttp.StatusOK, status, "a flush larger than one row write is written in batches")
 	page, err := service.Rows(ctx, datasetID, datasets.RowQuery{})
 	require.NoError(t, err)
 	assert.EqualValues(t, datasets.MaxRowsPerRequest+1, page.Total)
+	flushed := liveAuditChanges(flushCtx)
+	require.Len(t, flushed, 2, "each committed batch records its own event")
+	for _, change := range flushed {
+		assert.Equal(t, "dataset.rows_added", change.EventName)
+		assert.Equal(t, datasetID, change.TargetID)
+	}
+	status, _, itemCtx := send("POST", "/tracing/langfuse/api/public/dataset-items", lf, `{"datasetName":"golden","input":"q"}`)
+	require.Equal(t, fasthttp.StatusOK, status)
+	item := liveAuditChanges(itemCtx)
+	require.Len(t, item, 1)
+	assert.Equal(t, "dataset.rows_added", item[0].EventName)
+	page, err = service.Rows(ctx, datasetID, datasets.RowQuery{})
+	require.NoError(t, err)
+	assert.EqualValues(t, datasets.MaxRowsPerRequest+2, page.Total)
 
 	status, items, _ := send("GET", "/tracing/langfuse/api/public/dataset-items?datasetName=golden&page=2&limit=500", lf, "")
 	require.Equal(t, fasthttp.StatusOK, status)
 	meta := items["meta"].(map[string]any)
 	assert.EqualValues(t, datasets.MaxRowPageSize, meta["limit"], "the page size is the size read")
-	assert.EqualValues(t, (datasets.MaxRowsPerRequest+1+datasets.MaxRowPageSize-1)/datasets.MaxRowPageSize, meta["totalPages"])
+	assert.EqualValues(t, (datasets.MaxRowsPerRequest+2+datasets.MaxRowPageSize-1)/datasets.MaxRowPageSize, meta["totalPages"])
 	require.Len(t, items["data"].([]any), datasets.MaxRowPageSize)
 	assert.Equal(t, fmt.Sprintf("q%d", datasets.MaxRowPageSize), items["data"].([]any)[0].(map[string]any)["input"], "page 2 starts right after page 1")
 }
@@ -1317,11 +1266,8 @@ func TestExperimentsAreListedWithTheirSummaries(t *testing.T) {
 	}
 	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "agent"}, &project))
 	projectID := project.Project.ID
-	var key struct {
-		Value string `json:"value"`
-	}
-	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "k", "project_ids": []string{projectID}, "default_project_id": projectID, "can_use_datasets": true}, &key))
-	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte("pk:"+key.Value))
+	env.ingest.SetCredentials(&fakeDashboardAuth{active: true})
+	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(traceTestUser+":"+traceTestPassword))
 	send := func(method, uri, body string) (int, map[string]any) {
 		reqCtx := &fasthttp.RequestCtx{}
 		reqCtx.Request.Header.SetMethod(method)
@@ -1388,17 +1334,10 @@ func TestExperimentsAreListedWithTheirSummaries(t *testing.T) {
 	assert.Equal(t, tagged.Traces[0].ExperimentID, experiment.ID)
 }
 
-// sdkDatasetBearer returns a credential allowed to use datasets through the SDK routes.
-func sdkDatasetBearer(t *testing.T, env *tracesAPITestEnv) string {
-	var project struct {
-		Project tables.TableTraceProject `json:"project"`
-	}
-	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/projects", map[string]any{"name": "dataset-users"}, &project))
-	var key struct {
-		Value string `json:"value"`
-	}
-	require.Equal(t, fasthttp.StatusOK, env.call(t, "POST", "/api/traces/keys", map[string]any{"name": "k", "project_ids": []string{project.Project.ID}, "default_project_id": project.Project.ID, "can_use_datasets": true}, &key))
-	return key.Value
+// sdkDatasetBearer returns a credential allowed to use datasets through the SDK routes: the
+// dashboard credentials, which SDKs authenticate with.
+func sdkDatasetBearer(_ *testing.T, _ *tracesAPITestEnv) string {
+	return traceTestKey
 }
 
 // A Langfuse dataset run belongs to its dataset: the same run name in two datasets is two runs,

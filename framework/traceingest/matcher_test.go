@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/stretchr/testify/assert"
@@ -159,16 +158,6 @@ func TestMatcherAcceptsAFingerprintOnlyWhenItIsUnique(t *testing.T) {
 	require.NoError(t, env.store.CreateIfNotExists(ctx, gatewayLog("twin-b", 5200, func(l *logstore.Log) { l.InputFingerprint = &twin })))
 	env.ingestAndMatch(t, &SpanPart{TraceID: "t2", SpanID: "llm", Name: "chat", Kind: logstore.TraceSpanKindLLM, Model: "gpt-4o", StartTime: at(5100), EndTime: at(5800), Input: "ping"})
 	assert.Empty(t, env.span(t, "t2", "llm").LinkMethod, "two candidates: the span stays unlinked")
-
-	// A key bound to virtual keys only matches that key's gateway traffic.
-	bound := TextFingerprint("scoped")
-	require.NoError(t, env.store.CreateIfNotExists(ctx, gatewayLog("someone-else", 9150, func(l *logstore.Log) { l.InputFingerprint, l.VirtualKeyID = &bound, new("vk-other") })))
-	env.config.addKey("bf-tr-bound", &tables.TableTracingKey{Name: "bound", ProjectIDs: []string{"p1"}, VirtualKeyIDs: []string{"vk-mine"}, LogContent: true, Enabled: true})
-	principal, err := env.service.Authenticate(ctx, "bf-tr-bound")
-	require.NoError(t, err)
-	require.NoError(t, env.service.Ingest(ctx, principal, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "t3", SpanID: "llm", Kind: logstore.TraceSpanKindLLM, Model: "gpt-4o", StartTime: at(9100), EndTime: at(9800), Input: "scoped"}}))
-	require.NoError(t, env.service.FlushRollups(ctx))
-	assert.Empty(t, env.span(t, "t3", "llm").LinkMethod)
 }
 
 // TestMatcherFingerprintsAStringThatLooksLikeStructuredInput pins that a prompt which is itself
@@ -840,8 +829,7 @@ func TestMatcherRetriesAFailedSnapshotClear(t *testing.T) {
 	store := &failingClearStore{TraceStore: env.store}
 	service := NewService(store, env.config, Config{RollupInterval: time.Hour}, testLogger{})
 	t.Cleanup(service.Close)
-	principal, err := service.Authenticate(ctx, "bf-tr-test")
-	require.NoError(t, err)
+	principal := env.key
 	fingerprint := TextFingerprint("ping")
 	require.NoError(t, env.store.CreateIfNotExists(ctx, gatewayLog("call", 150, func(l *logstore.Log) {
 		l.TraceID, l.ParentSpanID = new("t1"), new("b")
@@ -1017,8 +1005,7 @@ func TestFlushRollupsGoesPastATraceItCannotEnrich(t *testing.T) {
 	store := &failingLinksStore{TraceStore: env.store, traceID: "bad"}
 	service := NewService(store, env.config, Config{RollupInterval: time.Hour}, testLogger{})
 	t.Cleanup(service.Close)
-	principal, err := service.Authenticate(ctx, "bf-tr-test")
-	require.NoError(t, err)
+	principal := env.key
 	require.NoError(t, service.Ingest(ctx, principal, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "bad", SpanID: "a", Name: "chat", Kind: logstore.TraceSpanKindLLM, StartTime: at(0), EndTime: at(10)}}))
 	require.NoError(t, service.Ingest(ctx, principal, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "good", SpanID: "a", Name: "chat", Kind: logstore.TraceSpanKindLLM, StartTime: at(0), EndTime: at(10)}}))
 	bad := logstore.TraceKey{ProjectID: "p1", TraceID: "bad"}
@@ -1031,7 +1018,7 @@ func TestFlushRollupsGoesPastATraceItCannotEnrich(t *testing.T) {
 	service.retryMu.Unlock()
 
 	require.ErrorContains(t, service.FlushRollups(ctx), "links unavailable")
-	_, err = env.store.FindTrace(ctx, "p1", "good")
+	_, err := env.store.FindTrace(ctx, "p1", "good")
 	require.NoError(t, err, "the trace after the failing one is rolled up")
 	dirty, err := env.store.ListDirtyTraces(ctx, 10)
 	require.NoError(t, err)

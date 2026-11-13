@@ -2,16 +2,11 @@ package configstore
 
 import (
 	"context"
-	"fmt"
-	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
 	"gorm.io/gorm"
 
-	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,7 +15,7 @@ import (
 // setupTracingTestStore extends the base test store with the tracing tables.
 func setupTracingTestStore(t *testing.T) *RDBConfigStore {
 	store := setupRDBTestStore(t)
-	require.NoError(t, store.DB().AutoMigrate(&tables.TableTraceProject{}, &tables.TableTracingKey{}), "migrate tracing tables")
+	require.NoError(t, store.DB().AutoMigrate(&tables.TableTraceProject{}), "migrate tracing tables")
 	return store
 }
 
@@ -60,43 +55,6 @@ func TestTraceProjectCRUD(t *testing.T) {
 	assert.ErrorIs(t, store.DeleteTraceProject(ctx, project.ID), ErrNotFound)
 }
 
-// TestTracingKeyCRUD pins tracing keys: only the hash of the key is stored, a key is found by that
-// hash, and its bindings round-trip.
-func TestTracingKeyCRUD(t *testing.T) {
-	ctx := context.Background()
-	store := setupTracingTestStore(t)
-
-	value, err := tables.NewTracingKeyValue()
-	require.NoError(t, err)
-	key := &tables.TableTracingKey{Name: "ci", ProjectIDs: []string{"p1", "p2"}, DefaultProjectID: "p1", VirtualKeyIDs: []string{"vk1"}, LogContent: true, Enabled: true}
-	key.SetValue(value)
-	require.NoError(t, store.CreateTracingKey(ctx, key))
-	assert.NotContains(t, key.KeyHash, value)
-	assert.Equal(t, tables.HashTracingKey(value), key.KeyHash)
-	assert.True(t, len(key.KeyPrefix) > 0 && len(key.KeyPrefix) < len(value), "only a short prefix is kept for display")
-
-	found, err := store.GetTracingKeyByHash(ctx, tables.HashTracingKey(value))
-	require.NoError(t, err)
-	assert.Equal(t, []string{"p1", "p2"}, found.ProjectIDs)
-	assert.Equal(t, []string{"vk1"}, found.VirtualKeyIDs)
-	assert.True(t, found.AllowsProject("p2"))
-	assert.False(t, found.AllowsProject("p3"))
-	_, err = store.GetTracingKeyByHash(ctx, tables.HashTracingKey("bf-tr-other"))
-	assert.ErrorIs(t, err, ErrNotFound)
-
-	found.Enabled = false
-	found.ProjectIDs = []string{"p1"}
-	require.NoError(t, store.UpdateTracingKey(ctx, found))
-	keys, err := store.ListTracingKeys(ctx)
-	require.NoError(t, err)
-	require.Len(t, keys, 1)
-	assert.False(t, keys[0].Enabled)
-	assert.Equal(t, []string{"p1"}, keys[0].ProjectIDs)
-
-	require.NoError(t, store.DeleteTracingKey(ctx, found.ID))
-	assert.ErrorIs(t, store.DeleteTracingKey(ctx, found.ID), ErrNotFound)
-}
-
 // An update that loses a race with a delete reports ErrNotFound and does not bring the
 // project back. GORM's Save inserts the row when its update matches nothing, which would
 // resurrect a project deleted between the read and the write.
@@ -129,60 +87,6 @@ func TestUpdateTraceProjectDoesNotResurrectADeletedProject(t *testing.T) {
 	project.Description = "late edit"
 	assert.ErrorIs(t, store.UpdateTraceProject(ctx, project), ErrNotFound)
 	assert.False(t, inserted, "the update must not insert the deleted project again")
-}
-
-// A key's last use is written by every request that uses it, apart from its settings. An
-// update of the settings keeps the last use stored when it writes, even one recorded after
-// the caller read the key, and does not bring back a key deleted meanwhile.
-func TestUpdateTracingKeyKeepsItsLastUseAndDoesNotResurrectIt(t *testing.T) {
-	ctx := context.Background()
-	store := setupTracingTestStore(t)
-	value, err := tables.NewTracingKeyValue()
-	require.NoError(t, err)
-	key := &tables.TableTracingKey{Name: "ci", ProjectIDs: []string{"p1"}, LogContent: true, Enabled: true}
-	key.SetValue(value)
-	require.NoError(t, store.CreateTracingKey(ctx, key))
-	loaded, err := store.GetTracingKey(ctx, key.ID)
-	require.NoError(t, err)
-
-	table := (tables.TableTracingKey{}).TableName()
-	used := time.Now().UTC().Truncate(time.Second)
-	var deleteBefore bool
-	inserted := false
-	update, create := "test:touch-before-update", "test:watch-key-insert"
-	require.NoError(t, store.DB().Callback().Update().Before("gorm:update").Register(update, func(db *gorm.DB) {
-		if db.Statement.Table != table {
-			return
-		}
-		if deleteBefore {
-			db.Session(&gorm.Session{NewDB: true}).Exec("DELETE FROM tracing_keys WHERE id = ?", key.ID)
-			return
-		}
-		// The key is used right before the update writes.
-		db.Session(&gorm.Session{NewDB: true}).Exec("UPDATE tracing_keys SET last_used_at = ? WHERE id = ?", used, key.ID)
-	}))
-	require.NoError(t, store.DB().Callback().Create().Before("gorm:create").Register(create, func(db *gorm.DB) {
-		if db.Statement.Table == table {
-			inserted = true
-		}
-	}))
-	t.Cleanup(func() {
-		_ = store.DB().Callback().Update().Remove(update)
-		_ = store.DB().Callback().Create().Remove(create)
-	})
-
-	loaded.Name = "renamed"
-	require.NoError(t, store.UpdateTracingKey(ctx, loaded))
-	stored, err := store.GetTracingKey(ctx, key.ID)
-	require.NoError(t, err)
-	assert.Equal(t, "renamed", stored.Name)
-	require.NotNil(t, stored.LastUsedAt, "the update keeps the last use")
-	assert.True(t, stored.LastUsedAt.Equal(used))
-
-	deleteBefore = true
-	loaded.Name = "late edit"
-	assert.ErrorIs(t, store.UpdateTracingKey(ctx, loaded), ErrNotFound)
-	assert.False(t, inserted, "the update must not insert the deleted key again")
 }
 
 // TestTraceProjectNameRaceReturnsErrTraceProjectExists pins that a name taken by a write that
@@ -219,43 +123,3 @@ func TestTraceProjectNameRaceReturnsErrTraceProjectExists(t *testing.T) {
 }
 
 type rivalKey struct{}
-
-// Grants for one key that run at the same time all stay: each adds its project to the key's
-// current projects. A repeated grant adds nothing, and a missing key is ErrNotFound.
-func TestGrantTracingKeyProjectKeepsEveryGrant(t *testing.T) {
-	ctx := context.Background()
-	// A file store, so each grant runs on its own connection.
-	opened, err := newSqliteConfigStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "config.db")}, bifrost.NewDefaultLogger(schemas.LogLevelError))
-	require.NoError(t, err)
-	store := opened.(*RDBConfigStore)
-	t.Cleanup(func() { _ = store.Close(ctx) })
-	value, err := tables.NewTracingKeyValue()
-	require.NoError(t, err)
-	key := &tables.TableTracingKey{Name: "maker", ProjectIDs: []string{"p0"}, CanCreateProjects: true, Enabled: true}
-	key.SetValue(value)
-	require.NoError(t, store.CreateTracingKey(ctx, key))
-
-	const grants = 8
-	var wg sync.WaitGroup
-	errs := make([]error, grants)
-	for i := range grants {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs[i] = store.GrantTracingKeyProject(ctx, key.ID, fmt.Sprintf("p%d", i+1))
-		}()
-	}
-	wg.Wait()
-	for _, err := range errs {
-		require.NoError(t, err)
-	}
-	require.NoError(t, store.GrantTracingKeyProject(ctx, key.ID, "p1"))
-	stored, err := store.GetTracingKey(ctx, key.ID)
-	require.NoError(t, err)
-	want := []string{"p0"}
-	for i := range grants {
-		want = append(want, fmt.Sprintf("p%d", i+1))
-	}
-	assert.ElementsMatch(t, want, stored.ProjectIDs)
-	assert.ErrorIs(t, store.GrantTracingKeyProject(ctx, "missing", "p1"), ErrNotFound)
-}

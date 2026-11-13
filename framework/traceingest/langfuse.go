@@ -200,6 +200,11 @@ func (s *Service) AddScores(ctx context.Context, principal *Principal, project *
 	if !principal.allows(projectID) {
 		return ErrForbidden
 	}
+	// A batch can name one score id more than once. It is written once, as its last copy: PostgreSQL
+	// refuses a multi-row upsert that touches the same row twice. Only scores that share an id they
+	// were sent with collapse; one sent without an id gets a fresh one.
+	unique := make([]*logstore.TraceScore, 0, len(scores))
+	index := make(map[string]int, len(scores))
 	keys := make([]logstore.TraceKey, 0, len(scores))
 	expires := s.spanExpiry(project, time.Now().UTC())
 	for _, score := range scores {
@@ -208,11 +213,18 @@ func (s *Service) AddScores(ctx context.Context, principal *Principal, project *
 			score.ExpiresAt = expires
 		}
 		if score.ID == "" {
-			score.ID = rowID("score", projectID, score.TraceID, score.SpanID, score.Name, score.Source)
+			// A score with no id is a new score, never a copy of another one.
+			score.ID = uuid.NewString()
 		}
 		keys = append(keys, logstore.TraceKey{ProjectID: projectID, TraceID: score.TraceID})
+		if at, seen := index[score.ID]; seen {
+			unique[at] = score
+			continue
+		}
+		index[score.ID] = len(unique)
+		unique = append(unique, score)
 	}
-	if err := s.store.UpsertTraceScores(ctx, scores); err != nil {
+	if err := s.store.UpsertTraceScores(ctx, unique); err != nil {
 		return fmt.Errorf("failed to store scores: %w", err)
 	}
 	return s.store.MarkTracesDirty(ctx, keys)
