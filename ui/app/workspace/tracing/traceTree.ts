@@ -259,3 +259,14 @@ export function paginationForSort<T extends { offset: number; sort_by: string; o
 ): T {
 	return { ...pagination, offset: 0, sort_by: id, order: desc ? "desc" : "asc" };
 }
+
+/** Pixels a tree row is indented per level. */
+export const TREE_INDENT_PX = 16;
+
+/** Levels a timeline row is indented at most, so the bar track and its chevron stay inside the 380px pane. */
+export const TIMELINE_MAX_INDENT_DEPTH = 6;
+
+/** Left indentation of a row at this depth. The timeline caps it, since every row also carries the fixed-width bar track. */
+export function rowIndent(depth: number, timeline: boolean): number {
+	return (timeline ? Math.min(depth, TIMELINE_MAX_INDENT_DEPTH) : depth) * TREE_INDENT_PX;
+}
