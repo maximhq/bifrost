@@ -466,3 +466,32 @@ func TestCustomLabelsBridgeOncePerStream(t *testing.T) {
 		t.Fatalf("a unary response merged %d times, want 1", tracer.merges)
 	}
 }
+
+// A trace received from an observability SDK is exported as spans but records no request metrics:
+// a model call this gateway served is counted by its gateway trace, and one it did not serve is not
+// gateway traffic.
+func TestSDKTracesRecordNoRequestMetrics(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	m := &MetricsExporter{provider: provider, meter: provider.Meter("test")}
+	m.initMetrics()
+	now := time.Now()
+	trace := &schemas.Trace{
+		Attributes: map[string]any{"bifrost.trace.origin": "sdk"},
+		Spans: []*schemas.Span{{
+			Kind: schemas.SpanKindLLMCall, StartTime: now, EndTime: now.Add(time.Second), Status: schemas.SpanStatusOk,
+			Attributes: map[string]any{schemas.AttrProviderName: "openai", schemas.AttrRequestModel: "gpt-4o", schemas.AttrInputTokens: 12},
+		}},
+	}
+	(&OtelPlugin{}).recordMetricsFromTrace(context.Background(), m, trace, false, nil)
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	for _, sm := range rm.ScopeMetrics {
+		for _, mtr := range sm.Metrics {
+			t.Errorf("an SDK trace recorded metric %q", mtr.Name)
+		}
+	}
+}

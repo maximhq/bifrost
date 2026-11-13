@@ -132,7 +132,6 @@ func (h *TraceIngestHandler) langfuseIngestion(ctx *fasthttp.RequestCtx) {
 		h.fail(ctx, err)
 		return
 	}
-	h.forward(ctx, logstore.TraceSourceLangfuse, "/api/public/ingestion", project)
 	for _, id := range accepted {
 		successes = append(successes, result{ID: id, Status: fasthttp.StatusCreated})
 	}
@@ -196,7 +195,6 @@ func (h *TraceIngestHandler) langfuseCreateScore(ctx *fasthttp.RequestCtx) {
 		h.fail(ctx, err)
 		return
 	}
-	h.forward(ctx, logstore.TraceSourceLangfuse, "/api/public/scores", project)
 	switch {
 	case !batch:
 		SendJSON(ctx, map[string]any{"id": scores[0].ID})

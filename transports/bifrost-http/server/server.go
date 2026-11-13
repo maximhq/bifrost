@@ -30,6 +30,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/evals"
 	"github.com/maximhq/bifrost/framework/evals/datasets"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
@@ -250,9 +251,10 @@ type BifrostHTTPServer struct {
 	// TraceIngest receives traces pushed by observability SDKs. Nil without a logs store and a config store.
 	TraceIngest        *traceingest.Service
 	TraceIngestHandler *handlers.TraceIngestHandler
-	TraceForwarder     *traceingest.Forwarder
 	traceGRPCServer    *handlers.TraceIngestGRPCServer
-	traceEvaluator     traceingest.TraceEvaluator
+	// EvalsService runs evaluators. Nil until the evals runner starts. The enterprise build scores
+	// tracing projects' traces with it.
+	EvalsService *evals.Service
 
 	// relays serves /relay/{name}/{path}; built by InitializeRelays together with RelaysHandler,
 	// the management handler a clustered server replays relay changes through.
@@ -2855,14 +2857,6 @@ func (s *BifrostHTTPServer) RegisterTraceIngestRoutes(middlewares ...schemas.Bif
 	s.startTraceIngestGRPC()
 }
 
-// wireTraceEvaluator connects trace ingest to the evals service once both exist. They are built in
-// either order, so each calls this when it is ready.
-func (s *BifrostHTTPServer) wireTraceEvaluator() {
-	if s.TraceIngest != nil && s.traceEvaluator != nil {
-		s.TraceIngest.SetTraceEvaluator(s.traceEvaluator)
-	}
-}
-
 // traceGRPCPortEnv names the port of the OTLP gRPC listener for trace ingest. The listener is off
 // unless it is set: opening a second port is something an operator opts into. 4317 is the port
 // OTLP exporters expect.
@@ -2920,7 +2914,25 @@ func (s *BifrostHTTPServer) ensureTraceIngest() bool {
 		logger.Error("trace ingest not started: %v", livestore.ErrNoClientSettings)
 		return false
 	}
-	ingestConfig := traceingest.Config{Live: s.Config.LiveStore}
+	// Part ids are keyed, so a retried part keeps its id when part hooks rewrite it differently, and
+	// the id is no plain hash of content the hooks removed. Every node reads the same key from the
+	// config store. When it cannot be read at boot, trace ingest loads it on the first request that
+	// runs part hooks and refuses those requests until it loads; requests without hooks need no key.
+	var partIdentityKey []byte
+	store := s.Config.ConfigStore
+	key, err := loadTracePartIdentityKey(context.Background(), store)
+	if err != nil {
+		logger.Warn("tracing: the trace part identity key could not be loaded, it is loaded again on the first hooked request: %v", err)
+	} else {
+		partIdentityKey = key
+	}
+	ingestConfig := traceingest.Config{
+		Live:            s.Config.LiveStore,
+		PartIdentityKey: partIdentityKey,
+		LoadPartIdentityKey: func(ctx context.Context) ([]byte, error) {
+			return loadTracePartIdentityKey(ctx, store)
+		},
+	}
 	if s.Config.ModelCatalog != nil {
 		// Spans the gateway did not serve are priced from the catalog when the SDK sent no cost. A nil
 		// catalog is left out rather than passed as a typed nil, which would not read as unpriced.
@@ -2939,14 +2951,12 @@ func (s *BifrostHTTPServer) ensureTraceIngest() bool {
 	if s.AuthMiddleware != nil {
 		s.TraceIngestHandler.SetCredentials(s.AuthMiddleware)
 	}
-	// Replays received requests to a project's upstream vendor, after Bifrost has stored them.
-	s.TraceForwarder = traceingest.NewForwarder(nil, logger)
-	s.TraceIngestHandler.SetForwarder(s.TraceForwarder)
+	// Completed SDK traces go to the observability connectors, as gateway traffic does.
+	s.TraceIngest.SetExporter(sdkTraceExporter{server: s})
 	// SDK prompt fetches are served from the prompt repository.
 	s.TraceIngestHandler.SetPromptStore(s.Config.ConfigStore)
 	// SDK dataset calls create and fill evals datasets.
 	s.TraceIngestHandler.SetDatasetService(datasets.NewService(s.Config.ConfigStore, s.Config.LogsStore))
-	s.wireTraceEvaluator()
 	return true
 }
 
@@ -2958,6 +2968,30 @@ func (s *BifrostHTTPServer) stopTraceIngest() {
 		s.TraceIngest = nil
 	}
 	s.TraceIngestHandler = nil
+}
+
+// sdkTraceExporter hands completed SDK traces to the observability connectors through the tracer the
+// server runs at the moment of the export. The tracer is created after trace ingest and is replaced
+// when observability plugins change, so it is looked up each time rather than captured. Until it
+// exists (an OTLP gRPC export or a pending rollup can complete a trace during boot) the export is
+// refused, and trace ingest sends the trace again later.
+type sdkTraceExporter struct {
+	server *BifrostHTTPServer
+}
+
+// errTracingNotReady refuses an SDK trace export that comes before the tracer exists.
+var errTracingNotReady = errors.New("the tracer is not running yet")
+
+func (e sdkTraceExporter) ExportTrace(ctx context.Context, trace *schemas.Trace) error {
+	if e.server.TracingMiddleware == nil {
+		return errTracingNotReady
+	}
+	tracer := e.server.TracingMiddleware.GetTracer()
+	if tracer == nil {
+		return errTracingNotReady
+	}
+	tracer.ExportTrace(ctx, trace)
+	return nil
 }
 
 // RegisterAgentGatewayRoutes registers every route of the Agent Gateway handler InitializeAgentGateway
@@ -4289,6 +4323,11 @@ func (s *BifrostHTTPServer) Start() error {
 	errChan := make(chan error, 1)
 	// Watching for signals
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	// Boot has registered its trace hooks and the exporter by now; traces left waiting for a rollup
+	// before a restart are rolled up from here on, not only after the first SDK request.
+	if s.TraceIngest != nil {
+		s.TraceIngest.StartRollups()
+	}
 	// Start server in a goroutine
 	serverAddr := net.JoinHostPort(s.Host, s.Port)
 	ln, err := net.Listen("tcp", serverAddr)
@@ -4361,9 +4400,6 @@ func (s *BifrostHTTPServer) Start() error {
 			if s.TraceIngest != nil {
 				// Queued trace batches are written before the stores close.
 				s.TraceIngest.Close()
-			}
-			if s.TraceForwarder != nil {
-				s.TraceForwarder.Close()
 			}
 			logger.Info("shutting down bifrost client...")
 			s.Client.Shutdown()
