@@ -361,7 +361,7 @@ func otlpResourcesOf(request *collectortrace.ExportTraceServiceRequest) ([]otlpR
 	for _, resourceSpans := range request.ResourceSpans {
 		resource := otlpResource{Attributes: otlpAttributes(resourceSpans.GetResource().GetAttributes())}
 		for _, scopeSpans := range resourceSpans.ScopeSpans {
-			scope := scopeSpans.GetScope().GetName()
+			scope, scopeVersion := scopeSpans.GetScope().GetName(), scopeSpans.GetScope().GetVersion()
 			for _, span := range scopeSpans.Spans {
 				if len(span.TraceId) == 0 || len(span.SpanId) == 0 {
 					rejected++
@@ -369,7 +369,7 @@ func otlpResourcesOf(request *collectortrace.ExportTraceServiceRequest) ([]otlpR
 				}
 				decoded := &traceingest.OTelSpan{
 					TraceID: hex.EncodeToString(span.TraceId), SpanID: hex.EncodeToString(span.SpanId), ParentSpanID: hex.EncodeToString(span.ParentSpanId),
-					Name: span.Name, Kind: otlpSpanKind(int(span.Kind)), Scope: scope, Attributes: otlpAttributes(span.Attributes),
+					Name: span.Name, Kind: otlpSpanKind(int(span.Kind)), Scope: scope, ScopeVersion: scopeVersion, Attributes: otlpAttributes(span.Attributes),
 					StartTime: otlpTime(span.StartTimeUnixNano), EndTime: otlpTime(span.EndTimeUnixNano),
 					StatusError: span.GetStatus().GetCode() == tracepb.Status_STATUS_CODE_ERROR, StatusMessage: span.GetStatus().GetMessage(),
 				}
@@ -461,7 +461,8 @@ type otlpJSONRequest struct {
 		} `json:"resource"`
 		ScopeSpans []struct {
 			Scope struct {
-				Name string `json:"name"`
+				Name    string `json:"name"`
+				Version string `json:"version"`
 			} `json:"scope"`
 			Spans []otlpJSONSpan `json:"spans"`
 		} `json:"scopeSpans"`
@@ -734,7 +735,7 @@ func decodeOTLPJSON(body []byte) ([]otlpResource, int, error) {
 					continue
 				}
 				decoded := &traceingest.OTelSpan{
-					TraceID: traceID, SpanID: spanID, ParentSpanID: otlpJSONID(span.ParentSpanID), Name: span.Name, Scope: scopeSpans.Scope.Name,
+					TraceID: traceID, SpanID: spanID, ParentSpanID: otlpJSONID(span.ParentSpanID), Name: span.Name, Scope: scopeSpans.Scope.Name, ScopeVersion: scopeSpans.Scope.Version,
 					Kind: otlpSpanKind(otlpJSONEnum(span.Kind, otlpJSONSpanKindNames)), Attributes: otlpJSONAttributes(span.Attributes),
 					StartTime: otlpTime(otlpJSONUint(span.StartTimeUnixNano)), EndTime: otlpTime(otlpJSONUint(span.EndTimeUnixNano)),
 					StatusError: otlpJSONEnum(span.Status.Code, otlpJSONStatusCodeNames) == 2, StatusMessage: span.Status.Message,

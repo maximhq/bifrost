@@ -848,3 +848,52 @@ func TestOTLPOverGRPCUsesTheInstalledAuthenticator(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEmpty(t, spans)
 }
+
+// TestOTLPDecodersCarryTheScopeVersion checks that the instrumentation scope's version reaches the
+// mapper from both encodings: a Langfuse v4 metadata value that looks like a number is kept as the
+// string it was sent as, while the same value from v5, which JSON-encodes every value, decodes.
+func TestOTLPDecodersCarryTheScopeVersion(t *testing.T) {
+	const v5Trace = "1f0e2d3c4b5a69788796a5b4c3d2e1f0"
+	cases := []struct {
+		traceID, version string
+		want             any
+	}{
+		{otlpTestTrace, "4.0.0", "3"},
+		{v5Trace, "5.1.0", float64(3)},
+	}
+
+	t.Run("protobuf", func(t *testing.T) {
+		env := newTraceIngestTestEnv(t)
+		for _, c := range cases {
+			request := &collectortrace.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{{ScopeSpans: []*tracepb.ScopeSpans{{
+				Scope: &commonpb.InstrumentationScope{Name: "langfuse-sdk", Version: c.version},
+				Spans: []*tracepb.Span{{
+					TraceId: hexBytes(t, c.traceID), SpanId: hexBytes(t, otlpTestLLM), Name: "step", StartTimeUnixNano: 1_700_000_000_000_000_000,
+					Attributes: []*commonpb.KeyValue{otlpString("langfuse.observation.type", "span"), otlpString("langfuse.trace.metadata.retries", "3")},
+				}},
+			}}}}}
+			body, err := proto.Marshal(request)
+			require.NoError(t, err)
+			resp := env.do(fasthttp.MethodPost, "/tracing/otel/v1/traces", map[string]string{"Content-Type": "application/x-protobuf", "Authorization": traceTestKey}, body)
+			require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
+			spans, err := env.store.ListTraceSpans(context.Background(), "p1", c.traceID)
+			require.NoError(t, err)
+			require.Len(t, spans, 1)
+			assert.Equal(t, c.want, spans[0].MetadataParsed["retries"], "scope version %s", c.version)
+		}
+	})
+
+	t.Run("json", func(t *testing.T) {
+		env := newTraceIngestTestEnv(t)
+		for _, c := range cases {
+			body := `{"resourceSpans":[{"scopeSpans":[{"scope":{"name":"langfuse-sdk","version":"` + c.version + `"},"spans":[{"traceId":"` + c.traceID + `","spanId":"` + otlpTestLLM + `","name":"step","startTimeUnixNano":"1700000000000000000",
+				"attributes":[{"key":"langfuse.observation.type","value":{"stringValue":"span"}},{"key":"langfuse.trace.metadata.retries","value":{"stringValue":"3"}}]}]}]}]}`
+			resp := env.do(fasthttp.MethodPost, "/tracing/otel/v1/traces", map[string]string{"Content-Type": "application/json", "Authorization": traceTestKey}, []byte(body))
+			require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
+			spans, err := env.store.ListTraceSpans(context.Background(), "p1", c.traceID)
+			require.NoError(t, err)
+			require.Len(t, spans, 1)
+			assert.Equal(t, c.want, spans[0].MetadataParsed["retries"], "scope version %s", c.version)
+		}
+	})
+}
