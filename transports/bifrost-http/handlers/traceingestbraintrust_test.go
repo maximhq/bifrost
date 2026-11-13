@@ -7,9 +7,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bytedance/sonic"
+	"github.com/fasthttp/router"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/logstore"
@@ -173,7 +175,12 @@ func TestBraintrustExperimentOverflowAndAttachments(t *testing.T) {
 
 	summary := env.do(fasthttp.MethodGet, "/tracing/braintrust/v1/experiment/"+experimentID+"/summarize?summarize_scores=true", auth, nil)
 	require.Equal(t, fasthttp.StatusOK, summary.Response.StatusCode())
-	assert.Contains(t, decodeJSON(t, summary), "scores")
+	summarized := decodeJSON(t, summary)
+	assert.Equal(t, "baseline", summarized["experiment_name"], "the summary names the experiment as it was registered")
+	exact := summarized["scores"].(map[string]any)["exact"].(map[string]any)
+	assert.Equal(t, 1.0, exact["score"], "the summary is the mean of the experiment's own scores")
+	assert.Nil(t, exact["diff"], "there is no base experiment to compare against")
+	assert.InDelta(t, 1.0, summarized["metrics"].(map[string]any)["duration"].(map[string]any)["metric"], 1e-9, "duration is reported in seconds")
 	assert.Equal(t, fasthttp.StatusBadRequest, env.do(fasthttp.MethodPost, "/tracing/braintrust/api/base_experiment/get_id", auth, []byte(`{"id":"`+experimentID+`"}`)).Response.StatusCode())
 	assert.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodGet, "/tracing/braintrust/experiment-comparison2?experiment_id="+experimentID, auth, nil).Response.StatusCode())
 
@@ -1045,6 +1052,38 @@ func TestBraintrustExperimentRegistrationHonoursEnsureNew(t *testing.T) {
 	assert.NotEqual(t, updated, register("/v1/experiment", `{"project_name":"agent","name":"baseline","ensure_new":true}`), "unless it asks for a new one")
 }
 
+// A registration that does not ask for a new experiment returns the newest experiment the project
+// holds under that name, including one an earlier ensure_new registration issued with its own id,
+// and the id the name maps to when there is none.
+func TestBraintrustExperimentRegistrationFindsTheRunAnEnsureNewIssued(t *testing.T) {
+	env := newTraceIngestTestEnv(t)
+	register := func(path, body string) string {
+		t.Helper()
+		resp := env.do(fasthttp.MethodPost, "/tracing/braintrust"+path, braintrustAuth(), []byte(body))
+		require.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), string(resp.Response.Body()))
+		decoded := decodeJSON(t, resp)
+		if experiment, ok := decoded["experiment"].(map[string]any); ok {
+			decoded = experiment
+		}
+		return decoded["id"].(string)
+	}
+	const fresh = `{"project_name":"agent","experiment_name":"nightly","ensure_new":true}`
+	const update = `{"project_name":"agent","experiment_name":"nightly","ensure_new":false,"update":true}`
+	first := register("/api/experiment/register", fresh)
+	assert.Equal(t, first, register("/api/experiment/register", update), "an update continues the run the name was registered as")
+	assert.Equal(t, first, register("/v1/experiment", `{"project_name":"agent","name":"nightly"}`), "a REST create returns it too")
+
+	second := register("/api/experiment/register", fresh)
+	require.NotEqual(t, first, second)
+	assert.Equal(t, second, register("/api/experiment/register", update), "an update continues the newest run of the name")
+
+	named := register("/api/experiment/register", `{"project_name":"agent","experiment_name":"never-registered","update":true}`)
+	assert.Equal(t, named, register("/api/experiment/register", `{"project_name":"agent","experiment_name":"never-registered","update":true}`), "a name with no run maps to one id")
+	project, ok := traceingest.BraintrustObjectProject("exp", named)
+	require.True(t, ok)
+	assert.Equal(t, "p1", project)
+}
+
 // A logs3 row naming a project the key may not use is skipped like any row that cannot be stored:
 // the other rows of the flush are kept, so the SDK does not resend them forever. A row that names
 // no project, from a key with no project to file it under, still refuses the flush.
@@ -1125,4 +1164,98 @@ func TestBraintrustOTLPAttachesAChildExportedBeforeItsRoot(t *testing.T) {
 	require.Contains(t, byID, otlpTestLLM)
 	assert.Equal(t, "parent-span", byID[otlpTestRoot].ParentSpanID, "the root hangs under the exported span")
 	assert.Equal(t, otlpTestRoot, byID[otlpTestLLM].ParentSpanID, "the child keeps its root")
+}
+
+// A key reads the summary only of an experiment in a project it may use.
+func TestBraintrustSummaryChecksTheProject(t *testing.T) {
+	env := newTraceIngestTestEnv(t)
+	foreign := traceingest.BraintrustObjectID("exp", "p2", "theirs")
+	resp := env.do(fasthttp.MethodGet, "/tracing/braintrust/v1/experiment/"+foreign+"/summarize", braintrustAuth(), nil)
+	assert.Equal(t, fasthttp.StatusForbidden, resp.Response.StatusCode(), string(resp.Response.Body()))
+}
+
+// dirtyListFailingStore is a trace store whose dirty-trace listing fails once failing is set, so
+// rolling traces up fails while every other read works.
+type dirtyListFailingStore struct {
+	logstore.LogStore
+	failing atomic.Bool
+}
+
+func (s *dirtyListFailingStore) ListDirtyTraces(ctx context.Context, limit int) ([]logstore.DirtyTrace, error) {
+	if s.failing.Load() {
+		return nil, errors.New("connection refused")
+	}
+	return s.LogStore.ListDirtyTraces(ctx, limit)
+}
+
+// The summary is built from the experiment's rolled-up traces, so a roll-up that fails fails the
+// summary instead of answering from older rollups.
+func TestBraintrustSummaryFailsWhenTheRollupFails(t *testing.T) {
+	env := newTraceIngestTestEnv(t)
+	failing := &dirtyListFailingStore{LogStore: env.store}
+	service := traceingest.NewService(failing, env.config, traceingest.Config{}, logger)
+	t.Cleanup(service.Close)
+	handler := mustTraceIngestHandler(t, service)
+	rt := router.New()
+	handler.RegisterRoutes(rt)
+	env.router = rt
+	auth := braintrustAuth()
+	registered := decodeJSON(t, env.do(fasthttp.MethodPost, "/tracing/braintrust/api/experiment/register", auth, []byte(`{"project_name":"agent","experiment_name":"rollup"}`)))
+	experimentID := registered["experiment"].(map[string]any)["id"].(string)
+	require.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodGet, "/tracing/braintrust/v1/experiment/"+experimentID+"/summarize", auth, nil).Response.StatusCode())
+
+	failing.failing.Store(true)
+	resp := env.do(fasthttp.MethodGet, "/tracing/braintrust/v1/experiment/"+experimentID+"/summarize", auth, nil)
+	assert.NotEqual(t, fasthttp.StatusOK, resp.Response.StatusCode(), "a summary is not served from rollups that could not be brought up to date")
+}
+
+// experimentRegisterStore runs before on the way into RegisterTraceExperiment, then registers unless
+// it fails the call.
+type experimentRegisterStore struct {
+	logstore.LogStore
+	before func() error
+}
+
+func (s *experimentRegisterStore) RegisterTraceExperiment(ctx context.Context, experiment *logstore.TraceExperiment) error {
+	if s.before != nil {
+		if err := s.before(); err != nil {
+			return err
+		}
+	}
+	return s.LogStore.RegisterTraceExperiment(ctx, experiment)
+}
+
+// A registration the store could not record is not acknowledged: the SDK retries it, because
+// nothing recreates the experiment once its traces arrive.
+func TestBraintrustExperimentRegistrationFailureIsReported(t *testing.T) {
+	var wrapped *experimentRegisterStore
+	env := newTraceIngestTestEnvOver(t, traceingest.Config{}, func(store logstore.LogStore) logstore.LogStore {
+		wrapped = &experimentRegisterStore{LogStore: store, before: func() error { return errors.New("database went away") }}
+		return wrapped
+	})
+	resp := env.do(fasthttp.MethodPost, "/tracing/braintrust/api/experiment/register", braintrustAuth(), []byte(`{"project_name":"agent","experiment_name":"lost"}`))
+	assert.Equal(t, fasthttp.StatusServiceUnavailable, resp.Response.StatusCode(), string(resp.Response.Body()))
+
+	wrapped.before = nil
+	resp = env.do(fasthttp.MethodPost, "/tracing/braintrust/api/experiment/register", braintrustAuth(), []byte(`{"project_name":"agent","experiment_name":"lost"}`))
+	assert.Equal(t, fasthttp.StatusOK, resp.Response.StatusCode(), "the retry registers it")
+}
+
+// A project deleted after a registration resolved it, but before the experiment was written, does
+// not keep the experiment: the registration finds the project gone and removes what it wrote.
+func TestBraintrustExperimentRegistrationRacingProjectDelete(t *testing.T) {
+	var env *traceIngestTestEnv
+	env = newTraceIngestTestEnvOver(t, traceingest.Config{}, func(store logstore.LogStore) logstore.LogStore {
+		return &experimentRegisterStore{LogStore: store, before: func() error {
+			env.config.mu.Lock()
+			delete(env.config.projects, "p1")
+			env.config.mu.Unlock()
+			return nil
+		}}
+	})
+	resp := env.do(fasthttp.MethodPost, "/tracing/braintrust/api/experiment/register", braintrustAuth(), []byte(`{"project_name":"agent","experiment_name":"orphan"}`))
+	assert.Equal(t, fasthttp.StatusNotFound, resp.Response.StatusCode(), string(resp.Response.Body()))
+	experiments, err := env.store.ListTraceExperiments(context.Background(), []string{"p1"}, 10, 0)
+	require.NoError(t, err)
+	assert.Empty(t, experiments, "no experiment is left for the deleted project")
 }

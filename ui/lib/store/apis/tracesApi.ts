@@ -2,6 +2,7 @@ import type {
 	TraceComment,
 	TraceConnectInfo,
 	TraceDetail,
+	TraceExperiment,
 	TraceFilters,
 	TraceHistogramResponse,
 	TracePagination,
@@ -95,6 +96,19 @@ export const tracesApi = baseApi.injectEndpoints({
 			}),
 			invalidatesTags: ["Traces"],
 		}),
+		getTraceExperiments: builder.query<
+			{ experiments: TraceExperiment[] | null; has_more?: boolean },
+			{ projectIds?: string[]; offset?: number }
+		>({
+			query: ({ projectIds, offset }) => {
+				const params = new URLSearchParams();
+				if (projectIds && projectIds.length > 0) params.set("project_ids", projectIds.join(","));
+				if (offset) params.set("offset", String(offset));
+				const query = params.toString();
+				return { url: `/traces/experiments${query ? `?${query}` : ""}` };
+			},
+			providesTags: ["Traces"],
+		}),
 		getTraceConnectInfo: builder.query<TraceConnectInfo, void>({
 			query: () => ({ url: "/traces/connect" }),
 		}),
@@ -143,6 +157,7 @@ export const {
 	useGetTraceHistogramQuery,
 	useGetTraceQuery,
 	useGetTraceConnectInfoQuery,
+	useGetTraceExperimentsQuery,
 	useDeleteTraceMutation,
 	useSaveTraceScoreMutation,
 	useDeleteTraceScoreMutation,
