@@ -2049,6 +2049,19 @@
 			"deleteTraceConfirm": "이 트레이스를 삭제할까요? 이 작업은 되돌릴 수 없습니다.",
 			"noProjects": "아직 프로젝트가 없습니다. 먼저 트레이싱 키를 만드세요."
 		},
+		"projects": {
+			"manage": "Manage projects",
+			"title": "Projects",
+			"description": "Every project that receives traces. Choose one to see its metrics and edit it.",
+			"newPlaceholder": "New project name",
+			"create": "Create",
+			"created": "Project {{name}} created",
+			"traffic": "{{traces}} traces \u00b7 {{tokens}} tokens \u00b7 {{cost}} in 30 days",
+			"metricsWindow": "Metrics for the last {{days}} days",
+			"viewTraces": "View traces",
+			"details": "Details",
+			"descriptionLabel": "Description"
+		},
 		"player": {
 			"play": "Play conversation",
 			"pause": "Pause",

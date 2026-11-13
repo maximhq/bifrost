@@ -414,16 +414,15 @@ export function traceCostState(trace: { cost?: number; unpriced_span_count: numb
 }
 
 /**
- * The URL change for switching tabs. It starts the view clean: it drops what a session or experiment
- * drill-down set and any open trace, and resets paging and sort to their defaults (null). Sidebar
- * filters and the time window are not named, so they stay, since they are visible and shared.
+ * The URL change for switching tabs. It starts the view clean: it drops the experiment drill-down and
+ * any open trace, and resets paging and sort to their defaults (null). Sidebar filters (the session
+ * id and trace id among them) and the time window are not named, so they stay, since they are
+ * visible and shared.
  */
 export function tabSwitchParams(view: string) {
 	return {
 		view,
-		session_id: null,
 		experiment: null,
-		trace_id: null,
 		project: null,
 		trace: null,
 		span: null,
@@ -431,6 +430,14 @@ export function tabSwitchParams(view: string) {
 		sort_by: null,
 		order: null,
 	};
+}
+
+/**
+ * The URL change for opening a project's traces from the sidebar. Another project's traces drop
+ * the session, trace and experiment the list was scoped to, and paging starts over.
+ */
+export function viewTracesParams(projectId: string) {
+	return { view: "traces", project_ids: [projectId], session_id: null, trace_id: null, experiment: null, offset: 0 };
 }
 
 /** What a file can be shown as. Any type other than image, audio and video is a file. */

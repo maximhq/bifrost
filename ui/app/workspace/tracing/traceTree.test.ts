@@ -20,6 +20,7 @@ import {
 	spanUsage,
 	storedPageSize,
 	tabSwitchParams,
+	viewTracesParams,
 	TIMELINE_MAX_INDENT_DEPTH,
 	traceCostState,
 	TREE_INDENT_PX,
@@ -358,13 +359,24 @@ describe("traceCostState", () => {
 	});
 });
 
+describe("viewTracesParams", () => {
+	it("selects the project and clears the session, trace and experiment scopes and the offset", () => {
+		expect(viewTracesParams("p9")).toEqual({
+			view: "traces",
+			project_ids: ["p9"],
+			session_id: null,
+			trace_id: null,
+			experiment: null,
+			offset: 0,
+		});
+	});
+});
+
 describe("tabSwitchParams", () => {
-	it("names the tab and clears every drill-down, open trace and sort so the default applies", () => {
+	it("names the tab and clears the experiment drill-down, open trace and sort so the default applies", () => {
 		expect(tabSwitchParams("sessions")).toEqual({
 			view: "sessions",
-			session_id: null,
 			experiment: null,
-			trace_id: null,
 			project: null,
 			trace: null,
 			span: null,
@@ -376,7 +388,20 @@ describe("tabSwitchParams", () => {
 
 	it("leaves the sidebar filters and the time window out, so they carry over", () => {
 		const keys = Object.keys(tabSwitchParams("spans"));
-		for (const kept of ["project_ids", "status", "models", "kinds", "environments", "search", "range", "start_time", "end_time", "limit"]) {
+		for (const kept of [
+			"project_ids",
+			"status",
+			"models",
+			"kinds",
+			"environments",
+			"session_id",
+			"trace_id",
+			"search",
+			"range",
+			"start_time",
+			"end_time",
+			"limit",
+		]) {
 			expect(keys).not.toContain(kept);
 		}
 	});

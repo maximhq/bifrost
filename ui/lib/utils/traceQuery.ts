@@ -48,3 +48,11 @@ export function validZoomWindow(start: number | null, end: number | null): boole
 	if (start === null || end === null || !Number.isFinite(start) || !Number.isFinite(end)) return false;
 	return start >= 0 && end <= MAX_DATE_SECONDS && start < end;
 }
+
+/**
+ * Whether the page queries without a time bound: the range is All time and no valid zoom window
+ * overrides it. A rejected window in the URL does not count as a zoom.
+ */
+export function isAllTime(range: string, start: number | null, end: number | null): boolean {
+	return range === "all" && !validZoomWindow(start, end);
+}
