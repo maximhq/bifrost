@@ -2049,6 +2049,25 @@
 			"deleteTraceConfirm": "删除此追踪？此操作无法撤销。",
 			"noProjects": "还没有项目。请先创建追踪密钥。"
 		},
+		"attachments": {
+			"heading": "Attachments ({{count}})",
+			"missing": "The file was not uploaded",
+			"unknownType": "Unknown type",
+			"open": "Open",
+			"download": "Download",
+			"loadOutside": "加载预览",
+			"name": {
+				"image": "图片 {{index}}",
+				"audio": "音频 {{index}}",
+				"video": "视频 {{index}}",
+				"file": "文件 {{index}}"
+			},
+			"kind": {
+				"upload": "uploaded",
+				"inline": "inline",
+				"url": "link"
+			}
+		},
 		"review": {
 			"tab": "Review",
 			"activityTab": "Activity",
@@ -2155,6 +2174,7 @@
 			"threadTab": "Thread",
 			"showHTTP": "Show {{count}} HTTP spans",
 			"noThread": "This trace holds no model conversation.",
+			"openSpan": "Open span",
 			"noSpans": "No spans have arrived yet.",
 			"error": "Error",
 			"partial": "Still arriving",

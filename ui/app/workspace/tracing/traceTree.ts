@@ -152,13 +152,33 @@ export interface ThreadMessage {
 	role: string;
 	text: string;
 	spanId: string;
+	/** The model call the message was first seen in: its model and start time. */
+	model?: string;
+	at: string;
+	/** Images, audio and files in the message, shown under its text. */
+	attachments: SpanAttachment[];
 }
 
+// Message parts that carry a file, not text: OpenAI, Anthropic, OTel GenAI, Vercel AI, OpenInference.
+const BINARY_PART_TYPES = new Set([
+	"blob",
+	"uri",
+	"image",
+	"image_url",
+	"input_image",
+	"input_audio",
+	"audio",
+	"file",
+	"input_file",
+	"document",
+]);
+
 function contentText(content: unknown): string {
-	if (typeof content === "string") return content;
+	if (typeof content === "string") return withoutEmbeddedFiles(content);
 	if (Array.isArray(content)) return content.map(contentText).filter(Boolean).join("\n");
 	if (content && typeof content === "object") {
 		const record = content as Record<string, unknown>;
+		if (typeof record.type === "string" && BINARY_PART_TYPES.has(record.type)) return "";
 		for (const key of ["text", "content", "message_content"]) {
 			if (key in record) return contentText(record[key]);
 		}
@@ -166,7 +186,7 @@ function contentText(content: unknown): string {
 	return "";
 }
 
-export function messagesOf(value: unknown): { role: string; text: string }[] {
+export function messagesOf(value: unknown): { role: string; text: string; content?: unknown }[] {
 	let parsed = value;
 	if (typeof value === "string") {
 		try {
@@ -180,14 +200,16 @@ export function messagesOf(value: unknown): { role: string; text: string }[] {
 		parsed = record.messages ?? record.input ?? record.choices ?? parsed;
 	}
 	if (!Array.isArray(parsed)) return [];
-	const messages: { role: string; text: string }[] = [];
+	const messages: { role: string; text: string; content?: unknown }[] = [];
 	for (const item of parsed) {
 		if (!item || typeof item !== "object") continue;
 		let record = item as Record<string, unknown>;
 		if (record.message && typeof record.message === "object") record = record.message as Record<string, unknown>;
 		const role = typeof record.role === "string" ? record.role : "";
-		const text = contentText(record.content ?? record.contents ?? record.parts);
-		if (role && text) messages.push({ role, text });
+		const content = record.content ?? record.contents ?? record.parts;
+		const text = contentText(content);
+		const hasFile = content !== undefined && content !== null && collectAttachments("", (c) => c.walk(content, "input")).length > 0;
+		if (role && (text || hasFile)) messages.push({ role, text, content });
 	}
 	return messages;
 }
@@ -200,19 +222,22 @@ export function buildThread(spans: TraceSpan[]): ThreadMessage[] {
 	const calls = spans.filter((span) => span.kind === "llm").sort((a, b) => startOf(a) - startOf(b));
 	const thread: ThreadMessage[] = [];
 	const seen = new Set<string>();
-	const add = (role: string, text: string, spanId: string) => {
-		const key = `${role}\u0000${text}`;
+	const add = (role: string, rawText: string, call: TraceSpan, content?: unknown) => {
+		const attachments = content === undefined ? [] : collectAttachments(call.project_id, (c) => c.walk(content, "input"));
+		const text = withoutEmbeddedFiles(rawText);
+		// JSON keeps each attachment id whole, so a URL holding a comma cannot read as two attachments.
+		const key = JSON.stringify([role, text, attachments.map((a) => a.uploadId ?? a.src)]);
 		if (seen.has(key)) return;
 		seen.add(key);
-		thread.push({ role, text, spanId });
+		thread.push({ role, text, spanId: call.span_id, model: call.link_snapshot?.model || call.model, at: call.start_time, attachments });
 	};
 	for (const call of calls) {
-		for (const message of messagesOf(call.input)) add(message.role, message.text, call.span_id);
+		for (const message of messagesOf(call.input)) add(message.role, message.text, call, message.content);
 		const replies = messagesOf(call.output);
 		if (replies.length > 0) {
-			for (const reply of replies) add(reply.role || "assistant", reply.text, call.span_id);
+			for (const reply of replies) add(reply.role || "assistant", reply.text, call, reply.content);
 		} else if (call.output && !call.output.trim().startsWith("[") && !call.output.trim().startsWith("{")) {
-			add("assistant", call.output, call.span_id);
+			add("assistant", call.output, call, call.output);
 		}
 	}
 	return thread;
@@ -318,4 +343,270 @@ export function tabSwitchParams(view: string) {
 		sort_by: null,
 		order: null,
 	};
+}
+
+/** What a file can be shown as. Any type other than image, audio and video is a file. */
+export type AttachmentMedia = "image" | "audio" | "video" | "file";
+
+/** A file a span refers to: uploaded to Bifrost, inline as base64, or at an outside URL. */
+export interface SpanAttachment {
+	kind: "upload" | "inline" | "url";
+	field: "input" | "output" | "expected" | "metadata";
+	/** The filename the SDK sent, empty when it sent none: the UI then names the file by media and position. */
+	name: string;
+	media: AttachmentMedia;
+	/** 1-based place of the file among the attachments found together. */
+	position: number;
+	contentType: string;
+	/** The id under /api/traces/uploads, for kind "upload". */
+	uploadId?: string;
+	/** A data: URL for kind "inline", the outside URL for kind "url". */
+	src?: string;
+}
+
+const LANGFUSE_MEDIA = /@@@langfuseMedia:type=([^|@]+)\|id=([^|@]+)\|source=[^@]+@@@/g;
+// A base64 data URL; media-type parameters such as charset may sit between the type and ";base64".
+const DATA_URL_PATTERN = String.raw`data:([\w.+-]+\/[\w.+-]+)(?:;[\w.+-]+=[^;,\s]+)*;base64,[A-Za-z0-9+/=]+`;
+const DATA_URL = new RegExp(DATA_URL_PATTERN, "g");
+// An http or https URL. URI schemes are case-insensitive.
+const HTTP_URL = /^https?:\/\//i;
+const EMBEDDED_FILE = new RegExp(`${DATA_URL.source}|${LANGFUSE_MEDIA.source}`, "g");
+const EXTENSION_TYPES: Record<string, string> = {
+	png: "image/png",
+	jpg: "image/jpeg",
+	jpeg: "image/jpeg",
+	gif: "image/gif",
+	webp: "image/webp",
+	mp3: "audio/mpeg",
+	wav: "audio/wav",
+	ogg: "audio/ogg",
+	mp4: "video/mp4",
+	webm: "video/webm",
+	pdf: "application/pdf",
+};
+
+function typeFromURL(url: string): string {
+	const extension = url.split(/[?#]/)[0].split(".").pop()?.toLowerCase() ?? "";
+	return Object.hasOwn(EXTENSION_TYPES, extension) ? EXTENSION_TYPES[extension] : "";
+}
+
+// trailingSpaceStart is where the whitespace that ends text begins. It scans back from the end: a
+// trailing-whitespace regex retries from every start inside a long run and takes quadratic time.
+function trailingSpaceStart(text: string): number {
+	let end = text.length;
+	while (end > 0 && /\s/.test(text[end - 1])) end--;
+	return end;
+}
+
+/**
+ * Message text without the base64 data URLs and Langfuse media tokens in it: the thread shows
+ * those as the message's attachments, so the text keeps only the words around them. Text with
+ * neither is returned as written. Where a file is removed, the spaces around it close up to one
+ * space, or to the line breaks they held (at most one blank line); the rest keeps its spacing.
+ */
+function withoutEmbeddedFiles(text: string): string {
+	const pieces: string[] = [];
+	let last = 0;
+	for (const match of text.matchAll(EMBEDDED_FILE)) {
+		pieces.push(text.slice(last, match.index));
+		last = match.index + match[0].length;
+	}
+	if (pieces.length === 0) return text;
+	pieces.push(text.slice(last));
+	let out = "";
+	let gap = "";
+	pieces.forEach((piece, i) => {
+		const lead = i > 0 ? /^\s*/.exec(piece)![0] : "";
+		// The trailing space is read after the leading one, so a piece of only space counts once.
+		const rest = piece.slice(lead.length);
+		const trail = i < pieces.length - 1 ? rest.slice(trailingSpaceStart(rest)) : "";
+		const words = rest.slice(0, rest.length - trail.length);
+		gap += lead;
+		if (words) {
+			const breaks = gap.split("\n").length - 1;
+			if (out) out += breaks > 0 ? "\n".repeat(Math.min(breaks, 2)) : " ";
+			out += words;
+			gap = "";
+		}
+		gap += trail;
+	});
+	return out;
+}
+
+// The upload id Bifrost gives a Braintrust attachment key in a project: see braintrustAttachmentID
+// on the server. Letters, digits and "-" stay; every other UTF-8 byte becomes "_" and two hex digits.
+function braintrustUploadId(projectId: string, key: string): string {
+	const part = (value: string) =>
+		Array.from(new TextEncoder().encode(value), (byte) => {
+			const char = String.fromCharCode(byte);
+			return /[a-zA-Z0-9-]/.test(char) ? char : "_" + byte.toString(16).padStart(2, "0");
+		}).join("");
+	return "bt-" + part(projectId) + "." + part(key);
+}
+
+function decode(value: string): unknown {
+	const trimmed = value.trim();
+	if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return value;
+	try {
+		return JSON.parse(trimmed);
+	} catch {
+		return value;
+	}
+}
+
+/**
+ * Every attachment in a span's input, output, expected value and metadata, in the forms the SDKs send:
+ * Braintrust attachment and external-attachment references, Langfuse media tokens, base64 data URLs
+ * (OpenAI and OpenInference images), Anthropic base64 sources, and OTel GenAI blob and uri parts.
+ */
+export function spanAttachments(span: TraceSpan): SpanAttachment[] {
+	return collectAttachments(span.project_id, (c) => {
+		c.walk(span.input, "input");
+		c.walk(span.output, "output");
+		c.walk(span.expected, "expected");
+		c.walk(span.metadata, "metadata");
+	});
+}
+
+interface AttachmentCollector {
+	walk: (value: unknown, field: SpanAttachment["field"]) => void;
+}
+
+/** Runs fill over a fresh collector and returns what it found, each attachment once. */
+function collectAttachments(projectId: string, fill: (collector: AttachmentCollector) => void): SpanAttachment[] {
+	const found: SpanAttachment[] = [];
+	const seen = new Set<string>();
+	const add = (attachment: Omit<SpanAttachment, "media" | "position" | "name"> & { name?: string }) => {
+		const id = attachment.uploadId ?? attachment.src ?? "";
+		if (!id || seen.has(id)) return;
+		seen.add(id);
+		const media = attachment.contentType.split("/")[0].toLowerCase();
+		found.push({
+			...attachment,
+			name: attachment.name ?? "",
+			media: media === "image" || media === "audio" || media === "video" ? media : "file",
+			position: found.length + 1,
+		});
+	};
+
+	const scanText = (text: string, field: SpanAttachment["field"]) => {
+		for (const match of text.matchAll(LANGFUSE_MEDIA)) {
+			// Stored per project: see langfuseUploadID on the server.
+			add({ kind: "upload", field, contentType: match[1], uploadId: `lf-${projectId}-${match[2]}` });
+		}
+		for (const match of text.matchAll(DATA_URL)) {
+			add({ kind: "inline", field, contentType: match[1], src: match[0] });
+		}
+	};
+
+	const walk = (value: unknown, field: SpanAttachment["field"], depth: number): void => {
+		if (depth > 12 || value === null || value === undefined) return;
+		if (typeof value === "string") {
+			const decoded = decode(value);
+			if (decoded !== value) walk(decoded, field, depth + 1);
+			else scanText(value, field);
+			return;
+		}
+		if (Array.isArray(value)) {
+			value.forEach((item) => walk(item, field, depth + 1));
+			return;
+		}
+		if (typeof value !== "object") return;
+		const node = value as Record<string, unknown>;
+		const str = (key: string) => (typeof node[key] === "string" ? (node[key] as string) : "");
+		const declaredType = str("content_type") || str("mime_type") || str("media_type") || str("contentType");
+		if (node.type === "braintrust_attachment" && str("key")) {
+			const contentType = declaredType || "application/octet-stream";
+			add({
+				kind: "upload",
+				field,
+				contentType,
+				uploadId: braintrustUploadId(projectId, str("key")),
+				name: str("filename"),
+			});
+			return;
+		}
+		// Only an http(s) URL is shown as a link; any other scheme falls through and is dropped.
+		if (node.type === "external_attachment" && HTTP_URL.test(str("url"))) {
+			const contentType = declaredType || typeFromURL(str("url"));
+			add({ kind: "url", field, contentType, src: str("url"), name: str("filename") });
+			return;
+		}
+		// A Responses input_file part can point at a file by URL.
+		const fileURL = node.type === "input_file" ? str("file_url") : "";
+		if (HTTP_URL.test(fileURL)) {
+			add({
+				kind: "url",
+				field,
+				contentType: declaredType || typeFromURL(fileURL) || "application/octet-stream",
+				src: fileURL,
+				name: str("filename"),
+			});
+			return;
+		}
+		// A Responses input_file part can carry the file inline as a data URL, with its name beside it.
+		const fileData = node.type === "input_file" ? str("file_data") : "";
+		const inlineFile = new RegExp(`^${DATA_URL_PATTERN}$`).exec(fileData);
+		if (inlineFile) {
+			add({ kind: "inline", field, contentType: declaredType || inlineFile[1], src: fileData, name: str("filename") });
+			return;
+		}
+		// OTel GenAI blob part and Anthropic base64 source: bytes inline with their type.
+		const base64 = node.type === "blob" ? str("content") : node.type === "base64" ? str("data") : "";
+		// An OTel part may name only its modality, so fall back to it rather than dropping the bytes.
+		const modality = str("modality");
+		const partType = declaredType || (modality ? `${modality}/*` : "");
+		if (base64 && (declaredType || node.type === "blob")) {
+			const contentType = partType || "application/octet-stream";
+			add({
+				kind: "inline",
+				field,
+				contentType,
+				src: `data:${contentType};base64,${base64}`,
+			});
+			return;
+		}
+		// A Chat Completions image part names its type on the part, so its URL needs no file extension.
+		const imagePart = node.image_url;
+		// A Responses input_image part holds its URL as a string.
+		if (node.type === "input_image" && typeof imagePart === "string" && HTTP_URL.test(imagePart)) {
+			add({ kind: "url", field, contentType: typeFromURL(imagePart) || "image/*", src: imagePart });
+		}
+		if (imagePart && typeof imagePart === "object" && !Array.isArray(imagePart)) {
+			const url = (imagePart as Record<string, unknown>).url;
+			if (typeof url === "string" && HTTP_URL.test(url)) {
+				add({ kind: "url", field, contentType: typeFromURL(url) || "image/*", src: url });
+			}
+		}
+		// An Anthropic image block names its type on the block, with the URL in its source, so the URL
+		// needs no file extension either.
+		const source = node.source;
+		if (node.type === "image" && source && typeof source === "object" && !Array.isArray(source)) {
+			const record = source as Record<string, unknown>;
+			const url = record.type === "url" ? record.url : undefined;
+			if (typeof url === "string" && HTTP_URL.test(url)) {
+				add({ kind: "url", field, contentType: typeFromURL(url) || "image/*", src: url });
+			}
+		}
+		// An Anthropic document block holds its URL in its source, which needs no file extension.
+		if (node.type === "document" && source && typeof source === "object" && !Array.isArray(source)) {
+			const record = source as Record<string, unknown>;
+			const url = record.type === "url" ? record.url : undefined;
+			if (typeof url === "string" && HTTP_URL.test(url)) {
+				add({ kind: "url", field, contentType: declaredType || typeFromURL(url) || "application/pdf", src: url, name: str("title") });
+			}
+		}
+		// A URL in a field that names a file: OTel uri parts, image_url, OpenInference image.url.
+		for (const key of ["uri", "url"]) {
+			const url = str(key);
+			if (HTTP_URL.test(url)) {
+				const contentType = declaredType || typeFromURL(url) || (node.type === "uri" ? partType : "");
+				if (contentType) add({ kind: "url", field, contentType, src: url, name: str("filename") });
+			}
+		}
+		for (const child of Object.values(node)) walk(child, field, depth + 1);
+	};
+
+	fill({ walk: (value, field) => walk(value, field, 0) });
+	return found;
 }

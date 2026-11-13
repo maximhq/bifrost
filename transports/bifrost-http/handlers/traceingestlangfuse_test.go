@@ -193,8 +193,13 @@ func TestLangfuseOTLPScoresMediaAndTraceURL(t *testing.T) {
 		UploadURL *string `json:"uploadUrl"`
 	}
 	require.NoError(t, sonic.Unmarshal(media.Response.Body(), &created))
+	// Langfuse 5 computes the id itself (url-safe base64 of the SHA-256, first 22 characters) and
+	// cancels the upload when the server answers with another one.
+	assert.Equal(t, "6oAzQ2Pu0UXf7uUeuufcPx", created.MediaID)
 	require.NotNil(t, created.UploadURL)
-	assert.True(t, strings.HasPrefix(*created.UploadURL, "http://bifrost.test/tracing/uploads/"+created.MediaID+"?token="), *created.UploadURL)
+	// The stored upload is scoped to the project, so one file in two projects is two uploads.
+	storedID := "lf-p1-" + created.MediaID
+	assert.True(t, strings.HasPrefix(*created.UploadURL, "http://bifrost.test/tracing/uploads/"+storedID+"?token="), *created.UploadURL)
 	require.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodPut, strings.TrimPrefix(*created.UploadURL, "http://bifrost.test"), map[string]string{"Content-Type": "image/png"}, []byte("png-bytes")).Response.StatusCode())
 	assert.Equal(t, fasthttp.StatusNoContent, env.do(fasthttp.MethodPatch, "/tracing/langfuse/api/public/media/"+created.MediaID, auth, []byte(`{"uploadedAt":"2026-11-12T10:00:00Z","uploadHttpStatus":200}`)).Response.StatusCode())
 	again := env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/media", auth, mediaBody)
@@ -206,7 +211,7 @@ func TestLangfuseOTLPScoresMediaAndTraceURL(t *testing.T) {
 	traces, err := NewTracesHandler(env.store, embeddedConfigStore{}, env.handler, logger)
 	require.NoError(t, err)
 	traces.RegisterRoutes(env.router)
-	download := env.do(fasthttp.MethodGet, "/api/traces/uploads/"+created.MediaID, nil, nil)
+	download := env.do(fasthttp.MethodGet, "/api/traces/uploads/"+storedID, nil, nil)
 	require.Equal(t, fasthttp.StatusOK, download.Response.StatusCode())
 	assert.Equal(t, "png-bytes", string(download.Response.Body()))
 	assert.Equal(t, "nosniff", string(download.Response.Header.Peek("X-Content-Type-Options")))
@@ -243,8 +248,27 @@ func TestLangfuseUploadAcceptsOnlyTheHashedBytes(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusOK, ok.Response.StatusCode(), string(ok.Response.Body()))
 }
 
-// A media id whose first upload never came is reopened under a new id, and a later request for the
-// same file finds that reopened upload: it is reused while open and not uploaded again once done.
+// A media request names the file by its SHA-256, which becomes part of the upload id and URL, so a
+// hash that is not a base64 SHA-256 digest is refused and creates no upload.
+func TestLangfuseMediaRefusesAHashThatIsNotASHA256Digest(t *testing.T) {
+	ctx := context.Background()
+	env := newTraceIngestTestEnv(t)
+	auth := langfuseAuth()
+	short := base64.StdEncoding.EncodeToString(make([]byte, 31))
+	for _, hash := range []string{"A", "a?b#c", short} {
+		body := []byte(`{"traceId":"` + otlpTestTrace + `","contentType":"image/png","contentLength":9,"sha256Hash":"` + hash + `","field":"input"}`)
+		response := env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/media", auth, body)
+		assert.Equal(t, fasthttp.StatusBadRequest, response.Response.StatusCode(), "hash %q: %s", hash, string(response.Response.Body()))
+		_, err := env.store.FindTraceUpload(ctx, langfuseUploadID("p1", langfuseMediaID(hash)))
+		assert.Error(t, err, "hash %q creates no upload", hash)
+	}
+	sum := sha256.Sum256([]byte("a real file"))
+	body := []byte(`{"traceId":"` + otlpTestTrace + `","contentType":"image/png","contentLength":11,"sha256Hash":"` + base64.StdEncoding.EncodeToString(sum[:]) + `","field":"input"}`)
+	assert.Equal(t, fasthttp.StatusCreated, env.do(fasthttp.MethodPost, "/tracing/langfuse/api/public/media", auth, body).Response.StatusCode())
+}
+
+// A file whose first upload never came is reopened under the same media id, and a later request for
+// the same file finds that upload: it is reused while open and not uploaded again once done.
 func TestLangfuseReopenedMediaIsFoundByItsHash(t *testing.T) {
 	ctx := context.Background()
 	env := newTraceIngestTestEnv(t)
@@ -252,9 +276,8 @@ func TestLangfuseReopenedMediaIsFoundByItsHash(t *testing.T) {
 	real := []byte("an image whose first upload never came")
 	sum := sha256.Sum256(real)
 	hash := base64.StdEncoding.EncodeToString(sum[:])
-	baseID := "lf" + strings.NewReplacer("+", "", "/", "", "=", "").Replace(hash)
-	baseID = baseID[:min(len(baseID), 40)] + "-p1"
-	require.NoError(t, env.store.CreateTraceUpload(ctx, &logstore.TraceUpload{ID: baseID, ProjectID: "p1", Source: logstore.TraceSourceLangfuse,
+	staleID := langfuseUploadID("p1", langfuseMediaID(hash))
+	require.NoError(t, env.store.CreateTraceUpload(ctx, &logstore.TraceUpload{ID: staleID, ProjectID: "p1", Source: logstore.TraceSourceLangfuse,
 		Status: logstore.TraceUploadStatusPending, CreatedAt: time.Now().UTC().Add(-time.Hour)}))
 	body := []byte(`{"traceId":"` + otlpTestTrace + `","contentType":"image/png","contentLength":38,"sha256Hash":"` + hash + `","field":"input"}`)
 	request := func() (string, *string) {
@@ -268,17 +291,29 @@ func TestLangfuseReopenedMediaIsFoundByItsHash(t *testing.T) {
 		return created.MediaID, created.UploadURL
 	}
 
-	reopened, uploadURL := request()
-	assert.NotEqual(t, baseID, reopened, "the stale upload is reopened under a new id")
+	mediaID, uploadURL := request()
+	assert.Equal(t, langfuseMediaID(hash), mediaID, "the SDK's media id is kept when a stale upload is reopened")
 	require.NotNil(t, uploadURL)
 	again, uploadURL := request()
-	assert.Equal(t, reopened, again, "the open reopened upload is reused")
+	assert.Equal(t, mediaID, again, "the open reopened upload is reused")
 	require.NotNil(t, uploadURL)
 	uploadPath := strings.TrimPrefix(*uploadURL, "http://bifrost.test")
 	require.Equal(t, fasthttp.StatusOK, env.do(fasthttp.MethodPut, uploadPath, map[string]string{"Content-Type": "image/png"}, real).Response.StatusCode())
 	done, uploadURL := request()
-	assert.Equal(t, reopened, done, "a finished reopened upload is found by the file's hash")
+	assert.Equal(t, mediaID, done, "a finished reopened upload is found by the file's hash")
 	assert.Nil(t, uploadURL, "a file the project already holds is not uploaded again")
+}
+
+// A media lookup is a read: it must not create the default project, which would be a write with no
+// audit event. A project that does not exist answers 404.
+func TestLangfuseGetMediaDoesNotCreateAProject(t *testing.T) {
+	env := newTraceIngestTestEnvWith(t, traceingest.Config{DefaultProjectName: "fresh"})
+	response := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/media/6oAzQ2Pu0UXf7uUeuufcPx", langfuseAuth(), nil)
+	assert.Equal(t, fasthttp.StatusNotFound, response.Response.StatusCode(), string(response.Response.Body()))
+	env.config.mu.Lock()
+	defer env.config.mu.Unlock()
+	assert.Len(t, env.config.projects, 1, "only the seeded project exists: the read created nothing")
+	assert.Empty(t, auditEvents(response))
 }
 
 // An uploaded file is shown in place only when its media type is a supported one, whatever
@@ -372,11 +407,12 @@ func TestLangfuseMediaURLIsSignedAndWorksWithoutDashboardAuth(t *testing.T) {
 	traces, err := NewTracesHandler(env.store, embeddedConfigStore{}, env.handler, logger)
 	require.NoError(t, err)
 	traces.RegisterRoutes(env.router, dashboardAuth)
-	const id = "media-signed"
+	const mediaID = "media-signed"
+	id := langfuseUploadID("p1", mediaID)
 	require.NoError(t, env.store.CreateTraceUpload(ctx, &logstore.TraceUpload{ID: id, ProjectID: "p1", Source: logstore.TraceSourceLangfuse,
 		ContentType: "image/png", Status: logstore.TraceUploadStatusDone, Data: []byte("png-bytes")}))
 
-	media := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/media/"+id, langfuseAuth(), nil)
+	media := env.do(fasthttp.MethodGet, "/tracing/langfuse/api/public/media/"+mediaID, langfuseAuth(), nil)
 	require.Equal(t, fasthttp.StatusOK, media.Response.StatusCode(), string(media.Response.Body()))
 	var got struct {
 		URL       string `json:"url"`

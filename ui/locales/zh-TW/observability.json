@@ -2049,6 +2049,25 @@
 			"deleteTraceConfirm": "刪除此追蹤？此操作無法復原。",
 			"noProjects": "還沒有專案。請先建立追蹤金鑰。"
 		},
+		"attachments": {
+			"heading": "Attachments ({{count}})",
+			"missing": "The file was not uploaded",
+			"unknownType": "Unknown type",
+			"open": "Open",
+			"download": "Download",
+			"loadOutside": "載入預覽",
+			"name": {
+				"image": "圖片 {{index}}",
+				"audio": "音訊 {{index}}",
+				"video": "影片 {{index}}",
+				"file": "檔案 {{index}}"
+			},
+			"kind": {
+				"upload": "uploaded",
+				"inline": "inline",
+				"url": "link"
+			}
+		},
 		"review": {
 			"tab": "Review",
 			"activityTab": "Activity",
@@ -2155,6 +2174,7 @@
 			"threadTab": "Thread",
 			"showHTTP": "Show {{count}} HTTP spans",
 			"noThread": "This trace holds no model conversation.",
+			"openSpan": "Open span",
 			"noSpans": "No spans have arrived yet.",
 			"error": "Error",
 			"partial": "Still arriving",

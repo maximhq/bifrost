@@ -2049,6 +2049,25 @@
 			"deleteTraceConfirm": "이 트레이스를 삭제할까요? 이 작업은 되돌릴 수 없습니다.",
 			"noProjects": "아직 프로젝트가 없습니다. 먼저 트레이싱 키를 만드세요."
 		},
+		"attachments": {
+			"heading": "Attachments ({{count}})",
+			"missing": "The file was not uploaded",
+			"unknownType": "Unknown type",
+			"open": "Open",
+			"download": "Download",
+			"loadOutside": "미리보기 불러오기",
+			"name": {
+				"image": "이미지 {{index}}",
+				"audio": "오디오 {{index}}",
+				"video": "동영상 {{index}}",
+				"file": "파일 {{index}}"
+			},
+			"kind": {
+				"upload": "uploaded",
+				"inline": "inline",
+				"url": "link"
+			}
+		},
 		"review": {
 			"tab": "Review",
 			"activityTab": "Activity",
@@ -2155,6 +2174,7 @@
 			"threadTab": "Thread",
 			"showHTTP": "Show {{count}} HTTP spans",
 			"noThread": "This trace holds no model conversation.",
+			"openSpan": "Open span",
 			"noSpans": "No spans have arrived yet.",
 			"error": "Error",
 			"partial": "Still arriving",
