@@ -1,6 +1,7 @@
 import { LogsVolumeChart } from "@/app/workspace/logs/views/logsVolumeChart";
 import { TracingFilterSidebar, type TracingSidebarFilters } from "@/components/filters/tracingFilterSidebar";
 import FullPageLoader from "@/components/fullPageLoader";
+import { ColumnConfigDropdown, useColumnConfig } from "@/components/table";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -24,13 +25,19 @@ import { TracingEmptyState } from "./views/emptyState";
 import { ProjectSettings } from "./views/projectSettings";
 import { renderTraceSpanExtras } from "./views/traceExtras";
 import { toVolumeHistogram, TraceMetricStrip } from "./views/traceOverview";
-import { ExperimentsPager, ExperimentsTable, Pager, SessionsTable, SpansTable, TracesTable } from "./views/tracesTable";
+import { LogsDataTable, type LogsTablePagination } from "./views/logsDataTable";
+import {
+	createExperimentColumns,
+	createSessionColumns,
+	createSpanColumns,
+	createTraceColumns,
+	getTraceColumnLabels,
+} from "./views/tracingColumns";
 import { TraceViewer } from "./views/traceViewer";
 
-const RANGE_KEYS = ["1h", "24h", "7d", "30d", "all"] as const;
-const RANGES: Record<string, number> = { "1h": 3600, "24h": 86400, "7d": 604800, "30d": 2592000 };
-const PAGE_SIZE = 50;
 const ALL = "all";
+const RANGE_KEYS = ["1h", "24h", "7d", "30d", ALL] as const;
+const RANGES: Record<string, number> = { "1h": 3600, "24h": 86400, "7d": 604800, "30d": 2592000, [ALL]: 2592000 };
 const arr = parseAsSafeArrayOf.withDefault([]);
 
 /** Buckets that give roughly sixty bars across the chosen range. */
@@ -63,6 +70,8 @@ export default function TracingPage() {
 		sort_by: parseAsSafeString.withDefault("timestamp"),
 		order: parseAsSafeString.withDefault("desc"),
 		offset: parseAsInteger.withDefault(0),
+		// Unset until the URL names a page size; the table then applies the stored preference.
+		limit: parseAsInteger,
 		// A link printed by an SDK opens one trace: its project (id or name), trace and span.
 		project: parseAsSafeString.withDefault(""),
 		trace: parseAsSafeString.withDefault(""),
@@ -80,10 +89,10 @@ export default function TracingPage() {
 		() => setWindowEnd(Date.now()),
 		[url.range, url.view, url.search, url.status, url.session_id, url.trace_id, url.project_ids, url.models, url.kinds, url.environments],
 	);
+	const onExperiments = url.view === "experiments";
+	const rangeSeconds = RANGES[url.range] ?? RANGES["24h"];
+	const allTime = url.range === ALL && url.start_time === null;
 	const zoomed = url.start_time !== null && url.end_time !== null;
-	// All time bounds nothing in the list; the chart still covers the widest preset window.
-	const allTime = !zoomed && url.range === ALL;
-	const rangeSeconds = allTime ? RANGES["30d"] : (RANGES[url.range] ?? RANGES["24h"]);
 	const startSeconds = zoomed ? (url.start_time as number) : Math.floor((windowEnd - rangeSeconds * 1000) / 1000);
 	const endSeconds = zoomed ? (url.end_time as number) : Math.floor((windowEnd + 60_000) / 1000);
 
@@ -98,8 +107,9 @@ export default function TracingPage() {
 			trace_id: url.trace_id || undefined,
 			experiment_id: url.experiment || undefined,
 			search: url.search || undefined,
+			// "All time" leaves the window open; the chart below is still bounded to thirty days.
 			start_time: allTime ? undefined : new Date(startSeconds * 1000).toISOString(),
-			end_time: new Date(endSeconds * 1000).toISOString(),
+			end_time: allTime ? undefined : new Date(endSeconds * 1000).toISOString(),
 		}),
 		[
 			url.project_ids,
@@ -111,21 +121,27 @@ export default function TracingPage() {
 			url.trace_id,
 			url.experiment,
 			url.search,
-			allTime,
 			startSeconds,
 			endSeconds,
+			allTime,
 		],
 	);
 	const chartFilters: TraceFilters = useMemo(
-		() => (allTime ? { ...filters, start_time: new Date(startSeconds * 1000).toISOString() } : filters),
-		[filters, allTime, startSeconds],
+		() => ({
+			...filters,
+			start_time: new Date(startSeconds * 1000).toISOString(),
+			end_time: new Date(endSeconds * 1000).toISOString(),
+		}),
+		[filters, startSeconds, endSeconds],
 	);
-	const pagination: TracePagination = {
-		limit: PAGE_SIZE,
+	const pagination: TracePagination & LogsTablePagination = {
+		limit: url.limit ?? 50,
 		offset: url.offset,
 		sort_by: url.sort_by,
 		order: url.order === "asc" ? "asc" : "desc",
 	};
+	const onPaginationChange = (next: LogsTablePagination) =>
+		setUrl({ limit: next.limit, offset: next.offset, sort_by: next.sort_by, order: next.order });
 
 	const live = { pollingInterval: 10_000, skipPollingIfUnfocused: true };
 	const traces = useGetTracesQuery({ filters, pagination }, { skip: url.view !== "traces", ...live });
@@ -140,8 +156,6 @@ export default function TracingPage() {
 	// Whether anything was ever received, independent of the filters: the empty state is for a gateway with no traces.
 	const anyTrace = useGetTraceStatsQuery({}, { pollingInterval: 10_000, skipPollingIfUnfocused: true });
 
-	const onExperiments = url.view === "experiments";
-
 	const sidebarFilters: TracingSidebarFilters = {
 		project_ids: url.project_ids,
 		status: url.status,
@@ -151,9 +165,67 @@ export default function TracingPage() {
 		session_id: url.session_id,
 		trace_id: url.trace_id,
 	};
-	const onSort = (sortBy: string) =>
-		setUrl({ sort_by: sortBy, order: url.sort_by === sortBy && url.order === "desc" ? "asc" : "desc", offset: 0 });
 	const [viewerProject, setViewerProject] = useState<string | null>(null);
+	const traceColumns = useMemo(() => createTraceColumns(t, projects), [t, projects]);
+	const spanColumns = useMemo(() => createSpanColumns(t), [t]);
+	const sessionColumns = useMemo(() => createSessionColumns(t), [t]);
+	const experimentColumns = useMemo(() => createExperimentColumns(t), [t]);
+	const columnLabels = useMemo(() => getTraceColumnLabels(t), [t]);
+	// One column layout per list, each kept in its own URL key and storage slot, as the log pages keep theirs.
+	const traceConfig = useColumnConfig({
+		columnIds: traceColumns.map((column) => column.id as string),
+		paramName: "trace_cols",
+		storageKey: "bifrost.traces.cols",
+		defaultHidden: ["tags", "project", "session"],
+		fixedColumns: { left: ["status"] },
+	});
+	const spanConfig = useColumnConfig({
+		columnIds: spanColumns.map((column) => column.id as string),
+		paramName: "span_cols",
+		storageKey: "bifrost.trace_spans.cols",
+		fixedColumns: { left: ["status"] },
+	});
+	const sessionConfig = useColumnConfig({
+		columnIds: sessionColumns.map((column) => column.id as string),
+		paramName: "session_cols",
+		storageKey: "bifrost.trace_sessions.cols",
+		fixedColumns: { left: ["status"] },
+	});
+	const experimentConfig = useColumnConfig({
+		columnIds: experimentColumns.map((column) => column.id as string),
+		paramName: "experiment_cols",
+		storageKey: "bifrost.trace_experiments.cols",
+		fixedColumns: { left: ["status"] },
+	});
+	const activeConfig =
+		url.view === "spans"
+			? spanConfig
+			: url.view === "sessions"
+				? sessionConfig
+				: url.view === "experiments"
+					? experimentConfig
+					: traceConfig;
+	const tableProps = (config: typeof traceConfig) => ({
+		columnEntries: config.entries,
+		columnOrder: config.columnOrder,
+		columnVisibility: config.columnVisibility,
+		columnPinning: config.columnPinning,
+		onToggleColumnVisibility: config.toggleVisibility,
+		onTogglePin: config.togglePin,
+		onReorderColumns: config.reorder,
+	});
+	// The sheet steps through the rows of the list behind it, as the log sheets do.
+	const navigable =
+		url.view === "spans"
+			? (spans.data?.spans ?? []).map((span) => ({ project: span.project_id, trace: span.trace_id, span: span.span_id }))
+			: (traces.data?.traces ?? []).map((trace) => ({ project: trace.project_id, trace: trace.trace_id, span: "" }));
+	const position = navigable.findIndex((row) => row.trace === url.trace && (url.view !== "spans" || row.span === url.span));
+	const navigate = (direction: "prev" | "next") => {
+		const target = navigable[position + (direction === "prev" ? -1 : 1)];
+		if (!target) return;
+		setViewerProject(target.project);
+		setUrl({ trace: target.trace, span: target.span });
+	};
 	const linkedProject = useMemo(
 		() => projects.find((project) => project.id === url.project || project.name === url.project)?.id ?? url.project,
 		[projects, url.project],
@@ -162,10 +234,12 @@ export default function TracingPage() {
 		setWindowEnd(Date.now());
 		void stats.refetch();
 		void histogram.refetch();
+		// A list that failed is asked again even when the window does not move (a zoomed range).
+		const active = url.view === "spans" ? spans : url.view === "sessions" ? sessions : url.view === "experiments" ? experiments : traces;
+		if (active.isError) void active.refetch();
 	};
 
 	if (projectsLoading || anyTrace.isLoading) return <FullPageLoader />;
-	// Registered experiments stay reachable before any trace arrives.
 	// Only a successful zero count means no traces yet. A failed count falls through to the list,
 	// which shows its own state.
 	if (anyTrace.data?.stats.trace_count === 0 && !url.trace && !onExperiments) {
@@ -179,9 +253,7 @@ export default function TracingPage() {
 		);
 	}
 
-	const activePagination =
-		(url.view === "spans" ? spans.data?.pagination : url.view === "sessions" ? sessions.data?.pagination : traces.data?.pagination) ??
-		pagination;
+	const totalOf = (result?: { pagination: TracePagination }) => result?.pagination.total_count ?? 0;
 
 	return (
 		<div className="dark:bg-card bg-white" data-testid="tracing-page">
@@ -189,9 +261,7 @@ export default function TracingPage() {
 				<TracingFilterSidebar filters={sidebarFilters} onFiltersChange={(next) => setUrl({ ...next, offset: 0 })} projects={projects} />
 				<div className="bg-card flex min-w-0 flex-1 flex-col gap-2 overflow-hidden rounded-md border">
 					<div className="flex flex-wrap items-center gap-2 p-4 pb-0">
-						{onExperiments ? (
-							<div className="min-w-[220px] flex-1" />
-						) : (
+						{!onExperiments && (
 							<form
 								className="relative min-w-[220px] flex-1"
 								onSubmit={(event) => {
@@ -243,6 +313,12 @@ export default function TracingPage() {
 								</SelectContent>
 							</Select>
 						)}
+						<ColumnConfigDropdown
+							entries={activeConfig.entries}
+							labels={columnLabels}
+							onToggleVisibility={activeConfig.toggleVisibility}
+							onReset={activeConfig.reset}
+						/>
 						<Button
 							variant="outline"
 							size="icon"
@@ -296,74 +372,112 @@ export default function TracingPage() {
 							onOpenChange={setChartOpen}
 						/>
 					</div>
-					<div className="min-h-0 flex-1 overflow-auto px-4">
-						{url.view === "traces" && (
-							<TracesTable
-								traces={traces.data?.traces ?? []}
-								pagination={activePagination}
-								onSort={onSort}
-								onOpen={(trace) => {
-									setViewerProject(trace.project_id);
-									setUrl({ trace: trace.trace_id, span: "" });
-								}}
-							/>
-						)}
-						{url.view === "spans" && (
-							<SpansTable
-								spans={spans.data?.spans ?? []}
-								pagination={activePagination}
-								onSort={onSort}
-								onOpen={(span) => {
-									setViewerProject(span.project_id);
-									setUrl({ trace: span.trace_id, span: span.span_id });
-								}}
-							/>
-						)}
-						{url.view === "sessions" && (
-							<>
-								<p className="text-muted-foreground py-2 text-xs">{t("tracing.sessions.hint")}</p>
-								<SessionsTable
-									sessions={sessions.data?.sessions ?? []}
-									onOpen={(session) =>
-										setUrl({
-											view: "traces",
-											session_id: session.session_id,
-											project_ids: [session.project_id],
-											offset: 0,
-											sort_by: "timestamp",
-											order: "asc",
-										})
-									}
-								/>
-							</>
-						)}
-						{url.view === "experiments" && (
-							<>
-								<p className="text-muted-foreground py-2 text-xs">{t("tracing.experiments.hint")}</p>
-								<ExperimentsTable
-									experiments={experiments.data?.experiments ?? []}
-									onOpen={(experiment) =>
-										setUrl({
-											view: "traces",
-											experiment: experiment.id,
-											project_ids: [experiment.project_id],
-											range: ALL,
-											start_time: null,
-											end_time: null,
-											offset: 0,
-										})
-									}
-								/>
-							</>
-						)}
-					</div>
-					<div className="shrink-0 px-4 pb-2">
-						{onExperiments ? (
-							<ExperimentsPager offset={url.offset} hasMore={experiments.data?.has_more ?? false} onPage={(offset) => setUrl({ offset })} />
-						) : (
-							<Pager pagination={activePagination} onPage={(offset) => setUrl({ offset })} />
-						)}
-					</div>
+					{(url.view === "sessions" || url.view === "experiments") && (
+						<p className="text-muted-foreground shrink-0 px-4 text-xs">
+							{url.view === "sessions" ? t("tracing.sessions.hint") : t("tracing.experiments.hint")}
+						</p>
+					)}
+					{url.view === "traces" && (
+						<LogsDataTable
+							columns={traceColumns}
+							data={traces.data?.traces ?? []}
+							getRowId={(trace) => `${trace.project_id}/${trace.trace_id}`}
+							pageSizeStorageKey="bifrost.traces.pageSize"
+							testIdPrefix="traces"
+							waitingLabel={t("tracing.table.waiting")}
+							totalItems={totalOf(traces.data)}
+							loading={traces.isFetching && !traces.data}
+							loadFailed={traces.isError}
+							limitInUrl={url.limit !== null}
+							pagination={pagination}
+							onPaginationChange={onPaginationChange}
+							onRefresh={refresh}
+							onRowClick={(trace) => {
+								setViewerProject(trace.project_id);
+								setUrl({ trace: trace.trace_id, span: "" });
+							}}
+							{...tableProps(traceConfig)}
+						/>
+					)}
+					{url.view === "spans" && (
+						<LogsDataTable
+							columns={spanColumns}
+							data={spans.data?.spans ?? []}
+							getRowId={(span) => `${span.project_id}/${span.trace_id}/${span.span_id}`}
+							pageSizeStorageKey="bifrost.traceSpans.pageSize"
+							testIdPrefix="trace-spans"
+							waitingLabel={t("tracing.table.waiting")}
+							totalItems={totalOf(spans.data)}
+							loading={spans.isFetching && !spans.data}
+							loadFailed={spans.isError}
+							limitInUrl={url.limit !== null}
+							pagination={pagination}
+							onPaginationChange={onPaginationChange}
+							onRefresh={refresh}
+							onRowClick={(span) => {
+								setViewerProject(span.project_id);
+								setUrl({ trace: span.trace_id, span: span.span_id });
+							}}
+							{...tableProps(spanConfig)}
+						/>
+					)}
+					{url.view === "sessions" && (
+						<LogsDataTable
+							columns={sessionColumns}
+							data={sessions.data?.sessions ?? []}
+							getRowId={(session) => `${session.project_id}/${session.session_id}`}
+							pageSizeStorageKey="bifrost.traceSessions.pageSize"
+							testIdPrefix="trace-sessions"
+							waitingLabel={t("tracing.table.waiting")}
+							totalItems={totalOf(sessions.data)}
+							loading={sessions.isFetching && !sessions.data}
+							loadFailed={sessions.isError}
+							limitInUrl={url.limit !== null}
+							pagination={pagination}
+							onPaginationChange={onPaginationChange}
+							onRefresh={refresh}
+							onRowClick={(session) =>
+								setUrl({
+									view: "traces",
+									session_id: session.session_id,
+									project_ids: [session.project_id],
+									offset: 0,
+									sort_by: "timestamp",
+									order: "asc",
+								})
+							}
+							{...tableProps(sessionConfig)}
+						/>
+					)}
+					{url.view === "experiments" && (
+						<LogsDataTable
+							columns={experimentColumns}
+							data={experiments.data?.experiments ?? []}
+							getRowId={(experiment) => `${experiment.project_id}/${experiment.id}`}
+							pageSizeStorageKey="bifrost.traceExperiments.pageSize"
+							testIdPrefix="trace-experiments"
+							waitingLabel={t("tracing.table.waiting")}
+							totalItems={url.offset + (experiments.data?.experiments?.length ?? 0) + (experiments.data?.has_more ? 1 : 0)}
+							loading={experiments.isFetching && !experiments.data}
+							loadFailed={experiments.isError}
+							limitInUrl={url.limit !== null}
+							pagination={{ ...pagination, limit: 50, offset: url.offset }}
+							onPaginationChange={onPaginationChange}
+							onRefresh={refresh}
+							onRowClick={(experiment) =>
+								setUrl({
+									view: "traces",
+									experiment: experiment.id,
+									project_ids: [experiment.project_id],
+									range: ALL,
+									start_time: null,
+									end_time: null,
+									offset: 0,
+								})
+							}
+							{...tableProps(experimentConfig)}
+						/>
+					)}
 				</div>
 			</div>
 
@@ -371,6 +485,9 @@ export default function TracingPage() {
 				projectId={url.trace ? viewerProject || linkedProject || url.project_ids[0] || null : null}
 				traceId={url.trace || null}
 				initialSpanId={url.span || null}
+				hasPrev={position > 0}
+				hasNext={position !== -1 && position < navigable.length - 1}
+				onNavigate={navigate}
 				onClose={() => {
 					setViewerProject(null);
 					setUrl({ trace: "", span: "", project: "" });

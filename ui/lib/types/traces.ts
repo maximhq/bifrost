@@ -29,6 +29,8 @@ export interface TraceLinkSnapshot {
 	cached_read_tokens?: number;
 	cost?: number;
 	latency_ms?: number;
+	/** Provider response ids of the gateway rows the snapshot counts. */
+	response_ids?: string[];
 }
 
 export interface TraceSpan {
@@ -63,6 +65,7 @@ export interface TraceSpan {
 	reasoning_tokens?: number;
 	cost?: number;
 	cost_estimated?: boolean;
+	provider_response_id?: string;
 	time_to_first_token_ms?: number;
 	session_id?: string;
 	user_id?: string;

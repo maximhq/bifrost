@@ -10,6 +10,9 @@ export interface TraceTreeNode {
 	width: number;
 	/** True for a span whose parent has not arrived: it is shown at the top level until it does. */
 	orphan: boolean;
+	/** Tokens and cost of this span and every model call below it, as an agent row in Agent Logs adds them up. */
+	subtreeTokens: number;
+	subtreeCost: number;
 }
 
 export interface TraceTree {
@@ -52,7 +55,8 @@ export function buildTraceTree(spans: TraceSpan[], showHTTP = false): TraceTree 
 
 	const visible = spans.filter((span) => showHTTP || span.kind !== "http");
 	const nodes = new Map<string, TraceTreeNode>();
-	for (const span of visible) nodes.set(span.span_id, { span, depth: 0, children: [], offset: 0, width: 0, orphan: false });
+	for (const span of visible)
+		nodes.set(span.span_id, { span, depth: 0, children: [], offset: 0, width: 0, orphan: false, subtreeTokens: 0, subtreeCost: 0 });
 
 	const roots: TraceTreeNode[] = [];
 	for (const span of visible) {
@@ -72,6 +76,7 @@ export function buildTraceTree(spans: TraceSpan[], showHTTP = false): TraceTree 
 	const durationMs = Math.max(endMs - startMs, 0);
 	const byStart = (a: TraceTreeNode, b: TraceTreeNode) => startOf(a.span) - startOf(b.span) || a.span.span_id.localeCompare(b.span.span_id);
 
+	const countsOnce = callCounter(visible);
 	const rows: TraceTreeNode[] = [];
 	const visit = (node: TraceTreeNode, depth: number, seen: Set<string>) => {
 		if (seen.has(node.span.span_id)) return; // a cycle in parent ids must not hang the viewer
@@ -81,12 +86,65 @@ export function buildTraceTree(spans: TraceSpan[], showHTTP = false): TraceTree 
 		node.width = durationMs > 0 ? Math.max(endOf(node.span) - startOf(node.span), 0) / durationMs : 1;
 		rows.push(node);
 		node.children.sort(byStart);
-		for (const child of node.children) visit(child, depth + 1, seen);
+		// Only model calls carry usage of their own; a parent repeating its children's usage is not added again.
+		const counted = countsOnce(node.span);
+		node.subtreeTokens = counted?.tokens ?? 0;
+		node.subtreeCost = counted?.cost ?? 0;
+		for (const child of node.children) {
+			visit(child, depth + 1, seen);
+			node.subtreeTokens += child.subtreeTokens;
+			node.subtreeCost += child.subtreeCost;
+		}
 	};
 	roots.sort(byStart);
 	const seen = new Set<string>();
 	for (const root of roots) visit(root, 0, seen);
 	return { roots, rows, startMs, durationMs };
+}
+
+/** How a span ranks to carry a call's usage: the gateway snapshot first, then the most usage. */
+function callRank(span: TraceSpan): number {
+	if (span.link_snapshot) return 3;
+	return (span.total_tokens ? 1 : 0) + (span.cost !== undefined && span.cost !== null ? 1 : 0);
+}
+
+/**
+ * Decides which spans carry usage, and how much, by the rules the trace rollup uses on the server so
+ * a parent row adds up to the trace total. Model calls and linked spans carry usage. Spans that
+ * report one provider response id are one call, counted on the best ranked of them (the first on a
+ * tie). Without a snapshot, the counted span takes the tokens or cost it lacks from the first span of
+ * the call that reports them. A span without a snapshot whose response id a gateway snapshot already
+ * lists is part of that call. Returns null for a span that carries none of the trace's usage.
+ */
+function callCounter(spans: TraceSpan[]): (span: TraceSpan) => { tokens: number; cost?: number } | null {
+	const carriesUsage = (span: TraceSpan) => Boolean(span.link_snapshot) || span.kind === "llm" || span.kind === "embedding";
+	const countedBy = new Map<string, TraceSpan>();
+	const tokensFrom = new Map<string, TraceSpan>();
+	const costFrom = new Map<string, TraceSpan>();
+	const covered = new Set<string>();
+	for (const span of spans) {
+		for (const id of span.link_snapshot?.response_ids ?? []) covered.add(id);
+		const id = span.provider_response_id;
+		if (!id || !carriesUsage(span)) continue;
+		const current = countedBy.get(id);
+		if (!current || callRank(span) > callRank(current)) countedBy.set(id, span);
+		if (span.link_snapshot) continue;
+		if (!tokensFrom.has(id) && span.total_tokens) tokensFrom.set(id, span);
+		if (!costFrom.has(id) && span.cost !== undefined && span.cost !== null) costFrom.set(id, span);
+	}
+	return (span) => {
+		if (!carriesUsage(span)) return null;
+		const own = spanUsage(span);
+		const id = span.provider_response_id;
+		if (!id) return own;
+		if (countedBy.get(id) !== span) return null;
+		if (span.link_snapshot) return own;
+		if (covered.has(id)) return null;
+		return {
+			tokens: own.tokens || (tokensFrom.get(id)?.total_tokens ?? 0),
+			cost: own.cost ?? costFrom.get(id)?.cost ?? undefined,
+		};
+	};
 }
 
 /** One message of the Thread view. */
@@ -108,7 +166,7 @@ function contentText(content: unknown): string {
 	return "";
 }
 
-function messagesOf(value: unknown): { role: string; text: string }[] {
+export function messagesOf(value: unknown): { role: string; text: string }[] {
 	let parsed = value;
 	if (typeof value === "string") {
 		try {
@@ -172,4 +230,32 @@ export function spanUsage(span: TraceSpan): { tokens: number; cost?: number; est
 		cachedShare: prompt > 0 ? Math.min(cached / prompt, 1) : 0,
 		linked: Boolean(linked),
 	};
+}
+/**
+ * The page size to write once the stored rows-per-page preference loads, or null to leave the URL
+ * as it is. A page size the URL names wins over storage, so a shared or reloaded link keeps its page.
+ */
+export function storedPageSize(state: { hydrated: boolean; limitInUrl: boolean; preference: number; limit: number }): number | null {
+	if (!state.hydrated || state.limitInUrl || state.preference === state.limit) return null;
+	return state.preference;
+}
+
+/**
+ * The offsets Previous and Next go to, null where there is no such page. They step from the current
+ * offset, which a shared link can set to anything: a rounded page number would repeat or skip rows.
+ */
+export function pageOffsets(page: { offset: number; limit: number; total: number }): { previous: number | null; next: number | null } {
+	return {
+		previous: page.offset > 0 ? Math.max(0, page.offset - page.limit) : null,
+		next: page.offset + page.limit < page.total ? page.offset + page.limit : null,
+	};
+}
+
+/** The paging after a sort change: a new order starts from its first row. */
+export function paginationForSort<T extends { offset: number; sort_by: string; order: "asc" | "desc" }>(
+	pagination: T,
+	id: string,
+	desc: boolean,
+): T {
+	return { ...pagination, offset: 0, sort_by: id, order: desc ? "desc" : "asc" };
 }
