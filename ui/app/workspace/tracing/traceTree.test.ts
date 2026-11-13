@@ -9,7 +9,9 @@ import {
 	rowIndent,
 	spanUsage,
 	storedPageSize,
+	tabSwitchParams,
 	TIMELINE_MAX_INDENT_DEPTH,
+	traceCostState,
 	TREE_INDENT_PX,
 	urlPageSize,
 } from "./traceTree";
@@ -248,5 +250,48 @@ describe("rowIndent", () => {
 		expect(rowIndent(3, true)).toBe(3 * TREE_INDENT_PX);
 		expect(rowIndent(TIMELINE_MAX_INDENT_DEPTH, true)).toBe(TIMELINE_MAX_INDENT_DEPTH * TREE_INDENT_PX);
 		expect(rowIndent(10, true)).toBe(TIMELINE_MAX_INDENT_DEPTH * TREE_INDENT_PX);
+	});
+});
+
+describe("traceCostState", () => {
+	it("reads a trace with every call priced as priced", () => {
+		expect(traceCostState({ cost: 0.02, unpriced_span_count: 0 })).toBe("priced");
+		expect(traceCostState({ cost: 0, unpriced_span_count: 0 })).toBe("priced");
+	});
+
+	it("reads a trace with no priced call as unpriced", () => {
+		expect(traceCostState({ unpriced_span_count: 2 })).toBe("unpriced");
+	});
+
+	it("reads a priced amount next to unpriced calls as partial", () => {
+		expect(traceCostState({ cost: 0.02, unpriced_span_count: 1 })).toBe("partial");
+	});
+
+	it("reads a zero amount next to unpriced calls as partial: a call priced at zero is priced", () => {
+		expect(traceCostState({ cost: 0, unpriced_span_count: 2 })).toBe("partial");
+	});
+});
+
+describe("tabSwitchParams", () => {
+	it("names the tab and clears every drill-down, open trace and sort so the default applies", () => {
+		expect(tabSwitchParams("sessions")).toEqual({
+			view: "sessions",
+			session_id: null,
+			experiment: null,
+			trace_id: null,
+			project: null,
+			trace: null,
+			span: null,
+			offset: 0,
+			sort_by: null,
+			order: null,
+		});
+	});
+
+	it("leaves the sidebar filters and the time window out, so they carry over", () => {
+		const keys = Object.keys(tabSwitchParams("spans"));
+		for (const kept of ["project_ids", "status", "models", "kinds", "environments", "search", "range", "start_time", "end_time", "limit"]) {
+			expect(keys).not.toContain(kept);
+		}
 	});
 });
