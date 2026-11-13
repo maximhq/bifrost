@@ -152,8 +152,9 @@ func MapLangfuseEvent(event *LangfuseEvent) (*SpanPart, *LangfuseScore, error) {
 	return nil, nil, nil
 }
 
-// jsonContent passes a JSON value through as span content. A string holding JSON is decoded, as
-// the SDKs sometimes serialise content before sending it.
+// jsonContent passes a JSON value through as span content. A string holding a JSON object or array
+// is decoded, as the SDKs sometimes serialise content before sending it. Any other string, a quoted
+// JSON scalar included, is content as sent and kept as it is.
 func jsonContent(value any) any {
 	if text, ok := value.(string); ok {
 		return decodeValue(text)
