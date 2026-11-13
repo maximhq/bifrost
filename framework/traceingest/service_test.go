@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -811,6 +814,25 @@ func TestRateWindowAdmitsAgainInTheNextSecond(t *testing.T) {
 	assert.NoError(t, env.service.allowRate(1), "a new second starts a new window")
 }
 
+// TestInvalidScoreBatchDoesNotSpendTheSpanCap pins that a score-bearing batch with a span that can
+// never be stored is refused before it is charged, so the same second still admits a valid batch.
+func TestInvalidScoreBatchDoesNotSpendTheSpanCap(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, Config{MaxSpansPerSecond: 2})
+	env.service.now = newFakeClock().Now
+	score := func(id string) []*logstore.TraceScore {
+		return []*logstore.TraceScore{{ID: id, TraceID: "t1", Name: "quality", Value: new(1.0), Source: logstore.TraceAuthorSDK}}
+	}
+	invalid := []*SpanPart{{TraceID: "t1", SpanID: "s1", Name: "work", StartTime: at(0)}, {TraceID: "t1", Name: "no span id", StartTime: at(0)}}
+	require.Error(t, invalid[1].Validate(), "the second span can never be stored")
+	err := env.service.IngestWithScores(ctx, env.key, env.project, logstore.TraceSourceOTel, invalid, score("sc-1"))
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrRateLimited)
+
+	valid := []*SpanPart{{TraceID: "t1", SpanID: "s1", Name: "work", StartTime: at(0)}, {TraceID: "t1", SpanID: "s2", Name: "work", StartTime: at(0)}}
+	assert.NoError(t, env.service.IngestWithScores(ctx, env.key, env.project, logstore.TraceSourceOTel, valid, score("sc-2")), "the refused batch spent nothing")
+}
+
 // TestHiddenContentDropsEventAndAttributeContent pins the content switch on OTel spans: the
 // message events and the content attributes a span keeps unused are not stored either.
 func TestHiddenContentDropsEventAndAttributeContent(t *testing.T) {
@@ -962,6 +984,7 @@ func TestLinkAttributesFollowTheContentSwitchAndMasks(t *testing.T) {
 				"gen_ai.input.messages": "secret from a@b.co", "retry.count": "3",
 				// Content families count on a link whether or not the span itself has the family.
 				"llm.input_messages.0.message.content": "secret from a@b.co", "gen_ai.completion.0.content": "secret from a@b.co",
+				"gen_ai.system_instructions": "secret from a@b.co", "input.value": "secret from a@b.co",
 			}}},
 		})
 	}
@@ -1191,10 +1214,10 @@ type racingPartsStore struct {
 	inject func() error
 }
 
-// ListTraceSpanPartsForSpans runs on the commit worker, so a failed injection is returned to the
+// ListTraceSpanPartHeadersForSpans runs on the commit worker, so a failed injection is returned to the
 // caller of Ingest, where the test asserts it, and never fails the test from the worker.
-func (s *racingPartsStore) ListTraceSpanPartsForSpans(ctx context.Context, projectID, traceID string, spanIDs []string) ([]*logstore.TraceSpanPart, error) {
-	parts, err := s.LogStore.ListTraceSpanPartsForSpans(ctx, projectID, traceID, spanIDs)
+func (s *racingPartsStore) ListTraceSpanPartHeadersForSpans(ctx context.Context, projectID, traceID string, spanIDs []string) ([]*logstore.TraceSpanPart, error) {
+	parts, err := s.LogStore.ListTraceSpanPartHeadersForSpans(ctx, projectID, traceID, spanIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -1237,22 +1260,61 @@ func TestIngestRefoldsWhenAnotherWriterStoredPartsMeanWhile(t *testing.T) {
 	assert.Equal(t, "from the other server", spans[0].Output, "the span holds the part stored while this server folded")
 }
 
-// BenchmarkIngest measures the ingest path of one request of eight spans, from an authorized request
-// to the acknowledgement: masking, part encoding, the group commit and the fold. Run with -benchmem.
-func BenchmarkIngest(b *testing.B) {
+// TestSpanHookEditsDoNotReachHeldPartsOnRefold pins that a hook edits its own copy of the parsed
+// maps. A refold after another writer's merge folds the held part again, and it must not carry the
+// first pass's edit into the second.
+func TestSpanHookEditsDoNotReachHeldPartsOnRefold(t *testing.T) {
 	ctx := context.Background()
-	env := newTestEnv(b, Config{})
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		spans := make([]*SpanPart, 8)
-		for j := range spans {
-			spans[j] = &SpanPart{TraceID: fmt.Sprintf("t%d", i), SpanID: fmt.Sprintf("s%d", j), Name: "run", StartTime: at(j), Input: "in", Output: "out", PromptTokens: 5, CompletionTokens: 7}
+	inner, err := logstore.NewLogStore(ctx, &logstore.Config{Type: logstore.LogStoreTypeSQLite, Config: &logstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "logs.db")}}, testLogger{})
+	require.NoError(t, err)
+	store := &racingPartsStore{LogStore: inner}
+	store.inject = func() error {
+		other := &SpanPart{TraceID: "t1", SpanID: "s", IsMerge: true, Output: "other"}
+		stored, err := other.toStoredPart("p1", logstore.TraceSourceBraintrust, time.Now().UTC().Add(time.Second), nil)
+		if err != nil {
+			return err
 		}
-		if err := env.service.Ingest(ctx, env.key, env.project, logstore.TraceSourceOTel, spans); err != nil {
-			b.Fatal(err)
-		}
+		_, err = inner.BatchCreateTraceSpanParts(ctx, []*logstore.TraceSpanPart{stored})
+		return err
 	}
+	config := newFakeConfig()
+	project := &tables.TableTraceProject{ID: "p1", Name: "agent"}
+	config.projects[project.ID] = project
+	service := NewService(store, config, Config{}, testLogger{})
+	t.Cleanup(func() {
+		service.Close()
+		_ = inner.Close(ctx)
+	})
+	service.AddSpanHook(func(_ context.Context, span *logstore.TraceSpan) {
+		span.MetadataParsed["x"] = span.MetadataParsed["x"].(string) + "!"
+		span.AttributesParsed["a"] = span.AttributesParsed["a"].(string) + "!"
+		span.TagsParsed[0] += "!"
+		if span.EndTime != nil {
+			*span.EndTime = span.EndTime.Add(time.Second)
+		}
+		if span.Cost != nil {
+			*span.Cost += 1
+		}
+		if span.TimeToFirstTokenMs != nil {
+			*span.TimeToFirstTokenMs += 1
+		}
+	})
+	require.NoError(t, service.Ingest(ctx, AdminPrincipal(), project, logstore.TraceSourceBraintrust, []*SpanPart{
+		{TraceID: "t1", SpanID: "s", Name: "tool", StartTime: at(0), EndTime: at(10), Cost: new(2.0), TimeToFirstToken: new(5.0), Metadata: map[string]any{"x": "v"}, Attributes: map[string]any{"a": "v"}, Tags: []string{"t"}},
+	}))
+	spans, err := inner.ListTraceSpans(ctx, "p1", "t1")
+	require.NoError(t, err)
+	require.Len(t, spans, 1)
+	assert.Equal(t, "other", spans[0].Output, "the refold ran")
+	assert.Equal(t, "v!", spans[0].MetadataParsed["x"])
+	assert.Equal(t, "v!", spans[0].AttributesParsed["a"])
+	assert.Equal(t, []string{"t!"}, spans[0].TagsParsed)
+	require.NotNil(t, spans[0].EndTime)
+	assert.True(t, spans[0].EndTime.Equal(at(10).Add(time.Second)), "the hook moved the end time once, not once per pass: %v", spans[0].EndTime)
+	require.NotNil(t, spans[0].Cost)
+	assert.InDelta(t, 3.0, *spans[0].Cost, 1e-9)
+	require.NotNil(t, spans[0].TimeToFirstTokenMs)
+	assert.InDelta(t, 6.0, *spans[0].TimeToFirstTokenMs, 1e-9)
 }
 
 // discardScoreStore accepts score writes and dirty marks without storing them, so a benchmark
@@ -1742,4 +1804,304 @@ func TestEvaluatorRulesScoreACompletedTraceOnce(t *testing.T) {
 		}
 	}
 	assert.InDelta(t, 500, in, 120, "the sample is close to its rate")
+}
+
+// benchTrace builds one OTLP-shaped trace of n spans under a fresh trace id.
+func benchTrace(traceID string, n int) []*SpanPart {
+	start := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
+	spans := make([]*SpanPart, n)
+	for i := range spans {
+		spans[i] = &SpanPart{
+			TraceID: traceID, SpanID: "s" + strconv.Itoa(i), Name: "chat", Kind: logstore.TraceSpanKindLLM,
+			StartTime: &start, EndTime: new(start.Add(time.Second)), Model: "gpt-4o", PromptTokens: 18, CompletionTokens: 4,
+			Input:      []any{map[string]any{"role": "user", "content": "Who wrote Dune?"}},
+			Output:     "Frank Herbert.",
+			Attributes: map[string]any{"llm.provider": "openai", "otel.scope.name": "bench", "resource": map[string]any{"service.name": "bench"}},
+		}
+		if i > 0 {
+			spans[i].ParentSpanIDs = []string{"s0"}
+		}
+	}
+	return spans
+}
+
+// BenchmarkIngest measures the whole ingest path on SQLite, acknowledged write included: encode the
+// parts, group commit, fold, store the spans and mark the trace dirty.
+func BenchmarkIngest(b *testing.B) {
+	for _, size := range []int{1, 10} {
+		b.Run(strconv.Itoa(size)+"_spans", func(b *testing.B) {
+			env := newTestEnv(b, Config{CommitWindow: time.Microsecond, RollupInterval: time.Hour})
+			ctx := context.Background()
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				i++
+				if err := env.service.Ingest(ctx, env.key, env.project, logstore.TraceSourceOTel, benchTrace("trace-"+strconv.Itoa(i), size)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// TestStoredSpanEqualsARefoldFromItsStoredParts pins that the write path, which folds the parts it
+// holds in memory, stores the same span a fold of the parts read back from the store gives. The two
+// must agree for every value shape an SDK sends: integers, nested maps, lists, plain text.
+func TestStoredSpanEqualsARefoldFromItsStoredParts(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, Config{})
+	cost := 0.0012
+	parts := []*SpanPart{
+		{TraceID: "t1", SpanID: "s1", Name: "chat", Kind: logstore.TraceSpanKindLLM, StartTime: at(0), EndTime: at(900),
+			Input:    []any{map[string]any{"role": "user", "content": "hi", "n": int64(3)}},
+			Output:   map[string]any{"text": "hello", "choices": []any{int64(1), 2.5, "x"}},
+			Metadata: map[string]any{"count": int64(7), "nested": map[string]any{"ratio": 0.5}}, Tags: []string{"b", "a"},
+			Attributes: map[string]any{"http.response.status_code": int64(200), "flags": []any{true, "y"}, "big": int64(9007199254740993)},
+			Model:      "gpt-4o", PromptTokens: 18, CompletionTokens: 4, Cost: &cost, Scores: map[string]float64{"ok": 1}},
+		{TraceID: "t1", SpanID: "s2", ParentSpanIDs: []string{"s1"}, Name: "tool", Kind: logstore.TraceSpanKindTool, StartTime: at(100), EndTime: at(200), Output: "done"},
+	}
+	require.NoError(t, env.service.Ingest(ctx, env.key, env.project, logstore.TraceSourceOTel, parts))
+	// A merge row in a later request is laid over the stored span.
+	require.NoError(t, env.service.Ingest(ctx, env.key, env.project, logstore.TraceSourceOTel, []*SpanPart{
+		{TraceID: "t1", SpanID: "s1", IsMerge: true, Metadata: map[string]any{"late": int64(1)}, Tags: []string{"c"}},
+	}))
+
+	stored, err := env.store.ListTraceSpans(ctx, env.project.ID, "t1")
+	require.NoError(t, err)
+	require.Len(t, stored, 2)
+	for _, span := range stored {
+		rows, err := env.store.ListTraceSpanParts(ctx, env.project.ID, "t1", span.SpanID)
+		require.NoError(t, err)
+		decoded := make([]*SpanPart, len(rows))
+		for i, row := range rows {
+			decoded[i], err = partFromStored(row)
+			require.NoError(t, err)
+		}
+		refolded := Fold(nil, decoded).Span(env.project.ID, logstore.TraceSourceOTel, nil)
+		require.NoError(t, refolded.SerializeFields())
+		assert.Equal(t, refolded.Input, span.Input, span.SpanID)
+		assert.Equal(t, refolded.Output, span.Output, span.SpanID)
+		assert.Equal(t, refolded.Metadata, span.Metadata, span.SpanID)
+		assert.Equal(t, refolded.Attributes, span.Attributes, span.SpanID)
+		assert.Equal(t, refolded.Tags, span.Tags, span.SpanID)
+		assert.Equal(t, refolded.ParentSpanID, span.ParentSpanID, span.SpanID)
+		assert.Equal(t, refolded.TotalTokens, span.TotalTokens, span.SpanID)
+		require.NotNil(t, span.DurationMs)
+		assert.InDelta(t, *refolded.DurationMs, *span.DurationMs, 1e-9, span.SpanID)
+	}
+	assert.Equal(t, `["a","b","c"]`, *stored[0].Tags)
+	assert.Equal(t, `{"count":7,"late":1,"nested":{"ratio":0.5}}`, *stored[0].Metadata)
+	// An integer past 2^53 keeps its value when a later merge reloads the part it came in.
+	require.NotNil(t, stored[0].Attributes)
+	assert.Contains(t, *stored[0].Attributes, `"big":9007199254740993`)
+}
+
+// countingStore counts the part writes of a slow store, to show how requests share commits.
+type countingStore struct {
+	logstore.LogStore
+	commits atomic.Int64
+	delay   time.Duration
+}
+
+func (c *countingStore) BatchCreateTraceSpanParts(ctx context.Context, parts []*logstore.TraceSpanPart) (int, error) {
+	c.commits.Add(1)
+	time.Sleep(c.delay)
+	return c.LogStore.BatchCreateTraceSpanParts(ctx, parts)
+}
+
+// writeStartStore records when each part write starts.
+type writeStartStore struct {
+	logstore.LogStore
+	started chan time.Time
+}
+
+func (w *writeStartStore) BatchCreateTraceSpanParts(ctx context.Context, parts []*logstore.TraceSpanPart) (int, error) {
+	select {
+	case w.started <- time.Now():
+	default:
+	}
+	return w.LogStore.BatchCreateTraceSpanParts(ctx, parts)
+}
+
+// loneWriteDelay returns the longest time, over a few requests sent one at a time, between a
+// request arriving and its write starting.
+func loneWriteDelay(t *testing.T, env *testEnv, cfg Config, parts func(int) []*SpanPart) time.Duration {
+	recorder := &writeStartStore{LogStore: env.store, started: make(chan time.Time, 1)}
+	service := NewService(recorder, env.config, cfg, testLogger{})
+	defer service.Close()
+	var longest time.Duration
+	for i := range 5 {
+		arrived := time.Now()
+		require.NoError(t, service.Ingest(context.Background(), env.key, env.project, logstore.TraceSourceOTel, parts(1000+i)))
+		select {
+		case started := <-recorder.started:
+			longest = max(longest, started.Sub(arrived))
+		default:
+			t.Fatal("the request was acked without a write")
+		}
+	}
+	return longest
+}
+
+// TestCommitWritesALoneRequestAtOnceAndBatchesUnderLoad pins the group commit policy. A request that
+// arrives alone is written at once: SDKs that export inline (Phoenix by default) wait for the ack on
+// the application's own thread, so a fixed wait per request is latency in the user's app. Requests
+// that arrive while a write is in flight queue behind it and share the next write.
+func TestCommitWritesALoneRequestAtOnceAndBatchesUnderLoad(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, Config{})
+	// The default adds no wait. The timing check below cannot tell a few milliseconds of window from
+	// none, so the default itself is pinned.
+	assert.Zero(t, env.service.cfg.CommitWindow, "the default commit window must be zero")
+	one := func(i int) []*SpanPart {
+		return []*SpanPart{{TraceID: "lone", SpanID: "s" + strconv.Itoa(i), Name: "work", StartTime: at(i)}}
+	}
+	// The time from a lone request to the start of its write leaves out the database work, so it
+	// does not depend on disk speed. With a commit window it would be the window, here 0.
+	assert.Less(t, loneWriteDelay(t, env, Config{DefaultProjectName: env.project.Name}, one), 100*time.Millisecond, "a lone request must not wait for a commit window")
+
+	// The first write is held, so the rest queue behind it however the goroutines are scheduled.
+	counted := &countingStore{LogStore: env.store}
+	gate := &blockingPartsStore{TraceStore: counted, entered: make(chan struct{}), release: make(chan struct{})}
+	service := NewService(gate, env.config, Config{DefaultProjectName: env.project.Name}, testLogger{})
+	defer service.Close()
+	// Deferred after Close so it runs before it: a failed assertion below must not leave the held
+	// write blocking Close until the test times out.
+	var releaseGate sync.Once
+	defer releaseGate.Do(func() { close(gate.release) })
+	const concurrent = 60
+	var wg sync.WaitGroup
+	errs := make(chan error, concurrent)
+	send := func(i int) {
+		defer wg.Done()
+		errs <- service.Ingest(ctx, env.key, env.project, logstore.TraceSourceOTel, []*SpanPart{
+			{TraceID: "busy", SpanID: "s" + strconv.Itoa(i), Name: "work", StartTime: at(i)},
+		})
+	}
+	wg.Add(1)
+	go send(0)
+	<-gate.entered
+	for i := 1; i < concurrent; i++ {
+		wg.Add(1)
+		go send(i)
+	}
+	require.Eventually(t, func() bool { return len(service.requests) == concurrent-1 }, 10*time.Second, time.Millisecond, "the requests queue behind the held write")
+	releaseGate.Do(func() { close(gate.release) })
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	spans, err := env.store.ListTraceSpans(ctx, "p1", "busy")
+	require.NoError(t, err)
+	assert.Len(t, spans, concurrent)
+	assert.LessOrEqual(t, counted.commits.Load(), int64(concurrent/3), "requests in flight during a write share the next one")
+}
+
+// scoreWriteCounter counts the non-empty score writes a service makes and the largest one. A
+// batch of spans alone also calls UpsertTraceScores, with no scores, which is not counted.
+type scoreWriteCounter struct {
+	logstore.TraceStore
+	writes  atomic.Int64
+	largest atomic.Int64
+}
+
+// UpsertTraceScores counts a write that holds scores and raises largest to its size.
+func (c *scoreWriteCounter) UpsertTraceScores(ctx context.Context, scores []*logstore.TraceScore) error {
+	if n := int64(len(scores)); n > 0 {
+		c.writes.Add(1)
+		for {
+			current := c.largest.Load()
+			if n <= current || c.largest.CompareAndSwap(current, n) {
+				break
+			}
+		}
+	}
+	return c.TraceStore.UpsertTraceScores(ctx, scores)
+}
+
+// TestCommitCapsABatchOfScoreOnlyRequests pins that a request with scores and no spans counts
+// toward MaxBatchParts: under sustained score traffic a batch must end at the cap, not grow until
+// the queue happens to be empty.
+func TestCommitCapsABatchOfScoreOnlyRequests(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, Config{})
+	counter := &scoreWriteCounter{TraceStore: env.store}
+	gate := &blockingPartsStore{TraceStore: counter, entered: make(chan struct{}), release: make(chan struct{})}
+	service := NewService(gate, env.config, Config{DefaultProjectName: env.project.Name, MaxBatchParts: 3}, testLogger{})
+	defer service.Close()
+	var releaseGate sync.Once
+	defer releaseGate.Do(func() { close(gate.release) })
+	const scoreRequests = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, scoreRequests+1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errs <- service.Ingest(ctx, env.key, env.project, logstore.TraceSourceOTel, []*SpanPart{{TraceID: "held", SpanID: "s0", Name: "work", StartTime: at(0)}})
+	}()
+	<-gate.entered
+	for i := range scoreRequests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- service.IngestWithScores(ctx, env.key, env.project, logstore.TraceSourceOTel, nil,
+				[]*logstore.TraceScore{{ID: "sc-" + strconv.Itoa(i), TraceID: "held", Name: "quality", Value: new(1.0), Source: logstore.TraceAuthorSDK}})
+		}()
+	}
+	require.Eventually(t, func() bool { return len(service.requests) == scoreRequests }, 10*time.Second, time.Millisecond, "the score requests queue behind the held write")
+	releaseGate.Do(func() { close(gate.release) })
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	assert.LessOrEqual(t, counter.largest.Load(), int64(3), "a batch holds at most MaxBatchParts scores")
+	// Every request is queued before the held write ends, and a batch is cut short only when the
+	// queue is empty, so the twelve scores fill exactly four batches of three.
+	assert.Equal(t, int64(scoreRequests/3), counter.writes.Load(), "twelve scores fill four batches of three")
+}
+
+// Two projects can use one score id: the batch keeps the last copy within each project.
+func TestLastScoreCopiesKeepsOneScorePerProjectAndID(t *testing.T) {
+	scores := []*logstore.TraceScore{
+		{ID: "quality", ProjectID: "p1", Name: "first"},
+		{ID: "quality", ProjectID: "p2", Name: "other project"},
+		{ID: "quality", ProjectID: "p1", Name: "last"},
+	}
+	got := lastScoreCopies(scores)
+	require.Len(t, got, 2)
+	assert.Equal(t, "last", got[0].Name)
+	assert.Equal(t, "p2", got[1].ProjectID)
+}
+
+// TestIngest_AllocationScaling pins how much memory storing a span costs relative to what it carries.
+// A span with an inline image is megabytes. The write path encodes it for the part and for the span
+// row and hands both to the driver; it must not also read the part back and decode it again.
+func TestIngest_AllocationScaling(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, Config{RollupInterval: time.Hour})
+	const size = 1 << 20
+	image := strings.Repeat("A", size)
+	i := 0
+	ingest := func() {
+		i++
+		require.NoError(t, env.service.Ingest(ctx, env.key, env.project, logstore.TraceSourceOTel, []*SpanPart{{
+			TraceID: "big-" + strconv.Itoa(i), SpanID: "s1", Name: "vision", Kind: logstore.TraceSpanKindLLM, StartTime: at(0), EndTime: at(10),
+			Input: []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + image}}}}},
+		}}))
+	}
+	ingest()
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	const runs = 4
+	for range runs {
+		ingest()
+	}
+	runtime.ReadMemStats(&after)
+	perSpan := (after.TotalAlloc - before.TotalAlloc) / runs
+	t.Logf("storing a %d byte span allocated %d bytes (%.1fx)", size, perSpan, float64(perSpan)/size)
+	// Two JSON encodes with buffer growth, two driver binds and the test's own input come to about 8x.
+	assert.Less(t, perSpan, uint64(10*size), "storing a span allocated %.1f times its size", float64(perSpan)/size)
 }
