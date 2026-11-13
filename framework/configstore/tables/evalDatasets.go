@@ -169,7 +169,7 @@ func (v *TableEvalDatasetVersion) AfterFind(tx *gorm.DB) error {
 // and writes a new one, so the saved version still reads what it read before.
 type TableEvalDatasetRow struct {
 	ID        string `gorm:"type:varchar(36);primaryKey" json:"-"`
-	DatasetID string `gorm:"type:varchar(36);not null;index:idx_evals_dataset_row_seq,priority:1;index:idx_evals_dataset_row_id,priority:1" json:"-"`
+	DatasetID string `gorm:"type:varchar(36);not null;index:idx_evals_dataset_row_seq,priority:1;index:idx_evals_dataset_row_id,priority:1;uniqueIndex:idx_evals_dataset_row_sdk,priority:1,where:removed_in IS NULL AND sdk_row_id IS NOT NULL" json:"-"`
 	RowID     string `gorm:"type:varchar(36);not null;index:idx_evals_dataset_row_id,priority:2" json:"id"`
 	Seq       int64  `gorm:"not null;index:idx_evals_dataset_row_seq,priority:2" json:"seq"`
 	// CellsJSON maps column ID to the cell's string value. Cells are keyed by ID, not
@@ -183,6 +183,16 @@ type TableEvalDatasetRow struct {
 	// RemovedIn is the first version that no longer has it. Nil while it is current.
 	RemovedIn *int      `gorm:"index:idx_evals_dataset_row_seq,priority:3" json:"-"`
 	CreatedAt time.Time `gorm:"not null" json:"created_at"`
+	// SDKRowID is the id an SDK gave the row, or the row's own RowID for a row an SDK sent
+	// without one, nil for a row written any other way. At most
+	// one current record of a dataset holds an id, so an SDK that sends a row again
+	// replaces it rather than adding a second one. Every record of the row carries it.
+	SDKRowID *string `gorm:"type:varchar(255);column:sdk_row_id;uniqueIndex:idx_evals_dataset_row_sdk,priority:2,where:removed_in IS NULL AND sdk_row_id IS NOT NULL" json:"-"`
+	// SDKValuesJSON maps column ID to the JSON text of the value an SDK sent for that cell,
+	// for the cells whose text alone does not say the value's JSON type (a number, a boolean,
+	// an empty string or a string that reads as JSON). Empty when there is none. A reader
+	// uses an entry only while the cell still holds the text the SDK value was stored as.
+	SDKValuesJSON string `gorm:"type:text;column:sdk_values_json" json:"-"`
 }
 
 // TableName for TableEvalDatasetRow

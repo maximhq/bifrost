@@ -594,3 +594,129 @@ func TestMigrationAddOAuth2AuthorizeRequestsDeviceCodeIndexes(t *testing.T) {
 		})
 	}
 }
+
+// TestMigrationAddEvalsDatasetRowSDKColumnsBoundsLockWait pins that the column migration, which runs
+// outside a transaction, still fails fast on a held evals_dataset_rows lock on postgres instead of
+// waiting behind it and blocking every later query on the table.
+func TestMigrationAddEvalsDatasetRowSDKColumnsBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE evals_dataset_rows (id INTEGER PRIMARY KEY)").Error)
+
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
+	_, err = reader.ExecContext(ctx, "SELECT * FROM evals_dataset_rows")
+	require.NoError(t, err)
+
+	migrateCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	start := time.Now()
+	err = migrationAddEvalsDatasetRowSDKColumns(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+	assert.Less(t, time.Since(start), 10*time.Second, "the wait is bounded by the lock timeout")
+}
+
+// TestEvalsDatasetRowSDKColumnsMigrationAddsAndDropsTheColumns pins that the migration adds both
+// columns and the partial index, and its rollback removes them again.
+func TestEvalsDatasetRowSDKColumnsMigrationAddsAndDropsTheColumns(t *testing.T) {
+	for _, ndb := range indexMigrationDBs(t) {
+		t.Run(ndb.name, func(t *testing.T) {
+			db := ndb.db
+			require.NoError(t, db.Exec("CREATE TABLE evals_dataset_rows (id INTEGER PRIMARY KEY, dataset_id INTEGER, removed_in INTEGER)").Error)
+			migration := evalsDatasetRowSDKColumnsMigration(context.Background(), testMigrationLogger, "add_evals_dataset_row_sdk_columns")
+			require.NoError(t, migration.Migrate(db))
+			assert.True(t, db.Migrator().HasColumn(&tables.TableEvalDatasetRow{}, "sdk_row_id"))
+			assert.True(t, db.Migrator().HasColumn(&tables.TableEvalDatasetRow{}, "sdk_values_json"))
+			assert.True(t, indexExists(t, db, "evals_dataset_rows", evalsDatasetRowSDKIndex))
+			require.NoError(t, migration.Rollback(db))
+			assert.False(t, db.Migrator().HasColumn(&tables.TableEvalDatasetRow{}, "sdk_row_id"))
+			assert.False(t, db.Migrator().HasColumn(&tables.TableEvalDatasetRow{}, "sdk_values_json"))
+			assert.False(t, indexExists(t, db, "evals_dataset_rows", evalsDatasetRowSDKIndex))
+			require.NoError(t, migration.Rollback(db), "a second rollback finds nothing to remove")
+		})
+	}
+}
+
+// TestTracingKeyCanUseDatasetsMigrationAddsAndDropsTheColumn pins that the migration adds the
+// column with false for existing keys and its rollback removes it, twice over without error.
+func TestTracingKeyCanUseDatasetsMigrationAddsAndDropsTheColumn(t *testing.T) {
+	for _, ndb := range indexMigrationDBs(t) {
+		t.Run(ndb.name, func(t *testing.T) {
+			db := ndb.db
+			require.NoError(t, db.Exec("CREATE TABLE tracing_keys (id VARCHAR(64) PRIMARY KEY)").Error)
+			require.NoError(t, db.Exec("INSERT INTO tracing_keys (id) VALUES ('k1')").Error)
+			migration := tracingKeyCanUseDatasetsMigration(context.Background(), testMigrationLogger, "add_tracing_key_can_use_datasets_column")
+			require.NoError(t, db.Transaction(migration.Migrate))
+			require.True(t, db.Migrator().HasColumn(&tables.TableTracingKey{}, "can_use_datasets"))
+			var allowed bool
+			require.NoError(t, db.Raw("SELECT can_use_datasets FROM tracing_keys WHERE id = 'k1'").Scan(&allowed).Error)
+			assert.False(t, allowed, "an existing key gains no dataset access")
+			require.NoError(t, db.Transaction(migration.Rollback))
+			assert.False(t, db.Migrator().HasColumn(&tables.TableTracingKey{}, "can_use_datasets"))
+			require.NoError(t, db.Transaction(migration.Rollback), "a second rollback finds nothing to remove")
+		})
+	}
+}
+
+// TestTracingKeyCanUseDatasetsMigrationBoundsLockWait pins that both directions of the column
+// migration fail fast on a held tracing_keys lock on postgres instead of queueing behind it.
+func TestTracingKeyCanUseDatasetsMigrationBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE tracing_keys (id VARCHAR(64) PRIMARY KEY)").Error)
+
+	for _, direction := range []string{"migrate", "rollback"} {
+		if direction == "rollback" {
+			setup := tracingKeyCanUseDatasetsMigration(context.Background(), testMigrationLogger, "add_tracing_key_can_use_datasets_column")
+			require.NoError(t, db.Transaction(setup.Migrate))
+		}
+		ctx := context.Background()
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		reader, err := sqlDB.Conn(ctx)
+		require.NoError(t, err)
+		_, err = reader.ExecContext(ctx, "BEGIN")
+		require.NoError(t, err)
+		// A long reader's ACCESS SHARE lock conflicts with the ACCESS EXCLUSIVE lock ALTER TABLE needs.
+		_, err = reader.ExecContext(ctx, "SELECT * FROM tracing_keys")
+		require.NoError(t, err)
+
+		start := time.Now()
+		bounded, cancel := context.WithTimeout(ctx, 12*time.Second)
+		migration := tracingKeyCanUseDatasetsMigration(bounded, testMigrationLogger, "add_tracing_key_can_use_datasets_column")
+		var run func(*gorm.DB) error = migration.Migrate
+		if direction == "rollback" {
+			run = migration.Rollback
+		}
+		err = db.WithContext(bounded).Transaction(run)
+		cancel()
+		_, _ = reader.ExecContext(ctx, "ROLLBACK")
+		reader.Close()
+		require.Error(t, err, direction)
+		assert.True(t, postgresconn.IsLockNotAvailableError(err), "%s: expected lock_not_available, got: %v", direction, err)
+		assert.Less(t, time.Since(start), 10*time.Second, "%s: the wait is bounded by the lock timeout", direction)
+	}
+}

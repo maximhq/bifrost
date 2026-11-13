@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"gorm.io/gorm/clause"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -36,6 +37,7 @@ var evalDatasetBatch = 500
 // EvalDatasetListParams filters and pages a dataset listing.
 type EvalDatasetListParams struct {
 	Search string // case-insensitive substring of name or description
+	Name   string // exact name; empty matches any name
 	Tag    string // exact tag
 	Limit  int    // 0 means no limit
 	Offset int
@@ -85,6 +87,14 @@ type EvalDatasetVersionSave struct {
 	SkipPrune bool
 }
 
+// EvalDatasetSDKRow is one row an SDK sent: its encoded cells, the SDK's own id for it ("" for
+// none) and the JSON values kept beside the cells (see TableEvalDatasetRow.SDKValuesJSON).
+type EvalDatasetSDKRow struct {
+	SDKRowID      string
+	CellsJSON     string
+	SDKValuesJSON string
+}
+
 // EvalDatasetTx is the write side of one dataset. Every change to a dataset's rows,
 // columns and versions goes through it, inside one transaction that holds the
 // dataset's lock, so two writers can never interleave edits or share a version number.
@@ -98,6 +108,15 @@ type EvalDatasetTx interface {
 	ReorderColumns(columnIDs []string) error
 	// AddRows appends one row per cells JSON object, optionally into a split.
 	AddRows(cellsJSON []string, splitID string) ([]tables.TableEvalDatasetRow, error)
+	// PutSDKRows writes rows an SDK sent, in order. A row whose SDKRowID names a current row of
+	// the dataset replaces that row's cells and SDK values; any other row is appended. Two rows
+	// with the same id in one call are written as one row, with the later one's cells. It returns
+	// every row as stored, and how many of them it wrote: a row sent again with the cells and SDK
+	// values it already holds is returned as it is and not counted.
+	PutSDKRows(rows []EvalDatasetSDKRow) ([]tables.TableEvalDatasetRow, int, error)
+	// DeleteSDKRows removes the current rows the SDK row ids name and reports how many it removed;
+	// an id that names no current row is skipped.
+	DeleteSDKRows(sdkRowIDs []string) (int64, error)
 	GetRow(rowID string) (*tables.TableEvalDatasetRow, error)
 	SetRowCells(rowID, cellsJSON string) (*tables.TableEvalDatasetRow, error)
 	DeleteRows(rowIDs []string) (int64, error)
@@ -123,6 +142,9 @@ func (s *RDBConfigStore) ListEvalDatasets(ctx context.Context, params EvalDatase
 	if search := strings.TrimSpace(params.Search); search != "" {
 		pattern := "%" + likeEscaper.Replace(strings.ToLower(search)) + "%"
 		query = query.Where(`(LOWER(evals_datasets.name) LIKE ? ESCAPE '\' OR LOWER(evals_datasets.description) LIKE ? ESCAPE '\')`, pattern, pattern)
+	}
+	if params.Name != "" {
+		query = query.Where("evals_datasets.name = ?", params.Name)
 	}
 	if params.Tag != "" {
 		// Compared as array elements, so a tag that contains the wanted one in its JSON text,
@@ -1174,7 +1196,14 @@ func (w *evalDatasetTx) ReorderColumns(columnIDs []string) error {
 	return nil
 }
 
+// AddRows appends one row per cells JSON object, optionally into a split.
 func (w *evalDatasetTx) AddRows(cellsJSON []string, splitID string) ([]tables.TableEvalDatasetRow, error) {
+	return w.addRows(cellsJSON, splitID, nil)
+}
+
+// addRows appends one row per cells JSON object, optionally into a split. fill, when set,
+// completes each new record before it is written.
+func (w *evalDatasetTx) addRows(cellsJSON []string, splitID string, fill func(i int, record *tables.TableEvalDatasetRow)) ([]tables.TableEvalDatasetRow, error) {
 	if len(cellsJSON) == 0 {
 		return nil, nil
 	}
@@ -1198,6 +1227,9 @@ func (w *evalDatasetTx) AddRows(cellsJSON []string, splitID string) ([]tables.Ta
 			AddedIn:   w.draft(),
 			CreatedAt: now,
 		}
+		if fill != nil {
+			fill(i, &rows[i])
+		}
 		w.dataset.NextSeq++
 	}
 	if err := w.tx.CreateInBatches(&rows, evalDatasetBatch).Error; err != nil {
@@ -1214,6 +1246,187 @@ func (w *evalDatasetTx) AddRows(cellsJSON []string, splitID string) ([]tables.Ta
 	}
 	w.dataset.DraftChanges += len(rows)
 	return rows, nil
+}
+
+// PutSDKRows writes SDK rows keyed by their SDK row id. A known id replaces the current row's
+// cells through the same path as an edit, so a saved version keeps reading the old ones; an
+// unknown id appends a row that carries the id, and a row sent with none carries its own row id
+// as its SDK id, so the id an SDK is given for it finds it again. A row added without an SDK id,
+// as the dashboard does, is found by its row id, which is the id listings give it. The dataset's lock serializes writers,
+// and idx_evals_dataset_row_sdk refuses a second current record with one id.
+func (w *evalDatasetTx) PutSDKRows(rows []EvalDatasetSDKRow) ([]tables.TableEvalDatasetRow, int, error) {
+	if len(rows) == 0 {
+		return nil, 0, nil
+	}
+	// The last row sent with an id is the one written; earlier ones with that id are dropped.
+	last := make(map[string]int, len(rows))
+	ids := make([]string, 0, len(rows))
+	for i, row := range rows {
+		if row.SDKRowID == "" {
+			continue
+		}
+		if _, seen := last[row.SDKRowID]; !seen {
+			ids = append(ids, row.SDKRowID)
+		}
+		last[row.SDKRowID] = i
+	}
+	current, err := w.currentSDKRowIDs(ids)
+	if err != nil {
+		return nil, 0, err
+	}
+	// written holds the rows in the order they were sent; an appended row's slot is filled once
+	// the batch is created.
+	written := make([]tables.TableEvalDatasetRow, 0, len(rows))
+	var appended []EvalDatasetSDKRow
+	var slots []int
+	changed := 0
+	for i, row := range rows {
+		if row.SDKRowID != "" && last[row.SDKRowID] != i {
+			continue
+		}
+		rowID, known := current[row.SDKRowID]
+		if row.SDKRowID == "" || !known {
+			appended = append(appended, row)
+			slots = append(slots, len(written))
+			written = append(written, tables.TableEvalDatasetRow{})
+			continue
+		}
+		// A row sent again with the cells and SDK values it holds is not an edit: it is returned as
+		// it is, so a retried flush adds nothing to the draft.
+		existing, err := w.GetRow(rowID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if sameSDKRow(existing, row) {
+			written = append(written, *existing)
+			continue
+		}
+		updated, err := w.SetRowCells(rowID, row.CellsJSON)
+		if err != nil {
+			return nil, 0, err
+		}
+		if err := w.tx.Model(&tables.TableEvalDatasetRow{}).Where("id = ?", updated.ID).
+			UpdateColumn("sdk_values_json", row.SDKValuesJSON).Error; err != nil {
+			return nil, 0, err
+		}
+		updated.SDKValuesJSON = row.SDKValuesJSON
+		written = append(written, *updated)
+		changed++
+	}
+	if len(appended) == 0 {
+		return written, changed, nil
+	}
+	cells := make([]string, len(appended))
+	for i, row := range appended {
+		cells[i] = row.CellsJSON
+	}
+	added, err := w.addRows(cells, "", func(i int, record *tables.TableEvalDatasetRow) {
+		if appended[i].SDKRowID != "" {
+			record.SDKRowID = &appended[i].SDKRowID
+		} else {
+			record.SDKRowID = &record.RowID
+		}
+		record.SDKValuesJSON = appended[i].SDKValuesJSON
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	for i := range added {
+		written[slots[i]] = added[i]
+	}
+	return written, changed + len(added), nil
+}
+
+// sameSDKRow reports whether a stored record already holds the cells and SDK values an SDK row
+// carries. An empty cell object and an absent one are the same cells, and cells are compared as
+// column-to-text pairs: the order they were written in follows the dataset's column order, which a
+// reorder changes without changing the row.
+func sameSDKRow(record *tables.TableEvalDatasetRow, row EvalDatasetSDKRow) bool {
+	if record.SDKValuesJSON != row.SDKValuesJSON {
+		return false
+	}
+	stored, storedOK := decodeCellsMap(record.CellsJSON)
+	sent, sentOK := decodeCellsMap(row.CellsJSON)
+	if !storedOK || !sentOK {
+		return cellsOrEmpty(record.CellsJSON) == cellsOrEmpty(row.CellsJSON)
+	}
+	return maps.Equal(stored, sent)
+}
+
+// decodeCellsMap reads a cells document into its column-to-text pairs, and reports false when the
+// document is not a JSON object of strings.
+func decodeCellsMap(cellsJSON string) (map[string]string, bool) {
+	cells := map[string]string{}
+	if err := json.Unmarshal([]byte(cellsOrEmpty(cellsJSON)), &cells); err != nil {
+		return nil, false
+	}
+	return cells, true
+}
+
+// cellsOrEmpty is a cells document with the empty one spelled as SetRowCells stores it.
+func cellsOrEmpty(cellsJSON string) string {
+	if cellsJSON == "" {
+		return "{}"
+	}
+	return cellsJSON
+}
+
+// currentSDKRowIDs maps SDK row ids to the row ids of the dataset's current records. A row added
+// without an SDK id, as the dashboard does, is listed under its row id, so an id no SDK row holds
+// may name one of those.
+func (w *evalDatasetTx) currentSDKRowIDs(ids []string) (map[string]string, error) {
+	current := make(map[string]string, len(ids)) // SDK row id -> row id
+	for start := 0; start < len(ids); start += evalDatasetBatch {
+		chunk := ids[start:min(start+evalDatasetBatch, len(ids))]
+		var found []tables.TableEvalDatasetRow
+		if err := w.tx.Select("row_id", "sdk_row_id").
+			Where("dataset_id = ? AND removed_in IS NULL AND sdk_row_id IN ?", w.dataset.ID, chunk).
+			Find(&found).Error; err != nil {
+			return nil, err
+		}
+		for _, record := range found {
+			if record.SDKRowID != nil {
+				current[*record.SDKRowID] = record.RowID
+			}
+		}
+	}
+	var unmatched []string
+	for _, id := range ids {
+		if _, known := current[id]; !known {
+			unmatched = append(unmatched, id)
+		}
+	}
+	for start := 0; start < len(unmatched); start += evalDatasetBatch {
+		chunk := unmatched[start:min(start+evalDatasetBatch, len(unmatched))]
+		var found []tables.TableEvalDatasetRow
+		if err := w.tx.Select("row_id").
+			Where("dataset_id = ? AND removed_in IS NULL AND sdk_row_id IS NULL AND row_id IN ?", w.dataset.ID, chunk).
+			Find(&found).Error; err != nil {
+			return nil, err
+		}
+		for _, record := range found {
+			current[record.RowID] = record.RowID
+		}
+	}
+	return current, nil
+}
+
+// DeleteSDKRows removes the current rows the given SDK row ids name, through the same path as a
+// dashboard delete, so a saved version keeps reading them. An id that names no current row is
+// skipped. It reports how many rows it removed.
+func (w *evalDatasetTx) DeleteSDKRows(sdkRowIDs []string) (int64, error) {
+	current, err := w.currentSDKRowIDs(sdkRowIDs)
+	if err != nil {
+		return 0, err
+	}
+	rowIDs := make([]string, 0, len(current))
+	for _, rowID := range current {
+		rowIDs = append(rowIDs, rowID)
+	}
+	if len(rowIDs) == 0 {
+		return 0, nil
+	}
+	return w.DeleteRows(rowIDs)
 }
 
 func (w *evalDatasetTx) GetRow(rowID string) (*tables.TableEvalDatasetRow, error) {
@@ -1250,13 +1463,15 @@ func (w *evalDatasetTx) SetRowCells(rowID, cellsJSON string) (*tables.TableEvalD
 			return nil, err
 		}
 		row = &tables.TableEvalDatasetRow{
-			ID:        uuid.NewString(),
-			DatasetID: w.dataset.ID,
-			RowID:     row.RowID,
-			Seq:       row.Seq,
-			CellsJSON: cellsJSON,
-			AddedIn:   draft,
-			CreatedAt: row.CreatedAt,
+			ID:            uuid.NewString(),
+			DatasetID:     w.dataset.ID,
+			RowID:         row.RowID,
+			Seq:           row.Seq,
+			CellsJSON:     cellsJSON,
+			AddedIn:       draft,
+			CreatedAt:     row.CreatedAt,
+			SDKRowID:      row.SDKRowID,
+			SDKValuesJSON: row.SDKValuesJSON,
 		}
 		if err := w.tx.Create(row).Error; err != nil {
 			return nil, err
@@ -1393,13 +1608,15 @@ func (w *evalDatasetTx) Restore(number int) error {
 		copies := make([]tables.TableEvalDatasetRow, len(batch))
 		for i, record := range batch {
 			copies[i] = tables.TableEvalDatasetRow{
-				ID:        uuid.NewString(),
-				DatasetID: record.DatasetID,
-				RowID:     record.RowID,
-				Seq:       record.Seq,
-				CellsJSON: record.CellsJSON,
-				AddedIn:   draft,
-				CreatedAt: record.CreatedAt,
+				ID:            uuid.NewString(),
+				DatasetID:     record.DatasetID,
+				RowID:         record.RowID,
+				Seq:           record.Seq,
+				CellsJSON:     record.CellsJSON,
+				AddedIn:       draft,
+				CreatedAt:     record.CreatedAt,
+				SDKRowID:      record.SDKRowID,
+				SDKValuesJSON: record.SDKValuesJSON,
 			}
 		}
 		if err := w.tx.Create(&copies).Error; err != nil {
