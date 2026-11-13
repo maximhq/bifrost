@@ -6,11 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -40,6 +40,9 @@ var (
 	ErrClosed = errors.New("trace ingest is closed")
 	// ErrProjectNotFound is returned by FindProject when the request names no existing project.
 	ErrProjectNotFound = errors.New("trace project does not exist")
+	// ErrPartIdentityUnavailable is returned while part hooks are registered and the shared part
+	// identity key could not be loaded. The request is not stored, and the SDK retries it.
+	ErrPartIdentityUnavailable = errors.New("the trace part identity key is not available")
 )
 
 // ConfigStore is the part of the config store the ingest path reads and writes.
@@ -65,8 +68,10 @@ type Config struct {
 	// each use: the log retention default, for projects that set none (zero keeps forever), and the
 	// global content switch, which stores no span content when on. Without one the service keeps its
 	// caches in a store of its own and reads no settings.
-	Live               *livestore.Store
-	DefaultProjectName string // the project a request that names none goes to, created on first use
+	Live                *livestore.Store
+	PartIdentityKey     []byte                                    // keys part ids while part hooks are registered (see partIdentityKey)
+	LoadPartIdentityKey func(ctx context.Context) ([]byte, error) // loads that key on first use when PartIdentityKey is not set
+	DefaultProjectName  string                                    // the project a request that names none goes to, created on first use
 	// Pricer estimates the cost of spans whose SDK sent none. Nil leaves them unpriced.
 	Pricer Pricer
 	// Now is the clock the per-key rate windows count by. Nil means time.Now.
@@ -136,25 +141,32 @@ type Service struct {
 	logger schemas.Logger
 	hooks  []SpanHook
 	pricer Pricer
-	evals  *evaluations
+	// partHooks run on each received part before it is stored; traceHooks on each completed trace.
+	partHooks  []PartHook
+	traceHooks []TraceHook
+	export     *exportState
+	// partKey is the part identity key in use: Config.PartIdentityKey, or the one loaded on demand.
+	partKey atomic.Pointer[[]byte]
 
 	requests chan *commitRequest
 	done     chan struct{}
 	exited   chan struct{} // closed when the committer has drained and returned
 	wg       sync.WaitGroup
 	closing  sync.Once
-	// admitMu guards closed. A sender checks closed and joins inflight under it, then sends with
+	// admitMu guards closed. StartRollups checks closed under it too, so no worker starts after
+	// Close. A sender checks closed and joins inflight under it, then sends with
 	// no lock held, so a sender blocked on a full queue never holds up Close or a later Barrier.
 	admitMu sync.Mutex
 	closed  bool
 	// inflight counts the senders admitted before Close. Close waits for them before it closes
 	// done, so every request accepted before Close is in the channel when the committer drains it.
 	inflight sync.WaitGroup
+	// rollupStart starts the rollup worker once; see StartRollups.
+	rollupStart sync.Once
 
 	live     *livestore.Store
 	ownsLive bool
 	projects *livestore.Cache[*tables.TableTraceProject] // by project id or name
-	masks    *livestore.Table[string, cachedMask]        // by project id
 	rate     rateWindow                                  // the current second's count of spans
 	rateMu   sync.Mutex                                  // orders the count of the rate window
 	// now is the clock the rate window counts by; tests replace it to hold a window still.
@@ -167,16 +179,6 @@ type Service struct {
 	retryMu sync.Mutex // orders the read and write of one retry entry
 }
 
-type cachedMask struct {
-	updatedAt time.Time
-	rules     []compiledMask
-}
-
-type compiledMask struct {
-	pattern     *regexp.Regexp
-	replacement string
-}
-
 // matchRetry is a trace's place in the retry schedule. pending holds the spans the last pass left
 // unsettled, sorted: a span missing from it restarts the schedule, so a call first seen late still
 // gets every retry, while passes that see the same spans spend the attempts.
@@ -185,6 +187,9 @@ type matchRetry struct {
 	at      time.Time
 	final   bool     // the last refresh after every link was final, not a retry for an unlinked call
 	pending []string // the spans the last pass left unlinked or waiting for a final gateway row
+	// export is set on a pass booked by scheduleExportRetry for an export only, not the matching
+	// schedule's last refresh.
+	export bool
 }
 
 type rateWindow struct {
@@ -214,7 +219,8 @@ const (
 	projectReadWait     = 25 * time.Millisecond
 )
 
-// NewService builds the ingest service and starts its committer and rollup worker.
+// NewService builds the ingest service and starts its committer. The rollup worker starts with
+// StartRollups, so hooks and the exporter registered before it see every trace.
 func NewService(store logstore.TraceStore, config ConfigStore, cfg Config, logger schemas.Logger) *Service {
 	now := cfg.Now
 	if now == nil {
@@ -227,9 +233,11 @@ func NewService(store logstore.TraceStore, config ConfigStore, cfg Config, logge
 	}
 	s.initLive()
 	s.requeueRecentTraces()
-	s.wg.Add(2)
+	if len(s.cfg.PartIdentityKey) > 0 {
+		s.partKey.Store(&s.cfg.PartIdentityKey)
+	}
+	s.wg.Add(1)
 	go s.commitLoop()
-	go s.rollupLoop()
 	return s
 }
 
@@ -248,8 +256,6 @@ func (s *Service) initLive() {
 	var err error
 	s.projects, err = s.live.NewCache[*tables.TableTraceProject](ctx, "traceingest_projects",
 		livestore.WithCacheTTL(func(*tables.TableTraceProject) time.Duration { return projectCacheTTL }))
-	s.must(err)
-	s.masks, err = s.live.NewTable[string, cachedMask](ctx, "traceingest_masks")
 	s.must(err)
 	s.retries, err = s.live.NewTable[logstore.TraceKey, matchRetry](ctx, "traceingest_retries")
 	s.must(err)
@@ -295,17 +301,106 @@ func (s *Service) requeueRecentTraces() {
 	}
 }
 
+// partIdentityKey returns the key part ids are keyed with, loading it when it is loaded on demand.
+// Nil with no error means ids are not keyed.
+//
+// While part hooks are registered, each part's id is an HMAC of the part as received, before the
+// hooks rewrite it: a retried part keeps its id when the hooks' output changes, and the id is no
+// plain hash of content the hooks removed. Config.PartIdentityKey sets the key; otherwise
+// Config.LoadPartIdentityKey loads it on the first request that runs part hooks. Until a load
+// succeeds those requests are refused with ErrPartIdentityUnavailable, so no part is stored under an
+// id other nodes would not give it. Each refused request tries the load again; the first key loaded
+// is kept.
+func (s *Service) partIdentityKey(ctx context.Context) ([]byte, error) {
+	if key := s.partKey.Load(); key != nil {
+		return *key, nil
+	}
+	if s.cfg.LoadPartIdentityKey == nil {
+		return nil, nil
+	}
+	key, err := s.cfg.LoadPartIdentityKey(ctx)
+	if err == nil && len(key) == 0 {
+		err = errors.New("the loaded key is empty")
+	}
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("traceingest: refusing hooked ingest until the part identity key loads: %v", err)
+		}
+		return nil, fmt.Errorf("%w: %v", ErrPartIdentityUnavailable, err)
+	}
+	// Concurrent first loads read the same stored key; the first one stored is kept.
+	s.partKey.CompareAndSwap(nil, &key)
+	return *s.partKey.Load(), nil
+}
+
+// StartRollups starts the rollup worker, once. Call it when boot has registered its hooks and the
+// exporter, which the worker reads without a lock: a trace waiting for a rollup when the service was
+// built (marked dirty before a restart) then reaches every hook, and no registration runs beside the
+// worker. The first request starts it too, for a caller that never calls it.
+func (s *Service) StartRollups() {
+	s.rollupStart.Do(func() {
+		s.admitMu.Lock()
+		defer s.admitMu.Unlock()
+		if s.closed {
+			return
+		}
+		s.wg.Add(1)
+		go s.rollupLoop()
+	})
+}
+
 // AddSpanHook registers a hook. Call it before the first request.
 func (s *Service) AddSpanHook(hook SpanHook) {
 	s.hooks = append(s.hooks, hook)
 }
 
+// PartHook runs on every received span part before anything of it is stored, the kept raw part
+// included. It may rewrite the part's content: the enterprise build masks content this way. On a
+// request whose content is not stored, it runs after the input, output and expected value are cleared,
+// so it still rewrites the metadata that is kept.
+type PartHook func(ctx context.Context, project *tables.TableTraceProject, part *SpanPart)
+
+// AddPartHook registers a part hook. Call it before StartRollups and the first request.
+func (s *Service) AddPartHook(hook PartHook) {
+	s.partHooks = append(s.partHooks, hook)
+}
+
+// TraceHook runs each time the rollup of a completed trace is rebuilt: once when the trace
+// completes, and again when a late part changes it. It runs on the rollup loop, so a hook that does
+// slow work (the enterprise build runs evaluators) hands it off.
+type TraceHook func(ctx context.Context, trace *logstore.Trace)
+
+// AddTraceHook registers a trace hook. Call it before StartRollups and the first request.
+func (s *Service) AddTraceHook(hook TraceHook) {
+	s.traceHooks = append(s.traceHooks, hook)
+}
+
+// traceRolledUp runs the trace hooks and the connector export on a trace whose rollup was rebuilt.
+// A trace still arriving is left until it completes. It reports whether the export could not start,
+// so the caller books another pass.
+func (s *Service) traceRolledUp(ctx context.Context, trace *logstore.Trace) (exportPending bool) {
+	if trace == nil || trace.InProgress {
+		return false
+	}
+	for _, hook := range s.traceHooks {
+		hook(ctx, trace)
+	}
+	return s.exportTrace(ctx, trace)
+}
+
 // Store returns the trace store the service writes to.
 func (s *Service) Store() logstore.TraceStore { return s.store }
 
-// Close stops the workers after the queued requests are written. No request is accepted once it
-// has started.
+// Close stops the workers after the queued requests are written, and waits for every admitted
+// connector export. No request is accepted once it has started.
 func (s *Service) Close() {
+	s.CloseContext(context.Background())
+}
+
+// CloseContext is Close with the wait for admitted connector exports bounded by ctx: the exports
+// still pending when ctx ends are given up (see TraceExporter). The queued requests are written
+// whatever ctx says, before the stores close.
+func (s *Service) CloseContext(ctx context.Context) {
 	s.closing.Do(func() {
 		s.admitMu.Lock()
 		s.closed = true
@@ -319,6 +414,7 @@ func (s *Service) Close() {
 	if s.ownsLive {
 		s.live.Close()
 	}
+	s.closeExports(ctx)
 }
 
 // enqueue hands a request to the committer. It returns ErrClosed once Close has started; a request
@@ -358,7 +454,6 @@ func (s *Service) send(ctx context.Context, request *commitRequest) error {
 // InvalidateProjects drops every cached project and mask, so an edit in the dashboard takes effect now.
 func (s *Service) InvalidateProjects() {
 	s.projects.Flush()
-	s.masks.Flush()
 }
 
 // ResolveProject finds the project a request names, by id or by name. An empty ref means the
@@ -526,55 +621,6 @@ func (s *Service) allowRate(spans int) error {
 	return nil
 }
 
-// masksFor returns the project's compiled masking rules. A rule whose pattern does not compile is
-// skipped: a bad rule must not stop ingest.
-func (s *Service) masksFor(project *tables.TableTraceProject) []compiledMask {
-	if len(project.MaskingRules) == 0 {
-		return nil
-	}
-	cached, ok := s.masks.Get(project.ID)
-	if ok && cached.updatedAt.Equal(project.UpdatedAt) {
-		return cached.rules
-	}
-	rules := make([]compiledMask, 0, len(project.MaskingRules))
-	for _, rule := range project.MaskingRules {
-		pattern, err := regexp.Compile(rule.Pattern)
-		if err != nil {
-			if s.logger != nil {
-				s.logger.Warn("traceingest: masking rule %q of project %s does not compile: %v", rule.Name, project.Name, err)
-			}
-			continue
-		}
-		rules = append(rules, compiledMask{pattern: pattern, replacement: rule.Replacement})
-	}
-	s.masks.Put(project.ID, cachedMask{updatedAt: project.UpdatedAt, rules: rules})
-	return rules
-}
-
-// maskValue applies the rules to every string inside value.
-func maskValue(value any, rules []compiledMask) any {
-	switch v := value.(type) {
-	case string:
-		for _, rule := range rules {
-			v = rule.pattern.ReplaceAllString(v, rule.replacement)
-		}
-		return v
-	case map[string]any:
-		masked := make(map[string]any, len(v))
-		for key, child := range v {
-			masked[key] = maskValue(child, rules)
-		}
-		return masked
-	case []any:
-		masked := make([]any, len(v))
-		for i, child := range v {
-			masked[i] = maskValue(child, rules)
-		}
-		return masked
-	}
-	return value
-}
-
 // Ingest stores span parts for one project and returns once they are committed. A nil error means
 // the caller may acknowledge the SDK's request: the parts survive a restart.
 func (s *Service) Ingest(ctx context.Context, principal *Principal, project *tables.TableTraceProject, source string, spans []*SpanPart) error {
@@ -643,9 +689,9 @@ func (s *Service) IngestWithScores(ctx context.Context, principal *Principal, pr
 }
 
 func (s *Service) ingest(ctx context.Context, principal *Principal, project *tables.TableTraceProject, source string, spans []*SpanPart, scores []*logstore.TraceScore) error {
+	s.StartRollups()
 	settings := s.clientSettings()
 	hidden := !principal.LogContent || (settings != nil && settings.DisableContentLogging)
-	rules := s.masksFor(project)
 	now := time.Now().UTC()
 	partExpiry := now.Add(s.cfg.PartRetention)
 	// A part keeps raw content, so it never outlives the project's own retention. A span that
@@ -655,6 +701,13 @@ func (s *Service) ingest(ctx context.Context, principal *Principal, project *tab
 		partExpiry = *spanExpiry
 	}
 	request := &commitRequest{project: project, hidden: hidden, spanExpiry: spanExpiry, result: make(chan error, 1)}
+	var partKey []byte
+	if len(s.partHooks) > 0 {
+		var err error
+		if partKey, err = s.partIdentityKey(ctx); err != nil {
+			return err
+		}
+	}
 	// Parts of one span in one request are a microsecond apart, in request order: the fold orders
 	// a span's parts by receive time, and the request's own order is the order the SDK meant.
 	perSpan := make(map[spanRef]int, len(spans))
@@ -668,12 +721,29 @@ func (s *Service) ingest(ctx context.Context, principal *Principal, project *tab
 		perSpan[ref]++
 		if hidden {
 			span.hideContent()
-		} else if len(rules) > 0 {
-			span.MaskContent(func(value any) any { return maskValue(value, rules) })
+		}
+		var identity string
+		if len(partKey) > 0 {
+			var err error
+			if identity, err = span.keyedIdentity(project.ID, partKey); err != nil {
+				return err
+			}
+		}
+		// The hooks also run on a request whose content is not stored: its metadata is still kept.
+		for _, hook := range s.partHooks {
+			hook(ctx, project, span)
+		}
+		// A hook can write content into a field that was cleared, so a request that hides content
+		// clears it again before the part is stored.
+		if hidden {
+			span.hideContent()
 		}
 		stored, err := span.toStoredPart(project.ID, source, received, &partExpiry)
 		if err != nil {
 			return err
+		}
+		if identity != "" {
+			stored.ID = identity
 		}
 		// The same content twice in one request is two updates in order, so the repeat gets an
 		// identity of its own, derived from the request's order and stable across a retry.
@@ -942,8 +1012,16 @@ func (s *Service) write(ctx context.Context, batch []*commitRequest) error {
 		return nil
 	}
 	if len(parts) > 0 {
-		if _, err := s.store.BatchCreateTraceSpanParts(ctx, parts); err != nil {
+		inserted, err := s.store.BatchCreateTraceSpanParts(ctx, parts)
+		if err != nil {
 			return fmt.Errorf("failed to store span parts: %w", err)
+		}
+		// Some ids were stored already: a retried part. Its payload can differ from the one stored when
+		// the id is keyed and the part hooks' output changed, and the store kept the first one.
+		if inserted < len(parts) {
+			if err := s.foldKeptPayloads(ctx, parts, held); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1046,6 +1124,41 @@ func lastScoreCopies(scores []*logstore.TraceScore) []*logstore.TraceScore {
 		unique = append(unique, score)
 	}
 	return unique
+}
+
+// foldKeptPayloads makes the fold use the payload the store kept for each keyed part of the batch, so
+// the folded span matches what a later refold reads from the stored parts. A part whose id is its
+// content hash has the stored payload already. A store that replaces on insert reports every part
+// as new and kept the batch's payload, so this does not run for it.
+func (s *Service) foldKeptPayloads(ctx context.Context, parts []*logstore.TraceSpanPart, held map[string]*SpanPart) error {
+	sent := make(map[string]string)
+	var ids []string
+	for _, part := range parts {
+		if part.ID != part.ContentID() {
+			sent[part.ID] = part.Payload
+			ids = append(ids, part.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	stored, err := s.store.FindTraceSpanParts(ctx, ids)
+	if err != nil {
+		return fmt.Errorf("failed to load stored span parts: %w", err)
+	}
+	for _, kept := range stored {
+		part := held[kept.ID]
+		if part == nil || kept.Payload == sent[kept.ID] {
+			continue
+		}
+		decoded, err := partFromStored(kept)
+		if err != nil {
+			continue // a stored part that no longer decodes is left to the batch's own payload
+		}
+		// In place: the batch's span lists hold the same pointer.
+		*part = *decoded
+	}
+	return nil
 }
 
 // maxFoldAttempts bounds how often a batch's spans are folded again because another writer stored
@@ -1288,8 +1401,12 @@ func (s *Service) flushTrace(ctx context.Context, trace logstore.DirtyTrace) err
 	if err := s.store.ClearTraceDirty(ctx, trace); err != nil {
 		return err
 	}
-	s.evaluateTrace(ctx, rolled)
+	exportPending := s.traceRolledUp(ctx, rolled)
 	s.scheduleRetry(trace.TraceKey, pending)
+	if exportPending {
+		// After scheduleRetry, which forgets a trace whose matching is done.
+		s.scheduleExportRetry(trace.TraceKey)
+	}
 	return nil
 }
 
@@ -1319,6 +1436,15 @@ func (s *Service) scheduleRetry(key logstore.TraceKey, pending []string) {
 		// snapshots: the gateway can fill in a cost after a row is final (a pricing recalculation).
 		// After that pass the trace is forgotten. The entry is one small value per trace for at most
 		// the longest delay.
+		if scheduled && current.export {
+			if !current.at.IsZero() {
+				// The export's pass runs first; the pass it causes books the last refresh.
+				return
+			}
+			final := len(matchRetryDelays)
+			s.retries.Put(key, matchRetry{attempt: final, at: now.Add(matchRetryDelays[final-1]), final: true})
+			return
+		}
 		if scheduled && current.final {
 			if !current.at.IsZero() {
 				// The last pass has not fired yet (requeueDueRetries clears the time when it does): a

@@ -362,14 +362,10 @@ func (h *TraceIngestHandler) braintrustLogs3(ctx *fasthttp.RequestCtx) {
 		h.failDataset(ctx, err)
 		return
 	}
-	rowIDs, projects, err := h.ingestBraintrustRows(ctx, principal, rows)
+	rowIDs, err := h.ingestBraintrustRows(ctx, principal, rows)
 	if err != nil {
 		h.fail(ctx, err)
 		return
-	}
-	if !isOverflow {
-		// An overflow flush is a reference to an upload, not the rows: there is nothing to replay.
-		h.forward(ctx, logstore.TraceSourceBraintrust, "/logs3", projects...)
 	}
 	SendJSON(ctx, map[string]any{"row_ids": rowIDs})
 }
@@ -378,7 +374,7 @@ func (h *TraceIngestHandler) braintrustLogs3(ctx *fasthttp.RequestCtx) {
 // project the principal may not use, is skipped, never a reason to refuse the flush: the SDK would
 // resend every row of it. Only a row that names no project, when the principal has no project to
 // file it under, refuses the flush.
-func (h *TraceIngestHandler) ingestBraintrustRows(ctx *fasthttp.RequestCtx, principal *traceingest.Principal, rows []any) ([]string, []*tables.TableTraceProject, error) {
+func (h *TraceIngestHandler) ingestBraintrustRows(ctx *fasthttp.RequestCtx, principal *traceingest.Principal, rows []any) ([]string, error) {
 	storeCtx, cancel := ingestContext()
 	defer cancel()
 	rowIDs := make([]string, 0, len(rows))
@@ -451,7 +447,7 @@ func (h *TraceIngestHandler) ingestBraintrustRows(ctx *fasthttp.RequestCtx, prin
 				project, err = h.resolveProject(ctx, storeCtx, principal, "")
 			}
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			resolved[cacheKey] = project
 		}
@@ -476,7 +472,6 @@ func (h *TraceIngestHandler) ingestBraintrustRows(ctx *fasthttp.RequestCtx, prin
 	}
 	groups := make([]braintrustGroup, 0, len(byProject))
 	spanCount := 0
-	projects := make([]*tables.TableTraceProject, 0, len(byProject))
 	for _, projectID := range order {
 		project, mappedRows := projectByID[projectID], byProject[projectID]
 		// Feedback and comments name their span by row id: find the span each one means.
@@ -506,7 +501,7 @@ func (h *TraceIngestHandler) ingestBraintrustRows(ctx *fasthttp.RequestCtx, prin
 		if len(targets) > 0 {
 			found, err := h.runtime.Store().FindTraceSpansByRowIDs(storeCtx, project.ID, targets)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			for _, span := range found {
 				byRowID[rowKey(span.ExperimentID, span.RowID)] = span
@@ -553,18 +548,17 @@ func (h *TraceIngestHandler) ingestBraintrustRows(ctx *fasthttp.RequestCtx, prin
 		rowIDs = acknowledged
 	}
 	if err := h.runtime.Admit(principal, spanCount); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	for _, group := range groups {
 		if err := h.runtime.IngestAdmitted(storeCtx, principal, group.project, logstore.TraceSourceBraintrust, group.parts); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if err := h.runtime.AddComments(storeCtx, principal, group.project, group.comments); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		projects = append(projects, group.project)
 	}
-	return rowIDs, projects, nil
+	return rowIDs, nil
 }
 
 // braintrustCommentID is the id a Braintrust comment row is stored under: its own row id, inside its
@@ -749,7 +743,7 @@ func (h *TraceIngestHandler) braintrustOTLP(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	attach.ExperimentID = experiment
-	if _, err := h.ingestOTLP(ctx, principal, logstore.TraceSourceBraintrust, resources, project, false, attach); err != nil {
+	if err := h.ingestOTLP(ctx, principal, logstore.TraceSourceBraintrust, resources, project, false, attach); err != nil {
 		h.failOTLP(ctx, isJSON, err)
 		return
 	}

@@ -102,6 +102,7 @@ type convertOptions struct {
 	exportRawPayloads                bool     // attach raw provider/agent bodies
 	groupTracesBySession             bool     // pin requests sharing x-bf-session-id to one trace
 	disableRootSpanContent           bool     // drop content from the root span only
+	sdkTrace                         bool     // the trace as received came from an SDK, whatever the export's exclusions left of its origin
 }
 
 // reservedDimensionPrefixes lists attribute namespaces a client-supplied x-bf-dim-*
@@ -202,7 +203,10 @@ func (p *OtelPlugin) convertTraceToResourceSpan(serviceName string, trace *schem
 	// a top-level sibling under one trace. An inbound traceparent sets RootSpan.ParentID, so
 	// it takes precedence and the request stays on its distributed trace.
 	traceID := trace.TraceID
-	groupBySession := opts.groupTracesBySession && sessionID != "" && trace.RootSpan != nil && trace.RootSpan.ParentID == ""
+	// An SDK trace is never grouped: its batches are exported as the trace fills in, and a session id
+	// that arrives after the root was exported would move the later batches to another trace.
+	groupBySession := opts.groupTracesBySession && sessionID != "" && trace.RootSpan != nil && trace.RootSpan.ParentID == "" &&
+		!opts.sdkTrace && schemas.GetStringAttr(trace.Attributes, schemas.TraceAttrOrigin) != schemas.TraceOriginSDK
 	if groupBySession {
 		traceID = sessionTraceID(sessionID)
 	}

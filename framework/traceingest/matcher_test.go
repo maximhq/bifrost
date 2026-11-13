@@ -3,6 +3,7 @@ package traceingest
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -742,12 +743,13 @@ func (m *memoryRollupStore) ListRecentTraceKeys(context.Context, time.Time, int)
 func (m *memoryRollupStore) MarkTracesDirty(context.Context, []logstore.TraceKey) error { return nil }
 
 // The pricer is in place before the rollup worker starts, so a trace that is already dirty when the
-// service starts is priced on the worker's first pass, and the worker never reads the pricer while
-// it is being set.
+// worker starts is priced on its first pass, and the worker never reads the pricer while it is being
+// set.
 func TestPricerIsSetBeforeTheRollupWorkerRuns(t *testing.T) {
 	store := &memoryRollupStore{}
 	service := NewService(store, newFakeConfig(), Config{RollupInterval: time.Millisecond, Pricer: fakePricer{}}, testLogger{})
 	t.Cleanup(service.Close)
+	service.StartRollups()
 	require.Eventually(t, func() bool { return store.cost.Load() != nil }, 5*time.Second, time.Millisecond)
 }
 
@@ -1337,4 +1339,59 @@ func TestMatcherKeepsAFingerprintLinkWhenTheStrongerMatchHasAPartialChain(t *tes
 	trace, err := env.store.FindTrace(ctx, "p1", "t1")
 	require.NoError(t, err)
 	assert.Equal(t, before.LinkSnapshotParsed.TotalTokens, trace.TotalTokens, "the call is counted once")
+}
+
+// A final matching refresh that is due but has not fired yet stays booked when an export refusal
+// comes in: the refresh's pass tries the export too, so replacing it would move the refresh later.
+func TestAnExportRefusalKeepsAMatchingRefreshThatIsDueButNotFired(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, Config{RollupInterval: time.Hour})
+	key := logstore.TraceKey{ProjectID: "p1", TraceID: "t1"}
+	env.service.SetExporter(&fakeExporter{})
+	due := matchRetry{attempt: len(matchRetryDelays), at: time.Now().Add(-time.Second), final: true}
+	env.service.retryMu.Lock()
+	env.service.retries.Put(key, due)
+	env.service.retryMu.Unlock()
+
+	env.service.scheduleExportRetry(key)
+	env.service.retryMu.Lock()
+	kept, booked := env.service.retries.Get(key)
+	env.service.retryMu.Unlock()
+	require.True(t, booked)
+	assert.Equal(t, due, kept, "the due refresh is not replaced by the export's booking")
+	assert.False(t, kept.export)
+
+	require.NoError(t, env.service.requeueDueRetries(ctx, time.Now()))
+	dirty, err := env.store.ListDirtyTraces(ctx, 10)
+	require.NoError(t, err)
+	assert.True(t, slices.ContainsFunc(dirty, func(d logstore.DirtyTrace) bool { return d.TraceKey == key }), "the refresh's pass runs, and it retries the export")
+}
+
+// An export refusal that books its pass before the matching schedule books its last refresh does not
+// take that refresh's place: the pass the export booking causes books the refresh.
+func TestAnExportRefusalBookedFirstKeepsTheLastMatchingRefresh(t *testing.T) {
+	env := newTestEnv(t, Config{RollupInterval: time.Hour})
+	key := logstore.TraceKey{ProjectID: "p1", TraceID: "t1"}
+	env.service.SetExporter(&fakeExporter{})
+	env.service.scheduleExportRetry(key)
+	env.service.scheduleRetry(key, nil)
+
+	require.NoError(t, env.service.requeueDueRetries(context.Background(), time.Now().Add(exportRetryDelay)))
+	before := time.Now()
+	env.service.scheduleRetry(key, nil)
+	env.service.retryMu.Lock()
+	retry, booked := env.service.retries.Get(key)
+	env.service.retryMu.Unlock()
+	require.True(t, booked, "the last refresh is still booked after the export's pass")
+	assert.True(t, retry.final)
+	assert.False(t, retry.export, "the booking is the matching schedule's refresh, not the export's")
+	last := matchRetryDelays[len(matchRetryDelays)-1]
+	assert.False(t, retry.at.Before(before.Add(last)), "the refresh is due after the longest delay, at %v", retry.at)
+
+	require.NoError(t, env.service.requeueDueRetries(context.Background(), retry.at))
+	env.service.scheduleRetry(key, nil)
+	env.service.retryMu.Lock()
+	_, booked = env.service.retries.Get(key)
+	env.service.retryMu.Unlock()
+	assert.False(t, booked, "the pass the refresh caused consumes it")
 }

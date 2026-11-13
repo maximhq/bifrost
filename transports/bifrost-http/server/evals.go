@@ -14,7 +14,6 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/queue"
-	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"gorm.io/gorm"
 )
 
@@ -101,9 +100,7 @@ func (s *BifrostHTTPServer) setupEvals(ctx context.Context) (*evals.Service, *ru
 	}
 	s.evals = &evalsRuntime{runner: runner, queue: q}
 	evaluators := evals.NewService(s.Config.ConfigStore, engine, runner)
-	// Tracing projects can run evaluators on their traces as they complete.
-	s.traceEvaluator = handlers.NewTraceEvaluator(evaluators)
-	s.wireTraceEvaluator()
+	s.EvalsService = evaluators
 	return evaluators, runService
 }
 
@@ -224,6 +221,9 @@ func (s *BifrostHTTPServer) listEvalKeys() []evals.EvalKey {
 // shutdownEvals stops consuming evaluation jobs and waits for the ones in flight. Jobs
 // still queued stay in the queue for the next start, when the queue is durable.
 func (s *BifrostHTTPServer) shutdownEvals() {
+	// Cleared first, also when no runner is running: EvalsService is nil until a runner starts, so
+	// nothing submits to a runner that is closed or failed to start.
+	s.EvalsService = nil
 	if s.evals == nil {
 		return
 	}
