@@ -69,3 +69,4 @@
 - fix: streams cancelled before the upstream's first byte run their terminal post-hooks
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4
+- feat: azure - honor `openai_config.disable_store` on Responses requests (including streaming), which now go out with `store: false`; chat completions are unchanged
