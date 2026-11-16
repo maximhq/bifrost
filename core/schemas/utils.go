@@ -1414,6 +1414,7 @@ func DeepCopyResponsesMessage(original ResponsesMessage) ResponsesMessage {
 		copyID := *original.ID
 		copy.ID = &copyID
 	}
+	copy.RecoveredID = original.RecoveredID
 
 	if original.Type != nil {
 		copyType := *original.Type

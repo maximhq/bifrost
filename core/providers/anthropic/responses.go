@@ -7384,9 +7384,10 @@ func convertAnthropicContentBlocksToResponsesMessagesGrouped(contentBlocks []Ant
 					}
 				}
 				bifrostMsg := schemas.ResponsesMessage{
-					ID:   id,
-					Type: new(schemas.ResponsesMessageTypeReasoning),
-					Role: role,
+					ID:          id,
+					RecoveredID: recoveredID != nil,
+					Type:        new(schemas.ResponsesMessageTypeReasoning),
+					Role:        role,
 					Content: &schemas.ResponsesMessageContent{
 						ContentBlocks: []schemas.ResponsesMessageContentBlock{
 							{
@@ -7427,8 +7428,9 @@ func convertAnthropicContentBlocksToResponsesMessagesGrouped(contentBlocks []Ant
 					}
 				}
 				bifrostMsg := schemas.ResponsesMessage{
-					ID:   id,
-					Type: new(schemas.ResponsesMessageTypeReasoning),
+					ID:          id,
+					RecoveredID: recoveredID != nil,
+					Type:        new(schemas.ResponsesMessageTypeReasoning),
 					ResponsesReasoning: &schemas.ResponsesReasoning{
 						Summary:          []schemas.ResponsesReasoningSummary{},
 						EncryptedContent: &encryptedContent,
@@ -8049,8 +8051,9 @@ func convertAnthropicContentBlocksToResponsesMessagesOrdered(ctx *schemas.Bifros
 			id = new("rs_" + schemas.GetRandomString(50))
 		}
 		bifrostMessages = append(bifrostMessages, schemas.ResponsesMessage{
-			ID:   id,
-			Type: new(schemas.ResponsesMessageTypeReasoning),
+			ID:          id,
+			RecoveredID: reasoningItemID != nil,
+			Type:        new(schemas.ResponsesMessageTypeReasoning),
 			ResponsesReasoning: &schemas.ResponsesReasoning{
 				Summary:          []schemas.ResponsesReasoningSummary{},
 				EncryptedContent: reasoningEncryptedContent,
@@ -8267,8 +8270,9 @@ func convertAnthropicContentBlocksToResponsesMessagesOrdered(ctx *schemas.Bifros
 					id = new("rs_" + schemas.GetRandomString(50))
 				}
 				bifrostMsg := schemas.ResponsesMessage{
-					ID:   id,
-					Type: new(schemas.ResponsesMessageTypeReasoning),
+					ID:          id,
+					RecoveredID: extractedID != nil,
+					Type:        new(schemas.ResponsesMessageTypeReasoning),
 					ResponsesReasoning: &schemas.ResponsesReasoning{
 						Summary:          []schemas.ResponsesReasoningSummary{},
 						EncryptedContent: &encryptedContent,
@@ -8692,8 +8696,9 @@ func convertAnthropicContentBlocksToResponsesMessagesOrdered(ctx *schemas.Bifros
 			id = new("rs_" + schemas.GetRandomString(50))
 		}
 		reasoningMessage := schemas.ResponsesMessage{
-			ID:   id,
-			Type: new(schemas.ResponsesMessageTypeReasoning),
+			ID:          id,
+			RecoveredID: reasoningItemID != nil,
+			Type:        new(schemas.ResponsesMessageTypeReasoning),
 			ResponsesReasoning: &schemas.ResponsesReasoning{
 				Summary:          []schemas.ResponsesReasoningSummary{},
 				EncryptedContent: reasoningEncryptedContent,

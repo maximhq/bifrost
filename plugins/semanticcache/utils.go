@@ -922,8 +922,15 @@ func normalizeChatMessage(msg schemas.ChatMessage) schemas.ChatMessage {
 }
 
 // normalizeResponsesMessage mirrors normalizeChatMessage for the Responses API.
+// The item ID is dropped when the item is identified without it: inbound converters
+// (e.g. Anthropic tool_use / assistant history) mint a fresh random ID per request,
+// so hashing it would make identical requests miss. An ID they recovered is the
+// provider's own and the same on every replay, so it stays.
 func normalizeResponsesMessage(msg schemas.ResponsesMessage) schemas.ResponsesMessage {
 	out := msg
+	if !msg.RecoveredID && responsesItemIdentifiedWithoutID(msg) {
+		out.ID = nil
+	}
 	if msg.Content == nil {
 		return out
 	}
@@ -944,6 +951,27 @@ func normalizeResponsesMessage(msg schemas.ResponsesMessage) schemas.ResponsesMe
 	}
 	out.Content = &nc
 	return out
+}
+
+// responsesItemIdentifiedWithoutID reports whether msg carries a payload or call_id
+// that tells it apart from other items. Items sent by ID alone (item_reference, a
+// stored image_generation_call) do not: their ID is what the provider resolves. Nor
+// does a reasoning summary, which only outlines the reasoning stored under the ID.
+func responsesItemIdentifiedWithoutID(msg schemas.ResponsesMessage) bool {
+	if content := msg.Content; content != nil && (content.ContentStr != nil || len(content.ContentBlocks) > 0) {
+		return true
+	}
+	if msg.ResponsesReasoning != nil && msg.ResponsesReasoning.EncryptedContent != nil {
+		return true
+	}
+	tool := msg.ResponsesToolMessage
+	if tool == nil {
+		return false
+	}
+	if tool.CallID != nil {
+		return true
+	}
+	return tool.ResponsesCodeInterpreterToolCall != nil && tool.ResponsesCodeInterpreterToolCall.Code != nil
 }
 
 // extractChatParametersToMetadata extracts Chat API parameters into metadata map.

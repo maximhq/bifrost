@@ -1777,6 +1777,10 @@ type ResponsesMessage struct {
 	// integration and is never part of the public wire shape.
 	ProviderNativeParts json.RawMessage `json:"-"`
 
+	// RecoveredID reports that ID is the provider's own, recovered from a replayed
+	// signature or encrypted payload, rather than one minted for this request.
+	RecoveredID bool `json:"-"`
+
 	*ResponsesToolMessage // For Tool calls and outputs
 
 	CacheControl *CacheControl `json:"cache_control,omitempty"` // Carries cache_control for function_call and function_call_output message types
