@@ -42,6 +42,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { CreateEntitySheet } from "./createEntitySheet";
 import { EntitiesEmptyState } from "./entitiesEmptyState";
+import { typePlural } from "@/lib/utils/entityTypeName";
 
 const PAGE_SIZE = 20;
 const MAX_PARENT_BADGES = 2;
@@ -136,7 +137,7 @@ export function EntityListView({ entityType }: { entityType: string }) {
 	}, [isDeleting, confirmDelete, deleteEntity, entityType, t]);
 
 	const typeName = type?.name ?? entityType;
-	const plural = type?.plural_name || typeName;
+	const plural = typePlural(type, typeName);
 	const pageTitle = <PageTitle title={plural}>{t("entities.description", { plural: plural.toLowerCase() })}</PageTitle>;
 
 	if (!canView) {
@@ -160,7 +161,6 @@ export function EntityListView({ entityType }: { entityType: string }) {
 	return (
 		<>
 			{pageTitle}
-			{type && <EntityTypeSummary type={type} types={types} />}
 			{showEmpty ? (
 				<EntitiesEmptyState type={type} entityType={entityType} canCreate={canCreate} onAddClick={() => setIsCreateOpen(true)} />
 			) : (
@@ -379,46 +379,6 @@ export function EntityListView({ entityType }: { entityType: string }) {
 				</AlertDialogContent>
 			</AlertDialog>
 		</>
-	);
-}
-
-/** "Attached to" and "Rolls up into" for the type, with a link to where the structure is edited. */
-function EntityTypeSummary({ type, types }: { type: EntityType; types: EntityType[] }) {
-	const { t } = useTranslation("governance");
-	const nameOf = (slug: string) => types.find((tp) => tp.slug === slug)?.plural_name ?? slug;
-	const attachedTo = type.attachment === "users" ? [t("entities.people")] : (type.member_types ?? []).map(nameOf);
-	const rollsUpInto = types.filter((tp) => tp.member_types?.includes(type.slug)).map((tp) => tp.plural_name || tp.name);
-	return (
-		<div className="text-muted-foreground mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs" data-testid="entity-type-summary">
-			<span className="flex flex-wrap items-center gap-1">
-				{t("entities.attachedTo")}
-				{attachedTo.map((name) => (
-					<Badge key={name} variant="outline" className="font-normal">
-						{name}
-					</Badge>
-				))}
-			</span>
-			{rollsUpInto.length > 0 && (
-				<span className="flex flex-wrap items-center gap-1">
-					{t("entities.rollsUpInto")}
-					{rollsUpInto.map((name) => (
-						<Badge key={name} variant="outline" className="font-normal">
-							{name}
-						</Badge>
-					))}
-				</span>
-			)}
-			{IS_ENTERPRISE && (
-				<Link
-					to="/workspace/governance/org-chart"
-					search={{ tab: "structure" }}
-					className="text-primary hover:underline"
-					data-testid="entity-edit-in-org-chart-link"
-				>
-					{t("entities.editInOrgChart")}
-				</Link>
-			)}
-		</div>
 	);
 }
 

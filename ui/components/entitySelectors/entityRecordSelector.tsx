@@ -13,6 +13,7 @@ import {
 } from "@/components/entitySelectors/entitySelector";
 import { useGetEntitiesQuery, useGetEntityQuery, useGetEntityTypesQuery } from "@/lib/store/apis/entitiesApi";
 import { type ComponentType, useEffect, useMemo } from "react";
+import { typePlural } from "@/lib/utils/entityTypeName";
 
 // labelResolverFor binds a label resolver to one type, since the resolver contract carries only an id.
 function labelResolverFor(entityType: string): ComponentType<EntityLabelResolverProps> {
@@ -75,7 +76,7 @@ export function EntityRecordSelector({
 			{...props}
 			LabelResolver={LabelResolver}
 			entityLabel={(type?.name ?? entityType).toLowerCase()}
-			entityLabelPlural={(type?.plural_name ?? entityType).toLowerCase()}
+			entityLabelPlural={typePlural(type, entityType).toLowerCase()}
 			{...listProps}
 		/>
 	);

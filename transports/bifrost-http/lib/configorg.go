@@ -70,6 +70,10 @@ func ownBudget(b *configstoreTables.TableBudget, entityType, id string) {
 // saveTeamConfig writes a config.json team: its record, its primary link into its customer, and the
 // rate limit it holds. Inline budgets are written by the caller once the record exists.
 func saveTeamConfig(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, team configstore.TeamConfig) error {
+	// The type may have been deleted; declaring a team brings it back.
+	if err := configstoreTables.EnsureBuiltInEntityTypes(tx.WithContext(ctx), schemas.EntityTypeTeam); err != nil {
+		return err
+	}
 	record := &configstoreTables.TableEntity{EntityType: schemas.EntityTypeTeam, ID: team.ID, Name: team.Name, SourceID: team.SourceID,
 		CalendarAligned: team.CalendarAligned, ParsedProfile: team.ParsedProfile, ParsedConfig: team.ParsedConfig,
 		ParsedClaims: team.ParsedClaims, DisableContentLogging: team.DisableContentLogging, ConfigHash: team.ConfigHash}
@@ -88,6 +92,10 @@ func saveTeamConfig(ctx context.Context, store configstore.ConfigStore, tx *gorm
 
 // saveCustomerConfig writes a config.json customer: its record and the rate limit it holds.
 func saveCustomerConfig(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, customer configstore.CustomerConfig) error {
+	// As for teams: declaring a customer brings a deleted customer type back.
+	if err := configstoreTables.EnsureBuiltInEntityTypes(tx.WithContext(ctx), schemas.EntityTypeCustomer); err != nil {
+		return err
+	}
 	record := &configstoreTables.TableEntity{EntityType: schemas.EntityTypeCustomer, ID: customer.ID, Name: customer.Name,
 		CalendarAligned: customer.CalendarAligned, ConfigHash: customer.ConfigHash}
 	if err := saveRecord(ctx, store, tx, record); err != nil {
