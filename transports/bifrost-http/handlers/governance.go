@@ -74,6 +74,9 @@ type GovernanceManager interface {
 	OverlayLiveUsage(ctx context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit) bool
 	ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error)
 	RemoveTeam(ctx context.Context, id string) error
+	// ReloadEntityLinks re-reads every stored link between records, after a write to the link table
+	// that names no single holder.
+	ReloadEntityLinks(ctx context.Context) error
 	ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error)
 	RemoveCustomer(ctx context.Context, id string) error
 	ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error)
@@ -2084,6 +2087,11 @@ func (h *GovernanceHandler) registerTeamRoutes(r *router.Router, overrides *Gove
 			deleteHandler = overrides.Delete
 		}
 	}
+
+	h.registerEntityRoutes(r, EntityKindHandlers{
+		IDParam: "team_id", List: listHandler, Get: getHandler,
+		Create: createHandler, Update: updateHandler, Delete: deleteHandler,
+	}, middlewares...)
 
 	r.GET("/api/governance/teams", lib.ChainMiddlewares(listHandler, middlewares...))
 	r.POST("/api/governance/teams", lib.ChainMiddlewares(createHandler, middlewares...))

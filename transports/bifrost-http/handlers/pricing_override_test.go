@@ -217,3 +217,6 @@ func TestUpdatePricingOverride_CacheCreationAbove12hrFields(t *testing.T) {
 func (pricingOverrideTestGovernanceManager) ModelConfigIndexKey(model string, provider *string) string {
 	return governance.CanonicalModelConfigName(model, provider)
 }
+
+// ReloadEntityLinks is a no-op: these tests write no entity links.
+func (m pricingOverrideTestGovernanceManager) ReloadEntityLinks(context.Context) error { return nil }
