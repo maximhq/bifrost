@@ -49,15 +49,19 @@ func (v *Views) EntityGraph() *entitygraph.Graph {
 	return g
 }
 
-// RebuildEntityGraph builds the graph from the types, every team's customer (its primary link) and
-// the build's links, and publishes it. Links the types do not allow are dropped, so one stray link
+// RebuildEntityGraph builds the graph from the stored entity types (the built-in ones when none are
+// stored), every team's customer (its primary link), the stored links and the build's links, and
+// publishes it. Links the types do not allow are dropped, so one stray link
 // never stalls the graph; types that do not validate keep the previous graph. It runs on publishes
 // only: about a millisecond per few thousand links.
 func (s *Store) RebuildEntityGraph() {
 	if s.Views == nil {
 		return
 	}
-	types := BuiltInEntityTypes()
+	types := s.storedEntityTypes()
+	if len(types) == 0 {
+		types = BuiltInEntityTypes()
+	}
 	var extra []entitygraph.Link
 	if src := s.entityGraphSource.Load(); src != nil {
 		if src.Types != nil {
@@ -80,6 +84,14 @@ func (s *Store) RebuildEntityGraph() {
 		}
 		return true
 	})
+	s.Collections.EntityLinks.Range(func(l *registry.EntityLink) bool {
+		links = append(links, entitygraph.Link{
+			Child:   entitygraph.Ref{Type: l.ChildType, ID: l.ChildID},
+			Parent:  entitygraph.Ref{Type: l.ParentType, ID: l.ParentID},
+			Primary: l.Primary,
+		})
+		return true
+	})
 	links = append(links, extra...)
 	typesOnly, err := entitygraph.Build(types, nil)
 	if err != nil {
@@ -91,6 +103,16 @@ func (s *Store) RebuildEntityGraph() {
 		return
 	}
 	s.Views.entityGraph.Put(entityGraphKey, g)
+}
+
+// storedEntityTypes returns the entity types the EntityTypes collection holds, as graph types.
+func (s *Store) storedEntityTypes() []entitygraph.TypeDef {
+	var types []entitygraph.TypeDef
+	s.Collections.EntityTypes.Range(func(t *registry.EntityType) bool {
+		types = append(types, entitygraph.TypeDef{Slug: t.Slug, Attachment: t.Attachment, MemberTypes: t.MemberTypes, Order: t.DisplayOrder})
+		return true
+	})
+	return types
 }
 
 // rebuildEntityGraphOnTeams is the Teams subscriber behind Views.EntityGraph: only a team that was
