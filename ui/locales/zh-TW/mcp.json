@@ -1254,9 +1254,6 @@
 			"assignOwnedDescription": "<strong>{{name}}</strong> 屬於{{kind}}<strong>{{owner}}</strong>。指派後，該{{kind}}的金鑰即可存取此 Virtual MCP。",
 			"assignOwnedConfirm": "指派",
 			"ownerKind": {
-				"team": "團隊",
-				"businessUnit": "業務單位",
-				"customer": "客戶",
 				"user": "使用者"
 			}
 		},

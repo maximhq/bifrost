@@ -1254,9 +1254,6 @@
 			"assignOwnedDescription": "<strong>{{name}}</strong> は{{kind}} <strong>{{owner}}</strong>に属しています。割り当てると、その{{kind}}のキーからこのVirtual MCPにアクセスできるようになります。",
 			"assignOwnedConfirm": "割り当て",
 			"ownerKind": {
-				"team": "チーム",
-				"businessUnit": "事業部",
-				"customer": "顧客",
 				"user": "ユーザー"
 			}
 		},

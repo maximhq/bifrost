@@ -2,6 +2,7 @@
 
 import { ModelProviderName, RequestType } from "./config";
 import type { RelayGrant } from "./relays";
+import type { OwnerRef, OwnerView } from "./entities";
 
 /** Window settings the reset duration cannot express. Only valid on "1Q". */
 export interface BudgetResetConfig {
@@ -48,42 +49,6 @@ export interface RateLimit {
 	request_last_reset: string; // ISO timestamp
 }
 
-export interface Team {
-	id: string;
-	name: string;
-	customer_id?: string;
-	rate_limit_id?: string;
-	// Team-wide: applies to all team budgets and the team rate limit
-	calendar_aligned?: boolean;
-	// The team's own content-logging decision: absent/null inherits, true forces content off, false
-	// forces it on. Outranks the virtual key and provider key.
-	disable_content_logging?: boolean | null;
-	// Number of virtual keys assigned to this team (server-computed via a
-	// correlated subquery; the list endpoints report this instead of embedding
-	// the virtual keys themselves)
-	virtual_key_count?: number;
-	// Populated relationships
-	customer?: Customer;
-	budgets?: Budget[]; // Multi-budget: each with a distinct reset_duration
-	rate_limit?: RateLimit;
-}
-
-export interface Customer {
-	id: string;
-	name: string;
-	rate_limit_id?: string;
-	calendar_aligned?: boolean;
-	// Number of virtual keys owned by this customer (server-computed; the list
-	// endpoint reports this instead of embedding the virtual keys themselves)
-	virtual_key_count?: number;
-	// Number of teams attached to this customer (server-computed on the list endpoint)
-	team_count?: number;
-	// Populated relationships
-	teams?: Team[];
-	budgets?: Budget[];
-	rate_limit?: RateLimit;
-}
-
 export interface DBKey {
 	key_id: string; // UUID identifier for the key
 	name: string; // Name of the key
@@ -112,8 +77,6 @@ export interface VirtualKey {
 	relay_configs?: RelayGrant[];
 	// Virtual MCPs this key is assigned to. Populated by the single-VK GET, not the list.
 	virtual_mcp_ids?: number[];
-	team_id?: string;
-	customer_id?: string;
 	rate_limit_id?: string;
 	is_active: boolean;
 	expires_at?: string | null; // ISO 8601 UTC timestamp; null or absent means never expires
@@ -132,14 +95,10 @@ export interface VirtualKey {
 	metadata?: Record<string, string>;
 	created_at: string;
 	updated_at: string;
-	// The third owner a key can have, alongside a team and a customer. Business units are an
-	// enterprise table this model does not preload, so its name arrives on `business_unit` below.
-	business_unit_id?: string;
-	// Populated relationships
-	team?: Team;
-	customer?: Customer;
-	// Owning business unit, named by the enterprise build; absent in OSS and when unresolved.
-	business_unit?: { id: string; name: string };
+	// The key's one owner: an entity record of any type, or (enterprise) a user. Absent when unowned.
+	owner_type?: string;
+	owner_id?: string;
+	owner?: OwnerView | null;
 	budgets?: Budget[];
 	rate_limit?: RateLimit;
 	// Read-only, server-computed: true when the VK is governed by an access profile.
@@ -256,10 +215,7 @@ export interface CreateVirtualKeyRequest {
 	mcp_configs?: VirtualKeyMCPConfigRequest[];
 	agent_grants?: { agent_name: string }[];
 	relay_configs?: RelayGrant[];
-	team_id?: string;
-	customer_id?: string;
-	// Third owner, mutually exclusive with team_id and customer_id (enterprise).
-	business_unit_id?: string;
+	owner?: OwnerRef;
 	budgets?: CreateBudgetRequest[];
 	rate_limit?: CreateRateLimitRequest;
 	is_active?: boolean;
@@ -278,10 +234,7 @@ export interface UpdateVirtualKeyRequest {
 	mcp_configs?: VirtualKeyMCPConfigRequest[];
 	agent_grants?: { agent_name: string }[];
 	relay_configs?: RelayGrant[];
-	team_id?: string | null;
-	customer_id?: string | null;
-	// Third owner, mutually exclusive with team_id and customer_id (enterprise); null clears it.
-	business_unit_id?: string | null;
+	owner?: OwnerRef | null; // null clears the owner, omit to leave it unchanged
 	budgets?: CreateBudgetRequest[];
 	rate_limit?: UpdateRateLimitRequest;
 	is_active?: boolean;
@@ -303,44 +256,6 @@ export interface BulkRotateVirtualKeysResponse {
 	virtual_keys: VirtualKey[];
 	errors?: Record<string, string>;
 	loaded?: Record<string, boolean>; // per rotated key: false when saved but not loaded into memory
-}
-
-export interface CreateTeamRequest {
-	name: string;
-	customer_id?: string;
-	budgets?: CreateBudgetRequest[]; // Multi-budget: each must have a unique reset_duration
-	rate_limit?: CreateRateLimitRequest;
-	calendar_aligned?: boolean; // Team-wide: applies to all team budgets and the team rate limit
-	disable_content_logging?: boolean; // Omit to inherit; true forces content off, false forces it on
-}
-
-export interface UpdateTeamRequest {
-	name?: string;
-	customer_id?: string;
-	budgets?: CreateBudgetRequest[]; // Replaces all team budgets; empty array clears
-	rate_limit?: UpdateRateLimitRequest;
-	calendar_aligned?: boolean;
-	/** Zero current usage on the reconciled budgets. The reset window is unchanged. */
-	reset_budget_usage?: boolean;
-	disable_content_logging?: boolean | null; // null clears back to inherit, true/false set it, omit to leave unchanged
-}
-
-export interface CreateCustomerRequest {
-	name: string;
-	budgets?: CreateBudgetRequest[];
-	budget?: CreateBudgetRequest; // deprecated: use budgets
-	rate_limit?: CreateRateLimitRequest;
-	calendar_aligned?: boolean;
-}
-
-export interface UpdateCustomerRequest {
-	name?: string;
-	budgets?: CreateBudgetRequest[]; // nil=no change, []=remove all
-	budget?: UpdateBudgetRequest; // deprecated: use budgets
-	rate_limit?: UpdateRateLimitRequest;
-	calendar_aligned?: boolean;
-	/** Zero current usage on the reconciled budgets. The reset window is unchanged. */
-	reset_budget_usage?: boolean;
 }
 
 export interface CreateBudgetRequest {
@@ -395,10 +310,9 @@ export interface GetVirtualKeysParams {
 	limit?: number;
 	offset?: number;
 	search?: string;
-	customer_id?: string;
-	team_id?: string;
-	/** Enterprise-only owner kind; a key names at most one owner, so this ORs with the other two. */
-	business_unit_id?: string;
+	/** Filters to keys owned by one record; both are set together. */
+	owner_type?: string;
+	owner_id?: string;
 	/** Enterprise-only: filters to virtual keys assigned to this user. */
 	user_id?: string;
 	exclude_access_profile_managed_virtual?: boolean;
@@ -414,39 +328,6 @@ export interface GetVirtualKeysParams {
 // Response types
 export interface GetVirtualKeysResponse {
 	virtual_keys: VirtualKey[];
-	count: number;
-	total_count: number;
-	limit: number;
-	offset: number;
-}
-
-export interface GetTeamsParams {
-	limit?: number;
-	offset?: number;
-	search?: string;
-	customer_id?: string;
-	sort_by?: string;
-	order?: "asc" | "desc";
-}
-
-export interface GetTeamsResponse {
-	teams: Team[];
-	count: number;
-	total_count: number;
-	limit: number;
-	offset: number;
-}
-
-export interface GetCustomersParams {
-	limit?: number;
-	offset?: number;
-	search?: string;
-	sort_by?: string;
-	order?: "asc" | "desc";
-}
-
-export interface GetCustomersResponse {
-	customers: Customer[];
 	count: number;
 	total_count: number;
 	limit: number;
