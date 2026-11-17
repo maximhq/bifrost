@@ -136,10 +136,28 @@ type TableEntity struct {
 
 	CreatedAt time.Time `gorm:"not null;index:idx_entity_type_created,priority:2" json:"created_at"`
 	UpdatedAt time.Time `gorm:"not null" json:"updated_at"`
+
+	// Loaded alongside the record, never stored on its row: the budgets and rate limit the record
+	// holds (named by their owner pair), and counts for list views.
+	Budgets         []TableBudget   `gorm:"-" json:"budgets,omitempty"`
+	RateLimit       *TableRateLimit `gorm:"-" json:"rate_limit,omitempty"`
+	VirtualKeyCount int64           `gorm:"-" json:"virtual_key_count"`
+	MemberCount     int64           `gorm:"-" json:"member_count"`
 }
 
 // TableName sets the table name.
 func (TableEntity) TableName() string { return "governance_entities" }
+
+// RateLimitID returns the id of the record's rate limit, or nil when it holds none.
+func (e *TableEntity) RateLimitID() *string {
+	if e == nil || e.RateLimit == nil {
+		return nil
+	}
+	return &e.RateLimit.ID
+}
+
+// Ref names the record as an owner pair names it.
+func (e *TableEntity) Ref() (string, string) { return e.EntityType, e.ID }
 
 // BeforeSave trims the source id and serializes the JSON fields, as teams do.
 func (e *TableEntity) BeforeSave(tx *gorm.DB) error {

@@ -82,13 +82,14 @@ func TestWarpDescribeVirtualKeyPassesCallerContextToStore(t *testing.T) {
 // for that: a row deliberately carrying secret-shaped data in every field
 // describeVirtualKey does not touch, asserting none of it survives.
 func TestWarpDescribeVirtualKeyNeverLeaksSecretFields(t *testing.T) {
-	teamID := "team-1"
+	teamType, teamID := "team", "team-1"
 	expires := time.Now().Add(24 * time.Hour)
 	vk := &tables.TableVirtualKey{
 		ID:                "vk-1",
 		Name:              "prod",
 		Description:       "production traffic",
-		TeamID:            &teamID,
+		OwnerType:         &teamType,
+		OwnerID:           &teamID,
 		ExpiresAt:         &expires,
 		Value:             schemas.SecretVar{Val: "sk-super-secret-value"},
 		PreviousValueHash: "leftover-hash",
@@ -116,7 +117,8 @@ func TestWarpDescribeVirtualKeyNeverLeaksSecretFields(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "vk-1", out["id"])
 	require.Equal(t, "prod", out["name"])
-	require.Equal(t, "team-1", out["team_id"])
+	require.Equal(t, "team", out["owner_type"])
+	require.Equal(t, "team-1", out["owner_id"])
 
 	budgets, ok := out["budgets"].([]map[string]any)
 	require.True(t, ok)
@@ -179,8 +181,8 @@ func int64Ptr(v int64) *int64 { return &v }
 // present now, empty or null, and the result says in words that nothing caps
 // the key itself and what may still apply.
 func TestWarpDescribeVirtualKeySaysWhenNothingCapsTheKey(t *testing.T) {
-	bu := "bu-1"
-	vk := &tables.TableVirtualKey{ID: "vk-bare", Name: "bare", BusinessUnitID: &bu}
+	buType, bu := "business_unit", "bu-1"
+	vk := &tables.TableVirtualKey{ID: "vk-bare", Name: "bare", OwnerType: &buType, OwnerID: &bu}
 	deps := &ToolDeps{governance: &fakeGovernanceReader{byID: map[string]*tables.TableVirtualKey{"vk-bare": vk}}}
 
 	out := directMap(t, mustRunTool(t, "describe_virtual_key", deps, map[string]any{"virtual_key_id": "vk-bare"}))
@@ -190,7 +192,8 @@ func TestWarpDescribeVirtualKeySaysWhenNothingCapsTheKey(t *testing.T) {
 	rateLimit, present := out["rate_limit"]
 	require.True(t, present, "rate_limit must be present even when null")
 	require.Nil(t, rateLimit)
-	require.Equal(t, "bu-1", out["business_unit_id"])
+	require.Equal(t, "business_unit", out["owner_type"])
+	require.Equal(t, "bu-1", out["owner_id"])
 	require.Contains(t, out["guidance"], "No budget or rate limit is configured on this key itself")
 	require.Contains(t, out["guidance"], "team, customer or business unit")
 	require.NotContains(t, out, "access_profile_managed")

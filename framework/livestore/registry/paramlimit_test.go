@@ -72,25 +72,34 @@ func TestMCPClientsByIDReadsMoreIDsThanTheParameterLimit(t *testing.T) {
 	require.Equal(t, []string{"a", "z"}, ids, "the client listed after the missing IDs is read too")
 }
 
-// TestTeamsByIDReadsMoreTeamsThanTheParameterLimit checks that a refresh of more teams than one
-// statement may bind reads every one, with the budgets each holds: the read of the teams and the
-// read of their budgets each bind the whole ID list.
-func TestTeamsByIDReadsMoreTeamsThanTheParameterLimit(t *testing.T) {
+// withMissingEntityKeys returns keys followed by enough record keys of entityType with no row to
+// pass SQLite's parameter limit.
+func withMissingEntityKeys(entityType string, keys ...string) []string {
+	out := make([]string, 0, len(keys)+pastSQLiteParamLimit)
+	out = append(out, keys...)
+	for i := range pastSQLiteParamLimit {
+		out = append(out, EntityKey(entityType, fmt.Sprintf("missing-%05d", i)))
+	}
+	return out
+}
+
+// TestEntitiesByKeyReadsMoreRecordsThanTheParameterLimit checks that a refresh of more entity
+// records than one statement may bind reads every one, with the budgets each holds: the read of the
+// records and the read of their budgets each bind the whole ID list.
+func TestEntitiesByKeyReadsMoreRecordsThanTheParameterLimit(t *testing.T) {
 	ctx := context.Background()
 	db := newProviderDB(t, nil).DB()
-	teams := make([]tables.TableTeam, 0, pastSQLiteParamLimit)
-	ids := make([]string, 0, pastSQLiteParamLimit)
+	teams := make([]tables.TableEntity, 0, pastSQLiteParamLimit)
+	keys := make([]string, 0, pastSQLiteParamLimit)
 	for i := range pastSQLiteParamLimit {
 		id := fmt.Sprintf("team-%05d", i)
-		teams = append(teams, tables.TableTeam{ID: id, Name: id})
-		ids = append(ids, id)
+		teams = append(teams, tables.TableEntity{EntityType: tables.EntityTypeTeam, ID: id, Name: id})
+		keys = append(keys, EntityKey(tables.EntityTypeTeam, id))
 	}
 	require.NoError(t, db.Omit(clause.Associations).CreateInBatches(teams, 1000).Error)
-	held := budgetRow("tb-1", 1)
-	held.TeamID = ptr("team-00007")
-	insert(t, db, held)
+	insert(t, db, ownBudget(budgetRow("tb-1", 1), tables.EntityTypeTeam, "team-00007"))
 
-	rows, err := TeamsByID(ctx, db, ids)
+	rows, err := EntitiesByKey(ctx, db, keys)
 	require.NoError(t, err)
 	require.Len(t, rows, pastSQLiteParamLimit)
 	for _, r := range rows {
@@ -157,8 +166,6 @@ func TestLimitReadsReadMoreIDsThanTheParameterLimit(t *testing.T) {
 	}{
 		{"by ID", lr.BudgetsByID, "b-key", []string{"b-key"}},
 		{"by keys", lr.BudgetsByKeys, "vk-a", []string{"b-key", "b-pc"}},
-		{"by teams", lr.BudgetsByTeams, "team-a", []string{"b-team"}},
-		{"by customers", lr.BudgetsByCustomers, "cust-a", []string{"b-cust"}},
 		{"by model configs", lr.BudgetsByModelConfigs, "mc-a", []string{"b-mc"}},
 		{"by providers", lr.BudgetsByProviders, "openai", []string{"b-prov"}},
 	}
@@ -167,6 +174,9 @@ func TestLimitReadsReadMoreIDsThanTheParameterLimit(t *testing.T) {
 		require.NoError(t, err, "budgets %s", c.name)
 		require.ElementsMatch(t, c.want, budgetIDsOf(rows), "budgets %s", c.name)
 	}
+	rows, err := lr.BudgetsByEntities(ctx, db, withMissingEntityKeys(tables.EntityTypeTeam, EntityKey(tables.EntityTypeTeam, "team-a")))
+	require.NoError(t, err, "budgets by entities")
+	require.Equal(t, []string{"b-team"}, budgetIDsOf(rows), "budgets by entities")
 	rateLimitReads := []struct {
 		name string
 		read func(context.Context, *gorm.DB, []string) ([]*RateLimit, error)
@@ -175,8 +185,6 @@ func TestLimitReadsReadMoreIDsThanTheParameterLimit(t *testing.T) {
 	}{
 		{"by ID", lr.RateLimitsByID, "rl-key", []string{"rl-key"}},
 		{"by keys", lr.RateLimitsByKeys, "vk-a", []string{"rl-key", "rl-pc"}},
-		{"by teams", lr.RateLimitsByTeams, "team-a", []string{"rl-team"}},
-		{"by customers", lr.RateLimitsByCustomers, "cust-a", []string{"rl-cust"}},
 		{"by model configs", lr.RateLimitsByModelConfigs, "mc-a", []string{"rl-mc"}},
 		{"by providers", lr.RateLimitsByProviders, "openai", []string{"rl-prov"}},
 	}
@@ -185,6 +193,9 @@ func TestLimitReadsReadMoreIDsThanTheParameterLimit(t *testing.T) {
 		require.NoError(t, err, "rate limits %s", c.name)
 		require.ElementsMatch(t, c.want, rateLimitIDsOf(rows), "rate limits %s", c.name)
 	}
+	rateRows, err := lr.RateLimitsByEntities(ctx, db, withMissingEntityKeys(tables.EntityTypeCustomer, EntityKey(tables.EntityTypeCustomer, "cust-a")))
+	require.NoError(t, err, "rate limits by entities")
+	require.Equal(t, []string{"rl-cust"}, rateLimitIDsOf(rateRows), "rate limits by entities")
 }
 
 // TestRoutingRulesByIDReadsMoreIDsThanTheParameterLimit checks that a refresh of more routing rule

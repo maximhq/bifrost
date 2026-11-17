@@ -2005,23 +2005,16 @@ type rankingNameStore struct {
 	teams, customers map[string]string
 }
 
-// GetRedactedTeams returns the known teams among ids.
-func (s rankingNameStore) GetRedactedTeams(ctx context.Context, ids []string) ([]tables.TableTeam, error) {
-	var out []tables.TableTeam
-	for _, id := range ids {
-		if name, ok := s.teams[id]; ok {
-			out = append(out, tables.TableTeam{ID: id, Name: name})
-		}
+// GetEntityNames returns the known team or customer records among ids.
+func (s rankingNameStore) GetEntityNames(ctx context.Context, entityType string, ids []string) ([]tables.TableEntity, error) {
+	known := s.teams
+	if entityType == tables.EntityTypeCustomer {
+		known = s.customers
 	}
-	return out, nil
-}
-
-// GetRedactedCustomers returns the known customers among ids.
-func (s rankingNameStore) GetRedactedCustomers(ctx context.Context, ids []string) ([]tables.TableCustomer, error) {
-	var out []tables.TableCustomer
+	var out []tables.TableEntity
 	for _, id := range ids {
-		if name, ok := s.customers[id]; ok {
-			out = append(out, tables.TableCustomer{ID: id, Name: name})
+		if name, ok := known[id]; ok {
+			out = append(out, tables.TableEntity{EntityType: entityType, ID: id, Name: name})
 		}
 	}
 	return out, nil

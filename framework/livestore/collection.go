@@ -174,8 +174,14 @@ func MultiIndex[T any](name string, keys func(*T) []string) Option[T] {
 // (SetNull). ChildOf does not order kinds; dependsOn does. It indexes the children by parent
 // under ParentIndex(parent).
 func ChildOf[T any](parent Kind, parentID func(*T) string, byParent func(ctx context.Context, db *gorm.DB, parentIDs []string) ([]*T, error), onDelete OnDelete) Option[T] {
+	return ChildOfAs(ParentIndex(parent), parent, parentID, byParent, onDelete)
+}
+
+// ChildOfAs is ChildOf under an index named name, for a kind that names records of one parent kind
+// twice, as a link between two records names both: each link needs an index of its own, and
+// List(name, id) finds the children through this one.
+func ChildOfAs[T any](name string, parent Kind, parentID func(*T) string, byParent func(ctx context.Context, db *gorm.DB, parentIDs []string) ([]*T, error), onDelete OnDelete) Option[T] {
 	return optionFunc[T](func(c *Collection[T]) error {
-		name := ParentIndex(parent)
 		if err := c.addIndex(&keyIndex[T]{name: name, keys: singleKey(parentID)}); err != nil {
 			return err
 		}

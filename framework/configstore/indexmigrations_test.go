@@ -137,13 +137,15 @@ func TestMigrationAddBudgetBusinessUnitIDIndex(t *testing.T) {
 	}
 }
 
-// TestBudgetTagsBuildBusinessUnitIDIndex pins that a fresh install, which creates the table from
-// struct tags, gets the same index the upgrade migration adds, under the same name.
-func TestBudgetTagsBuildBusinessUnitIDIndex(t *testing.T) {
+// TestBudgetTagsBuildOwnerIndex pins that a fresh install, which creates the table from struct
+// tags, indexes the owner pair a record's budgets are found by, and no longer has the retired
+// business_unit_id column.
+func TestBudgetTagsBuildOwnerIndex(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "fresh.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	require.NoError(t, db.Migrator().CreateTable(&tables.TableBudget{}))
-	require.True(t, db.Migrator().HasIndex(&tables.TableBudget{}, "idx_governance_budgets_business_unit_id"))
+	require.True(t, db.Migrator().HasIndex(&tables.TableBudget{}, "idx_budgets_owner"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableBudget{}, "business_unit_id"))
 }
 
 // TestIndexHelpersNeverDropAnotherTablesIndex pins that the concurrent index

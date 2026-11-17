@@ -29,7 +29,9 @@ type coreTeam struct {
 	CalendarAligned         bool
 	DisableContentLogging   *bool
 	ConfigHash              string
-	CreatedAt, UpdatedAt    time.Time
+	// CreatedByUserID is present only where a build added the column; it reads nil otherwise.
+	CreatedByUserID      *string
+	CreatedAt, UpdatedAt time.Time
 }
 
 type coreCustomer struct {
@@ -37,6 +39,7 @@ type coreCustomer struct {
 	RateLimitID          *string
 	CalendarAligned      bool
 	ConfigHash           string
+	CreatedByUserID      *string
 	CreatedAt, UpdatedAt time.Time
 }
 
@@ -85,7 +88,7 @@ func (c Core) Plan(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 		}
 		plan.Entities = append(plan.Entities, tables.TableEntity{
 			EntityType: tables.EntityTypeCustomer, ID: cu.ID, Name: cu.Name,
-			CalendarAligned: cu.CalendarAligned, ConfigHash: cu.ConfigHash, CreatedAt: cu.CreatedAt, UpdatedAt: cu.UpdatedAt,
+			CalendarAligned: cu.CalendarAligned, ConfigHash: cu.ConfigHash, CreatedByUserID: cu.CreatedByUserID, CreatedAt: cu.CreatedAt, UpdatedAt: cu.UpdatedAt,
 		})
 	}
 	rateLimits := ClaimsFor(plan, "governance_rate_limits")
@@ -99,7 +102,7 @@ func (c Core) Plan(ctx context.Context, tx *gorm.DB, plan *Plan) error {
 		plan.Entities = append(plan.Entities, tables.TableEntity{
 			EntityType: tables.EntityTypeTeam, ID: t.ID, Name: t.Name, SourceID: t.SourceID,
 			Profile: t.Profile, Config: t.Config, Claims: t.Claims, DisableContentLogging: t.DisableContentLogging,
-			CalendarAligned: t.CalendarAligned, ConfigHash: t.ConfigHash, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
+			CalendarAligned: t.CalendarAligned, ConfigHash: t.ConfigHash, CreatedByUserID: t.CreatedByUserID, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 		})
 		if t.CustomerID != nil && *t.CustomerID != "" {
 			if !customerIDs[*t.CustomerID] {

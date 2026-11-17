@@ -14,6 +14,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/entitygraph"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
@@ -219,18 +220,15 @@ func TestGovernanceStore_CheckBudget_HierarchyValidation(t *testing.T) {
 	// Build hierarchy
 	team := buildTeam("team1", "Team 1", teamBudget)
 	customer := buildCustomer("customer1", "Customer 1", customerBudget)
-	team.CustomerID = &customer.ID
-	team.Customer = customer
 
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", vkBudget)
-	vk.TeamID = &team.ID
-	vk.Team = team
+	ownedBy(vk, team)
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*vkBudget, *teamBudget, *customerBudget},
-		Teams:       []configstoreTables.TableTeam{*team},
-		Customers:   []configstoreTables.TableCustomer{*customer},
+		Entities:    []configstoreTables.TableEntity{*team, *customer},
+		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 	}, nil, nil)
 	require.NoError(t, err)
 
@@ -664,9 +662,9 @@ func TestGovernanceStore_NestedLimitsLoadWithoutConfigStore(t *testing.T) {
 	customerRateLimit := buildRateLimit("customer-nested-rate-limit", 100, 100)
 	store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Customers: []configstoreTables.TableCustomer{{
-			ID: "customer-nested", Name: "nested customer", CalendarAligned: true,
-			RateLimitID: &customerRateLimit.ID, RateLimit: customerRateLimit,
+		Entities: []configstoreTables.TableEntity{{
+			EntityType: schemas.EntityTypeCustomer, ID: "customer-nested", Name: "nested customer", CalendarAligned: true,
+			RateLimit: customerRateLimit,
 		}},
 		Providers: []configstoreTables.TableProvider{{
 			Name: "openai", BudgetID: &providerBudget.ID, Budget: providerBudget,
@@ -695,7 +693,8 @@ func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
 	teamID := "team-calendar-aligned"
 	weeklyBudget := configstoreTables.TableBudget{
 		ID:            "team-weekly-calendar-aligned",
-		TeamID:        &teamID,
+		OwnerType:     new(schemas.EntityTypeTeam),
+		OwnerID:       &teamID,
 		MaxLimit:      100,
 		CurrentUsage:  42,
 		ResetDuration: "1w",
@@ -704,7 +703,8 @@ func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
 	}
 	dailyBudget := configstoreTables.TableBudget{
 		ID:                "team-daily-calendar-aligned",
-		TeamID:            &teamID,
+		OwnerType:         new(schemas.EntityTypeTeam),
+		OwnerID:           &teamID,
 		MaxLimit:          25,
 		ResetDuration:     "1d",
 		LastReset:         configstoreTables.GetCalendarPeriodStart("1d", now, configstoreTables.QuarterStartNotApplicable),
@@ -721,17 +721,18 @@ func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
 	staleDailyBudget := dailyBudget
 	staleDailyBudget.CurrentUsage = 1
 	staleDailyBudget.LastReset = staleDailyReset
-	team := configstoreTables.TableTeam{
+	// The listed copies replace the stale nested ones.
+	team := configstoreTables.TableEntity{
+		EntityType:      schemas.EntityTypeTeam,
 		ID:              teamID,
 		Name:            "Calendar aligned team",
 		CalendarAligned: true,
-		Budgets:         []configstoreTables.TableBudget{staleDailyBudget},
-		RateLimitID:     &rateLimit.ID,
+		Budgets:         []configstoreTables.TableBudget{staleDailyBudget, weeklyBudget},
 		RateLimit:       &staleRateLimit,
 	}
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
-		Teams:      []configstoreTables.TableTeam{team},
+		Entities:   []configstoreTables.TableEntity{team},
 		Budgets:    []configstoreTables.TableBudget{dailyBudget, weeklyBudget},
 		RateLimits: []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil, nil)
@@ -754,7 +755,7 @@ func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
 	assert.Empty(t, store.ResetExpiredBudgetsInMemory(context.Background(), true, weeklyBudget.ID),
 		"cold-loaded calendar budget must not reset on its creation-time rolling window")
 
-	collectedBudgets := store.CollectTeamBudgets(context.Background(), teamID)
+	collectedBudgets := store.CollectEntityBudgets(context.Background(), entitygraph.Ref{Type: schemas.EntityTypeTeam, ID: teamID})
 	require.Len(t, collectedBudgets, 2)
 	collectedIDs := []string{collectedBudgets[0].ID, collectedBudgets[1].ID}
 	assert.ElementsMatch(t, []string{dailyBudget.ID, weeklyBudget.ID}, collectedIDs)
@@ -1409,9 +1410,10 @@ func TestGovernanceStoreResetPersistsOverrideLifecycle(t *testing.T) {
 
 	// The live store loads only the budgets something holds, so a team holds this one.
 	teamID := "persisted-override-team"
-	require.NoError(t, configStore.CreateTeam(ctx, &configstoreTables.TableTeam{ID: teamID, Name: "Persisted override team"}))
+	require.NoError(t, configStore.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: schemas.EntityTypeTeam, ID: teamID, Name: "Persisted override team"}))
 	budget := buildBudgetWithUsage("persisted-override", 100, 75, "1d")
-	budget.TeamID = &teamID
+	teamType := schemas.EntityTypeTeam
+	budget.OwnerType, budget.OwnerID = &teamType, &teamID
 	require.NoError(t, budget.SetOverride(25, configstoreTables.BudgetOverrideModeCycles, 2))
 	require.NoError(t, configStore.CreateBudget(ctx, budget))
 
@@ -1692,8 +1694,8 @@ func TestGetTeamNameAndGetCustomerName(t *testing.T) {
 	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
 	store := h.mustGovernanceStore(logger, nil)
 
-	h.putTeam(buildTeam("team-1", "Platform", nil))
-	h.putCustomer(buildCustomer("cust-1", "ACME", nil))
+	h.putEntity(buildTeam("team-1", "Platform", nil))
+	h.putEntity(buildCustomer("cust-1", "ACME", nil))
 
 	assert.Equal(t, "Platform", store.GetTeamName(context.Background(), "team-1"))
 	assert.Equal(t, "ACME", store.GetCustomerName(context.Background(), "cust-1"))
@@ -1730,22 +1732,21 @@ func TestGovernanceStore_Customer_CalendarAligned_CreateInMemory(t *testing.T) {
 	customer := buildCustomer("cust-1", "ACME", budget)
 	customer.CalendarAligned = true
 	customer.RateLimit = rl
-	customer.RateLimitID = &rlID
 
-	h.putCustomer(customer)
+	h.putEntity(customer)
 
 	storedBudget := store.LoadBudget(context.Background(), budgetID)
-	require.NotNil(t, storedBudget, "budget should be in memory after create")
+	require.NotNil(t, storedBudget, "budget should be live after create")
 	assert.True(t, storedBudget.IsCalendarAligned, "budget.IsCalendarAligned should be true when customer.CalendarAligned=true")
 
 	storedRL := store.LoadRateLimit(context.Background(), rlID)
-	require.NotNil(t, storedRL, "rate limit should be in memory after create")
+	require.NotNil(t, storedRL, "rate limit should be live after create")
 	assert.True(t, storedRL.IsCalendarAligned, "rate_limit.IsCalendarAligned should be true when customer.CalendarAligned=true")
 }
 
-// TestGovernanceStore_Customer_CalendarAligned_CreateInMemory_False verifies that
+// TestGovernanceStore_Customer_CalendarAligned_Create_False verifies that
 // IsCalendarAligned is false when the customer does not have calendar alignment enabled.
-func TestGovernanceStore_Customer_CalendarAligned_CreateInMemory_False(t *testing.T) {
+func TestGovernanceStore_Customer_CalendarAligned_Create_False(t *testing.T) {
 	logger := NewMockLogger()
 	h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
 	store := h.mustGovernanceStore(logger, nil)
@@ -1760,7 +1761,7 @@ func TestGovernanceStore_Customer_CalendarAligned_CreateInMemory_False(t *testin
 	customer := buildCustomer("cust-2", "Globex", budget)
 	customer.CalendarAligned = false
 
-	h.putCustomer(customer)
+	h.putEntity(customer)
 
 	storedBudget := store.LoadBudget(context.Background(), budgetID)
 	require.NotNil(t, storedBudget)
@@ -1791,11 +1792,10 @@ func TestGovernanceStore_Customer_CalendarAligned_UpdateInMemory(t *testing.T) {
 	customer := buildCustomer("cust-3", "Initech", budget)
 	customer.CalendarAligned = false
 	customer.RateLimit = rl
-	customer.RateLimitID = &rlID
 
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Customers: []configstoreTables.TableCustomer{*customer},
-		Budgets:   []configstoreTables.TableBudget{*budget},
+		Entities: []configstoreTables.TableEntity{*customer},
+		Budgets:  []configstoreTables.TableBudget{*budget},
 	}, nil)
 	store := h.mustGovernanceStore(logger, nil)
 
@@ -1804,9 +1804,9 @@ func TestGovernanceStore_Customer_CalendarAligned_UpdateInMemory(t *testing.T) {
 	require.NotNil(t, rawBudget)
 	assert.False(t, rawBudget.IsCalendarAligned)
 
-	// Toggle calendar_aligned to true and update in memory
+	// Toggle calendar_aligned to true and write the customer again
 	customer.CalendarAligned = true
-	h.putCustomer(customer)
+	h.putEntity(customer)
 
 	rawBudget = store.LoadBudget(context.Background(), budgetID)
 	require.NotNil(t, rawBudget)
@@ -1900,20 +1900,17 @@ func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 
 	customer := buildCustomer("customer1", "Customer 1", customerBudget)
 	team := buildTeam("team1", "Team 1", teamBudget)
-	team.CustomerID = &customer.ID
-	team.Customer = customer
 
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-collect", "Collecting VK", vkBudget)
-	vk.TeamID = &team.ID
-	vk.Team = team
+	ownedBy(vk, team)
 	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{
 		buildProviderConfig("openai", []string{"*"}),
 	}
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
-		Teams:        []configstoreTables.TableTeam{*team},
-		Customers:    []configstoreTables.TableCustomer{*customer},
+		Entities:     []configstoreTables.TableEntity{*team, *customer},
+		EntityLinks:  []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 		Providers:    []configstoreTables.TableProvider{*buildProviderWithGovernance("openai", providerBudget, nil)},
 		ModelConfigs: []configstoreTables.TableModelConfig{*buildModelConfig("mc1", "gpt-4o", nil, modelBudget, nil)},
 		Budgets: []configstoreTables.TableBudget{
@@ -1985,8 +1982,7 @@ func TestResolveLimits(t *testing.T) {
 
 	team := buildTeam("team1", "Team 1", teamBudget)
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-resolve", "Resolving VK", keyBudget)
-	vk.TeamID = &team.ID
-	vk.Team = team
+	ownedBy(vk, team)
 	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{
 		buildProviderConfigWithBudgets("openai", []string{"*"}, []configstoreTables.TableBudget{*openaiBudget}),
 		buildProviderConfigWithBudgets("bedrock", []string{"*"}, []configstoreTables.TableBudget{*bedrockBudget}),
@@ -1994,7 +1990,7 @@ func TestResolveLimits(t *testing.T) {
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
-		Teams:        []configstoreTables.TableTeam{*team},
+		Entities:     []configstoreTables.TableEntity{*team},
 		Providers:    []configstoreTables.TableProvider{*buildProviderWithGovernance("openai", providerBudget, nil)},
 		ModelConfigs: []configstoreTables.TableModelConfig{*buildModelConfig("mc1", "gpt-4o", nil, modelBudget, nil)},
 		Budgets: []configstoreTables.TableBudget{
@@ -2171,9 +2167,8 @@ func TestGetBudgetAndRateLimitStatusReachesEverySource(t *testing.T) {
 			build: func(vk *configstoreTables.TableVirtualKey, cfg *configstore.GovernanceConfig) {
 				budget := fortyPercent("b-team")
 				team := buildTeam("team1", "Team 1", budget)
-				vk.TeamID = &team.ID
-				vk.Team = team
-				cfg.Teams = []configstoreTables.TableTeam{*team}
+				ownedBy(vk, team)
+				cfg.Entities = []configstoreTables.TableEntity{*team}
 				cfg.Budgets = append(cfg.Budgets, *budget)
 			},
 		},
@@ -2183,12 +2178,9 @@ func TestGetBudgetAndRateLimitStatusReachesEverySource(t *testing.T) {
 				budget := fortyPercent("b-customer")
 				customer := buildCustomer("cust1", "Customer 1", budget)
 				team := buildTeam("team1", "Team 1", nil)
-				team.CustomerID = &customer.ID
-				team.Customer = customer
-				vk.TeamID = &team.ID
-				vk.Team = team
-				cfg.Teams = []configstoreTables.TableTeam{*team}
-				cfg.Customers = []configstoreTables.TableCustomer{*customer}
+				ownedBy(vk, team)
+				cfg.Entities = []configstoreTables.TableEntity{*team, *customer}
+				cfg.EntityLinks = []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)}
 				cfg.Budgets = append(cfg.Budgets, *budget)
 			},
 		},
@@ -2955,9 +2947,9 @@ func BenchmarkStampVirtualKeyMetadata(b *testing.B) {
 	}
 }
 
-// TestGovernanceStore_TeamUpdateMovesKeysToNewCustomer checks a team's keys charge and log its new
-// customer as soon as the team changes, and none once it is cleared.
-func TestGovernanceStore_TeamUpdateMovesKeysToNewCustomer(t *testing.T) {
+// TestGovernanceStore_TeamCustomerChange_MovesKeysToNewCustomer checks a team's keys charge and log
+// its new customer as soon as the team's customer changes, and none once it is cleared.
+func TestGovernanceStore_TeamCustomerChange_MovesKeysToNewCustomer(t *testing.T) {
 	ctx := context.Background()
 	budgetA := buildBudgetWithUsage("budget-a", 1000.0, 0.0, "1d")
 	budgetB := buildBudgetWithUsage("budget-b", 1000.0, 0.0, "1d")
@@ -2965,18 +2957,15 @@ func TestGovernanceStore_TeamUpdateMovesKeysToNewCustomer(t *testing.T) {
 	customerB := buildCustomer("customer-b", "Customer B", budgetB)
 
 	team := buildTeam("team", "Team", nil)
-	team.CustomerID = &customerA.ID
-	team.Customer = customerA
 	vk := buildVirtualKey("vk", "sk-bf-team", "Team key", true)
 	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{buildProviderConfig("openai", []string{"*"})}
-	vk.TeamID = &team.ID
-	vk.Team = team
+	ownedBy(vk, team)
 
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budgetA, *budgetB},
-		Teams:       []configstoreTables.TableTeam{*team},
-		Customers:   []configstoreTables.TableCustomer{*customerA, *customerB},
+		Entities:    []configstoreTables.TableEntity{*team, *customerA, *customerB},
+		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customerA.ID)},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
@@ -3006,36 +2995,28 @@ func TestGovernanceStore_TeamUpdateMovesKeysToNewCustomer(t *testing.T) {
 	require.Equal(t, []string{"budget-a"}, charged)
 	require.Equal(t, "customer-a", stamped)
 
-	moved := *team
-	moved.CustomerID = &customerB.ID
-	moved.Customer = customerB
-	h.putTeam(&moved)
+	h.putTeam(&configstore.TeamConfig{ID: team.ID, Name: team.Name, CustomerID: &customerB.ID})
 	charged, stamped = chargedAndStamped()
 	require.Equal(t, []string{"budget-b"}, charged, "the new customer is charged, the old one is not")
 	require.Equal(t, "customer-b", stamped)
 
-	cleared := *team
-	cleared.CustomerID = nil
-	cleared.Customer = nil
-	h.putTeam(&cleared)
+	h.putTeam(&configstore.TeamConfig{ID: team.ID, Name: team.Name})
 	charged, stamped = chargedAndStamped()
 	require.Empty(t, charged, "a team with no customer charges none")
 	require.Empty(t, stamped)
 }
 
-// TestGovernanceStore_TeamChangesReachGracePeriodAlias checks a team update and delete reach a
-// key's rotated-out value as well as its current one.
+// TestGovernanceStore_TeamChangesReachGracePeriodAlias checks a team update reaches a key's
+// rotated-out value as well as its current one.
 func TestGovernanceStore_TeamChangesReachGracePeriodAlias(t *testing.T) {
 	ctx := context.Background()
-	customer := buildCustomer("customer-b", "Customer B", nil)
+	customer := buildCustomer("customer-b", "Customer B", buildBudget("budget-b", 1000, "1d"))
 	team := buildTeam("team", "Team", nil)
 	vk := buildVirtualKey("vk1", "sk-bf-old", "Test VK", true)
-	vk.TeamID = &team.ID
-	vk.Team = team
+	ownedBy(vk, team)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Teams:       []configstoreTables.TableTeam{*team},
-		Customers:   []configstoreTables.TableCustomer{*customer},
+		Entities:    []configstoreTables.TableEntity{*team, *customer},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
@@ -3046,24 +3027,14 @@ func TestGovernanceStore_TeamChangesReachGracePeriodAlias(t *testing.T) {
 	rotated.PreviousValueExpiresAt = &exp
 	h.putVirtualKey(&rotated)
 
-	moved := *team
-	moved.CustomerID = &customer.ID
-	moved.Customer = customer
-	h.putTeam(&moved)
+	h.putEntityLink(teamInCustomer(team.ID, customer.ID))
 	for _, value := range []string{"sk-bf-new", "sk-bf-old"} {
 		key, ok := store.GetVirtualKey(ctx, value)
 		require.True(t, ok, value)
-		org := keyOrganizationOf(store.live, key)
-		require.NotNil(t, org.team, value)
-		assert.Equal(t, "customer-b", org.team.CustomerID, value)
-	}
-
-	h.deleteTeam("team")
-	for _, value := range []string{"sk-bf-new", "sk-bf-old"} {
-		key, ok := store.GetVirtualKey(ctx, value)
-		require.True(t, ok, value)
-		assert.Nil(t, keyOrganizationOf(store.live, key).team, value)
-		assert.Empty(t, key.TeamID, value)
+		assert.Equal(t, "team", key.OwnerID, value)
+		reqCtx := emptyCtx()
+		budgets, _ := store.HolderLimits(reqCtx, store.permitForVirtualKey(reqCtx, key))
+		assert.Contains(t, limitIDsOf(budgets), "budget-b", "%s charges the team's new customer", value)
 	}
 }
 
@@ -3073,35 +3044,31 @@ func TestGovernanceStore_DeleteBeatsConcurrentTeamRefresh(t *testing.T) {
 	ctx := context.Background()
 	team := buildTeam("team", "Team", nil)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Teams: []configstoreTables.TableTeam{*team},
+		Entities: []configstoreTables.TableEntity{*team},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
 	for i := 0; i < 200; i++ {
 		vk := buildVirtualKey("vk1", "sk-bf-key", "Test VK", true)
-		vk.TeamID = &team.ID
-		vk.Team = team
+		ownedBy(vk, team)
 		h.putVirtualKey(vk)
 
 		var wg sync.WaitGroup
-		var teamErr, deleteErr error
+		var refreshErr, deleteErr error
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			renamed := *team
-			if teamErr = h.writeTeam(&renamed, nil, nil); teamErr == nil {
-				teamErr = h.live.Refresh(h.ctx, []livestore.Ref{{Kind: livestore.KindTeam, ID: team.ID}})
-			}
+			refreshErr = h.live.Refresh(ctx, []livestore.Ref{entityRef(schemas.EntityTypeTeam, team.ID, false)})
 		}()
 		go func() {
 			defer wg.Done()
-			if deleteErr = h.configStore.DeleteVirtualKey(h.ctx, "vk1"); deleteErr == nil {
-				deleteErr = h.live.Refresh(h.ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk1", Remove: true}})
+			if deleteErr = h.configStore.DeleteVirtualKey(ctx, "vk1"); deleteErr == nil {
+				deleteErr = h.live.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk1", Remove: true}})
 			}
 		}()
 		wg.Wait()
-		require.NoError(t, teamErr, "iteration %d: team refresh", i)
-		require.NoError(t, deleteErr, "iteration %d: key delete", i)
+		require.NoError(t, refreshErr)
+		require.NoError(t, deleteErr)
 
 		_, found := store.GetVirtualKey(ctx, "sk-bf-key")
 		require.False(t, found, "iteration %d: deleted key still authenticates", i)
@@ -3110,68 +3077,55 @@ func TestGovernanceStore_DeleteBeatsConcurrentTeamRefresh(t *testing.T) {
 	}
 }
 
-// TestGovernanceStore_ConcurrentTeamAndKeyWritesStayConsistent races team updates, key edits and key
-// rotations, then checks each rotation was published, a key's value, ID and grace-period entries
-// agree, and the key follows the team row last committed.
-func TestGovernanceStore_ConcurrentTeamAndKeyWritesStayConsistent(t *testing.T) {
+// TestGovernanceStore_ConcurrentTeamAndKeyRefreshesStayConsistent races team, link and key refreshes
+// after team moves and key rotations, then checks a key's value, ID and grace-period entries agree
+// and the key stays with its team.
+func TestGovernanceStore_ConcurrentTeamAndKeyRefreshesStayConsistent(t *testing.T) {
 	ctx := context.Background()
 	customerA := buildCustomer("customer-a", "Customer A", nil)
 	customerB := buildCustomer("customer-b", "Customer B", nil)
 	team := buildTeam("team", "Team", nil)
-	team.CustomerID = &customerA.ID
-	team.Customer = customerA
 	vk := buildVirtualKey("vk1", "sk-bf-v0", "Test VK", true)
-	vk.TeamID = &team.ID
-	vk.Team = team
+	ownedBy(vk, team)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Teams:       []configstoreTables.TableTeam{*team},
-		Customers:   []configstoreTables.TableCustomer{*customerA, *customerB},
+		Entities:    []configstoreTables.TableEntity{*team, *customerA, *customerB},
+		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customerA.ID)},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
-	putTeam := func(moved configstoreTables.TableTeam) error {
-		if err := h.writeTeam(&moved, nil, nil); err != nil {
-			return err
-		}
-		return h.live.Refresh(h.ctx, []livestore.Ref{{Kind: livestore.KindTeam, ID: moved.ID}})
-	}
 
 	exp := time.Now().UTC().Add(5 * time.Minute)
+	customers := []string{customerA.ID, customerB.ID}
 	for round := 0; round < 50; round++ {
+		// Rows change one at a time, as the gateway writes them; the refreshes that follow race.
+		require.NoError(t, h.writeTeam(&configstore.TeamConfig{ID: team.ID, Name: team.Name, CustomerID: &customers[round%2]}, nil, nil))
+		current, ok := store.GetVirtualKeyByID(ctx, "vk1")
+		require.True(t, ok)
+		rotatedFrom := current.Value
+		tableVK := *vk
+		tableVK.PreviousValue = *schemas.NewSecretVar(current.Value)
+		tableVK.PreviousValueExpiresAt = &exp
+		tableVK.Value = *schemas.NewSecretVar(fmt.Sprintf("sk-bf-v%d", round+1))
+		ownedBy(&tableVK, team)
+		require.NoError(t, h.writeVirtualKey(&tableVK, nil, nil))
+
+		refs := [][]livestore.Ref{
+			{entityRef(schemas.EntityTypeTeam, team.ID, false)},
+			{entityRef(schemas.EntityTypeCustomer, customers[round%2], false)},
+			{{Kind: livestore.KindVirtualKey, ID: "vk1"}},
+		}
+		errs := make([]error, len(refs))
 		var wg sync.WaitGroup
-		errs := make([]error, 3)
-		var rotatedFrom string
-		wg.Add(3)
-		go func() {
-			defer wg.Done()
-			moved := *team
-			moved.CustomerID = &customerB.ID
-			moved.Customer = customerB
-			errs[0] = putTeam(moved)
-		}()
-		go func() {
-			defer wg.Done()
-			errs[1] = putTeam(*team)
-		}()
-		go func(round int) {
-			defer wg.Done()
-			current, ok := store.GetVirtualKeyByID(ctx, "vk1")
-			if !ok {
-				errs[2] = fmt.Errorf("key vk1 is not held before its rotation")
-				return
-			}
-			rotatedFrom = current.Value
-			rotated := *vk
-			rotated.PreviousValue = *schemas.NewSecretVar(current.Value)
-			rotated.PreviousValueExpiresAt = &exp
-			rotated.Value = *schemas.NewSecretVar(fmt.Sprintf("sk-bf-v%d", round+1))
-			if errs[2] = h.writeVirtualKey(&rotated, nil, nil); errs[2] == nil {
-				errs[2] = h.live.Refresh(h.ctx, []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: rotated.ID}})
-			}
-		}(round)
+		for i := range refs {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				errs[i] = h.live.Refresh(ctx, refs[i])
+			}(i)
+		}
 		wg.Wait()
 		for _, err := range errs {
-			require.NoError(t, err, "round %d", round)
+			require.NoError(t, err)
 		}
 
 		byID, ok := store.GetVirtualKeyByID(ctx, "vk1")
@@ -3186,80 +3140,33 @@ func TestGovernanceStore_ConcurrentTeamAndKeyWritesStayConsistent(t *testing.T) 
 			require.True(t, ok, "round %d: grace alias resolves", round)
 			require.Same(t, byID, alias, "round %d: grace alias agrees", round)
 		}
-		cachedTeam, ok := store.live.Collections.Teams.Get("team")
-		require.True(t, ok)
-		require.Same(t, cachedTeam, keyOrganizationOf(store.live, byID).team, "round %d: the key follows the cached team", round)
-		committed, err := h.configStore.GetTeam(ctx, "team")
-		require.NoError(t, err)
-		require.NotNil(t, committed.CustomerID)
-		require.Equal(t, *committed.CustomerID, keyOrganizationOf(store.live, byID).team.CustomerID, "round %d: the key follows the committed team", round)
+		assert.Equal(t, "team", byID.OwnerID, "round %d: the key stays with its team", round)
+		assert.Equal(t, customers[round%2], store.GetTeamCustomerID(ctx, team.ID), "round %d: the team follows its last customer", round)
 	}
 }
 
-// TestGovernanceStore_CreateTeamRefreshesKeysThatArrivedFirst checks a key held before its team
+// TestGovernanceStore_TeamWrite_RefreshesKeysThatArrivedFirst checks a key stored before its team
 // picks up the team's customer once the team lands.
-func TestGovernanceStore_CreateTeamRefreshesKeysThatArrivedFirst(t *testing.T) {
+func TestGovernanceStore_TeamWrite_RefreshesKeysThatArrivedFirst(t *testing.T) {
 	ctx := context.Background()
-	customer := buildCustomer("customer-a", "Customer A", nil)
-	stale := buildTeam("team", "Team", nil)
+	customer := buildCustomer("customer-a", "Customer A", buildBudget("budget-a", 1000, "1d"))
+	vk := buildVirtualKey("vk1", "sk-bf-key", "Test VK", true)
+	ownedByPair(vk, schemas.EntityTypeTeam, "team")
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Customers: []configstoreTables.TableCustomer{*customer},
+		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
+		Entities:    []configstoreTables.TableEntity{*customer},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
-	// The team's row exists, as the key's reference needs, but its record has not reached memory.
-	h.must(h.writeTeam(stale, nil, nil), "write team")
-	vk := buildVirtualKey("vk1", "sk-bf-key", "Test VK", true)
-	vk.TeamID = &stale.ID
-	h.putVirtualKey(vk)
 
-	team := buildTeam("team", "Team", nil)
-	team.CustomerID = &customer.ID
-	team.Customer = customer
-	h.putTeam(team)
+	h.putTeam(&configstore.TeamConfig{ID: "team", Name: "Team", CustomerID: &customer.ID})
 
 	key, ok := store.GetVirtualKey(ctx, "sk-bf-key")
 	require.True(t, ok)
-	org := keyOrganizationOf(store.live, key)
-	require.NotNil(t, org.team)
-	require.NotEmpty(t, org.team.CustomerID)
-	assert.Equal(t, "customer-a", org.team.CustomerID)
-}
-
-// TestGovernanceStore_ResetDoesNotRevertAConcurrentTeamEdit checks a team edit keeps the usage
-// memory holds ahead of its budget's row, and a budget reset after the edit keeps the edit and still
-// applies the reset: the reset touches the budget's usage only.
-func TestGovernanceStore_ResetDoesNotRevertAConcurrentTeamEdit(t *testing.T) {
-	ctx := context.Background()
-	budget := buildBudgetWithUsage("team-budget", 100.0, 40.0, "1d")
-	customerA := buildCustomer("customer-a", "Customer A", nil)
-	customerB := buildCustomer("customer-b", "Customer B", nil)
-	team := buildTeam("team", "Team", budget)
-	team.CustomerID = &customerA.ID
-	team.Customer = customerA
-	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Budgets:   []configstoreTables.TableBudget{*budget},
-		Teams:     []configstoreTables.TableTeam{*team},
-		Customers: []configstoreTables.TableCustomer{*customerA, *customerB},
-	}, nil)
-	store := h.mustGovernanceStore(NewMockLogger(), nil)
-	require.NoError(t, store.BumpBudgetUsageBy(ctx, "team-budget", 5))
-
-	edited := *team
-	edited.CustomerID = &customerB.ID
-	edited.Customer = customerB
-	h.putTeam(&edited)
-	afterEdit := store.LoadBudget(ctx, "team-budget")
-	require.NotNil(t, afterEdit)
-	require.Equal(t, 45.0, afterEdit.CurrentUsage, "the team edit keeps the usage memory holds ahead of the row")
-	_, ok := store.ResetBudgetUsageInMemory(ctx, "team-budget")
-	require.True(t, ok)
-
-	final, ok := store.live.Collections.Teams.Get("team")
-	require.True(t, ok)
-	assert.Equal(t, "customer-b", final.CustomerID, "the edit is kept")
-	reset := store.LoadBudget(ctx, "team-budget")
-	require.NotNil(t, reset)
-	assert.Zero(t, reset.CurrentUsage, "and the reset still applies")
+	require.Equal(t, "team", key.OwnerID)
+	assert.Equal(t, "customer-a", store.GetTeamCustomerID(ctx, key.OwnerID))
+	reqCtx := emptyCtx()
+	budgets, _ := store.HolderLimits(reqCtx, store.permitForVirtualKey(reqCtx, key))
+	assert.Contains(t, limitIDsOf(budgets), "budget-a", "the key charges the customer of the team that landed")
 }
 
 // TestModelConfigRefreshPreservesRateLimitResetEvidence checks that a stale
@@ -3524,10 +3431,14 @@ type calendarOwner func(h *liveHarness, aligned bool, budget configstoreTables.T
 func calendarOwners() map[string]calendarOwner {
 	return map[string]calendarOwner{
 		"team": func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
-			h.putTeam(&configstoreTables.TableTeam{ID: "owner", Name: "owner", CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})
+			record := buildEntity(schemas.EntityTypeTeam, "owner", "owner", &budget)
+			record.CalendarAligned, record.RateLimit = aligned, &rate
+			h.putEntity(record)
 		},
 		"customer": func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
-			h.putCustomer(&configstoreTables.TableCustomer{ID: "owner", Name: "owner", CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})
+			record := buildEntity(schemas.EntityTypeCustomer, "owner", "owner", &budget)
+			record.CalendarAligned, record.RateLimit = aligned, &rate
+			h.putEntity(record)
 		},
 		"virtual key": func(h *liveHarness, aligned bool, budget configstoreTables.TableBudget, rate configstoreTables.TableRateLimit) {
 			h.putVirtualKey(&configstoreTables.TableVirtualKey{ID: "owner", Name: "owner", Value: *schemas.NewSecretVar("sk-bf-owner"), CalendarAligned: aligned, Budgets: []configstoreTables.TableBudget{budget}, RateLimitID: &rate.ID, RateLimit: &rate})

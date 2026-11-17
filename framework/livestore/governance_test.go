@@ -11,14 +11,15 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/entitygraph"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-// governanceDB returns a SQLite config store holding a team with a budget and a rate limit, two
-// keys under it, and a model config scoped to the first key. The first key holds a budget, a rate
+// governanceDB returns a SQLite config store holding a team record with a budget and a rate limit,
+// two keys it owns, and a model config scoped to the first key. The first key holds a budget, a rate
 // limit and a provider config with a budget of its own; the model config holds a budget and a
 // rate limit.
 func governanceDB(t *testing.T) configstore.ConfigStore {
@@ -42,18 +43,18 @@ func governanceDB(t *testing.T) configstore.ConfigStore {
 	window := "1m"
 	ref := func(s string) *string { return &s }
 	create(
-		&tables.TableRateLimit{ID: "rl-team", RequestMaxLimit: limit(1), RequestResetDuration: &window},
+		&tables.TableRateLimit{ID: "rl-team", RequestMaxLimit: limit(1), RequestResetDuration: &window, OwnerType: ref(tables.EntityTypeTeam), OwnerID: ref("team-1")},
 		&tables.TableRateLimit{ID: "rl-vk", RequestMaxLimit: limit(2), RequestResetDuration: &window},
 		&tables.TableRateLimit{ID: "rl-mc", RequestMaxLimit: limit(3), RequestResetDuration: &window},
-		&tables.TableTeam{ID: "team-1", Name: "Platform", RateLimitID: ref("rl-team")},
-		&tables.TableVirtualKey{ID: "vk-1", Name: "one", Value: *schemas.NewSecretVar("sk-1"), TeamID: ref("team-1"), RateLimitID: ref("rl-vk")},
-		&tables.TableVirtualKey{ID: "vk-2", Name: "two", Value: *schemas.NewSecretVar("sk-2"), TeamID: ref("team-1")},
+		&tables.TableEntity{EntityType: tables.EntityTypeTeam, ID: "team-1", Name: "Platform"},
+		&tables.TableVirtualKey{ID: "vk-1", Name: "one", Value: *schemas.NewSecretVar("sk-1"), OwnerType: ref(tables.EntityTypeTeam), OwnerID: ref("team-1"), RateLimitID: ref("rl-vk")},
+		&tables.TableVirtualKey{ID: "vk-2", Name: "two", Value: *schemas.NewSecretVar("sk-2"), OwnerType: ref(tables.EntityTypeTeam), OwnerID: ref("team-1")},
 		&tables.TableModelConfig{ID: "mc-1", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ref("vk-1"), RateLimitID: ref("rl-mc")},
 	)
 	pc := &tables.TableVirtualKeyProviderConfig{VirtualKeyID: "vk-1", Provider: "openai", AllowedModels: schemas.WhiteList{"*"}}
 	create(pc)
 	create(
-		&tables.TableBudget{ID: "b-team", MaxLimit: 10, ResetDuration: "1d", TeamID: ref("team-1")},
+		&tables.TableBudget{ID: "b-team", MaxLimit: 10, ResetDuration: "1d", OwnerType: ref(tables.EntityTypeTeam), OwnerID: ref("team-1")},
 		&tables.TableBudget{ID: "b-vk", MaxLimit: 20, ResetDuration: "1d", VirtualKeyID: ref("vk-1")},
 		&tables.TableBudget{ID: "b-pc", MaxLimit: 30, ResetDuration: "1d", ProviderConfigID: &pc.ID},
 		&tables.TableBudget{ID: "b-mc", MaxLimit: 40, ResetDuration: "1d", ModelConfigID: ref("mc-1")},
@@ -155,28 +156,34 @@ func TestRemoveOfKeyDropsWhatItHolds(t *testing.T) {
 	require.True(t, ok)
 }
 
-// TestDeleteOfTeamRereadsItsKeys checks that deleting a team and refreshing a Remove ref of it
-// re-reads its keys with their team cleared, keeps what the keys hold, and drops the team's own
+// TestDeleteOfTeamRereadsItsKeys checks that deleting a team record and refreshing a Remove ref of
+// it re-reads its keys with their owner cleared, keeps what the keys hold, and drops the team's own
 // budget and rate limit.
 func TestDeleteOfTeamRereadsItsKeys(t *testing.T) {
 	ctx := context.Background()
 	store := governanceDB(t)
 	s := loadedGovernance(t, store.DB())
 	cols := s.Collections
+	teamKey := registry.EntityKey(tables.EntityTypeTeam, "team-1")
 	k, _ := cols.VirtualKeys.Get("vk-1")
-	require.Equal(t, "team-1", k.TeamID, "fixture check")
+	require.Equal(t, teamKey, registry.VirtualKeyEntityOwner(k), "fixture check")
+	team, ok := cols.Entities.Get(teamKey)
+	require.True(t, ok, "fixture check")
+	require.Equal(t, "rl-team", team.RateLimitID, "fixture check")
+	require.Equal(t, []string{"b-team"}, team.BudgetIDs, "fixture check")
 
-	require.NoError(t, store.DeleteTeam(ctx, "team-1"))
-	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindTeam, ID: "team-1", Remove: true}}))
+	require.NoError(t, store.DeleteEntity(ctx, tables.EntityTypeTeam, "team-1"))
+	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindEntity, ID: teamKey, Remove: true}}))
 
-	_, ok := cols.Teams.Get("team-1")
+	_, ok = cols.Entities.Get(teamKey)
 	require.False(t, ok)
 	for _, id := range []string{"vk-1", "vk-2"} {
 		k, ok := cols.VirtualKeys.Get(id)
 		require.True(t, ok, "%s stays", id)
-		require.Empty(t, k.TeamID, "%s is re-read with its team cleared", id)
+		require.Empty(t, k.OwnerID, "%s is re-read with its owner cleared", id)
 	}
-	require.Empty(t, cols.VirtualKeys.List(ParentIndex(KindTeam), "team-1"), "no key is indexed under the team")
+	require.Empty(t, cols.VirtualKeys.List(ParentIndex(KindEntity), teamKey), "no key is indexed under the team")
+	require.Empty(t, cols.VirtualKeys.List(registry.VirtualKeyByOwner, teamKey), "nor listed as its keys")
 	_, ok = cols.Budgets.Get("b-team")
 	require.False(t, ok, "the team's budget goes with it")
 	_, ok = cols.RateLimits.Get("rl-team")
@@ -203,11 +210,11 @@ func TestLimitOwnersFlagUnheldLimits(t *testing.T) {
 		t.Helper()
 		require.NoError(t, db.Exec("INSERT INTO build_limit_owners (id, budget_id, rate_limit_id, calendar_aligned) VALUES (?, ?, ?, ?)", id, budgetID, rateLimitID, aligned).Error)
 	}
-	rollingTeam := "team-build-rolling"
-	require.NoError(t, db.Create(&tables.TableTeam{ID: rollingTeam, Name: "rolling"}).Error)
+	rollingTeam, teamType := "team-build-rolling", tables.EntityTypeTeam
+	require.NoError(t, db.Create(&tables.TableEntity{EntityType: teamType, ID: rollingTeam, Name: "rolling"}).Error)
 	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-owned", MaxLimit: 1, ResetDuration: "1d"}).Error)
 	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-plain", MaxLimit: 1, ResetDuration: "1d"}).Error)
-	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-team", MaxLimit: 1, ResetDuration: "1d", TeamID: &rollingTeam}).Error)
+	require.NoError(t, db.Create(&tables.TableBudget{ID: "b-build-team", MaxLimit: 1, ResetDuration: "1d", OwnerType: &teamType, OwnerID: &rollingTeam}).Error)
 	require.NoError(t, db.Create(&tables.TableRateLimit{ID: "rl-build-owned", RequestMaxLimit: &requests, RequestResetDuration: &window}).Error)
 	owner("o-1", "b-build-owned", "", false)
 	owner("o-2", "b-build-owned", "rl-build-owned", true)
@@ -312,36 +319,81 @@ func TestFileRecordsHoldEachKeysGrantSet(t *testing.T) {
 	require.Equal(t, "openai", set.Providers[0].Provider)
 }
 
-// TestCustomersAreFoundByName checks the customer name index: a customer is found by its name,
-// and a rename moves it to the new name.
-func TestCustomersAreFoundByName(t *testing.T) {
+// TestCustomerRenameIsReadOnRefresh checks that a customer record is keyed by its type and ID, and
+// that a refresh of it reads a rename.
+func TestCustomerRenameIsReadOnRefresh(t *testing.T) {
 	ctx := context.Background()
 	db := governanceDB(t).DB()
-	require.NoError(t, db.Omit(clause.Associations).Create(&tables.TableCustomer{ID: "cust-1", Name: "Acme"}).Error)
+	require.NoError(t, db.Omit(clause.Associations).Create(&tables.TableEntity{EntityType: tables.EntityTypeCustomer, ID: "cust-1", Name: "Acme"}).Error)
 	s := loadedGovernance(t, db)
 	cols := s.Collections
-	c, ok := cols.Customers.GetBy(registry.CustomerByName, "Acme")
+	custKey := registry.EntityKey(tables.EntityTypeCustomer, "cust-1")
+	c, ok := cols.Entities.Get(custKey)
 	require.True(t, ok)
-	require.Equal(t, "cust-1", c.ID)
+	require.Equal(t, "Acme", c.Name)
+	require.Equal(t, tables.EntityTypeCustomer, c.Type)
 
-	require.NoError(t, db.Model(&tables.TableCustomer{}).Where("id = ?", "cust-1").UpdateColumn("name", "Acme Corp").Error)
-	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindCustomer, ID: "cust-1"}}))
-	_, ok = cols.Customers.GetBy(registry.CustomerByName, "Acme")
-	require.False(t, ok, "the old name finds nothing")
-	c, ok = cols.Customers.GetBy(registry.CustomerByName, "Acme Corp")
+	require.NoError(t, db.Model(&tables.TableEntity{}).Where("entity_type = ? AND id = ?", tables.EntityTypeCustomer, "cust-1").UpdateColumn("name", "Acme Corp").Error)
+	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindEntity, ID: custKey}}))
+	c, ok = cols.Entities.Get(custKey)
 	require.True(t, ok)
-	require.Equal(t, "cust-1", c.ID)
+	require.Equal(t, "Acme Corp", c.Name)
 }
 
-// TestKeysAreFoundByCreatorAndBusinessUnit checks the key indexes by creator and by owning business
-// unit, and that a key edited to another creator moves between them.
-func TestKeysAreFoundByCreatorAndBusinessUnit(t *testing.T) {
+// TestEntityLinksFollowBothEnds checks that a link is listed under the record it places and the one
+// it places it in, that removing either end drops it, and that the entity graph follows.
+func TestEntityLinksFollowBothEnds(t *testing.T) {
+	ctx := context.Background()
+	store := governanceDB(t)
+	db := store.DB()
+	team, customer := tables.EntityTypeTeam, tables.EntityTypeCustomer
+	for _, row := range []any{
+		&tables.TableEntity{EntityType: team, ID: "team-2", Name: "Billing"},
+		&tables.TableEntity{EntityType: customer, ID: "cust-1", Name: "Acme"},
+		&tables.TableEntity{EntityType: customer, ID: "cust-2", Name: "Globex"},
+		&tables.TableEntityLink{ChildType: team, ChildID: "team-1", ParentType: customer, ParentID: "cust-1", IsPrimary: true, Source: tables.EntityLinkSourceManual},
+		&tables.TableEntityLink{ChildType: team, ChildID: "team-2", ParentType: customer, ParentID: "cust-1", IsPrimary: true, Source: tables.EntityLinkSourceManual},
+		&tables.TableEntityLink{ChildType: team, ChildID: "team-2", ParentType: customer, ParentID: "cust-2", Source: tables.EntityLinkSourceManual},
+	} {
+		require.NoError(t, db.Omit(clause.Associations).Create(row).Error)
+	}
+	s := loadedGovernance(t, db)
+	links := s.Collections.EntityLinks
+	team1, team2 := registry.EntityKey(team, "team-1"), registry.EntityKey(team, "team-2")
+	cust1, cust2 := registry.EntityKey(customer, "cust-1"), registry.EntityKey(customer, "cust-2")
+	require.Len(t, links.List(EntityLinksByParent, cust1), 2, "a customer's teams")
+	require.Len(t, links.List(ParentIndex(KindEntity), team2), 2, "a team placed in two customers")
+	graph := s.Views.EntityGraph()
+	require.Len(t, graph.Links(), 3)
+	parent, ok := graph.PrimaryParent(entitygraph.Ref{Type: team, ID: "team-2"}, customer)
+	require.True(t, ok)
+	require.Equal(t, "cust-1", parent.ID)
+
+	require.NoError(t, store.DeleteEntity(ctx, customer, "cust-1"))
+	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindEntity, ID: cust1, Remove: true}}))
+	require.Empty(t, links.List(EntityLinksByParent, cust1), "a removed parent's links go with it")
+	require.Empty(t, links.List(ParentIndex(KindEntity), team1))
+	require.Len(t, links.List(ParentIndex(KindEntity), team2), 1, "the team's other link stays")
+	require.Len(t, s.Views.EntityGraph().Links(), 1, "the graph follows")
+
+	require.NoError(t, store.DeleteEntity(ctx, team, "team-2"))
+	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindEntity, ID: team2, Remove: true}}))
+	require.Empty(t, links.List(EntityLinksByParent, cust2), "a removed child's links go with it")
+	_, ok = links.Get(registry.NumericID(3))
+	require.False(t, ok, "no link is left")
+	require.Empty(t, s.Views.EntityGraph().Links())
+}
+
+// TestKeysAreFoundByCreatorAndOwner checks the key indexes by creator and by owning entity record,
+// that a user-owned key is not listed by owner, and that a key edited to another creator moves
+// between them.
+func TestKeysAreFoundByCreatorAndOwner(t *testing.T) {
 	ctx := context.Background()
 	db := governanceDB(t).DB()
 	ref := func(s string) *string { return &s }
 	for _, k := range []*tables.TableVirtualKey{
-		{ID: "vk-a", Name: "a", Value: *schemas.NewSecretVar("sk-a"), CreatedByUserID: ref("user-1"), BusinessUnitID: ref("bu-1")},
-		{ID: "vk-b", Name: "b", Value: *schemas.NewSecretVar("sk-b"), CreatedByUserID: ref("user-1")},
+		{ID: "vk-a", Name: "a", Value: *schemas.NewSecretVar("sk-a"), CreatedByUserID: ref("user-1"), OwnerType: ref("business_unit"), OwnerID: ref("bu-1")},
+		{ID: "vk-b", Name: "b", Value: *schemas.NewSecretVar("sk-b"), CreatedByUserID: ref("user-1"), OwnerType: ref("user"), OwnerID: ref("user-1")},
 		{ID: "vk-c", Name: "c", Value: *schemas.NewSecretVar("sk-c")},
 	} {
 		require.NoError(t, db.Omit(clause.Associations).Create(k).Error)
@@ -355,7 +407,9 @@ func TestKeysAreFoundByCreatorAndBusinessUnit(t *testing.T) {
 		return out
 	}
 	require.Equal(t, []string{"vk-a", "vk-b"}, ids(registry.VirtualKeyByCreator, "user-1"))
-	require.Equal(t, []string{"vk-a"}, ids(registry.VirtualKeyByBusinessUnit, "bu-1"))
+	require.Equal(t, []string{"vk-a"}, ids(registry.VirtualKeyByOwner, registry.EntityKey("business_unit", "bu-1")))
+	require.Equal(t, []string{"vk-1", "vk-2"}, ids(registry.VirtualKeyByOwner, registry.EntityKey(tables.EntityTypeTeam, "team-1")))
+	require.Empty(t, ids(registry.VirtualKeyByOwner, registry.EntityKey("user", "user-1")), "a user-owned key is not listed by owner")
 	require.Empty(t, ids(registry.VirtualKeyByCreator, ""), "a key with no creator is not listed")
 
 	require.NoError(t, db.Model(&tables.TableVirtualKey{}).Where("id = ?", "vk-b").UpdateColumn("created_by_user_id", "user-2").Error)

@@ -44,22 +44,6 @@ func (pricingOverrideTestGovernanceManager) ReloadVirtualKey(context.Context, st
 func (pricingOverrideTestGovernanceManager) RemoveVirtualKey(context.Context, string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) ReloadTeam(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
-	return nil, nil
-}
-
-// RemoveTeam does nothing.
-func (pricingOverrideTestGovernanceManager) RemoveTeam(context.Context, string) error {
-	return nil
-}
-func (pricingOverrideTestGovernanceManager) ReloadCustomer(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
-	return nil, nil
-}
-
-// RemoveCustomer does nothing.
-func (pricingOverrideTestGovernanceManager) RemoveCustomer(context.Context, string) error {
-	return nil
-}
 func (pricingOverrideTestGovernanceManager) ReloadModelConfig(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
 	return nil, nil
 }
@@ -218,11 +202,15 @@ func (pricingOverrideTestGovernanceManager) ModelConfigIndexKey(model string, pr
 	return governance.CanonicalModelConfigName(model, provider)
 }
 
-// ReloadEntityLinks is a no-op: these tests write no entity links.
-func (m pricingOverrideTestGovernanceManager) ReloadEntityLinks(context.Context) error { return nil }
-
 // ReloadEntity is a no-op: these tests write no entity records.
-func (m pricingOverrideTestGovernanceManager) ReloadEntity(context.Context, string, string) error { return nil }
+func (m pricingOverrideTestGovernanceManager) ReloadEntity(context.Context, string, string, ...livestore.RefreshOption) (*configstoreTables.TableEntity, error) {
+	return nil, nil
+}
+
+// ReloadEntityGraph is a no-op: these tests change no entity graph.
+func (m pricingOverrideTestGovernanceManager) ReloadEntityGraph(context.Context) error { return nil }
 
 // RemoveEntity is a no-op: these tests delete no entity records.
-func (m pricingOverrideTestGovernanceManager) RemoveEntity(context.Context, string, string) error { return nil }
+func (m pricingOverrideTestGovernanceManager) RemoveEntity(context.Context, string, string) error {
+	return nil
+}

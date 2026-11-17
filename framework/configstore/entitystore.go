@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/queryscope"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -25,6 +26,9 @@ type EntitiesQueryParams struct {
 	ParentID   string
 	Limit      int
 	Offset     int
+	// WithLimits loads the budgets and rate limit each record holds; WithCounts its key count.
+	WithLimits bool
+	WithCounts bool
 }
 
 // EntityLinksQueryParams filters entity links. Empty fields match anything.
@@ -33,6 +37,9 @@ type EntityLinksQueryParams struct {
 	ChildID    string
 	ParentType string
 	ParentID   string
+	// ChildIDs and ParentIDs restrict to links of any of these children or parents.
+	ChildIDs  []string
+	ParentIDs []string
 }
 
 // EntityCleaner removes what refers to a record before the record itself is deleted. Packages that
@@ -123,13 +130,187 @@ func (s *RDBConfigStore) GetEntities(ctx context.Context, params EntitiesQueryPa
 		q = q.Limit(params.Limit).Offset(params.Offset)
 	}
 	var entities []tables.TableEntity
-	err := q.Find(&entities).Error
-	return entities, total, err
+	if err := q.Find(&entities).Error; err != nil {
+		return nil, 0, err
+	}
+	db := s.txOrDB(ctx, tx...)
+	if params.WithLimits {
+		if err := loadEntityLimits(db, entities); err != nil {
+			return nil, 0, err
+		}
+	}
+	if params.WithCounts {
+		if err := loadEntityKeyCounts(db, entities); err != nil {
+			return nil, 0, err
+		}
+	}
+	return entities, total, nil
+}
+
+// loadEntityLimits fills each record's budgets and rate limit, found by their owner pair, and stamps
+// the record's calendar alignment on them as the reset path expects.
+func loadEntityLimits(db *gorm.DB, entities []tables.TableEntity) error {
+	if len(entities) == 0 {
+		return nil
+	}
+	idsByType := map[string][]string{}
+	for _, e := range entities {
+		idsByType[e.EntityType] = append(idsByType[e.EntityType], e.ID)
+	}
+	budgets := map[[2]string][]tables.TableBudget{}
+	rateLimits := map[[2]string]*tables.TableRateLimit{}
+	for entityType, ids := range idsByType {
+		for _, chunk := range chunkStrings(ids, 500) {
+			var rows []tables.TableBudget
+			if err := db.Where("owner_type = ? AND owner_id IN ?", entityType, chunk).Order("id").Find(&rows).Error; err != nil {
+				return err
+			}
+			for _, b := range rows {
+				key := [2]string{entityType, *b.OwnerID}
+				budgets[key] = append(budgets[key], b)
+			}
+			var limits []tables.TableRateLimit
+			if err := db.Where("owner_type = ? AND owner_id IN ?", entityType, chunk).Order("id").Find(&limits).Error; err != nil {
+				return err
+			}
+			for i := range limits {
+				rateLimits[[2]string{entityType, *limits[i].OwnerID}] = &limits[i]
+			}
+		}
+	}
+	for i := range entities {
+		key := [2]string{entities[i].EntityType, entities[i].ID}
+		entities[i].Budgets = budgets[key]
+		entities[i].RateLimit = rateLimits[key]
+		tables.StampCalendarAlignment(entities[i].CalendarAligned, entities[i].Budgets, entities[i].RateLimit)
+	}
+	return nil
+}
+
+// loadEntityKeyCounts fills how many keys each record owns, with one grouped count per type.
+func loadEntityKeyCounts(db *gorm.DB, entities []tables.TableEntity) error {
+	idsByType := map[string][]string{}
+	for _, e := range entities {
+		idsByType[e.EntityType] = append(idsByType[e.EntityType], e.ID)
+	}
+	counts := map[[2]string]int64{}
+	for entityType, ids := range idsByType {
+		for _, chunk := range chunkStrings(ids, 500) {
+			var rows []struct {
+				OwnerID string
+				Count   int64
+			}
+			if err := db.Model(&tables.TableVirtualKey{}).Select("owner_id, COUNT(*) AS count").
+				Where("owner_type = ? AND owner_id IN ?", entityType, chunk).Group("owner_id").Scan(&rows).Error; err != nil {
+				return err
+			}
+			for _, r := range rows {
+				counts[[2]string{entityType, r.OwnerID}] = r.Count
+			}
+		}
+	}
+	for i := range entities {
+		entities[i].VirtualKeyCount = counts[[2]string{entities[i].EntityType, entities[i].ID}]
+	}
+	return nil
+}
+
+// chunkStrings splits ids into slices of at most size, keeping IN lists under driver limits.
+func chunkStrings(ids []string, size int) [][]string {
+	var out [][]string
+	for len(ids) > size {
+		out = append(out, ids[:size])
+		ids = ids[size:]
+	}
+	if len(ids) > 0 {
+		out = append(out, ids)
+	}
+	return out
+}
+
+// GetEntityNames returns the id and name of each record of a type in ids, honouring any QueryScope
+// on ctx. An empty ids returns nothing.
+func (s *RDBConfigStore) GetEntityNames(ctx context.Context, entityType string, ids []string) ([]tables.TableEntity, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var rows []tables.TableEntity
+	db := s.ScopedDB(ctx)
+	err := db.Select("entity_type, id, name").Where("entity_type = ?", entityType).
+		Where(queryscope.InStrings(db, "governance_entities.id", ids)).Find(&rows).Error
+	return rows, err
+}
+
+// AttachVirtualKeyOwners fills each key's Owner with its record's name. Owners that are not records
+// (a user) keep their type and id; the build that knows them names them.
+func (s *RDBConfigStore) AttachVirtualKeyOwners(ctx context.Context, keys []tables.TableVirtualKey) error {
+	idsByType := map[string][]string{}
+	for _, vk := range keys {
+		if vk.OwnerType != nil && vk.OwnerID != nil {
+			idsByType[*vk.OwnerType] = append(idsByType[*vk.OwnerType], *vk.OwnerID)
+		}
+	}
+	names := map[[2]string]string{}
+	for entityType, ids := range idsByType {
+		for _, chunk := range chunkStrings(ids, 500) {
+			var rows []tables.TableEntity
+			if err := s.DB().WithContext(ctx).Select("entity_type, id, name").Where("entity_type = ? AND id IN ?", entityType, chunk).Find(&rows).Error; err != nil {
+				return err
+			}
+			for _, r := range rows {
+				names[[2]string{r.EntityType, r.ID}] = r.Name
+			}
+		}
+	}
+	for i := range keys {
+		vk := &keys[i]
+		if vk.OwnerType == nil || vk.OwnerID == nil {
+			vk.Owner = nil
+			continue
+		}
+		vk.Owner = &tables.VirtualKeyOwner{Type: *vk.OwnerType, ID: *vk.OwnerID, Name: names[[2]string{*vk.OwnerType, *vk.OwnerID}]}
+	}
+	return nil
+}
+
+// isEntityOwnerType reports whether an owner pair names a record rather than a key, a provider or
+// model config, or a user.
+func isEntityOwnerType(ownerType string) bool {
+	switch ownerType {
+	case "", "user", "virtual_key", "provider_config", "model_config":
+		return false
+	}
+	return true
+}
+
+// lockEntityRow holds a record's row for the rest of tx, so writers deciding what the record holds
+// order against each other.
+func lockEntityRow(ctx context.Context, txDB *gorm.DB, entityType, id string) error {
+	var ids []string
+	if err := dbForUpdate(txDB.WithContext(ctx)).Model(&tables.TableEntity{}).
+		Where("entity_type = ? AND id = ?", entityType, id).Limit(1).Pluck("id", &ids).Error; err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // GetEntity returns one record, or ErrNotFound.
 func (s *RDBConfigStore) GetEntity(ctx context.Context, entityType, id string, tx ...*gorm.DB) (*tables.TableEntity, error) {
-	return s.firstEntity(ctx, "entity_type = ? AND id = ?", []any{entityType, id}, tx...)
+	entity, err := s.firstEntity(ctx, "entity_type = ? AND id = ?", []any{entityType, id}, tx...)
+	if err != nil {
+		return nil, err
+	}
+	records := []tables.TableEntity{*entity}
+	if err := loadEntityLimits(s.txOrDB(ctx, tx...), records); err != nil {
+		return nil, err
+	}
+	if err := loadEntityKeyCounts(s.txOrDB(ctx, tx...), records); err != nil {
+		return nil, err
+	}
+	return &records[0], nil
 }
 
 // GetEntityByName returns the record of a type with a name, or ErrNotFound.
@@ -145,7 +326,7 @@ func (s *RDBConfigStore) GetEntityBySourceID(ctx context.Context, entityType, so
 // firstEntity loads the first record matching a condition, mapping no row to ErrNotFound.
 func (s *RDBConfigStore) firstEntity(ctx context.Context, where string, args []any, tx ...*gorm.DB) (*tables.TableEntity, error) {
 	var entity tables.TableEntity
-	if err := s.txOrDB(ctx, tx...).Where(where, args...).First(&entity).Error; err != nil {
+	if err := s.ScopedDB(ctx, tx...).Where(where, args...).First(&entity).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -221,6 +402,12 @@ func (s *RDBConfigStore) GetEntityLinks(ctx context.Context, params EntityLinksQ
 		if value != "" {
 			q = q.Where(column+" = ?", value)
 		}
+	}
+	if len(params.ChildIDs) > 0 {
+		q = q.Where("child_id IN ?", params.ChildIDs)
+	}
+	if len(params.ParentIDs) > 0 {
+		q = q.Where("parent_id IN ?", params.ParentIDs)
 	}
 	var links []tables.TableEntityLink
 	err := q.Order("is_primary DESC, id ASC").Find(&links).Error

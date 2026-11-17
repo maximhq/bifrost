@@ -14,14 +14,19 @@ import (
 	"gorm.io/gorm"
 )
 
+// OwnerRef names a record as an owner pair does: its entity type and id.
+type OwnerRef struct {
+	Type string
+	ID   string
+}
+
 // VirtualKeyQueryParams holds pagination, filtering, and search parameters for virtual key queries.
 type VirtualKeyQueryParams struct {
-	Limit                              int
-	Offset                             int
-	Search                             string
-	CustomerID                         string
-	TeamID                             string
-	BusinessUnitID                     string // Enterprise-only owner kind; a key names at most one owner, so it ORs with the other two
+	Limit  int
+	Offset int
+	Search string
+	// Owners filters to keys owned by any of these records; a key has one owner, so they OR.
+	Owners                             []OwnerRef
 	UserID                             string // Enterprise-only: filters to VKs assigned to this user; matches nothing in OSS
 	SortBy                             string // name, created_at, status (default: created_at); the budget_* and rate_limit_* usage sorts are ordered by the HTTP handler, the store treats them as the default
 
@@ -172,21 +177,6 @@ type MCPLibraryFilterData struct {
 	ConnectionTypes []string `json:"connection_types"`
 	AuthTypes       []string `json:"auth_types"`
 	Tags            []string `json:"tags"`
-}
-
-// TeamsQueryParams holds pagination, filtering, and search parameters for team queries.
-type TeamsQueryParams struct {
-	Limit      int
-	Offset     int
-	Search     string
-	CustomerID string
-}
-
-// CustomersQueryParams holds pagination, filtering, and search parameters for customer queries.
-type CustomersQueryParams struct {
-	Limit  int
-	Offset int
-	Search string
 }
 
 // MCPSessionsFilterParams is the filter set shared across the four
@@ -516,16 +506,6 @@ type ConfigStore interface {
 	// the reverse of GetVirtualKeyIDsForVirtualMCP, so the VK detail view can show its assignments.
 	GetVirtualMCPIDsForVirtualKey(ctx context.Context, virtualKeyID string) ([]uint, error)
 
-	// Team CRUD
-	GetTeams(ctx context.Context, customerID string) ([]tables.TableTeam, error)
-	GetTeamsPaginated(ctx context.Context, params TeamsQueryParams) ([]tables.TableTeam, int64, error)
-	GetTeam(ctx context.Context, id string, tx ...*gorm.DB) (*tables.TableTeam, error)
-	GetTeamByName(ctx context.Context, name string, customerID string) (*tables.TableTeam, error)
-	GetTeamBySourceID(ctx context.Context, sourceID string) (*tables.TableTeam, error)
-	CreateTeam(ctx context.Context, team *tables.TableTeam, tx ...*gorm.DB) error
-	UpdateTeam(ctx context.Context, team *tables.TableTeam, tx ...*gorm.DB) error
-	DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) error
-
 	// Entity types, records and links: the organization as admin-defined types (see tables.TableEntityType).
 	GetEntityTypes(ctx context.Context, tx ...*gorm.DB) ([]tables.TableEntityType, error)
 	GetEntityType(ctx context.Context, slug string, tx ...*gorm.DB) (*tables.TableEntityType, error)
@@ -541,14 +521,8 @@ type ConfigStore interface {
 	GetEntityLinks(ctx context.Context, params EntityLinksQueryParams, tx ...*gorm.DB) ([]tables.TableEntityLink, error)
 	UpsertEntityLink(ctx context.Context, link *tables.TableEntityLink, tx ...*gorm.DB) error
 	DeleteEntityLink(ctx context.Context, childType, childID, parentType, parentID string, tx ...*gorm.DB) error
-
-	// Customer CRUD
-	GetCustomers(ctx context.Context) ([]tables.TableCustomer, error)
-	GetCustomersPaginated(ctx context.Context, params CustomersQueryParams) ([]tables.TableCustomer, int64, error)
-	GetCustomer(ctx context.Context, id string, tx ...*gorm.DB) (*tables.TableCustomer, error)
-	CreateCustomer(ctx context.Context, customer *tables.TableCustomer, tx ...*gorm.DB) error
-	UpdateCustomer(ctx context.Context, customer *tables.TableCustomer, tx ...*gorm.DB) error
-	DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) error
+	GetEntityNames(ctx context.Context, entityType string, ids []string) ([]tables.TableEntity, error)
+	AttachVirtualKeyOwners(ctx context.Context, keys []tables.TableVirtualKey) error
 
 	// Rate limit CRUD
 	GetRateLimits(ctx context.Context) ([]tables.TableRateLimit, error)

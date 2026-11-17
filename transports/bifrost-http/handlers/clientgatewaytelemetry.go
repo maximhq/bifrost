@@ -91,7 +91,13 @@ func (ep *clientGatewayEndpoint) telemetryIdentity(ctx *fasthttp.RequestCtx) *cl
 	if claims.BfMode == "vk" {
 		id.VKID = claims.Subject
 		if vk, err := ep.virtualKeyByID(claims.Subject); err == nil && vk != nil {
-			id.VKName, id.TeamID, id.CustomerID = vk.Name, vk.TeamID, vk.CustomerID
+			id.VKName = vk.Name
+			switch vk.OwnerType {
+			case "team":
+				id.TeamID = vk.OwnerID
+			case "customer":
+				id.CustomerID = vk.OwnerID
+			}
 		}
 	}
 	return id

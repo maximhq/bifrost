@@ -2280,21 +2280,15 @@ func RegisterRankingNameResolver(dim logstore.RankingDimension, fn RankingNameRe
 	rankingNameResolvers[dim] = fn
 }
 
-// redactedTeamNames and redactedCustomerNames are the batch name lookups
-// RDBConfigStore provides; a config store without them keeps the log names.
-type redactedTeamNames interface {
-	GetRedactedTeams(ctx context.Context, ids []string) ([]tables.TableTeam, error)
-}
-type redactedCustomerNames interface {
-	GetRedactedCustomers(ctx context.Context, ids []string) ([]tables.TableCustomer, error)
+// entityNames is the batch name lookup a config store provides for organization records; a config
+// store without it keeps the log names.
+type entityNames interface {
+	GetEntityNames(ctx context.Context, entityType string, ids []string) ([]tables.TableEntity, error)
 }
 
-// The OSS config store must keep serving both lookups: without them team and
-// customer rankings would silently fall back to their logged names.
-var (
-	_ redactedTeamNames     = (*configstore.RDBConfigStore)(nil)
-	_ redactedCustomerNames = (*configstore.RDBConfigStore)(nil)
-)
+// The OSS config store must keep serving the lookup: without it team and customer rankings would
+// silently fall back to their logged names.
+var _ entityNames = (*configstore.RDBConfigStore)(nil)
 
 // rankingNameResolver returns the resolver for dim: a registered one first,
 // otherwise the built-in config-store lookup for the entities OSS owns.
@@ -2332,35 +2326,23 @@ func (h *LoggingHandler) rankingNameResolver(dim logstore.RankingDimension) Rank
 			}
 			return names, nil
 		}
-	case logstore.RankingDimensionTeam:
-		teams, ok := cs.(redactedTeamNames)
+	case logstore.RankingDimensionTeam, logstore.RankingDimensionCustomer:
+		lookup, ok := cs.(entityNames)
 		if !ok {
 			return nil
 		}
+		entityType := schemas.EntityTypeTeam
+		if dim == logstore.RankingDimensionCustomer {
+			entityType = schemas.EntityTypeCustomer
+		}
 		return func(ctx context.Context, ids []string) (map[string]string, error) {
-			rows, err := teams.GetRedactedTeams(ctx, ids)
+			rows, err := lookup.GetEntityNames(ctx, entityType, ids)
 			if err != nil {
 				return nil, err
 			}
 			names := make(map[string]string, len(rows))
-			for _, team := range rows {
-				names[team.ID] = team.Name
-			}
-			return names, nil
-		}
-	case logstore.RankingDimensionCustomer:
-		customers, ok := cs.(redactedCustomerNames)
-		if !ok {
-			return nil
-		}
-		return func(ctx context.Context, ids []string) (map[string]string, error) {
-			rows, err := customers.GetRedactedCustomers(ctx, ids)
-			if err != nil {
-				return nil, err
-			}
-			names := make(map[string]string, len(rows))
-			for _, customer := range rows {
-				names[customer.ID] = customer.Name
+			for _, row := range rows {
+				names[row.ID] = row.Name
 			}
 			return names, nil
 		}

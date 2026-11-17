@@ -73,13 +73,12 @@ func providerScopeTestStore(t *testing.T) *LocalGovernanceStore {
 	bedrockRL := buildRateLimitWithUsage("rl-scope-bedrock", 1_000_000, 0, 1_000_000, 0)
 
 	team := buildTeam("team-scope", "Scoped Team", teamBudget)
-	team.RateLimitID = &teamRL.ID
+	team.RateLimit = teamRL
 
 	vk := buildVirtualKeyWithBudget("vk-scope", providerScopeTestVKValue, "Provider Scoped VK", keyBudget)
 	vk.RateLimit = keyRL
 	vk.RateLimitID = &keyRL.ID
-	vk.TeamID = &team.ID
-	vk.Team = team
+	ownedBy(vk, team)
 	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{
 		providerScopeTestProviderConfig("openai", openaiBudget, openaiRL),
 		providerScopeTestProviderConfig("bedrock", bedrockBudget, bedrockRL),
@@ -87,7 +86,7 @@ func providerScopeTestStore(t *testing.T) *LocalGovernanceStore {
 
 	store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Teams:       []configstoreTables.TableTeam{*team},
+		Entities:    []configstoreTables.TableEntity{*team},
 		Budgets: []configstoreTables.TableBudget{
 			*keyBudget, *teamBudget, *openaiBudget, *bedrockBudget,
 		},
