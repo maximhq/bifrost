@@ -1,5 +1,5 @@
 import { expect, test } from '../../core/fixtures/base.fixture'
-import { coreConfigApi, virtualKeysApi } from '../../core/actions/api'
+import { coreConfigApi, entitiesApi, virtualKeysApi } from '../../core/actions/api'
 import type { VirtualKeysPage } from './pages/virtual-keys.page'
 import {
     createVirtualKeyData,
@@ -26,6 +26,7 @@ type VirtualKeyListApiResponse = {
     expires_at?: string | null
     delete_after_expire?: boolean
     metadata?: Record<string, string>
+    owner?: { type: string; id: string; name?: string } | null
   }>
 }
 
@@ -399,6 +400,29 @@ test.describe('Virtual Keys', () => {
       })
       expect(response.status()).toBe(400)
       expect(await response.text()).toContain('delete_after_expire requires expires_at')
+    })
+  })
+
+  test.describe('Virtual Key Owner', () => {
+    test('should assign a team as the owner from the Owner control', async ({ virtualKeysPage, request }) => {
+      const teamName = `E2E VK Owner Team ${Date.now()}`
+      const team = await entitiesApi.create(request, 'team', { name: teamName })
+      const vkName = `Owner VK ${Date.now()}`
+      try {
+        await virtualKeysPage.createVirtualKey(createVirtualKeyData({ name: vkName, owner: { typeLabel: 'Team', recordName: teamName } }))
+
+        // The key is owned through the generic owner pair, not a team_id column.
+        const vk = await findVirtualKeyByName(request, vkName)
+        expect(vk.owner).toMatchObject({ type: 'team', id: team.entity.id, name: teamName })
+        const filtered = (await (await request.get(`/api/governance/virtual-keys?owner_type=team&owner_id=${team.entity.id}`)).json()) as VirtualKeyListApiResponse
+        expect(filtered.virtual_keys.map((k) => k.name)).toContain(vkName)
+      } finally {
+        // The key goes first so the team has no owned keys left when it is deleted.
+        const list = (await virtualKeysApi.getAll(request)) as VirtualKeyListApiResponse
+        const vk = list.virtual_keys.find((k) => k.name === vkName)
+        if (vk) await virtualKeysApi.delete(request, vk.id)
+        await entitiesApi.delete(request, 'team', team.entity.id)
+      }
     })
   })
 

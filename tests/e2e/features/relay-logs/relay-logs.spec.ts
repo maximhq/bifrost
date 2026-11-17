@@ -104,7 +104,7 @@ test.describe("Relay Logs", () => {
 
     const team = await request.post(TEAMS_API, { data: createRelayLogsTeamPayload(`${relayName}-team`) });
     expect(team.ok(), await team.text()).toBeTruthy();
-    teamId = (await team.json()).team.id;
+    teamId = (await team.json()).entity.id;
 
     grantedKeyName = `${relayName}-granted`;
     const granted = await request.post(VK_API, { data: createGrantedKeyPayload(grantedKeyName, relayName, teamId) });
