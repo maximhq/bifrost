@@ -11,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/entitygraph"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"gorm.io/gorm"
@@ -196,6 +197,9 @@ type Views struct {
 	// One immutable snapshot so a request can keep the same ownership
 	// across both ranking periods while another publish replaces it.
 	routerRankingGroups *Table[string, logstore.RouterRankingGroups]
+	// entityGraph holds the organization as one entitygraph snapshot, rebuilt by a Teams subscriber
+	// and by a build through RebuildEntityGraph. Read it through EntityGraph.
+	entityGraph *Table[string, *entitygraph.Graph]
 }
 
 // RouterRankingGroups returns the shared, read-only mapping of historical
@@ -252,9 +256,15 @@ func New(opts ...StoreOption) (*Store, error) {
 	if err := s.addTable(routerRankingGroupsTable, groups, ""); err != nil {
 		return nil, err
 	}
-	s.Views = &Views{ProviderKeyLists: lists, routerRankingGroups: groups}
+	graph := newTable[string, *entitygraph.Graph](entityGraphTable, tableOptions{})
+	if err := s.addTable(entityGraphTable, graph, ""); err != nil {
+		return nil, err
+	}
+	s.Views = &Views{ProviderKeyLists: lists, routerRankingGroups: groups, entityGraph: graph}
 	cols.ModelRouters.Subscribe(s.rebuildRouterRankingGroups)
 	cols.ProviderKeys.Subscribe(s.rebuildProviderKeyLists)
+	cols.Teams.Subscribe(s.rebuildEntityGraphOnTeams)
+	s.RebuildEntityGraph()
 	return s, nil
 }
 
