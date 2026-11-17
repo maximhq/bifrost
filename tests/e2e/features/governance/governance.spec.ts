@@ -71,7 +71,7 @@ async function withSortRows(
  * request they send, the header tag, and rows without the limit staying last.
  */
 async function checkEntitySortHeaders(page: Page, kind: 'team' | 'customer', prefix: string): Promise<void> {
-  const path = kind === 'team' ? '/api/governance/teams' : '/api/governance/customers'
+  const path = kind === 'team' ? '/api/governance/entities/team' : '/api/governance/entities/customer'
   const rowId = `${kind}-row-`
   const header = `${kind}-sort`
   const names = (...suffixes: string[]) => suffixes.map((s) => `${prefix} ${s}`)
@@ -123,6 +123,24 @@ async function checkEntitySortHeaders(page: Page, kind: 'team' | 'customer', pre
 }
 
 const createdTeams: string[] = []
+
+/**
+ * Fails the list read and expects its error, not the empty state. The entity list's error
+ * paragraph has no test id, so it is matched by the message.
+ */
+async function expectEntityListLoadError(page: Page, entityType: string, prefix: string) {
+  const apiPath = `/api/governance/entities/${entityType}`
+  await page.route(
+    (url) => url.pathname === apiPath,
+    (route) =>
+      route.request().method() === 'GET'
+        ? route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { message: 'database is down' } }) })
+        : route.fallback(),
+  )
+  await page.reload()
+  await expect(page.getByText(/database is down/i)).toBeVisible()
+  await expect(page.getByTestId(`${prefix}-empty-state`)).toHaveCount(0)
+}
 const createdCustomers: string[] = []
 
 test.describe('Governance - Teams', () => {
@@ -159,9 +177,14 @@ test.describe('Governance - Teams', () => {
   })
 
   test('should display create team button or empty state', async ({ governancePage }) => {
-    const createVisible = await governancePage.teamsCreateBtn.isVisible().catch(() => false)
-    const emptyAddVisible = await governancePage.page.getByTestId('team-button-add').isVisible().catch(() => false)
-    expect(createVisible || emptyAddVisible).toBe(true)
+    // The list header and the empty state share one test id.
+    await expect(governancePage.teamsCreateBtn.first()).toBeVisible()
+  })
+
+  test('old teams route redirects to the entity list', async ({ governancePage, page }) => {
+    await page.goto('/workspace/governance/teams')
+    await expect(page).toHaveURL(/\/workspace\/governance\/entities\/team/)
+    await expect(governancePage.teamsCreateBtn.first()).toBeVisible()
   })
 
   test('should create a team', async ({ governancePage }) => {
@@ -203,6 +226,7 @@ test.describe('Governance - Teams', () => {
   })
 
   test('should create team with customer assignment', async ({ governancePage }) => {
+    await governancePage.gotoTeams()
     // 1. Create a customer (UI)
     const customerData = createCustomerData({ name: `E2E Customer For Team ${Date.now()}` })
     createdCustomers.push(customerData.name)
@@ -216,28 +240,33 @@ test.describe('Governance - Teams', () => {
       customerName: customerData.name,
     })
     createdTeams.push(teamData.name)
-    await governancePage.createTeam(teamData)
+    // Only the enterprise detail sheet has a Belongs to tab; OSS builds link records over the API alone.
+    await governancePage.createRecord('team', teamData.name)
+    if (!(await governancePage.isEnterpriseDetailSheet('team'))) {
+      test.skip(true, 'Linking a team into a customer from the UI needs the enterprise detail sheet')
+    }
+    await governancePage.linkTeamToCustomer(customerData.name)
+    await governancePage.closeDetailSheet('team')
 
     // 3. Validate in UI that the customer was assigned (via data-testid)
-    const exists = await governancePage.teamExists(teamData.name)
-    expect(exists).toBe(true)
+    await expect(governancePage.getTeamRow(teamData.name)).toBeVisible({ timeout: 10000 })
     const customerCell = governancePage.getTeamRowCustomerCell(teamData.name)
     await expect(customerCell).toContainText(customerData.name)
   })
 
-  test('customer picker reaches customers past the first page', async ({ governancePage, request }) => {
-    // The picker fetches 20 rows a page; seed more than that under one prefix.
+  test('customer picker reaches customers past the first page', async ({ governancePage, virtualKeysPage, request }) => {
+    // The picker fetches 20 rows a page; seed more than that under one prefix. The VK owner
+    // control is the customer picker every build has.
     const prefix = `E2E Pager ${Date.now()}`
     const ids: string[] = []
     try {
       for (let i = 0; i < 23; i++) {
         const created = await customersApi.create(request, { name: `${prefix} ${String(i).padStart(2, '0')}` })
-        ids.push((created as { customer: { id: string } }).customer.id)
+        ids.push(created.entity.id)
       }
 
-      await governancePage.teamsCreateBtn.click()
-      await expect(governancePage.teamDialog).toBeVisible({ timeout: 5000 })
-      await governancePage.page.getByTestId('team-customer-selector').getByRole('combobox').click()
+      await virtualKeysPage.goto()
+      await virtualKeysPage.openOwnerRecordPicker('Customer')
       const search = governancePage.page.getByPlaceholder('Search customers...')
       await search.fill(prefix)
 
@@ -285,7 +314,7 @@ test.describe('Governance - Teams', () => {
   })
 
   test('should show the load error instead of the empty state when teams fail to load', async ({ page }) => {
-    await expectListLoadError(page, '/api/governance/teams', 'teams-load-error', 'team-button-read-more')
+    await expectEntityListLoadError(page, 'team', 'team')
   })
 })
 
@@ -310,9 +339,7 @@ test.describe('Governance - Customers', () => {
   })
 
   test('should display create customer button or empty state', async ({ governancePage }) => {
-    const createVisible = await governancePage.customersCreateBtn.isVisible().catch(() => false)
-    const emptyCreateVisible = await governancePage.page.getByTestId('customer-button-create').isVisible().catch(() => false)
-    expect(createVisible || emptyCreateVisible).toBe(true)
+    await expect(governancePage.customersCreateBtn.first()).toBeVisible()
   })
 
   test('sorts customers by name, virtual keys, budget and rate limit', async ({ page, request }) => {
@@ -324,20 +351,19 @@ test.describe('Governance - Customers', () => {
   })
 
   test('should show the load error instead of the empty state when customers fail to load', async ({ page }) => {
-    await expectListLoadError(page, '/api/governance/customers', 'customers-load-error', 'customer-button-read-more')
+    await expectEntityListLoadError(page, 'customer', 'customer')
   })
 
-  test('should not show a limit value as the rate limit placeholder', async ({ governancePage }) => {
-    await governancePage.customersCreateBtn.click()
-    await expect(governancePage.customerDialog).toBeVisible({ timeout: 5000 })
+  test('the create sheet asks for a name only', async ({ governancePage }) => {
+    await governancePage.customersCreateBtn.first().click()
+    await expect(governancePage.customerCreateDialog).toBeVisible({ timeout: 5000 })
+    await expect(governancePage.customerCreateDialog.getByTestId('customer-name-input')).toBeVisible()
+    // Limits are set afterwards from the record's detail sheet.
+    await expect(governancePage.customerCreateDialog.getByTestId('customer-budgets')).toHaveCount(0)
+    await expect(governancePage.customerCreateDialog.getByTestId('customer-create-submit-btn')).toBeDisabled()
 
-    // An empty field means no limit, so the placeholder must not read like a value.
-    for (const testId of ['customer-token-max-limit-input', 'customer-request-max-limit-input']) {
-      await expect(governancePage.customerDialog.getByTestId(testId)).toHaveAttribute('placeholder', 'No limit')
-    }
-
-    await governancePage.page.keyboard.press('Escape')
-    await expect(governancePage.customerDialog).not.toBeVisible({ timeout: 5000 })
+    await governancePage.page.getByTestId('customer-create-cancel-btn').click()
+    await expect(governancePage.customerCreateDialog).not.toBeVisible({ timeout: 5000 })
   })
 
   test('should create a customer', async ({ governancePage }) => {
