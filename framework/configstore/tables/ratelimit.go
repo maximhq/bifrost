@@ -51,6 +51,11 @@ type TableRateLimit struct {
 	// Derived from the owning entity. See TableBudget.IsCalendarAligned.
 	IsCalendarAligned bool `gorm:"-" json:"-"`
 
+	// OwnerType and OwnerID name the one record that owns this row: an entity type slug and the
+	// record's id, or another holder kind such as a virtual key. One pair cannot name two owners.
+	OwnerType *string `gorm:"type:varchar(32);index:idx_rate_limits_owner,priority:1" json:"owner_type,omitempty"`
+	OwnerID   *string `gorm:"type:varchar(255);index:idx_rate_limits_owner,priority:2" json:"owner_id,omitempty"`
+
 	// Config hash is used to detect the changes synced from config.json file
 	// Every time we sync the config.json file, we will update the config hash
 	ConfigHash string `gorm:"type:varchar(255);null" json:"config_hash"`

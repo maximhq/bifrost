@@ -526,6 +526,22 @@ type ConfigStore interface {
 	UpdateTeam(ctx context.Context, team *tables.TableTeam, tx ...*gorm.DB) error
 	DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) error
 
+	// Entity types, records and links: the organization as admin-defined types (see tables.TableEntityType).
+	GetEntityTypes(ctx context.Context, tx ...*gorm.DB) ([]tables.TableEntityType, error)
+	GetEntityType(ctx context.Context, slug string, tx ...*gorm.DB) (*tables.TableEntityType, error)
+	UpsertEntityType(ctx context.Context, entityType *tables.TableEntityType, tx ...*gorm.DB) error
+	DeleteEntityType(ctx context.Context, slug string, tx ...*gorm.DB) error
+	GetEntities(ctx context.Context, params EntitiesQueryParams, tx ...*gorm.DB) ([]tables.TableEntity, int64, error)
+	GetEntity(ctx context.Context, entityType, id string, tx ...*gorm.DB) (*tables.TableEntity, error)
+	GetEntityByName(ctx context.Context, entityType, name string, tx ...*gorm.DB) (*tables.TableEntity, error)
+	GetEntityBySourceID(ctx context.Context, entityType, sourceID string, tx ...*gorm.DB) (*tables.TableEntity, error)
+	CreateEntity(ctx context.Context, entity *tables.TableEntity, tx ...*gorm.DB) error
+	UpdateEntity(ctx context.Context, entity *tables.TableEntity, tx ...*gorm.DB) error
+	DeleteEntity(ctx context.Context, entityType, id string, tx ...*gorm.DB) error
+	GetEntityLinks(ctx context.Context, params EntityLinksQueryParams, tx ...*gorm.DB) ([]tables.TableEntityLink, error)
+	UpsertEntityLink(ctx context.Context, link *tables.TableEntityLink, tx ...*gorm.DB) error
+	DeleteEntityLink(ctx context.Context, childType, childID, parentType, parentID string, tx ...*gorm.DB) error
+
 	// Customer CRUD
 	GetCustomers(ctx context.Context) ([]tables.TableCustomer, error)
 	GetCustomersPaginated(ctx context.Context, params CustomersQueryParams) ([]tables.TableCustomer, int64, error)
