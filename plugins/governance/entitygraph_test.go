@@ -8,6 +8,7 @@ import (
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/entitygraph"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -103,4 +104,85 @@ func TestEntityGraphKeepsThePreviousGraphOnALoop(t *testing.T) {
 		}
 	}})
 	assert.Equal(t, []entitygraph.Ref{customerRef("acme")}, store.EntityGraph().Ancestors(teamRef("payments")))
+}
+
+// chainHarness is an organization with types the store keeps no collection of: regions, which contain
+// teams and sit under customers, and business units, which take people and sit under customers. A
+// deployment hands their links to the graph and their limits through an EntityLimitReader.
+func chainHarness(t *testing.T) *LocalGovernanceStore {
+	t.Helper()
+	teamRL := "rl-team"
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
+		Customers: []configstoreTables.TableCustomer{
+			{ID: "acme", Name: "Acme", Budgets: []configstoreTables.TableBudget{{ID: "b-acme", MaxLimit: 10, ResetDuration: "1d"}}},
+			{ID: "globex", Name: "Globex", Budgets: []configstoreTables.TableBudget{{ID: "b-globex", MaxLimit: 10, ResetDuration: "1d"}}},
+		},
+		Teams: []configstoreTables.TableTeam{{ID: "payments", Name: "Payments", RateLimitID: &teamRL,
+			Budgets: []configstoreTables.TableBudget{{ID: "b-team", MaxLimit: 10, ResetDuration: "1d"}}}},
+		RateLimits: []configstoreTables.TableRateLimit{{ID: teamRL}},
+	}, nil)
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
+	emea := entitygraph.Ref{Type: "region", ID: "emea"}
+	unit := entitygraph.Ref{Type: schemas.EntityTypeBusinessUnit, ID: "eng"}
+	h.live.SetEntityGraphSource(livestore.EntityGraphSource{
+		Types: func() []entitygraph.TypeDef {
+			return []entitygraph.TypeDef{
+				{Slug: schemas.EntityTypeTeam, Attachment: entitygraph.AttachmentUsers},
+				{Slug: schemas.EntityTypeBusinessUnit, Attachment: entitygraph.AttachmentUsers, Order: 1},
+				{Slug: "region", Attachment: entitygraph.AttachmentEntities, MemberTypes: []string{schemas.EntityTypeTeam}, Order: 2},
+				{Slug: schemas.EntityTypeCustomer, Attachment: entitygraph.AttachmentEntities, MemberTypes: []string{"region", schemas.EntityTypeBusinessUnit}, Order: 3},
+			}
+		},
+		Links: func() []entitygraph.Link {
+			return []entitygraph.Link{
+				{Child: teamRef("payments"), Parent: emea},
+				{Child: emea, Parent: customerRef("acme")},
+				{Child: emea, Parent: customerRef("globex")},
+				{Child: unit, Parent: customerRef("globex")},
+			}
+		},
+	})
+	store.SetEntityLimitReader(func(ref entitygraph.Ref) (string, []string, string, bool) {
+		switch ref {
+		case emea:
+			return "EMEA", []string{"b-emea"}, "rl-emea", true
+		case unit:
+			return "Engineering", []string{"b-eng"}, "", true
+		}
+		return "", nil, "", false
+	})
+	return store
+}
+
+// A key's organization is its owner and everything above it, whatever their types; a scope drops
+// only the other customers, and a customer the key names directly replaces its team's.
+func TestKeyChainFollowsTheGraphForAnyType(t *testing.T) {
+	store := chainHarness(t)
+	ctx := func() *schemas.BifrostContext { return schemas.NewBifrostContext(t.Context(), schemas.NoDeadline) }
+	teamKey := &registry.VirtualKey{ID: "vk-team", TeamID: "payments"}
+	unitKey := &registry.VirtualKey{ID: "vk-unit", BusinessUnitID: "eng"}
+
+	budgets, rateLimits := store.organizationLimitsForVirtualKey(ctx(), teamKey)
+	assert.Equal(t, []string{"b-team", "b-emea", "b-acme", "b-globex"}, limitIDsOf(budgets))
+	assert.Equal(t, []string{"rl-team", "rl-emea"}, limitIDsOf(rateLimits))
+	assert.Equal(t, "EMEA", budgets[1].HolderName, "a refusal names the record")
+	assert.Equal(t, "region", budgets[1].HolderKind, "the holder kind is the record's type")
+
+	scoped := ctx()
+	scoped.SetValue(schemas.BifrostContextKeyGovernanceScopedCustomerID, "globex")
+	budgets, _ = store.organizationLimitsForVirtualKey(scoped, teamKey)
+	assert.Equal(t, []string{"b-team", "b-emea", "b-globex"}, limitIDsOf(budgets), "the region still funds a scoped request")
+
+	direct := &registry.VirtualKey{ID: "vk-direct", TeamID: "payments", CustomerID: "acme"}
+	budgets, _ = store.organizationLimitsForVirtualKey(scoped, direct)
+	assert.Equal(t, []string{"b-team", "b-emea", "b-acme"}, limitIDsOf(budgets), "a named customer replaces the team's and ignores the scope")
+
+	budgets, _ = store.organizationLimitsForVirtualKey(ctx(), unitKey)
+	assert.Equal(t, []string{"b-eng", "b-globex"}, limitIDsOf(budgets), "a business unit key is funded like any other owner")
+
+	budgets, _ = store.ChainLimits(ctx(), entitygraph.Ref{Type: schemas.EntityTypeBusinessUnit, ID: "eng"}, "acme")
+	assert.Equal(t, []string{"b-eng"}, limitIDsOf(budgets), "the owner is never scoped away")
+
+	budgets, _ = store.organizationLimitsForVirtualKey(ctx(), &registry.VirtualKey{ID: "vk-none"})
+	assert.Empty(t, budgets, "a key no record owns answers to no organization")
 }
