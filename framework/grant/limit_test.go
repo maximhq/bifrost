@@ -8,6 +8,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Holder kinds derived from an entity type are the kinds the built-in types already use, so limits
+// recorded before entity types existed still name the same holder.
+func TestEntityHolderKinds(t *testing.T) {
+	assert.Equal(t, LimitHolderTeam, EntityLimitHolder(schemas.EntityTypeTeam))
+	assert.Equal(t, LimitHolderBusinessUnit, EntityLimitHolder(schemas.EntityTypeBusinessUnit))
+	assert.Equal(t, LimitHolderCustomer, EntityLimitHolder(schemas.EntityTypeCustomer))
+
+	for entityType, want := range map[string][3]LimitHolderKind{
+		schemas.EntityTypeTeam:         {LimitHolderTeamAccessProfile, LimitHolderTeamAccessProfileProviderConfig, LimitHolderTeamAccessProfileModelConfig},
+		schemas.EntityTypeBusinessUnit: {LimitHolderBusinessUnitAccessProfile, LimitHolderBusinessUnitAccessProfileProviderConfig, LimitHolderBusinessUnitAccessProfileModelConfig},
+		schemas.EntityTypeCustomer:     {LimitHolderCustomerAccessProfile, LimitHolderCustomerAccessProfileProviderConfig, LimitHolderCustomerAccessProfileModelConfig},
+	} {
+		own, providerConfig, modelConfig := EntityAccessProfileHolders(entityType)
+		assert.Equal(t, want, [3]LimitHolderKind{own, providerConfig, modelConfig}, entityType)
+	}
+	own, providerConfig, modelConfig := EntityAccessProfileHolders("department")
+	assert.Equal(t, [3]LimitHolderKind{"department_access_profile", "department_access_profile_provider_config", "department_access_profile_model_config"},
+		[3]LimitHolderKind{own, providerConfig, modelConfig})
+}
+
 // The limits are flat and each says what it covers, so a caller asks one question and never has
 // to know which level of a holder configured what.
 func TestLimitsHeldBy(t *testing.T) {
