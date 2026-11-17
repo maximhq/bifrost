@@ -1264,9 +1264,6 @@
 			"assignOwnedDescription": "<strong>{{name}}</strong> gehört zu {{kind}} <strong>{{owner}}</strong>. Durch die Zuweisung kann der Schlüssel von {{kind}} auf dieses virtuelle MCP zugreifen.",
 			"assignOwnedConfirm": "Zuweisen",
 			"ownerKind": {
-				"team": "Team",
-				"businessUnit": "Geschäftsbereich",
-				"customer": "Kunde",
 				"user": "Benutzer"
 			}
 		},

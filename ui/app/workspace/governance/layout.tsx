@@ -10,6 +10,8 @@ function RouteComponent() {
 	const hasUsersAccess = useRbac(RbacResource.Users, RbacOperation.View);
 	const hasCustomersAccess = useRbac(RbacResource.Customers, RbacOperation.View);
 	const hasBusinessUnitsAccess = useRbac(RbacResource.BusinessUnits, RbacOperation.View);
+	const hasEntitiesAccess = useRbac(RbacResource.Entities, RbacOperation.View);
+	const hasEntityTypesAccess = useRbac(RbacResource.EntityTypes, RbacOperation.View);
 	const hasRbacAccess = useRbac(RbacResource.RBAC, RbacOperation.View);
 	const hasAccessProfilesAccess = useRbac(RbacResource.AccessProfiles, RbacOperation.View);
 
@@ -19,6 +21,8 @@ function RouteComponent() {
 		hasUsersAccess ||
 		hasCustomersAccess ||
 		hasBusinessUnitsAccess ||
+		hasEntitiesAccess ||
+		hasEntityTypesAccess ||
 		hasRbacAccess ||
 		hasAccessProfilesAccess;
 
