@@ -29,7 +29,7 @@ import { getErrorMessage } from "@/lib/store";
 import { useDeleteEntityMutation, useGetEntitiesQuery, useLazyGetEntitiesQuery } from "@/lib/store/apis/entitiesApi";
 import type { EntityRecord, EntityType } from "@/lib/types/entities";
 import type { Budget } from "@/lib/types/governance";
-import { entityLogFilterParam, entityRbacResource, entityTestIdPrefix } from "@/lib/utils/entityRbac";
+import { entityLogSearch, entityRbacResource, entityTestIdPrefix } from "@/lib/utils/entityRbac";
 import { formatCurrency } from "@/lib/utils/governance";
 import { useEntityProfileLimits } from "@enterprise/components/access-profiles/fragments/entityAccessProfileSection";
 import { EntityDetailSheet } from "@enterprise/components/entities/entityDetailSheet";
@@ -210,7 +210,6 @@ export function EntityListView({ entityType }: { entityType: string }) {
 									<TableBody>
 										{records.map((record) => {
 											const profile = profileLimits[record.id];
-											const logParam = entityLogFilterParam(entityType);
 											return (
 												<TableRow
 													key={record.id}
@@ -260,23 +259,17 @@ export function EntityListView({ entityType }: { entityType: string }) {
 																</Button>
 															</DropdownMenuTrigger>
 															<DropdownMenuContent align="end">
-																{logParam && (
-																	<DropdownMenuItem
-																		asChild
-																		className="cursor-pointer"
-																		data-testid={`${prefix}-view-logs-btn-${record.name}`}
+																<DropdownMenuItem asChild className="cursor-pointer" data-testid={`${prefix}-view-logs-btn-${record.name}`}>
+																	<Link
+																		to="/workspace/logs"
+																		search={entityLogSearch(entityType, record.id)}
+																		onClick={(e) => e.stopPropagation()}
+																		onPointerDown={(e) => e.stopPropagation()}
 																	>
-																		<Link
-																			to="/workspace/logs"
-																			search={{ [logParam]: [record.id] }}
-																			onClick={(e) => e.stopPropagation()}
-																			onPointerDown={(e) => e.stopPropagation()}
-																		>
-																			<ScrollText className="h-4 w-4" />
-																			{t("entities.viewLogs")}
-																		</Link>
-																	</DropdownMenuItem>
-																)}
+																		<ScrollText className="h-4 w-4" />
+																		{t("entities.viewLogs")}
+																	</Link>
+																</DropdownMenuItem>
 																{canDelete && (
 																	<DropdownMenuItem
 																		data-testid={`${prefix}-delete-btn-${record.name}`}

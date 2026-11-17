@@ -665,6 +665,8 @@ func (e *relayLogsRecord) Write(ctx context.Context) error {
 	if entry.RoutePath == "" {
 		entry.RoutePath = job.Endpoint
 	}
+	// The job keeps only the start call's team and customer, so those are the records it can name.
+	entry.ApplyEntityContext(nil)
 	if _, err := e.logs.BatchCreateRelayLogsIfNotExists(ctx, []*logstore.RelayLog{entry}); err != nil {
 		return err
 	}

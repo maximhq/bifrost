@@ -26,6 +26,7 @@ import {
 } from "@/lib/types/logs";
 import { metadataFilterQueryValue, normalizeMetadataFilters } from "@/lib/utils/metadataFilters";
 import { getPeriodTimezone, withPeriodTimezone } from "@/lib/utils/timeRange";
+import { withEntityParams } from "@/lib/utils/entityRefs";
 import { baseApi } from "./baseApi";
 import { GetLogByIdArg, normalizeGetLogByIdArg } from "./logsApi.utils";
 
@@ -186,7 +187,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters, pagination, rootsOnly, groupSessions }) => ({
-				url: "/logs",
+				url: withEntityParams("/logs", filters.entity),
 				params: {
 					limit: pagination.limit,
 					offset: pagination.offset,
@@ -237,7 +238,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters, comparePrevious }) => ({
-				url: "/logs/stats",
+				url: withEntityParams("/logs/stats", filters.entity),
 				params: {
 					...buildFilterParams(filters),
 					...(comparePrevious ? { compare_to_previous: true } : {}),
@@ -254,7 +255,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters }) => ({
-				url: "/logs/histogram",
+				url: withEntityParams("/logs/histogram", filters.entity),
 				params: buildFilterParams(filters),
 			}),
 			providesTags: ["Logs"],
@@ -268,7 +269,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters }) => ({
-				url: "/logs/histogram/tokens",
+				url: withEntityParams("/logs/histogram/tokens", filters.entity),
 				params: buildFilterParams(filters),
 			}),
 			providesTags: ["Logs"],
@@ -284,7 +285,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters, bucketSizeSeconds }) => ({
-				url: "/logs/histogram/cost",
+				url: withEntityParams("/logs/histogram/cost", filters.entity),
 				params: { ...buildFilterParams(filters), ...(bucketSizeSeconds ? { bucket_size: bucketSizeSeconds } : {}) },
 			}),
 			providesTags: ["Logs"],
@@ -299,7 +300,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters, groupBy }) => ({
-				url: "/logs/histogram/models",
+				url: withEntityParams("/logs/histogram/models", filters.entity),
 				params: { ...buildFilterParams(filters), ...buildModelGroupByParams(groupBy) },
 			}),
 			providesTags: ["Logs"],
@@ -313,7 +314,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters }) => ({
-				url: "/logs/histogram/latency",
+				url: withEntityParams("/logs/histogram/latency", filters.entity),
 				params: buildFilterParams(filters),
 			}),
 			providesTags: ["Logs"],
@@ -327,7 +328,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters }) => ({
-				url: "/logs/histogram/throughput",
+				url: withEntityParams("/logs/histogram/throughput", filters.entity),
 				params: buildFilterParams(filters),
 			}),
 			providesTags: ["Logs"],
@@ -341,7 +342,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters }) => ({
-				url: "/logs/histogram/throughput/by-provider",
+				url: withEntityParams("/logs/histogram/throughput/by-provider", filters.entity),
 				params: buildFilterParams(filters),
 			}),
 			providesTags: ["Logs"],
@@ -355,7 +356,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters }) => ({
-				url: "/logs/histogram/cost/by-provider",
+				url: withEntityParams("/logs/histogram/cost/by-provider", filters.entity),
 				params: buildFilterParams(filters),
 			}),
 			providesTags: ["Logs"],
@@ -369,7 +370,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters }) => ({
-				url: "/logs/histogram/tokens/by-provider",
+				url: withEntityParams("/logs/histogram/tokens/by-provider", filters.entity),
 				params: buildFilterParams(filters),
 			}),
 			providesTags: ["Logs"],
@@ -383,7 +384,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters }) => ({
-				url: "/logs/histogram/latency/by-provider",
+				url: withEntityParams("/logs/histogram/latency/by-provider", filters.entity),
 				params: buildFilterParams(filters),
 			}),
 			providesTags: ["Logs"],
@@ -402,7 +403,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters, limit, all, groupBy }) => ({
-				url: "/logs/rankings",
+				url: withEntityParams("/logs/rankings", filters.entity),
 				params: { ...buildFilterParams(filters), ...buildRankingLimitParams(limit, all), ...buildModelGroupByParams(groupBy) },
 			}),
 			providesTags: ["Logs"],
@@ -418,7 +419,7 @@ export const logsApi = baseApi.injectEndpoints({
 			}
 		>({
 			query: ({ filters, dimension, limit, all }) => ({
-				url: "/logs/rankings/by-dimension",
+				url: withEntityParams("/logs/rankings/by-dimension", filters.entity),
 				params: { ...buildFilterParams(filters), dimension, ...buildRankingLimitParams(limit, all) },
 			}),
 			providesTags: ["Logs"],
@@ -483,11 +484,15 @@ export const logsApi = baseApi.injectEndpoints({
 		}),
 
 		recalculateLogCosts: builder.mutation<RecalculateCostResponse, { filters: LogFilters; limit?: number }>({
-			query: ({ filters, limit }) => ({
-				url: "/logs/recalculate-cost",
-				method: "POST",
-				body: { filters: withPeriodTimezone(filters), limit },
-			}),
+			query: ({ filters, limit }) => {
+				// The JSON body names the records entity_ids; the query string calls them entity.
+				const { entity, ...rest } = withPeriodTimezone(filters);
+				return {
+					url: "/logs/recalculate-cost",
+					method: "POST",
+					body: { filters: { ...rest, ...(entity?.length ? { entity_ids: entity } : {}) }, limit },
+				};
+			},
 			invalidatesTags: ["Logs"],
 		}),
 

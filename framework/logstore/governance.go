@@ -50,8 +50,11 @@ func (l *MCPToolLog) ApplyGovernanceContext(ctx *schemas.BifrostContext) {
 		businessUnitIDs: &l.BusinessUnitIDsParsed, businessUnitNames: &l.BusinessUnitNamesParsed,
 		budgetIDs: &l.BudgetIDsParsed, rateLimitIDs: &l.RateLimitIDsParsed,
 	})
+	l.ApplyEntityContext(ctx)
 }
 
+// ApplyGovernanceContext records the request's governance attribution on an agent log row, with the
+// same snapshot rules as the MCP tool log.
 func (l *AgentLog) ApplyGovernanceContext(ctx *schemas.BifrostContext) {
 	if l == nil {
 		return
@@ -68,8 +71,11 @@ func (l *AgentLog) ApplyGovernanceContext(ctx *schemas.BifrostContext) {
 		businessUnitIDs: &l.BusinessUnitIDsParsed, businessUnitNames: &l.BusinessUnitNamesParsed,
 		budgetIDs: &l.BudgetIDsParsed, rateLimitIDs: &l.RateLimitIDsParsed,
 	})
+	l.ApplyEntityContext(ctx)
 }
 
+// applyGovernanceContext writes the context's governance ids and names onto the target fields,
+// leaving a field alone when the context does not carry it.
 func applyGovernanceContext(ctx *schemas.BifrostContext, target governanceSnapshotTarget) {
 	if ctx == nil {
 		return
@@ -160,5 +166,129 @@ func (l *RelayLog) ApplyGovernanceContext(ctx *schemas.BifrostContext) {
 		customerIDs: &l.CustomerIDsParsed, customerNames: &l.CustomerNamesParsed,
 		businessUnitIDs: &l.BusinessUnitIDsParsed, businessUnitNames: &l.BusinessUnitNamesParsed,
 		budgetIDs: &l.BudgetIDsParsed, rateLimitIDs: &l.RateLimitIDsParsed,
+	})
+	l.ApplyEntityContext(ctx)
+}
+
+// EntityID is how entity_ids stores one organization record; see schemas.EntityKey.
+func EntityID(entityType, id string) string {
+	return schemas.EntityKey(entityType, id)
+}
+
+// entityAttribution is the per-type attribution a row already carries. It is folded into entity_ids
+// so builds that stamp only the team, customer and business unit keys still record those records.
+type entityAttribution struct {
+	teamID, customerID, businessUnitID    *string
+	teamIDs, customerIDs, businessUnitIDs []string
+}
+
+// mergeEntityIDs adds every record the request is attributed to onto existing, once each. Existing
+// values are kept, as everywhere else in the snapshot: a later hook with less context never removes
+// a record an earlier one knew.
+func mergeEntityIDs(existing []string, refs []schemas.EntityRef, row entityAttribution) []string {
+	merged := slices.Clone(existing)
+	seen := make(map[string]struct{}, len(merged))
+	for _, value := range merged {
+		seen[value] = struct{}{}
+	}
+	add := func(entityType, id string) {
+		if entityType == "" || id == "" {
+			return
+		}
+		value := EntityID(entityType, id)
+		if _, ok := seen[value]; ok {
+			return
+		}
+		seen[value] = struct{}{}
+		merged = append(merged, value)
+	}
+	for _, ref := range refs {
+		add(ref.Type, ref.ID)
+	}
+	for _, set := range []struct {
+		entityType string
+		scalar     *string
+		ids        []string
+	}{
+		{schemas.EntityTypeTeam, row.teamID, row.teamIDs},
+		{schemas.EntityTypeCustomer, row.customerID, row.customerIDs},
+		{schemas.EntityTypeBusinessUnit, row.businessUnitID, row.businessUnitIDs},
+	} {
+		if set.scalar != nil {
+			add(set.entityType, *set.scalar)
+		}
+		for _, id := range set.ids {
+			add(set.entityType, id)
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	return merged
+}
+
+// contextEntities reads the request's full entity set; nil when governance stamped none.
+func contextEntities(ctx *schemas.BifrostContext) []schemas.EntityRef {
+	if ctx == nil {
+		return nil
+	}
+	refs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceEntities).([]schemas.EntityRef)
+	return refs
+}
+
+// ApplyEntityContext records every organization record the request is attributed to, of any entity
+// type, in entity_ids. Call it after the row's team, customer and business unit fields are set.
+func (l *Log) ApplyEntityContext(ctx *schemas.BifrostContext) {
+	if l == nil {
+		return
+	}
+	l.EntityIDsParsed = mergeEntityIDs(l.EntityIDsParsed, contextEntities(ctx), entityAttribution{
+		teamID: l.TeamID, customerID: l.CustomerID, businessUnitID: l.BusinessUnitID,
+		teamIDs: l.TeamIDsParsed, customerIDs: l.CustomerIDsParsed, businessUnitIDs: l.BusinessUnitIDsParsed,
+	})
+}
+
+// ApplyEntityContext records every organization record the tool call is attributed to in entity_ids.
+func (l *MCPToolLog) ApplyEntityContext(ctx *schemas.BifrostContext) {
+	if l == nil {
+		return
+	}
+	l.EntityIDsParsed = mergeEntityIDs(l.EntityIDsParsed, contextEntities(ctx), entityAttribution{
+		teamID: l.TeamID, customerID: l.CustomerID, businessUnitID: l.BusinessUnitID,
+		teamIDs: l.TeamIDsParsed, customerIDs: l.CustomerIDsParsed, businessUnitIDs: l.BusinessUnitIDsParsed,
+	})
+}
+
+// ApplyEntityContext records every organization record the agent operation is attributed to in entity_ids.
+func (l *AgentLog) ApplyEntityContext(ctx *schemas.BifrostContext) {
+	if l == nil {
+		return
+	}
+	l.EntityIDsParsed = mergeEntityIDs(l.EntityIDsParsed, contextEntities(ctx), entityAttribution{
+		teamID: l.TeamID, customerID: l.CustomerID, businessUnitID: l.BusinessUnitID,
+		teamIDs: l.TeamIDsParsed, customerIDs: l.CustomerIDsParsed, businessUnitIDs: l.BusinessUnitIDsParsed,
+	})
+}
+
+// ApplyEntityContext records every organization record the relay call is attributed to in entity_ids.
+func (l *RelayLog) ApplyEntityContext(ctx *schemas.BifrostContext) {
+	if l == nil {
+		return
+	}
+	l.EntityIDsParsed = mergeEntityIDs(l.EntityIDsParsed, contextEntities(ctx), entityAttribution{
+		teamID: l.TeamID, customerID: l.CustomerID, businessUnitID: l.BusinessUnitID,
+		teamIDs: l.TeamIDsParsed, customerIDs: l.CustomerIDsParsed, businessUnitIDs: l.BusinessUnitIDsParsed,
+	})
+}
+
+// ApplyEntityRefs records the given records, plus the row's own team, customer and business unit, in
+// entity_ids. It is for writers that resolve attribution without a request context.
+func (l *MCPToolLog) ApplyEntityRefs(refs []schemas.EntityRef) {
+	if l == nil {
+		return
+	}
+	l.EntityIDsParsed = mergeEntityIDs(l.EntityIDsParsed, refs, entityAttribution{
+		teamID: l.TeamID, customerID: l.CustomerID, businessUnitID: l.BusinessUnitID,
+		teamIDs: l.TeamIDsParsed, customerIDs: l.CustomerIDsParsed, businessUnitIDs: l.BusinessUnitIDsParsed,
 	})
 }
