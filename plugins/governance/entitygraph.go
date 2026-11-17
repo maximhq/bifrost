@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/entitygraph"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
@@ -25,42 +26,55 @@ func (gs *LocalGovernanceStore) SetEntityLimitReader(read EntityLimitReader) {
 	gs.entityLimitReader.Store(&read)
 }
 
-// EntityLimits returns the limits a record holds directly, named after the record: a team's and a
-// customer's from their collections, any other type's from the Entities collection (the limits its
-// owner pair names) or, for a type a deployment keeps in a table of its own, its EntityLimitReader.
+// Entity returns a record the live store holds, read-only.
+func (gs *LocalGovernanceStore) Entity(ref entitygraph.Ref) (*registry.Entity, bool) {
+	return gs.live.Collections.Entities.Get(registry.EntityKey(ref.Type, ref.ID))
+}
+
+// EntityName returns a record's display name, or "" when the store does not hold it.
+func (gs *LocalGovernanceStore) EntityName(ref entitygraph.Ref) string {
+	if record, ok := gs.Entity(ref); ok {
+		return record.Name
+	}
+	return ""
+}
+
+// EntityLimits returns the limits a record holds directly, named after the record: the budgets and
+// rate limit its owner pair names or, for a type a deployment keeps in a table of its own, what its
+// EntityLimitReader returns.
 func (gs *LocalGovernanceStore) EntityLimits(_ context.Context, ref entitygraph.Ref) (budgets []schemas.Limit, rateLimits []schemas.Limit) {
 	var name, rateLimitID string
 	var budgetIDs []string
-	switch ref.Type {
-	case schemas.EntityTypeTeam:
-		team, ok := gs.live.Collections.Teams.Get(ref.ID)
-		if !ok {
-			return nil, nil
-		}
-		name, budgetIDs, rateLimitID = team.Name, team.BudgetIDs, team.RateLimitID
-	case schemas.EntityTypeCustomer:
-		customer, ok := gs.live.Collections.Customers.Get(ref.ID)
-		if !ok {
-			return nil, nil
-		}
-		name, budgetIDs, rateLimitID = customer.Name, customer.BudgetIDs, customer.RateLimitID
-	default:
-		if record, ok := gs.live.Collections.Entities.Get(registry.EntityKey(ref.Type, ref.ID)); ok && (len(record.BudgetIDs) > 0 || record.RateLimitID != "") {
-			name, budgetIDs, rateLimitID = record.Name, record.BudgetIDs, record.RateLimitID
-			break
-		}
-		read := gs.entityLimitReader.Load()
-		if read == nil {
-			return nil, nil
-		}
-		var ok bool
+	if record, ok := gs.Entity(ref); ok && (len(record.BudgetIDs) > 0 || record.RateLimitID != "") {
+		name, budgetIDs, rateLimitID = record.Name, record.BudgetIDs, record.RateLimitID
+	} else if read := gs.entityLimitReader.Load(); read != nil {
 		if name, budgetIDs, rateLimitID, ok = (*read)(ref); !ok {
 			return nil, nil
 		}
+	} else {
+		return nil, nil
 	}
 	holder := grant.EntityLimitHolder(ref.Type)
 	return grant.LimitsHeldBy(holder, ref.ID, name, "", "", budgetIDs...),
 		grant.LimitsHeldBy(holder, ref.ID, name, "", "", idList(rateLimitID)...)
+}
+
+// CollectEntityBudgets returns the live budgets a record holds, or nil when it holds none.
+func (gs *LocalGovernanceStore) CollectEntityBudgets(ctx context.Context, ref entitygraph.Ref) []*configstoreTables.TableBudget {
+	record, ok := gs.Entity(ref)
+	if !ok {
+		return nil
+	}
+	return gs.loadBudgets(ctx, record.BudgetIDs)
+}
+
+// CollectEntityRateLimits returns the live rate limit a record holds (at most one), or nil.
+func (gs *LocalGovernanceStore) CollectEntityRateLimits(ctx context.Context, ref entitygraph.Ref) []*configstoreTables.TableRateLimit {
+	record, ok := gs.Entity(ref)
+	if !ok {
+		return nil
+	}
+	return gs.loadRateLimits(ctx, record.RateLimitID)
 }
 
 // ChainLimits returns the limits held by owner and by every record it sits under, each record once.
@@ -82,21 +96,11 @@ func (gs *LocalGovernanceStore) ChainLimits(ctx context.Context, owner entitygra
 	return budgets, rateLimits
 }
 
-// VirtualKeyOwner names the record that owns a key: its team, customer or business unit, whichever
-// column is set, in that order, or else the record its owner pair names. False for a key no record
+// VirtualKeyOwner names the record that owns a key, from its owner pair. False for a key no record
 // owns, including one a user owns.
 func VirtualKeyOwner(vk *registry.VirtualKey) (entitygraph.Ref, bool) {
-	switch {
-	case vk == nil:
+	if vk == nil || vk.OwnerType == "" || vk.OwnerType == "user" || vk.OwnerID == "" {
 		return entitygraph.Ref{}, false
-	case vk.TeamID != "":
-		return entitygraph.Ref{Type: schemas.EntityTypeTeam, ID: vk.TeamID}, true
-	case vk.CustomerID != "":
-		return entitygraph.Ref{Type: schemas.EntityTypeCustomer, ID: vk.CustomerID}, true
-	case vk.BusinessUnitID != "":
-		return entitygraph.Ref{Type: schemas.EntityTypeBusinessUnit, ID: vk.BusinessUnitID}, true
-	case vk.OwnerType != "" && vk.OwnerType != "user" && vk.OwnerID != "":
-		return entitygraph.Ref{Type: vk.OwnerType, ID: vk.OwnerID}, true
 	}
-	return entitygraph.Ref{}, false
+	return entitygraph.Ref{Type: vk.OwnerType, ID: vk.OwnerID}, true
 }

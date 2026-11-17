@@ -11,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/entitygraph"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/stretchr/testify/require"
@@ -450,11 +451,11 @@ func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 
 	teamBudget := buildBudgetWithUsage("bg-team-budget", 200, 33, "1h")
 	teamBudget.LastReset = now.Add(-2 * time.Hour)
-	h.putTeam(buildTeam("bg-team", "Budget refresh team", teamBudget))
+	h.putEntity(buildTeam("bg-team", "Budget refresh team", teamBudget))
 
 	customerBudget := buildBudgetWithUsage("bg-customer-budget", 300, 21, "1h")
 	customerBudget.LastReset = now.Add(-2 * time.Hour)
-	h.putCustomer(buildCustomer("bg-customer", "Budget refresh customer", customerBudget))
+	h.putEntity(buildCustomer("bg-customer", "Budget refresh customer", customerBudget))
 
 	reset := store.ResetExpiredBudgetsInMemory(ctx, true)
 	if len(reset) != 3 {
@@ -487,20 +488,14 @@ func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 		t.Fatalf("expected unexpired sibling budget untouched at 7, got %f", gotFresh.CurrentUsage)
 	}
 
-	gotTeam, ok := store.live.Collections.Teams.Get("bg-team")
-	if !ok || gotTeam == nil {
-		t.Fatal("expected team to remain loaded")
-	}
-	if teamBudgets := store.CollectTeamBudgets(ctx, gotTeam.ID); len(teamBudgets) != 1 || teamBudgets[0].CurrentUsage != 0 {
-		t.Fatalf("expected team budget zeroed after background reset, got %+v", teamBudgets)
+	teamBudgets := store.CollectEntityBudgets(ctx, entitygraph.Ref{Type: schemas.EntityTypeTeam, ID: "bg-team"})
+	if len(teamBudgets) != 1 || teamBudgets[0].CurrentUsage != 0 {
+		t.Fatalf("expected team budget zeroed after background refresh, got %+v", teamBudgets)
 	}
 
-	gotCustomer, ok := store.live.Collections.Customers.Get("bg-customer")
-	if !ok || gotCustomer == nil {
-		t.Fatal("expected customer to remain loaded")
-	}
-	if customerBudgets := store.CollectCustomerBudgets(ctx, gotCustomer.ID); len(customerBudgets) != 1 || customerBudgets[0].CurrentUsage != 0 {
-		t.Fatalf("expected customer budget zeroed after background reset, got %+v", customerBudgets)
+	customerBudgets := store.CollectEntityBudgets(ctx, entitygraph.Ref{Type: schemas.EntityTypeCustomer, ID: "bg-customer"})
+	if len(customerBudgets) != 1 || customerBudgets[0].CurrentUsage != 0 {
+		t.Fatalf("expected customer budget zeroed after background refresh, got %+v", customerBudgets)
 	}
 }
 

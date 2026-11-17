@@ -8,22 +8,20 @@ import (
 	"gorm.io/gorm"
 )
 
-// TableTeam represents a team entity with budget, rate limit and customer association
-type TableTeam struct {
+// LegacyTeam is a row of the retired governance_teams table. Teams are entity records now; this
+// model is kept only for migrations and the one-time entity cutover, and nothing else reads or
+// writes the table.
+type LegacyTeam struct {
 	ID          string  `gorm:"primaryKey;type:varchar(255)" json:"id"`
 	Name        string  `gorm:"type:varchar(255);not null;uniqueIndex" json:"name"`
 	CustomerID  *string `gorm:"type:varchar(255);index" json:"customer_id,omitempty"` // A team can belong to a customer
 	RateLimitID *string `gorm:"type:varchar(255);index" json:"rate_limit_id,omitempty"`
 	SourceID    *string `gorm:"type:varchar(255);uniqueIndex" json:"source_id,omitempty"`
 
-	// Relationships
-	Customer    *TableCustomer    `gorm:"foreignKey:CustomerID" json:"customer,omitempty"`
-	Budgets     []TableBudget     `gorm:"foreignKey:TeamID;constraint:OnDelete:CASCADE" json:"budgets,omitempty"` // Multiple budgets with different reset intervals
-	RateLimit   *TableRateLimit   `gorm:"foreignKey:RateLimitID" json:"rate_limit,omitempty"`
-	VirtualKeys []TableVirtualKey `gorm:"foreignKey:TeamID" json:"virtual_keys,omitempty"`
-
-	// Computed (not a DB column) — populated via correlated subquery in query layer, hence no migration
-	VirtualKeyCount int64 `gorm:"->;-:migration" json:"virtual_key_count"`
+	// Relationships, as the old migrations declared them.
+	Customer  *LegacyCustomer     `gorm:"foreignKey:CustomerID" json:"customer,omitempty"`
+	Budgets   []LegacyOwnedBudget `gorm:"foreignKey:TeamID;constraint:OnDelete:CASCADE" json:"budgets,omitempty"`
+	RateLimit *TableRateLimit     `gorm:"foreignKey:RateLimitID" json:"rate_limit,omitempty"`
 
 	Profile       *string        `gorm:"type:text" json:"-"`
 	ParsedProfile map[string]any `gorm:"-" json:"profile"`
@@ -58,10 +56,10 @@ type TableTeam struct {
 }
 
 // TableName sets the table name for each model
-func (TableTeam) TableName() string { return "governance_teams" }
+func (LegacyTeam) TableName() string { return "governance_teams" }
 
-// BeforeSave hook for TableTeam to serialize JSON fields
-func (t *TableTeam) BeforeSave(tx *gorm.DB) error {
+// BeforeSave hook for LegacyTeam to serialize JSON fields
+func (t *LegacyTeam) BeforeSave(tx *gorm.DB) error {
 	if t.SourceID != nil {
 		v := strings.TrimSpace(*t.SourceID)
 		if v == "" {
@@ -100,11 +98,8 @@ func (t *TableTeam) BeforeSave(tx *gorm.DB) error {
 	return nil
 }
 
-// AfterFind hook for TableTeam to deserialize JSON fields and propagate
-// calendar_aligned down to owned budgets / rate_limit. The reset path reads
-// the stamped value off the budget / rate_limit; the governance store's
-// Update*InMemory paths re-stamp on every team update.
-func (t *TableTeam) AfterFind(tx *gorm.DB) error {
+// AfterFind deserializes the JSON fields.
+func (t *LegacyTeam) AfterFind(tx *gorm.DB) error {
 	if t.Profile != nil {
 		if err := json.Unmarshal([]byte(*t.Profile), &t.ParsedProfile); err != nil {
 			return err
@@ -120,6 +115,29 @@ func (t *TableTeam) AfterFind(tx *gorm.DB) error {
 			return err
 		}
 	}
-	StampCalendarAlignment(t.CalendarAligned, t.Budgets, t.RateLimit)
 	return nil
 }
+
+// LegacyOwnedBudget is the owner columns of a governance_budgets row as the retired per-kind owners
+// referenced them. Migrations only.
+type LegacyOwnedBudget struct {
+	ID             string  `gorm:"primaryKey;type:varchar(255)"`
+	TeamID         *string `gorm:"type:varchar(255);index"`
+	CustomerID     *string `gorm:"type:varchar(255);index"`
+	BusinessUnitID *string `gorm:"type:varchar(255);index"`
+}
+
+// TableName sets the table name.
+func (LegacyOwnedBudget) TableName() string { return "governance_budgets" }
+
+// LegacyOwnedVirtualKey is the owner columns of a governance_virtual_keys row, retired in favour of
+// the owner pair. Migrations and the cutover only.
+type LegacyOwnedVirtualKey struct {
+	ID             string  `gorm:"primaryKey;type:varchar(255)"`
+	TeamID         *string `gorm:"type:varchar(255);index"`
+	CustomerID     *string `gorm:"type:varchar(255);index"`
+	BusinessUnitID *string `gorm:"type:varchar(255);index"`
+}
+
+// TableName sets the table name.
+func (LegacyOwnedVirtualKey) TableName() string { return "governance_virtual_keys" }

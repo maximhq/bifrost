@@ -648,27 +648,37 @@ func seedProviders(ctx context.Context, db *gorm.DB, prefix string, now time.Tim
 	return nil
 }
 
-// seedGovernance writes customers, teams, budgets, rate limits, VKs, and VK provider configs.
+// seedGovernance writes customer and team records with their links, budgets, rate limits, VKs, and VK provider configs.
 func seedGovernance(ctx context.Context, db *gorm.DB, prefix string, now time.Time) error {
 	tiggingsCustomer := prefix + "-customer-tiggings"
 	outsideCustomer := prefix + "-customer-outside"
 	tiggingsTeam := prefix + "-team-tiggings"
 	outsideTeam := prefix + "-team-outside"
-	for _, customer := range []tables.TableCustomer{{ID: tiggingsCustomer, Name: "Tiggings Customer", CreatedAt: now, UpdatedAt: now}, {ID: outsideCustomer, Name: "Outside Customer", CreatedAt: now, UpdatedAt: now}} {
-		if err := db.WithContext(ctx).Where("id = ?", customer.ID).Assign(customer).FirstOrCreate(&customer).Error; err != nil {
+	records := []tables.TableEntity{
+		{EntityType: tables.EntityTypeCustomer, ID: tiggingsCustomer, Name: "Tiggings Customer", CreatedAt: now, UpdatedAt: now},
+		{EntityType: tables.EntityTypeCustomer, ID: outsideCustomer, Name: "Outside Customer", CreatedAt: now, UpdatedAt: now},
+		{EntityType: tables.EntityTypeTeam, ID: tiggingsTeam, Name: "Tiggings", CreatedAt: now, UpdatedAt: now},
+		{EntityType: tables.EntityTypeTeam, ID: outsideTeam, Name: "Outside Team", CreatedAt: now, UpdatedAt: now},
+	}
+	for _, record := range records {
+		if err := db.WithContext(ctx).Where("entity_type = ? AND id = ?", record.EntityType, record.ID).Assign(record).FirstOrCreate(&record).Error; err != nil {
 			return err
 		}
 	}
-	for _, team := range []tables.TableTeam{{ID: tiggingsTeam, Name: "Tiggings", CustomerID: &tiggingsCustomer, CreatedAt: now, UpdatedAt: now}, {ID: outsideTeam, Name: "Outside Team", CustomerID: &outsideCustomer, CreatedAt: now, UpdatedAt: now}} {
-		if err := db.WithContext(ctx).Where("id = ?", team.ID).Assign(team).FirstOrCreate(&team).Error; err != nil {
+	for team, customer := range map[string]string{tiggingsTeam: tiggingsCustomer, outsideTeam: outsideCustomer} {
+		link := tables.TableEntityLink{ChildType: tables.EntityTypeTeam, ChildID: team, ParentType: tables.EntityTypeCustomer, ParentID: customer,
+			IsPrimary: true, Source: tables.EntityLinkSourceManual, CreatedAt: now}
+		if err := db.WithContext(ctx).Where("child_type = ? AND child_id = ? AND parent_type = ? AND parent_id = ?", link.ChildType, link.ChildID, link.ParentType, link.ParentID).
+			Assign(link).FirstOrCreate(&link).Error; err != nil {
 			return err
 		}
 	}
+	teamOwner := tables.EntityTypeTeam
 	active := new(true)
 	for _, vk := range []tables.TableVirtualKey{
-		{ID: prefix + "-vk-user-team", Name: "E2E User Team VK", Value: *schemas.NewSecretVar(prefix + "-vk-user-team-secret"), IsActive: active, TeamID: &tiggingsTeam, CreatedAt: now, UpdatedAt: now},
-		{ID: prefix + "-vk-team-only", Name: "E2E Team Only VK", Value: *schemas.NewSecretVar(prefix + "-vk-team-only-secret"), IsActive: active, TeamID: &tiggingsTeam, CreatedAt: now, UpdatedAt: now},
-		{ID: prefix + "-vk-outside", Name: "E2E Outside VK", Value: *schemas.NewSecretVar(prefix + "-vk-outside-secret"), IsActive: active, TeamID: &outsideTeam, CreatedAt: now, UpdatedAt: now},
+		{ID: prefix + "-vk-user-team", Name: "E2E User Team VK", Value: *schemas.NewSecretVar(prefix + "-vk-user-team-secret"), IsActive: active, OwnerType: &teamOwner, OwnerID: &tiggingsTeam, CreatedAt: now, UpdatedAt: now},
+		{ID: prefix + "-vk-team-only", Name: "E2E Team Only VK", Value: *schemas.NewSecretVar(prefix + "-vk-team-only-secret"), IsActive: active, OwnerType: &teamOwner, OwnerID: &tiggingsTeam, CreatedAt: now, UpdatedAt: now},
+		{ID: prefix + "-vk-outside", Name: "E2E Outside VK", Value: *schemas.NewSecretVar(prefix + "-vk-outside-secret"), IsActive: active, OwnerType: &teamOwner, OwnerID: &outsideTeam, CreatedAt: now, UpdatedAt: now},
 	} {
 		if err := db.WithContext(ctx).Where("id = ?", vk.ID).Assign(vk).FirstOrCreate(&vk).Error; err != nil {
 			return err

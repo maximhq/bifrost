@@ -28,20 +28,17 @@ func TestCollectHierarchy_ScopedCustomerSkipsScalarTeamCustomer(t *testing.T) {
 
 	team := buildTeam("team1", "Team 1", teamBudget)
 	customer := buildCustomer("customer1", "Customer 1", customerBudget)
-	customer.RateLimitID = &customerRL.ID
-	team.CustomerID = &customer.ID
-	team.Customer = customer
+	customer.RateLimit = customerRL
 
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", vkBudget)
-	vk.TeamID = &team.ID
-	vk.Team = team
+	ownedBy(vk, team)
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*vkBudget, *teamBudget, *customerBudget},
 		RateLimits:  []configstoreTables.TableRateLimit{*customerRL},
-		Teams:       []configstoreTables.TableTeam{*team},
-		Customers:   []configstoreTables.TableCustomer{*customer},
+		Entities:    []configstoreTables.TableEntity{*team, *customer},
+		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 	}, nil, nil)
 	require.NoError(t, err)
 
@@ -105,18 +102,15 @@ func TestEvaluate_ScopedCustomerSkipsScalarTeamCustomerEnforcement(t *testing.T)
 
 	team := buildTeam("team1", "Team 1", teamBudget)
 	customer := buildCustomer("customer1", "Customer 1", customerBudget)
-	team.CustomerID = &customer.ID
-	team.Customer = customer
 
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", vkBudget)
-	vk.TeamID = &team.ID
-	vk.Team = team
+	ownedBy(vk, team)
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*vkBudget, *teamBudget, *customerBudget},
-		Teams:       []configstoreTables.TableTeam{*team},
-		Customers:   []configstoreTables.TableCustomer{*customer},
+		Entities:    []configstoreTables.TableEntity{*team, *customer},
+		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 	}, nil, nil)
 	require.NoError(t, err)
 

@@ -107,14 +107,9 @@ func TestVirtualKeyAssignedUserSerialization(t *testing.T) {
 	})
 }
 
-// TestVirtualKeyOwnerMutualExclusion pins that a key belongs to at most one owner. The owner is
-// what decides whose money a request spends and whose access profile the key answers to, so a key
-// claiming two of them has no answer to either question.
-//
-// Every pair is exercised rather than just the team/customer one the check originally covered:
-// business_unit_id joined team_id and customer_id as an owner, and a pairwise check is exactly the
-// kind that leaves a new pair unguarded.
-func TestVirtualKeyOwnerMutualExclusion(t *testing.T) {
+// TestVirtualKeyOwnerPair pins that a key names its one owner with a type and an id. The owner
+// decides whose money a request spends, so a half-named owner must never save.
+func TestVirtualKeyOwnerPair(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
@@ -131,61 +126,53 @@ func TestVirtualKeyOwnerMutualExclusion(t *testing.T) {
 	}
 
 	t.Run("one owner is allowed", func(t *testing.T) {
-		for _, tc := range []struct {
-			name  string
-			apply func(*TableVirtualKey)
-		}{
-			{"team", func(vk *TableVirtualKey) { vk.TeamID = ptr("team-1") }},
-			{"customer", func(vk *TableVirtualKey) { vk.CustomerID = ptr("cust-1") }},
-			{"business unit", func(vk *TableVirtualKey) { vk.BusinessUnitID = ptr("bu-1") }},
-			{"none", func(vk *TableVirtualKey) {}},
-		} {
-			vk := newKey("solo-" + tc.name)
-			tc.apply(&vk)
-			require.NoError(t, db.Create(&vk).Error, "a key owned by %s alone must save", tc.name)
+		for _, ownerType := range []string{"team", "customer", "business_unit", "none"} {
+			vk := newKey("solo-" + ownerType)
+			if ownerType != "none" {
+				vk.OwnerType, vk.OwnerID = ptr(ownerType), ptr(ownerType+"-1")
+			}
+			require.NoError(t, db.Create(&vk).Error, "a key owned by %s alone must save", ownerType)
 		}
 	})
 
-	t.Run("a blank owner id is no owner", func(t *testing.T) {
-		// JSON decoding turns "team_id": "" into a pointer to an empty string. Counted as an owner it
-		// would store an owner nothing resolves, and would make a body naming one real owner beside a
-		// blank one read as two.
+	t.Run("a blank owner is no owner", func(t *testing.T) {
+		// JSON decoding turns "owner_id": "" into a pointer to an empty string, which must not store
+		// an owner nothing resolves.
 		vk := newKey("blank-owner")
-		vk.TeamID, vk.CustomerID, vk.BusinessUnitID = ptr(""), ptr("   "), ptr("bu-1")
-		require.NoError(t, db.Create(&vk).Error, "blank owner ids must not count as owners")
+		vk.OwnerType, vk.OwnerID = ptr("  "), ptr("")
+		require.NoError(t, db.Create(&vk).Error, "a blank owner pair must save as no owner")
 
 		var stored TableVirtualKey
 		require.NoError(t, db.First(&stored, "id = ?", vk.ID).Error)
-		assert.Nil(t, stored.TeamID, "a blank team id is stored as no team")
-		assert.Nil(t, stored.CustomerID, "a whitespace customer id is stored as no customer")
-		require.NotNil(t, stored.BusinessUnitID)
-		assert.Equal(t, "bu-1", *stored.BusinessUnitID, "the one real owner survives")
+		assert.Nil(t, stored.OwnerType)
+		assert.Nil(t, stored.OwnerID)
 	})
 
-	t.Run("two owners are rejected", func(t *testing.T) {
-		for _, tc := range []struct {
-			name  string
-			apply func(*TableVirtualKey)
-		}{
-			{"team and customer", func(vk *TableVirtualKey) {
-				vk.TeamID, vk.CustomerID = ptr("team-1"), ptr("cust-1")
-			}},
-			{"team and business unit", func(vk *TableVirtualKey) {
-				vk.TeamID, vk.BusinessUnitID = ptr("team-1"), ptr("bu-1")
-			}},
-			{"customer and business unit", func(vk *TableVirtualKey) {
-				vk.CustomerID, vk.BusinessUnitID = ptr("cust-1"), ptr("bu-1")
-			}},
-			{"all three", func(vk *TableVirtualKey) {
-				vk.TeamID, vk.CustomerID, vk.BusinessUnitID = ptr("team-1"), ptr("cust-1"), ptr("bu-1")
-			}},
+	t.Run("a half-named owner is rejected", func(t *testing.T) {
+		for name, apply := range map[string]func(*TableVirtualKey){
+			"type only":          func(vk *TableVirtualKey) { vk.OwnerType = ptr("team") },
+			"id only":            func(vk *TableVirtualKey) { vk.OwnerID = ptr("team-1") },
+			"type with blank id": func(vk *TableVirtualKey) { vk.OwnerType, vk.OwnerID = ptr("team"), ptr(" ") },
+			"blank type with id": func(vk *TableVirtualKey) { vk.OwnerType, vk.OwnerID = ptr(""), ptr("team-1") },
 		} {
-			vk := newKey("dual-" + tc.name)
-			tc.apply(&vk)
+			vk := newKey("half-" + strings.ReplaceAll(name, " ", "-"))
+			apply(&vk)
 			err := db.Create(&vk).Error
-			require.Error(t, err, "a key owned by %s must be rejected", tc.name)
-			assert.Contains(t, err.Error(), "more than one of team, customer or business unit")
+			require.Error(t, err, "a key with %s must be rejected", name)
+			assert.Contains(t, err.Error(), "needs both a type and an id")
 		}
+	})
+
+	t.Run("owner helpers", func(t *testing.T) {
+		vk := newKey("helpers")
+		vk.OwnerType, vk.OwnerID = ptr("team"), ptr("team-1")
+		assert.True(t, vk.OwnerIs("team", "team-1"))
+		assert.False(t, vk.OwnerIs("customer", "team-1"))
+		id, ok := vk.OwnerOfType("team")
+		assert.True(t, ok)
+		assert.Equal(t, "team-1", id)
+		_, ok = vk.OwnerOfType("customer")
+		assert.False(t, ok)
 	})
 }
 

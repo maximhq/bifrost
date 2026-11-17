@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"testing"
 
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -19,8 +20,8 @@ type entityLinkReloadManager struct {
 	fail    error
 }
 
-// ReloadEntityLinks records the reload and returns the configured failure.
-func (m *entityLinkReloadManager) ReloadEntityLinks(context.Context) error {
+// ReloadEntity records the reload, which re-reads the record's links, and returns the configured failure.
+func (m *entityLinkReloadManager) ReloadEntity(context.Context, string, string, ...livestore.RefreshOption) error {
 	m.reloads++
 	return m.fail
 }

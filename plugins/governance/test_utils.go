@@ -169,28 +169,24 @@ func buildRateLimitWithUsage(id string, tokenMaxLimit, tokenUsage, requestMaxLim
 	}
 }
 
-func buildTeam(id, name string, budget *configstoreTables.TableBudget) *configstoreTables.TableTeam {
-	team := &configstoreTables.TableTeam{
-		ID:   id,
-		Name: name,
-	}
-	if budget != nil {
-		budget.TeamID = &team.ID
-		team.Budgets = []configstoreTables.TableBudget{*budget}
-	}
-	return team
+// buildTeam builds a team record holding budget, when given.
+func buildTeam(id, name string, budget *configstoreTables.TableBudget) *configstoreTables.TableEntity {
+	return buildEntity(schemas.EntityTypeTeam, id, name, budget)
 }
 
-func buildCustomer(id, name string, budget *configstoreTables.TableBudget) *configstoreTables.TableCustomer {
-	customer := &configstoreTables.TableCustomer{
-		ID:   id,
-		Name: name,
-	}
+// buildCustomer builds a customer record holding budget, when given.
+func buildCustomer(id, name string, budget *configstoreTables.TableBudget) *configstoreTables.TableEntity {
+	return buildEntity(schemas.EntityTypeCustomer, id, name, budget)
+}
+
+// buildEntity builds a record of a type holding budget, when given.
+func buildEntity(entityType, id, name string, budget *configstoreTables.TableBudget) *configstoreTables.TableEntity {
+	record := &configstoreTables.TableEntity{EntityType: entityType, ID: id, Name: name}
 	if budget != nil {
-		budget.CustomerID = &customer.ID
-		customer.Budgets = []configstoreTables.TableBudget{*budget}
+		budget.OwnerType, budget.OwnerID = &record.EntityType, &record.ID
+		record.Budgets = []configstoreTables.TableBudget{*budget}
 	}
-	return customer
+	return record
 }
 
 func buildProviderConfig(provider string, allowedModels []string) configstoreTables.TableVirtualKeyProviderConfig {

@@ -1,7 +1,6 @@
 package livestore
 
 import (
-	"context"
 	"slices"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -50,8 +49,7 @@ func (v *Views) EntityGraph() *entitygraph.Graph {
 }
 
 // RebuildEntityGraph builds the graph from the stored entity types (the built-in ones when none are
-// stored), every team's customer (its primary link), the stored links and the build's links, and
-// publishes it. Links the types do not allow are dropped, so one stray link
+// stored), the stored links and the build's links, and publishes it. Links the types do not allow are dropped, so one stray link
 // never stalls the graph; types that do not validate keep the previous graph. It runs on publishes
 // only: about a millisecond per few thousand links.
 func (s *Store) RebuildEntityGraph() {
@@ -74,16 +72,6 @@ func (s *Store) RebuildEntityGraph() {
 		}
 	}
 	var links []entitygraph.Link
-	s.Collections.Teams.Range(func(team *registry.Team) bool {
-		if team.CustomerID != "" {
-			links = append(links, entitygraph.Link{
-				Child:   entitygraph.Ref{Type: schemas.EntityTypeTeam, ID: team.ID},
-				Parent:  entitygraph.Ref{Type: schemas.EntityTypeCustomer, ID: team.CustomerID},
-				Primary: true,
-			})
-		}
-		return true
-	})
 	s.Collections.EntityLinks.Range(func(l *registry.EntityLink) bool {
 		links = append(links, entitygraph.Link{
 			Child:   entitygraph.Ref{Type: l.ChildType, ID: l.ChildID},
@@ -113,17 +101,6 @@ func (s *Store) storedEntityTypes() []entitygraph.TypeDef {
 		return true
 	})
 	return types
-}
-
-// rebuildEntityGraphOnTeams is the Teams subscriber behind Views.EntityGraph: only a team that was
-// added, removed or moved to another customer changes the graph.
-func (s *Store) rebuildEntityGraphOnTeams(_ context.Context, changes []Change[registry.Team]) {
-	for _, ch := range changes {
-		if ch.Old == nil || ch.New == nil || ch.Old.CustomerID != ch.New.CustomerID {
-			s.RebuildEntityGraph()
-			return
-		}
-	}
 }
 
 // linkAllowed reports whether a link names two records and follows a relation the types declare.

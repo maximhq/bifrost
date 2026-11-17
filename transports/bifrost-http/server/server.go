@@ -209,9 +209,6 @@ type BifrostHTTPServer struct {
 	// per page. Optional; wired at server init when available, otherwise left nil
 	// so the VK read paths report no assignee (OSS has no user directory).
 	VirtualKeyAssigneeResolver handlers.VirtualKeyAssigneeResolver
-	// VirtualKeyBusinessUnitResolver names each VK's owning business unit on the
-	// governance read paths. Nil on OSS builds; set by the enterprise wrapper.
-	VirtualKeyBusinessUnitResolver handlers.VirtualKeyBusinessUnitResolver
 	// WarpUserGovernanceReader answers Warp's describe_user_limits: what an
 	// access profile lets one person spend. Nil on OSS builds, which have no
 	// per-user governance, so Warp does not offer the tool; set by the
@@ -641,11 +638,8 @@ func (s *BifrostHTTPServer) heldUnaligned(kind livestore.Kind, id string) bool {
 	case livestore.KindVirtualKey:
 		rec, ok := live.Collections.VirtualKeys.Get(id)
 		return ok && !rec.CalendarAligned
-	case livestore.KindTeam:
-		rec, ok := live.Collections.Teams.Get(id)
-		return ok && !rec.CalendarAligned
-	case livestore.KindCustomer:
-		rec, ok := live.Collections.Customers.Get(id)
+	case livestore.KindEntity:
+		rec, ok := live.Collections.Entities.Get(id)
 		return ok && !rec.CalendarAligned
 	case livestore.KindModelConfig:
 		rec, ok := live.Collections.ModelConfigs.Get(id)
@@ -905,109 +899,67 @@ func (s *BifrostHTTPServer) RemoveVirtualKey(ctx context.Context, id string) err
 	return s.removeGoverned(ctx, livestore.KindVirtualKey, id)
 }
 
-// ReloadTeam brings a written team into memory, as ReloadVirtualKey brings a key; a handler that
-// answers with the team reads its row itself after the reload. The row is read first, for the
-// calendar adoption below, through lib.ReadDBRowWithRetries with opts, so a caller whose refresh
-// waits for a row not readable yet waits for it there too. The team is then refreshed in the live
-// store, which re-reads its budgets, rate limit and the keys under it with it. The live store is
-// refreshed even without the governance plugin, whose absence is still the error returned.
-// A write switching calendar alignment on has its limits' open windows moved first; see
-// adoptCalendarBeforeRefresh.
-func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+// ReloadEntity brings a written record into memory and returns only an error. The row is read first through lib.ReadDBRowWithRetries with opts,
+// so a caller whose refresh waits for a row not readable yet waits for it there too. The record is
+// then refreshed in the live store, which re-reads its budgets, rate limit, links and the keys it owns
+// with it. The live store is refreshed even without the governance plugin, whose absence is still the
+// error returned. A write switching calendar alignment on has its limits' open windows moved first;
+// see adoptCalendarBeforeRefresh.
+func (s *BifrostHTTPServer) ReloadEntity(ctx context.Context, entityType, id string, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return fmt.Errorf("config store not found")
 	}
-	team, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableTeam, error) {
-		return s.Config.ConfigStore.GetTeam(ctx, id)
+	key := registry.EntityKey(entityType, id)
+	record, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableEntity, error) {
+		return s.Config.ConfigStore.GetEntity(ctx, entityType, id)
 	}, opts...)
 	if err != nil {
-		logger.Error("failed to load team %s: %v", id, err)
 		return err
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
-	if pluginErr == nil && team != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), team.CalendarAligned && s.heldUnaligned(livestore.KindTeam, id), team.Budgets, team.RateLimitID)
+	if pluginErr == nil && record != nil {
+		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), record.CalendarAligned && s.heldUnaligned(livestore.KindEntity, key), record.Budgets, record.RateLimitID())
 	}
-	refreshErr := s.refreshRow(ctx, livestore.KindTeam, id, opts...)
+	refreshErr := s.refreshRow(ctx, livestore.KindEntity, key, opts...)
 	if pluginErr != nil {
 		return pluginErr
 	}
 	if refreshErr != nil {
-		logger.Error("failed to reload team %s: %v", id, refreshErr)
+		logger.Error("failed to reload %s %s: %v", entityType, id, refreshErr)
 		return refreshErr
 	}
 	return nil
 }
 
-// RemoveTeam drops a deleted team from memory, without reading its row, with its budgets and rate
-// limit; the keys under it are re-read with the team cleared; see removeGoverned.
-func (s *BifrostHTTPServer) RemoveTeam(ctx context.Context, id string) error {
-	return s.removeGoverned(ctx, livestore.KindTeam, id)
-}
-
-// ReloadEntityLinks re-reads every stored link between records into the live store, which rebuilds
-// the organization graph from them. A link write names no record the store holds yet, so the whole
-// kind is listed, with its removals standing.
-func (s *BifrostHTTPServer) ReloadEntityLinks(ctx context.Context) error {
-	if s.Config == nil || s.Config.LiveStore == nil {
-		return fmt.Errorf("live store not found")
-	}
-	return s.Config.LiveStore.RefreshKind(ctx, livestore.KindEntityLink)
-}
-// ReloadEntity brings a written record into memory, with the budgets and rate limit it holds and the
-// keys it owns through the owner pair.
-func (s *BifrostHTTPServer) ReloadEntity(ctx context.Context, entityType, id string) error {
-	return s.refreshRow(ctx, livestore.KindEntity, registry.EntityKey(entityType, id))
-}
-
-// RemoveEntity drops a deleted record from memory without reading it: its limits go with it, the keys
-// it owned are re-read with the owner cleared, and its links are re-read, since the delete removed them.
+// RemoveEntity drops a deleted record from memory without reading its row, with its budgets, rate
+// limit and links; the keys it owned are re-read with the owner cleared; see removeGoverned.
 func (s *BifrostHTTPServer) RemoveEntity(ctx context.Context, entityType, id string) error {
-	if err := s.removeRecord(ctx, livestore.KindEntity, registry.EntityKey(entityType, id)); err != nil {
-		return err
-	}
-	return s.ReloadEntityLinks(ctx)
+	return s.removeGoverned(ctx, livestore.KindEntity, registry.EntityKey(entityType, id))
 }
 
+// RemoveEntityLink drops a deleted link from the live store without reading its row; the graph
+// subscriber rebuilds the organization graph from what is left.
+func (s *BifrostHTTPServer) RemoveEntityLink(ctx context.Context, linkID string) error {
+	return s.removeGoverned(ctx, livestore.KindEntityLink, linkID)
+}
 
-// ReloadCustomer brings a written customer into memory, as ReloadTeam brings a team; a handler that
-// answers with the customer reads its row itself after the reload. The row is read first, for the
-// calendar adoption below, through lib.ReadDBRowWithRetries with opts, as ReloadTeam reads its own.
-// The customer is then refreshed in the live store, which re-reads its budgets and rate limit with
-// it. The live store is refreshed even without the governance plugin, whose absence is still the
-// error returned.
-// A write switching calendar alignment on has its limits' open windows moved first; see
-// adoptCalendarBeforeRefresh.
-func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
-	if s.Config == nil || s.Config.ConfigStore == nil {
-		return fmt.Errorf("config store not found")
-	}
-	customer, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableCustomer, error) {
-		return s.Config.ConfigStore.GetCustomer(ctx, id)
-	}, opts...)
+// ReloadEntityGraph re-reads every entity type and link into the live store, which rebuilds the
+// organization graph from them: for changes to the types themselves, which name no single record.
+// Each kind's read is retried with lib.RefreshRetry, and a read that still fails is a
+// SavedNotAppliedError, leaving memory as it was for that kind.
+func (s *BifrostHTTPServer) ReloadEntityGraph(ctx context.Context) error {
+	live, err := s.liveStore()
 	if err != nil {
-		return err
+		return &lib.SavedNotAppliedError{Err: err}
 	}
-	governancePlugin, pluginErr := s.getGovernancePlugin()
-	if pluginErr == nil && customer != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), customer.CalendarAligned && s.heldUnaligned(livestore.KindCustomer, id), customer.Budgets, customer.RateLimitID)
-	}
-	refreshErr := s.refreshRow(ctx, livestore.KindCustomer, id, opts...)
-	if pluginErr != nil {
-		return pluginErr
-	}
-	if refreshErr != nil {
-		logger.Error("failed to reload customer %s: %v", id, refreshErr)
-		return refreshErr
+	for _, kind := range []livestore.Kind{livestore.KindEntityType, livestore.KindEntityLink} {
+		if _, err := livestore.RetryRead(ctx, func(ctx context.Context) (bool, error) {
+			return true, live.RefreshKind(ctx, kind)
+		}, lib.RefreshRetry()...); err != nil {
+			return &lib.SavedNotAppliedError{Err: err}
+		}
 	}
 	return nil
-}
-
-// RemoveCustomer drops a deleted customer from memory, without reading its row, with its budgets
-// and rate limit; the teams and keys under it are re-read with the customer cleared; see
-// removeGoverned.
-func (s *BifrostHTTPServer) RemoveCustomer(ctx context.Context, id string) error {
-	return s.removeGoverned(ctx, livestore.KindCustomer, id)
 }
 
 // ModelConfigIndexKey reports the spelling the governance store indexes a model config
@@ -2492,95 +2444,6 @@ func (s *BifrostHTTPServer) ReloadPlugin(ctx context.Context, name string, opts 
 	return lib.NotApplied(livestore.KindPlugin, name, s.buildPlugin(ctx, name))
 }
 
-// RemovePlugin drops a deleted plugin's record from memory, then stops the plugin and forgets its
-// status and config marshaller (see buildPlugin). A stop that fails is a
-// *lib.NotAppliedError, joined with a failed re-read's *lib.SavedNotAppliedError.
-func (s *BifrostHTTPServer) RemovePlugin(ctx context.Context, name string) error {
-	err := s.removeRecord(ctx, livestore.KindPlugin, name)
-	return errors.Join(err, lib.NotApplied(livestore.KindPlugin, name, s.buildPlugin(ctx, name)))
-}
-
-// buildPlugin makes the plugin called name match the record memory holds for it: loaded when the
-// record is enabled (see loadPlugin), stopped when it is disabled or memory holds none (see
-// StopPlugin).
-func (s *BifrostHTTPServer) buildPlugin(ctx context.Context, name string) error {
-	live, err := s.liveStore()
-	if err != nil {
-		return err
-	}
-	record, held := live.Collections.Plugins.Get(name)
-	if !held || !record.Enabled {
-		return s.stopPlugin(ctx, name, held)
-	}
-	return s.loadPlugin(ctx, record)
-}
-
-// loadPlugin builds the plugin record describes and swaps it in for the instance it replaces. A
-// semantic_cache config gets the same validation config.json does (see semanticCacheConfig); a
-// refused one changes nothing, plugin status included. When the
-// build fails the running instance, if any, is left in place, so the status keeps describing that
-// instance; only a plugin with nothing running is marked as errored.
-func (s *BifrostHTTPServer) loadPlugin(ctx context.Context, record *registry.Plugin) error {
-	name := record.Name
-	logger.Debug("loading plugin %s", name)
-	config := record.Config
-	if name == semanticcache.PluginName {
-		normalized, err := s.semanticCacheConfig(config)
-		if err != nil {
-			return err
-		}
-		config = normalized
-	}
-	plugin, err := InstantiatePlugin(s.PluginInitContext(), name, record.Path, config, s.Config)
-	if err != nil {
-		return s.pluginLoadFailed(name, err)
-	}
-	// Wire the embedding executor on the new instance before syncing.
-	if semanticCachePlugin, ok := plugin.(*semanticcache.Plugin); ok {
-		semanticCachePlugin.SetEmbeddingRequestExecutor(s.Client.EmbeddingRequest)
-	}
-	// Both at once: applied separately, the classifier spends the gap between
-	// them configured for a store it has not been given, and warms a throwaway
-	// generation into the embedded one.
-	if routingComplexityPlugin, ok := plugin.(routing.ComplexityWarmupDependencySetter); ok {
-		routingComplexityPlugin.SetComplexityWarmupDependencies(s.Config.VectorStore, s.Client.EmbeddingRequest)
-	}
-	if routingWarmupObserverPlugin, ok := plugin.(routing.WarmupEmbedUsageObserverSetter); ok {
-		routingWarmupObserverPlugin.SetWarmupEmbedUsageObserver(s.ObserveWarmupRoutingEmbedding)
-	}
-	if routingChatPlugin, ok := plugin.(interface {
-		SetChatRequestExecutor(routing.ChatRequestExecutor)
-	}); ok {
-		routingChatPlugin.SetChatRequestExecutor(s.Client.ChatCompletionRequest)
-	}
-	if routingResponsesPlugin, ok := plugin.(routing.ResponsesExecutorSetter); ok {
-		routingResponsesPlugin.SetResponsesRequestExecutor(s.Client.ResponsesRequest)
-	}
-	if routingDecisionPlugin, ok := plugin.(routing.DecisionExecutorSetter); ok {
-		routingDecisionPlugin.SetDecisionRequestExecutor(s.Client.DecisionRequest)
-	}
-	if routingPlugin, ok := plugin.(*routing.RoutingPlugin); ok {
-		s.wireRoutingSuggestions(routingPlugin)
-	}
-	if err := s.SyncLoadedPlugin(ctx, name, plugin, record.Placement, record.Order); err != nil {
-		return err
-	}
-	// Rebind Warp's reader onto the live service rather than rebuilding the
-	// handler: routes were registered at startup and hold the original
-	// handler's closures, so a fresh handler would never be reached. Without
-	// this, enabling logging at runtime leaves the chat endpoint answering 503
-	// until the process restarts.
-	//
-	// After the sync, not before: SyncLoadedPlugin replaces the configured
-	// plugin and can then fail in Client.ReloadPlugin, which returns without
-	// rolling back. Rebinding first left Warp researching through the new log
-	// manager while the Bifrost client was still running the previous plugin.
-	if loggerPlugin, ok := plugin.(*logging.LoggerPlugin); ok && s.WarpHandler != nil {
-		s.WarpHandler.Service().SetLogReader(handlers.NewWarpLogReader(loggerPlugin.GetPluginLogManager(), s.Config.LiveStore))
-	}
-	return nil
-}
-
 // logRetentionSetter is a plugin that bounds what it keeps by the logs'
 // retention; the routing plugin's request capture is one.
 type logRetentionSetter interface {
@@ -2952,6 +2815,95 @@ func (s *BifrostHTTPServer) RemoveRelay(ctx context.Context, name string) error 
 	// the same name created meanwhile that does not compile, which that create's reload answers.
 	_ = s.Client.RemoveRelay(name)
 	return err
+}
+
+// RemovePlugin drops a deleted plugin's record from memory, then stops the plugin and forgets its
+// status and config marshaller (see buildPlugin). A stop that fails is a
+// *lib.NotAppliedError, joined with a failed re-read's *lib.SavedNotAppliedError.
+func (s *BifrostHTTPServer) RemovePlugin(ctx context.Context, name string) error {
+	err := s.removeRecord(ctx, livestore.KindPlugin, name)
+	return errors.Join(err, lib.NotApplied(livestore.KindPlugin, name, s.buildPlugin(ctx, name)))
+}
+
+// buildPlugin makes the plugin called name match the record memory holds for it: loaded when the
+// record is enabled (see loadPlugin), stopped when it is disabled or memory holds none (see
+// StopPlugin).
+func (s *BifrostHTTPServer) buildPlugin(ctx context.Context, name string) error {
+	live, err := s.liveStore()
+	if err != nil {
+		return err
+	}
+	record, held := live.Collections.Plugins.Get(name)
+	if !held || !record.Enabled {
+		return s.stopPlugin(ctx, name, held)
+	}
+	return s.loadPlugin(ctx, record)
+}
+
+// loadPlugin builds the plugin record describes and swaps it in for the instance it replaces. A
+// semantic_cache config gets the same validation config.json does (see semanticCacheConfig); a
+// refused one changes nothing, plugin status included. When the
+// build fails the running instance, if any, is left in place, so the status keeps describing that
+// instance; only a plugin with nothing running is marked as errored.
+func (s *BifrostHTTPServer) loadPlugin(ctx context.Context, record *registry.Plugin) error {
+	name := record.Name
+	logger.Debug("loading plugin %s", name)
+	config := record.Config
+	if name == semanticcache.PluginName {
+		normalized, err := s.semanticCacheConfig(config)
+		if err != nil {
+			return err
+		}
+		config = normalized
+	}
+	plugin, err := InstantiatePlugin(s.PluginInitContext(), name, record.Path, config, s.Config)
+	if err != nil {
+		return s.pluginLoadFailed(name, err)
+	}
+	// Wire the embedding executor on the new instance before syncing.
+	if semanticCachePlugin, ok := plugin.(*semanticcache.Plugin); ok {
+		semanticCachePlugin.SetEmbeddingRequestExecutor(s.Client.EmbeddingRequest)
+	}
+	// Both at once: applied separately, the classifier spends the gap between
+	// them configured for a store it has not been given, and warms a throwaway
+	// generation into the embedded one.
+	if routingComplexityPlugin, ok := plugin.(routing.ComplexityWarmupDependencySetter); ok {
+		routingComplexityPlugin.SetComplexityWarmupDependencies(s.Config.VectorStore, s.Client.EmbeddingRequest)
+	}
+	if routingWarmupObserverPlugin, ok := plugin.(routing.WarmupEmbedUsageObserverSetter); ok {
+		routingWarmupObserverPlugin.SetWarmupEmbedUsageObserver(s.ObserveWarmupRoutingEmbedding)
+	}
+	if routingChatPlugin, ok := plugin.(interface {
+		SetChatRequestExecutor(routing.ChatRequestExecutor)
+	}); ok {
+		routingChatPlugin.SetChatRequestExecutor(s.Client.ChatCompletionRequest)
+	}
+	if routingResponsesPlugin, ok := plugin.(routing.ResponsesExecutorSetter); ok {
+		routingResponsesPlugin.SetResponsesRequestExecutor(s.Client.ResponsesRequest)
+	}
+	if routingDecisionPlugin, ok := plugin.(routing.DecisionExecutorSetter); ok {
+		routingDecisionPlugin.SetDecisionRequestExecutor(s.Client.DecisionRequest)
+	}
+	if routingPlugin, ok := plugin.(*routing.RoutingPlugin); ok {
+		s.wireRoutingSuggestions(routingPlugin)
+	}
+	if err := s.SyncLoadedPlugin(ctx, name, plugin, record.Placement, record.Order); err != nil {
+		return err
+	}
+	// Rebind Warp's reader onto the live service rather than rebuilding the
+	// handler: routes were registered at startup and hold the original
+	// handler's closures, so a fresh handler would never be reached. Without
+	// this, enabling logging at runtime leaves the chat endpoint answering 503
+	// until the process restarts.
+	//
+	// After the sync, not before: SyncLoadedPlugin replaces the configured
+	// plugin and can then fail in Client.ReloadPlugin, which returns without
+	// rolling back. Rebinding first left Warp researching through the new log
+	// manager while the Bifrost client was still running the previous plugin.
+	if loggerPlugin, ok := plugin.(*logging.LoggerPlugin); ok && s.WarpHandler != nil {
+		s.WarpHandler.Service().SetLogReader(handlers.NewWarpLogReader(loggerPlugin.GetPluginLogManager(), s.Config.LiveStore))
+	}
+	return nil
 }
 
 // StartOAuth2SweepWorker creates and starts the janitor for the OAuth2
@@ -3340,7 +3292,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	}
 	governancePlugin, _ := lib.FindPluginAs[schemas.LLMPlugin](s.Config, governancePluginName)
 	if governancePlugin != nil {
-		if h, ok := CreateHandler(handlers.NewGovernanceHandler(managers, s.Config.ConfigStore, s.Config.LiveStore, govLogManager, s.ExternalQuotaBudgetResolver, s.VirtualKeyAssigneeResolver, s.VirtualKeyBusinessUnitResolver)); ok {
+		if h, ok := CreateHandler(handlers.NewGovernanceHandler(managers, s.Config.ConfigStore, s.Config.LiveStore, govLogManager, s.ExternalQuotaBudgetResolver, s.VirtualKeyAssigneeResolver)); ok {
 			s.GovernanceHandler = h
 			h.SetExternalGovernanceBatchResolver(s.ExternalGovernanceBatchResolver)
 			h.SetExternalEntityGovernanceResolver(s.ExternalEntityGovernanceResolver)

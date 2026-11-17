@@ -269,16 +269,13 @@ type TableVirtualKey struct {
 	// reaches on every route.
 	RelayGrants []TableVirtualKeyRelayGrant `gorm:"-" json:"relay_grants"`
 
-	// Foreign key relationships. TeamID, CustomerID and BusinessUnitID are mutually exclusive: a
-	// key belongs to at most one owner, which is what decides whose money it spends and whose
-	// access profile it answers to.
-	TeamID     *string `gorm:"type:varchar(255);index" json:"team_id,omitempty"`
-	CustomerID *string `gorm:"type:varchar(255);index" json:"customer_id,omitempty"`
-	// BusinessUnitID is a bare indexed column rather than a GORM association: business units are
-	// an enterprise table this package does not know, so the column records the owner without this
-	// side being able to preload it. Whoever owns the business unit resolves the name.
-	BusinessUnitID *string `gorm:"type:varchar(255);index" json:"business_unit_id,omitempty"`
-	RateLimitID    *string `gorm:"type:varchar(255);index" json:"rate_limit_id,omitempty"`
+	RateLimitID *string `gorm:"type:varchar(255);index" json:"rate_limit_id,omitempty"`
+
+	// ConfigTeamID, ConfigCustomerID and ConfigBusinessUnitID read the owner a config.json key names
+	// with the old per-kind fields. Input only: the loader turns them into the owner pair.
+	ConfigTeamID         *string `gorm:"-" json:"team_id,omitempty"`
+	ConfigCustomerID     *string `gorm:"-" json:"customer_id,omitempty"`
+	ConfigBusinessUnitID *string `gorm:"-" json:"business_unit_id,omitempty"`
 
 	CalendarAligned bool `gorm:"default:false" json:"calendar_aligned"`
 
@@ -298,10 +295,11 @@ type TableVirtualKey struct {
 	Metadata map[string]string `gorm:"type:text;serializer:json" json:"metadata,omitempty"`
 
 	// Relationships
-	Team      *TableTeam      `gorm:"foreignKey:TeamID" json:"team,omitempty"`
-	Customer  *TableCustomer  `gorm:"foreignKey:CustomerID" json:"customer,omitempty"`
-	RateLimit *TableRateLimit `gorm:"foreignKey:RateLimitID;onDelete:CASCADE" json:"rate_limit,omitempty"`
-	Budgets   []TableBudget   `gorm:"foreignKey:VirtualKeyID;constraint:OnDelete:CASCADE" json:"budgets,omitempty"` // Multiple budgets with different reset intervals
+	// Owner names the key's owner with its display name, filled by the read paths; the owner pair
+	// columns are what is stored.
+	Owner     *VirtualKeyOwner `gorm:"-" json:"owner,omitempty"`
+	RateLimit *TableRateLimit  `gorm:"foreignKey:RateLimitID;onDelete:CASCADE" json:"rate_limit,omitempty"`
+	Budgets   []TableBudget    `gorm:"foreignKey:VirtualKeyID;constraint:OnDelete:CASCADE" json:"budgets,omitempty"` // Multiple budgets with different reset intervals
 
 	// IsAccessProfileManaged is a read-only, computed flag (never persisted): true when
 	// the VK is governed by an access profile, so the UI can lock edits and show the
@@ -486,39 +484,12 @@ func normalizeVirtualKeyOwnerID(id *string) *string {
 // computes a SHA-256 hash of the plaintext value for indexed lookups, and encrypts the virtual key
 // value before writing to the database.
 func (vk *TableVirtualKey) BeforeSave(tx *gorm.DB) error {
-	// A blank owner id is no owner. JSON decoding turns "team_id": "" into a non-nil pointer to an
-	// empty string, and a caller that builds the row itself can do the same, so normalize before
-	// counting: otherwise a blank id both persists as an owner nothing resolves and makes a request
-	// naming one real owner alongside a blank one look like two.
-	vk.TeamID = normalizeVirtualKeyOwnerID(vk.TeamID)
-	vk.CustomerID = normalizeVirtualKeyOwnerID(vk.CustomerID)
-	vk.BusinessUnitID = normalizeVirtualKeyOwnerID(vk.BusinessUnitID)
-
-	// Enforce mutual exclusion: a VK belongs to at most one of Team, Customer or Business Unit.
-	// Checked as a count rather than pairwise so adding a fourth owner cannot silently leave a
-	// pair unguarded.
-	owners := 0
-	if vk.TeamID != nil {
-		owners++
-	}
-	if vk.CustomerID != nil {
-		owners++
-	}
-	if vk.BusinessUnitID != nil {
-		owners++
-	}
-	if owners > 1 {
-		return fmt.Errorf("virtual key cannot belong to more than one of team, customer or business unit")
-	}
-	// The owner pair follows the owner columns while writers still set them. A key whose columns were
-	// all cleared loses an owner of a column kind; an owner of any other kind (a user, or a record of a
-	// type without a column) has no column to follow and is kept.
-	if ownerType, ownerID := ownerFromColumns(
-		ownerColumn(EntityTypeTeam, vk.TeamID), ownerColumn(EntityTypeCustomer, vk.CustomerID), ownerColumn("business_unit", vk.BusinessUnitID),
-	); ownerType != nil {
-		vk.OwnerType, vk.OwnerID = ownerType, ownerID
-	} else if vk.OwnerType != nil && isColumnOwnerType(*vk.OwnerType) {
-		vk.OwnerType, vk.OwnerID = nil, nil
+	// A key has one owner, named by the owner pair: a record of any entity type, or a user. A blank
+	// half means no owner.
+	vk.OwnerType = normalizeVirtualKeyOwnerID(vk.OwnerType)
+	vk.OwnerID = normalizeVirtualKeyOwnerID(vk.OwnerID)
+	if (vk.OwnerType == nil) != (vk.OwnerID == nil) {
+		return fmt.Errorf("virtual key owner needs both a type and an id")
 	}
 
 	if err := ValidateVirtualKeyMetadata(vk.Metadata); err != nil {
@@ -593,7 +564,22 @@ func (vk *TableVirtualKey) AfterFind(tx *gorm.DB) error {
 	return nil
 }
 
-// isColumnOwnerType reports whether a key's owner of this kind is also named by an owner column.
-func isColumnOwnerType(ownerType string) bool {
-	return ownerType == EntityTypeTeam || ownerType == EntityTypeCustomer || ownerType == "business_unit"
+// VirtualKeyOwner is a key's owner as responses show it.
+type VirtualKeyOwner struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
+// OwnerIs reports whether the key is owned by the record of this type and id.
+func (vk *TableVirtualKey) OwnerIs(ownerType, ownerID string) bool {
+	return vk != nil && vk.OwnerType != nil && vk.OwnerID != nil && *vk.OwnerType == ownerType && *vk.OwnerID == ownerID
+}
+
+// OwnerOfType returns the key's owner id when it is a record of this type.
+func (vk *TableVirtualKey) OwnerOfType(ownerType string) (string, bool) {
+	if vk == nil || vk.OwnerType == nil || vk.OwnerID == nil || *vk.OwnerType != ownerType {
+		return "", false
+	}
+	return *vk.OwnerID, true
 }

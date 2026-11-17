@@ -450,10 +450,9 @@ func TestAccounting_ChargesExactlyWhatWasChecked(t *testing.T) {
 	modelRL := buildRateLimitWithUsage("rl-model", 1_000_000, 0, 1_000_000, 0)
 
 	team := buildTeam("team1", "Team 1", nil)
-	team.RateLimitID = &teamRL.ID
+	team.RateLimit = teamRL
 	vk := buildVirtualKeyWithRateLimit("vk1", "sk-bf-charge", "Charging VK", keyRL)
-	vk.TeamID = &team.ID
-	vk.Team = team
+	ownedBy(vk, team)
 	vk.ProviderConfigs = []configstoreTables.TableVirtualKeyProviderConfig{
 		buildProviderConfigWithRateLimit("openai", []string{"*"}, openaiRL),
 		buildProviderConfigWithRateLimit("bedrock", []string{"*"}, bedrockRL),
@@ -461,7 +460,7 @@ func TestAccounting_ChargesExactlyWhatWasChecked(t *testing.T) {
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
-		Teams:        []configstoreTables.TableTeam{*team},
+		Entities:     []configstoreTables.TableEntity{*team},
 		Providers:    []configstoreTables.TableProvider{*buildProviderWithGovernance("openai", nil, providerRL)},
 		ModelConfigs: []configstoreTables.TableModelConfig{*buildModelConfig("mc1", "gpt-4o", nil, nil, modelRL)},
 		RateLimits: []configstoreTables.TableRateLimit{

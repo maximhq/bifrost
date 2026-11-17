@@ -40,19 +40,38 @@ func rateLimitRow(id string, requests int64) *tables.TableRateLimit {
 	return &tables.TableRateLimit{ID: id, RequestMaxLimit: ptr(requests), RequestResetDuration: ptr("1m")}
 }
 
+// entityRow is an entity record of this type and ID, named after its ID.
+func entityRow(entityType, id string, calendar bool) *tables.TableEntity {
+	return &tables.TableEntity{EntityType: entityType, ID: id, Name: id, CalendarAligned: calendar}
+}
+
+// ownBudget makes the entity record (entityType, id) the budget's owner and returns the budget.
+func ownBudget(b *tables.TableBudget, entityType, id string) *tables.TableBudget {
+	b.OwnerType, b.OwnerID = ptr(entityType), ptr(id)
+	return b
+}
+
+// ownRateLimit makes the entity record (entityType, id) the rate limit's owner and returns it.
+func ownRateLimit(r *tables.TableRateLimit, entityType, id string) *tables.TableRateLimit {
+	r.OwnerType, r.OwnerID = ptr(entityType), ptr(id)
+	return r
+}
+
 // limitHolders writes one holder of every kind, each holding a budget and a rate limit: a
 // calendar-aligned key (directly and through a provider config), a key that is not aligned, a
-// team, a customer, a model config and a provider. It also writes limits no holder here names: a
-// budget held only by a business unit, a holderless budget and a rate limit nothing references.
-// It returns the provider config's row ID.
+// team record, a customer record, a model config and a provider. It also writes limits no holder
+// here names: a budget whose owner pair names no record, a holderless budget and a rate limit
+// nothing references. It returns the provider config's row ID.
 func limitHolders(t *testing.T, db *gorm.DB) uint {
 	t.Helper()
 	insert(t, db,
-		rateLimitRow("rl-key", 1), rateLimitRow("rl-pc", 2), rateLimitRow("rl-team", 3), rateLimitRow("rl-cust", 4),
+		rateLimitRow("rl-key", 1), rateLimitRow("rl-pc", 2),
+		ownRateLimit(rateLimitRow("rl-team", 3), tables.EntityTypeTeam, "team-a"),
+		ownRateLimit(rateLimitRow("rl-cust", 4), tables.EntityTypeCustomer, "cust-a"),
 		rateLimitRow("rl-mc", 5), rateLimitRow("rl-prov", 6), rateLimitRow("rl-orphan", 7),
 		budgetRow("b-prov", 6), budgetRow("b-orphan", 7),
-		&tables.TableCustomer{ID: "cust-a", Name: "Acme", RateLimitID: ptr("rl-cust"), CalendarAligned: true},
-		&tables.TableTeam{ID: "team-a", Name: "Platform", RateLimitID: ptr("rl-team"), CalendarAligned: true},
+		entityRow(tables.EntityTypeCustomer, "cust-a", true),
+		entityRow(tables.EntityTypeTeam, "team-a", true),
 		&tables.TableVirtualKey{ID: "vk-a", Name: "aligned", Value: *schemas.NewSecretVar("sk-a"), RateLimitID: ptr("rl-key"), CalendarAligned: true},
 		&tables.TableVirtualKey{ID: "vk-b", Name: "rolling", Value: *schemas.NewSecretVar("sk-b")},
 		&tables.TableModelConfig{ID: "mc-a", ModelName: "gpt-4o", RateLimitID: ptr("rl-mc"), CalendarAligned: true},
@@ -63,11 +82,11 @@ func limitHolders(t *testing.T, db *gorm.DB) uint {
 	key, pcHeld, team, cust, mc, other, bu := budgetRow("b-key", 1), budgetRow("b-pc", 2), budgetRow("b-team", 3), budgetRow("b-cust", 4), budgetRow("b-mc", 5), budgetRow("b-key-b", 8), budgetRow("b-bu", 9)
 	key.VirtualKeyID = ptr("vk-a")
 	pcHeld.ProviderConfigID = ptr(pc.ID)
-	team.TeamID = ptr("team-a")
-	cust.CustomerID = ptr("cust-a")
+	ownBudget(team, tables.EntityTypeTeam, "team-a")
+	ownBudget(cust, tables.EntityTypeCustomer, "cust-a")
 	mc.ModelConfigID = ptr("mc-a")
 	other.VirtualKeyID = ptr("vk-b")
-	bu.BusinessUnitID = ptr("bu-1")
+	ownBudget(bu, "business_unit", "bu-1")
 	insert(t, db, key, pcHeld, team, cust, mc, other, bu)
 	return pc.ID
 }
@@ -111,22 +130,22 @@ func TestBudgetsFindHolderAndCalendarFlag(t *testing.T) {
 		after = next
 	}
 	require.Equal(t, []string{"b-bu", "b-cust", "b-key", "b-key-b", "b-mc", "b-orphan", "b-pc", "b-prov", "b-team"}, budgetIDsOf(walked),
-		"every budget row in ID order, the business unit's and the holderless one included")
+		"every budget row in ID order, the one owned by no record and the holderless one included")
 
 	byID := make(map[string]*Budget, len(walked))
 	for _, b := range walked {
 		byID[b.ID] = b
 	}
 	type holderOf struct {
-		key, team, customer, modelConfig, provider string
-		calendar                                   bool
+		key, entity, modelConfig, provider string
+		calendar                           bool
 	}
 	want := map[string]holderOf{
 		"b-key":    {key: "vk-a", calendar: true},
 		"b-pc":     {key: "vk-a", calendar: true},
 		"b-key-b":  {key: "vk-b", calendar: false},
-		"b-team":   {team: "team-a", calendar: true},
-		"b-cust":   {customer: "cust-a", calendar: true},
+		"b-team":   {entity: "team:team-a", calendar: true},
+		"b-cust":   {entity: "customer:cust-a", calendar: true},
 		"b-mc":     {modelConfig: "mc-a", calendar: true},
 		"b-prov":   {provider: "openai", calendar: false},
 		"b-bu":     {},
@@ -135,7 +154,7 @@ func TestBudgetsFindHolderAndCalendarFlag(t *testing.T) {
 	for id, w := range want {
 		b := byID[id]
 		require.NotNil(t, b, id)
-		got := holderOf{BudgetKeyID(b), BudgetTeamID(b), BudgetCustomerID(b), BudgetModelConfigID(b), BudgetProvider(b), b.IsCalendarAligned}
+		got := holderOf{BudgetKeyID(b), BudgetEntityKey(b), BudgetModelConfigID(b), BudgetProvider(b), b.IsCalendarAligned}
 		require.Equal(t, w, got, id)
 	}
 	require.Equal(t, pcID, *byID["b-pc"].ProviderConfigID, "a provider config's budget keeps its config row")
@@ -147,10 +166,10 @@ func TestBudgetsFindHolderAndCalendarFlag(t *testing.T) {
 	rows, err = LimitReads{}.BudgetsByKeys(ctx, db, []string{"vk-a"})
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"b-key", "b-pc"}, budgetIDsOf(rows), "a key's budgets include its provider configs'")
-	rows, err = LimitReads{}.BudgetsByTeams(ctx, db, []string{"team-a"})
+	rows, err = LimitReads{}.BudgetsByEntities(ctx, db, []string{EntityKey(tables.EntityTypeTeam, "team-a")})
 	require.NoError(t, err)
 	require.Equal(t, []string{"b-team"}, budgetIDsOf(rows))
-	rows, err = LimitReads{}.BudgetsByCustomers(ctx, db, []string{"cust-a"})
+	rows, err = LimitReads{}.BudgetsByEntities(ctx, db, []string{EntityKey(tables.EntityTypeCustomer, "cust-a"), "malformed"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"b-cust"}, budgetIDsOf(rows))
 	rows, err = LimitReads{}.BudgetsByModelConfigs(ctx, db, []string{"mc-a"})
@@ -189,21 +208,21 @@ func TestRateLimitsFindHolderAndCalendarFlag(t *testing.T) {
 		"every rate limit row in ID order, the unreferenced one included")
 
 	type holderOf struct {
-		key, team, customer, modelConfig, provider string
-		calendar                                   bool
+		key, entity, modelConfig, provider string
+		calendar                           bool
 	}
 	want := map[string]holderOf{
 		"rl-key":    {key: "vk-a", calendar: true},
 		"rl-pc":     {key: "vk-a", calendar: true},
-		"rl-team":   {team: "team-a", calendar: true},
-		"rl-cust":   {customer: "cust-a", calendar: true},
+		"rl-team":   {entity: "team:team-a", calendar: true},
+		"rl-cust":   {entity: "customer:cust-a", calendar: true},
 		"rl-mc":     {modelConfig: "mc-a", calendar: true},
 		"rl-prov":   {provider: "openai", calendar: false},
 		"rl-orphan": {},
 	}
 	for _, r := range walked {
 		w := want[r.ID]
-		got := holderOf{RateLimitKeyID(r), RateLimitTeamID(r), RateLimitCustomerID(r), RateLimitModelConfigID(r), RateLimitProvider(r), r.IsCalendarAligned}
+		got := holderOf{RateLimitKeyID(r), RateLimitEntityKey(r), RateLimitModelConfigID(r), RateLimitProvider(r), r.IsCalendarAligned}
 		require.Equal(t, w, got, r.ID)
 	}
 
@@ -214,10 +233,10 @@ func TestRateLimitsFindHolderAndCalendarFlag(t *testing.T) {
 	rows, err = LimitReads{}.RateLimitsByKeys(ctx, db, []string{"vk-a"})
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"rl-key", "rl-pc"}, rateLimitIDsOf(rows), "a key's rate limits include its provider configs'")
-	rows, err = LimitReads{}.RateLimitsByTeams(ctx, db, []string{"team-a"})
+	rows, err = LimitReads{}.RateLimitsByEntities(ctx, db, []string{EntityKey(tables.EntityTypeTeam, "team-a")})
 	require.NoError(t, err)
 	require.Equal(t, []string{"rl-team"}, rateLimitIDsOf(rows))
-	rows, err = LimitReads{}.RateLimitsByCustomers(ctx, db, []string{"cust-a"})
+	rows, err = LimitReads{}.RateLimitsByEntities(ctx, db, []string{EntityKey(tables.EntityTypeCustomer, "cust-a")})
 	require.NoError(t, err)
 	require.Equal(t, []string{"rl-cust"}, rateLimitIDsOf(rows))
 	rows, err = LimitReads{}.RateLimitsByModelConfigs(ctx, db, []string{"mc-a"})
