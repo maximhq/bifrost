@@ -1,5 +1,6 @@
 import { useGetEntityTypesQuery } from "@/lib/store/apis/entitiesApi";
 import type { EntityType } from "@/lib/types/entities";
+import { typePlural } from "@/lib/utils/entityTypeName";
 import { useCallback, useMemo } from "react";
 
 const NO_TYPES: EntityType[] = [];
@@ -19,5 +20,5 @@ export function useEntityTypes(options?: { skip?: boolean }) {
 /** The display name of a type, falling back to its slug while the list loads. */
 export function entityTypeName(type: EntityType | undefined, slug: string, plural = false): string {
 	if (!type) return slug;
-	return plural ? type.plural_name || type.name : type.name;
+	return plural ? typePlural(type) : type.name;
 }

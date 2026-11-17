@@ -91,6 +91,7 @@ import "@enterprise/lib/registrations/userPicker";
 import { useTranslation } from "react-i18next";
 import i18n, { getLocale } from "@/lib/i18n";
 import { useActionParam } from "@/hooks/useActionParam";
+import { typePlural } from "@/lib/utils/entityTypeName";
 
 const formatResetDuration = (duration: string) =>
 	i18n.t(`virtualKeys.resetDurations.${duration}`, { ns: "models", defaultValue: resetDurationLabels[duration] || duration });
@@ -1037,7 +1038,7 @@ export default function VirtualKeysTable({
 								entityType={ownerTypeFilter}
 								value={ownerIdFilter}
 								onChange={(id) => onOwnerFilterChange(ownerTypeFilter, id)}
-								placeholder={t("virtualKeys.allOwnerRecords", { plural: ownerType?.plural_name ?? ownerTypeFilter })}
+								placeholder={t("virtualKeys.allOwnerRecords", { plural: typePlural(ownerType, ownerTypeFilter) })}
 								triggerIcon={<EntityTypeIcon icon={ownerType?.icon} slug={ownerTypeFilter} className={FILTER_ICON_CLASS} />}
 								triggerClassName={FILTER_TRIGGER_CLASS}
 								contentClassName={FILTER_CONTENT_CLASS}

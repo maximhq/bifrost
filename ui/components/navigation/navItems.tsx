@@ -74,6 +74,7 @@ import { useTranslation } from "react-i18next";
 import i18n from "@/lib/i18n";
 
 import type { NavItem } from "./navItem";
+import { typePlural } from "@/lib/utils/entityTypeName";
 
 export { getNavItemHref, type NavItem } from "./navItem";
 
@@ -196,7 +197,7 @@ export function useNavItems(): NavItem[] {
 		const builtInIds: Record<string, string> = { team: "teams", customer: "customers", business_unit: "business-units" };
 		const listed =
 			entityTypes.length > 0
-				? entityTypes.map((type) => ({ slug: type.slug, title: type.plural_name || type.name, icon: type.icon }))
+				? entityTypes.map((type) => ({ slug: type.slug, title: typePlural(type), icon: type.icon }))
 				: [
 						{ slug: "team", title: t("nav.teams"), icon: undefined },
 						{ slug: "customer", title: t("nav.customers"), icon: undefined },
