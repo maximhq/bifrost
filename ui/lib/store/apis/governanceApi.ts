@@ -5,24 +5,17 @@ import {
 	BudgetOverrideResponse,
 	BulkRotateVirtualKeysRequest,
 	BulkRotateVirtualKeysResponse,
-	CreateCustomerRequest,
 	CreateModelConfigRequest,
 	CreatePricingOverrideRequest,
 	UpdatePricingOverrideRequest,
-	CreateTeamRequest,
 	CreateVirtualKeyRequest,
-	Customer,
 	DebugStatsResponse,
 	GetBudgetsResponse,
-	GetCustomersParams,
-	GetCustomersResponse,
 	GetModelConfigsParams,
 	GetModelConfigsResponse,
 	GetPricingOverridesResponse,
 	GetProviderGovernanceResponse,
 	GetRateLimitsResponse,
-	GetTeamsParams,
-	GetTeamsResponse,
 	GetUsageStatsResponse,
 	GetVirtualKeysParams,
 	GetVirtualKeysResponse,
@@ -32,13 +25,10 @@ import {
 	PricingOverride,
 	RateLimit,
 	ResetUsageRequest,
-	Team,
 	UpdateBudgetRequest,
-	UpdateCustomerRequest,
 	UpdateModelConfigRequest,
 	UpdateProviderGovernanceRequest,
 	UpdateRateLimitRequest,
-	UpdateTeamRequest,
 	UpdateVirtualKeyRequest,
 	VirtualKey,
 } from "@/lib/types/governance";
@@ -97,9 +87,8 @@ export const governanceApi = baseApi.injectEndpoints({
 					...(params?.limit && { limit: params.limit }),
 					...(params?.offset !== undefined && { offset: params.offset }),
 					...(params?.search && { search: params.search }),
-					...(params?.customer_id && { customer_id: params.customer_id }),
-					...(params?.team_id && { team_id: params.team_id }),
-					...(params?.business_unit_id && { business_unit_id: params.business_unit_id }),
+					...(params?.owner_type && { owner_type: params.owner_type }),
+					...(params?.owner_id && { owner_id: params.owner_id }),
 					...(params?.user_id && { user_id: params.user_id }),
 					...(params?.exclude_access_profile_managed_virtual === true && {
 						exclude_access_profile_managed_virtual: "true",
@@ -191,229 +180,6 @@ export const governanceApi = baseApi.injectEndpoints({
 				method: "DELETE",
 			}),
 			invalidatesTags: ["VirtualKeys", "Budgets", "ModelConfigs"],
-		}),
-
-		// Teams
-		getTeams: builder.query<GetTeamsResponse, GetTeamsParams | void>({
-			query: (params) => ({
-				url: "/governance/teams",
-				params: {
-					...(params?.limit && { limit: params.limit }),
-					...(params?.offset !== undefined && { offset: params.offset }),
-					...(params?.search && { search: params.search }),
-					...(params?.customer_id && { customer_id: params.customer_id }),
-					...(params?.sort_by && { sort_by: params.sort_by }),
-					...(params?.order && { order: params.order }),
-				},
-			}),
-			providesTags: ["Teams"],
-		}),
-
-		getTeam: builder.query<{ team: Team }, string>({
-			query: (teamId) => `/governance/teams/${encodeURIComponent(teamId)}`,
-			providesTags: (result, error, teamId) => [{ type: "Teams", id: teamId }],
-		}),
-
-		createTeam: builder.mutation<{ message: string; team: Team }, CreateTeamRequest>({
-			query: (data) => ({
-				url: "/governance/teams",
-				method: "POST",
-				body: data,
-			}),
-			async onQueryStarted(arg, { dispatch, getState, queryFulfilled }) {
-				try {
-					const { data } = await queryFulfilled;
-					const queries = (getState() as any).api.queries;
-					for (const entry of Object.values(queries) as any[]) {
-						if (entry?.endpointName !== "getTeams" || entry?.status !== "fulfilled") continue;
-						const search = entry.originalArgs?.search as string | undefined;
-						if (search && !data.team.name.toLowerCase().includes(search.toLowerCase())) continue;
-						dispatch(
-							governanceApi.util.updateQueryData("getTeams", entry.originalArgs, (draft) => {
-								if (!draft.teams) draft.teams = [];
-								draft.teams.unshift(data.team);
-								draft.count = (draft.count || 0) + 1;
-								draft.total_count = (draft.total_count || 0) + 1;
-							}),
-						);
-					}
-				} catch {
-					// Mutation failed
-				}
-			},
-		}),
-
-		updateTeam: builder.mutation<{ message: string; team: Team }, { teamId: string; data: UpdateTeamRequest }>({
-			query: ({ teamId, data }) => ({
-				url: `/governance/teams/${encodeURIComponent(teamId)}`,
-				method: "PUT",
-				body: data,
-			}),
-			async onQueryStarted({ teamId }, { dispatch, getState, queryFulfilled }) {
-				try {
-					const { data } = await queryFulfilled;
-					const queries = (getState() as any).api.queries;
-					for (const entry of Object.values(queries) as any[]) {
-						if (entry?.endpointName !== "getTeams" || entry?.status !== "fulfilled") continue;
-						dispatch(
-							governanceApi.util.updateQueryData("getTeams", entry.originalArgs, (draft) => {
-								if (!draft.teams) return;
-								const index = draft.teams.findIndex((t) => t.id === teamId);
-								if (index !== -1) {
-									draft.teams[index] = data.team;
-								}
-							}),
-						);
-					}
-					dispatch(
-						governanceApi.util.updateQueryData("getTeam", teamId, (draft) => {
-							draft.team = data.team;
-						}),
-					);
-				} catch {
-					// Mutation failed
-				}
-			},
-		}),
-
-		deleteTeam: builder.mutation<{ message: string }, string>({
-			query: (teamId) => ({
-				url: `/governance/teams/${encodeURIComponent(teamId)}`,
-				method: "DELETE",
-			}),
-			async onQueryStarted(teamId, { dispatch, getState, queryFulfilled }) {
-				try {
-					await queryFulfilled;
-					const queries = (getState() as any).api.queries;
-					for (const entry of Object.values(queries) as any[]) {
-						if (entry?.endpointName !== "getTeams" || entry?.status !== "fulfilled") continue;
-						dispatch(
-							governanceApi.util.updateQueryData("getTeams", entry.originalArgs, (draft) => {
-								if (!draft.teams) return;
-								const before = draft.teams.length;
-								draft.teams = draft.teams.filter((t) => t.id !== teamId);
-								if (draft.teams.length < before) {
-									draft.count = Math.max(0, (draft.count || 0) - 1);
-									draft.total_count = Math.max(0, (draft.total_count || 0) - 1);
-								}
-							}),
-						);
-					}
-				} catch {
-					// Mutation failed
-				}
-			},
-		}),
-
-		// Customers
-		getCustomers: builder.query<GetCustomersResponse, GetCustomersParams | void>({
-			query: (params) => ({
-				url: "/governance/customers",
-				params: {
-					...(params?.limit && { limit: params.limit }),
-					...(params?.offset !== undefined && { offset: params.offset }),
-					...(params?.search && { search: params.search }),
-					...(params?.sort_by && { sort_by: params.sort_by }),
-					...(params?.order && { order: params.order }),
-				},
-			}),
-			providesTags: ["Customers"],
-		}),
-
-		getCustomer: builder.query<{ customer: Customer }, string>({
-			query: (customerId) => `/governance/customers/${customerId}`,
-			providesTags: (result, error, customerId) => [{ type: "Customers", id: customerId }],
-		}),
-
-		createCustomer: builder.mutation<{ message: string; customer: Customer }, CreateCustomerRequest>({
-			query: (data) => ({
-				url: "/governance/customers",
-				method: "POST",
-				body: data,
-			}),
-			async onQueryStarted(arg, { dispatch, getState, queryFulfilled }) {
-				try {
-					const { data } = await queryFulfilled;
-					const queries = (getState() as any).api.queries;
-					for (const entry of Object.values(queries) as any[]) {
-						if (entry?.endpointName !== "getCustomers" || entry?.status !== "fulfilled") continue;
-						const search = entry.originalArgs?.search as string | undefined;
-						if (search && !data.customer.name.toLowerCase().includes(search.toLowerCase())) continue;
-						dispatch(
-							governanceApi.util.updateQueryData("getCustomers", entry.originalArgs, (draft) => {
-								if (!draft.customers) draft.customers = [];
-								draft.customers.unshift(data.customer);
-								draft.count = (draft.count || 0) + 1;
-								draft.total_count = (draft.total_count || 0) + 1;
-							}),
-						);
-					}
-				} catch {
-					// Mutation failed
-				}
-			},
-		}),
-
-		updateCustomer: builder.mutation<{ message: string; customer: Customer }, { customerId: string; data: UpdateCustomerRequest }>({
-			query: ({ customerId, data }) => ({
-				url: `/governance/customers/${customerId}`,
-				method: "PUT",
-				body: data,
-			}),
-			async onQueryStarted({ customerId }, { dispatch, getState, queryFulfilled }) {
-				try {
-					const { data } = await queryFulfilled;
-					const queries = (getState() as any).api.queries;
-					for (const entry of Object.values(queries) as any[]) {
-						if (entry?.endpointName !== "getCustomers" || entry?.status !== "fulfilled") continue;
-						dispatch(
-							governanceApi.util.updateQueryData("getCustomers", entry.originalArgs, (draft) => {
-								if (!draft.customers) return;
-								const index = draft.customers.findIndex((c) => c.id === customerId);
-								if (index !== -1) {
-									draft.customers[index] = data.customer;
-								}
-							}),
-						);
-					}
-					dispatch(
-						governanceApi.util.updateQueryData("getCustomer", customerId, (draft) => {
-							draft.customer = data.customer;
-						}),
-					);
-				} catch {
-					// Mutation failed
-				}
-			},
-		}),
-
-		deleteCustomer: builder.mutation<{ message: string }, string>({
-			query: (customerId) => ({
-				url: `/governance/customers/${customerId}`,
-				method: "DELETE",
-			}),
-			async onQueryStarted(customerId, { dispatch, getState, queryFulfilled }) {
-				try {
-					await queryFulfilled;
-					const queries = (getState() as any).api.queries;
-					for (const entry of Object.values(queries) as any[]) {
-						if (entry?.endpointName !== "getCustomers" || entry?.status !== "fulfilled") continue;
-						dispatch(
-							governanceApi.util.updateQueryData("getCustomers", entry.originalArgs, (draft) => {
-								if (!draft.customers) return;
-								const before = draft.customers.length;
-								draft.customers = draft.customers.filter((c) => c.id !== customerId);
-								if (draft.customers.length < before) {
-									draft.count = Math.max(0, (draft.count || 0) - 1);
-									draft.total_count = Math.max(0, (draft.total_count || 0) - 1);
-								}
-							}),
-						);
-					}
-				} catch {
-					// Mutation failed
-				}
-			},
 		}),
 
 		// Budgets
@@ -1100,20 +866,6 @@ export const {
 	useSetVirtualKeyBudgetOverrideMutation,
 	useRemoveVirtualKeyBudgetOverrideMutation,
 
-	// Teams
-	useGetTeamsQuery,
-	useGetTeamQuery,
-	useCreateTeamMutation,
-	useUpdateTeamMutation,
-	useDeleteTeamMutation,
-
-	// Customers
-	useGetCustomersQuery,
-	useGetCustomerQuery,
-	useCreateCustomerMutation,
-	useUpdateCustomerMutation,
-	useDeleteCustomerMutation,
-
 	// Budgets
 	useGetBudgetsQuery,
 	useGetBudgetQuery,
@@ -1182,10 +934,6 @@ export const {
 	// Lazy queries
 	useLazyGetVirtualKeysQuery,
 	useLazyGetVirtualKeyQuery,
-	useLazyGetTeamsQuery,
-	useLazyGetTeamQuery,
-	useLazyGetCustomersQuery,
-	useLazyGetCustomerQuery,
 	useLazyGetBudgetsQuery,
 	useLazyGetBudgetQuery,
 	useLazyGetRateLimitsQuery,

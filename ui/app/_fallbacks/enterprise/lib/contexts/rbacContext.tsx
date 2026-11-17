@@ -28,6 +28,10 @@ export enum RbacResource {
 	Customers = "Customers",
 	BusinessUnits = "BusinessUnits",
 	Teams = "Teams",
+	// Records of custom entity types; built-in types keep their own resources.
+	Entities = "Entities",
+	// Defining entity types and the relations between them.
+	EntityTypes = "EntityTypes",
 	RBAC = "RBAC",
 	Governance = "Governance",
 	RoutingRules = "RoutingRules",

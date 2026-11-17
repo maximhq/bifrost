@@ -1254,9 +1254,6 @@
 			"assignOwnedDescription": "<strong>{{name}}</strong>은(는) {{kind}} <strong>{{owner}}</strong>에 속합니다. 할당하면 해당 {{kind}}의 키로 이 Virtual MCP에 접근할 수 있습니다.",
 			"assignOwnedConfirm": "할당",
 			"ownerKind": {
-				"team": "팀",
-				"businessUnit": "사업부",
-				"customer": "고객",
 				"user": "사용자"
 			}
 		},

@@ -1254,9 +1254,6 @@
 			"assignOwnedDescription": "<strong>{{name}}</strong> pertenece al {{kind}} <strong>{{owner}}</strong>. Si la asignas, la clave de ese {{kind}} podrá acceder a este MCP virtual.",
 			"assignOwnedConfirm": "Asignar",
 			"ownerKind": {
-				"team": "equipo",
-				"businessUnit": "unidad de negocio",
-				"customer": "cliente",
 				"user": "usuario"
 			}
 		},

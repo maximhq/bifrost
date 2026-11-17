@@ -1304,9 +1304,6 @@
 			"assignOwnedDescription": "<strong>{{name}}</strong> принадлежит {{kind}} <strong>{{owner}}</strong>. Назначение позволит ключу этого {{kind}} обращаться к этому Virtual MCP.",
 			"assignOwnedConfirm": "Назначить",
 			"ownerKind": {
-				"team": "команда",
-				"businessUnit": "бизнес-единица",
-				"customer": "клиент",
 				"user": "пользователь"
 			}
 		},

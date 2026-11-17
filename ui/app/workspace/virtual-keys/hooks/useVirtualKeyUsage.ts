@@ -7,6 +7,7 @@ import { UserAccessProfile } from "@enterprise/lib/types/accessProfile";
 import { User } from "@enterprise/lib/types/user";
 import {
 	allProfilesSpent,
+	hasEntityOwner,
 	hasProfileRateLimit,
 	payingProfiles,
 	profileBudgetLines,
@@ -98,7 +99,7 @@ export function useVirtualKeyUsage(vk: VirtualKey | null | undefined): {
 	// managingProfile, for the same reason isManagedByProfile is: see resolveDisplayRateLimit.
 	const displayRateLimit: RateLimit | undefined = resolveDisplayRateLimit({
 		isManagedByProfile,
-		isEntityGoverned: assignedUsers.length === 0 && !!(vk?.team_id || vk?.customer_id || vk?.business_unit_id),
+		isEntityGoverned: assignedUsers.length === 0 && hasEntityOwner(vk),
 		profileRateLimit: apRL,
 		vkRateLimit: vk?.rate_limit,
 	});

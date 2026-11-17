@@ -48,9 +48,8 @@ export interface VKCreationPolicyResponse {
 	profile_name?: string;
 }
 
-/** The entity kinds an access profile can be attached to. Mirrors the enterprise type so the
- * fallback component stubs can carry the same signature. */
-export type AccessProfileEntityKind = "team" | "business_unit" | "customer";
+/** Any entity type slug. Mirrors the enterprise type so the fallback stubs share its signature. */
+export type AccessProfileEntityKind = string;
 
 /**
  * The shape OSS consumers read off the entity-profile query.

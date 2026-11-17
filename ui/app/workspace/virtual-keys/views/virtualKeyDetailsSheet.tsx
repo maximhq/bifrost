@@ -1,3 +1,5 @@
+import { useEntityTypes } from "@/hooks/useEntityTypes";
+import { OWNER_TYPE_USER } from "@/lib/types/entities";
 import { BudgetOverrideDialog } from "@/components/budgetOverrideDialog";
 import { BudgetOverrideManagerDialog, type BudgetOverrideSection } from "@/components/budgetOverrideManagerDialog";
 import { CopyableId } from "@/components/copyableId";
@@ -131,6 +133,7 @@ export default function VirtualKeyDetailSheet({
 		return sections;
 	};
 
+	const { typeOf } = useEntityTypes();
 	const { prev: prevKeys, next: nextKeys } = useSheetNavigation({
 		enabled: true,
 		hasPrev,
@@ -138,15 +141,13 @@ export default function VirtualKeyDetailSheet({
 		onNavigate: (direction) => onNavigate?.(direction),
 	});
 
+	// A record owner names its type; a user owner is shown by the assignee section instead.
 	const getEntityInfo = () => {
-		if (virtualKey.team) {
-			return { type: t("routing.team"), name: virtualKey.team.name };
-		}
-		if (virtualKey.customer) {
-			return { type: t("routing.customer"), name: virtualKey.customer.name };
-		}
-		if (virtualKey.business_unit_id) {
-			return { type: t("virtualKeys.businessUnit"), name: virtualKey.business_unit?.name ?? virtualKey.business_unit_id };
+		if (virtualKey.owner_type && virtualKey.owner_type !== OWNER_TYPE_USER) {
+			return {
+				type: typeOf(virtualKey.owner_type)?.name ?? virtualKey.owner_type,
+				name: virtualKey.owner?.name ?? virtualKey.owner_id ?? "",
+			};
 		}
 		return { type: t("virtualKeys.none"), name: "" };
 	};

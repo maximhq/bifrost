@@ -2,28 +2,29 @@ import { describe, expect, it } from "vitest";
 import { virtualKeyOwner, resolvePickedVirtualKey } from "./virtualMcpAccessTab.utils";
 
 describe("virtualKeyOwner", () => {
-	it("names the team, business unit or customer that owns the key", () => {
-		expect(virtualKeyOwner({ team_id: "t1", team: { id: "t1", name: "Platform" } as never })).toEqual({ kind: "team", name: "Platform" });
-		expect(virtualKeyOwner({ business_unit_id: "b1", business_unit: { id: "b1", name: "Finance" } })).toEqual({
-			kind: "business unit",
-			name: "Finance",
+	it("names the record that owns the key, whatever its type", () => {
+		expect(virtualKeyOwner({ owner_type: "team", owner_id: "t1", owner: { type: "team", id: "t1", name: "Platform" } })).toEqual({
+			type: "team",
+			name: "Platform",
 		});
-		expect(virtualKeyOwner({ customer_id: "c1", customer: { id: "c1", name: "Acme" } as never })).toEqual({
-			kind: "customer",
-			name: "Acme",
-		});
+		expect(virtualKeyOwner({ owner_type: "department", owner_id: "d1", owner: { type: "department", id: "d1", name: "Finance" } })).toEqual(
+			{
+				type: "department",
+				name: "Finance",
+			},
+		);
 	});
 
 	it("names the user a key is assigned to", () => {
-		expect(virtualKeyOwner({ assigned_user: { id: "u1", name: "Ada", email: "ada@example.com" } })).toEqual({ kind: "user", name: "Ada" });
+		expect(virtualKeyOwner({ assigned_user: { id: "u1", name: "Ada", email: "ada@example.com" } })).toEqual({ type: "user", name: "Ada" });
 		expect(virtualKeyOwner({ assigned_user: { id: "u1", name: "", email: "ada@example.com" } })).toEqual({
-			kind: "user",
+			type: "user",
 			name: "ada@example.com",
 		});
 	});
 
 	it("falls back to the owner's id when its name was not loaded", () => {
-		expect(virtualKeyOwner({ team_id: "t1" })).toEqual({ kind: "team", name: "t1" });
+		expect(virtualKeyOwner({ owner_type: "team", owner_id: "t1" })).toEqual({ type: "team", name: "t1" });
 	});
 
 	it("reports no owner for an unowned key or an unknown one", () => {
@@ -33,14 +34,14 @@ describe("virtualKeyOwner", () => {
 	});
 });
 describe("resolvePickedVirtualKey", () => {
-	const owned = { team_id: "t1", team: { name: "Platform" } } as never;
+	const owned = { owner_type: "team", owner_id: "t1", owner: { type: "team", id: "t1", name: "Platform" } } as never;
 	// A resolved, unassigned key: the server sends assigned_user as null once it has settled who holds it.
 	const unowned = { assigned_user: null } as never;
 
 	it("reads the picked key to find its owner", async () => {
 		await expect(resolvePickedVirtualKey(async () => owned)).resolves.toEqual({
 			outcome: "owned",
-			owner: { kind: "team", name: "Platform" },
+			owner: { type: "team", name: "Platform" },
 		});
 		await expect(resolvePickedVirtualKey(async () => unowned)).resolves.toEqual({ outcome: "unowned" });
 	});
@@ -49,7 +50,7 @@ describe("resolvePickedVirtualKey", () => {
 		const fetchKey = async () => ({ assigned_user: { id: "u1", name: "Ada", email: "ada@example.com" } }) as never;
 		await expect(resolvePickedVirtualKey(fetchKey)).resolves.toEqual({
 			outcome: "owned",
-			owner: { kind: "user", name: "Ada" },
+			owner: { type: "user", name: "Ada" },
 		});
 	});
 
@@ -58,9 +59,9 @@ describe("resolvePickedVirtualKey", () => {
 	});
 
 	it("treats a key an entity owns as owned, whatever its assignee", async () => {
-		await expect(resolvePickedVirtualKey(async () => ({ customer_id: "c1" }) as never)).resolves.toEqual({
+		await expect(resolvePickedVirtualKey(async () => ({ owner_type: "customer", owner_id: "c1" }) as never)).resolves.toEqual({
 			outcome: "owned",
-			owner: { kind: "customer", name: "c1" },
+			owner: { type: "customer", name: "c1" },
 		});
 	});
 
