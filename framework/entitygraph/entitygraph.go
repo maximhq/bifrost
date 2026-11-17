@@ -363,24 +363,41 @@ func (g *Graph) Closure(seeds []Ref) []Ref {
 	if len(seeds) == 0 {
 		return nil
 	}
-	out := make([]Ref, 0, len(seeds)*2)
-	seen := make(map[Ref]bool, len(seeds)*2)
+	size := len(seeds)
 	for _, seed := range seeds {
-		if !seen[seed] {
-			seen[seed] = true
-			out = append(out, seed)
+		size += len(g.Ancestors(seed))
+	}
+	out := make([]Ref, 0, size)
+	// A user belongs to a handful of records, where scanning what was collected beats hashing it;
+	// a map takes over only for unusually wide closures.
+	var seen map[Ref]bool
+	if size > closureScanLimit {
+		seen = make(map[Ref]bool, size)
+	}
+	add := func(r Ref) {
+		if seen != nil {
+			if seen[r] {
+				return
+			}
+			seen[r] = true
+		} else if slices.Contains(out, r) {
+			return
 		}
+		out = append(out, r)
+	}
+	for _, seed := range seeds {
+		add(seed)
 	}
 	for _, seed := range seeds {
 		for _, ancestor := range g.Ancestors(seed) {
-			if !seen[ancestor] {
-				seen[ancestor] = true
-				out = append(out, ancestor)
-			}
+			add(ancestor)
 		}
 	}
 	return out
 }
+
+// closureScanLimit is the closure size up to which Closure dedupes by scanning instead of hashing.
+const closureScanLimit = 32
 
 // Descendants returns every record under r, nearest first and each once.
 func (g *Graph) Descendants(r Ref) []Ref {
