@@ -84,6 +84,21 @@ const (
 	LimitHolderModelConfig LimitHolderKind = "model_config"
 )
 
+// EntityLimitHolder is the holder kind for the limits a record of the given entity type holds
+// directly. It is the type's slug, so a team, business unit and customer keep LimitHolderTeam,
+// LimitHolderBusinessUnit and LimitHolderCustomer, and every other type gets a kind of its own.
+func EntityLimitHolder(entityType string) LimitHolderKind {
+	return LimitHolderKind(entityType)
+}
+
+// EntityAccessProfileHolders are the holder kinds for an access profile attached to a record of the
+// given entity type: its own limits, its per-provider limits and its per-model limits. They follow
+// the built-in names, so team, business unit and customer keep the kinds declared above.
+func EntityAccessProfileHolders(entityType string) (own, providerConfig, modelConfig LimitHolderKind) {
+	own = LimitHolderKind(entityType + entityAccessProfileSuffix)
+	return own, own + "_provider_config", own + "_model_config"
+}
+
 // LimitsHeldBy names the limits one holder imposes, from the identifiers of the records that
 // enforce them. provider and model are recorded on each for description, empty when the limit is
 // scoped to neither; see schemas.Limit for why nothing selects on them.
