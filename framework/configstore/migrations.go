@@ -650,7 +650,8 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_mcp_last_user_credential_columns"}, run: migrationAddMCPLastUserCredentialColumns},
 	{IDs: []string{"add_batch_jobs_target_model_column"}, run: migrationAddBatchJobsTargetModelColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
-	{IDs: []string{safeguardThresholdsMigrationID}, run: migrateSafeguardThresholdColumns},
+	{IDs: []string{"add_entity_tables"}, run: migrationAddEntityTables},
+	{IDs: []string{"add_owner_columns"}, run: migrationAddOwnerColumns},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -19630,38 +19631,104 @@ func migrationAddBatchJobsTargetModelColumn(ctx context.Context, db *gorm.DB, lo
 	return nil
 }
 
-const safeguardThresholdsMigrationID = "add_safeguard_threshold_columns"
-
-// migrateSafeguardThresholdColumns adds config_client.safeguards_classifier_threshold and
-// safeguards_reviewer_threshold. Existing rows take NULL, which reviews at the default of 50.
-func migrateSafeguardThresholdColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
-	return RunSingleMigration(ctx, nil, db, logger, safeguardThresholdColumnsMigration(logger))
-}
-
-// safeguardThresholdColumnsMigration returns the migration that adds the two safeguard threshold
-// columns. They are columns of their own, not fields of the classifier pair, because released
-// versions refuse unknown pair fields but ignore unknown columns.
-func safeguardThresholdColumnsMigration(logger schemas.Logger) *migrator.Migration {
-	return &migrator.Migration{
-		ID: safeguardThresholdsMigrationID,
+// migrationAddEntityTables creates the entity type, record and link tables and seeds the entity types
+// every build has: teams, which take people, and customers, which contain teams. Records are copied in
+// by the entity cutover, not here.
+func migrationAddEntityTables(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_entity_tables"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
-			// Bound the ACCESS EXCLUSIVE wait so a long transaction cannot stall config reads at boot.
-			if err := setMigrationLockTimeout(tx); err != nil {
-				return err
+			tx = tx.WithContext(ctx)
+			mg := tx.Migrator()
+			for _, model := range []any{&tables.TableEntityType{}, &tables.TableEntity{}, &tables.TableEntityLink{}} {
+				if !mg.HasTable(model) {
+					if err := mg.CreateTable(model); err != nil {
+						return fmt.Errorf("create %T: %w", model, err)
+					}
+				}
 			}
-			if err := addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "safeguards_classifier_threshold"); err != nil {
-				return err
+			// One primary parent of each type per record. A partial index, which Postgres and SQLite both support.
+			if err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_link_primary ON governance_entity_links (child_type, child_id, parent_type) WHERE is_primary`).Error; err != nil {
+				return fmt.Errorf("create primary link index: %w", err)
 			}
-			return addColumnIfNotExists(tx, logger, &tables.TableClientConfig{}, "safeguards_reviewer_threshold")
+			seeds := []tables.TableEntityType{
+				{Slug: tables.EntityTypeTeam, Name: "Team", PluralName: "Teams", Icon: "building", Attachment: tables.EntityAttachmentUsers, BuiltIn: true, DisplayOrder: 0},
+				{Slug: tables.EntityTypeCustomer, Name: "Customer", PluralName: "Customers", Icon: "wallet-cards", Attachment: tables.EntityAttachmentEntities, ParsedMemberTypes: []string{tables.EntityTypeTeam}, BuiltIn: true, DisplayOrder: 100},
+			}
+			for i := range seeds {
+				var count int64
+				if err := tx.Model(&tables.TableEntityType{}).Where("slug = ?", seeds[i].Slug).Count(&count).Error; err != nil {
+					return err
+				}
+				if count == 0 {
+					if err := tx.Create(&seeds[i]).Error; err != nil {
+						return fmt.Errorf("seed entity type %s: %w", seeds[i].Slug, err)
+					}
+				}
+			}
+			return nil
 		},
 		Rollback: func(tx *gorm.DB) error {
-			if err := setMigrationLockTimeout(tx); err != nil {
-				return err
+			tx = tx.WithContext(ctx)
+			mg := tx.Migrator()
+			for _, model := range []any{&tables.TableEntityLink{}, &tables.TableEntity{}, &tables.TableEntityType{}} {
+				if mg.HasTable(model) {
+					if err := mg.DropTable(model); err != nil {
+						return err
+					}
+				}
 			}
-			if err := dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "safeguards_reviewer_threshold"); err != nil {
-				return err
-			}
-			return dropColumnIfExists(tx, logger, &tables.TableClientConfig{}, "safeguards_classifier_threshold")
+			return nil
 		},
+	})
+}
+
+// migrationAddOwnerColumns adds the owner pair to virtual keys, budgets and rate limits. The cutover
+// fills it; until then the existing owner columns stay authoritative.
+func migrationAddOwnerColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_owner_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	models := []struct {
+		model any
+		index string
+	}{
+		{&tables.TableVirtualKey{}, "idx_virtual_keys_owner"},
+		{&tables.TableBudget{}, "idx_budgets_owner"},
+		{&tables.TableRateLimit{}, "idx_rate_limits_owner"},
 	}
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			mg := tx.Migrator()
+			for _, m := range models {
+				for _, column := range []string{"owner_type", "owner_id"} {
+					if err := addColumnIfNotExists(tx, logger, m.model, column); err != nil {
+						return fmt.Errorf("add %s to %T: %w", column, m.model, err)
+					}
+				}
+				if !mg.HasIndex(m.model, m.index) {
+					if err := mg.CreateIndex(m.model, m.index); err != nil {
+						return fmt.Errorf("create %s: %w", m.index, err)
+					}
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, m := range models {
+				for _, column := range []string{"owner_id", "owner_type"} {
+					if err := dropColumnIfExists(tx, logger, m.model, column); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		},
+	})
 }
