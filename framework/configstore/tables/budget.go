@@ -537,6 +537,17 @@ func (b *TableBudget) BeforeSave(tx *gorm.DB) error {
 	if owners > 1 {
 		return fmt.Errorf("budget cannot have more than one owner (team/virtual key/provider config/model config/customer/business unit)")
 	}
+	// The owner pair follows the column naming the owner, while writers still set the columns.
+	var providerConfigID *string
+	if b.ProviderConfigID != nil {
+		providerConfigID = new(fmt.Sprint(*b.ProviderConfigID))
+	}
+	if ownerType, ownerID := ownerFromColumns(
+		ownerColumn(EntityTypeTeam, b.TeamID), ownerColumn("virtual_key", b.VirtualKeyID), ownerColumn("provider_config", providerConfigID),
+		ownerColumn("model_config", b.ModelConfigID), ownerColumn(EntityTypeCustomer, b.CustomerID), ownerColumn("business_unit", b.BusinessUnitID),
+	); ownerType != nil {
+		b.OwnerType, b.OwnerID = ownerType, ownerID
+	}
 	// Validate that ResetDuration is in correct format (e.g., "30s", "5m", "1h", "1d", "1w", "1M", "1Q", "1Y")
 	if d, err := ParseDuration(b.ResetDuration); err != nil {
 		return fmt.Errorf("invalid reset duration format: %s", b.ResetDuration)
