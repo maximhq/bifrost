@@ -225,7 +225,7 @@ func TestLimitLinksOnlyForOwnersWithAParent(t *testing.T) {
 		}
 		return out
 	}
-	registryParents := []Kind{KindVirtualKey, KindTeam, KindCustomer, KindModelConfig, KindProvider}
+	registryParents := []Kind{KindVirtualKey, KindTeam, KindCustomer, KindModelConfig, KindProvider, KindEntity}
 	flagOnly := []registry.LimitOwner{{From: "build_limit_owners o", Column: "o.budget_id", Calendar: "o.calendar_aligned"}}
 	for name, opts := range map[string][]StoreOption{"no owners": nil, "flag-only owners": {LimitOwners(flagOnly, flagOnly)}} {
 		s, err := New(opts...)
