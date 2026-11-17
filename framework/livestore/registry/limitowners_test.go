@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -15,15 +16,15 @@ import (
 
 // limitDigest is what the loader decides for one limit: the holder it names and its calendar flag.
 type limitDigest struct {
-	key, team, customer, modelConfig, provider string
-	calendar                                   bool
+	key, entity, modelConfig, provider string
+	calendar                           bool
 }
 
 // budgetDigests digests budget records by ID.
 func budgetDigests(rows []*Budget) map[string]limitDigest {
 	out := make(map[string]limitDigest, len(rows))
 	for _, b := range rows {
-		out[b.ID] = limitDigest{BudgetKeyID(b), BudgetTeamID(b), BudgetCustomerID(b), BudgetModelConfigID(b), BudgetProvider(b), b.IsCalendarAligned}
+		out[b.ID] = limitDigest{BudgetKeyID(b), BudgetEntityKey(b), BudgetModelConfigID(b), BudgetProvider(b), b.IsCalendarAligned}
 	}
 	return out
 }
@@ -32,7 +33,7 @@ func budgetDigests(rows []*Budget) map[string]limitDigest {
 func rateLimitDigests(rows []*RateLimit) map[string]limitDigest {
 	out := make(map[string]limitDigest, len(rows))
 	for _, r := range rows {
-		out[r.ID] = limitDigest{RateLimitKeyID(r), RateLimitTeamID(r), RateLimitCustomerID(r), RateLimitModelConfigID(r), RateLimitProvider(r), r.IsCalendarAligned}
+		out[r.ID] = limitDigest{RateLimitKeyID(r), RateLimitEntityKey(r), RateLimitModelConfigID(r), RateLimitProvider(r), r.IsCalendarAligned}
 	}
 	return out
 }
@@ -53,6 +54,7 @@ func limitReadPaths(t *testing.T, db *gorm.DB) (budgets, rateLimits map[string]l
 	t.Helper()
 	ctx := context.Background()
 	limitHolders(t, db)
+	entityKeys := []string{EntityKey(tables.EntityTypeTeam, "team-a"), EntityKey(tables.EntityTypeCustomer, "cust-a")}
 
 	var walkedBudgets []*Budget
 	for after := ""; ; {
@@ -74,8 +76,7 @@ func limitReadPaths(t *testing.T, db *gorm.DB) (budgets, rateLimits map[string]l
 	require.Equal(t, budgets, budgetDigests(byID), "budgets by ID")
 	for path, read := range map[string]func() ([]*Budget, error){
 		"keys":         func() ([]*Budget, error) { return LimitReads{}.BudgetsByKeys(ctx, db, []string{"vk-a", "vk-b"}) },
-		"teams":        func() ([]*Budget, error) { return LimitReads{}.BudgetsByTeams(ctx, db, []string{"team-a"}) },
-		"customers":    func() ([]*Budget, error) { return LimitReads{}.BudgetsByCustomers(ctx, db, []string{"cust-a"}) },
+		"entities":     func() ([]*Budget, error) { return LimitReads{}.BudgetsByEntities(ctx, db, entityKeys) },
 		"modelConfigs": func() ([]*Budget, error) { return LimitReads{}.BudgetsByModelConfigs(ctx, db, []string{"mc-a"}) },
 		"providers":    func() ([]*Budget, error) { return LimitReads{}.BudgetsByProviders(ctx, db, []string{"openai"}) },
 	} {
@@ -104,8 +105,7 @@ func limitReadPaths(t *testing.T, db *gorm.DB) (budgets, rateLimits map[string]l
 	require.Equal(t, rateLimits, rateLimitDigests(byIDRates), "rate limits by ID")
 	for path, read := range map[string]func() ([]*RateLimit, error){
 		"keys":         func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByKeys(ctx, db, []string{"vk-a"}) },
-		"teams":        func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByTeams(ctx, db, []string{"team-a"}) },
-		"customers":    func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByCustomers(ctx, db, []string{"cust-a"}) },
+		"entities":     func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByEntities(ctx, db, entityKeys) },
 		"modelConfigs": func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByModelConfigs(ctx, db, []string{"mc-a"}) },
 		"providers":    func() ([]*RateLimit, error) { return LimitReads{}.RateLimitsByProviders(ctx, db, []string{"openai"}) },
 	} {
@@ -332,7 +332,7 @@ func TestBuildOwnersWithAParentNameTheirHolder(t *testing.T) {
 	require.Equal(t, parentDigest{gadget + NumericID(42), true}, budgets["b-key"], "a key's budget names the build's holder too, with the key's flag")
 	require.Equal(t, parentDigest{}, budgets["b-orphan"])
 	require.Equal(t, parentDigest{widget + "w-2", true}, rateLimits["rl-widget"])
-	require.Equal(t, parentDigest{widget + "w-1", true}, rateLimits["rl-team"], "a team's rate limit names the build's holder too, with the team's flag")
+	require.Equal(t, parentDigest{widget + "w-1", true}, rateLimits["rl-team"], "a team record's rate limit names the build's holder too, with the team's flag")
 	require.Equal(t, parentDigest{gadget + NumericID(7), false}, rateLimits["rl-gadget"])
 	require.Equal(t, parentDigest{}, rateLimits["rl-orphan"])
 	require.Equal(t, map[string][]string{

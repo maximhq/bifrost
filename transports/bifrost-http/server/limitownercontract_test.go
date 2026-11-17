@@ -91,7 +91,7 @@ func (m baselineManager) OverlayLiveUsage(ctx context.Context, budgets [][]confi
 // reading live usage from the server's governance store with contract baselines.
 func limitOwnerRouter(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore) *router.Router {
 	t.Helper()
-	h, err := handlers.NewGovernanceHandler(baselineManager{BifrostHTTPServer: server, store: baselineStore{gs}}, server.Config.ConfigStore, server.Config.LiveStore, nil, nil, nil, nil)
+	h, err := handlers.NewGovernanceHandler(baselineManager{BifrostHTTPServer: server, store: baselineStore{gs}}, server.Config.ConfigStore, server.Config.LiveStore, nil, nil, nil)
 	require.NoError(t, err)
 	r := router.New()
 	h.RegisterRoutes(r)
@@ -183,19 +183,19 @@ func limitOwnerRows() []limitOwnerRow {
 		{
 			name: "team",
 			create: func(t *testing.T, server *BifrostHTTPServer, r *router.Router) limitOwner {
-				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/teams", `{"name":"Platform","budgets":[`+budget(10, "1M")+`],"rate_limit":`+contractRateLimit(100)+`}`)
-				require.Equal(t, fasthttp.StatusOK, status, body)
-				id := createdID(t, body, "team")
-				read := func(t *testing.T) *configstoreTables.TableTeam {
-					team, err := server.Config.ConfigStore.GetTeam(ctx, id)
+				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/entities/team", `{"name":"Platform","budgets":[`+budget(10, "1M")+`],"rate_limit":`+contractRateLimit(100)+`}`)
+				require.Equal(t, fasthttp.StatusCreated, status, body)
+				id := createdID(t, body, "entity")
+				read := func(t *testing.T) *configstoreTables.TableEntity {
+					record, err := server.Config.ConfigStore.GetEntity(ctx, "team", id)
 					require.NoError(t, err)
-					return team
+					return record
 				}
 				return limitOwner{
-					path: "/api/governance/teams/" + id,
+					path: "/api/governance/entities/team/" + id,
 					limits: func(t *testing.T) ([]string, []string) {
-						team := read(t)
-						return limitsOf(team.Budgets, team.RateLimitID)
+						record := read(t)
+						return limitsOf(record.Budgets, record.RateLimitID())
 					},
 					flags: func(t *testing.T) map[string]bool { return map[string]bool{"team": read(t).CalendarAligned} },
 				}
@@ -204,19 +204,19 @@ func limitOwnerRows() []limitOwnerRow {
 		{
 			name: "customer",
 			create: func(t *testing.T, server *BifrostHTTPServer, r *router.Router) limitOwner {
-				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/customers", `{"name":"Acme","budgets":[`+budget(10, "1M")+`],"rate_limit":`+contractRateLimit(100)+`}`)
-				require.Equal(t, fasthttp.StatusOK, status, body)
-				id := createdID(t, body, "customer")
-				read := func(t *testing.T) *configstoreTables.TableCustomer {
-					customer, err := server.Config.ConfigStore.GetCustomer(ctx, id)
+				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/entities/customer", `{"name":"Acme","budgets":[`+budget(10, "1M")+`],"rate_limit":`+contractRateLimit(100)+`}`)
+				require.Equal(t, fasthttp.StatusCreated, status, body)
+				id := createdID(t, body, "entity")
+				read := func(t *testing.T) *configstoreTables.TableEntity {
+					record, err := server.Config.ConfigStore.GetEntity(ctx, "customer", id)
 					require.NoError(t, err)
-					return customer
+					return record
 				}
 				return limitOwner{
-					path: "/api/governance/customers/" + id,
+					path: "/api/governance/entities/customer/" + id,
 					limits: func(t *testing.T) ([]string, []string) {
-						customer := read(t)
-						return limitsOf(customer.Budgets, customer.RateLimitID)
+						record := read(t)
+						return limitsOf(record.Budgets, record.RateLimitID())
 					},
 					flags: func(t *testing.T) map[string]bool { return map[string]bool{"customer": read(t).CalendarAligned} },
 				}
@@ -504,12 +504,18 @@ type responseRow struct {
 	budgets, rateLimits int
 }
 
+// requireWritten fails unless a write answered success: 200, or 201 from a create that answers it.
+func requireWritten(t *testing.T, status int, body string) {
+	t.Helper()
+	require.Contains(t, []int{fasthttp.StatusOK, fasthttp.StatusCreated}, status, body)
+}
+
 // responseRows lists every write route whose response shows budgets or rate limits.
 func responseRows() []responseRow {
 	create := func(t *testing.T, r *router.Router, method, path, body string) string {
 		t.Helper()
 		status, answer := callGovernanceRoute(r, method, path, body)
-		require.Equal(t, fasthttp.StatusOK, status, answer)
+		requireWritten(t, status, answer)
 		return answer
 	}
 	// seeded creates through path with body and counts usage on every limit the answer shows,
@@ -620,7 +626,7 @@ func responseRows() []responseRow {
 		{
 			name: "team create",
 			write: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore, r *router.Router) (int, string, heldUsage) {
-				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/teams", teamBody)
+				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/entities/team", teamBody)
 				return status, body, heldUsage{}
 			},
 			budgets: 1, rateLimits: 1,
@@ -628,8 +634,8 @@ func responseRows() []responseRow {
 		{
 			name: "team update",
 			write: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore, r *router.Router) (int, string, heldUsage) {
-				answer, counted := seeded(t, gs, r, fasthttp.MethodPost, "/api/governance/teams", teamBody)
-				status, body := callGovernanceRoute(r, fasthttp.MethodPut, "/api/governance/teams/"+createdID(t, answer, "team"), `{"name":"Platform renamed",`+raised+`}`)
+				answer, counted := seeded(t, gs, r, fasthttp.MethodPost, "/api/governance/entities/team", teamBody)
+				status, body := callGovernanceRoute(r, fasthttp.MethodPut, "/api/governance/entities/team/"+createdID(t, answer, "entity"), `{"name":"Platform renamed",`+raised+`}`)
 				return status, body, counted
 			},
 			budgets: 1, rateLimits: 1,
@@ -637,7 +643,7 @@ func responseRows() []responseRow {
 		{
 			name: "customer create",
 			write: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore, r *router.Router) (int, string, heldUsage) {
-				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/customers", customerBody)
+				status, body := callGovernanceRoute(r, fasthttp.MethodPost, "/api/governance/entities/customer", customerBody)
 				return status, body, heldUsage{}
 			},
 			budgets: 1, rateLimits: 1,
@@ -645,8 +651,8 @@ func responseRows() []responseRow {
 		{
 			name: "customer update",
 			write: func(t *testing.T, server *BifrostHTTPServer, gs *governance.LocalGovernanceStore, r *router.Router) (int, string, heldUsage) {
-				answer, counted := seeded(t, gs, r, fasthttp.MethodPost, "/api/governance/customers", customerBody)
-				status, body := callGovernanceRoute(r, fasthttp.MethodPut, "/api/governance/customers/"+createdID(t, answer, "customer"), `{"name":"Acme renamed",`+raised+`}`)
+				answer, counted := seeded(t, gs, r, fasthttp.MethodPost, "/api/governance/entities/customer", customerBody)
+				status, body := callGovernanceRoute(r, fasthttp.MethodPut, "/api/governance/entities/customer/"+createdID(t, answer, "entity"), `{"name":"Acme renamed",`+raised+`}`)
 				return status, body, counted
 			},
 			budgets: 1, rateLimits: 1,
@@ -696,8 +702,8 @@ func TestAUsageResetAnswersTheUsageTheResetLeft(t *testing.T) {
 		openai                                                                         bool
 	}{
 		{name: "virtual key update", createPath: "/api/governance/virtual-keys", createBody: contractKeyBody, createdKey: "virtual_key", updateMethod: fasthttp.MethodPut, updatePath: "/api/governance/virtual-keys/", updateBody: `{"name":"app renamed",` + reset + `}`, openai: true},
-		{name: "team update", createPath: "/api/governance/teams", createBody: `{"name":"Platform",` + owned + `}`, createdKey: "team", updateMethod: fasthttp.MethodPut, updatePath: "/api/governance/teams/", updateBody: `{"name":"Platform renamed",` + reset + `}`},
-		{name: "customer update", createPath: "/api/governance/customers", createBody: `{"name":"Acme",` + owned + `}`, createdKey: "customer", updateMethod: fasthttp.MethodPut, updatePath: "/api/governance/customers/", updateBody: `{"name":"Acme renamed",` + reset + `}`},
+		{name: "team update", createPath: "/api/governance/entities/team", createBody: `{"name":"Platform",` + owned + `}`, createdKey: "entity", updateMethod: fasthttp.MethodPut, updatePath: "/api/governance/entities/team/", updateBody: `{"name":"Platform renamed",` + reset + `}`},
+		{name: "customer update", createPath: "/api/governance/entities/customer", createBody: `{"name":"Acme",` + owned + `}`, createdKey: "entity", updateMethod: fasthttp.MethodPut, updatePath: "/api/governance/entities/customer/", updateBody: `{"name":"Acme renamed",` + reset + `}`},
 		{name: "model config update", createPath: "/api/governance/model-configs", createBody: `{"model_name":"gpt-4o",` + owned + `}`, createdKey: "model_config", updateMethod: fasthttp.MethodPut, updatePath: "/api/governance/model-configs/", updateBody: `{"model_name":"gpt-4o",` + reset + `}`},
 		{name: "provider governance update", createPath: "/api/governance/providers/openai", createBody: `{` + owned + `}`, updateMethod: fasthttp.MethodPut, updatePath: "/api/governance/providers/openai", updateBody: `{` + reset + `}`, openai: true},
 	}
@@ -714,7 +720,7 @@ func TestAUsageResetAnswersTheUsageTheResetLeft(t *testing.T) {
 				createMethod = fasthttp.MethodPut
 			}
 			status, answer := callGovernanceRoute(r, createMethod, row.createPath, row.createBody)
-			require.Equal(t, fasthttp.StatusOK, status, answer)
+			requireWritten(t, status, answer)
 			budgets, rateLimits := limitsShown(t, answer)
 			var budgetIDs, rateLimitIDs []string
 			for id := range budgets {
@@ -782,7 +788,7 @@ func TestEveryLimitResponseCarriesLiveUsage(t *testing.T) {
 			server, gs := governedServer(t)
 			r := limitOwnerRouter(t, server, gs)
 			status, body, counted := row.write(t, server, gs, r)
-			require.Equal(t, fasthttp.StatusOK, status, body)
+			requireWritten(t, status, body)
 			budgets, rateLimits := limitsShown(t, body)
 			require.Len(t, budgets, row.budgets, body)
 			require.Len(t, rateLimits, row.rateLimits, body)

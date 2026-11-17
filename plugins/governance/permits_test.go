@@ -10,7 +10,6 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
-	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -79,24 +78,17 @@ func vkAccess(t testing.TB, vk *configstoreTables.TableVirtualKey, openClients m
 // rather than the key's preloaded relations, which carry only enough to say which team it is.
 func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 	teamRateLimit, customerRateLimit := "rl-team", "rl-customer"
-	customer := &configstoreTables.TableCustomer{
-		ID: "cust-1", Name: "Acme",
-		RateLimitID: &customerRateLimit,
-		Budgets:     []configstoreTables.TableBudget{{ID: "budget-customer"}},
-	}
-	// The team belongs to the customer on its own row: the store walks the team's record to reach
-	// the customer, not the key's preloaded relation.
-	team := &configstoreTables.TableTeam{
-		ID: "team-1", Name: "Platform",
-		CustomerID:  &customer.ID,
-		RateLimitID: &teamRateLimit,
-		Budgets:     []configstoreTables.TableBudget{{ID: "budget-team"}},
-	}
-	// orgConfig is the team and customer above every key here, with vk and any extra customers.
-	orgConfig := func(vk *configstoreTables.TableVirtualKey, extra ...configstoreTables.TableCustomer) *configstore.GovernanceConfig {
+	customer := buildCustomer("cust-1", "Acme", &configstoreTables.TableBudget{ID: "budget-customer"})
+	customer.RateLimit = &configstoreTables.TableRateLimit{ID: customerRateLimit}
+	// The team belongs to the customer through its link: the store walks the entity graph to reach
+	// the customer, not anything on the key.
+	team := buildTeam("team-1", "Platform", &configstoreTables.TableBudget{ID: "budget-team"})
+	team.RateLimit = &configstoreTables.TableRateLimit{ID: teamRateLimit}
+	// orgConfig is the team and customer above every key here, with vk.
+	orgConfig := func(vk *configstoreTables.TableVirtualKey) *configstore.GovernanceConfig {
 		return &configstore.GovernanceConfig{
-			Customers:   append([]configstoreTables.TableCustomer{*customer}, extra...),
-			Teams:       []configstoreTables.TableTeam{*team},
+			Entities:    []configstoreTables.TableEntity{*customer, *team},
+			EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		}
 	}
@@ -121,7 +113,7 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 	t.Run("a customer reached through the key's team", func(t *testing.T) {
 		vk := buildVirtualKey("vk-1", "sk-bf-test", "Key", true)
 		vk.Budgets = []configstoreTables.TableBudget{{ID: "budget-key"}}
-		vk.TeamID = &team.ID
+		ownedBy(vk, team)
 
 		budgets, rateLimits := storeWith(t, vk)
 
@@ -141,29 +133,12 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 
 	t.Run("a key attached straight to a customer", func(t *testing.T) {
 		vk := buildVirtualKey("vk-2", "sk-bf-direct", "Direct Key", true)
-		vk.CustomerID = &customer.ID
+		ownedBy(vk, customer)
 
 		budgets, rateLimits := storeWith(t, vk)
 
 		assert.Equal(t, []string{"budget-customer"}, limitIDsOf(budgets), "no team in the chain")
 		assert.Equal(t, []string{"rl-customer"}, limitIDsOf(rateLimits))
-	})
-
-	t.Run("a key's own customer wins over its team's", func(t *testing.T) {
-		other := &configstoreTables.TableCustomer{ID: "cust-2", Name: "Other", Budgets: []configstoreTables.TableBudget{{ID: "budget-other"}}}
-		vk := buildVirtualKey("vk-3", "sk-bf-both", "Both Key", true)
-		vk.TeamID = &team.ID
-
-		// A key row naming both a team and a customer is refused on save today, so the customer
-		// is set on the stored row directly, the way an older row can still hold it.
-		h := newLiveHarness(t, orgConfig(vk, *other), nil)
-		require.NoError(t, h.db.Model(&configstoreTables.TableVirtualKey{}).Where("id = ?", vk.ID).UpdateColumn("customer_id", other.ID).Error)
-		h.refresh(livestore.Ref{Kind: livestore.KindVirtualKey, ID: vk.ID})
-		gs := h.mustGovernanceStore(NewMockLogger(), nil)
-		budgets, _ := holderLimitsOf(t, gs, vk.ID)
-
-		assert.Equal(t, []string{"budget-team", "budget-other"}, limitIDsOf(budgets),
-			"the customer the key names, not the one its team belongs to")
 	})
 
 	t.Run("no organization above the key", func(t *testing.T) {
@@ -178,14 +153,14 @@ func TestPermitForVirtualKey_OrganizationLimits(t *testing.T) {
 	t.Run("a team the store has never heard of contributes nothing", func(t *testing.T) {
 		missing := "team-gone"
 		vk := buildVirtualKey("vk-5", "sk-bf-stale", "Stale Key", true)
-		vk.TeamID = &missing
+		ownedByPair(vk, schemas.EntityTypeTeam, missing)
 
-		// The key's row names a team the store does not hold: the team is written so the row can
-		// reference it, then its record alone is dropped.
+		// The key's row names a team the store does not hold: the team is written with its budget,
+		// then its record alone is dropped from the live store.
 		cfg := orgConfig(vk)
-		cfg.Teams = append(cfg.Teams, configstoreTables.TableTeam{ID: missing, Name: "Gone", Budgets: []configstoreTables.TableBudget{{ID: "budget-gone"}}})
+		cfg.Entities = append(cfg.Entities, *buildTeam(missing, "Gone", &configstoreTables.TableBudget{ID: "budget-gone"}))
 		h := newLiveHarness(t, cfg, nil)
-		h.refresh(livestore.Ref{Kind: livestore.KindTeam, ID: missing, Remove: true})
+		h.refresh(entityRef(schemas.EntityTypeTeam, missing, true))
 		gs := h.mustGovernanceStore(NewMockLogger(), nil)
 		budgets, rateLimits := holderLimitsOf(t, gs, vk.ID)
 
@@ -840,17 +815,14 @@ func TestResolveAccessRecordsNothingForAnUnresolvableCredential(t *testing.T) {
 func TestResolveAccessCompletesTheIdentity(t *testing.T) {
 	customer := buildCustomer("cust-1", "Acme", nil)
 	team := buildTeam("team-1", "Platform", nil)
-	team.CustomerID = &customer.ID
-	team.Customer = customer
 	vk := buildVKForMCPStamping([]string{"read_file"})
-	vk.TeamID = &team.ID
-	vk.Team = team
+	ownedBy(vk, team)
 
 	logger := NewMockLogger()
 	local, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Teams:       []configstoreTables.TableTeam{*team},
-		Customers:   []configstoreTables.TableCustomer{*customer},
+		Entities:    []configstoreTables.TableEntity{*team, *customer},
+		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 	}, nil, &liveFixture{})
 	require.NoError(t, err)
 	plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
@@ -1035,16 +1007,16 @@ func TestResolveAccessStampsTeamContentLogging(t *testing.T) {
 		team *bool
 		vk   *bool
 	}
-	newPlugin := func(t *testing.T, s setup) (*GovernancePlugin, *liveHarness, configstoreTables.TableTeam) {
+	newPlugin := func(t *testing.T, s setup) (*GovernancePlugin, *liveHarness, configstoreTables.TableEntity) {
 		t.Helper()
-		team := configstoreTables.TableTeam{ID: "team-dcl", Name: "team-dcl", DisableContentLogging: s.team}
+		team := configstoreTables.TableEntity{EntityType: schemas.EntityTypeTeam, ID: "team-dcl", Name: "team-dcl", DisableContentLogging: s.team}
 		vk := buildVKForMCPStamping(nil)
-		vk.TeamID = &team.ID
+		ownedBy(vk, &team)
 		vk.DisableContentLogging = s.vk
 		logger := NewMockLogger()
 		h := newLiveHarness(t, &configstore.GovernanceConfig{
 			VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-			Teams:       []configstoreTables.TableTeam{team},
+			Entities:    []configstoreTables.TableEntity{team},
 		}, &liveFixture{})
 		local := h.mustGovernanceStore(logger, nil)
 		plugin, err := InitFromStore(context.Background(), &Config{}, logger, local, nil, nil, nil, local.live)
@@ -1094,7 +1066,7 @@ func TestResolveAccessStampsTeamContentLogging(t *testing.T) {
 		assert.Nil(t, ctx.Value(schemas.BifrostContextKeyTeamDisableContentLogging))
 
 		team.DisableContentLogging = new(true)
-		h.putTeam(&team)
+		h.putEntity(&team)
 		ctx = resolve(t, plugin)
 		assert.Equal(t, true, ctx.Value(schemas.BifrostContextKeyTeamDisableContentLogging), "the edited team must be read from its refreshed record")
 	})

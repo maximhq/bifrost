@@ -15,6 +15,7 @@ package entitygraph
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -35,8 +36,8 @@ const maxExplainPaths = 100
 
 // Ref names one record by its type and id. Ids are only unique within a type.
 type Ref struct {
-	Type string
-	ID   string
+	Type string `json:"type"`
+	ID   string `json:"id"`
 }
 
 // String renders a ref as type:id.
@@ -44,13 +45,13 @@ func (r Ref) String() string { return r.Type + ":" + r.ID }
 
 // TypeDef is one entity type and what its records contain.
 type TypeDef struct {
-	Slug       string
-	Attachment string
+	Slug       string `json:"slug"`
+	Attachment string `json:"attachment"`
 	// MemberTypes are the slugs whose records this type's records contain. Empty unless Attachment is
 	// AttachmentEntities.
-	MemberTypes []string
+	MemberTypes []string `json:"member_types"`
 	// Order breaks ties when listing records of different types; lower comes first.
-	Order int
+	Order int `json:"order"`
 }
 
 // Link places Child inside Parent. Primary marks the one parent of its type that single-value
@@ -59,6 +60,30 @@ type Link struct {
 	Child   Ref
 	Parent  Ref
 	Primary bool
+}
+
+// linkJSON is a link in the flat shape stored links use on the wire.
+type linkJSON struct {
+	ChildType  string `json:"child_type"`
+	ChildID    string `json:"child_id"`
+	ParentType string `json:"parent_type"`
+	ParentID   string `json:"parent_id"`
+	IsPrimary  bool   `json:"is_primary"`
+}
+
+// MarshalJSON writes a link in the flat shape stored links use, so every response carries one shape.
+func (l Link) MarshalJSON() ([]byte, error) {
+	return json.Marshal(linkJSON{ChildType: l.Child.Type, ChildID: l.Child.ID, ParentType: l.Parent.Type, ParentID: l.Parent.ID, IsPrimary: l.Primary})
+}
+
+// UnmarshalJSON reads a link in the flat shape.
+func (l *Link) UnmarshalJSON(data []byte) error {
+	var raw linkJSON
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*l = Link{Child: Ref{Type: raw.ChildType, ID: raw.ChildID}, Parent: Ref{Type: raw.ParentType, ID: raw.ParentID}, Primary: raw.IsPrimary}
+	return nil
 }
 
 // CycleError reports a set of types that would contain each other, as the path of slugs that loops

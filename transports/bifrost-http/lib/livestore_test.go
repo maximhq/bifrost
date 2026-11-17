@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/entitygraph"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
@@ -904,10 +905,11 @@ func TestLoadConfigLoadsGovernanceInBothModes(t *testing.T) {
 		require.True(t, ok, "%s: the key is served by its value", name)
 		require.Equal(t, "vk-1", vk.ID, name)
 		require.True(t, vk.Active, name)
-		require.Equal(t, "team-1", vk.TeamID, name)
+		require.Equal(t, schemas.EntityTypeTeam, vk.OwnerType, name)
+		require.Equal(t, "team-1", vk.OwnerID, name)
 		require.Equal(t, "platform", gs.GetTeamName(ctx, "team-1"), name)
 
-		budgets := gs.CollectTeamBudgets(ctx, "team-1")
+		budgets := gs.CollectEntityBudgets(ctx, entitygraph.Ref{Type: schemas.EntityTypeTeam, ID: "team-1"})
 		require.Len(t, budgets, 1, "%s: the team holds its budget", name)
 		require.Equal(t, "budget-team", budgets[0].ID, name)
 		require.Equal(t, 50.0, budgets[0].MaxLimit, name)

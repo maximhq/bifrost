@@ -195,16 +195,13 @@ func TestPreMCPConnectionHook_KeepsAResolvedContentLoggingDecision(t *testing.T)
 func TestPreMCPConnectionHook_TeamOwnedVirtualKeyStampsTeamAndCustomer(t *testing.T) {
 	customer := buildCustomer("cust-1", "Acme", nil)
 	team := buildTeam("team-1", "Platform", nil)
-	team.CustomerID = &customer.ID
-	team.Customer = customer
 	vk := buildVKForMCPStamping(nil)
-	vk.TeamID = &team.ID
-	vk.Team = team
+	ownedBy(vk, team)
 
 	plugin := newPluginForConnectionHook(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Teams:       []configstoreTables.TableTeam{*team},
-		Customers:   []configstoreTables.TableCustomer{*customer},
+		Entities:    []configstoreTables.TableEntity{*team, *customer},
+		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 	})
 	ctx := connectCtx(mcpTestVKValue)
 
@@ -224,12 +221,11 @@ func TestPreMCPConnectionHook_TeamOwnedVirtualKeyStampsTeamAndCustomer(t *testin
 func TestPreMCPConnectionHook_CustomerOwnedVirtualKeyStampsCustomerOnly(t *testing.T) {
 	customer := buildCustomer("cust-2", "Globex", nil)
 	vk := buildVKForMCPStamping(nil)
-	vk.CustomerID = &customer.ID
-	vk.Customer = customer
+	ownedBy(vk, customer)
 
 	plugin := newPluginForConnectionHook(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Customers:   []configstoreTables.TableCustomer{*customer},
+		Entities:    []configstoreTables.TableEntity{*customer},
 	})
 	ctx := connectCtx(mcpTestVKValue)
 
@@ -262,12 +258,12 @@ func TestPreMCPConnectionHook_StampsVirtualKeyMetadata(t *testing.T) {
 // The connect path carries the key's team's content-logging decision as well, read from the team's
 // record like the request path reads it.
 func TestPreMCPConnectionHook_StampsTeamContentLoggingDecision(t *testing.T) {
-	team := configstoreTables.TableTeam{ID: "team-connect-dcl", Name: "team-connect-dcl", DisableContentLogging: new(true)}
+	team := configstoreTables.TableEntity{EntityType: schemas.EntityTypeTeam, ID: "team-connect-dcl", Name: "team-connect-dcl", DisableContentLogging: new(true)}
 	vk := buildVKForMCPStamping(nil)
-	vk.TeamID = &team.ID
+	ownedBy(vk, &team)
 	plugin := newPluginForConnectionHook(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Teams:       []configstoreTables.TableTeam{team},
+		Entities:    []configstoreTables.TableEntity{team},
 	})
 	ctx := connectCtx(mcpTestVKValue)
 
@@ -283,9 +279,9 @@ func TestPreMCPConnectionHook_StampsTeamContentLoggingDecision(t *testing.T) {
 // so that key must stamp nothing: not its identity, not its own decision, and above all not its
 // team's, which outranks the user and would force content on over a user who turned it off.
 func TestPreMCPConnectionHook_OnlyThePresentedKeyStamps(t *testing.T) {
-	team := configstoreTables.TableTeam{ID: "team-connect-presented", Name: "team-connect-presented", DisableContentLogging: new(false)}
+	team := configstoreTables.TableEntity{EntityType: schemas.EntityTypeTeam, ID: "team-connect-presented", Name: "team-connect-presented", DisableContentLogging: new(false)}
 	vk := buildVKForMCPStamping(nil)
-	vk.TeamID = &team.ID
+	ownedBy(vk, &team)
 	vk.DisableContentLogging = new(false)
 	for _, tc := range []struct {
 		name       string
@@ -298,7 +294,7 @@ func TestPreMCPConnectionHook_OnlyThePresentedKeyStamps(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			plugin := newPluginForConnectionHook(t, &configstore.GovernanceConfig{
 				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-				Teams:       []configstoreTables.TableTeam{team},
+				Entities:    []configstoreTables.TableEntity{team},
 			})
 			// The key sits under its own name while the transport settled something else.
 			ctx := emptyCtx()

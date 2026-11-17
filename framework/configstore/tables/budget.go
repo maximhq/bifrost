@@ -101,15 +101,17 @@ type TableBudget struct {
 	// with no error anywhere to show for it.
 	ResetConfig *BudgetResetConfig `gorm:"-" json:"reset_config,omitempty"`
 
-	// Owner FKs: a budget belongs to at most one Team, VK, ProviderConfig, ModelConfig, Customer or
-	// Business Unit. The business unit column is an index only: the config loader may write a budget
-	// before the unit it names exists, so no database constraint ties the two.
-	TeamID           *string `gorm:"type:varchar(255);index" json:"team_id,omitempty"`
+	// Owner FKs for owners that are not entity records: a key, a provider config or a model config.
+	// A budget held by a record of an entity type names it by the owner pair alone.
 	VirtualKeyID     *string `gorm:"type:varchar(255);index" json:"virtual_key_id,omitempty"`
 	ProviderConfigID *uint   `gorm:"index" json:"provider_config_id,omitempty"`
 	ModelConfigID    *string `gorm:"type:varchar(255);index" json:"model_config_id,omitempty"`
-	CustomerID       *string `gorm:"type:varchar(255);index" json:"customer_id,omitempty"`
-	BusinessUnitID   *string `gorm:"type:varchar(255);index" json:"business_unit_id,omitempty"`
+
+	// ConfigTeamID, ConfigCustomerID and ConfigBusinessUnitID read the owner a config.json budget names
+	// with the old per-kind fields. Input only: the loader turns them into the owner pair.
+	ConfigTeamID         *string `gorm:"-" json:"team_id,omitempty"`
+	ConfigCustomerID     *string `gorm:"-" json:"customer_id,omitempty"`
+	ConfigBusinessUnitID *string `gorm:"-" json:"business_unit_id,omitempty"`
 
 	// Deprecated: set calendar_aligned on the parent access profile / VK / team
 	// instead. Kept for backward compatibility with older config.json files;
@@ -514,11 +516,9 @@ func (b *TableBudget) validateOverride() error {
 
 // BeforeSave hook for Budget to validate reset duration format and max limit
 func (b *TableBudget) BeforeSave(tx *gorm.DB) error {
-	// A budget belongs to at most one owner type
+	// A budget belongs to at most one owner: a key, provider config or model config column, or a
+	// record named by the owner pair.
 	owners := 0
-	if b.TeamID != nil {
-		owners++
-	}
 	if b.VirtualKeyID != nil {
 		owners++
 	}
@@ -528,23 +528,15 @@ func (b *TableBudget) BeforeSave(tx *gorm.DB) error {
 	if b.ModelConfigID != nil {
 		owners++
 	}
-	if b.CustomerID != nil {
-		owners++
-	}
-	if b.BusinessUnitID != nil {
-		owners++
-	}
 	if owners > 1 {
-		return fmt.Errorf("budget cannot have more than one owner (team/virtual key/provider config/model config/customer/business unit)")
+		return fmt.Errorf("budget cannot have more than one owner (virtual key/provider config/model config)")
 	}
-	// The owner pair follows the column naming the owner, while writers still set the columns.
 	var providerConfigID *string
 	if b.ProviderConfigID != nil {
 		providerConfigID = new(fmt.Sprint(*b.ProviderConfigID))
 	}
 	if ownerType, ownerID := ownerFromColumns(
-		ownerColumn(EntityTypeTeam, b.TeamID), ownerColumn("virtual_key", b.VirtualKeyID), ownerColumn("provider_config", providerConfigID),
-		ownerColumn("model_config", b.ModelConfigID), ownerColumn(EntityTypeCustomer, b.CustomerID), ownerColumn("business_unit", b.BusinessUnitID),
+		ownerColumn("virtual_key", b.VirtualKeyID), ownerColumn("provider_config", providerConfigID), ownerColumn("model_config", b.ModelConfigID),
 	); ownerType != nil {
 		b.OwnerType, b.OwnerID = ownerType, ownerID
 	}

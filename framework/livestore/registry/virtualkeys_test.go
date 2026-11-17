@@ -23,7 +23,7 @@ func virtualKeyIDsOf(rows []*VirtualKey) []string {
 
 // TestVirtualKeysPageAndRecord checks that pages walk every key in ID order, and that a key's
 // record carries what it holds by ID (budgets in creation order, rate limit, each provider
-// config's budgets and rate limit), its organization, and its rotation and expiry fields, and
+// config's budgets and rate limit), its owner, and its rotation and expiry fields, and
 // that its grant set carries the provider configs with their key IDs, the MCP configs with the
 // client's name, and the virtual MCPs in ascending order.
 func TestVirtualKeysPageAndRecord(t *testing.T) {
@@ -38,19 +38,22 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 	expired, graceUntil := now.Add(-time.Hour), now.Add(time.Hour)
 	insert(t, db,
 		rateLimitRow("rl-a", 1), rateLimitRow("rl-pc", 2),
-		&tables.TableCustomer{ID: "cust-1", Name: "Acme"},
-		&tables.TableTeam{ID: "team-1", Name: "Platform"},
+		&tables.TableEntity{EntityType: tables.EntityTypeCustomer, ID: "cust-1", Name: "Acme"},
+		&tables.TableEntity{EntityType: tables.EntityTypeTeam, ID: "team-1", Name: "Platform"},
 	)
 	// Created out of ID order, so the pages have to follow the cursor rather than insertion.
 	insert(t, db,
-		&tables.TableVirtualKey{ID: "vk-c", Name: "plain", Value: *schemas.NewSecretVar("sk-c"), PreviousValue: *schemas.NewSecretVar("sk-c-old")},
 		&tables.TableVirtualKey{
-			ID: "vk-a", Name: "full", Value: *schemas.NewSecretVar("sk-a"), TeamID: ptr("team-1"), RateLimitID: ptr("rl-a"),
+			ID: "vk-c", Name: "plain", Value: *schemas.NewSecretVar("sk-c"), PreviousValue: *schemas.NewSecretVar("sk-c-old"),
+			OwnerType: ptr("user"), OwnerID: ptr("user-2"),
+		},
+		&tables.TableVirtualKey{
+			ID: "vk-a", Name: "full", Value: *schemas.NewSecretVar("sk-a"), OwnerType: ptr(tables.EntityTypeTeam), OwnerID: ptr("team-1"), RateLimitID: ptr("rl-a"),
 			CalendarAligned: true, AllowAllProviders: true, DisableContentLogging: ptr(true), Metadata: map[string]string{"env": "prod"},
 			CreatedByUserID: ptr("user-1"),
 		},
 		&tables.TableVirtualKey{
-			ID: "vk-b", Name: "rotating", Value: *schemas.NewSecretVar("sk-b"), CustomerID: ptr("cust-1"), IsActive: ptr(false),
+			ID: "vk-b", Name: "rotating", Value: *schemas.NewSecretVar("sk-b"), OwnerType: ptr(tables.EntityTypeCustomer), OwnerID: ptr("cust-1"), IsActive: ptr(false),
 			PreviousValue: *schemas.NewSecretVar("sk-b-old"), PreviousValueExpiresAt: &graceUntil, ExpiresAt: &expired,
 		},
 	)
@@ -102,8 +105,9 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 	require.True(t, grants.AllowAllProviders)
 	require.Equal(t, ptr(true), full.DisableContentLogging)
 	require.Equal(t, map[string]string{"env": "prod"}, full.Metadata)
-	require.Equal(t, "team-1", VirtualKeyTeamID(full))
-	require.Empty(t, VirtualKeyCustomerID(full))
+	require.Equal(t, tables.EntityTypeTeam, full.OwnerType)
+	require.Equal(t, "team-1", full.OwnerID)
+	require.Equal(t, "team:team-1", VirtualKeyEntityOwner(full))
 	require.Equal(t, "user-1", full.CreatedByUserID)
 	require.Equal(t, "rl-a", full.RateLimitID)
 	require.Equal(t, []string{"b-2", "b-1"}, full.BudgetIDs, "budgets in the order they were created")
@@ -121,7 +125,7 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 	require.Equal(t, MCPGrant{ClientRowID: client.ID, ClientID: "c1", ClientName: "c1", Tools: schemas.WhiteList{"search"}}, grants.MCP[0])
 
 	require.False(t, rotating.Active)
-	require.Equal(t, "cust-1", VirtualKeyCustomerID(rotating))
+	require.Equal(t, "customer:cust-1", VirtualKeyEntityOwner(rotating))
 	require.Empty(t, rotating.BudgetIDs)
 	require.Empty(t, rotating.Grants.VirtualMCPIDs)
 	require.Equal(t, rotating.Grants.ID, plain.Grants.ID, "keys granted the same things get one grant set ID, which the store shares")
@@ -137,6 +141,8 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 	require.Empty(t, plain.PreviousValue, "a retired value with no expiry is not carried")
 	require.Zero(t, plain.PreviousValueExpiresAt)
 	require.Nil(t, VirtualKeyPreviousValue(plain))
+	require.Equal(t, "user-2", plain.OwnerID)
+	require.Empty(t, VirtualKeyEntityOwner(plain), "a user-owned key has no entity owner")
 	require.False(t, plain.HasActivePreviousValue(now))
 	require.Zero(t, plain.ExpiresAt)
 	require.False(t, plain.IsExpiredAt(now), "a key with no expiry never expires")
@@ -144,12 +150,12 @@ func TestVirtualKeysPageAndRecord(t *testing.T) {
 	rows, err := VirtualKeysByID(ctx, db, []string{"vk-c", "missing"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"vk-c"}, virtualKeyIDsOf(rows), "an ID with no row is left out")
-	keyIDs, err := VirtualKeyIDsByTeams(ctx, db, []string{"team-1"})
+	keyIDs, err := VirtualKeyIDsByEntities(ctx, db, []string{EntityKey(tables.EntityTypeTeam, "team-1")})
 	require.NoError(t, err)
 	require.Equal(t, []string{"vk-a"}, keyIDs)
-	keyIDs, err = VirtualKeyIDsByCustomers(ctx, db, []string{"cust-1"})
+	keyIDs, err = VirtualKeyIDsByEntities(ctx, db, []string{EntityKey(tables.EntityTypeCustomer, "cust-1"), EntityKey(tables.EntityTypeTeam, "team-1")})
 	require.NoError(t, err)
-	require.Equal(t, []string{"vk-b"}, keyIDs)
+	require.Equal(t, []string{"vk-a", "vk-b"}, keyIDs)
 }
 
 // TestVirtualKeyUnresolvedValueIsNotIndexed checks that a key whose value is a reference that
