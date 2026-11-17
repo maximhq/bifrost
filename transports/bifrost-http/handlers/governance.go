@@ -2507,6 +2507,7 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 
 	rec.SetAfter(auditVirtualKey(preloadedVk))
 	h.overlayVirtualKeyUsage(ctx, preloadedVk)
+	h.applyOwners(ctx, []*configstoreTables.TableVirtualKey{preloadedVk})
 	SendJSON(ctx, map[string]any{
 		"message":     "Virtual key created successfully",
 		"virtual_key": preloadedVk,
@@ -3296,6 +3297,7 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 	rec.SetAfter(auditVirtualKey(preloadedVk))
 	// After the reload and its follow-ups, so the response shows the usage they left.
 	h.overlayVirtualKeyUsage(ctx, preloadedVk)
+	h.applyOwners(ctx, []*configstoreTables.TableVirtualKey{preloadedVk})
 	SendJSON(ctx, map[string]interface{}{
 		"message":     "Virtual key updated successfully",
 		"virtual_key": preloadedVk,
@@ -3346,6 +3348,7 @@ func (h *GovernanceHandler) rotateVirtualKey(ctx *fasthttp.RequestCtx) {
 	}
 	recordVirtualKeyRotated(ctx, preloadedVk)
 	h.overlayVirtualKeyUsage(ctx, preloadedVk)
+	h.applyOwners(ctx, []*configstoreTables.TableVirtualKey{preloadedVk})
 	SendJSON(ctx, map[string]interface{}{
 		"message":     "Virtual key rotated successfully",
 		"virtual_key": preloadedVk,

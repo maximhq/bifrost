@@ -7,7 +7,6 @@ export type EntityAttachment = "users" | "entities";
 export interface EntityType {
 	slug: string;
 	name: string;
-	plural_name: string;
 	icon?: string;
 	attachment: EntityAttachment;
 	member_types: string[] | null;
