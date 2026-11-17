@@ -170,6 +170,11 @@ type LogStore interface {
 	// provider) on a rollup dimension in one read, for callers that need the model
 	// mix of many entities at once.
 	GetDimensionModelUsage(ctx context.Context, filters SearchFilters, dimension RankingDimension) ([]DimensionModelUsageEntry, error)
+	// GetEntityUsage returns requests, tokens and cost per record of one entity type, grouped over
+	// each log's entity_ids, so any entity type is priced. Empty ids reads every record of the type.
+	GetEntityUsage(ctx context.Context, filters SearchFilters, entityType string, ids []string, compare bool) ([]DimensionUsageEntry, error)
+	// GetEntityModelUsage returns requests and cost per (record, model, provider) for one entity type.
+	GetEntityModelUsage(ctx context.Context, filters SearchFilters, entityType string, ids []string) ([]DimensionModelUsageEntry, error)
 	// GetDimensionCostHistogram returns time-bucketed cost data grouped by the specified dimension (e.g., team_id, customer_id).
 	GetDimensionCostHistogram(ctx context.Context, filters SearchFilters, bucketSizeSeconds int64, dimension HistogramDimension) (*DimensionCostHistogramResult, error)
 	// GetDimensionTokenHistogram returns time-bucketed token usage grouped by the specified dimension.
@@ -224,6 +229,8 @@ type LogStore interface {
 	// GetMCPToolCountsByDimension returns how many distinct tools each user,
 	// team, customer or business unit called, in one read.
 	GetMCPToolCountsByDimension(ctx context.Context, filters MCPToolLogSearchFilters, dimension RankingDimension) (map[string]int, error)
+	// GetMCPToolCountsByEntity returns how many distinct tools each record of one entity type called.
+	GetMCPToolCountsByEntity(ctx context.Context, filters MCPToolLogSearchFilters, entityType string, ids []string) (map[string]int, error)
 
 	// MCP Tool Log methods
 	CreateMCPToolLog(ctx context.Context, entry *MCPToolLog) error

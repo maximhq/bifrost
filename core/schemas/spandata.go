@@ -132,6 +132,7 @@ type SpanEnrichment struct {
 	CustomerNames     []string
 	BusinessUnitIDs   []string
 	BusinessUnitNames []string
+	EntityIDs         []string
 
 	RoutingEnginesUsed  []string
 	ComplexityTier      string

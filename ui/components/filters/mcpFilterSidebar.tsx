@@ -1,3 +1,4 @@
+import { EntityRecordsFilter } from "@/components/filters/entityRecordsFilter";
 import { FilterSidebarTrigger } from "@/components/filters/filterSidebarTrigger";
 import {
 	CheckboxFilterItem,
@@ -185,6 +186,7 @@ export function MCPFilterSidebar({ filters, onFiltersChange }: MCPFilterSidebarP
 						testIdPrefix="mcp-business-units-filter"
 						allowCustom
 					/>
+					<EntityRecordsFilter filters={filters} onFiltersChange={onFiltersChange} testIdPrefix="mcp-entity-filter" />
 					<EntityFilter
 						filters={filters}
 						onFiltersChange={onFiltersChange}

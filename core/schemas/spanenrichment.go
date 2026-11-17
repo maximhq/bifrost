@@ -52,6 +52,7 @@ func SpanEnrichmentFromContext(ctx context.Context) *SpanEnrichment {
 	e.CustomerNames = strs(BifrostContextKeyGovernanceCustomerNames)
 	e.BusinessUnitIDs = strs(BifrostContextKeyGovernanceBusinessUnitIDs)
 	e.BusinessUnitNames = strs(BifrostContextKeyGovernanceBusinessUnitNames)
+	e.EntityIDs = spanEntityIDs(ctx, e)
 
 	if fallbackIndex, ok := ctx.Value(BifrostContextKeyFallbackIndex).(int); ok {
 		e.FallbackIndex = &fallbackIndex
@@ -103,6 +104,7 @@ func (e *SpanEnrichment) ApplyToSpan(span *Span) {
 	setSpanStrs(span, AttrBifrostCustomerNames, e.CustomerNames)
 	setSpanStrs(span, AttrBifrostBusinessUnitIDs, e.BusinessUnitIDs)
 	setSpanStrs(span, AttrBifrostBusinessUnitNames, e.BusinessUnitNames)
+	setSpanStrs(span, AttrBifrostEntityIDs, e.EntityIDs)
 
 	if e.FallbackIndex != nil {
 		span.SetAttribute(AttrBifrostFallbackIndex, *e.FallbackIndex)
@@ -147,4 +149,48 @@ func setSpanStrs(span *Span, key string, value []string) {
 	if len(value) > 0 {
 		span.SetAttribute(key, value)
 	}
+}
+
+// EntityKey is how one organization record is named across types: "<entity_type>:<id>". Ids are only
+// unique within a type, so the type travels with every id.
+func EntityKey(entityType, id string) string {
+	return entityType + ":" + id
+}
+
+// spanEntityIDs lists every record the request is attributed to: the full entity set governance
+// stamped, plus the team, customer and business unit dimensions, so builds that stamp only those
+// still name them. Each record appears once.
+func spanEntityIDs(ctx context.Context, e *SpanEnrichment) []string {
+	var out []string
+	seen := map[string]struct{}{}
+	add := func(entityType, id string) {
+		if entityType == "" || id == "" {
+			return
+		}
+		key := EntityKey(entityType, id)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	refs, _ := ctx.Value(BifrostContextKeyGovernanceEntities).([]EntityRef)
+	for _, ref := range refs {
+		add(ref.Type, ref.ID)
+	}
+	for _, set := range []struct {
+		entityType string
+		scalar     string
+		ids        []string
+	}{
+		{EntityTypeTeam, e.TeamID, e.TeamIDs},
+		{EntityTypeCustomer, e.CustomerID, e.CustomerIDs},
+		{EntityTypeBusinessUnit, e.BusinessUnitID, e.BusinessUnitIDs},
+	} {
+		add(set.entityType, set.scalar)
+		for _, id := range set.ids {
+			add(set.entityType, id)
+		}
+	}
+	return out
 }

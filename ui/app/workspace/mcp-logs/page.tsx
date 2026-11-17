@@ -24,7 +24,7 @@ import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { permittedContentSearch } from "@/lib/utils/logContentSearch";
 import { useLocation } from "@tanstack/react-router";
 import { AlertCircle } from "lucide-react";
-import { parseAsSafeString } from "@/lib/queryParamsParser";
+import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
 import { parseAsArrayOf, parseAsBoolean, parseAsInteger, parseAsString, useQueryStates } from "nuqs";
 import { lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createMCPColumns } from "./views/columns";
@@ -71,6 +71,7 @@ export default function MCPLogsPage() {
 			team_ids: parseAsArrayOf(parseAsString).withDefault([]),
 			customer_ids: parseAsArrayOf(parseAsString).withDefault([]),
 			business_unit_ids: parseAsArrayOf(parseAsString).withDefault([]),
+			entity: parseAsSafeArrayOf.withDefault([]),
 			project_ids: parseAsArrayOf(parseAsString).withDefault([]),
 			device_ids: parseAsArrayOf(parseAsString).withDefault([]),
 			apps: parseAsArrayOf(parseAsString).withDefault([]),
@@ -115,6 +116,7 @@ export default function MCPLogsPage() {
 			team_ids: urlState.team_ids,
 			customer_ids: urlState.customer_ids,
 			business_unit_ids: urlState.business_unit_ids,
+			entity: urlState.entity,
 			project_ids: urlState.project_ids,
 			device_ids: urlState.device_ids,
 			apps: urlState.apps,
@@ -141,6 +143,7 @@ export default function MCPLogsPage() {
 			urlState.team_ids,
 			urlState.customer_ids,
 			urlState.business_unit_ids,
+			urlState.entity,
 			urlState.project_ids,
 			urlState.device_ids,
 			urlState.apps,
@@ -326,6 +329,7 @@ export default function MCPLogsPage() {
 				team_ids: newFilters.team_ids || [],
 				customer_ids: newFilters.customer_ids || [],
 				business_unit_ids: newFilters.business_unit_ids || [],
+				entity: newFilters.entity || [],
 				project_ids: newFilters.project_ids || [],
 				device_ids: newFilters.device_ids || [],
 				apps: newFilters.apps || [],

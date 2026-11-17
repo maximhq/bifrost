@@ -41,6 +41,14 @@ type usageRead struct {
 	// ownIDs holds the filter on the dimension's own ids when it is applied to
 	// the fanned-out id rather than to each row's id columns.
 	ownIDs []string
+	// prefilter is an extra row predicate that narrows the read before grouping, or nil.
+	prefilter *usagePrefilter
+}
+
+// usagePrefilter is one bound WHERE clause.
+type usagePrefilter struct {
+	sql  string
+	args []interface{}
 }
 
 // usageReadFor resolves how the usage readers read a dimension. It attributes a
@@ -127,6 +135,9 @@ func (s *RDBLogStore) rollupUsageQuery(ctx context.Context, read usageRead) *gor
 		inClause, inArg := queryscope.InStrings(q, "dim_id", read.ownIDs)
 		q = q.Where(inClause, inArg)
 	}
+	if read.prefilter != nil {
+		q = q.Where(read.prefilter.sql, read.prefilter.args...)
+	}
 	return q
 }
 
@@ -136,6 +147,18 @@ func (s *RDBLogStore) rollupUsageQuery(ctx context.Context, read usageRead) *gor
 // GetDimensionRankings does, instead of a second read over the previous
 // window. Entities active only in the previous window are left out.
 func (s *RDBLogStore) GetDimensionUsage(ctx context.Context, filters SearchFilters, dimension RankingDimension, compare bool) ([]DimensionUsageEntry, error) {
+	entries, err := s.usageEntries(ctx, filters, compare, func(window SearchFilters) (usageRead, error) {
+		return s.usageReadFor(dimension, window)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get dimension usage for %s: %w", dimension, err)
+	}
+	return entries, nil
+}
+
+// usageEntries runs the grouped usage read GetDimensionUsage describes over whatever relation
+// readFor resolves for the (possibly widened) window.
+func (s *RDBLogStore) usageEntries(ctx context.Context, filters SearchFilters, compare bool, readFor func(SearchFilters) (usageRead, error)) ([]DimensionUsageEntry, error) {
 	compare = compare && filters.StartTime != nil && filters.EndTime != nil
 	window := filters
 	current := "1 = 1"
@@ -149,7 +172,7 @@ func (s *RDBLogStore) GetDimensionUsage(ctx context.Context, filters SearchFilte
 		args = []any{arg, arg, arg, arg, arg, arg}
 	}
 
-	read, err := s.usageReadFor(dimension, window)
+	read, err := readFor(window)
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +203,7 @@ func (s *RDBLogStore) GetDimensionUsage(ctx context.Context, filters SearchFilte
 	}
 	q := s.rollupUsageQuery(ctx, read)
 	if err := q.Select(strings.Join(columns, ", "), args...).Group(read.src.IDExpr).Find(&rows).Error; err != nil {
-		return nil, fmt.Errorf("failed to get dimension usage for %s: %w", dimension, err)
+		return nil, err
 	}
 
 	entries := make([]DimensionUsageEntry, 0, len(rows))
@@ -216,6 +239,15 @@ func (s *RDBLogStore) GetDimensionModelUsage(ctx context.Context, filters Search
 	if err != nil {
 		return nil, err
 	}
+	entries, err := s.modelUsageEntries(ctx, read)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get dimension model usage for %s: %w", dimension, err)
+	}
+	return entries, nil
+}
+
+// modelUsageEntries runs the per (entity, model, provider) grouped read over a resolved relation.
+func (s *RDBLogStore) modelUsageEntries(ctx context.Context, read usageRead) ([]DimensionModelUsageEntry, error) {
 	var rows []struct {
 		ID            string          `gorm:"column:id"`
 		Model         string          `gorm:"column:model"`
@@ -228,7 +260,7 @@ func (s *RDBLogStore) GetDimensionModelUsage(ctx context.Context, filters Search
 	if err := q.Select(read.src.IDExpr + " AS id, model, provider, COUNT(*) AS total_requests, COALESCE(SUM(cost), 0) AS total_cost").
 		Group(read.src.IDExpr + ", model, provider").
 		Find(&rows).Error; err != nil {
-		return nil, fmt.Errorf("failed to get dimension model usage for %s: %w", dimension, err)
+		return nil, err
 	}
 	entries := make([]DimensionModelUsageEntry, len(rows))
 	for i, r := range rows {

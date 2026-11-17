@@ -99,6 +99,8 @@ var EnrichmentDims = []EnrichmentDim{
 	{Name: "customer_names", SpanAttr: AttrBifrostCustomerNames, Multi: true, Tier: TierRecord},
 	{Name: "business_unit_ids", SpanAttr: AttrBifrostBusinessUnitIDs, Multi: true, Tier: TierRecord},
 	{Name: "business_unit_names", SpanAttr: AttrBifrostBusinessUnitNames, Multi: true, Tier: TierRecord},
+	// Records of every entity type, built-in and deployment-defined, as "<entity_type>:<id>".
+	{Name: "entity_ids", SpanAttr: AttrBifrostEntityIDs, Multi: true, Tier: TierRecord},
 }
 
 // ColumnName returns Column when set, otherwise Name.
