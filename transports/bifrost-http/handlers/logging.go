@@ -920,6 +920,11 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 	if businessUnitIDs := string(ctx.QueryArgs().Peek("business_unit_ids")); businessUnitIDs != "" {
 		filters.BusinessUnitIDs = parseCommaSeparated(businessUnitIDs)
 	}
+	entityIDs, ok := parseEntityFilterOrReject(ctx)
+	if !ok {
+		return
+	}
+	filters.EntityIDs = entityIDs
 	if projectIDs := string(ctx.QueryArgs().Peek("project_ids")); projectIDs != "" {
 		filters.ProjectIDs = parseCommaSeparated(projectIDs)
 	}
@@ -1244,7 +1249,7 @@ var logSearchParams = map[string]bool{
 	"query": true, "limit": true,
 	"providers": true, "models": true, "aliases": true, "status": true, "objects": true,
 	"selected_key_ids": true, "virtual_key_ids": true, "routing_rule_ids": true, "team_ids": true,
-	"customer_ids": true, "user_ids": true, "business_unit_ids": true, "project_ids": true,
+	"customer_ids": true, "user_ids": true, "business_unit_ids": true, "project_ids": true, entityFilterParam: true,
 	"topic_ids": true, "routing_engine_used": true, "stop_reasons": true, "user_agents": true,
 	"apps": true, "session_id": true, "start_time": true, "end_time": true, "period": true,
 	"timezone": true, "min_latency": true, "max_latency": true, "min_tokens": true,
@@ -1289,7 +1294,7 @@ func parseLogSearchFilters(ctx *fasthttp.RequestCtx) (*logstore.SearchFilters, b
 			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("%s is not a filter semantic log search can apply", key))
 			return nil, false
 		}
-		if key != "query" && seen[key] {
+		if key != "query" && key != entityFilterParam && seen[key] {
 			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("%s is given more than once; send it once, with every value in it", key))
 			return nil, false
 		}
@@ -1450,6 +1455,11 @@ func (h *LoggingHandler) getLogsStats(ctx *fasthttp.RequestCtx) {
 	if businessUnitIDs := string(ctx.QueryArgs().Peek("business_unit_ids")); businessUnitIDs != "" {
 		filters.BusinessUnitIDs = parseCommaSeparated(businessUnitIDs)
 	}
+	entityIDs, ok := parseEntityFilterOrReject(ctx)
+	if !ok {
+		return
+	}
+	filters.EntityIDs = entityIDs
 	if projectIDs := string(ctx.QueryArgs().Peek("project_ids")); projectIDs != "" {
 		filters.ProjectIDs = parseCommaSeparated(projectIDs)
 	}
@@ -1785,6 +1795,11 @@ func parseHistogramFilters(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
 	if businessUnitIDs := string(ctx.QueryArgs().Peek("business_unit_ids")); businessUnitIDs != "" {
 		filters.BusinessUnitIDs = parseCommaSeparated(businessUnitIDs)
 	}
+	entityIDs, ok := parseEntityFilterOrReject(ctx)
+	if !ok {
+		return nil
+	}
+	filters.EntityIDs = entityIDs
 	if projectIDs := string(ctx.QueryArgs().Peek("project_ids")); projectIDs != "" {
 		filters.ProjectIDs = parseCommaSeparated(projectIDs)
 	}
@@ -3484,6 +3499,11 @@ func parseMCPFiltersAndPagination(ctx *fasthttp.RequestCtx) (*logstore.MCPToolLo
 	filters.TeamIDs = parseCommaSeparated(string(ctx.QueryArgs().Peek("team_ids")))
 	filters.CustomerIDs = parseCommaSeparated(string(ctx.QueryArgs().Peek("customer_ids")))
 	filters.BusinessUnitIDs = parseCommaSeparated(string(ctx.QueryArgs().Peek("business_unit_ids")))
+	entities, err := parseEntityFilter(ctx.QueryArgs())
+	if err != nil {
+		return nil, nil, err
+	}
+	filters.EntityIDs = entities
 	filters.ProjectIDs = parseCommaSeparated(string(ctx.QueryArgs().Peek("project_ids")))
 	filters.DeviceIDs = parseCommaSeparated(string(ctx.QueryArgs().Peek("device_ids")))
 
@@ -3619,6 +3639,11 @@ func parseMCPFilters(ctx *fasthttp.RequestCtx) (*logstore.MCPToolLogSearchFilter
 	filters.TeamIDs = parseCommaSeparated(string(ctx.QueryArgs().Peek("team_ids")))
 	filters.CustomerIDs = parseCommaSeparated(string(ctx.QueryArgs().Peek("customer_ids")))
 	filters.BusinessUnitIDs = parseCommaSeparated(string(ctx.QueryArgs().Peek("business_unit_ids")))
+	entities, err := parseEntityFilter(ctx.QueryArgs())
+	if err != nil {
+		return nil, err
+	}
+	filters.EntityIDs = entities
 	filters.ProjectIDs = parseCommaSeparated(string(ctx.QueryArgs().Peek("project_ids")))
 	filters.DeviceIDs = parseCommaSeparated(string(ctx.QueryArgs().Peek("device_ids")))
 

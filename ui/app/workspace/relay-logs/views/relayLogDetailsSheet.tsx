@@ -1,5 +1,6 @@
 import { formatLatency } from "@/app/workspace/dashboard/utils/chartUtils";
 import BlockHeader from "@/app/workspace/logs/views/blockHeader";
+import { LogEntityRows } from "@/app/workspace/logs/views/logEntityRows";
 import LogEntryDetailsView from "@/app/workspace/logs/views/logEntryDetailsView";
 import { CopyInlineButton, HeroIdRow, HeroStat, StatusPill } from "@/app/workspace/logs/views/logHeroStat";
 import PassthroughBodyBox from "@/app/workspace/logs/views/passthroughBodyBox";
@@ -806,6 +807,7 @@ export function RelayLogDetailSheet({
 												name={display.business_unit_name}
 												filterKey="business_unit_ids"
 											/>
+											<LogEntityRows entityIds={display.entity_ids} />
 											<AttributionLink
 												label={t("labels.project")}
 												id={display.project_id}

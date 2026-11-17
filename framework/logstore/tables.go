@@ -141,6 +141,7 @@ type SearchFilters struct {
 	CustomerIDs             []string   `json:"customer_ids,omitempty"`
 	UserIDs                 []string   `json:"user_ids,omitempty"`
 	BusinessUnitIDs         []string   `json:"business_unit_ids,omitempty"`
+	EntityIDs               []string   `json:"entity_ids,omitempty"` // "<entity_type>:<id>" records the request must be attributed to, all of them
 	ProjectIDs              []string   `json:"project_ids,omitempty"`
 	TopicIDs                []string   `json:"topic_ids,omitempty"`           // Warp topics the request was filed under; a topic merged into one of these counts as it (see applyTopicFilter)
 	RoutingEngineUsed       []string   `json:"routing_engine_used,omitempty"` // For filtering by routing engine (routing-rule, governance, loadbalancing)
@@ -441,6 +442,7 @@ type Log struct {
 	CustomerNames           *string   `gorm:"type:text" json:"-"`
 	BusinessUnitIDs         *string   `gorm:"type:text" json:"-"`
 	BusinessUnitNames       *string   `gorm:"type:text" json:"-"`
+	EntityIDs               *string   `gorm:"type:text" json:"-"`                                                      // JSON []string of "<entity_type>:<id>", every record the request is attributed to
 	UserAgent               *string   `gorm:"type:varchar(512);index:idx_logs_user_agent" json:"user_agent,omitempty"` // Raw HTTP User-Agent of the calling client
 	App                     *string   `gorm:"type:varchar(128);index:idx_logs_app" json:"app,omitempty"`               // Backend-detected client app derived from user_agent
 	ClientIP                *string   `gorm:"type:varchar(45)" json:"client_ip,omitempty"`                             // Caller IP: leftmost X-Forwarded-For, else X-Real-IP, else the TCP peer
@@ -634,6 +636,7 @@ type Log struct {
 	CustomerNamesParsed         []string                                `gorm:"-" json:"customer_names,omitempty"`
 	BusinessUnitIDsParsed       []string                                `gorm:"-" json:"business_unit_ids,omitempty"`
 	BusinessUnitNamesParsed     []string                                `gorm:"-" json:"business_unit_names,omitempty"`
+	EntityIDsParsed             []string                                `gorm:"-" json:"entity_ids,omitempty"`
 
 	// Populated in handlers after find using the virtual key id and key id
 	VirtualKey  *tables.TableVirtualKey  `gorm:"-" json:"virtual_key,omitempty"`  // redacted
@@ -1169,6 +1172,14 @@ func (l *Log) SerializeFields() error {
 			l.BusinessUnitNames = &s
 		}
 	}
+	if len(l.EntityIDsParsed) > 0 {
+		if data, err := sonic.Marshal(l.EntityIDsParsed); err != nil {
+			return err
+		} else {
+			s := string(data)
+			l.EntityIDs = &s
+		}
+	}
 
 	// Build content summary for search.
 	// Skip if already set (e.g., by the hybrid log store which builds input-only summaries).
@@ -1511,6 +1522,11 @@ func (l *Log) DeserializeFields() error {
 			l.BusinessUnitNamesParsed = nil
 		}
 	}
+	if l.EntityIDs != nil && *l.EntityIDs != "" {
+		if err := sonic.Unmarshal([]byte(*l.EntityIDs), &l.EntityIDsParsed); err != nil {
+			l.EntityIDsParsed = nil
+		}
+	}
 
 	if l.RoutingEnginesUsedStr != nil && *l.RoutingEnginesUsedStr != "" {
 		// Parse comma-separated routing engines
@@ -1657,6 +1673,7 @@ type AgentLogHistoryFilter struct {
 	TeamID         []string
 	CustomerID     []string
 	BusinessUnitID []string
+	EntityIDs      []string // "<entity_type>:<id>" records the operation must be attributed to, all of them
 	ProjectID      []string
 	RequestID      string
 	TraceID        string
@@ -1761,6 +1778,7 @@ type AgentLogSummary struct {
 	BusinessUnitName        *string          `json:"business_unit_name,omitempty"`
 	BusinessUnitIDs         []string         `gorm:"-" json:"business_unit_ids,omitempty"`
 	BusinessUnitNames       []string         `gorm:"-" json:"business_unit_names,omitempty"`
+	EntityIDs               []string         `gorm:"-" json:"entity_ids,omitempty"`
 	ProjectID               *string          `json:"project_id,omitempty"`
 	ProjectName             *string          `json:"project_name,omitempty"`
 	BudgetIDs               []string         `gorm:"-" json:"budget_ids,omitempty"`
@@ -1771,6 +1789,7 @@ type AgentLogSummary struct {
 	CustomerNamesStored     *string          `gorm:"column:customer_names" json:"-"`
 	BusinessUnitIDsStored   *string          `gorm:"column:business_unit_ids" json:"-"`
 	BusinessUnitNamesStored *string          `gorm:"column:business_unit_names" json:"-"`
+	EntityIDsStored         *string          `gorm:"column:entity_ids" json:"-"`
 	BudgetIDsStored         *string          `gorm:"column:budget_ids" json:"-"`
 	RateLimitIDsStored      *string          `gorm:"column:rate_limit_ids" json:"-"`
 	RequestID               string           `json:"request_id"`
@@ -1830,6 +1849,7 @@ func NewAgentLogDetail(entry *AgentLog) AgentLogDetail {
 		TeamID: entry.TeamID, TeamName: entry.TeamName, TeamIDs: entry.TeamIDsParsed, TeamNames: entry.TeamNamesParsed,
 		CustomerID: entry.CustomerID, CustomerName: entry.CustomerName, CustomerIDs: entry.CustomerIDsParsed, CustomerNames: entry.CustomerNamesParsed,
 		BusinessUnitID: entry.BusinessUnitID, BusinessUnitName: entry.BusinessUnitName, BusinessUnitIDs: entry.BusinessUnitIDsParsed, BusinessUnitNames: entry.BusinessUnitNamesParsed,
+		EntityIDs: entry.EntityIDsParsed,
 		ProjectID: entry.ProjectID, ProjectName: entry.ProjectName, BudgetIDs: entry.BudgetIDsParsed, RateLimitIDs: entry.RateLimitIDsParsed,
 		RequestID: entry.RequestID, TraceID: entry.TraceID, TaskID: entry.TaskID, ContextID: entry.ContextID,
 		MessageID: entry.MessageID, RequestMessageID: entry.RequestMessageID, ResponseMessageID: entry.ResponseMessageID,
@@ -1891,6 +1911,7 @@ type AgentLog struct {
 	CustomerNames     *string `gorm:"type:text" json:"-"`
 	BusinessUnitIDs   *string `gorm:"type:text" json:"-"`
 	BusinessUnitNames *string `gorm:"type:text" json:"-"`
+	EntityIDs         *string `gorm:"type:text" json:"-"` // JSON []string of "<entity_type>:<id>"
 	BudgetIDs         *string `gorm:"type:text" json:"-"`
 	RateLimitIDs      *string `gorm:"type:text" json:"-"`
 	RequestID         string  `gorm:"type:varchar(255);index:idx_agent_logs_request_id;not null" json:"request_id"`
@@ -1944,6 +1965,7 @@ type AgentLog struct {
 	CustomerNamesParsed     []string              `gorm:"-" json:"customer_names,omitempty"`
 	BusinessUnitIDsParsed   []string              `gorm:"-" json:"business_unit_ids,omitempty"`
 	BusinessUnitNamesParsed []string              `gorm:"-" json:"business_unit_names,omitempty"`
+	EntityIDsParsed         []string              `gorm:"-" json:"entity_ids,omitempty"`
 	BudgetIDsParsed         []string              `gorm:"-" json:"budget_ids,omitempty"`
 	RateLimitIDsParsed      []string              `gorm:"-" json:"rate_limit_ids,omitempty"`
 }
@@ -1969,6 +1991,7 @@ func (l *AgentLog) SerializeFields() error {
 		{l.TeamIDsParsed, &l.TeamIDs}, {l.TeamNamesParsed, &l.TeamNames},
 		{l.CustomerIDsParsed, &l.CustomerIDs}, {l.CustomerNamesParsed, &l.CustomerNames},
 		{l.BusinessUnitIDsParsed, &l.BusinessUnitIDs}, {l.BusinessUnitNamesParsed, &l.BusinessUnitNames},
+		{l.EntityIDsParsed, &l.EntityIDs},
 		{l.BudgetIDsParsed, &l.BudgetIDs}, {l.RateLimitIDsParsed, &l.RateLimitIDs},
 	} {
 		if len(field.parsed) == 0 {
@@ -2009,6 +2032,7 @@ func (l *AgentLog) DeserializeFields() error {
 		{l.TeamIDs, &l.TeamIDsParsed}, {l.TeamNames, &l.TeamNamesParsed},
 		{l.CustomerIDs, &l.CustomerIDsParsed}, {l.CustomerNames, &l.CustomerNamesParsed},
 		{l.BusinessUnitIDs, &l.BusinessUnitIDsParsed}, {l.BusinessUnitNames, &l.BusinessUnitNamesParsed},
+		{l.EntityIDs, &l.EntityIDsParsed},
 		{l.BudgetIDs, &l.BudgetIDsParsed}, {l.RateLimitIDs, &l.RateLimitIDsParsed},
 	} {
 		if field.stored == nil || *field.stored == "" {
@@ -2059,6 +2083,7 @@ type MCPToolLog struct {
 	CustomerNames     *string `gorm:"type:text" json:"-"` // JSON serialized []string
 	BusinessUnitIDs   *string `gorm:"type:text" json:"-"` // JSON serialized []string
 	BusinessUnitNames *string `gorm:"type:text" json:"-"` // JSON serialized []string
+	EntityIDs         *string `gorm:"type:text" json:"-"` // JSON []string of "<entity_type>:<id>"
 	BudgetIDs         *string `gorm:"type:text" json:"-"` // JSON serialized []string
 	RateLimitIDs      *string `gorm:"type:text" json:"-"` // JSON serialized []string
 
@@ -2118,6 +2143,7 @@ type MCPToolLog struct {
 	CustomerNamesParsed     []string                `gorm:"-" json:"customer_names,omitempty"`
 	BusinessUnitIDsParsed   []string                `gorm:"-" json:"business_unit_ids,omitempty"`
 	BusinessUnitNamesParsed []string                `gorm:"-" json:"business_unit_names,omitempty"`
+	EntityIDsParsed         []string                `gorm:"-" json:"entity_ids,omitempty"`
 	BudgetIDsParsed         []string                `gorm:"-" json:"budget_ids,omitempty"`
 	RateLimitIDsParsed      []string                `gorm:"-" json:"rate_limit_ids,omitempty"`
 	ArgumentsParsed         interface{}             `gorm:"-" json:"arguments,omitempty"`
@@ -2199,6 +2225,14 @@ func (l *MCPToolLog) SerializeFields() error {
 		}
 		value := string(data)
 		l.BusinessUnitNames = &value
+	}
+	if len(l.EntityIDsParsed) > 0 {
+		data, err := sonic.Marshal(l.EntityIDsParsed)
+		if err != nil {
+			return err
+		}
+		value := string(data)
+		l.EntityIDs = &value
 	}
 	if len(l.BudgetIDsParsed) > 0 {
 		data, err := sonic.Marshal(l.BudgetIDsParsed)
@@ -2285,6 +2319,11 @@ func (l *MCPToolLog) DeserializeFields() error {
 	if l.BusinessUnitNames != nil && *l.BusinessUnitNames != "" {
 		if err := sonic.Unmarshal([]byte(*l.BusinessUnitNames), &l.BusinessUnitNamesParsed); err != nil {
 			l.BusinessUnitNamesParsed = nil
+		}
+	}
+	if l.EntityIDs != nil && *l.EntityIDs != "" {
+		if err := sonic.Unmarshal([]byte(*l.EntityIDs), &l.EntityIDsParsed); err != nil {
+			l.EntityIDsParsed = nil
 		}
 	}
 	if l.BudgetIDs != nil && *l.BudgetIDs != "" {
@@ -2535,6 +2574,7 @@ type MCPToolLogSearchFilters struct {
 	TeamIDs         []string `json:"team_ids,omitempty"`
 	CustomerIDs     []string `json:"customer_ids,omitempty"`
 	BusinessUnitIDs []string `json:"business_unit_ids,omitempty"`
+	EntityIDs       []string `json:"entity_ids,omitempty"` // "<entity_type>:<id>" records the call must be attributed to, all of them
 	ProjectIDs      []string `json:"project_ids,omitempty"`
 	DeviceIDs       []string `json:"device_ids,omitempty"`
 

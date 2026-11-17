@@ -171,6 +171,7 @@ func (p *LoggerPlugin) PostRelayHook(ctx *schemas.BifrostContext, resp *schemas.
 	}
 	entry.ApplyGovernanceContext(ctx)
 	applyRelayGrantAttribution(ctx, entry)
+	entry.ApplyEntityContext(ctx)
 	// Merged again here, as PostLLMHook does: the key's metadata is stamped by governance, which may
 	// run after this plugin's pre-hook, and the key's values win over caller-sent labels.
 	entry.MetadataParsed = mergeVirtualKeyMetadata(entry.MetadataParsed, ctx)
@@ -365,6 +366,7 @@ func relayLogUpdateColumns(entry *logstore.RelayLog, dropRequestBody bool) map[s
 		"customer_names":            entry.CustomerNames,
 		"business_unit_ids":         entry.BusinessUnitIDs,
 		"business_unit_names":       entry.BusinessUnitNames,
+		"entity_ids":                entry.EntityIDs,
 		"budget_ids":                entry.BudgetIDs,
 		"rate_limit_ids":            entry.RateLimitIDs,
 		"response_body":             entry.ResponseBody,

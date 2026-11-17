@@ -362,6 +362,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_add_object_store_id_column"}, run: migrationAddObjectStoreIDColumn},
 	{IDs: []string{"relay_logs_widen_job_id"}, run: migrationRelayLogWidenJobID},
 	{IDs: []string{"logs_add_safeguards_column"}, run: migrationAddSafeguardsColumn},
+	{IDs: []string{"logs_add_entity_ids_columns"}, run: migrationAddEntityIDsColumns},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -2601,7 +2602,12 @@ func execWindowedMaintenanceUpdate(ctx context.Context, conn *sql.Conn, label st
 // JSON array or NULL in these columns. indexName/column are internal constants
 // (not user input), so identifier interpolation is safe. Postgres-only.
 func ensureArrayGINIndex(ctx context.Context, conn *sql.Conn, indexName, column string) error {
-	indexValid, err := pgIndexValid(ctx, conn, "logs", indexName)
+	return ensureTableArrayGINIndex(ctx, conn, "logs", indexName, column)
+}
+
+// ensureTableArrayGINIndex is ensureArrayGINIndex for any log table.
+func ensureTableArrayGINIndex(ctx context.Context, conn *sql.Conn, table, indexName, column string) error {
+	indexValid, err := pgIndexValid(ctx, conn, table, indexName)
 	if err != nil {
 		return err
 	}
@@ -2622,8 +2628,8 @@ func ensureArrayGINIndex(ctx context.Context, conn *sql.Conn, indexName, column 
 	// opclass. The partial predicate matches the IS JSON ARRAY guard the filter
 	// query adds (rdb.go), so the planner uses this index.
 	stmt := fmt.Sprintf(
-		"CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON logs USING gin ((%s::jsonb) jsonb_path_ops) WHERE %s IS NOT NULL AND %s IS JSON ARRAY",
-		indexName, column, column, column,
+		"CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s USING gin ((%s::jsonb) jsonb_path_ops) WHERE %s IS NOT NULL AND %s IS JSON ARRAY",
+		indexName, table, column, column, column,
 	)
 	if _, err := conn.ExecContext(ctx, stmt); err != nil {
 		return fmt.Errorf("failed to create GIN index %s: %w", indexName, err)
@@ -2640,7 +2646,79 @@ func ensureMultiTeamBusinessUnitGINIndexes(ctx context.Context, conn *sql.Conn) 
 	if err := ensureArrayGINIndex(ctx, conn, "idx_logs_business_unit_ids_gin", "business_unit_ids"); err != nil {
 		return err
 	}
-	return ensureArrayGINIndex(ctx, conn, "idx_logs_customer_ids_gin", "customer_ids")
+	if err := ensureArrayGINIndex(ctx, conn, "idx_logs_customer_ids_gin", "customer_ids"); err != nil {
+		return err
+	}
+	return ensureEntityIDsGINIndexes(ctx, conn)
+}
+
+// entityIDsTables names, per log table, the GIN index backing its entity_ids filter.
+var entityIDsTables = []struct{ table, index string }{
+	{"logs", "idx_logs_entity_ids_gin"},
+	{"mcp_tool_logs", "idx_mcp_tool_logs_entity_ids_gin"},
+	{"agent_logs", "idx_agent_logs_entity_ids_gin"},
+	{"relay_logs", "idx_relay_logs_entity_ids_gin"},
+}
+
+// ensureEntityIDsGINIndexes builds the entity_ids GIN index on each log table, so the
+// `entity_ids::jsonb @> '[...]'` filter is indexed whichever kind of log is searched.
+func ensureEntityIDsGINIndexes(ctx context.Context, conn *sql.Conn) error {
+	for _, target := range entityIDsTables {
+		if err := ensureTableArrayGINIndex(ctx, conn, target.table, target.index, "entity_ids"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrationAddEntityIDsColumns adds entity_ids to every log table: each organization record the
+// request is attributed to, of any entity type, as a JSON array of "<entity_type>:<id>". The GIN
+// indexes are built post-startup by ensureEntityIDsGINIndexes; the rollback drops them.
+func migrationAddEntityIDsColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "logs_add_entity_ids_columns"
+	logger.Info("[logstore] starting migration %s", migrationName)
+	defer logger.Info("[logstore] finished migration %s", migrationName)
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	models := []any{&Log{}, &MCPToolLog{}, &AgentLog{}, &RelayLog{}}
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			for _, model := range models {
+				if err := addColumnIfNotExists(tx, logger, model, "entity_ids"); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			if tx.Dialector.Name() == "postgres" {
+				for _, target := range entityIDsTables {
+					if err := tx.Exec("DROP INDEX IF EXISTS " + target.index).Error; err != nil {
+						return fmt.Errorf("failed to drop %s: %w", target.index, err)
+					}
+				}
+			}
+			for _, model := range models {
+				if err := dropColumnIfExists(tx, logger, model, "entity_ids"); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while adding entity_ids columns: %w", err)
+	}
+	return nil
 }
 
 // migrationAddDashboardEnhancements adds cached_read_tokens column to logs table.

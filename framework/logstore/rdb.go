@@ -240,6 +240,43 @@ func scalarDimensionFilterSQL(col string, ids []string) (string, []interface{}) 
 	return fmt.Sprintf("(%s IN ? OR %s)", col, emptyColumnSQL(col)), []interface{}{rest}
 }
 
+// entityIDsFilterSQL matches rows attributed to every one of keys ("<entity_type>:<id>") in
+// entity_ids. Postgres uses one containment test guarded like the other array filters, so the
+// partial GIN index applies; SQLite and ClickHouse read the JSON text with their own functions.
+func entityIDsFilterSQL(dialect string, keys []string) (string, []interface{}) {
+	switch dialect {
+	case "postgres":
+		frag, _ := sonic.Marshal(keys)
+		return "(entity_ids IS NOT NULL AND entity_ids IS JSON ARRAY AND entity_ids::jsonb @> ?::jsonb)", []interface{}{string(frag)}
+	case "clickhouse":
+		// One placeholder per key: GORM wraps a bound slice after "[" in parentheses.
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")
+		args := make([]interface{}, len(keys))
+		for i, key := range keys {
+			args[i] = key
+		}
+		return fmt.Sprintf("hasAll(JSONExtract(ifNull(entity_ids, ''), 'Array(String)'), [%s])", placeholders), args
+	case "sqlite":
+		// The guard picks what json_each reads, as in dimensionMembershipFilterSQL.
+		source := "CASE WHEN entity_ids IS NOT NULL AND json_valid(entity_ids) AND json_type(entity_ids) = 'array' THEN entity_ids ELSE '[]' END"
+		conds := make([]string, len(keys))
+		args := make([]interface{}, len(keys))
+		for i, key := range keys {
+			conds[i] = "EXISTS (SELECT 1 FROM json_each(" + source + ") WHERE value = ?)"
+			args[i] = key
+		}
+		return "(" + strings.Join(conds, " AND ") + ")", args
+	}
+	conds := make([]string, len(keys))
+	args := make([]interface{}, len(keys))
+	for i, key := range keys {
+		frag, _ := sonic.Marshal(key)
+		conds[i] = "entity_ids LIKE ?"
+		args[i] = "%" + string(frag) + "%"
+	}
+	return "(" + strings.Join(conds, " AND ") + ")", args
+}
+
 // dimensionMembershipFilterSQL matches logs whose team, customer or business
 // unit is one of ids, on the scalar column or in the JSON-array column, in the
 // dialect's own terms. It mirrors dimensionFanoutFrom: every backend whose
@@ -624,6 +661,10 @@ func (s *RDBLogStore) applyFilters(baseQuery *gorm.DB, filters SearchFilters) *g
 	}
 	if len(filters.BusinessUnitIDs) > 0 {
 		sql, args := dimensionMembershipFilterSQL(s.db.Dialector.Name(), "business_unit_id", "business_unit_ids", filters.BusinessUnitIDs)
+		baseQuery = baseQuery.Where(sql, args...)
+	}
+	if len(filters.EntityIDs) > 0 {
+		sql, args := entityIDsFilterSQL(s.db.Dialector.Name(), filters.EntityIDs)
 		baseQuery = baseQuery.Where(sql, args...)
 	}
 	if len(filters.UserAgents) > 0 {
@@ -2052,6 +2093,7 @@ func (s *RDBLogStore) listSelectColumns() string {
 		"user_id", "user_name", "user_email", "team_id", "team_name", "customer_id", "customer_name",
 		"business_unit_id", "business_unit_name",
 		"team_ids", "team_names", "customer_ids", "customer_names", "business_unit_ids", "business_unit_names",
+		"entity_ids",
 		"project_id", "project_name",
 		"user_agent", "app", "client_ip",
 		"speech_input", "transcription_input", "image_generation_input",
@@ -5931,6 +5973,10 @@ func (s *RDBLogStore) applyMCPFilters(baseQuery *gorm.DB, filters MCPToolLogSear
 		sql, args := dimensionMembershipFilterSQL(s.db.Dialector.Name(), "business_unit_id", "business_unit_ids", filters.BusinessUnitIDs)
 		baseQuery = baseQuery.Where(sql, args...)
 	}
+	if len(filters.EntityIDs) > 0 {
+		sql, args := entityIDsFilterSQL(s.db.Dialector.Name(), filters.EntityIDs)
+		baseQuery = baseQuery.Where(sql, args...)
+	}
 	if len(filters.ProjectIDs) > 0 {
 		sql, args := scalarDimensionFilterSQL("project_id", filters.ProjectIDs)
 		baseQuery = baseQuery.Where(sql, args...)
@@ -6156,7 +6202,7 @@ func (s *RDBLogStore) ListAgentLogHistory(ctx context.Context, filter AgentLogHi
 		orderClause = "latency " + direction + " NULLS LAST, id " + direction
 	}
 	inputPreview := fmt.Sprintf("substr(request_body, 1, %d) AS input", maxA2APayloadPreviewRunes)
-	if err := query.Select("id", "timestamp", "record_kind", "operation", "status", "agent_name", "user_id", "user_name", "virtual_key_id", "virtual_key_name", "team_id", "team_name", "team_ids", "team_names", "customer_id", "customer_name", "customer_ids", "customer_names", "business_unit_id", "business_unit_name", "business_unit_ids", "business_unit_names", "project_id", "project_name", "budget_ids", "rate_limit_ids", "request_id", "trace_id", "task_id", "context_id", "message_id", "request_message_id", "response_message_id", "artifact_id", "push_config_id", "caller_correlation_id", "delivery_id", "attempt_id", "event_sequence", "event_type", "task_state", "downstream_transport", "upstream_transport", "latency", "upstream_latency", "overhead_latency", "overhead_breakdown", "content_type", inputPreview).Order(orderClause).Offset(pagination.Offset).Limit(pagination.Limit).Scan(&rows).Error; err != nil {
+	if err := query.Select("id", "timestamp", "record_kind", "operation", "status", "agent_name", "user_id", "user_name", "virtual_key_id", "virtual_key_name", "team_id", "team_name", "team_ids", "team_names", "customer_id", "customer_name", "customer_ids", "customer_names", "business_unit_id", "business_unit_name", "business_unit_ids", "business_unit_names", "entity_ids", "project_id", "project_name", "budget_ids", "rate_limit_ids", "request_id", "trace_id", "task_id", "context_id", "message_id", "request_message_id", "response_message_id", "artifact_id", "push_config_id", "caller_correlation_id", "delivery_id", "attempt_id", "event_sequence", "event_type", "task_state", "downstream_transport", "upstream_transport", "latency", "upstream_latency", "overhead_latency", "overhead_breakdown", "content_type", inputPreview).Order(orderClause).Offset(pagination.Offset).Limit(pagination.Limit).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	for i := range rows {
@@ -6305,6 +6351,7 @@ func deserializeAgentSummaryGovernance(row *AgentLogSummary) {
 		TeamIDs: row.TeamIDsStored, TeamNames: row.TeamNamesStored,
 		CustomerIDs: row.CustomerIDsStored, CustomerNames: row.CustomerNamesStored,
 		BusinessUnitIDs: row.BusinessUnitIDsStored, BusinessUnitNames: row.BusinessUnitNamesStored,
+		EntityIDs: row.EntityIDsStored,
 		BudgetIDs: row.BudgetIDsStored, RateLimitIDs: row.RateLimitIDsStored,
 	}
 	if row.OverheadBreakdownStored != nil {
@@ -6314,6 +6361,7 @@ func deserializeAgentSummaryGovernance(row *AgentLogSummary) {
 	row.TeamIDs, row.TeamNames = entry.TeamIDsParsed, entry.TeamNamesParsed
 	row.CustomerIDs, row.CustomerNames = entry.CustomerIDsParsed, entry.CustomerNamesParsed
 	row.BusinessUnitIDs, row.BusinessUnitNames = entry.BusinessUnitIDsParsed, entry.BusinessUnitNamesParsed
+	row.EntityIDs = entry.EntityIDsParsed
 	row.BudgetIDs, row.RateLimitIDs = entry.BudgetIDsParsed, entry.RateLimitIDsParsed
 	row.OverheadBreakdown = entry.OverheadBreakdownParsed
 }
@@ -6430,6 +6478,10 @@ func (s *RDBLogStore) applyAgentHistoryFilters(query *gorm.DB, filter AgentLogHi
 			continue
 		}
 		sql, args := dimensionMembershipFilterSQL(s.db.Dialector.Name(), dimension.scalar, dimension.array, dimension.values)
+		query = query.Where(sql, args...)
+	}
+	if len(filter.EntityIDs) > 0 {
+		sql, args := entityIDsFilterSQL(s.db.Dialector.Name(), filter.EntityIDs)
 		query = query.Where(sql, args...)
 	}
 	if filter.StartTime != nil {

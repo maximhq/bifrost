@@ -12,6 +12,7 @@ export const RELAY_LOG_MULTI_FILTER_KEYS = [
 	"team_ids",
 	"customer_ids",
 	"business_unit_ids",
+	"entity",
 	"project_ids",
 ] as const;
 

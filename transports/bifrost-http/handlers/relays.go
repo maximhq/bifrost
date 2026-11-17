@@ -540,6 +540,12 @@ func parseRelayLogFilters(ctx *fasthttp.RequestCtx) (logstore.RelayLogFilters, e
 		CustomerIDs: values("customer_ids"), BusinessUnitIDs: values("business_unit_ids"), ProjectIDs: values("project_ids"),
 		Apps: relayAppsParam(args), RequestID: value("request_id"), JobID: value("job_id"), SessionID: value("session_id"), ParentRequestID: value("parent_request_id"), AgentCorrelationID: value("agent_correlation_id"), Search: value("search"), ContentSearch: value("content_search"),
 	}
+	// A malformed entity is refused, as on /api/logs: dropped, it would widen the result.
+	entityIDs, err := parseEntityFilter(args)
+	if err != nil {
+		return f, err
+	}
+	f.EntityIDs = entityIDs
 	// A value that does not parse is ignored, as /api/logs ignores one, rather than refusing the
 	// whole query. period is the exception (below).
 	if b, err := strconv.ParseBool(value("unpriced")); err == nil {

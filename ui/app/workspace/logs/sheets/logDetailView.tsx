@@ -87,6 +87,7 @@ import { FallbackChainBanner, FallbackChainTimeline, useFallbackChain } from "..
 import CollapsibleBox from "../views/collapsibleBox";
 import ImageView from "../views/imageView";
 import LogChatMessageView, { LogChatFileBlockView } from "../views/logChatMessageView";
+import { LogEntityRows } from "../views/logEntityRows";
 import LogEntryDetailsView from "../views/logEntryDetailsView";
 import { SafeguardsBadge, SafeguardsDetail, safeguardToolNames } from "../views/safeguardsDetail";
 import LogLevelTabs from "../views/logLevelTabs";
@@ -1687,6 +1688,7 @@ export function LogDetailView({
 										}
 									/>
 								)}
+								<LogEntityRows entityIds={log.entity_ids} />
 								{log.project_id && (
 									<LogEntryDetailsView
 										className="w-full"
