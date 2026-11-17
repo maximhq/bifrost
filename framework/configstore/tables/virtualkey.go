@@ -510,14 +510,14 @@ func (vk *TableVirtualKey) BeforeSave(tx *gorm.DB) error {
 	if owners > 1 {
 		return fmt.Errorf("virtual key cannot belong to more than one of team, customer or business unit")
 	}
-	// The owner pair follows the owner columns while writers still set them. A key owned by a user
-	// keeps that owner when no column names one; a key whose columns were all cleared loses an entity
-	// owner.
+	// The owner pair follows the owner columns while writers still set them. A key whose columns were
+	// all cleared loses an owner of a column kind; an owner of any other kind (a user, or a record of a
+	// type without a column) has no column to follow and is kept.
 	if ownerType, ownerID := ownerFromColumns(
 		ownerColumn(EntityTypeTeam, vk.TeamID), ownerColumn(EntityTypeCustomer, vk.CustomerID), ownerColumn("business_unit", vk.BusinessUnitID),
 	); ownerType != nil {
 		vk.OwnerType, vk.OwnerID = ownerType, ownerID
-	} else if vk.OwnerType != nil && *vk.OwnerType != "user" {
+	} else if vk.OwnerType != nil && isColumnOwnerType(*vk.OwnerType) {
 		vk.OwnerType, vk.OwnerID = nil, nil
 	}
 
@@ -591,4 +591,9 @@ func (vk *TableVirtualKey) AfterFind(tx *gorm.DB) error {
 		StampCalendarAlignment(vk.CalendarAligned, pc.Budgets, pc.RateLimit)
 	}
 	return nil
+}
+
+// isColumnOwnerType reports whether a key's owner of this kind is also named by an owner column.
+func isColumnOwnerType(ownerType string) bool {
+	return ownerType == EntityTypeTeam || ownerType == EntityTypeCustomer || ownerType == "business_unit"
 }
