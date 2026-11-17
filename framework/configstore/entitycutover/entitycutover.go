@@ -114,13 +114,18 @@ var ErrStopped = errors.New("entity cutover stopped: the check found differences
 
 // Done reports whether the cutover has already been applied.
 func Done(ctx context.Context, db *gorm.DB) (bool, error) {
+	return doneAs(ctx, db, MigrationID)
+}
+
+// doneAs reports whether a cutover recorded under migrationID has been applied.
+func doneAs(ctx context.Context, db *gorm.DB, migrationID string) (bool, error) {
 	mg := db.WithContext(ctx).Migrator()
 	if !mg.HasTable(migrator.DefaultOptions.TableName) {
 		return false, nil
 	}
 	var count int64
 	err := db.WithContext(ctx).Table(migrator.DefaultOptions.TableName).
-		Where(migrator.DefaultOptions.IDColumnName+" = ?", MigrationID).Count(&count).Error
+		Where(migrator.DefaultOptions.IDColumnName+" = ?", migrationID).Count(&count).Error
 	return count > 0, err
 }
 
@@ -148,12 +153,18 @@ var errRollback = errors.New("rollback")
 // report, and ErrStopped with the report when the check found a difference that is not deliberate.
 // A cutover already applied is a no-op.
 func Run(ctx context.Context, db *gorm.DB, logger schemas.Logger, contributors ...Contributor) (*Report, error) {
-	if done, err := Done(ctx, db); err != nil || done {
+	return RunAs(ctx, db, logger, MigrationID, contributors...)
+}
+
+// RunAs is Run recorded under its own migration id, for a deployment that copies the parts of the
+// organization it owns after the core cutover has run.
+func RunAs(ctx context.Context, db *gorm.DB, logger schemas.Logger, migrationID string, contributors ...Contributor) (*Report, error) {
+	if done, err := doneAs(ctx, db, migrationID); err != nil || done {
 		return &Report{Applied: done}, err
 	}
 	var report *Report
 	err := configstore.RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
-		ID: MigrationID,
+		ID: migrationID,
 		Migrate: func(tx *gorm.DB) error {
 			plan, err := buildAndVerify(ctx, tx, contributors)
 			if err != nil {
@@ -200,7 +211,9 @@ func buildAndVerify(ctx context.Context, tx *gorm.DB, contributors []Contributor
 	}
 	AssignClaims(plan)
 	assignKeyOwners(plan)
-	checkPlanShape(plan)
+	if err := checkPlanShape(tx, plan); err != nil {
+		return nil, err
+	}
 	for _, c := range contributors {
 		if err := c.Verify(ctx, tx, plan); err != nil {
 			return nil, fmt.Errorf("%s: verify: %w", c.Name(), err)
@@ -211,9 +224,20 @@ func buildAndVerify(ctx context.Context, tx *gorm.DB, contributors []Contributor
 
 // checkPlanShape stops on records that would collide inside one type, and on links to records the
 // plan does not create.
-func checkPlanShape(plan *Plan) {
+func checkPlanShape(tx *gorm.DB, plan *Plan) error {
 	type key struct{ t, v string }
 	ids, names, sources := map[key]bool{}, map[key]bool{}, map[key]bool{}
+	// Records an earlier cutover already copied are valid link ends.
+	existing := map[key]bool{}
+	var rows []struct{ EntityType, ID string }
+	if tx.Migrator().HasTable(&tables.TableEntity{}) {
+		if err := tx.Table("governance_entities").Select("entity_type, id").Find(&rows).Error; err != nil {
+			return err
+		}
+	}
+	for _, r := range rows {
+		existing[key{r.EntityType, r.ID}] = true
+	}
 	for _, e := range plan.Entities {
 		if ids[key{e.EntityType, e.ID}] {
 			plan.Add(SeverityStop, "duplicate_id", "two %s records have id %q", e.EntityType, e.ID)
@@ -231,10 +255,12 @@ func checkPlanShape(plan *Plan) {
 		}
 	}
 	for _, l := range plan.Links {
-		if !ids[key{l.ChildType, l.ChildID}] || !ids[key{l.ParentType, l.ParentID}] {
+		known := func(k key) bool { return ids[k] || existing[k] }
+		if !known(key{l.ChildType, l.ChildID}) || !known(key{l.ParentType, l.ParentID}) {
 			plan.Add(SeverityStop, "dangling_link", "%s %s is linked to %s %s, which does not exist", l.ChildType, l.ChildID, l.ParentType, l.ParentID)
 		}
 	}
+	return nil
 }
 
 // apply writes the plan: records, then links, then owners.
