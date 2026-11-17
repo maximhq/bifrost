@@ -48,26 +48,40 @@ const (
 	PermitProject PermitType = "project"
 )
 
+// entityAccessProfileSuffix ends the permit kind of a profile attached to an entity record.
+const entityAccessProfileSuffix = "_access_profile"
+
+// EntityAccessProfilePermit is the permit kind for an access profile attached to a record of the
+// given entity type: the type's slug followed by "_access_profile". Team, business unit and customer
+// therefore keep PermitTeamAccessProfile, PermitBusinessUnitAccessProfile and
+// PermitCustomerAccessProfile, and every other type gets a kind of its own.
+func EntityAccessProfilePermit(entityType string) PermitType {
+	return PermitType(entityType + entityAccessProfileSuffix)
+}
+
+// EntityOfAccessProfilePermit is the inverse of EntityAccessProfilePermit: the entity type whose
+// profile a permit kind names, and false for any other kind, including a user's PermitAccessProfile.
+func EntityOfAccessProfilePermit(t PermitType) (string, bool) {
+	entityType, found := strings.CutSuffix(string(t), entityAccessProfileSuffix)
+	return entityType, found && entityType != ""
+}
+
 // PrettyString is what a refusal calls this permit kind: "your team's access profile", not
-// "team_access_profile". Every kind is named here because every kind is declared here - the labels
-// are fixed words, so there is nothing for another build to supply. A kind with no case renders as
-// its identifier, which is ugly but still says what ran out.
+// "team_access_profile". An entity's profile is named after its type's slug in words, so a type a
+// deployment defines reads as well as the built-in ones. Any other kind with no case renders as its
+// identifier, which is ugly but still says what ran out.
 func (t PermitType) PrettyString() string {
 	switch t {
 	case PermitVirtualKey:
 		return "virtual key"
 	case PermitAccessProfile:
 		return "access profile"
-	case PermitTeamAccessProfile:
-		return "team access profile"
-	case PermitBusinessUnitAccessProfile:
-		return "business unit access profile"
-	case PermitCustomerAccessProfile:
-		return "customer access profile"
-	default:
-		// PermitProject lands here on purpose: the identifier already reads as prose.
-		return string(t)
 	}
+	if entityType, ok := EntityOfAccessProfilePermit(t); ok {
+		return strings.ReplaceAll(entityType, "_", " ") + " access profile"
+	}
+	// PermitProject lands here on purpose: the identifier already reads as prose.
+	return string(t)
 }
 
 // Permit is the one implementation of schemas.Permit.
