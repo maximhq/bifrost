@@ -1916,6 +1916,9 @@
                   "POST /api/routing/model-routers/{router_id}/suggestions/runs/{run_id}/cancel",
                   "POST /api/routing/model-routers/{router_id}/suggestions/test",
                   "POST /api/routing/model-routers/{router_id}/suggestions/impact",
+                  "POST /api/routing/model-routers/{router_id}/suggestions/impact-examples",
+                  "GET /api/routing/model-routers/{router_id}/suggestions/impact-examples/{check_id}",
+                  "POST /api/routing/model-routers/{router_id}/suggestions/impact-examples/{check_id}/cancel",
                   "POST /api/routing/model-routers/{router_id}/phrases"
                 ]
               },

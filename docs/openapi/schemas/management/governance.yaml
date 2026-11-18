@@ -3362,19 +3362,19 @@ ComplexityAnalyzerConfig:
 
 ComplexitySuggestionsConfig:
   type: object
-  description: Suggestions for a model router, phrases for a semantic router. For a semantic router, when enabled, a sample of the vectors the semantic classifier already computes is kept under each request's log ID (request text stays in the logs), and a run on the schedule clusters that traffic and asks the suggestion model for phrases. A decision-model router's settings are accepted, but this gateway does not run its suggestions yet; no run is scheduled for it, a run or estimate asked through the API is refused with 409, and none of its requests are embedded. Vectors are captured only into the top-level vector_store, and not when that is Chromem, which keeps them in each gateway's memory; with no vector_store, or only the semantic classifier's embedded store, nothing is captured and no run has traffic to read. Captured vectors are deleted with their logs, and become due for deletion after lookback_days or the log retention, whichever is shorter; an hourly cleanup removes them, so one can remain up to an hour past that, and longer while the vector store is unavailable.
+  description: Suggestions for a model router, phrases for a semantic router and tier examples for a decision-model router. For a semantic router, when enabled, a sample of the vectors the semantic classifier already computes is kept under each request's log ID (request text stays in the logs), and a run on the schedule clusters that traffic and asks the suggestion model for phrases. A decision-model router computes no vectors, so a run embeds a sample of its logged requests with embedding instead and keeps them the same way. Vectors are captured only into the top-level vector_store, and not when that is Chromem, which keeps them in each gateway's memory; with no vector_store, or only the semantic classifier's embedded store, nothing is captured and no run has traffic to read. Captured vectors are deleted with their logs, and become due for deletion after lookback_days or the log retention, whichever is shorter; an hourly cleanup removes them, so one can remain up to an hour past that, and longer while the vector store is unavailable.
   additionalProperties: false
   required:
     - enabled
   properties:
     enabled:
       type: boolean
-      description: Capture a sample of classified requests and run suggestions on the schedule; default false. Runs started through the API need this block and a suggestion model (provider and model here, or an llm block), not enabled; a router left at false runs suggestions only on demand, each run first embedding the router's logged requests in its window that are not yet captured - the sample_rate share of those whose content was logged, up to max_clustered_requests per run and newest first, so a smaller backlog is embedded in full and older requests past the limit wait for later runs. A run started without a suggestion model is accepted and then fails. Estimates and impact replays need this block but not the suggestion model, which they do not call. Capture needs a top-level vector_store other than Chromem; without one, enabling captures nothing. Enabling requires a semantic block for the semantic classifier, or embedding for the decision classifier (whose runs this gateway does not start yet), and a suggestion model (provider and model here, or an llm block); the llm classifier is refused.
+      description: Capture a sample of classified requests and run suggestions on the schedule; default false. Runs started through the API need this block and a suggestion model (provider and model here, or an llm block), not enabled; a router left at false runs suggestions only on demand, each run first embedding the router's logged requests in its window that are not yet captured - the sample_rate share of those whose content was logged, up to max_clustered_requests per run and newest first, so a smaller backlog is embedded in full and older requests past the limit wait for later runs. A run started without a suggestion model is accepted and then fails. Estimates and impact replays need this block but not the suggestion model, which they do not call. Capture needs a top-level vector_store other than Chromem; without one, enabling captures nothing. Enabling requires a semantic block for the semantic classifier, or embedding for the decision classifier, and a suggestion model (provider and model here, or an llm block); the llm classifier is refused.
     sample_rate:
       type: number
       exclusiveMinimum: 0
       maximum: 1
-      description: Share of classified requests captured; default 0.1.
+      description: Share of classified requests captured; default 0.1. For a decision-model router, the share of its logged requests a run embeds.
     lookback_days:
       type: integer
       minimum: 1
@@ -3414,7 +3414,7 @@ ComplexitySuggestionsConfig:
 
 ComplexitySuggestionsEmbedding:
   type: object
-  description: Decision classifier only, and required there when suggestions are enabled. Accepted configuration only for now; this gateway does not run a decision-model router's suggestions yet, so nothing is embedded with it. Refused for the semantic classifier, which clusters in its own embedding space.
+  description: Decision classifier only, and required there when suggestions are enabled. The embedding model a run embeds the router's logged requests and current tier examples with, to cluster them and to drop suggested examples that repeat one already configured. A decision-model router computes no vectors per request, so each run embeds the part of its window not embedded before (a sample at sample_rate, at most max_clustered_requests) and keeps those vectors like captured ones. Refused for the semantic classifier, which clusters in its own embedding space.
   additionalProperties: false
   required:
     - provider
@@ -3804,7 +3804,7 @@ ComplexityPhraseTestRequest:
       maxItems: 256
       items:
         type: string
-      description: Route these logs, instead of or as well as a suggestion's examples. They are routed first; a log that is gone or cannot be read is skipped, and at most 32 readable examples are routed. More than 256 is 400.
+      description: Route these logs, instead of or as well as a suggestion's examples. They are routed first; a log that is gone, hides its content or holds no request text is skipped, and at most 32 readable examples are routed. Any other failure to read a log fails the whole test with 500, with no partial result. More than 256 is 400.
 
 ComplexityRouting:
   type: object
@@ -3854,6 +3854,174 @@ ComplexityPhraseTest:
     taken_over:
       type: number
       description: Share of the examples whose nearest phrase is one of the tested phrases. It counts the nearest phrase whether or not its similarity clears min_similarity, so it is not the share the router would route by the tested phrases; each example's with_phrases.accepted says that.
+
+ComplexityDecisionRouting:
+  type: object
+  properties:
+    tier:
+      type: string
+      description: The tier the decision model picked; empty when its answer had no valid tier.
+    confidence:
+      type: number
+      description: The confidence it reported, from 0 to 1; omitted when it reported none.
+
+ComplexityImpactCheckRequest:
+  type: object
+  description: A decision-model router's whole draft, as it would be saved. At least one example.
+  required: [examples]
+  properties:
+    examples:
+      type: array
+      minItems: 1
+      items:
+        $ref: '#/ComplexityImpactCheckPhrase'
+      description: Tier examples to add to the router's guidance for the check.
+    suggestion_ids:
+      type: array
+      maxItems: 200
+      items:
+        type: string
+      description: The suggestions the draft was staged from. Up to four requests of each, 20 in all, are asked about apart from the sample and reported as `focus`. An unknown suggestion is 404; more than 200 is 400.
+    max_requests:
+      type: integer
+      minimum: 0
+      maximum: 10000
+      description: How many of the window's requests to ask about, drawn uniformly. 0 or omitted is the whole window, up to 10,000.
+    draft_key:
+      type: string
+      maxLength: 128
+      description: The caller's name for the draft, handed back with the check so it can tell whether its draft changed since.
+
+ComplexityImpactCheckPhrase:
+  type: object
+  required: [tier, text]
+  properties:
+    tier:
+      type: string
+      enum: [SIMPLE, MEDIUM, COMPLEX]
+      description: One of the listed values, as written here. The gateway also reads a tier in another letter case or with surrounding spaces and stores it as listed, but a client should send the listed form.
+    text:
+      type: string
+      minLength: 1
+      maxLength: 300
+      description: At most 300 characters once trimmed.
+
+ComplexityImpactCheckStarted:
+  type: object
+  required: [check_id]
+  properties:
+    check_id:
+      type: string
+
+ComplexityImpactCheck:
+  type: object
+  description: A decision-model router's impact check. `report` is set once it succeeded.
+  required: [id, status, max_requests, total, to_ask, asked, cost, created_at]
+  properties:
+    id:
+      type: string
+    status:
+      type: string
+      enum: [queued, running, succeeded, failed, cancelled]
+    stage:
+      type: string
+      enum: [reading, asking, pricing]
+      description: While running, what it is doing.
+    max_requests:
+      type: integer
+      description: The sample size it was started with; 0 is the whole window.
+    window_seconds:
+      type: integer
+      description: The window it was started with; omitted is the router's lookback.
+    draft_key:
+      type: string
+    total:
+      type: integer
+      description: The router's captured requests in the window that the check stands for, once read. A window filled from logs is filled only up to the router's backfill limit, so logs past it are not counted until a later run or check fills them. A sample stands for the window in the share of it that is asked about, so this is the window's count scaled by that share. It is set while asking, from the sampled requests that have text, and again when pricing, from the sampled requests the decision model answered, so it can drop between the two stages; it then equals the report's total.
+    to_ask:
+      type: integer
+      description: The sampled requests it asks about. The staged suggestions' requests the sample did not draw are asked about after them and not counted here.
+    asked:
+      type: integer
+      description: The sampled requests asked about so far, answered or not.
+    cost:
+      type: number
+      description: What the decision-model calls cost so far, in USD at list price.
+    error:
+      type: string
+      description: Why a failed check failed.
+    created_at:
+      type: string
+      format: date-time
+    completed_at:
+      type: string
+      format: date-time
+    report:
+      $ref: '#/ComplexityImpactCheckReport'
+
+ComplexityImpactCheckReport:
+  description: The impact report of a check, laid out as a replay's, over the requests asked about, with the staged suggestions' requests and what the check cost. Each changed request's text is read when the check is, within the caller's access to the logs. It compares the tiers the decision model picks, not serving decisions, so its savings are an estimate. Each tier is priced at the target it had when the check ran, read with the guidance the check compared. A check has no phrases, so attention is empty, and each changed request's phrase is empty and its similarity 0.
+  allOf:
+    - $ref: '#/ComplexityImpactSummary'
+    - type: object
+      properties:
+        total:
+          type: integer
+          description: The requests of the window the report stands for. A sample stands for the window in the share of it whose requests the decision model answered, so this is the window's captured count scaled by that share; it equals the check's total once it succeeded.
+        focus:
+          type: array
+          items:
+            type: object
+            properties:
+              log_id:
+                type: string
+              text:
+                type: string
+                description: Empty when the log is gone or hidden from the caller.
+              current:
+                $ref: '#/ComplexityDecisionRouting'
+              with_examples:
+                $ref: '#/ComplexityDecisionRouting'
+              changed:
+                type: boolean
+        test_cost:
+          type: number
+          description: What the check's decision-model calls cost, in USD at list price.
+        unanswered:
+          type: integer
+          description: Sampled requests the decision model did not answer, after one retry. A reply without a usable tier counts as no answer. They are left out of the sample and of the window total it is scaled to. Omitted when every request was answered.
+        focus_unanswered:
+          type: integer
+          description: Staged suggestions' requests the decision model did not answer, after one retry, left out of focus. A staged request outside the window sample is counted only here; one the sample also drew is counted here and in unanswered. Omitted when every one was answered.
+        pricing_error:
+          type: string
+          description: Why the changed requests could not be priced. The comparison still stands, every change counts as unpriced and the savings are 0. Omitted when pricing ran.
+
+ComplexityExampleTest:
+  type: object
+  properties:
+    requests:
+      type: array
+      items:
+        type: object
+        properties:
+          log_id:
+            type: string
+          text:
+            type: string
+          current:
+            $ref: '#/ComplexityDecisionRouting'
+          with_examples:
+            $ref: '#/ComplexityDecisionRouting'
+          changed:
+            type: boolean
+            description: Whether the tier picked changes with the examples added.
+    changed:
+      type: integer
+      description: How many requests change tier.
+    cost:
+      type: number
+      description: What the decision-model calls cost, in USD at list price; 0 when the model has no known price.
 
 ComplexitySessionConfig:
   type: object
@@ -4785,35 +4953,15 @@ AddModelRouterPhrasesResponse:
           items:
             type: string
 
-ComplexitySuggestionImpact:
+ComplexityImpactSummary:
   type: object
-  description: What the phrases tried would do to a router's recent captured traffic, added to its saved phrases. Costs are in USD over the window, for the changed requests only. added and skipped say which of the phrases tried were new and which the bank already held.
+  description: The fields an impact replay and an impact check report alike. Costs are in USD over the window, for the changed requests only.
   properties:
-    added:
-      type: object
-      description: The phrases the replay added to the router's saved ones, by tier.
-      additionalProperties:
-        type: array
-        items:
-          type: string
-    skipped:
-      type: array
-      description: Phrases tried that their tier already holds.
-      items:
-        type: object
-        properties:
-          tier:
-            type: string
-          text:
-            type: string
     window_seconds:
       type: integer
     requests:
       type: integer
       description: Requests replayed.
-    total:
-      type: integer
-      description: Requests captured in the window; more than requests when a sample was replayed.
     tiers:
       type: array
       items:
@@ -4885,3 +5033,30 @@ ComplexitySuggestionImpact:
       type: integer
     unpriced:
       type: integer
+
+ComplexitySuggestionImpact:
+  description: What the phrases tried would do to a router's recent captured traffic, added to its saved phrases. Costs are in USD over the window, for the changed requests only. added and skipped say which of the phrases tried were new and which the bank already held.
+  allOf:
+    - $ref: '#/ComplexityImpactSummary'
+    - type: object
+      properties:
+        added:
+          type: object
+          description: The phrases the replay added to the router's saved ones, by tier.
+          additionalProperties:
+            type: array
+            items:
+              type: string
+        skipped:
+          type: array
+          description: Phrases tried that their tier already holds.
+          items:
+            type: object
+            properties:
+              tier:
+                type: string
+              text:
+                type: string
+        total:
+          type: integer
+          description: Requests captured in the window; more than requests when a sample was replayed.

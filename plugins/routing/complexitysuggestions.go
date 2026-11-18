@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -86,8 +87,14 @@ const (
 
 // ComplexitySuggestionTexts returns the text the semantic router embedded for
 // each of the given logs, rebuilt with messageHistoryCount user turns. A log
-// that is gone or hides its content is left out.
+// that is gone or hides its content is left out. One call is given at most
+// ComplexitySuggestionTextsPerRead logs; a reader may leave out any past it.
 type ComplexitySuggestionTexts func(ctx context.Context, logIDs []string, messageHistoryCount int) (map[string]string, error)
+
+// ComplexitySuggestionTextsPerRead is the most logs one ComplexitySuggestionTexts
+// call is given: each log is read by ID, which also fetches a payload
+// offloaded to object storage.
+const ComplexitySuggestionTextsPerRead = 64
 
 // ComplexitySuggestionJobQueue queues suggestion runs. *sidekiq.Runner is one.
 type ComplexitySuggestionJobQueue interface {
@@ -297,7 +304,7 @@ func (p *RoutingPlugin) startComplexitySuggestions(ctx context.Context, tick tim
 				return
 			case now := <-timer.C:
 				if err := p.scheduleComplexitySuggestions(cs.ctx, now); err != nil {
-					p.logger.Warn("[Routing] phrase suggestion schedule check failed: %v", err)
+					p.logger.Warn("[Routing] suggestion schedule check failed: %v", err)
 				}
 				timer.Reset(tick + rand.N(suggestionScheduleJitter))
 			}
@@ -389,13 +396,14 @@ func (p *RoutingPlugin) scheduleComplexitySuggestions(ctx context.Context, now t
 func (p *RoutingPlugin) scheduleRouterSuggestions(ctx context.Context, router suggestionRouter, now time.Time) error {
 	cs := p.suggestions
 	deps := cs.deps.Load()
-	if deps == nil || !router.config.SuggestionsEnabled() || !semanticSuggestions(router) {
+	if deps == nil || !router.config.SuggestionsEnabled() || checkSuggestionClassifier(router) != nil {
 		return nil
 	}
 	// Nothing is captured without a capture store, and that does not pass
 	// the way warming does, so the run is neither claimed nor recorded as
 	// skipped every interval; the status says why instead.
-	if router.classifier != nil && !router.classifier.Status().CaptureAvailable {
+	decision := decisionSuggestions(router)
+	if (decision && p.captureStore() == nil) || (!decision && router.classifier != nil && !router.classifier.Status().CaptureAvailable) {
 		return nil
 	}
 	schedule := router.config.Suggestions.EffectiveSchedule()
@@ -428,8 +436,19 @@ func (p *RoutingPlugin) scheduleRouterSuggestions(ctx context.Context, router su
 	// A router still warming (after a restart, or a phrase change) has no
 	// space to suggest against: the run is recorded as skipped, so the
 	// schedule never claims to have run when it did not.
-	if router.classifier == nil || router.classifier.Status().State != complexity.SemanticStatusReady {
+	if !decision && (router.classifier == nil || router.classifier.Status().State != complexity.SemanticStatusReady) {
 		return recordSkippedSuggestionRun(recordCtx, deps.store, runID, router.id, trigger, "the complexity router was still warming up")
+	}
+	// A decision-model router has nothing to warm, but its examples are
+	// embedded through the embedding path, which comes up after the plugin.
+	if decision && p.embeddingExecutor() == nil {
+		return recordSkippedSuggestionRun(recordCtx, deps.store, runID, router.id, trigger, "the embedding path was not ready yet")
+	}
+	// A router served without a save checking it (config.json without a
+	// config store) can name its own decision model as its tier judge, which
+	// would agree with every tier it logged.
+	if decision && router.config.ValidateSuggestionsJudge() != nil {
+		return recordSkippedSuggestionRun(recordCtx, deps.store, runID, router.id, trigger, "the suggestions tier is judged by the router's own decision model; pick another tier model or the llm classifier")
 	}
 	started, err := p.startComplexitySuggestionRun(recordCtx, complexitySuggestionJobMeta{RunID: runID, RouterID: router.id, TriggeredBy: trigger})
 	switch {
@@ -559,17 +578,124 @@ func suggestionsConfigured(router suggestionRouter) bool {
 	return router.config != nil && router.config.Suggestions != nil
 }
 
-// ErrComplexitySuggestionsClassifier is a run asked of a router whose
-// classifier this gateway cannot suggest for yet.
-var ErrComplexitySuggestionsClassifier = errors.New("suggestion runs are available for semantic routers only")
+// ErrComplexitySuggestionsClassifier is a suggestion call the router's
+// classifier has no use for: any call for an llm-classifier router, a phrase
+// test or impact replay for a decision-model router, an impact check for a
+// semantic one. The error names which.
+var ErrComplexitySuggestionsClassifier = errors.New("not available for this router's classifier")
 
-// semanticSuggestions reports whether a router's suggestions run against its
-// semantic classifier. Every router holds a semantic classifier, warmed or
-// not, so the configured classifier is what decides: a decision-model
-// router's settings are accepted, but its runs are not scheduled, rather than
-// recorded every slot as skipped while a classifier it does not use "warms".
-func semanticSuggestions(router suggestionRouter) bool {
-	return router.config != nil && (router.config.Classifier == "" || router.config.Classifier == complexity.ClassifierSemantic)
+// decisionSuggestions reports whether a router's suggestions are tier
+// examples for its decision model, rather than phrases for its semantic
+// classifier. Every router holds a semantic classifier, warmed or not, so the
+// configured classifier is what decides.
+func decisionSuggestions(router suggestionRouter) bool {
+	return router.config != nil && router.config.Classifier == complexity.ClassifierDecision
+}
+
+// checkSuggestionClassifier refuses suggestions for a router whose
+// classifier has no space to suggest in: only the semantic and decision
+// classifiers have one.
+func checkSuggestionClassifier(router suggestionRouter) error {
+	switch router.config.Classifier {
+	case "", complexity.ClassifierSemantic, complexity.ClassifierDecision:
+		return nil
+	}
+	return fmt.Errorf("%w: suggestions need the %q or %q classifier, and this router uses %q", ErrComplexitySuggestionsClassifier,
+		complexity.ClassifierSemantic, complexity.ClassifierDecision, router.config.Classifier)
+}
+
+// ErrComplexitySuggestionPhrasesOnly and ErrComplexitySuggestionExamplesOnly
+// refuse a call made for the other kind of router; both are
+// ErrComplexitySuggestionsClassifier.
+var (
+	ErrComplexitySuggestionPhrasesOnly  = fmt.Errorf("%w: phrase tests and impact replays are for semantic routers; check a decision-model router's draft with an impact check", ErrComplexitySuggestionsClassifier)
+	ErrComplexitySuggestionExamplesOnly = fmt.Errorf("%w: impact checks are for decision-model routers; check a semantic router's draft with the impact replay", ErrComplexitySuggestionsClassifier)
+)
+
+// ValidateComplexitySuggestionClassifier refuses a router that a call made
+// for routers of classifier (complexity.ClassifierSemantic or
+// complexity.ClassifierDecision) cannot serve: one not served, one whose
+// classifier takes no suggestions, or one of the other classifier. It reads
+// nothing but the router.
+func (p *RoutingPlugin) ValidateComplexitySuggestionClassifier(routerID, classifier string) error {
+	if classifier != complexity.ClassifierSemantic && classifier != complexity.ClassifierDecision {
+		return fmt.Errorf("%w: no suggestion call is made for %q routers", ErrComplexitySuggestionsClassifier, classifier)
+	}
+	router, ok := p.suggestionRouter(routerID)
+	if !ok {
+		return ErrUnknownComplexityRouter
+	}
+	if err := checkSuggestionClassifier(router); err != nil {
+		return err
+	}
+	switch isDecision := decisionSuggestions(router); {
+	case classifier == complexity.ClassifierDecision && !isDecision:
+		return ErrComplexitySuggestionExamplesOnly
+	case classifier == complexity.ClassifierSemantic && isDecision:
+		return ErrComplexitySuggestionPhrasesOnly
+	}
+	return nil
+}
+
+// suggestionSpace is the space a router's suggestions read: a semantic
+// router's serving phrase bank and captures, or a decision-model router's
+// examples and the captures backfilled for it.
+type suggestionSpace interface {
+	suggestrun.Space
+	backfillableSpace
+	CountCaptured(ctx context.Context, from, to time.Time) (int, error)
+}
+
+// routerSuggestionSpace takes the router's space and returns its release. A
+// semantic router's needs its phrase bank served; a decision-model router's
+// embeds its examples (those not embedded before) with its suggestions
+// embedding model.
+func (p *RoutingPlugin) routerSuggestionSpace(ctx context.Context, router suggestionRouter) (suggestionSpace, func(), error) {
+	if decisionSuggestions(router) {
+		space, err := p.decisionSuggestionSpace(ctx, router)
+		if err != nil {
+			return nil, nil, err
+		}
+		return space, func() {}, nil
+	}
+	if router.classifier == nil {
+		return nil, nil, complexity.ErrNoServingGeneration
+	}
+	space, err := router.classifier.SuggestionSpace(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return space, space.Close, nil
+}
+
+// suggestionsReady refuses a run its router cannot make now, before one is
+// queued: a semantic router needs its phrase bank served (a previous one
+// still serving while a new one warms is enough) and a capture store; a
+// decision-model router a tier judge other than its own decision model (a
+// stored router may still name it, since earlier releases saved it), an
+// embedding model, the embedding path and a capture store.
+func (p *RoutingPlugin) suggestionsReady(router suggestionRouter) error {
+	if decisionSuggestions(router) {
+		if err := router.config.ValidateSuggestionsJudge(); err != nil {
+			return err
+		}
+		switch {
+		case router.config.Suggestions.Embedding == nil:
+			return complexity.ErrNoDecisionEmbedding
+		case p.captureStore() == nil:
+			return complexity.ErrNoCaptureStore
+		case p.embeddingExecutor() == nil:
+			return ErrEmbeddingRequestExecutorNotConfigured
+		}
+		return nil
+	}
+	if router.classifier == nil || !router.classifier.Serving() {
+		return complexity.ErrNoServingGeneration
+	}
+	if !router.classifier.Status().CaptureAvailable {
+		return complexity.ErrNoCaptureStore
+	}
+	return nil
 }
 
 // ErrComplexitySuggestionRunInFlight is a run asked for while one is already
@@ -587,19 +713,15 @@ func (p *RoutingPlugin) StartComplexitySuggestionRunNow(ctx context.Context, rou
 	if p.suggestions == nil || p.suggestions.deps.Load() == nil || !suggestionsConfigured(router) {
 		return "", ErrComplexitySuggestionsOff
 	}
-	if !semanticSuggestions(router) {
-		return "", ErrComplexitySuggestionsClassifier
+	if err := checkSuggestionClassifier(router); err != nil {
+		return "", err
 	}
 	if err := checkSuggestionWindow(router, window); err != nil {
 		return "", err
 	}
-	// Refused up front rather than accepted and recorded as a failed run. A
-	// previous phrase bank still serving while a new one warms is enough.
-	if router.classifier == nil || !router.classifier.Serving() {
-		return "", complexity.ErrNoServingGeneration
-	}
-	if !router.classifier.Status().CaptureAvailable {
-		return "", complexity.ErrNoCaptureStore
+	// Refused up front rather than accepted and recorded as a failed run.
+	if err := p.suggestionsReady(router); err != nil {
+		return "", err
 	}
 	runID, err := p.manualSuggestionRunID(ctx, router.id)
 	if err != nil {
@@ -644,6 +766,16 @@ func (p *RoutingPlugin) manualSuggestionRunID(ctx context.Context, routerID stri
 // checkSuggestionWindow refuses a window longer than what is kept, and one
 // shorter than a second: a run carries its window in whole seconds, so a
 // shorter one would arrive as 0, the whole lookback.
+// suggestionWindow is a window kept in whole seconds (in a run's or a check's
+// job) as a duration. Zero is the whole lookback; a negative window, or one
+// past what a duration holds, is refused rather than wrapped to another value.
+func suggestionWindow(seconds int64) (time.Duration, error) {
+	if seconds < 0 || seconds > math.MaxInt64/int64(time.Second) {
+		return 0, ErrComplexitySuggestionWindow
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
 func checkSuggestionWindow(router suggestionRouter, window time.Duration) error {
 	if window == 0 {
 		return nil
@@ -666,20 +798,17 @@ func (p *RoutingPlugin) EstimateComplexitySuggestionRun(ctx context.Context, rou
 	if !suggestionsConfigured(router) {
 		return suggestrun.Estimate{}, ErrComplexitySuggestionsOff
 	}
-	if !semanticSuggestions(router) {
-		return suggestrun.Estimate{}, ErrComplexitySuggestionsClassifier
+	if err := checkSuggestionClassifier(router); err != nil {
+		return suggestrun.Estimate{}, err
 	}
 	if err := checkSuggestionWindow(router, window); err != nil {
 		return suggestrun.Estimate{}, err
 	}
-	if router.classifier == nil {
-		return suggestrun.Estimate{}, complexity.ErrNoServingGeneration
-	}
-	space, err := router.classifier.SuggestionSpace(ctx)
+	space, release, err := p.routerSuggestionSpace(ctx, router)
 	if err != nil {
 		return suggestrun.Estimate{}, err
 	}
-	defer space.Close()
+	defer release()
 	settings := runSettings(router, "", "", window)
 	now := time.Now()
 	window = settings.Window
@@ -700,7 +829,7 @@ func (p *RoutingPlugin) EstimateComplexitySuggestionRun(ctx context.Context, rou
 		logs, _ := deps.store.(ComplexitySuggestionRouterLogs)
 		plan, err := p.planBackfill(ctx, router, space, logs, now.Add(-window), now, backfillLimit(router))
 		if err != nil {
-			p.logger.Warn("[Routing] phrase suggestion estimate for router %s: backfill unknown: %v", routerID, err)
+			p.logger.Warn("[Routing] suggestion estimate for router %s: backfill unknown: %v", routerID, err)
 			backfillUnknown = true
 		} else {
 			backfill = min(plan.missing, backfillLimit(router))
@@ -718,6 +847,12 @@ func (p *RoutingPlugin) TestComplexitySuggestionPhrases(ctx context.Context, rou
 	router, ok := p.suggestionRouter(routerID)
 	if !ok {
 		return suggestrun.PhraseTest{}, ErrUnknownComplexityRouter
+	}
+	if err := checkSuggestionClassifier(router); err != nil {
+		return suggestrun.PhraseTest{}, err
+	}
+	if decisionSuggestions(router) {
+		return suggestrun.PhraseTest{}, ErrComplexitySuggestionPhrasesOnly
 	}
 	if router.classifier == nil {
 		return suggestrun.PhraseTest{}, complexity.ErrNoServingGeneration
@@ -756,11 +891,22 @@ func (p *RoutingPlugin) ComplexitySuggestionMessageHistoryCount(routerID string)
 	return 1
 }
 
-// ComplexitySuggestionRouterVersion names the phrase bank a router serves, so
-// suggestions made against an earlier one can be shown as such. Empty while
-// nothing is serving or the router does not exist.
+// ComplexitySuggestionRouterVersion names the phrase bank a router serves, or
+// a decision-model router's examples, so suggestions made against an earlier
+// one can be shown as such. Empty while nothing is serving or the router
+// does not exist.
 func (p *RoutingPlugin) ComplexitySuggestionRouterVersion(routerID string) string {
-	if router, ok := p.suggestionRouter(routerID); ok && router.classifier != nil {
+	router, ok := p.suggestionRouter(routerID)
+	switch {
+	case !ok:
+		return ""
+	case decisionSuggestions(router):
+		embedding := router.config.Suggestions
+		if embedding == nil || embedding.Embedding == nil {
+			return ""
+		}
+		return complexity.DecisionExamplesVersion(embedding.Embedding.Provider, embedding.Embedding.Model, decisionExamples(router.config))
+	case router.classifier != nil:
 		return router.classifier.ServingVersion()
 	}
 	return ""
@@ -863,7 +1009,7 @@ func (p *RoutingPlugin) startComplexitySuggestionRun(ctx context.Context, meta c
 			err = recordSkippedSuggestionRun(recordCtx, deps.store, meta.RunID, meta.RouterID, meta.TriggeredBy, suggestionsTurnedOffReason)
 		}
 		if err != nil {
-			p.logger.Warn("[Routing] phrase suggestion run %s failed: %v", meta.RunID, err)
+			p.logger.Warn("[Routing] suggestion run %s failed: %v", meta.RunID, err)
 		}
 	}()
 	return true, nil
@@ -1025,6 +1171,15 @@ func (p *RoutingPlugin) ComplexitySuggestionImpact(ctx context.Context, routerID
 	}
 	if !suggestionsConfigured(router) {
 		return suggestrun.Impact{}, 0, ErrComplexitySuggestionsOff
+	}
+	if err := checkSuggestionClassifier(router); err != nil {
+		return suggestrun.Impact{}, 0, err
+	}
+	// A decision-model router routes by asking its decision model, so a
+	// replay would be a decision call per request in the window; its draft
+	// examples are checked with an impact check instead, which runs as a job.
+	if decisionSuggestions(router) {
+		return suggestrun.Impact{}, 0, ErrComplexitySuggestionPhrasesOnly
 	}
 	if err := checkSuggestionWindow(router, window); err != nil {
 		return suggestrun.Impact{}, 0, err
@@ -1201,9 +1356,22 @@ func runSettings(router suggestionRouter, runID, triggeredBy string, window time
 		MinClusterRequests: settings.MinClusterRequests,
 		MaxPhrases:         configstore.MaxComplexitySemanticPhrases,
 		Instructions:       settings.Instructions,
-		Seed:               time.Now().UnixNano(),
+		Seed:               suggestionSeed(router.id),
+	}
+	if decisionSuggestions(router) {
+		s.Mode, s.MaxPhrases, s.MaxPerTier = suggest.ModeExamples, 0, configstore.MaxComplexityDecisionExamples
 	}
 	return s
+}
+
+// suggestionSeed is a router's clustering seed, the same for every run, so
+// runs over the same traffic form the same clusters and refresh the
+// suggestions they made before; a seed that changed per run regrouped the
+// requests each time, and most suggestions were superseded and written again.
+func suggestionSeed(routerID string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("complexity-suggestion-seed\x00" + routerID))
+	return int64(h.Sum64()>>1) | 1
 }
 
 // suggestionTier returns a router's tier settings, normalized; a block saved
@@ -1225,23 +1393,64 @@ func suggestionTier(settings *complexity.SuggestionsConfig) configstore.Complexi
 // SuggestionTierDefaults is what a router's tier step sends when nothing is
 // edited, rendered from the router as configured: the llm prompt body, and
 // the decision model's per-tier criteria. Both carry, as examples, the phrases
-// the router's administrator configured. Configuration surfaces show these in
+// the router's administrator configured; for a decision-model router, its
+// decision guidance as its decision model reads it, examples included. Configuration surfaces show these in
 // the editors, and an unedited run sends exactly them.
 func SuggestionTierDefaults(cfg *complexity.AnalyzerConfig) (string, map[string]configstore.ComplexityDecisionTierDefaults) {
 	if cfg == nil {
 		cfg = &complexity.AnalyzerConfig{}
 	}
-	examples := suggest.BankTierExamples(cfg.Keywords)
 	guidance := ""
 	if cfg.LLM != nil {
 		guidance = cfg.LLM.Prompt
 	}
 	criteria := cfg.Decision.ResolvedCriteria()
+	if cfg.Classifier == complexity.ClassifierDecision {
+		// A decision-model router's tiers are described by its decision
+		// guidance, examples included, so the judge is told the same: the
+		// tier definitions are its criteria's definitions and signals, not
+		// the llm block's prompt, which this router does not classify with.
+		// The llm prompt shows the examples its administrator wrote, as a
+		// semantic router's shows its phrases.
+		guidance = decisionTierGuidance(criteria)
+		var live []suggest.Phrase
+		for _, tier := range complexity.OrderedTiers() {
+			for _, text := range criteria[tier].Examples {
+				live = append(live, suggest.Phrase{Tier: tier, Text: text})
+			}
+		}
+		shipped := map[string][]string{}
+		for tier, c := range configstore.DefaultComplexityDecisionGuidance().Criteria {
+			shipped[tier] = c.Examples
+		}
+		return suggest.TierPrompt(guidance, suggest.TierExamples(live, shipped)), criteria
+	}
+	examples := suggest.BankTierExamples(cfg.Keywords)
 	for tier, c := range criteria {
 		c.Examples = append([]string{}, examples[tier]...)
 		criteria[tier] = c
 	}
 	return suggest.TierPrompt(guidance, examples), criteria
+}
+
+// decisionTierGuidance renders a decision-model router's criteria as llm tier
+// definitions: each tier's definition, then its signals as a list. Examples
+// are left out; the tier prompt shows them in its own block.
+func decisionTierGuidance(criteria map[string]configstore.ComplexityDecisionTierDefaults) string {
+	var b strings.Builder
+	b.WriteString("Classify each request into exactly one tier:")
+	for _, tier := range complexity.OrderedTiers() {
+		c := criteria[tier]
+		fmt.Fprintf(&b, "\n\n- %q: %s", tier, strings.TrimSpace(c.Definition))
+		if len(c.Signals) > 0 {
+			b.WriteString("\n  Signals:")
+			for _, signal := range c.Signals {
+				b.WriteString("\n  - ")
+				b.WriteString(strings.TrimSpace(signal))
+			}
+		}
+	}
+	return b.String()
 }
 
 // suggestionTierCriteria is what a decision tier step sends: each tier's
@@ -1299,16 +1508,23 @@ func (p *RoutingPlugin) runComplexitySuggestions(ctx context.Context, meta compl
 		deps = p.suggestions.deps.Load()
 	}
 	// A scheduled run needs suggestions still on; one started on demand
-	// needs only their settings. Either needs the router still semantic: one
-	// switched to another classifier since the run was queued has no space
-	// this gateway can suggest in.
-	if !ok || !suggestionsConfigured(router) || deps == nil || router.classifier == nil || !semanticSuggestions(router) ||
+	// needs only their settings. Either needs a classifier it can still
+	// suggest for: one switched to the llm classifier since the run was
+	// queued is skipped.
+	// The judge is checked again here, as when the run was queued: a node
+	// can still serve a stored router that names its own decision model.
+	if !ok || !suggestionsConfigured(router) || deps == nil || checkSuggestionClassifier(router) != nil ||
+		(decisionSuggestions(router) && router.config.ValidateSuggestionsJudge() != nil) ||
 		(meta.TriggeredBy == logstore.ComplexitySuggestionTriggerSchedule && !router.config.SuggestionsEnabled()) {
 		return suggestrun.Result{}, errSuggestionsUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, suggestionRunTimeout)
 	defer cancel()
-	s := runSettings(router, meta.RunID, meta.TriggeredBy, time.Duration(meta.WindowSeconds)*time.Second)
+	window, err := suggestionWindow(meta.WindowSeconds)
+	if err != nil {
+		return suggestrun.Result{}, err
+	}
+	s := runSettings(router, meta.RunID, meta.TriggeredBy, window)
 	settings := router.config.Suggestions
 	var llm suggest.LLM
 	var phraseCost func() float64
@@ -1329,11 +1545,11 @@ func (p *RoutingPlugin) runComplexitySuggestions(ctx context.Context, meta compl
 		}
 		return suggestrun.Result{}, ctx.Err()
 	}
-	space, err := router.classifier.SuggestionSpace(ctx)
+	space, release, err := p.routerSuggestionSpace(ctx, router)
 	if err != nil {
 		return suggestrun.Result{}, errors.Join(err, p.recordUnstartedSuggestionRun(ctx, deps.store, meta, router.id, s, err))
 	}
-	defer space.Close()
+	defer release()
 	tier, tierPrompt, tierCost, err := p.newSuggestionTierDecider(router)
 	if err != nil {
 		return suggestrun.Result{}, errors.Join(err, p.recordUnstartedSuggestionRun(ctx, deps.store, meta, router.id, s, err))
@@ -1349,7 +1565,7 @@ func (p *RoutingPlugin) runComplexitySuggestions(ctx context.Context, meta compl
 		return total
 	}
 	texts := func(ctx context.Context, ids []string) (map[string]string, error) {
-		return deps.texts(ctx, ids, space.MessageHistoryCount)
+		return deps.texts(ctx, ids, space.Target().MessageHistoryCount)
 	}
 	s.Cancelled = func(ctx context.Context) bool { return p.suggestionRunCancelled(ctx, meta.RunID) }
 	s.Backfill = func(ctx context.Context, from, to time.Time) (int, error) {
@@ -1357,10 +1573,10 @@ func (p *RoutingPlugin) runComplexitySuggestions(ctx context.Context, meta compl
 	}
 	result, err := suggestrun.Run(ctx, space, deps.store, texts, llm, s)
 	if err == nil && result.Backfilled > 0 {
-		p.logger.Info("[Routing] phrase suggestion run %s: embedded %d of the window's requests from their logs first", meta.RunID, result.Backfilled)
+		p.logger.Info("[Routing] suggestion run %s: embedded %d of the window's requests from their logs first", meta.RunID, result.Backfilled)
 	}
 	if err == nil && result.Unmatched > 0 {
-		p.logger.Info("[Routing] phrase suggestion run %s: %d of %d assigned requests matched no cluster; raise max_clustered_requests to cluster more of the window",
+		p.logger.Info("[Routing] suggestion run %s: %d of %d assigned requests matched no cluster; raise max_clustered_requests to cluster more of the window",
 			meta.RunID, result.Unmatched, result.Assigned)
 	}
 	return result, err
@@ -1560,15 +1776,16 @@ func (p *RoutingPlugin) decisionSuggestionSpace(ctx context.Context, router sugg
 	if cfg == nil || cfg.Classifier != complexity.ClassifierDecision || cfg.Suggestions == nil || cfg.Suggestions.Embedding == nil {
 		return nil, complexity.ErrNoDecisionEmbedding
 	}
+	// With no capture store there is nothing to read or count, so the
+	// examples are not embedded for it.
+	if p.captureStore() == nil {
+		return nil, complexity.ErrNoCaptureStore
+	}
 	if p.embeddingExecutor() == nil {
 		return nil, ErrEmbeddingRequestExecutorNotConfigured
 	}
 	embedding := *cfg.Suggestions.Embedding
-	criteria := cfg.Decision.ResolvedCriteria()
-	examples := make(map[string][]string, len(criteria))
-	for tier, c := range criteria {
-		examples[tier] = c.Examples
-	}
+	examples := decisionExamples(cfg)
 	var logs ComplexitySuggestionRouterLogs
 	if deps := p.suggestionDeps(); deps != nil {
 		logs, _ = deps.store.(ComplexitySuggestionRouterLogs)
@@ -1606,6 +1823,17 @@ func (p *RoutingPlugin) decisionSuggestionSpace(ctx context.Context, router sugg
 	return space, nil
 }
 
+// decisionExamples is each tier's examples as a decision-model router's
+// decision model reads them, shipped defaults included.
+func decisionExamples(cfg *complexity.AnalyzerConfig) map[string][]string {
+	criteria := cfg.Decision.ResolvedCriteria()
+	examples := make(map[string][]string, len(criteria))
+	for tier, c := range criteria {
+		examples[tier] = c.Examples
+	}
+	return examples
+}
+
 // embedSuggestionText embeds one text for a suggestion run, for a model that
 // takes one input per request. It goes through the batch path, which bills a
 // suggestion run as warmup is billed; the single-text path would bill the
@@ -1639,4 +1867,128 @@ func routerLoggedTiers(logs ComplexitySuggestionRouterLogs, routerID string) com
 		})
 		return tiers, err
 	}
+}
+
+// ErrDecisionRequestExecutorNotConfigured means the HTTP server has not wired
+// the decision-model request path yet.
+var ErrDecisionRequestExecutorNotConfigured = errors.New("decision-model executor is not configured")
+
+// draftDecisionExamples is the router's decision guidance with draft
+// examples added, checked as accepting them would check them.
+func draftDecisionExamples(router suggestionRouter, examples []complexity.SuggestionPhrase) (*complexity.DecisionConfig, error) {
+	add := map[string][]string{}
+	for _, e := range examples {
+		add[e.Tier] = append(add[e.Tier], e.Text)
+	}
+	drafted, _, err := complexity.AppendDecisionExamples(router.config.Decision, add)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", suggestrun.ErrInvalidPhraseTest, err)
+	}
+	return drafted, nil
+}
+
+// askWithAndWithout asks the router's decision model about each request
+// twice, with its guidance as it is and with the drafted guidance, workers
+// requests at a time, and returns each request's two answers, in the order
+// given, whether it was answered, and what the calls cost. It compares the
+// tiers the model picks, not routing outcomes: each request's text is the
+// turns the decision model reads, joined and sent as one user message, where
+// routing sends each turn as its own message, and min_confidence is not
+// applied. A call that fails is tried once more (each call has the router's
+// decision timeout, so one slow answer is likely); a request either of whose
+// calls still fails is not answered, and the others are asked about all the
+// same. It fails when the context ends, or when there are sample requests
+// first and none of them is answered, with the first call's error: an answer
+// among the rest alone is no basis for a result. With no sample, the rest
+// are reported answered or not, and none of them fails it. asked, when set,
+// hears each request (by its index) and what its calls cost, once it is
+// asked about.
+func (p *RoutingPlugin) askWithAndWithout(ctx context.Context, executor DecisionRequestExecutor, router suggestionRouter, drafted *complexity.DecisionConfig, requests []suggestrun.TestExample, sample, workers int, asked func(i int, cost float64)) ([]suggestrun.TestedRequest, []bool, float64, error) {
+	provider, model, timeout := resolvedDecisionModel(router.config.Decision)
+	current, with := router.config.Decision.ResolvedCriteria(), drafted.ResolvedCriteria()
+	tested := make([]suggestrun.TestedRequest, len(requests))
+	answered := make([]bool, len(requests))
+	costs := make([]float64, len(requests))
+	// A call that fails, or answers without a usable tier, is tried once
+	// more; both attempts are paid for.
+	decide := func(text string, criteria map[string]configstore.ComplexityDecisionTierDefaults) (suggestrun.DecisionRouting, float64, error) {
+		routing, cost, err := p.decideTestRequest(ctx, executor, provider, model, timeout, text, criteria)
+		if err != nil && ctx.Err() == nil {
+			var again float64
+			routing, again, err = p.decideTestRequest(ctx, executor, provider, model, timeout, text, criteria)
+			cost += again
+		}
+		return routing, cost, err
+	}
+	err := suggest.ForEach(len(requests), workers, func(i int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r := requests[i]
+		before, costBefore, err := decide(r.Text, current)
+		if err == nil {
+			var after suggestrun.DecisionRouting
+			var costAfter float64
+			after, costAfter, err = decide(r.Text, with)
+			costBefore += costAfter
+			if err == nil {
+				tested[i] = suggestrun.TestedRequest{LogID: r.LogID, Text: r.Text, Current: before, With: after, Changed: before.Tier != after.Tier}
+				answered[i] = true
+			}
+		}
+		costs[i] = costBefore
+		if asked != nil {
+			asked(i, costs[i])
+		}
+		return err
+	})
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, nil, 0, ctxErr
+	}
+	if err != nil && sample > 0 && !slices.Contains(answered[:min(sample, len(answered))], true) {
+		return nil, nil, 0, err
+	}
+	var cost float64
+	for _, c := range costs {
+		cost += c
+	}
+	return tested, answered, cost, nil
+}
+
+// errNoDecisionTier is a decision-model answer without a usable tier: no
+// complexity answer, or a tier the router does not have. A check counts the
+// request as unanswered, as it does a failed call.
+var errNoDecisionTier = errors.New("the decision model gave no usable complexity answer")
+
+// decideTestRequest asks the decision model about one request, sent as one
+// user message, with the given criteria and the request routing builds, and
+// returns the tier it picked and what the call cost; an answer without a
+// usable tier is errNoDecisionTier, with its cost.
+func (p *RoutingPlugin) decideTestRequest(ctx context.Context, executor DecisionRequestExecutor, provider schemas.ModelProvider, model string, timeout time.Duration, text string, criteria map[string]configstore.ComplexityDecisionTierDefaults) (suggestrun.DecisionRouting, float64, error) {
+	decisionCtx := schemas.NewBifrostContext(ctx, time.Now().Add(timeout))
+	defer decisionCtx.Cancel()
+	bifrost.PrepareContextForInternalRequest(decisionCtx)
+	window := []complexity.ConversationMessage{{Role: "user", Content: text}}
+	response, bifrostErr := executor(decisionCtx, routerDecisionRequest(provider, model, window, criteria))
+	if bifrostErr != nil {
+		return suggestrun.DecisionRouting{}, 0, fmt.Errorf("decision model call failed: %v", bifrostErr.GetErrorString())
+	}
+	if response == nil {
+		return suggestrun.DecisionRouting{}, 0, errors.New("decision model returned no response")
+	}
+	cost := decisionCtx.CalculateCost(&schemas.BifrostResponse{DecisionResponse: response})
+	answer, ok := decisionAnswerNamed(response.Answers, decisionComplexityQuestion)
+	if !ok || answer.Type != schemas.DecisionTypeChoice || answer.Choice == nil {
+		return suggestrun.DecisionRouting{}, cost, errNoDecisionTier
+	}
+	tier, ok := complexityTierFromDecisionChoice(*answer.Choice)
+	if !ok {
+		return suggestrun.DecisionRouting{}, cost, errNoDecisionTier
+	}
+	routing := suggestrun.DecisionRouting{Tier: tier}
+	if c := answer.Confidence; c != nil && !math.IsNaN(*c) && *c >= 0 && *c <= 1 {
+		value := *c
+		routing.Confidence = &value
+	}
+	return routing, cost, nil
 }

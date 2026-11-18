@@ -3,6 +3,7 @@ package configstore
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -1461,8 +1462,14 @@ func (c *ComplexityAnalyzerConfig) ValidateForSave() error {
 // ValidateSuggestionsJudge refuses a decision-model router whose suggestion
 // tiers are judged by its own decision model: the judge would agree with every
 // tier the router logged, so no cluster would ever read as misrouted. Saves
-// check it through ValidateForSave whether or not suggestions are enabled.
-// Reads do not, since earlier releases saved it.
+// check it through ValidateForSave, and every suggestion run, on demand or
+// scheduled, before it starts, whether or not suggestions are enabled, since
+// a run can be started on demand with them off. Reads do not, since earlier
+// releases saved it.
+// ErrComplexitySuggestionsOwnJudge is a decision-model router whose
+// suggestion tiers are judged by its own decision model.
+var ErrComplexitySuggestionsOwnJudge = errors.New("suggestions tier for a decision router cannot use the router's own decision model")
+
 func (c *ComplexityAnalyzerConfig) ValidateSuggestionsJudge() error {
 	if c == nil || c.Suggestions == nil || c.Classifier != ComplexityClassifierDecision {
 		return nil
@@ -1476,7 +1483,7 @@ func (c *ComplexityAnalyzerConfig) ValidateSuggestionsJudge() error {
 		provider, model = c.Decision.Provider, c.Decision.Model
 	}
 	if s.Tier.Provider == provider && s.Tier.Model == model {
-		return fmt.Errorf("suggestions tier for a decision router cannot use the router's own decision model (%s/%s): its tiers are what the suggestions check, so pick another tier model or the %q classifier", provider, model, ComplexitySuggestionsTierLLM)
+		return fmt.Errorf("%w (%s/%s): its tiers are what the suggestions check, so pick another tier model or the %q classifier", ErrComplexitySuggestionsOwnJudge, provider, model, ComplexitySuggestionsTierLLM)
 	}
 	return nil
 }
