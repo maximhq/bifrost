@@ -7714,7 +7714,7 @@
                 }
               },
               {
-                "description": "Enabled suggestions capture the semantic classifier's vectors and cluster in its embedding space, so they need it as the primary classifier; the loader rejects them otherwise.",
+                "description": "Enabled suggestions need traffic in an embedding space, which the llm classifier has none of: they need the semantic or the decision classifier; the loader rejects them otherwise.",
                 "if": {
                   "properties": {
                     "suggestions": {
@@ -7733,20 +7733,100 @@
                   ]
                 },
                 "then": {
-                  "required": [
-                    "semantic"
-                  ],
                   "not": {
                     "required": [
                       "classifier"
                     ],
                     "properties": {
                       "classifier": {
-                        "enum": [
-                          "decision",
-                          "llm"
-                        ]
+                        "const": "llm"
                       }
+                    }
+                  }
+                }
+              },
+              {
+                "description": "Enabled suggestions for the semantic classifier (the default) capture its vectors and cluster in its embedding space, so they need a semantic block; the loader rejects them otherwise.",
+                "if": {
+                  "properties": {
+                    "suggestions": {
+                      "properties": {
+                        "enabled": {
+                          "const": true
+                        }
+                      },
+                      "required": [
+                        "enabled"
+                      ]
+                    },
+                    "classifier": {
+                      "const": "semantic"
+                    }
+                  },
+                  "required": [
+                    "suggestions"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "semantic"
+                  ]
+                }
+              },
+              {
+                "description": "Enabled suggestions for the decision classifier need suggestions.embedding; the loader rejects them otherwise. This gateway accepts them but does not run a decision-model router's suggestions yet.",
+                "if": {
+                  "properties": {
+                    "suggestions": {
+                      "properties": {
+                        "enabled": {
+                          "const": true
+                        }
+                      },
+                      "required": [
+                        "enabled"
+                      ]
+                    },
+                    "classifier": {
+                      "const": "decision"
+                    }
+                  },
+                  "required": [
+                    "suggestions",
+                    "classifier"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "suggestions": {
+                      "required": [
+                        "embedding"
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "description": "suggestions.embedding is for the decision classifier only: a semantic router clusters in its own embedding space, so the loader rejects it there whether suggestions are enabled or not.",
+                "if": {
+                  "properties": {
+                    "suggestions": {
+                      "required": [
+                        "embedding"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "suggestions"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "classifier"
+                  ],
+                  "properties": {
+                    "classifier": {
+                      "const": "decision"
                     }
                   }
                 }
@@ -7946,7 +8026,7 @@
     },
     "complexity_suggestions_config": {
       "type": "object",
-      "description": "Phrase suggestions for a semantic model router. When enabled, a sample of the vectors the semantic classifier already computes for classified requests is kept, under each request's log ID, so suggestions can cluster real traffic in the router's embedding space. Only the vector and routing metadata are stored; request text stays in the logs. Capture requires a top-level vector_store: vectors are written only there, never to the embedded storage the semantic classifier can use, so without one nothing is captured. Captured vectors are deleted with their logs, and an hourly cleanup removes those older than lookback_days or the log retention, whichever is shorter. A vector can therefore outlast that limit until the next cleanup, up to an hour, and longer while the vector store is unavailable, since failed deletes are only retried at later cleanups. Turning suggestions off stops sampling but keeps cleaning up what was captured on the configured lookback_days. Removing or disabling the routing plugin deletes every captured vector.",
+      "description": "Suggestions for a model router: phrases for a semantic router. For a semantic router, when enabled, a sample of the vectors the semantic classifier already computes for classified requests is kept, under each request's log ID, so suggestions can cluster real traffic in the router's embedding space. A decision-model router's settings are accepted, but this gateway does not run its suggestions yet; no run is scheduled for it, a run or estimate asked through the API is refused with 409, and none of its requests are embedded. Only the vector and routing metadata are stored; request text stays in the logs. Capture requires a top-level vector_store: vectors are written only there, never to the embedded storage the semantic classifier can use, so without one nothing is captured. Captured vectors are deleted with their logs, and an hourly cleanup removes those older than lookback_days or the log retention, whichever is shorter. A vector can therefore outlast that limit until the next cleanup, up to an hour, and longer while the vector store is unavailable, since failed deletes are only retried at later cleanups. Turning suggestions off stops sampling but keeps cleaning up what was captured on the configured lookback_days. Removing or disabling the routing plugin deletes every captured vector.",
       "properties": {
         "enabled": {
           "type": "boolean",
@@ -7998,6 +8078,29 @@
         },
         "tier": {
           "$ref": "#/$defs/complexity_suggestions_tier"
+        },
+        "embedding": {
+          "type": "object",
+          "description": "Decision classifier only, and required there when suggestions are enabled. Accepted configuration only for now; this gateway does not run a decision-model router's suggestions yet, so nothing is embedded with it. Refused for the semantic classifier, which clusters in its own embedding space.",
+          "properties": {
+            "provider": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "[^\\s\u000b\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]",
+              "description": "Provider of the embedding model."
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "[^\\s\u000b\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]",
+              "description": "Embedding model name."
+            }
+          },
+          "required": [
+            "provider",
+            "model"
+          ],
+          "additionalProperties": false
         }
       },
       "dependentRequired": {

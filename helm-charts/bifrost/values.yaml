@@ -2117,10 +2117,13 @@ bifrost:
   #     #   count_toward_budgets: false  # Count classification completion cost toward budgets (record-only, never enforced)
   #     # session:                       # Optional session-aware routing; needs semantic unless decision or llm is the primary classifier
   #     #   enabled: true                # Retain the highest tier across sequential turns for 24 hours; overlapping requests are best-effort
-  #     # suggestions:                   # Optional phrase suggestions from captured traffic; enabled needs semantic as the primary
-  #     #   enabled: true                # classifier, a model (provider and model here, or the llm block's) and a shared vectorStore
+  #     # suggestions:                   # Optional suggestions from the router's traffic; enabled needs the semantic or decision classifier
+  #     #   enabled: true                # (not llm), a model (provider and model here, or the llm block's) and a shared vectorStore
   #     #   provider: "openai"
   #     #   model: "gpt-4o-mini"
+  #     #   embedding:                   # Decision classifier only, required there when enabled, refused for semantic; accepted,
+  #     #     provider: "openai"         # but this gateway does not run decision-router suggestions yet
+  #     #     model: "text-embedding-3-small"
   #     keywords:                        # Required for a classifier router: reference phrases per tier
   #       simple_keywords: ["how do I reset my password?"]
   #       medium_keywords: ["why is my invoice higher than last month?"]
