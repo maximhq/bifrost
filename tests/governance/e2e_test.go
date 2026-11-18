@@ -26,7 +26,7 @@ func TestMultipleVKsSharingTeamBudgetFairness(t *testing.T) {
 
 	createTeamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name: teamName,
 			Budgets: []BudgetRequest{{
@@ -36,7 +36,7 @@ func TestMultipleVKsSharingTeamBudgetFairness(t *testing.T) {
 		},
 	})
 
-	if createTeamResp.StatusCode != 200 {
+	if createTeamResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d", createTeamResp.StatusCode)
 	}
 
@@ -53,7 +53,7 @@ func TestMultipleVKsSharingTeamBudgetFairness(t *testing.T) {
 		Body: CreateVirtualKeyRequest{
 			Name:            vk1Name,
 			ProviderConfigs: defaultProviderConfigs(),
-			TeamID:          &teamID,
+			Owner:           TeamOwner(teamID),
 		},
 	})
 
@@ -75,7 +75,7 @@ func TestMultipleVKsSharingTeamBudgetFairness(t *testing.T) {
 		Body: CreateVirtualKeyRequest{
 			Name:            vk2Name,
 			ProviderConfigs: defaultProviderConfigs(),
-			TeamID:          &teamID,
+			Owner:           TeamOwner(teamID),
 		},
 	})
 
@@ -198,7 +198,7 @@ func TestFullBudgetHierarchyEnforcement(t *testing.T) {
 	customerName := "test-customer-hierarchy-" + generateRandomID()
 	customerResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customerName,
 			Budgets: []BudgetRequest{{
@@ -208,7 +208,7 @@ func TestFullBudgetHierarchyEnforcement(t *testing.T) {
 		},
 	})
 
-	if customerResp.StatusCode != 200 {
+	if customerResp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer: status %d", customerResp.StatusCode)
 	}
 
@@ -219,10 +219,9 @@ func TestFullBudgetHierarchyEnforcement(t *testing.T) {
 	teamName := "test-team-hierarchy-" + generateRandomID()
 	teamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
-			Name:       teamName,
-			CustomerID: &customerID,
+			Name: teamName,
 			Budgets: []BudgetRequest{{
 				MaxLimit:      100.0, // Medium
 				ResetDuration: "1h",
@@ -230,12 +229,13 @@ func TestFullBudgetHierarchyEnforcement(t *testing.T) {
 		},
 	})
 
-	if teamResp.StatusCode != 200 {
+	if teamResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d", teamResp.StatusCode)
 	}
 
 	teamID := ExtractIDFromResponse(t, teamResp)
 	testData.AddTeam(teamID)
+	LinkTeamToCustomer(t, teamID, customerID)
 
 	// Create VK under team with lower budget
 	// Provider budget is MOST RESTRICTIVE at $0.01 - should be exceeded after 2-3 requests
@@ -246,8 +246,8 @@ func TestFullBudgetHierarchyEnforcement(t *testing.T) {
 		Method: "POST",
 		Path:   "/api/governance/virtual-keys",
 		Body: CreateVirtualKeyRequest{
-			Name:   vkName,
-			TeamID: &teamID,
+			Name:  vkName,
+			Owner: TeamOwner(teamID),
 			Budgets: []BudgetRequest{{
 				MaxLimit:      vkBudget,
 				ResetDuration: "1h",
@@ -1100,7 +1100,7 @@ func TestTeamDeletionCascade(t *testing.T) {
 	teamName := "test-team-deletion-" + generateRandomID()
 	createTeamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name: teamName,
 			Budgets: []BudgetRequest{{
@@ -1110,7 +1110,7 @@ func TestTeamDeletionCascade(t *testing.T) {
 		},
 	})
 
-	if createTeamResp.StatusCode != 200 {
+	if createTeamResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d", createTeamResp.StatusCode)
 	}
 
@@ -1127,7 +1127,7 @@ func TestTeamDeletionCascade(t *testing.T) {
 		Body: CreateVirtualKeyRequest{
 			Name:            vkName,
 			ProviderConfigs: defaultProviderConfigs(),
-			TeamID:          &teamID,
+			Owner:           TeamOwner(teamID),
 		},
 	})
 
@@ -1168,7 +1168,7 @@ func TestTeamDeletionCascade(t *testing.T) {
 	// Delete team
 	deleteResp := MakeRequest(t, APIRequest{
 		Method: "DELETE",
-		Path:   "/api/governance/teams/" + teamID,
+		Path:   teamsPath + "/" + teamID,
 	})
 
 	if deleteResp.StatusCode != 200 {

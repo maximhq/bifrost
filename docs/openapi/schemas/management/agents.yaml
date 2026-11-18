@@ -637,6 +637,15 @@ AgentLogSummary:
       type: array
       items:
         type: string
+    entity_ids:
+      type: array
+      items:
+        type: string
+      description: >-
+        Every organization record the operation is attributed to, as `<entity_type>:<id>` (for example
+        `team:eng`, `customer:acme`, or a custom type such as `region:emea`). Includes the records
+        reached through links, so a team's customer appears too. Filter on it with the `entity`
+        query parameter.
     project_id:
       type: string
     project_name:
@@ -784,6 +793,15 @@ AgentLogDetail:
       type: array
       items:
         type: string
+    entity_ids:
+      type: array
+      items:
+        type: string
+      description: >-
+        Every organization record the operation is attributed to, as `<entity_type>:<id>` (for example
+        `team:eng`, `customer:acme`, or a custom type such as `region:emea`). Includes the records
+        reached through links, so a team's customer appears too. Filter on it with the `entity`
+        query parameter.
     project_id:
       type: string
     project_name:
@@ -931,6 +949,15 @@ AgentLogOperation:
       type: array
       items:
         type: string
+    entity_ids:
+      type: array
+      items:
+        type: string
+      description: >-
+        Every organization record the operation is attributed to, as `<entity_type>:<id>` (for example
+        `team:eng`, `customer:acme`, or a custom type such as `region:emea`). Includes the records
+        reached through links, so a team's customer appears too. Filter on it with the `entity`
+        query parameter.
     project_id:
       type: string
     project_name:

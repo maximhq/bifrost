@@ -490,7 +490,7 @@ func runVKs(ctx context.Context, cfg MigrationRunConfig) error {
 		case plan.OwnerTeamID != nil:
 			alias := teamByID[*plan.OwnerTeamID].alias
 			if id, ok := resolveOwner(ctx, cfg.BifrostClient.FindTeamByName, alias); ok {
-				req.TeamID = &id
+				req.Owner = &BifrostOwnerRef{Type: "team", ID: id}
 				owner = "team:" + alias
 			} else {
 				log.Printf("WARN vkey %q: team %q not resolved; creating unlinked", plan.Name, alias)
@@ -499,7 +499,7 @@ func runVKs(ctx context.Context, cfg MigrationRunConfig) error {
 		case plan.OwnerOrgID != nil:
 			alias := orgByID[*plan.OwnerOrgID].alias
 			if id, ok := resolveOwner(ctx, cfg.BifrostClient.FindCustomerByName, alias); ok {
-				req.CustomerID = &id
+				req.Owner = &BifrostOwnerRef{Type: "customer", ID: id}
 				owner = "customer:" + alias
 			} else {
 				log.Printf("WARN vkey %q: customer %q not resolved; creating unlinked", plan.Name, alias)

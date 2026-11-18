@@ -208,6 +208,7 @@ export interface DashboardData {
 	userRankingsData: DimensionRankingsResponse | null;
 	virtualKeyRankingsData: DimensionRankingsResponse | null;
 	appRankingsData: DimensionRankingsResponse | null;
+	entityRankingsData: DimensionRankingsResponse | null;
 	// MCP
 	mcpHistogramData: MCPHistogramResponse | null;
 	mcpCostData: MCPCostHistogramResponse | null;
@@ -225,6 +226,7 @@ export type DashboardTab =
 	| "user-rankings"
 	| "virtual-key-rankings"
 	| "app-rankings"
+	| "entity-rankings"
 	| "mcp";
 
 export type ExportTab = DashboardTab | "all";
@@ -246,6 +248,7 @@ const DASHBOARD_EXPORT_TAB_DEFS: { value: DashboardTab; labelKey: ParseKeys<"obs
 	{ value: "user-rankings", labelKey: "dashboard.tabs.userRankings", sectionId: "dashboard-section-user-rankings" },
 	{ value: "virtual-key-rankings", labelKey: "dashboard.tabs.virtualKeyRankings", sectionId: "dashboard-section-virtual-key-rankings" },
 	{ value: "app-rankings", labelKey: "dashboard.tabs.appRankings", sectionId: "dashboard-section-app-rankings" },
+	{ value: "entity-rankings", labelKey: "dashboard.tabs.entityRankings", sectionId: "dashboard-section-entity-rankings" },
 ];
 
 export const DASHBOARD_EXPORT_TABS: { value: DashboardTab; label: string; sectionId: string }[] = DASHBOARD_EXPORT_TAB_DEFS.map((tab) => ({
@@ -310,6 +313,10 @@ export function getCSVSections(data: DashboardData, tab: ExportTab): { name: str
 
 	if (tab === "all" || tab === "app-rankings") {
 		sections.push({ name: "app-rankings", csv: dimensionRankingsToCSV(data.appRankingsData, "App") });
+	}
+
+	if (tab === "all" || tab === "entity-rankings") {
+		sections.push({ name: "entity-rankings", csv: dimensionRankingsToCSV(data.entityRankingsData, "Record") });
 	}
 
 	if (tab === "all" || tab === "mcp") {

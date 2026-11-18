@@ -305,6 +305,7 @@ func unsupportedSemanticFilters(filters *logstore.SearchFilters) []string {
 	add(len(filters.ComplexityMechanisms) > 0, "complexity_mechanisms")
 	add(len(filters.AgentNames) > 0, "agent_names")
 	add(filters.AgentCorrelationID != "", "agent_correlation_id")
+	add(len(filters.EntityIDs) > 0, "entity_ids")
 	add(len(filters.ProjectIDs) > 0, "project_ids")
 	add(len(filters.TopicIDs) > 0, "topic_ids")
 	add(len(filters.RoutingEngineUsed) > 0, "routing_engine_used")

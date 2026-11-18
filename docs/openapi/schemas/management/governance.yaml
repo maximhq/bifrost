@@ -66,9 +66,14 @@ Budget:
       type: string
       format: date-time
       description: Reset-window boundary at which the current `cycles` override was granted. Immutable for the life of the grant.
-    team_id:
+    owner_type:
       type: string
-      description: Team that owns this budget, when the budget is team-scoped
+      description: >-
+        Entity type slug of the record that owns this budget (for example `team`, `customer` or a
+        custom type), when an organization record owns it
+    owner_id:
+      type: string
+      description: ID of the record that owns this budget, set together with owner_type
     virtual_key_id:
       type: string
       description: Virtual key that owns this budget, when the budget is virtual-key-scoped
@@ -510,6 +515,42 @@ VirtualKeyMCPConfig:
       items:
         type: string
 
+VirtualKeyOwnerRef:
+  type: object
+  description: >-
+    Names the organization record that owns a virtual key. The record must exist (400 "owner record
+    not found" otherwise). Users are not records: assign a key to a user through
+    `/api/governance/users/{user_id}/virtual-keys` or `/api/governance/virtual-keys/{vk_id}/users`.
+  required:
+    - type
+    - id
+  properties:
+    type:
+      type: string
+      description: Entity type slug of the owning record, for example `team`, `customer`, `business_unit` or a custom type. `user` is refused.
+      example: team
+    id:
+      type: string
+      description: ID of the owning record
+      example: 8f1c2d3e-0000-4000-8000-000000000001
+
+VirtualKeyOwner:
+  type: object
+  readOnly: true
+  description: The key's owner as responses show it, with its display name.
+  required:
+    - type
+    - id
+  properties:
+    type:
+      type: string
+      description: Entity type slug of the owning record, or `user` for a key assigned to a user
+    id:
+      type: string
+    name:
+      type: string
+      description: Display name of the owner, when it could be resolved
+
 VirtualKey:
   type: object
   description: Virtual key configuration
@@ -568,13 +609,16 @@ VirtualKey:
       type: array
       items:
         $ref: '#/VirtualKeyMCPConfig'
-    team_id:
+    owner:
+      $ref: '#/VirtualKeyOwner'
+    owner_type:
       type: string
-    customer_id:
+      description: >-
+        Entity type slug of the owning record, or `user` for a key assigned to a user. Omitted when
+        the key has no owner.
+    owner_id:
       type: string
-    business_unit_id:
-      type: string
-      description: Owning business unit. At most one of team_id, customer_id and business_unit_id is set.
+      description: ID of the owning record or user, set together with owner_type.
     agent_grants:
       type: array
       description: Agents this key may use. With no grants, the key may use no agent.
@@ -654,10 +698,6 @@ VirtualKey:
         payload is then kept there as hidden content that the API and UI never serve.
         When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging
         request header still takes precedence over this value for the log store.
-    team:
-      $ref: '#/Team'
-    customer:
-      $ref: '#/Customer'
     budgets:
       type: array
       description: Budget quotas assigned directly to this virtual key
@@ -669,8 +709,8 @@ VirtualKey:
       type: ['object', 'null']
       readOnly: true
       description: >
-        The user this virtual key is assigned to, or null when it is assigned to a team, a
-        customer, or nothing. Read-only and resolved per request. Enterprise only; always
+        The user this virtual key is assigned to, or null when an organization record owns it
+        or it has no owner. Read-only and resolved per request. Enterprise only; always
         null in the open-source build, which has no user directory. Omitted entirely when
         the assignee lookup could not be completed, so null always means "nobody is
         assigned" and an absent field means "not known" - clients should refetch the
@@ -786,15 +826,8 @@ CreateVirtualKeyRequest:
             type: array
             items:
               type: string
-    team_id:
-      type: string
-      description: Owning team. At most one of team_id, customer_id and business_unit_id may be set.
-    customer_id:
-      type: string
-      description: Owning customer. At most one of team_id, customer_id and business_unit_id may be set.
-    business_unit_id:
-      type: string
-      description: Owning business unit. At most one of team_id, customer_id and business_unit_id may be set.
+    owner:
+      $ref: '#/VirtualKeyOwnerRef'
     agent_grants:
       type: array
       description: Agents this virtual key may use (empty or omitted means no agents allowed, deny-by-default). Duplicate or unknown agent names are rejected with 400.
@@ -973,15 +1006,14 @@ UpdateVirtualKeyRequest:
             type: array
             items:
               type: string
-    team_id:
-      type: [string, 'null']
-      description: Owning team. Setting it clears customer_id and business_unit_id; null or "" clears the owner. At most one of the three owner fields may name an owner.
-    customer_id:
-      type: [string, 'null']
-      description: Owning customer. Setting it clears team_id and business_unit_id; null or "" clears the owner.
-    business_unit_id:
-      type: [string, 'null']
-      description: Owning business unit. Setting it clears team_id and customer_id; null or "" clears the owner.
+    owner:
+      description: >-
+        The record that owns the key. Omit to leave the owner unchanged, send an object to move the
+        key to that record, or send null to remove a record owner (a key assigned to a user keeps
+        that user; change it through the user routes).
+      oneOf:
+        - $ref: '#/VirtualKeyOwnerRef'
+        - type: 'null'
     agent_grants:
       type: array
       description: Agents this virtual key may use. Omit to leave grants unchanged; send [] to clear all grants. Duplicate or unknown agent names are rejected with 400.
@@ -1265,277 +1297,6 @@ VirtualKeyResponse:
     virtual_key:
       $ref: '#/VirtualKey'
 
-Team:
-  type: object
-  description: Team configuration
-  properties:
-    id:
-      type: string
-    name:
-      type: string
-    customer_id:
-      type: string
-    customer:
-      $ref: '#/Customer'
-    budgets:
-      type: array
-      description: Budgets owned by this team
-      items:
-        $ref: '#/Budget'
-    virtual_keys:
-      type: [array, 'null']
-      description: >
-        Virtual keys assigned to this team. This field may be omitted or returned as null in some
-        responses (for example, when a team is embedded inside a virtual-key response) to avoid
-        nested `virtual_keys` recursion.
-      items:
-        $ref: '#/VirtualKey'
-    profile:
-      type: object
-      additionalProperties: true
-    config:
-      type: object
-      additionalProperties: true
-    claims:
-      type: object
-      additionalProperties: true
-    disable_content_logging:
-      type: [boolean, 'null']
-      description: >
-        The team's own content-logging decision. Absent or null inherits. Precedence, highest first:
-        business unit, team, user, then the credential tier (virtual key, provider key, access profile; any
-        that says true wins), then client.disable_content_logging. A team that says true keeps content off
-        even for a virtual key set to false, and a team that says false keeps content on even for a key set
-        to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a
-        connector's own disable_content_logging. When content logging ends up disabled for a request, the
-        log row is still written without content; with client.retain_content_in_object_storage on and an
-        object-storage-backed log store, the full payload is then kept there as hidden content that the API
-        and UI never serve. When client.allow_per_request_content_storage_override is on, the
-        x-bf-disable-content-logging request header still takes precedence for the log store.
-    config_hash:
-      type: [string, 'null']
-    created_at:
-      type: string
-      format: date-time
-    updated_at:
-      type: string
-      format: date-time
-
-CreateTeamRequest:
-  type: object
-  description: Create team request
-  required:
-    - name
-  properties:
-    name:
-      type: string
-    customer_id:
-      type: string
-    disable_content_logging:
-      type: [boolean, 'null']
-      description: >
-        Omit or set null to inherit. Precedence, highest first: business unit, team, user, then the
-        credential tier (virtual key, provider key, access profile; any that says true wins), then
-        client.disable_content_logging. A team that says true keeps content off even for a virtual key set
-        to false, and a team that says false keeps content on even for a key set to true. true also strips
-        content from OpenTelemetry export for this traffic; false never loosens a connector's own
-        disable_content_logging. When content logging ends up disabled for a request, the log row is still
-        written without content; with client.retain_content_in_object_storage on and an
-        object-storage-backed log store, the full payload is then kept there as hidden content that the API
-        and UI never serve. When client.allow_per_request_content_storage_override is on, the
-        x-bf-disable-content-logging request header still takes precedence for the log store.
-    budgets:
-      type: array
-      description: Budgets to create for this team; reset durations must be unique
-      items:
-        $ref: '#/CreateBudgetRequest'
-    rate_limit:
-      $ref: '#/CreateRateLimitRequest'
-    calendar_aligned:
-      type: boolean
-      default: false
-      description: Team-wide setting that snaps all team budget and rate-limit resets to calendar boundaries.
-
-UpdateTeamRequest:
-  type: object
-  description: Update team request
-  properties:
-    name:
-      type: string
-    customer_id:
-      type: string
-    budgets:
-      type: array
-      description: Replacement set of budgets for this team; reset durations must be unique
-      items:
-        $ref: '#/CreateBudgetRequest'
-    rate_limit:
-      $ref: '#/UpdateRateLimitRequest'
-      description: Team rate limit. Send every cap the team keeps; a cap sent without its reset duration keeps its stored duration only when it already has one; a newly added cap needs its own. A rate limit with neither token_max_limit nor request_max_limit removes it, whatever exclude_cached_read_tokens says.
-    calendar_aligned:
-      type: boolean
-      description: Team-wide calendar alignment for budget and rate-limit resets. Omit to leave unchanged.
-    disable_content_logging:
-      type: [boolean, 'null']
-      description: >
-        Tri-state. Omit to leave the current decision unchanged, null to clear it back to inheriting, true
-        to force content off, false to force it on. Precedence, highest first: business unit, team, user,
-        then the credential tier (virtual key, provider key, access profile; any that says true wins), then
-        client.disable_content_logging. A team that says true keeps content off even for a virtual key set
-        to false, and a team that says false keeps content on even for a key set to true. true also strips
-        content from OpenTelemetry export for this traffic; false never loosens a connector's own
-        disable_content_logging. When content logging ends up disabled for a request, the log row is still
-        written without content; with client.retain_content_in_object_storage on and an
-        object-storage-backed log store, the full payload is then kept there as hidden content that the API
-        and UI never serve. When client.allow_per_request_content_storage_override is on, the
-        x-bf-disable-content-logging request header still takes precedence for the log store.
-    reset_budget_usage:
-      type: boolean
-      description: >
-        When true, zeroes current usage on the budgets reconciled by this update. The reset window is
-        left alone: last_reset only ever advances, and never as a side effect of a configuration write,
-        so the current window keeps its existing start and end.
-
-ListTeamsResponse:
-  type: object
-  description: List teams response
-  properties:
-    teams:
-      type: array
-      items:
-        $ref: '#/Team'
-    count:
-      type: integer
-      description: Number of teams in this response
-    total_count:
-      type: integer
-      description: Number of teams matching the query before `limit` and `offset`. Equals `count` on the unpaged path.
-    limit:
-      type: integer
-      description: Page size applied after clamping (default 25, maximum 100). On the unpaged path, the number of teams returned.
-    offset:
-      type: integer
-      description: Offset applied; 0 on the unpaged path.
-
-TeamResponse:
-  type: object
-  description: Team operation response
-  properties:
-    message:
-      type: string
-    team:
-      $ref: '#/Team'
-
-Customer:
-  type: object
-  description: Customer configuration
-  properties:
-    id:
-      type: string
-    name:
-      type: string
-    budget_id:
-      type: string
-    budget:
-      $ref: '#/Budget'
-    teams:
-      type: array
-      items:
-        $ref: '#/Team'
-    virtual_keys:
-      type: [array, 'null']
-      description: >
-        Virtual keys owned by this customer. Omitted or returned as null by the paginated
-        list endpoint (`GET /api/governance/customers` with `limit`/`offset`/`search`),
-        which reports `virtual_key_count` instead; use the single-customer endpoint to
-        retrieve the keys themselves.
-      items:
-        $ref: '#/VirtualKey'
-    virtual_key_count:
-      type: integer
-      description: Number of virtual keys owned by this customer. Always populated.
-    config_hash:
-      type: string
-    created_at:
-      type: string
-      format: date-time
-    updated_at:
-      type: string
-      format: date-time
-
-CreateCustomerRequest:
-  type: object
-  description: Create customer request
-  required:
-    - name
-  properties:
-    name:
-      type: string
-    budgets:
-      type: array
-      description: Budgets to create for this customer; reset durations must be unique. Cannot be combined with the deprecated `budget`.
-      items:
-        $ref: '#/CreateBudgetRequest'
-    budget:
-      $ref: '#/CreateBudgetRequest'
-      deprecated: true
-      description: Deprecated single budget; use `budgets`.
-    rate_limit:
-      $ref: '#/CreateRateLimitRequest'
-    calendar_aligned:
-      type: boolean
-      default: false
-      description: Snap all customer budget and rate-limit resets to calendar boundaries.
-
-UpdateCustomerRequest:
-  type: object
-  description: Update customer request
-  properties:
-    name:
-      type: string
-    budgets:
-      type: array
-      description: Replacement set of budgets for this customer; reset durations must be unique. Omit to leave unchanged, send [] to remove all. Cannot be combined with the deprecated `budget`.
-      items:
-        $ref: '#/CreateBudgetRequest'
-    budget:
-      $ref: '#/UpdateBudgetRequest'
-      deprecated: true
-      description: Deprecated single budget; use `budgets`.
-    rate_limit:
-      $ref: '#/UpdateRateLimitRequest'
-      description: Customer rate limit. Send every cap the customer keeps; a cap sent without its reset duration keeps its stored duration only when it already has one; a newly added cap needs its own. A rate limit with neither token_max_limit nor request_max_limit removes it, whatever exclude_cached_read_tokens says.
-    calendar_aligned:
-      type: boolean
-      description: Customer-wide calendar alignment for budget and rate-limit resets. Omit to leave unchanged.
-    reset_budget_usage:
-      type: boolean
-      description: >
-        When true, zeroes current usage on the budgets reconciled by this update. The reset window is
-        left alone: last_reset only ever advances, and never as a side effect of a configuration write,
-        so the current window keeps its existing start and end.
-
-ListCustomersResponse:
-  type: object
-  description: List customers response
-  properties:
-    customers:
-      type: array
-      items:
-        $ref: '#/Customer'
-    count:
-      type: integer
-      description: Number of customers in this response
-    total_count:
-      type: integer
-      description: Number of customers matching the query before `limit` and `offset`. Equals `count` on the unpaged path.
-    limit:
-      type: integer
-      description: Page size applied after clamping (default 25, maximum 100). On the unpaged path, the number of customers returned.
-    offset:
-      type: integer
-      description: Offset applied; 0 on the unpaged path.
-
 ListBudgetsResponse:
   type: object
   description: List budgets response
@@ -1557,245 +1318,6 @@ ListRateLimitsResponse:
         $ref: '#/RateLimit'
     count:
       type: integer
-
-CustomerResponse:
-  type: object
-  description: Customer operation response
-  properties:
-    message:
-      type: string
-    customer:
-      $ref: '#/Customer'
-
-# Business Units (Enterprise)
-
-BusinessUnit:
-  type: object
-  description: Business unit configuration with governance association
-  properties:
-    id:
-      type: string
-    name:
-      type: string
-    source_id:
-      type: string
-      description: External source identifier (e.g. from SCIM provisioning)
-    profile:
-      type: object
-      additionalProperties: true
-      nullable: true
-    config:
-      type: object
-      additionalProperties: true
-      nullable: true
-    claims:
-      type: object
-      additionalProperties: true
-      nullable: true
-    budget_id:
-      type: string
-    rate_limit_id:
-      type: string
-    budget:
-      $ref: '#/Budget'
-    rate_limit:
-      $ref: '#/RateLimit'
-    config_hash:
-      type: string
-    created_by_user_id:
-      type: string
-    disable_content_logging:
-      type: [boolean, 'null']
-      description: 'The business unit''s content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector''s own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.'
-    created_at:
-      type: string
-      format: date-time
-    updated_at:
-      type: string
-      format: date-time
-
-BusinessUnitListItem:
-  type: object
-  description: Business unit summary as returned in list responses
-  properties:
-    id:
-      type: string
-    name:
-      type: string
-    user_count:
-      type: integer
-      description: Number of users that belong to this business unit.
-    customer_count:
-      type: integer
-    disable_content_logging:
-      type: [boolean, 'null']
-      description: 'The business unit''s content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector''s own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.'
-    created_at:
-      type: string
-      format: date-time
-    updated_at:
-      type: string
-      format: date-time
-
-ListBusinessUnitsResponse:
-  type: object
-  description: Paginated list of business units
-  required:
-    - business_units
-    - count
-    - total_count
-    - limit
-    - offset
-  properties:
-    business_units:
-      type: array
-      items:
-        $ref: '#/BusinessUnitListItem'
-    count:
-      type: integer
-    total_count:
-      type: integer
-    limit:
-      type: integer
-    offset:
-      type: integer
-
-BusinessUnitDetailResponse:
-  type: object
-  description: Single business unit with governance and user count
-  properties:
-    id:
-      type: string
-    name:
-      type: string
-    user_count:
-      type: integer
-      description: Number of users that belong to this business unit.
-    budget:
-      $ref: '#/Budget'
-    rate_limit:
-      $ref: '#/RateLimit'
-    disable_content_logging:
-      type: [boolean, 'null']
-      description: 'The business unit''s content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector''s own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.'
-    created_at:
-      type: string
-      format: date-time
-    updated_at:
-      type: string
-      format: date-time
-
-CreateBusinessUnitRequest:
-  type: object
-  description: Create business unit request
-  required:
-    - name
-  properties:
-    name:
-      type: string
-    disable_content_logging:
-      type: [boolean, 'null']
-      description: 'Omit or set null to inherit. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector''s own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.'
-
-UpdateBusinessUnitRequest:
-  type: object
-  description: Update business unit request. Renaming is refused; send the current name or omit it.
-  properties:
-    name:
-      type: string
-      description: Must equal the current name when sent.
-    disable_content_logging:
-      type: [boolean, 'null']
-      description: 'Tri-state. Omit to leave the decision unchanged, null to clear it back to inherit, true or false to set it. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector''s own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.'
-
-BusinessUnitMutationResponse:
-  type: object
-  description: Response for business unit create/update operations
-  properties:
-    id:
-      type: string
-    name:
-      type: string
-
-AssignUserToBusinessUnitRequest:
-  type: object
-  description: Request to assign a user to a business unit
-  required:
-    - user_id
-  properties:
-    user_id:
-      type: string
-
-BusinessUnitUsersResponse:
-  type: object
-  description: Paginated list of users that belong to a business unit
-  required:
-    - users
-    - count
-    - total_count
-    - limit
-    - offset
-  properties:
-    users:
-      type: array
-      items:
-        type: object
-        properties:
-          id:
-            type: string
-          name:
-            type: string
-          email:
-            type: string
-          source:
-            type: string
-            description: >
-              Provenance of this user's membership edge. `manual` means an admin or `config.json`
-              assigned it and no claims sync will clear it; the synced values
-              (`scim_user_attribute`, `scim_group_attribute`, `attribute_mapping`, `scim`) mean an
-              identity provider owns it. Empty on legacy unstamped edges, which are treated as synced.
-    count:
-      type: integer
-    total_count:
-      type: integer
-    limit:
-      type: integer
-    offset:
-      type: integer
-
-CreateBusinessUnitGovernanceRequest:
-  type: object
-  description: |
-    Create business unit governance request. The business unit is identified by
-    the {id} path parameter. At least one of budget or rate_limit is required.
-  anyOf:
-    - required: [budget]
-    - required: [rate_limit]
-  properties:
-    budget:
-      $ref: '#/CreateBudgetRequest'
-    rate_limit:
-      $ref: '#/CreateRateLimitRequest'
-
-UpdateBusinessUnitGovernanceRequest:
-  type: object
-  description: |
-    Update business unit governance request. Passing an empty budget or rate_limit
-    object removes that governance component.
-  properties:
-    budget:
-      $ref: '#/UpdateBudgetRequest'
-    rate_limit:
-      $ref: '#/UpdateRateLimitRequest'
-
-BusinessUnitGovernanceResponse:
-  type: object
-  description: Business unit governance operation response
-  properties:
-    message:
-      type: string
-    business_unit:
-      $ref: '#/BusinessUnit'
 
 TableKey:
   type: object

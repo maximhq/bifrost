@@ -17,32 +17,6 @@ legacy-virtual-key-user:
     x-bifrost-successor: '/api/governance/virtual-keys/{vk_id}/users/{user_id}'
     x-bifrost-removal: following-major-release
 
-legacy-team-customers:
-  get:
-    $ref: './governanceextensions.yaml#/team-customers/get'
-    operationId: listTeamCustomersLegacy
-    x-bifrost-successor: '/api/governance/teams/{team_id}/customers'
-    x-bifrost-removal: following-major-release
-  post:
-    $ref: './governanceextensions.yaml#/team-customers/post'
-    operationId: attachTeamCustomerLegacy
-    x-bifrost-successor: '/api/governance/teams/{team_id}/customers'
-    x-bifrost-removal: following-major-release
-
-legacy-team-customer:
-  delete:
-    $ref: './governanceextensions.yaml#/team-customer/delete'
-    operationId: detachTeamCustomerLegacy
-    x-bifrost-successor: '/api/governance/teams/{team_id}/customers/{customer_id}'
-    x-bifrost-removal: following-major-release
-
-legacy-customer-teams:
-  get:
-    $ref: './governanceextensions.yaml#/customer-teams/get'
-    operationId: listCustomerTeamsLegacy
-    x-bifrost-successor: '/api/governance/customers/{customer_id}/teams'
-    x-bifrost-removal: following-major-release
-
 legacy-roles:
   get:
     $ref: './rbac.yaml#/roles/get'
@@ -199,18 +173,6 @@ legacy-users-role:
     x-bifrost-successor: '/api/governance/users/{user_id}/role'
     x-bifrost-removal: following-major-release
 
-legacy-users-teams:
-  get:
-    $ref: './users.yaml#/users-teams/get'
-    operationId: getUserTeamsLegacy
-    x-bifrost-successor: '/api/governance/users/{user_id}/teams'
-    x-bifrost-removal: following-major-release
-  put:
-    $ref: './users.yaml#/users-teams/put'
-    operationId: updateUserTeamsLegacy
-    x-bifrost-successor: '/api/governance/users/{user_id}/teams'
-    x-bifrost-removal: following-major-release
-
 legacy-users-email-virtual-keys:
   get:
     $ref: './users.yaml#/users-email-virtual-keys/get'
@@ -223,106 +185,6 @@ legacy-users-by-email:
     $ref: './users.yaml#/users-by-email/get'
     operationId: getUserByEmailLegacy
     x-bifrost-successor: '/api/governance/users/email/{email}'
-    x-bifrost-removal: following-major-release
-
-legacy-teams:
-  get:
-    $ref: './governance.yaml#/teams/get'
-    operationId: listTeamsLegacy
-    x-bifrost-successor: '/api/governance/teams'
-    x-bifrost-removal: following-major-release
-    description: |
-      Legacy alias that lists teams one page at a time. `page` is 1-based and `limit`
-      defaults to 20 with a maximum of 100. Use `/api/governance/teams` for new
-      integrations.
-    parameters:
-      - name: page
-        in: query
-        description: Legacy 1-based page number
-        schema:
-          type: integer
-          minimum: 1
-          default: 1
-      - name: limit
-        in: query
-        description: Number of teams per page (max 100)
-        schema:
-          type: integer
-          minimum: 1
-          maximum: 100
-          default: 20
-      - name: search
-        in: query
-        description: Search by team name
-        schema:
-          type: string
-      - name: include
-        in: query
-        description: Set to `business_unit` to include business-unit associations
-        schema:
-          type: string
-          enum: [business_unit]
-    responses:
-      '200':
-        description: Legacy paginated response
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [teams, total, page, limit]
-              properties:
-                teams:
-                  type: array
-                  items:
-                    $ref: '../../schemas/management/governance.yaml#/Team'
-                total:
-                  type: integer
-                page:
-                  type: integer
-                limit:
-                  type: integer
-      '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
-  post:
-    $ref: './governance.yaml#/teams/post'
-    operationId: createTeamLegacy
-    x-bifrost-successor: '/api/governance/teams'
-    x-bifrost-removal: following-major-release
-
-legacy-teams-by-id:
-  get:
-    $ref: './governance.yaml#/teams-by-id/get'
-    operationId: getTeamLegacy
-    x-bifrost-successor: '/api/governance/teams/{team_id}'
-    x-bifrost-removal: following-major-release
-  put:
-    $ref: './governance.yaml#/teams-by-id/put'
-    operationId: updateTeamLegacy
-    x-bifrost-successor: '/api/governance/teams/{team_id}'
-    x-bifrost-removal: following-major-release
-  delete:
-    $ref: './governance.yaml#/teams-by-id/delete'
-    operationId: deleteTeamLegacy
-    x-bifrost-successor: '/api/governance/teams/{team_id}'
-    x-bifrost-removal: following-major-release
-
-legacy-team-members:
-  get:
-    $ref: './users.yaml#/team-members/get'
-    operationId: getTeamMembersLegacy
-    x-bifrost-successor: '/api/governance/teams/{team_id}/members'
-    x-bifrost-removal: following-major-release
-  post:
-    $ref: './users.yaml#/team-members/post'
-    operationId: addTeamMemberLegacy
-    x-bifrost-successor: '/api/governance/teams/{team_id}/members'
-    x-bifrost-removal: following-major-release
-
-legacy-team-member-by-id:
-  delete:
-    $ref: './users.yaml#/team-member-by-id/delete'
-    operationId: removeTeamMemberLegacy
-    x-bifrost-successor: '/api/governance/teams/{team_id}/members/{user_id}'
     x-bifrost-removal: following-major-release
 
 legacy-access-profiles:

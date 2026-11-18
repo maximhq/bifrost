@@ -133,7 +133,7 @@ func TestInMemorySyncTeamUpdate(t *testing.T) {
 	initialBudget := 50.0
 	createTeamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name: teamName,
 			Budgets: []BudgetRequest{{
@@ -143,7 +143,7 @@ func TestInMemorySyncTeamUpdate(t *testing.T) {
 		},
 	})
 
-	if createTeamResp.StatusCode != 200 {
+	if createTeamResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d", createTeamResp.StatusCode)
 	}
 
@@ -152,18 +152,9 @@ func TestInMemorySyncTeamUpdate(t *testing.T) {
 
 	t.Logf("Created team %s with initial budget $%.2f", teamName, initialBudget)
 
-	// Verify in-memory store has the team
-	getDataResp := MakeRequest(t, APIRequest{
-		Method: "GET",
-		Path:   "/api/governance/teams?from_memory=true",
-	})
-
-	if getDataResp.StatusCode != 200 {
-		t.Fatalf("Failed to get governance data: status %d", getDataResp.StatusCode)
-	}
-
-	if FindListItem(t, getDataResp.Body, "teams", "id", teamID) == nil {
-		t.Fatalf("Team %s not found in in-memory store after creation", teamID)
+	// Verify the team's budget reached the in-memory store
+	if InMemoryBudget(t, FirstBudgetID(GetEntity(t, "team", teamID))) == nil {
+		t.Fatalf("Team %s budget not found in in-memory store after creation", teamID)
 	}
 
 	t.Logf("Team found in in-memory store after creation ✓")
@@ -172,7 +163,7 @@ func TestInMemorySyncTeamUpdate(t *testing.T) {
 	newTeamBudget := 100.0
 	updateResp := MakeRequest(t, APIRequest{
 		Method: "PUT",
-		Path:   "/api/governance/teams/" + teamID,
+		Path:   teamsPath + "/" + teamID,
 		Body: UpdateTeamRequest{
 			Budgets: &[]BudgetRequest{{
 				MaxLimit:      newTeamBudget,
@@ -190,21 +181,12 @@ func TestInMemorySyncTeamUpdate(t *testing.T) {
 	// Verify in-memory store is updated
 	time.Sleep(500 * time.Millisecond)
 
-	getTeamsResp2 := MakeRequest(t, APIRequest{
-		Method: "GET",
-		Path:   "/api/governance/teams?from_memory=true",
-	})
-
-	if getTeamsResp2.StatusCode != 200 {
-		t.Fatalf("Failed to get governance data after update: status %d", getTeamsResp2.StatusCode)
-	}
-
 	getBudgetsResp2 := MakeRequest(t, APIRequest{
 		Method: "GET",
 		Path:   "/api/governance/budgets?from_memory=true",
 	})
 
-	teamDataMap := FindListItem(t, getTeamsResp2.Body, "teams", "id", teamID)
+	teamDataMap := GetEntity(t, "team", teamID)
 	if teamDataMap == nil {
 		t.Fatalf("Team %s not found in in-memory store after update", teamID)
 	}
@@ -243,7 +225,7 @@ func TestInMemorySyncCustomerUpdate(t *testing.T) {
 	initialBudget := 100.0
 	createCustomerResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customerName,
 			Budgets: []BudgetRequest{{
@@ -253,7 +235,7 @@ func TestInMemorySyncCustomerUpdate(t *testing.T) {
 		},
 	})
 
-	if createCustomerResp.StatusCode != 200 {
+	if createCustomerResp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer: status %d", createCustomerResp.StatusCode)
 	}
 
@@ -262,18 +244,9 @@ func TestInMemorySyncCustomerUpdate(t *testing.T) {
 
 	t.Logf("Created customer %s with initial budget $%.2f", customerName, initialBudget)
 
-	// Verify in-memory store has the customer
-	getDataResp := MakeRequest(t, APIRequest{
-		Method: "GET",
-		Path:   "/api/governance/customers?from_memory=true",
-	})
-
-	if getDataResp.StatusCode != 200 {
-		t.Fatalf("Failed to get governance data: status %d", getDataResp.StatusCode)
-	}
-
-	if FindListItem(t, getDataResp.Body, "customers", "id", customerID) == nil {
-		t.Fatalf("Customer %s not found in in-memory store after creation", customerID)
+	// Verify the customer's budget reached the in-memory store
+	if InMemoryBudget(t, FirstBudgetID(GetEntity(t, "customer", customerID))) == nil {
+		t.Fatalf("Customer %s budget not found in in-memory store after creation", customerID)
 	}
 
 	t.Logf("Customer found in in-memory store after creation ✓")
@@ -282,7 +255,7 @@ func TestInMemorySyncCustomerUpdate(t *testing.T) {
 	newCustomerBudget := 250.0
 	updateResp := MakeRequest(t, APIRequest{
 		Method: "PUT",
-		Path:   "/api/governance/customers/" + customerID,
+		Path:   customersPath + "/" + customerID,
 		Body: UpdateCustomerRequest{
 			Budgets: []BudgetRequest{{
 				MaxLimit:      newCustomerBudget,
@@ -300,21 +273,12 @@ func TestInMemorySyncCustomerUpdate(t *testing.T) {
 	// Verify in-memory store is updated
 	time.Sleep(500 * time.Millisecond)
 
-	getCustomersResp2 := MakeRequest(t, APIRequest{
-		Method: "GET",
-		Path:   "/api/governance/customers?from_memory=true",
-	})
-
-	if getCustomersResp2.StatusCode != 200 {
-		t.Fatalf("Failed to get governance data after update: status %d", getCustomersResp2.StatusCode)
-	}
-
 	getBudgetsResp2 := MakeRequest(t, APIRequest{
 		Method: "GET",
 		Path:   "/api/governance/budgets?from_memory=true",
 	})
 
-	customerDataMap := FindListItem(t, getCustomersResp2.Body, "customers", "id", customerID)
+	customerDataMap := GetEntity(t, "customer", customerID)
 	if customerDataMap == nil {
 		t.Fatalf("Customer %s not found in in-memory store after update", customerID)
 	}
@@ -448,7 +412,7 @@ func TestDataEndpointConsistency(t *testing.T) {
 	teamName := "test-team-consistency-" + generateRandomID()
 	createTeamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name: teamName,
 			Budgets: []BudgetRequest{{
@@ -464,7 +428,7 @@ func TestDataEndpointConsistency(t *testing.T) {
 	customerName := "test-customer-consistency-" + generateRandomID()
 	createCustomerResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customerName,
 			Budgets: []BudgetRequest{{
@@ -487,19 +451,10 @@ func TestDataEndpointConsistency(t *testing.T) {
 			return false
 		}
 
-		getTeamsResp := MakeRequest(t, APIRequest{
-			Method: "GET",
-			Path:   "/api/governance/teams?from_memory=true",
-		})
-		if getTeamsResp.StatusCode != 200 {
-			return false
-		}
-
-		getCustomersResp := MakeRequest(t, APIRequest{
-			Method: "GET",
-			Path:   "/api/governance/customers?from_memory=true",
-		})
-		return getCustomersResp.StatusCode == 200
+		// Records have no in-memory list; their budgets reaching memory shows they synced.
+		teamBudget := FirstBudgetID(GetEntity(t, "team", teamID))
+		customerBudget := FirstBudgetID(GetEntity(t, "customer", customerID))
+		return InMemoryBudget(t, teamBudget) != nil && InMemoryBudget(t, customerBudget) != nil
 	}, 3*time.Second, "all resources available in in-memory store")
 
 	if !allResourcesReady {
@@ -518,7 +473,7 @@ func TestDataEndpointConsistency(t *testing.T) {
 
 	getTeamsResp := MakeRequest(t, APIRequest{
 		Method: "GET",
-		Path:   "/api/governance/teams?from_memory=true",
+		Path:   teamsPath,
 	})
 
 	if getTeamsResp.StatusCode != 200 {
@@ -527,7 +482,7 @@ func TestDataEndpointConsistency(t *testing.T) {
 
 	getCustomersResp := MakeRequest(t, APIRequest{
 		Method: "GET",
-		Path:   "/api/governance/customers?from_memory=true",
+		Path:   customersPath,
 	})
 
 	if getCustomersResp.StatusCode != 200 {
@@ -536,8 +491,8 @@ func TestDataEndpointConsistency(t *testing.T) {
 
 	// Verify all created resources are in the in-memory data
 	vkCount := len(ListItemsFromResponse(t, getVKResp.Body, "virtual_keys"))
-	teamCount := len(ListItemsFromResponse(t, getTeamsResp.Body, "teams"))
-	customerCount := len(ListItemsFromResponse(t, getCustomersResp.Body, "customers"))
+	teamCount := len(ListItemsFromResponse(t, getTeamsResp.Body, "entities"))
+	customerCount := len(ListItemsFromResponse(t, getCustomersResp.Body, "entities"))
 
 	if vkCount == 0 {
 		t.Fatalf("No virtual keys found in data endpoint")
