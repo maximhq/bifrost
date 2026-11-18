@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +41,7 @@ func nearAxis(i, j int) []float32 {
 type fakeSpace struct {
 	captured []complexity.CapturedRequest
 	live     []complexity.SuggestionPhrase
+	reversed bool // page the captured requests in the opposite order, as another walk of the store may
 }
 
 func (f *fakeSpace) Namespace() string                          { return "BifrostComplexityRequests_test" }
@@ -59,7 +62,12 @@ func (f *fakeSpace) Embed(_ context.Context, texts []string) ([][]float32, error
 }
 func (f *fakeSpace) EachCaptured(_ context.Context, from, to time.Time, fn func([]complexity.CapturedRequest) error) error {
 	var page []complexity.CapturedRequest
-	for _, r := range f.captured {
+	captured := f.captured
+	if f.reversed {
+		captured = slices.Clone(captured)
+		slices.Reverse(captured)
+	}
+	for _, r := range captured {
 		if !r.At.Before(from) && !r.At.After(to) {
 			page = append(page, r)
 			if len(page) == 5 {
@@ -831,4 +839,315 @@ func TestFitSuggestionsDropsBeforeDeduplicating(t *testing.T) {
 	require.Len(t, got, 2)
 	assert.Equal(t, suggest.CategoryCovered, got[1].Category)
 	assert.Zero(t, dropped)
+}
+
+// addRouted adds captured requests carrying the tier a decision-model
+// router's decision model logged for them.
+func (f *fakeSpace) addRouted(kind string, axisIndex, n int, at time.Time, tier string) {
+	for j := range n {
+		f.captured = append(f.captured, complexity.CapturedRequest{LogID: fmt.Sprintf("%s-%d", kind, j), Vector: nearAxis(axisIndex, j), At: at, Tier: tier})
+	}
+}
+
+// A decision-model router's run writes examples: each request counts under
+// the tier its decision model logged, so a cluster it already sends to the
+// tier the judge picks is covered without an example call, and one it sends
+// elsewhere gets examples for the judge's tier, recorded as misrouted with
+// the logged routing. The prompt hash names the example step's instructions.
+func TestRunWritesExamplesForADecisionRouter(t *testing.T) {
+	ctx := context.Background()
+	store := newStore(t)
+	now := time.Date(2026, 11, 4, 3, 0, 0, 0, time.UTC)
+	space := &fakeSpace{live: []complexity.SuggestionPhrase{{Tier: "SIMPLE", Text: "Answer a direct everyday question", Vector: axis(5)}}}
+	space.addRouted("refund", 0, 12, now.Add(-time.Hour), "COMPLEX")
+	space.addRouted("invoice", 1, 9, now.Add(-time.Hour), "SIMPLE")
+	llm := &kindLLM{phrases: map[string][]string{"refund": {"Check the status of a refund"}}}
+	s := settings("examples", now)
+	s.Mode, s.MaxPerTier = suggest.ModeExamples, 60
+
+	result, err := Run(ctx, space, store, texts, llm, s)
+	require.NoError(t, err)
+	assert.Zero(t, llm.calls["invoice"], "the router already sends the invoice requests where the judge puts them")
+	assert.EqualValues(t, 1, result.Run.ClustersCovered)
+	assert.EqualValues(t, 1, result.Run.Created)
+	assert.Equal(t, PromptHash(suggest.DefaultExampleInstructions(), s.TierPrompt), result.Run.PromptHash)
+	rows, err := store.ListComplexitySuggestions(ctx, logstore.ComplexitySuggestionFilter{})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, []string{"Check the status of a refund"}, rows[0].Phrases())
+	assert.Equal(t, "SIMPLE", rows[0].Tier)
+	assert.Equal(t, string(suggest.CategoryMisrouted), rows[0].Category)
+	assert.Equal(t, map[string]int64{"COMPLEX": 12}, rows[0].CurrentRouting())
+}
+
+// A decision-model router's tiers each hold so many examples: a run writes
+// none for a tier that is full, however much room the others have.
+func TestRunStaysWithinEachTiersExamples(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 4, 3, 0, 0, 0, time.UTC)
+	space := &fakeSpace{live: []complexity.SuggestionPhrase{{Tier: "SIMPLE", Text: "Answer a direct everyday question", Vector: axis(5)}}}
+	space.addRouted("refund", 0, 12, now.Add(-time.Hour), "COMPLEX")
+	s := settings("tier-full", now)
+	s.Mode, s.MaxPerTier, s.Workers = suggest.ModeExamples, 1, 1 // SIMPLE already holds its one
+
+	store := newStore(t)
+	result, err := Run(ctx, space, store, texts, &kindLLM{}, s)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, result.Run.ClustersAsked, "the other tiers have room, so the cluster is asked")
+	assert.EqualValues(t, 1, result.Run.ClustersOverLimit, "its SIMPLE examples do not fit")
+	assert.Zero(t, result.Run.Created)
+
+	s.MaxPerTier = 2
+	store = newStore(t)
+	result, err = Run(ctx, space, store, texts, &kindLLM{}, s)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, result.Run.Created)
+}
+
+// A suggestion too large for the room it would go to is dropped whole, so it
+// uses none of that room while the run is still asking: a lighter cluster
+// whose phrases fit is asked and written after it, in all and per tier.
+func TestRunAsksPastASuggestionTooLargeForTheRoom(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 4, 3, 0, 0, 0, time.UTC)
+	llm := func() *kindLLM {
+		return &kindLLM{phrases: map[string][]string{"refund": {"where is my refund", "refund status for my order"}}}
+	}
+	check := func(t *testing.T, space *fakeSpace, s Settings) {
+		t.Helper()
+		store := newStore(t)
+		l := llm()
+		result, err := Run(ctx, space, store, texts, l, s)
+		require.NoError(t, err)
+		assert.NotZero(t, l.calls["invoice"], "the refund suggestion did not fit, so the room is still there")
+		assert.EqualValues(t, 2, result.Run.ClustersAsked)
+		assert.EqualValues(t, 1, result.Run.ClustersOverLimit, "the refund suggestion is past the run's limits")
+		assert.EqualValues(t, 1, result.Run.Created)
+		rows, err := store.ListComplexitySuggestions(ctx, logstore.ComplexitySuggestionFilter{})
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, []string{"where is my invoice"}, rows[0].Phrases())
+	}
+
+	t.Run("phrase bank", func(t *testing.T) {
+		space := &fakeSpace{live: []complexity.SuggestionPhrase{{Tier: "COMPLEX", Text: "write a poem", Vector: axis(5)}}}
+		space.add("refund", 0, 12, now.Add(-time.Hour))
+		space.add("invoice", 1, 9, now.Add(-time.Hour))
+		s := settings("bank-oversized", now)
+		s.MaxPhrases, s.Workers = 2, 1 // one live phrase, room for one more
+		check(t, space, s)
+	})
+	t.Run("per tier", func(t *testing.T) {
+		// SIMPLE has room for one example; MEDIUM and COMPLEX are full.
+		space := &fakeSpace{live: []complexity.SuggestionPhrase{
+			{Tier: "SIMPLE", Text: "Answer a direct everyday question", Vector: axis(2)},
+			{Tier: "MEDIUM", Text: "Summarize a short document", Vector: axis(3)},
+			{Tier: "MEDIUM", Text: "Draft a polite reply", Vector: axis(4)},
+			{Tier: "COMPLEX", Text: "Design a distributed system", Vector: axis(5)},
+			{Tier: "COMPLEX", Text: "Prove a theorem", Vector: axis(6)},
+		}}
+		space.addRouted("refund", 0, 12, now.Add(-time.Hour), "COMPLEX")
+		space.addRouted("invoice", 1, 9, now.Add(-time.Hour), "COMPLEX")
+		s := settings("tier-oversized", now)
+		s.Mode, s.MaxPerTier, s.Workers = suggest.ModeExamples, 2, 1
+		check(t, space, s)
+	})
+}
+
+// An open suggestion a run keeps without asking again (its cluster is past
+// the run's cluster bound) still holds the room its phrases would take, in
+// all and per tier: the open suggestions together never ask for more than
+// the bank or tier has.
+func TestRunCountsTheOpenSuggestionsItKeepsAgainstTheRoom(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 4, 3, 0, 0, 0, time.UTC)
+	llm := func() *kindLLM {
+		return &kindLLM{phrases: map[string][]string{"refund": {"where is my refund", "refund status for my order"}}}
+	}
+	check := func(t *testing.T, live []complexity.SuggestionPhrase, routed string, first, second Settings) {
+		t.Helper()
+		store := newStore(t)
+		// The first run writes the refund suggestion's two phrases, which
+		// fill the room.
+		space := &fakeSpace{live: live}
+		space.addRouted("refund", 0, 12, now.Add(-2*time.Hour), routed)
+		result, err := Run(ctx, space, store, texts, llm(), first)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, result.Run.Created)
+
+		// The second run may ask only its heaviest cluster, the invoice one,
+		// and keeps the refund suggestion as it is, so it has no room for
+		// more: with none in any tier, it asks nothing.
+		space.addRouted("invoice", 1, 20, now.Add(-time.Hour), routed)
+		result, err = Run(ctx, space, store, texts, llm(), second)
+		require.NoError(t, err)
+		assert.LessOrEqual(t, result.Run.ClustersAsked, int64(1))
+		assert.Zero(t, result.Run.Created, "the kept suggestion holds the room")
+		rows, err := store.ListComplexitySuggestions(ctx, logstore.ComplexitySuggestionFilter{Statuses: []string{logstore.ComplexitySuggestionStatusOpen}})
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, []string{"where is my refund", "refund status for my order"}, rows[0].Phrases())
+	}
+
+	t.Run("phrase bank", func(t *testing.T) {
+		first := settings("bank-first", now)
+		first.MaxPhrases, first.Workers = 3, 1 // one live phrase, room for two
+		second := settings("bank-second", now)
+		second.MaxPhrases, second.Workers, second.MaxSuggestedClusters = 3, 1, 1
+		check(t, []complexity.SuggestionPhrase{{Tier: "COMPLEX", Text: "write a poem", Vector: axis(5)}}, "", first, second)
+	})
+	t.Run("per tier", func(t *testing.T) {
+		first := settings("tier-first", now)
+		first.Mode, first.MaxPerTier, first.Workers = suggest.ModeExamples, 3, 1 // SIMPLE holds one, room for two
+		second := settings("tier-second", now)
+		second.Mode, second.MaxPerTier, second.Workers, second.MaxSuggestedClusters = suggest.ModeExamples, 3, 1, 1
+		check(t, []complexity.SuggestionPhrase{{Tier: "SIMPLE", Text: "Answer a direct everyday question", Vector: axis(5)}}, "COMPLEX", first, second)
+	})
+}
+
+// An open suggestion a run asks about again but keeps as it is (its model
+// call failed) holds its room as well, so a lighter cluster answered beside
+// it does not fill that room. One whose fresh answer no longer fits, and
+// whose stored phrases do not fit either, is superseded rather than kept, so
+// the open suggestions never ask for more than the tier or bank has.
+func TestRunCountsEveryOpenSuggestionItKeepsAgainstTheRoom(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 4, 3, 0, 0, 0, time.UTC)
+	refund := []string{"where is my refund", "refund status for my order"}
+	type room struct {
+		name   string
+		live   []complexity.SuggestionPhrase
+		routed string
+		bound  func(*Settings)
+	}
+	rooms := []room{
+		{name: "phrase bank", live: []complexity.SuggestionPhrase{{Tier: "COMPLEX", Text: "write a poem", Vector: axis(5)}},
+			bound: func(s *Settings) { s.MaxPhrases = 3 }},
+		{name: "per tier", live: []complexity.SuggestionPhrase{{Tier: "SIMPLE", Text: "Answer a direct everyday question", Vector: axis(5)}}, routed: "COMPLEX",
+			bound: func(s *Settings) { s.Mode, s.MaxPerTier = suggest.ModeExamples, 3 }},
+	}
+	open := func(t *testing.T, store logstore.LogStore) []logstore.ComplexitySuggestion {
+		t.Helper()
+		rows, err := store.ListComplexitySuggestions(ctx, logstore.ComplexitySuggestionFilter{Statuses: []string{logstore.ComplexitySuggestionStatusOpen}})
+		require.NoError(t, err)
+		return rows
+	}
+	for _, r := range rooms {
+		// The first run writes the refund suggestion's two phrases, which
+		// fill the room beside the one live phrase.
+		setup := func(t *testing.T, id string) (*fakeSpace, logstore.LogStore) {
+			t.Helper()
+			store := newStore(t)
+			space := &fakeSpace{live: r.live}
+			space.addRouted("refund", 0, 12, now.Add(-2*time.Hour), r.routed)
+			first := settings(id+"-first", now)
+			first.Workers = 1
+			r.bound(&first)
+			result, err := Run(ctx, space, store, texts, &kindLLM{phrases: map[string][]string{"refund": refund}}, first)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, result.Run.Created)
+			space.addRouted("invoice", 1, 20, now.Add(-time.Hour), r.routed)
+			return space, store
+		}
+		t.Run(r.name+": the kept suggestion's call fails", func(t *testing.T) {
+			space, store := setup(t, "failed")
+			second := settings("failed-second", now)
+			second.Workers = 1
+			r.bound(&second)
+			llm := &kindLLM{phrases: map[string][]string{"refund": refund}, fail: map[string]bool{"refund": true}}
+			result, err := Run(ctx, space, store, texts, llm, second)
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, result.Run.ClustersFailed)
+			assert.Zero(t, result.Run.Created, "the refund suggestion kept as it is holds the room")
+			rows := open(t, store)
+			require.Len(t, rows, 1)
+			assert.Equal(t, refund, rows[0].Phrases())
+		})
+		t.Run(r.name+": the refreshed suggestion no longer fits", func(t *testing.T) {
+			space, store := setup(t, "unfit")
+			second := settings("unfit-second", now)
+			second.Workers = 1
+			r.bound(&second)
+			result, err := Run(ctx, space, store, texts, &kindLLM{phrases: map[string][]string{"refund": refund}}, second)
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, result.Run.Created, "the heavier invoice cluster takes the room first")
+			assert.EqualValues(t, 1, result.Run.Superseded, "the refund suggestion fits neither fresh nor as stored")
+			rows := open(t, store)
+			require.Len(t, rows, 1)
+			assert.Equal(t, []string{"where is my invoice"}, rows[0].Phrases())
+		})
+	}
+}
+
+// A room bounds phrases in all, per tier, or both; a run stops asking only
+// once no tier has room.
+func TestRoomBoundsPerTier(t *testing.T) {
+	live := []suggest.Phrase{{Tier: "SIMPLE"}, {Tier: "SIMPLE"}, {Tier: "COMPLEX"}}
+	room := Room{Total: -1, Tiers: tierRoom(live, 2)}
+	assert.Equal(t, map[string]int{"SIMPLE": 0, "MEDIUM": 2, "COMPLEX": 1}, room.Tiers)
+	assert.False(t, room.fits(nil, "SIMPLE", 1))
+	assert.True(t, room.fits(map[string]int{"MEDIUM": 1}, "MEDIUM", 1))
+	assert.False(t, room.fits(map[string]int{"MEDIUM": 1}, "MEDIUM", 2))
+	assert.False(t, room.fits(nil, "UNKNOWN", 1), "a tier with no entry has no room")
+	assert.False(t, room.full(map[string]int{"MEDIUM": 2}), "COMPLEX still has room")
+	assert.True(t, room.full(map[string]int{"MEDIUM": 2, "COMPLEX": 1}))
+
+	both := Room{Total: 2, Tiers: map[string]int{"SIMPLE": 5}}
+	assert.False(t, both.fits(map[string]int{"SIMPLE": 2}, "SIMPLE", 1), "the overall bound holds too")
+	assert.True(t, both.full(map[string]int{"SIMPLE": 2}))
+	assert.False(t, Room{Total: -1}.full(map[string]int{"SIMPLE": 100}), "no bound is never full")
+}
+
+// A run on a schedule finds the same request types each time, so its
+// suggestions must be refreshed, not superseded and written again, while the
+// traffic stays the same: the same requests with the same seed form the same
+// clusters, in whatever order the store pages them. That holds past the
+// cluster budget too, where the run keeps only some requests for its sample
+// and counts only some of the rest into the clusters: which ones it keeps
+// does not depend on the order it read them in.
+func TestRunRefreshesWhatItFoundBefore(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		perKind      int
+		maxClustered int
+	}{
+		{name: "every request clustered", perKind: 40, maxClustered: 1000},
+		// 400 requests, a sample of 30 and room to count 300 of the other 370.
+		{name: "sample and counting capped", perKind: 200, maxClustered: 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := newStore(t)
+			now := time.Date(2026, 11, 4, 3, 0, 0, 0, time.UTC)
+			space := &fakeSpace{live: []complexity.SuggestionPhrase{{Tier: "COMPLEX", Text: "write a poem", Vector: axis(5)}}}
+			// Requests of two kinds spread widely around their centres, so where
+			// k-means starts decides which of them group together.
+			rng := rand.New(rand.NewSource(3))
+			for i, kind := range []string{"refund", "invoice"} {
+				for j := range tc.perKind {
+					v := axis(i)
+					for d := 2; d < testDim; d++ {
+						v[d] = float32(rng.NormFloat64()) * 0.35
+					}
+					space.captured = append(space.captured, complexity.CapturedRequest{LogID: fmt.Sprintf("%s-%d", kind, j), Vector: unit(v), At: now.Add(-time.Hour)})
+				}
+			}
+			run := func(id string, at time.Time) Result {
+				s := settings(id, at)
+				s.MaxClustered = tc.maxClustered
+				r, err := Run(ctx, space, store, texts, &kindLLM{}, s)
+				require.NoError(t, err)
+				return r
+			}
+			first := run("first", now)
+			require.NotZero(t, first.Run.Created)
+
+			space.reversed = true
+			second := run("second", now.Add(time.Hour))
+			assert.Equal(t, first.Run.RequestsGrouped, second.Run.RequestsGrouped, "the same requests are grouped")
+			assert.Zero(t, second.Run.Superseded, "nothing it found before is superseded")
+			assert.Zero(t, second.Run.Created, "nor written again as new")
+			assert.Equal(t, first.Run.Created, second.Run.Refreshed)
+		})
+	}
 }

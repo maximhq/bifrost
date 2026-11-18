@@ -102,8 +102,8 @@ func (o ClusterOptions) withDefaults() ClusterOptions {
 type Member struct {
 	Request
 	Similarity  float32 // to the cluster centre
-	CurrentTier string  // tier of its nearest live phrase
-	CurrentSim  float32 // similarity to that phrase
+	CurrentTier string  // tier of its nearest live phrase, or the tier it was routed to (RoutedTier)
+	CurrentSim  float32 // similarity to that phrase; 1 for a routed tier
 }
 
 // Cluster is a group of requests the router's embedding space puts together.
@@ -146,7 +146,7 @@ func NewClusterer(opts ClusterOptions, live []Phrase, floor float32) *Clusterer 
 func (c *Clusterer) Add(reqs []Request) {
 	for start := 0; start < len(reqs); start += c.opts.BatchSize {
 		members := c.prepare(reqs[start:min(start+c.opts.BatchSize, len(reqs))])
-		c.pool = append(c.pool, c.join(members)...)
+		c.pool = append(c.pool, c.join(members, true)...)
 		if len(c.pool) >= c.opts.BatchSize {
 			c.clusterPool()
 		}
@@ -165,6 +165,12 @@ func (c *Clusterer) prepare(batch []Request) []Member {
 	}
 	parallelRange(len(members), func(lo, hi int) {
 		for i := lo; i < hi; i++ {
+			// A request the router logged a tier for went there; it is not
+			// routed again against the live set.
+			if tier := members[i].RoutedTier; tier != "" {
+				members[i].CurrentTier, members[i].CurrentSim = tier, 1
+				continue
+			}
 			if p, sim := nearest(members[i].Vector, c.live); p >= 0 {
 				members[i].CurrentTier, members[i].CurrentSim = c.live[p].Tier, sim
 			}
@@ -175,7 +181,10 @@ func (c *Clusterer) prepare(batch []Request) []Member {
 
 // join adds each member to the nearest kept cluster when it is at least
 // JoinSimilarity to its centre, and returns the members that joined none.
-func (c *Clusterer) join(members []Member) []Member {
+// With move, a cluster's centre follows the members it took; without, the
+// centres stay where they were and only the members closest to them are
+// kept, so the outcome does not depend on the order members arrive in.
+func (c *Clusterer) join(members []Member, move bool) []Member {
 	if len(c.groups) == 0 || len(members) == 0 {
 		return members
 	}
@@ -204,7 +213,11 @@ func (c *Clusterer) join(members []Member) []Member {
 		touched[g] = true
 	}
 	for g := range touched {
-		c.groups[g].refresh(c.opts.MaxMembers)
+		if move {
+			c.groups[g].refresh(c.opts.MaxMembers)
+		} else {
+			c.groups[g].keepClosest(c.opts.MaxMembers)
+		}
 	}
 	return rest
 }
@@ -281,12 +294,31 @@ func (cl *Cluster) refresh(maxMembers int) {
 	}
 }
 
+// keepClosest keeps the members closest to the centre as it stands, closest
+// first, without moving it; equally close members are kept in log ID order.
+func (cl *Cluster) keepClosest(maxMembers int) {
+	for i := range cl.Members {
+		cl.Members[i].Similarity = dot(cl.Members[i].Vector, cl.Centroid)
+	}
+	sort.Slice(cl.Members, func(i, j int) bool {
+		if cl.Members[i].Similarity != cl.Members[j].Similarity {
+			return cl.Members[i].Similarity > cl.Members[j].Similarity
+		}
+		return cl.Members[i].ID < cl.Members[j].ID
+	})
+	if len(cl.Members) > maxMembers {
+		cl.Members = slices.Clone(cl.Members[:maxMembers])
+	}
+}
+
 // Assign counts requests into the clusters already found without forming new
 // ones, for traffic beyond what a run can afford to cluster: each request
 // joins its nearest cluster when it is at least JoinSimilarity to the centre,
-// exactly as a request does between batches, and the rest are reported as
-// unmatched rather than pooled. The first call clusters what is still pooled
-// and merges; Add must not be called after it.
+// and the rest are reported as unmatched rather than pooled. Unlike between
+// batches of Add, the centres hold still while requests are counted and move
+// to take them in only when Clusters is called, so the same requests give the
+// same clusters in whatever order they are assigned. The first call clusters
+// what is still pooled and merges; Add must not be called after it.
 //
 // Assignment costs one dot product per cluster per request and keeps no
 // vector beyond a cluster's MaxMembers, so it is O(requests * clusters) time
@@ -299,7 +331,7 @@ func (c *Clusterer) Assign(reqs []Request) (unmatched int) {
 	}
 	for start := 0; start < len(reqs); start += c.opts.BatchSize {
 		members := c.prepare(reqs[start:min(start+c.opts.BatchSize, len(reqs))])
-		for _, m := range c.join(members) {
+		for _, m := range c.join(members, false) {
 			unmatched += m.Count
 		}
 	}
@@ -309,6 +341,12 @@ func (c *Clusterer) Assign(reqs []Request) (unmatched int) {
 // Clusters merges what was added and returns the clusters carrying at least
 // MinRequests requests and two distinct texts, heaviest first.
 func (c *Clusterer) Clusters() []*Cluster {
+	if c.sealed {
+		// Centres held still while requests were assigned; they take them in now.
+		for _, cl := range c.groups {
+			cl.refresh(c.opts.MaxMembers)
+		}
+	}
 	c.clusterPool()
 	c.groups = mergeClusters(c.groups, c.opts.MergeSimilarity, c.opts.MaxMembers)
 	c.groups = c.splitClusters(c.groups)

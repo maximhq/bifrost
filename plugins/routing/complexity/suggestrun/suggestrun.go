@@ -13,13 +13,15 @@
 package suggestrun
 
 import (
+	"container/heap"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math"
-	"math/rand"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -119,6 +121,14 @@ type Settings struct {
 	// run keeps only clusters holding at least this share of the requests it
 	// read. Zero takes DefaultMinClusterShare.
 	MinClusterShare float64
+	// Mode is what the run writes: phrases for a semantic router (the
+	// default), or tier examples for a decision-model router, whose requests
+	// carry the tier its decision model logged.
+	Mode suggest.Mode
+	// MaxPerTier is how many examples each tier may hold, for a
+	// decision-model router: a run suggests no more for a tier than it has
+	// room for (MaxPerTier less its live examples). Zero means no bound.
+	MaxPerTier int
 	// MaxPhrases is the phrase bank's capacity. A run suggests no more
 	// phrases than the bank has room for (MaxPhrases less the live phrases),
 	// keeping the heaviest clusters' phrases. Zero means no bound.
@@ -136,7 +146,10 @@ type Settings struct {
 	TierPrompt string
 	Model      string // the phrase model's provider/model, for the run record
 	Workers    int
-	Seed       int64
+	// Seed seeds sampling and clustering. A run on a schedule keeps it from
+	// run to run (the router's, say), so the same traffic forms the same
+	// clusters and its suggestions are refreshed rather than replaced.
+	Seed int64
 	// Cost reports what the model calls have cost so far, read when the run
 	// ends; nil records no cost.
 	Cost func() float64
@@ -202,7 +215,7 @@ func Run(ctx context.Context, space Space, store Store, texts Texts, llm suggest
 	}
 	run := logstore.ComplexitySuggestionRun{
 		ID: s.RunID, RouterID: s.RouterID, RouterVersion: s.RouterVersion, TriggeredBy: s.TriggeredBy, Status: logstore.ComplexitySuggestionRunRunning,
-		EmbeddingSignature: space.Namespace(), Model: s.Model, PromptHash: PromptHash(s.Instructions, s.TierPrompt),
+		EmbeddingSignature: space.Namespace(), Model: s.Model, PromptHash: PromptHash(stepInstructions(s), s.TierPrompt),
 		StartedAt: s.Now, WindowStart: s.Now.Add(-s.Window),
 	}
 	// Written on a context of its own, like the outcome below: a run whose
@@ -277,21 +290,28 @@ func run1(ctx context.Context, space Space, store Store, texts Texts, llm sugges
 		return result, fmt.Errorf("record suggestion run progress: %w", err)
 	}
 
-	// 1. A uniform sample of the window: the store pages in no useful order,
-	//    so reservoir sampling is what spreads the sample across the window
-	//    instead of taking whatever came first.
-	rng := rand.New(rand.NewSource(s.Seed))
-	sample := make([]suggest.Request, 0, min(s.MaxClustered, 4096))
+	// 1. A uniform sample of the window: the MaxClustered requests whose log
+	//    IDs rank lowest under the seed. The store pages in no useful order,
+	//    and a rank of the ID alone keeps the same requests however another
+	//    walk of the store orders them. The same walk finds the rank below
+	//    which the rest of the window is counted into the clusters (step 2).
+	sample := make(rankedRequests, 0, min(s.MaxClustered, 4096))
+	counted := make(rankHeap, 0, min(assignFactor*s.MaxClustered, 4096))
 	var seen int
 	if err := s.Traffic.EachRequest(ctx, from, to, func(page []complexity.CapturedRequest) error {
 		for _, r := range page {
 			seen++
-			req := suggest.Request{ID: r.LogID, Count: 1, Vector: unit(r.Vector)}
+			rank := requestRank(s.Seed, r.LogID)
 			if len(sample) < s.MaxClustered {
-				sample = append(sample, req)
-			} else if j := rng.Intn(seen); j < s.MaxClustered {
-				sample[j] = req
+				heap.Push(&sample, rankedRequest{rank: rank, req: suggest.Request{ID: r.LogID, Count: 1, Vector: unit(r.Vector), RoutedTier: r.Tier}})
+				continue
 			}
+			if top := sample[0]; rankedBefore(rank, r.LogID, top.rank, top.req.ID) {
+				sample[0] = rankedRequest{rank: rank, req: suggest.Request{ID: r.LogID, Count: 1, Vector: unit(r.Vector), RoutedTier: r.Tier}}
+				heap.Fix(&sample, 0)
+				rank = top.rank // the request it displaced ranks among the rest now
+			}
+			counted.keep(rank, assignFactor*s.MaxClustered)
 		}
 		return ctx.Err()
 	}); err != nil {
@@ -311,26 +331,39 @@ func run1(ctx context.Context, space Space, store Store, texts Texts, llm sugges
 	//    requests past the assignment bound are in no cluster, so they do not
 	//    raise it.
 	minCluster := ClusterFloor(s.MinClusterRequests, s.MinClusterShare, representedRequests(seen, s.MaxClustered))
+	// In log ID order, not the order the store paged them in, which another
+	// walk of the store need not repeat: k-means seeds and batches by
+	// position, so the same requests with the same seed then form the same
+	// clusters, and a scheduled run refreshes the suggestions it made before
+	// rather than superseding them for near-copies.
+	clustered := make([]suggest.Request, len(sample))
+	for i, r := range sample {
+		clustered[i] = r.req
+	}
+	slices.SortFunc(clustered, func(a, b suggest.Request) int { return strings.Compare(a.ID, b.ID) })
 	clusterer := suggest.NewClusterer(suggest.ClusterOptions{MinRequests: minCluster, Seed: max(s.Seed, 1)}, live, matchFloor)
-	clusterer.Add(sample)
+	clusterer.Add(clustered)
 	if seen > len(sample) {
 		inSample := make(map[string]struct{}, len(sample))
 		for _, r := range sample {
-			inSample[r.ID] = struct{}{}
+			inSample[r.req.ID] = struct{}{}
 		}
-		sample = nil
-		limit := assignFactor * s.MaxClustered
+		sample, clustered = nil, nil
+		// The rest of the window is counted up to the assignment bound: the
+		// requests ranking at or below the bound's rank, whatever page they
+		// come on. Every request is counted when the rest fits the bound.
+		cutoff, capped := counted.cutoff(assignFactor * s.MaxClustered)
 		if err := s.Traffic.EachRequest(ctx, from, to, func(page []complexity.CapturedRequest) error {
 			batch := make([]suggest.Request, 0, len(page))
 			for _, r := range page {
 				if _, ok := inSample[r.LogID]; ok {
 					continue
 				}
-				if result.Assigned+len(batch) >= limit {
+				if capped && requestRank(s.Seed, r.LogID) > cutoff {
 					result.Skipped++
 					continue
 				}
-				batch = append(batch, suggest.Request{ID: r.LogID, Count: 1, Vector: unit(r.Vector)})
+				batch = append(batch, suggest.Request{ID: r.LogID, Count: 1, Vector: unit(r.Vector), RoutedTier: r.Tier})
 			}
 			result.Unmatched += clusterer.Assign(batch)
 			result.Assigned += len(batch)
@@ -357,10 +390,13 @@ func run1(ctx context.Context, space Space, store Store, texts Texts, llm sugges
 	// can come back covered or incoherent with no phrase at all. How many
 	// phrases a cluster yields is known only once it is asked, so suggestEach
 	// stops once the phrases written fill the room.
-	room := -1
+	room := Room{Total: -1}
 	limit := s.MaxSuggestedClusters
 	if s.MaxPhrases > 0 {
-		room = max(0, s.MaxPhrases-len(live))
+		room.Total = max(0, s.MaxPhrases-len(live))
+	}
+	if s.MaxPerTier > 0 {
+		room.Tiers = tierRoom(live, s.MaxPerTier)
 	}
 	var ask []*suggest.Cluster
 	for _, cl := range clusters {
@@ -372,6 +408,11 @@ func run1(ctx context.Context, space Space, store Store, texts Texts, llm sugges
 			ask = append(ask, cl)
 		} else {
 			run.ClustersOverLimit++
+			// The open suggestion it matches is kept as it is (see
+			// reconcile), so its phrases still take their room.
+			if m, ok := plan.matched[cl]; ok && m.Status == logstore.ComplexitySuggestionStatusOpen {
+				room.hold(m.Tier, len(m.Phrases()))
+			}
 		}
 	}
 	run.ClustersAsked = int64(len(ask))
@@ -396,13 +437,32 @@ func run1(ctx context.Context, space Space, store Store, texts Texts, llm sugges
 		run.ClustersDone = int64(done)
 		_ = store.UpsertComplexitySuggestionRun(ctx, run)
 	}
-	opts := suggest.Options{MatchFloor: matchFloor, Instructions: s.Instructions, Tier: s.Tier, Texts: texts}
+	opts := suggest.Options{MatchFloor: matchFloor, Mode: s.Mode, Instructions: s.Instructions, Tier: s.Tier, Texts: texts}
 	suggestions, asked, failed, firstErr := suggestEach(ctx, suggest.NewSuggester(live, space, llm, opts), ask, s.Workers, room, progress)
 	run.ClustersOverLimit += int64(len(ask) - asked)
 	run.ClustersAsked, run.ClustersDone, run.ClustersFailed = int64(asked), int64(asked), int64(failed)
+	// An open suggestion whose cluster was not answered (its call failed, or
+	// the room filled before it was asked) or could not be read is kept as it
+	// is (see reconcile), so its phrases take their room before any new ones.
+	answered := map[*suggest.Cluster]suggest.Category{}
+	for _, sg := range suggestions {
+		answered[sg.Cluster] = sg.Category
+	}
+	previous := map[*suggest.Cluster]*logstore.ComplexitySuggestion{}
+	for _, cl := range ask {
+		m, ok := plan.matched[cl]
+		if !ok || m.Status != logstore.ComplexitySuggestionStatusOpen {
+			continue
+		}
+		if category, ok := answered[cl]; !ok || category == suggest.CategoryUnreadable {
+			room.hold(m.Tier, len(m.Phrases()))
+			continue
+		}
+		previous[cl] = m
+	}
 	// Clusters still being asked when the room filled can overflow it; the
 	// lighter ones are left out like the clusters never asked.
-	suggestions = FitSuggestions(suggestions, room, &run.ClustersOverLimit)
+	suggestions = fitSuggestions(suggestions, room, previous, plan.unfit, &run.ClustersOverLimit)
 	for _, sg := range suggestions {
 		switch sg.Category {
 		case suggest.CategoryCovered:
@@ -461,10 +521,12 @@ func run1(ctx context.Context, space Space, store Store, texts Texts, llm sugges
 
 // suggestEach asks about clusters in order, heaviest first, on workers
 // goroutines. A cluster whose model call fails is counted and skipped rather
-// than failing the others. With a room of zero or more it starts no cluster
-// once the distinct phrases written so far fill the room; asked is how many
-// it started. done, when set, is called once per cluster as it finishes.
-func suggestEach(ctx context.Context, suggester *suggest.Suggester, clusters []*suggest.Cluster, workers, room int, done func()) (kept []suggest.Suggestion, asked, failed int, first error) {
+// than failing the others. With a bounded room it starts no cluster once the
+// distinct phrases written so far fill it (every tier of it, when it is
+// bounded per tier: a cluster's tier is known only once it is asked); asked
+// is how many it started. done, when set, is called once per cluster as it
+// finishes.
+func suggestEach(ctx context.Context, suggester *suggest.Suggester, clusters []*suggest.Cluster, workers int, room Room, done func()) (kept []suggest.Suggestion, asked, failed int, first error) {
 	if workers <= 0 {
 		workers = 4
 	}
@@ -472,11 +534,15 @@ func suggestEach(ctx context.Context, suggester *suggest.Suggester, clusters []*
 	ok := make([]bool, len(clusters))
 	errs := make([]error, len(clusters))
 	var mu sync.Mutex
-	written := map[string]bool{}
+	written := map[string]string{} // phrase key -> its tier
 	full := func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return room >= 0 && len(written) >= room
+		used := map[string]int{}
+		for _, tier := range written {
+			used[tier]++
+		}
+		return room.full(used)
 	}
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, workers)
@@ -502,9 +568,25 @@ func suggestEach(ctx context.Context, suggester *suggest.Suggester, clusters []*
 			out[i], ok[i], errs[i] = sg, err == nil, err
 			if err == nil && sg.Category.Actionable() {
 				mu.Lock()
+				// Count a suggestion only when its new phrases fit whole:
+				// fitSuggestions drops one that does not, so it fills no room.
+				var fresh []string
+				mine := map[string]bool{}
 				for _, phrase := range sg.Phrases {
-					if key := normalizeText(phrase); key != "" {
-						written[key] = true
+					if key := normalizeText(phrase); key != "" && !mine[key] {
+						if _, taken := written[key]; !taken {
+							mine[key] = true
+							fresh = append(fresh, key)
+						}
+					}
+				}
+				used := map[string]int{}
+				for _, tier := range written {
+					used[tier]++
+				}
+				if room.fits(used, sg.Tier, len(fresh)) {
+					for _, key := range fresh {
+						written[key] = sg.Tier
 					}
 				}
 				mu.Unlock()
@@ -538,13 +620,14 @@ func decided(status string) bool {
 type matchPlan struct {
 	matched map[*suggest.Cluster]*logstore.ComplexitySuggestion
 	claimed map[string]bool // stored IDs a cluster matched
+	unfit   map[string]bool // matched open IDs that fit the room neither refreshed nor as stored
 }
 
 // matchClusters pairs clusters with stored suggestions of the same embedding
 // space, heaviest cluster first, each taking its most similar unclaimed
 // suggestion at or above matchSimilarity.
 func matchClusters(clusters []*suggest.Cluster, stored []logstore.ComplexitySuggestion, namespace string) matchPlan {
-	plan := matchPlan{matched: map[*suggest.Cluster]*logstore.ComplexitySuggestion{}, claimed: map[string]bool{}}
+	plan := matchPlan{matched: map[*suggest.Cluster]*logstore.ComplexitySuggestion{}, claimed: map[string]bool{}, unfit: map[string]bool{}}
 	type candidate struct {
 		row      *logstore.ComplexitySuggestion
 		centroid []float32
@@ -638,8 +721,8 @@ func reconcile(suggestions []suggest.Suggestion, plan matchPlan, stored []logsto
 		if row.Status != logstore.ComplexitySuggestionStatusOpen || proposed[row.ID] {
 			continue
 		}
-		if row.EmbeddingSignature == namespace && plan.claimed[row.ID] {
-			continue // matched, but not sent this run (past the cluster bound): kept as it is
+		if row.EmbeddingSignature == namespace && plan.claimed[row.ID] && !plan.unfit[row.ID] {
+			continue // matched, but not answered or not written this run: kept as it is
 		}
 		supersede(row)
 	}
@@ -768,6 +851,97 @@ func EstimateRun(requests int, s Settings) Estimate {
 // representedRequests is how many of seen requests a run can place in
 // clusters: the clustered sample and the requests counted into it after,
 // at most assignFactor times the sample.
+// requestRank orders a window's requests for sampling: a hash of the seed
+// and the log ID, so the requests a run keeps depend on which requests the
+// window holds and on the seed, never on the order the store pages them in.
+func requestRank(seed int64, logID string) uint64 {
+	h := fnv.New64a()
+	var b [8]byte
+	for i := range b {
+		b[i] = byte(uint64(seed) >> (8 * i))
+	}
+	_, _ = h.Write(b[:])
+	_, _ = h.Write([]byte(logID))
+	// FNV alone ranks IDs that share a prefix together (every "invoice-"
+	// before every "refund-"); the splitmix64 finalizer spreads them.
+	x := h.Sum64()
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return x
+}
+
+// rankedBefore orders requests by rank, then by log ID for equal ranks.
+func rankedBefore(rank uint64, id string, otherRank uint64, otherID string) bool {
+	if rank != otherRank {
+		return rank < otherRank
+	}
+	return id < otherID
+}
+
+type rankedRequest struct {
+	rank uint64
+	req  suggest.Request
+}
+
+// rankedRequests is a heap of the sample with its highest-ranked request on
+// top: the one a lower-ranked request replaces.
+type rankedRequests []rankedRequest
+
+func (h rankedRequests) Len() int { return len(h) }
+func (h rankedRequests) Less(i, j int) bool {
+	return rankedBefore(h[j].rank, h[j].req.ID, h[i].rank, h[i].req.ID)
+}
+func (h rankedRequests) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *rankedRequests) Push(x any)   { *h = append(*h, x.(rankedRequest)) }
+func (h *rankedRequests) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+// rankHeap holds the lowest ranks seen among the requests left out of the
+// sample, highest on top, up to the assignment bound.
+type rankHeap []uint64
+
+func (h rankHeap) Len() int           { return len(h) }
+func (h rankHeap) Less(i, j int) bool { return h[i] > h[j] }
+func (h rankHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *rankHeap) Push(x any)        { *h = append(*h, x.(uint64)) }
+func (h *rankHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+// keep records a rank, keeping the bound lowest.
+func (h *rankHeap) keep(rank uint64, bound int) {
+	if bound <= 0 {
+		return
+	}
+	if len(*h) < bound {
+		heap.Push(h, rank)
+		return
+	}
+	if rank < (*h)[0] {
+		(*h)[0] = rank
+		heap.Fix(h, 0)
+	}
+}
+
+// cutoff is the highest rank counted when more requests than the bound were
+// left out of the sample; capped is false when every one of them fits.
+func (h rankHeap) cutoff(bound int) (rank uint64, capped bool) {
+	if len(h) < bound || len(h) == 0 {
+		return 0, false
+	}
+	return h[0], true
+}
+
 func representedRequests(seen, maxClustered int) int {
 	return min(seen, (assignFactor+1)*max(0, maxClustered))
 }
@@ -803,9 +977,30 @@ func ClusterFloor(minRequests int, share float64, requests int) int {
 // phrases and are always kept, so reconciliation still sees them. A negative
 // room means no bound.
 func FitSuggestions(suggestions []suggest.Suggestion, room int, dropped *int64) []suggest.Suggestion {
+	return fitSuggestions(suggestions, Room{Total: room}, nil, nil, dropped)
+}
+
+// fitSuggestions is FitSuggestions against a room that may be bounded per
+// tier, where a suggestion fits when its tier has room for its new phrases.
+// previous holds the open suggestion each answered cluster matched: when the
+// fresh suggestion is left out, the stored one is kept as it is and takes its
+// room, or, when that does not fit either, its ID goes in unfit so the run
+// supersedes it.
+func fitSuggestions(suggestions []suggest.Suggestion, room Room, previous map[*suggest.Cluster]*logstore.ComplexitySuggestion, unfit map[string]bool, dropped *int64) []suggest.Suggestion {
 	seen := map[string]string{} // phrase key -> the tier of the suggestion that kept it
 	kept := suggestions[:0]
-	used := 0
+	used := map[string]int{} // new phrases kept, by tier
+	keepStored := func(sg suggest.Suggestion) {
+		p := previous[sg.Cluster]
+		if p == nil {
+			return
+		}
+		if n := len(p.Phrases()); room.fits(used, p.Tier, n) {
+			used[p.Tier] += n
+		} else {
+			unfit[p.ID] = true
+		}
+	}
 	for _, sg := range suggestions {
 		if !sg.Category.Actionable() || len(sg.Phrases) == 0 {
 			kept = append(kept, sg)
@@ -829,6 +1024,7 @@ func FitSuggestions(suggestions []suggest.Suggestion, room int, dropped *int64) 
 		}
 		if len(unique) == 0 {
 			if conflict {
+				keepStored(sg)
 				continue
 			}
 			sg.Phrases = []string{}
@@ -836,11 +1032,12 @@ func FitSuggestions(suggestions []suggest.Suggestion, room int, dropped *int64) 
 			kept = append(kept, sg)
 			continue
 		}
-		if room >= 0 && used+len(unique) > room {
+		if !room.fits(used, sg.Tier, len(unique)) {
 			*dropped++
+			keepStored(sg)
 			continue
 		}
-		used += len(unique)
+		used[sg.Tier] += len(unique)
 		for _, key := range keys {
 			seen[key] = sg.Tier
 		}
@@ -872,6 +1069,78 @@ func WithinRoom(suggestions []suggest.Suggestion, room int, dropped *int64) []su
 		kept = append(kept, sg)
 	}
 	return kept
+}
+
+// Room is how many new phrases a run may write: in all, for a semantic
+// router's phrase bank, and per tier, for a decision-model router's examples.
+// A negative Total is no overall bound, and nil Tiers no bound per tier; a
+// tier missing from Tiers has no room.
+type Room struct {
+	Total int
+	Tiers map[string]int
+}
+
+// hold takes n phrases of tier out of the room, none past what it has.
+func (r *Room) hold(tier string, n int) {
+	if r.Total >= 0 {
+		r.Total = max(0, r.Total-n)
+	}
+	if left, ok := r.Tiers[tier]; ok {
+		r.Tiers[tier] = max(0, left-n)
+	}
+}
+
+// fits reports whether n more phrases of tier fit beside those used.
+func (r Room) fits(used map[string]int, tier string, n int) bool {
+	total := 0
+	for _, u := range used {
+		total += u
+	}
+	if r.Total >= 0 && total+n > r.Total {
+		return false
+	}
+	return r.Tiers == nil || used[tier]+n <= r.Tiers[tier]
+}
+
+// full reports whether no phrase of any tier fits beside those used.
+func (r Room) full(used map[string]int) bool {
+	total := 0
+	for _, u := range used {
+		total += u
+	}
+	if r.Total >= 0 && total >= r.Total {
+		return true
+	}
+	if r.Tiers == nil {
+		return false
+	}
+	for tier, n := range r.Tiers {
+		if used[tier] < n {
+			return false
+		}
+	}
+	return true
+}
+
+// tierRoom is each tier's room for examples: perTier less the examples it has.
+func tierRoom(live []suggest.Phrase, perTier int) map[string]int {
+	room := map[string]int{complexity.TierSimple: perTier, complexity.TierMedium: perTier, complexity.TierComplex: perTier}
+	for _, p := range live {
+		if n, ok := room[p.Tier]; ok && n > 0 {
+			room[p.Tier] = n - 1
+		}
+	}
+	return room
+}
+
+// stepInstructions is what the run's phrase or example step is told, for its
+// prompt hash: an example run's blank instructions are the example step's
+// default, not the phrase step's that PromptHash falls back to.
+func stepInstructions(s Settings) string {
+	if s.Mode == suggest.ModeExamples {
+		return suggest.StepInstructions(s.Mode, s.Instructions)
+	}
+	return s.Instructions
 }
 
 // withoutRepeatedPhrases is FitSuggestions with no bound on the room.
