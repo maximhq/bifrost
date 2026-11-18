@@ -19,7 +19,7 @@ import (
 //   - budget_duration  -> budgets[0].reset_duration  ("mo" -> "M")
 //   - tpm_limit        -> rate_limit.token_max_limit   (reset "1m")
 //   - rpm_limit        -> rate_limit.request_max_limit (reset "1m")
-//   - organization_id  -> customer_id (via the resolved customerID)
+//   - organization_id  -> the team's primary customer link (via the resolved customerID)
 func LiteLLMTeamToBifrostTeam(team litellm.LiteLLMTeam, customerID *string, cfg MigrationRunConfig) (*BifrostCreateTeamRequest, error) {
 	name := strings.TrimSpace(team.TeamAlias)
 	if name == "" {

@@ -189,6 +189,35 @@ func buildEntity(entityType, id, name string, budget *configstoreTables.TableBud
 	return record
 }
 
+// ownBy makes record the owner of vk, as the owner pair names it.
+func ownBy(vk *configstoreTables.TableVirtualKey, record *configstoreTables.TableEntity) {
+	vk.OwnerType, vk.OwnerID = bifrost.Ptr(record.EntityType), bifrost.Ptr(record.ID)
+}
+
+// holdRateLimit gives record a rate limit it owns.
+func holdRateLimit(record *configstoreTables.TableEntity, rateLimit *configstoreTables.TableRateLimit) {
+	rateLimit.OwnerType, rateLimit.OwnerID = bifrost.Ptr(record.EntityType), bifrost.Ptr(record.ID)
+	record.RateLimit = rateLimit
+}
+
+// customerLink places team under customer as its primary customer.
+func customerLink(teamID, customerID string) configstoreTables.TableEntityLink {
+	return configstoreTables.TableEntityLink{
+		ChildType: schemas.EntityTypeTeam, ChildID: teamID,
+		ParentType: schemas.EntityTypeCustomer, ParentID: customerID,
+		IsPrimary: true, Source: configstoreTables.EntityLinkSourceManual,
+	}
+}
+
+// entities dereferences records for a GovernanceConfig.
+func entities(records ...*configstoreTables.TableEntity) []configstoreTables.TableEntity {
+	out := make([]configstoreTables.TableEntity, 0, len(records))
+	for _, r := range records {
+		out = append(out, *r)
+	}
+	return out
+}
+
 func buildProviderConfig(provider string, allowedModels []string) configstoreTables.TableVirtualKeyProviderConfig {
 	return configstoreTables.TableVirtualKeyProviderConfig{
 		Provider:      provider,

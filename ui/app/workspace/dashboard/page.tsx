@@ -24,6 +24,7 @@ import { ExportPopover } from "./components/exportPopover";
 import type { DimensionRankingsTabViewHandle } from "./components/tabViews/dimensionRankingsTabView";
 import type { MCPTabViewHandle } from "./components/tabViews/mcpTabView";
 import type { ModelRankingsTabViewHandle } from "./components/tabViews/modelRankingsTabView";
+import { EntityRankingsTabView } from "./components/tabViews/entityRankingsTabView";
 import { type OverviewTabViewHandle, OverviewTabView } from "./components/tabViews/overviewTabView";
 import type { ProviderUsageTabViewHandle } from "./components/tabViews/providerUsageTabView";
 import { type DashboardData, type DashboardTab, type ExportTab, DASHBOARD_EXPORT_TABS } from "./utils/exportUtils";
@@ -171,6 +172,8 @@ export default function DashboardPage() {
 			complexity_tiers: parseAsSafeArrayOf.withDefault([]),
 			complexity_mechanisms: parseAsSafeArrayOf.withDefault([]),
 			topic_ids: parseAsSafeArrayOf.withDefault([]),
+			entity: parseAsSafeArrayOf.withDefault([]),
+			entity_type: parseAsString.withDefault(""),
 		},
 		{
 			history: "push",
@@ -240,6 +243,7 @@ export default function DashboardPage() {
 			...(urlState.complexity_tiers.length > 0 && { complexity_tiers: urlState.complexity_tiers }),
 			...(urlState.complexity_mechanisms.length > 0 && { complexity_mechanisms: urlState.complexity_mechanisms }),
 			...(urlState.topic_ids.length > 0 && { topic_ids: urlState.topic_ids }),
+			...(urlState.entity.length > 0 && { entity: urlState.entity }),
 		}),
 		[
 			timezone,
@@ -275,6 +279,7 @@ export default function DashboardPage() {
 			urlState.complexity_tiers,
 			urlState.complexity_mechanisms,
 			urlState.topic_ids,
+			urlState.entity,
 		],
 	);
 
@@ -299,9 +304,11 @@ export default function DashboardPage() {
 			...(urlState.virtual_key_ids.length > 0 && {
 				virtual_key_ids: urlState.virtual_key_ids,
 			}),
+			...(urlState.entity.length > 0 && { entity: urlState.entity }),
 		}),
 		[
 			timezone,
+			urlState.entity,
 			urlState.period,
 			urlState.start_time,
 			urlState.end_time,
@@ -326,6 +333,7 @@ export default function DashboardPage() {
 	const userRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 	const virtualKeyRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 	const appRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
+	const entityRankingsRef = useRef<DimensionRankingsTabViewHandle>(null);
 
 	const allRefs = [
 		overviewRef,
@@ -339,6 +347,7 @@ export default function DashboardPage() {
 		userRankingsRef,
 		virtualKeyRankingsRef,
 		appRankingsRef,
+		entityRankingsRef,
 	];
 
 	const getDashboardData = useCallback((): DashboardData => {
@@ -363,6 +372,7 @@ export default function DashboardPage() {
 			userRankingsData: null,
 			virtualKeyRankingsData: null,
 			appRankingsData: null,
+			entityRankingsData: null,
 			mcpHistogramData: null,
 			mcpCostData: null,
 			mcpTopToolsData: null,
@@ -404,6 +414,7 @@ export default function DashboardPage() {
 			"user-rankings": userRankingsRef,
 			"virtual-key-rankings": virtualKeyRankingsRef,
 			"app-rankings": appRankingsRef,
+			"entity-rankings": entityRankingsRef,
 		};
 
 		const selected: Partial<Record<DashboardTab, RefObject<{ loadData: () => Promise<void> } | null>>> =
@@ -507,6 +518,7 @@ export default function DashboardPage() {
 				complexity_tiers: newFilters.complexity_tiers || [],
 				complexity_mechanisms: newFilters.complexity_mechanisms || [],
 				topic_ids: newFilters.topic_ids || [],
+				entity: newFilters.entity || [],
 			});
 		},
 		[setUrlState, urlState.start_time, urlState.end_time],
@@ -742,6 +754,9 @@ export default function DashboardPage() {
 										onFocus={() => void loadDimensionRankingsTabView()}
 									>
 										{t("dashboard.tabs.appRankings")}
+									</TabsTrigger>
+									<TabsTrigger value="entity-rankings" data-testid="dashboard-tab-entity-rankings">
+										{t("dashboard.tabs.entityRankings")}
 									</TabsTrigger>
 								</TabsList>
 							</div>
@@ -1041,6 +1056,19 @@ export default function DashboardPage() {
 										pdfMode={isExportingTab("app-rankings")}
 									/>
 								</Suspense>
+							</div>
+						</TabsContent>
+						{/* Rankings for the records of any entity type */}
+						<TabsContent value="entity-rankings" {...(isExportingTab("entity-rankings") && { forceMount: true })}>
+							<div id="dashboard-section-entity-rankings">
+								<EntityRankingsTabView
+									ref={entityRankingsRef}
+									filters={filters}
+									active={activeTab === "entity-rankings" || isExportingTab("entity-rankings")}
+									entityType={urlState.entity_type}
+									onEntityTypeChange={(entityType) => setUrlState({ entity_type: entityType })}
+									pdfMode={isExportingTab("entity-rankings")}
+								/>
 							</div>
 						</TabsContent>
 					</Tabs>

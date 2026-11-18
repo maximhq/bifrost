@@ -1,0 +1,187 @@
+# Identity provider attribute mapping rules (Enterprise), kept apart from the provider config.
+# Mounted from openapi.yaml.
+
+attribute-mappings:
+  get:
+    operationId: getAttributeMappings
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `UserProvisioning:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get attribute mappings
+    description: |
+      Returns the provider's attribute mapping rules and their revision. Team, business unit and
+      custom-type rules are all entity rules under `entity`. The revision is also sent as the
+      ETag header; send it back as If-Match when saving.
+    tags:
+      - Users
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: Identity provider name
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/AttributeMappingsResponse"
+      "404":
+        description: Provider not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+  put:
+    operationId: replaceAttributeMappings
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `UserProvisioning:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Replace attribute mappings
+    description: |
+      Replaces the provider's attribute mapping rules. If-Match must carry the revision read
+      with GET: a missing one answers 428 and a stale one 412, so a concurrent edit is not
+      overwritten. Rules naming a role, access profile, project or record that does not exist
+      are refused.
+    tags:
+      - Users
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: Identity provider name
+        schema:
+          type: string
+      - name: If-Match
+        in: header
+        required: true
+        description: The revision returned by GET
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../../schemas/management/entities.yaml#/AttributeMappingsRequest"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Attribute mappings saved
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/AttributeMappingsSaveResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        description: Provider not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "412":
+        description: The mappings changed since they were read
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "428":
+        description: If-Match is missing
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+attribute-mappings-validate:
+  post:
+    operationId: validateAttributeMappings
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `UserProvisioning:Update` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Validate attribute mappings
+    description: |
+      Runs every save check on a mapping document without saving it.
+    tags:
+      - Users
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: Identity provider name
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../../schemas/management/entities.yaml#/AttributeMappingsRequest"
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Validation result
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/AttributeMappingsValidation"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        description: Provider not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"

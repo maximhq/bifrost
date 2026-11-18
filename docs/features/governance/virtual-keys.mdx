@@ -84,7 +84,7 @@ curl -X POST http://localhost:8080/api/governance/virtual-keys \
         "key_ids": ["*"]
       }
     ],
-    "team_id": "team-eng-001",
+    "owner": {"type": "team", "id": "team-eng-001"},
     "budgets": [
       {
         "max_limit": 100.00,
@@ -122,7 +122,7 @@ curl -X POST http://localhost:8080/api/governance/virtual-keys \
         "key_ids": ["*"]
       }
     ],
-    "customer_id": "customer-acme-corp",
+    "owner": {"type": "customer", "id": "customer-acme-corp"},
     "budgets": [
       {
         "max_limit": 500.00,
@@ -134,7 +134,8 @@ curl -X POST http://localhost:8080/api/governance/virtual-keys \
 ```
 
 > **Note**: 
-> - `team_id` and `customer_id` are mutually exclusive - a VK can only belong to one team OR one customer, not both.
+> - `owner` names the one record that owns the key, as `{"type": "<entity type>", "id": "<record id>"}`. Any entity type works: `team`, `customer`, `business_unit` or a custom type. On update, omit `owner` to leave it, send a new one to move the key, or send `null` to remove it. Keys are assigned to users through the user routes, not `owner`. The old `team_id`, `customer_id` and `business_unit_id` request fields are no longer read by the API; see [Entity types](/features/governance/entity-types) and the [migration guide](/migration-guides/entity-types).
+> - List keys by owner with `?owner_type=team&owner_id=team-eng-001` (the `team_id`, `customer_id` and `business_unit_id` query parameters still work as shorthands). Responses carry `owner: {type, id, name}` plus `owner_type` and `owner_id`.
 > - `key_ids` belongs inside each `provider_configs` entry and restricts that provider to the listed API key IDs. Use `["*"]` to allow all keys for that provider. An empty array `[]` or an omitted field denies all keys.
 > - `budgets` is always an array, both at the Virtual Key level and inside a provider config. The old singular `budget` and `budget_id` request fields are ignored. See the [v1.5.0 migration guide](/migration-guides/v1.5.0#breaking-change-6-virtual-key-budget-changed-to-multi-budget-budgets) for the before-and-after shapes.
 
@@ -199,7 +200,8 @@ curl -X DELETE http://localhost:8080/api/governance/virtual-keys/{vk_id}
             "key_ids": ["*"]
           }
         ],
-        "team_id": "team-eng-001",
+        "owner_type": "team",
+        "owner_id": "team-eng-001",
         "rate_limit_id": "rate-limit-eng-vk"
       },
       {
@@ -222,7 +224,8 @@ curl -X DELETE http://localhost:8080/api/governance/virtual-keys/{vk_id}
             "key_ids": ["*"]
           }
         ],
-        "customer_id": "customer-acme-corp"
+        "owner_type": "customer",
+        "owner_id": "customer-acme-corp"
       }
     ],
     "budgets": [
@@ -378,7 +381,7 @@ curl -X POST http://localhost:8080/api/governance/virtual-keys \
   -d '{
     "name": "All Providers Key",
     "allow_all_providers": true,
-    "team_id": "team-eng-001",
+    "owner": {"type": "team", "id": "team-eng-001"},
     "is_active": true
   }'
 ```
@@ -592,13 +595,15 @@ Fill the form and click on **Create Team** button
 </Tab>
 <Tab title="API">
 
+Teams are records of the built-in `team` entity type, managed through the generic [entity API](/features/governance/entity-types).
+
 **Create Team:**
 ```bash
-curl -X POST http://localhost:8080/api/governance/teams \
+curl -X POST http://localhost:8080/api/governance/entities/team \
   -H "Content-Type: application/json" \
   -d '{
+    "id": "team-eng-001",
     "name": "Engineering Team",
-    "customer_id": "customer-acme-corp",
     "budgets": [
       {
         "max_limit": 500.00,
@@ -608,9 +613,16 @@ curl -X POST http://localhost:8080/api/governance/teams \
   }'
 ```
 
+**Put the team under a customer** (its primary parent):
+```bash
+curl -X PUT http://localhost:8080/api/governance/entities/team/team-eng-001/links \
+  -H "Content-Type: application/json" \
+  -d '{"parent_type": "customer", "parent_id": "customer-acme-corp", "is_primary": true}'
+```
+
 **Update Team:**
 ```bash
-curl -X PUT http://localhost:8080/api/governance/teams/{team_id} \
+curl -X PUT http://localhost:8080/api/governance/entities/team/{team_id} \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Updated Engineering Team",
@@ -626,15 +638,18 @@ curl -X PUT http://localhost:8080/api/governance/teams/{team_id} \
 **Get Teams:**
 ```bash
 # List all teams
-curl http://localhost:8080/api/governance/teams
+curl http://localhost:8080/api/governance/entities/team
+
+# Teams under one customer
+curl "http://localhost:8080/api/governance/entities/team?parent_type=customer&parent_id=customer-acme-corp"
 
 # Get specific team
-curl http://localhost:8080/api/governance/teams/{team_id}
+curl http://localhost:8080/api/governance/entities/team/{team_id}
 ```
 
 **Delete Team:**
 ```bash
-curl -X DELETE http://localhost:8080/api/governance/teams/{team_id}
+curl -X DELETE http://localhost:8080/api/governance/entities/team/{team_id}
 ```
 
 </Tab>
@@ -662,7 +677,8 @@ curl -X DELETE http://localhost:8080/api/governance/teams/{team_id}
         "reset_duration": "1M",
         "current_usage": 0.0,
         "last_reset": "2025-01-01T00:00:00Z",
-        "team_id": "team-eng-001"
+        "owner_type": "team",
+        "owner_id": "team-eng-001"
       },
       {
         "id": "budget-team-sales",
@@ -670,14 +686,15 @@ curl -X DELETE http://localhost:8080/api/governance/teams/{team_id}
         "reset_duration": "1M", 
         "current_usage": 0.0,
         "last_reset": "2025-01-01T00:00:00Z",
-        "team_id": "team-sales-001"
+        "owner_type": "team",
+        "owner_id": "team-sales-001"
       }
     ]
   }
 }
 ```
 
-Team budgets are owned from the budget side: set `team_id` on each entry in `governance.budgets`. Do not add `budget_id` to a team. A team can own multiple budgets as long as their reset durations are unique.
+Team budgets are owned from the budget side: set `owner_type: "team"` and `owner_id` on each entry in `governance.budgets` (the older `team_id` field is still read), or list them inline under the team's `budgets`. Do not add `budget_id` to a team. A team can own multiple budgets as long as their reset durations are unique.
 
 </Tab>
 </Tabs>
@@ -718,44 +735,52 @@ Fill the form and click on **Create Customer** button
 </Tab>
 <Tab title="API">
 
+Customers are records of the built-in `customer` entity type, which contains teams.
+
 **Create Customer:**
 ```bash
-curl -X POST http://localhost:8080/api/governance/customers \
+curl -X POST http://localhost:8080/api/governance/entities/customer \
   -H "Content-Type: application/json" \
   -d '{
+    "id": "customer-acme-corp",
     "name": "Acme Corporation",
-    "budget": {
-      "max_limit": 2000.00,
-      "reset_duration": "1M"
-    }
+    "budgets": [
+      {
+        "max_limit": 2000.00,
+        "reset_duration": "1M"
+      }
+    ]
   }'
 ```
 
 **Update Customer:**
 ```bash
-curl -X PUT http://localhost:8080/api/governance/customers/{customer_id} \
+curl -X PUT http://localhost:8080/api/governance/entities/customer/{customer_id} \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Acme Corp (Updated)",
-    "budget": {
-      "max_limit": 2500.00,
-      "reset_duration": "1M"
-    }
+    "budgets": [
+      {
+        "max_limit": 2500.00,
+        "reset_duration": "1M"
+      }
+    ]
   }'
 ```
 
 **Get Customers:**
 ```bash
 # List all customers
-curl http://localhost:8080/api/governance/customers
+curl http://localhost:8080/api/governance/entities/customer
 
-# Get specific customer
-curl http://localhost:8080/api/governance/customers/{customer_id}
+# Get specific customer, with the teams linked into it
+curl http://localhost:8080/api/governance/entities/customer/{customer_id}
+curl http://localhost:8080/api/governance/entities/customer/{customer_id}/links
 ```
 
 **Delete Customer:**
 ```bash
-curl -X DELETE http://localhost:8080/api/governance/customers/{customer_id}
+curl -X DELETE http://localhost:8080/api/governance/entities/customer/{customer_id}
 ```
 
 </Tab>

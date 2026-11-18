@@ -4,6 +4,10 @@ description: "Model your organization in Bifrost Enterprise: how customers, busi
 icon: "sitemap"
 ---
 
+<Info>
+  Teams, business units and customers are the built-in [entity types](/features/governance/entity-types). Everything on this page also applies to types you define yourself, and the API addresses all of them through `/api/governance/entities/{entity_type}`. Upgrading from a release with per-kind routes? See the [entity types migration guide](/migration-guides/entity-types).
+</Info>
+
 ## Overview
 
 Bifrost Enterprise lets you mirror your organization with three kinds of group, on top of individual users:
@@ -163,7 +167,7 @@ Customers, teams, and business units can be declared under `governance`, each op
 
 - A team's `customer_id` links it to one customer. Link additional customers, and link business units to customers, from the dashboard.
 - Memberships are not declared in `config.json`. They come from the dashboard, the API, or your identity provider.
-- Virtual keys name their owner with `team_id`, `business_unit_id`, or `customer_id` (only one).
+- Virtual keys name their owner with `owner_type` and `owner_id` (for example `"owner_type": "team"`). The older `team_id`, `business_unit_id`, and `customer_id` fields are still read; set only one.
 
 See [config.json governance](/deployment-guides/config-json/governance) and [Helm governance](/deployment-guides/helm/governance) for the full field list.
 

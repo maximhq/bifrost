@@ -3933,3 +3933,20 @@ func TestSetRateLimitUsageInMemoryInstallsUsageAndBaseline(t *testing.T) {
 		})
 	}
 }
+
+// TestEntityName verifies the display-name accessor log stamping falls back to: known records
+// return their name, unknown or empty ids return "".
+func TestEntityName(t *testing.T) {
+	h := newLiveHarness(t, &configstore.GovernanceConfig{
+		Teams:     []configstore.TeamConfig{{ID: "team-1", Name: "Platform"}},
+		Customers: []configstore.CustomerConfig{{ID: "cust-1", Name: "ACME"}},
+	}, nil)
+	store := h.mustGovernanceStore(NewMockLogger(), nil)
+
+	assert.Equal(t, "Platform", store.EntityName(teamRef("team-1")))
+	assert.Equal(t, "ACME", store.EntityName(customerRef("cust-1")))
+
+	assert.Empty(t, store.EntityName(teamRef("unknown")))
+	assert.Empty(t, store.EntityName(customerRef("team-1")), "ids are only unique within a type")
+	assert.Empty(t, store.EntityName(teamRef("")))
+}

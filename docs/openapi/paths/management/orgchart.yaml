@@ -1,0 +1,311 @@
+# Org chart (Enterprise): records and users as a tree with usage and budgets.
+# Mounted from openapi.yaml.
+
+org-chart-summary:
+  get:
+    operationId: getOrgChartSummary
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `OrgUnits:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get org chart summary
+    description: |
+      Totals for the whole organization: root records, record counts per entity type, users,
+      usage in the activity range, allocated and used budget, and how many nodes are near or
+      over their limit or have no budget.
+    tags:
+      - Governance
+    parameters:
+      - name: period
+        in: query
+        description: >-
+          Activity range: 1h, 6h, 24h, 7d, 30d, today, this_week or this_month. Wins over start_time
+          and end_time. Default is the last 30 days.
+        schema:
+          type: string
+          enum: [1h, 6h, 24h, 7d, 30d, today, this_week, this_month]
+      - name: timezone
+        in: query
+        description: IANA timezone for the calendar periods
+        schema:
+          type: string
+      - name: start_time
+        in: query
+        description: Start of the activity range (RFC 3339)
+        schema:
+          type: string
+          format: date-time
+      - name: end_time
+        in: query
+        description: End of the activity range (RFC 3339)
+        schema:
+          type: string
+          format: date-time
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/OrgChartSummary"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+org-chart-children:
+  get:
+    operationId: listOrgChartChildren
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `OrgUnits:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: List org chart children
+    description: |
+      One page of the children of a node, ranked by the sort order, with usage, budget and the
+      sum of the children not on the page (`rest`). Without parent_type the roots are returned:
+      records of types nothing contains. Children of a record that takes users are its users.
+      Nodes of types the caller may not view are left out.
+    tags:
+      - Governance
+    parameters:
+      - name: parent_type
+        in: query
+        description: Entity type slug of the parent. Omit for the roots.
+        schema:
+          type: string
+      - name: parent_id
+        in: query
+        description: Parent record ID; required with parent_type
+        schema:
+          type: string
+      - name: search
+        in: query
+        description: Case-insensitive match against child names
+        schema:
+          type: string
+      - name: sort
+        in: query
+        schema:
+          type: string
+          enum: [spend, tokens, requests, name, budget]
+          default: spend
+      - name: filter
+        in: query
+        description: Only children over 80% of their budget, or only those with no budget
+        schema:
+          type: string
+          enum: [over_80, no_budget]
+      - name: mode
+        in: query
+        description: "`previous` adds each node's previous budget cycles under `cycles`"
+        schema:
+          type: string
+          enum: [current, previous]
+          default: current
+      - name: cycles
+        in: query
+        description: Number of previous cycles in previous mode
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 12
+          default: 6
+      - name: include_ids
+        in: query
+        description: Comma-separated child IDs to include even when they rank off the page (at most 50); they come back with pinned set
+        schema:
+          type: string
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 5
+      - name: offset
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+      - name: period
+        in: query
+        description: >-
+          Activity range: 1h, 6h, 24h, 7d, 30d, today, this_week or this_month. Wins over start_time
+          and end_time. Default is the last 30 days.
+        schema:
+          type: string
+          enum: [1h, 6h, 24h, 7d, 30d, today, this_week, this_month]
+      - name: timezone
+        in: query
+        description: IANA timezone for the calendar periods
+        schema:
+          type: string
+      - name: start_time
+        in: query
+        description: Start of the activity range (RFC 3339)
+        schema:
+          type: string
+          format: date-time
+      - name: end_time
+        in: query
+        description: End of the activity range (RFC 3339)
+        schema:
+          type: string
+          format: date-time
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/OrgChartChildrenResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+org-chart-search:
+  get:
+    operationId: searchOrgChart
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `OrgUnits:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Search the org chart
+    description: |
+      Finds records and users by name or email, each with its path from the root.
+    tags:
+      - Governance
+    parameters:
+      - name: q
+        in: query
+        description: Search text
+        schema:
+          type: string
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 25
+          default: 5
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/OrgChartSearchResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
+org-chart-cycles:
+  get:
+    operationId: getOrgChartCycles
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `OrgUnits:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get a node's budget cycles
+    description: |
+      Returns a record's or user's budget and its previous budget cycles, oldest first, then the cycle in progress.
+    tags:
+      - Governance
+    parameters:
+      - name: kind
+        in: query
+        required: true
+        description: "`user` or an entity type slug"
+        schema:
+          type: string
+      - name: id
+        in: query
+        required: true
+        description: User or record ID
+        schema:
+          type: string
+      - name: count
+        in: query
+        description: Number of previous cycles
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 12
+          default: 6
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/entities.yaml#/OrgChartCyclesResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
+      "404":
+        description: Record or user not found
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/common.yaml#/ErrorResponse"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"

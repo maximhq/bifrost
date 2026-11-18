@@ -1,0 +1,194 @@
+---
+title: "Entity Types"
+description: "Model your organization with entity types and records: teams, customers, business units and your own types, how they link, who belongs to them, and how keys, budgets and logs attach to them."
+icon: "sitemap"
+---
+
+## Overview
+
+Bifrost models your organization as **records** of **entity types**. A team called *Platform* is a record of the `team` type; a customer called *Acme* is a record of the `customer` type. Every type works the same way: its records can own virtual keys, hold budgets and a rate limit, appear in log attribution, and (in Enterprise) hold an access profile, take members and show up on the org chart.
+
+| Type | Ships with | Holds | Notes |
+| --- | --- | --- | --- |
+| `team` | OSS and Enterprise | People | Built in. |
+| `customer` | OSS and Enterprise | Other records (teams; in Enterprise also business units) | Built in. |
+| `business_unit` | Enterprise | People | Built in, but registered only when a deployment uses business units: existing business units or their members, business unit mapping rules, or `governance.business_units` in config.json. |
+| Your own types | Enterprise | People or other records | For example `region`, `cost_center`, `department`. |
+
+Built-in types can be deleted like any other type. Declaring a team or customer in config.json registers its type again.
+
+---
+
+## Holds and Sits inside
+
+Each type **holds** one of two things:
+
+- **People** (`attachment: users`). Users are members of the record directly, added by hand, by attribute mapping rules, or by SCIM group push. Teams and business units hold people.
+- **Other records** (`attachment: entities`). The record contains records of its *member types*, and people are reached through them. A customer holds teams, so a customer's people are the people of its teams.
+
+A type **sits inside** the types that hold it. A team sits inside a customer. In the dashboard, a record's sheet shows this as the **People** tab (for types that hold people), the **Contains** tab (for types that hold records) and the **Part of** tab (the records it sits inside).
+
+A type can never end up inside itself: Bifrost refuses any change that would create a loop and names the loop it found.
+
+### Links
+
+Placing one record inside another is a **link** from the child to the parent. A record can sit inside several parents; one link per parent type can be marked **primary** (for example a team's main customer).
+
+```bash
+# Put team "platform" under customer "acme" as its primary customer
+curl -X PUT http://localhost:8080/api/governance/entities/team/platform/links \
+  -H "Content-Type: application/json" \
+  -d '{"parent_type": "customer", "parent_id": "acme", "is_primary": true}'
+
+# Remove the link
+curl -X DELETE http://localhost:8080/api/governance/entities/team/platform/links/customer/acme
+```
+
+---
+
+## Records
+
+Records of every type use one route family. Replace `{entity_type}` with the type's slug.
+
+| Action | Route |
+| --- | --- |
+| List types | `GET /api/governance/entity-types` |
+| List records (`search`, `limit`, `offset`, `parent_type` + `parent_id`) | `GET /api/governance/entities/{entity_type}` |
+| Create a record | `POST /api/governance/entities/{entity_type}` |
+| Get, update, delete a record | `GET`, `PUT`, `DELETE /api/governance/entities/{entity_type}/{entity_id}` |
+| Read links (parents and children) | `GET /api/governance/entities/{entity_type}/{entity_id}/links` |
+| Add or update a link | `PUT /api/governance/entities/{entity_type}/{entity_id}/links` |
+| Remove a link | `DELETE /api/governance/entities/{entity_type}/{entity_id}/links/{parent_type}/{parent_id}` |
+
+```bash
+curl -X POST http://localhost:8080/api/governance/entities/team \
+  -H "Content-Type: application/json" \
+  -d '{
+    "id": "platform",
+    "name": "Platform",
+    "calendar_aligned": true,
+    "budgets": [{"max_limit": 500, "reset_duration": "1M"}],
+    "rate_limit": {"request_max_limit": 1000, "request_reset_duration": "1m"}
+  }'
+```
+
+Deleting a record removes its links, memberships, budgets and rate limit. Virtual keys it owned are kept, without an owner.
+
+### Budgets and access profiles on records
+
+A record funds itself in one of two ways:
+
+- **Its own budgets and rate limit**, set with `budgets` and `rate_limit` on create or update. `budgets: []` removes them; a `rate_limit` with neither maximum removes it.
+- **An access profile** (Enterprise), attached with `/api/governance/entities/{entity_type}/{entity_id}/access-profile`. The profile sets providers, models, budgets, rate limits and MCP access as one shared pool for everything under the record. A record governed by a profile cannot also carry budgets of its own; **Migrate to access profile** (`POST .../access-profile/migrate`) moves existing limits onto a profile and carries current spend across. See [Access profiles](/enterprise/access-profiles).
+
+Spend rolls up: a request is charged to every record it is attributed to, including the records those sit inside.
+
+### Virtual key owners
+
+A virtual key belongs to at most one owner, named by type and id:
+
+```json
+{ "owner": { "type": "team", "id": "platform" } }
+```
+
+Any record type can own keys. Responses carry `owner: {type, id, name}` with `owner_type` and `owner_id`, and the key list filters with `?owner_type=team&owner_id=platform`. Keys are assigned to users through the user routes, not `owner`. See [Virtual keys](/features/governance/virtual-keys).
+
+---
+
+## Members (Enterprise)
+
+Types that hold people take members. Each membership records how it was made: `manual`, `attribute_mapping` (sign-in claims), `scim_group_attribute` (SCIM group push) or `scim_user_attribute` (SCIM user attributes).
+
+| Action | Route |
+| --- | --- |
+| List members | `GET /api/governance/entities/{entity_type}/{entity_id}/members` |
+| Add a member | `POST /api/governance/entities/{entity_type}/{entity_id}/members` with `{"user_id": "..."}` |
+| Remove a member | `DELETE /api/governance/entities/{entity_type}/{entity_id}/members/{user_id}` |
+| Why does a user belong here? | `GET /api/governance/entities/{entity_type}/{entity_id}/why/{user_id}` |
+| Every record a user belongs to | `GET /api/governance/users/{user_id}/entities` |
+| Replace a user's manual memberships | `PUT /api/governance/users/{user_id}/entities` |
+
+For a type that holds records, the members list returns the people of the records inside it, each with the records they are reached `through`.
+
+`PUT /api/governance/users/{user_id}/entities` replaces only manual memberships, across every type. Memberships your identity provider manages are kept.
+
+---
+
+## Defining your own types (Enterprise)
+
+Admins add types from the **Structure** tab of the org chart (**Add Entity**), or through the API:
+
+```bash
+curl -X POST http://localhost:8080/api/governance/entity-types \
+  -H "Content-Type: application/json" \
+  -d '{
+    "slug": "region",
+    "name": "Region",
+    "attachment": "entities",
+    "member_types": ["team"],
+    "parent_types": ["customer"]
+  }'
+```
+
+- `slug` is lowercase letters, digits and underscores, starting with a letter, up to 32 characters. A few slugs are reserved (`user`, `virtual_key`, `project`, `global`, and others).
+- `attachment` is `users` (holds people) or `entities` (holds records of `member_types`).
+- `parent_types` names existing types that should hold the new one.
+
+Changing what a type holds later can move people and budgets, so it previews first:
+
+| Change | Route |
+| --- | --- |
+| Rename, icon, display order | `PUT /api/governance/entity-types/{entity_type}` |
+| Switch between people and records | `PUT /api/governance/entity-types/{entity_type}/attachment` |
+| Hold another type | `POST /api/governance/entity-types/{entity_type}/relations` |
+| Stop holding a type | `DELETE /api/governance/entity-types/{entity_type}/relations/{member_type}` |
+| Delete a type | `DELETE /api/governance/entity-types/{entity_type}` |
+
+The attachment and relation routes answer with the impact (users who keep, lose or gain membership, links and memberships removed, budget changes, mapping rules affected) and change nothing until you send `dry_run=false`. Deleting a type deletes its records and the mapping rules that name it; it is refused while records of the type own virtual keys, or while another type holds only this one.
+
+---
+
+## Attribute mapping and SCIM groups (Enterprise)
+
+Identity provider rules can put people into records of **any type that holds people**. Rules live in `attributeEntityMappings`:
+
+```json
+{
+  "attributeEntityMappings": [
+    { "entityType": "team", "attribute": "groups", "value": "eng-platform", "target": "Platform" },
+    { "entityType": "region", "attribute": "office", "value": "${*}" }
+  ]
+}
+```
+
+- `value` matches the claim or SCIM attribute; `*` passes the value through, and `${*}` captures text that names the record, creating it when needed.
+- The older `attributeTeamMappings` and `attributeBusinessUnitMappings` keys are still read and converted to entity rules.
+- Rules can be read and saved on their own with `GET` / `PUT /api/scim/providers/{name}/attribute-mappings` (save with `If-Match: <revision>`), and checked with `POST .../attribute-mappings/validate`.
+
+A pushed SCIM group resolves through the group rules of every type that holds people, in display order; members of the group are applied to every record the group's rules name. See [User provisioning](/enterprise/user-provisioning).
+
+---
+
+## Logs and the org chart
+
+Every LLM, MCP, agent and relay log row carries `entity_ids`: every record the request is attributed to, as `<entity_type>:<id>`, including the records those sit inside.
+
+```json
+"entity_ids": ["team:platform", "customer:acme", "region:emea"]
+```
+
+Filter any log list, stats or histogram endpoint by record with the repeatable `entity` parameter. Repeats are ANDed:
+
+```bash
+curl "http://localhost:8080/api/logs?entity=team:platform&entity=region:emea"
+```
+
+The `team_ids`, `customer_ids` and `business_unit_ids` filters keep working for the built-in types.
+
+In Enterprise, the **org chart** (`/api/governance/org-chart/*`) draws records and users as a tree with usage and budgets. The roots are records of types nothing holds; opening a record shows what it holds. The **Structure** tab shows the types themselves and how they connect.
+
+---
+
+## Permissions (Enterprise)
+
+Records of each type answer to their own RBAC resource, `Entities:<entity_type>` (for example `Entities:team`), with `View`, `Create`, `Update` and `Delete`. Defining types requires `EntityTypes`; the org chart requires `OrgUnits`. Grants of the older `Teams`, `Customers` and `BusinessUnits` resources are translated to the matching `Entities:` resource.

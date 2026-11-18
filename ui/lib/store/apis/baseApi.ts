@@ -178,6 +178,8 @@ export const baseApi = createApi({
 		"VirtualKeys",
 		"Teams",
 		"Customers",
+		"EntityMembers",
+		"UserEntities",
 		"EntityTypes",
 		"Entities",
 		"EntityLinks",
