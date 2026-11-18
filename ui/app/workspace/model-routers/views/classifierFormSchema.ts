@@ -781,10 +781,14 @@ function tierCriteriaPayload(
 // UTC, which is what the gateway counts runs from. The cluster sizes are not edited here; whatever was saved for them (through
 // config.json or the API) is sent back unchanged, and nothing is filled in, so
 // the gateway's defaults apply.
+// keepEmbedding is false when the router is saved with a classifier other than
+// decision: the gateway refuses suggestions.embedding there, so the saved one
+// is dropped rather than blocking the save.
 export function toSuggestionsPayload(
 	values: SuggestionsFormValues,
 	saved?: AnalyzerConfig["suggestions"],
 	tierDefaults?: SuggestionTierDefaults,
+	keepEmbedding = true,
 ): NonNullable<AnalyzerConfig["suggestions"]> {
 	const startAt = fromLocalDateTime(values.start_at);
 	const provider = values.provider.trim();
@@ -812,6 +816,7 @@ export function toSuggestionsPayload(
 		},
 		...(saved?.max_clustered_requests !== undefined ? { max_clustered_requests: saved.max_clustered_requests } : {}),
 		...(saved?.min_cluster_requests !== undefined ? { min_cluster_requests: saved.min_cluster_requests } : {}),
+		...(keepEmbedding && saved?.embedding ? { embedding: saved.embedding } : {}),
 		...(provider && model ? { provider, model } : {}),
 		...(values.instructions.trim() ? { instructions: values.instructions } : {}),
 		tier: {
@@ -981,6 +986,7 @@ export function toAnalyzerPayload(
 						values.classifier === "semantic" ? values.suggestions : { ...values.suggestions, enabled: false },
 						saved?.suggestions,
 						tierDefaults,
+						values.classifier === "decision",
 					),
 				}
 			: {}),
