@@ -2667,3 +2667,35 @@ func BenchmarkBuildScopeChain(b *testing.B) {
 		})
 	}
 }
+
+// TestRoutingRuleMatchesEntityRecords: a rule can target a record of any type through the
+// entities list, alongside the per-type variables, and a request without records never matches.
+func TestRoutingRuleMatchesEntityRecords(t *testing.T) {
+	ctx := context.Background()
+	store, err := newTestRuleStore(t)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		expr     string
+		scope    GovernanceScope
+		expected bool
+	}{
+		{`"region:emea" in entities`, GovernanceScope{Entities: []string{"team:t1", "region:emea"}}, true},
+		{`"region:emea" in entities`, GovernanceScope{Entities: []string{"region:apac"}}, false},
+		{`"region:emea" in entities`, GovernanceScope{}, false},
+		{`entities.exists(e, e in ["region:emea", "region:apac"])`, GovernanceScope{Entities: []string{"region:apac"}}, true},
+		{`!entities.exists(e, e in ["region:emea"])`, GovernanceScope{Entities: []string{"region:apac"}}, true},
+		{`entities.exists(e, e.startsWith("region:"))`, GovernanceScope{Entities: []string{"team:t1"}}, false},
+		{`"region:EMEA" in entity_names && team_id == "t1"`, GovernanceScope{TeamID: "t1", EntityNames: []string{"region:EMEA"}}, true},
+	} {
+		require.NoError(t, ValidateCELExpression(tc.expr), tc.expr)
+		rule := &configstoreTables.TableRoutingRule{ID: tc.expr, CelExpression: tc.expr, Enabled: bifrost.Ptr(true)}
+		program, err := store.GetProgram(ctx, rule)
+		require.NoError(t, err, tc.expr)
+		variables, err := extractRoutingVariables(&EvaluationContext{Scope: tc.scope, Provider: schemas.OpenAI, Model: "gpt-4o"})
+		require.NoError(t, err)
+		matched, err := evaluateCELExpression(program, variables)
+		require.NoError(t, err, tc.expr)
+		assert.Equal(t, tc.expected, matched, "%s with %+v", tc.expr, tc.scope)
+	}
+}

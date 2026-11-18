@@ -51,7 +51,7 @@ func TestWarpManagementCatalogOffersWhatTheBifrostMCPServes(t *testing.T) {
 		destructive bool
 	}
 	want := map[string]offer{
-		"listVirtualKeyUsers": {offered: true}, "listTeams": {offered: true}, "getConfig": {offered: true},
+		"listVirtualKeyUsers": {offered: true}, "listEntities": {offered: true}, "getConfig": {offered: true},
 		"createVirtualKey": {true, schemas.WarpManagementCreate, false},
 		"updateVirtualKey": {true, schemas.WarpManagementUpdate, false},
 		"updateConfig":     {true, schemas.WarpManagementUpdate, false},
@@ -91,7 +91,7 @@ func TestWarpManagementCatalogOffersWhatTheBifrostMCPServes(t *testing.T) {
 			t.Errorf("with writes off Warp must not be offered %s", name)
 		}
 	}
-	if !warpCatalogHas(readOnly, "listTeams") {
+	if !warpCatalogHas(readOnly, "listEntities") {
 		t.Error("with writes off Warp still reads")
 	}
 }
@@ -202,8 +202,8 @@ func TestWarpManagementLoadsSpecInBackground(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !warpCatalogHas(tools.Catalog(), "listTeams") {
-		t.Error("listTeams not offered once the spec loaded")
+	if !warpCatalogHas(tools.Catalog(), "listEntities") {
+		t.Error("listEntities not offered once the spec loaded")
 	}
 }
 

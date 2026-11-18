@@ -63,6 +63,7 @@ import {
 import { WarpIcon } from "@/components/ui/icons";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { entityTypeIcon } from "@/components/entities/entityTypeIcon";
+import { useEntityRbac } from "@/hooks/useEntityRbac";
 import { useEntityTypes } from "@/hooks/useEntityTypes";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { FEATURE_FLAGS } from "@/lib/constants/featureFlags";
@@ -145,9 +146,6 @@ export function useNavItems(): NavItem[] {
 	const hasUsersAccess = useRbac(RbacResource.Users, RbacOperation.View);
 	const hasUserProvisioningAccess = useRbac(RbacResource.UserProvisioning, RbacOperation.View);
 	const hasAuditLogsAccess = useRbac(RbacResource.AuditLogs, RbacOperation.View);
-	const hasCustomersAccess = useRbac(RbacResource.Customers, RbacOperation.View);
-	const hasTeamsAccess = useRbac(RbacResource.Teams, RbacOperation.View);
-	const hasBusinessUnitsAccess = useRbac(RbacResource.BusinessUnits, RbacOperation.View);
 	const hasRbacAccess = useRbac(RbacResource.RBAC, RbacOperation.View);
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
 	const hasGovernanceLegacyAccess = useRbac(RbacResource.Governance, RbacOperation.View);
@@ -172,15 +170,13 @@ export function useNavItems(): NavItem[] {
 	const hasAccessProfilesAccess = useRbac(RbacResource.AccessProfiles, RbacOperation.View);
 	const hasProjectsAccess = useRbac(RbacResource.Projects, RbacOperation.View);
 	const hasFinOpsAccess = useRbac(RbacResource.FinOps, RbacOperation.View);
-	const hasEntitiesAccess = useRbac(RbacResource.Entities, RbacOperation.View);
-	const hasEntityTypesAccess = useRbac(RbacResource.EntityTypes, RbacOperation.View);
+	const { allows: canViewEntityType, allowsAny: hasEntitiesAccess } = useEntityRbac(RbacOperation.View);
+	const hasOrgUnitsAccess = useRbac(RbacResource.OrgUnits, RbacOperation.View);
 	const hasAnyGovernanceAccess =
 		hasVirtualKeysAccess ||
-		hasTeamsAccess ||
 		hasEntitiesAccess ||
+		hasOrgUnitsAccess ||
 		hasUsersAccess ||
-		hasCustomersAccess ||
-		hasBusinessUnitsAccess ||
 		hasRbacAccess ||
 		hasAccessProfilesAccess ||
 		hasProjectsAccess ||
@@ -189,11 +185,6 @@ export function useNavItems(): NavItem[] {
 	// cannot be read) the built-in Team and Customer entries stand in.
 	const { types: entityTypes } = useEntityTypes();
 	const entityNavItems = useMemo((): NavItem[] => {
-		const accessFor: Record<string, boolean> = {
-			team: hasTeamsAccess,
-			customer: hasCustomersAccess,
-			business_unit: hasBusinessUnitsAccess,
-		};
 		const builtInIds: Record<string, string> = { team: "teams", customer: "customers", business_unit: "business-units" };
 		const listed =
 			entityTypes.length > 0
@@ -208,9 +199,9 @@ export function useNavItems(): NavItem[] {
 			url: `/workspace/governance/entities/${slug}`,
 			icon: entityTypeIcon(icon, slug),
 			testId: builtInIds[slug] ?? `entities-${slug}`,
-			hasAccess: accessFor[slug] ?? hasEntitiesAccess,
+			hasAccess: canViewEntityType(slug),
 		}));
-	}, [entityTypes, hasTeamsAccess, hasCustomersAccess, hasBusinessUnitsAccess, hasEntitiesAccess, t]);
+	}, [entityTypes, canViewEntityType, t]);
 	const { data: coreConfig } = useGetCoreConfigQuery({});
 	const isDbConnected = coreConfig?.is_db_connected ?? false;
 
@@ -535,8 +526,7 @@ export function useNavItems(): NavItem[] {
 						enterpriseOnly: true,
 						icon: Network,
 						description: t("navDesc.orgChart"),
-						// Open to those who could read the chart before, and to whoever defines the types.
-						hasAccess: hasBusinessUnitsAccess || hasEntityTypesAccess,
+						hasAccess: hasOrgUnitsAccess,
 						new: true,
 					},
 					{
@@ -963,11 +953,8 @@ export function useNavItems(): NavItem[] {
 			hasUsersAccess,
 			hasUserProvisioningAccess,
 			hasAuditLogsAccess,
-			hasCustomersAccess,
-			hasTeamsAccess,
-			hasBusinessUnitsAccess,
+			hasOrgUnitsAccess,
 			entityNavItems,
-			hasEntityTypesAccess,
 			hasRbacAccess,
 			hasVirtualKeysAccess,
 			hasGovernanceLegacyAccess,

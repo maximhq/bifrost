@@ -3922,6 +3922,13 @@ func userSpendEntries(totals map[string]float64) []UserSpendEntry {
 
 // GetDimensionRankings returns entities ranked by usage with trend comparison, grouped by the given dimension.
 func (s *RDBLogStore) GetDimensionRankings(ctx context.Context, filters SearchFilters, dimension RankingDimension) (*DimensionRankingResult, error) {
+	// "entity:<type>" ranks one entity type's records; the built-in types keep their column path.
+	if entityType, ok := EntityTypeOfRankingDimension(dimension); ok {
+		if builtin, isBuiltin := builtinEntityRankingDimensions[entityType]; isBuiltin {
+			return s.GetDimensionRankings(ctx, filters, builtin)
+		}
+		return s.getEntityRankings(ctx, filters, dimension, entityType)
+	}
 	// error_type / error_code / fail_reason / guardrail_rule / guardrail_action
 	// have no real column behind them (see jsonfielddimensions.go) and diverge
 	// enough from the rollup dimensions below - no matview path, no Unassigned

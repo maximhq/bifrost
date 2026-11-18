@@ -18,7 +18,7 @@ func TestCustomerBudgetExceededWithMultipleVKs(t *testing.T) {
 	customerName := "test-customer-budget-exceeded-" + generateRandomID()
 	createCustomerResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customerName,
 			Budgets: []BudgetRequest{{
@@ -28,7 +28,7 @@ func TestCustomerBudgetExceededWithMultipleVKs(t *testing.T) {
 		},
 	})
 
-	if createCustomerResp.StatusCode != 200 {
+	if createCustomerResp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer: status %d", createCustomerResp.StatusCode)
 	}
 
@@ -44,7 +44,7 @@ func TestCustomerBudgetExceededWithMultipleVKs(t *testing.T) {
 			Body: CreateVirtualKeyRequest{
 				Name:            "test-vk-" + generateRandomID(),
 				ProviderConfigs: defaultProviderConfigs(),
-				CustomerID:      &customerID,
+				Owner:           CustomerOwner(customerID),
 				Budgets: []BudgetRequest{{
 					MaxLimit:      1.0, // High VK budget so customer is the limiting factor
 					ResetDuration: "1h",
@@ -173,7 +173,7 @@ func TestCustomerBudgetExceededWithMultipleTeams(t *testing.T) {
 	customerName := "test-customer-multi-team-" + generateRandomID()
 	createCustomerResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customerName,
 			Budgets: []BudgetRequest{{
@@ -183,7 +183,7 @@ func TestCustomerBudgetExceededWithMultipleTeams(t *testing.T) {
 		},
 	})
 
-	if createCustomerResp.StatusCode != 200 {
+	if createCustomerResp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer: status %d", createCustomerResp.StatusCode)
 	}
 
@@ -195,10 +195,9 @@ func TestCustomerBudgetExceededWithMultipleTeams(t *testing.T) {
 	for i := 1; i <= 2; i++ {
 		createTeamResp := MakeRequest(t, APIRequest{
 			Method: "POST",
-			Path:   "/api/governance/teams",
+			Path:   teamsPath,
 			Body: CreateTeamRequest{
-				Name:       "test-team-" + generateRandomID(),
-				CustomerID: &customerID,
+				Name: "test-team-" + generateRandomID(),
 				Budgets: []BudgetRequest{{
 					MaxLimit:      1.0, // High team budget so customer is the limiting factor
 					ResetDuration: "1h",
@@ -206,12 +205,13 @@ func TestCustomerBudgetExceededWithMultipleTeams(t *testing.T) {
 			},
 		})
 
-		if createTeamResp.StatusCode != 200 {
+		if createTeamResp.StatusCode != 201 {
 			t.Fatalf("Failed to create team %d: status %d", i, createTeamResp.StatusCode)
 		}
 
 		teamID := ExtractIDFromResponse(t, createTeamResp)
 		testData.AddTeam(teamID)
+		LinkTeamToCustomer(t, teamID, customerID)
 
 		// Create a VK under each team
 		createVKResp := MakeRequest(t, APIRequest{
@@ -220,7 +220,7 @@ func TestCustomerBudgetExceededWithMultipleTeams(t *testing.T) {
 			Body: CreateVirtualKeyRequest{
 				Name:            "test-vk-" + generateRandomID(),
 				ProviderConfigs: defaultProviderConfigs(),
-				TeamID:          &teamID,
+				Owner:           TeamOwner(teamID),
 				Budgets: []BudgetRequest{{
 					MaxLimit:      1.0, // High VK budget so customer is the limiting factor
 					ResetDuration: "1h",
@@ -349,7 +349,7 @@ func TestCustomerBudgetCalendarAlignmentAppliesFromNextPeriod(t *testing.T) {
 
 	createResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: "test-customer-calendar-align-" + generateRandomID(),
 			Budgets: []BudgetRequest{{
@@ -358,7 +358,7 @@ func TestCustomerBudgetCalendarAlignmentAppliesFromNextPeriod(t *testing.T) {
 			}},
 		},
 	})
-	if createResp.StatusCode != 200 {
+	if createResp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer: status %d, body %v", createResp.StatusCode, createResp.Body)
 	}
 	customerID := ExtractIDFromResponse(t, createResp)
@@ -369,7 +369,7 @@ func TestCustomerBudgetCalendarAlignmentAppliesFromNextPeriod(t *testing.T) {
 	aligned := true
 	updateResp := MakeRequest(t, APIRequest{
 		Method: "PUT",
-		Path:   "/api/governance/customers/" + customerID,
+		Path:   customersPath + "/" + customerID,
 		Body:   UpdateCustomerRequest{CalendarAligned: &aligned},
 	})
 	if updateResp.StatusCode != 200 {
@@ -386,11 +386,11 @@ func TestCustomerBudgetCalendarAlignmentAppliesFromNextPeriod(t *testing.T) {
 // customerBudgetLastReset reads the first budget's last_reset off a customer.
 func customerBudgetLastReset(t *testing.T, customerID string) time.Time {
 	t.Helper()
-	resp := MakeRequest(t, APIRequest{Method: "GET", Path: "/api/governance/customers/" + customerID})
+	resp := MakeRequest(t, APIRequest{Method: "GET", Path: customersPath + "/" + customerID})
 	if resp.StatusCode != 200 {
 		t.Fatalf("Failed to read customer %s: status %d, body %v", customerID, resp.StatusCode, resp.Body)
 	}
-	customer, ok := resp.Body["customer"].(map[string]interface{})
+	customer, ok := resp.Body["entity"].(map[string]interface{})
 	if !ok {
 		customer = resp.Body
 	}
@@ -422,13 +422,13 @@ func TestCustomerResetBudgetUsageClearsSpend(t *testing.T) {
 
 	createCustomerResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name:    "test-customer-reset-usage-" + generateRandomID(),
 			Budgets: []BudgetRequest{{MaxLimit: 50, ResetDuration: "1M"}},
 		},
 	})
-	if createCustomerResp.StatusCode != 200 {
+	if createCustomerResp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer: status %d, body %v", createCustomerResp.StatusCode, createCustomerResp.Body)
 	}
 	customerID := ExtractIDFromResponse(t, createCustomerResp)
@@ -439,7 +439,7 @@ func TestCustomerResetBudgetUsageClearsSpend(t *testing.T) {
 		Path:   "/api/governance/virtual-keys",
 		Body: CreateVirtualKeyRequest{
 			Name:            "test-vk-customer-reset-" + generateRandomID(),
-			CustomerID:      &customerID,
+			Owner:           CustomerOwner(customerID),
 			ProviderConfigs: defaultProviderConfigs(),
 		},
 	})
@@ -469,7 +469,7 @@ func TestCustomerResetBudgetUsageClearsSpend(t *testing.T) {
 	resetUsage := true
 	updateResp := MakeRequest(t, APIRequest{
 		Method: "PUT",
-		Path:   "/api/governance/customers/" + customerID,
+		Path:   customersPath + "/" + customerID,
 		Body: UpdateCustomerRequest{
 			Budgets:          []BudgetRequest{{MaxLimit: 60, ResetDuration: "1M"}},
 			ResetBudgetUsage: &resetUsage,
@@ -487,11 +487,11 @@ func TestCustomerResetBudgetUsageClearsSpend(t *testing.T) {
 // customerBudgetUsage reads the first budget's current usage off a customer.
 func customerBudgetUsage(t *testing.T, customerID string) float64 {
 	t.Helper()
-	resp := MakeRequest(t, APIRequest{Method: "GET", Path: "/api/governance/customers/" + customerID})
+	resp := MakeRequest(t, APIRequest{Method: "GET", Path: customersPath + "/" + customerID})
 	if resp.StatusCode != 200 {
 		t.Fatalf("Failed to read customer %s: status %d", customerID, resp.StatusCode)
 	}
-	customer, ok := resp.Body["customer"].(map[string]interface{})
+	customer, ok := resp.Body["entity"].(map[string]interface{})
 	if !ok {
 		customer = resp.Body
 	}
@@ -527,13 +527,13 @@ func TestCustomerCalendarAlignmentPreservesUsage(t *testing.T) {
 
 	createCustomerResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name:    "test-customer-align-usage-" + generateRandomID(),
 			Budgets: []BudgetRequest{{MaxLimit: 50, ResetDuration: "1M"}},
 		},
 	})
-	if createCustomerResp.StatusCode != 200 {
+	if createCustomerResp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer: status %d, body %v", createCustomerResp.StatusCode, createCustomerResp.Body)
 	}
 	customerID := ExtractIDFromResponse(t, createCustomerResp)
@@ -544,7 +544,7 @@ func TestCustomerCalendarAlignmentPreservesUsage(t *testing.T) {
 		Path:   "/api/governance/virtual-keys",
 		Body: CreateVirtualKeyRequest{
 			Name:            "test-vk-customer-align-" + generateRandomID(),
-			CustomerID:      &customerID,
+			Owner:           CustomerOwner(customerID),
 			ProviderConfigs: defaultProviderConfigs(),
 		},
 	})
@@ -571,7 +571,7 @@ func TestCustomerCalendarAlignmentPreservesUsage(t *testing.T) {
 	aligned := true
 	updateResp := MakeRequest(t, APIRequest{
 		Method: "PUT",
-		Path:   "/api/governance/customers/" + customerID,
+		Path:   customersPath + "/" + customerID,
 		Body:   UpdateCustomerRequest{CalendarAligned: &aligned},
 	})
 	if updateResp.StatusCode != 200 {

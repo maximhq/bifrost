@@ -247,7 +247,12 @@ func TestWarpLogsViewLinkCarriesEveryFilter(t *testing.T) {
 	link := logsViewLink(filters)
 	values, err := url.ParseQuery(strings.TrimPrefix(link, logsViewPath+"?"))
 	require.NoError(t, err)
+	// The page names a few filters differently from the store.
+	urlName := map[string]string{"entity_ids": "entity"}
 	for _, name := range expected {
+		if renamed, ok := urlName[name]; ok {
+			name = renamed
+		}
 		require.Contains(t, values, name, "logsViewLink drops the %s filter", name)
 		require.Contains(t, logsPageParams, name, "the Logs page has no %s parameter, so the link repair would unlink it", name)
 	}
@@ -545,6 +550,8 @@ func TestWarpLogsLinkPerFilterArgument(t *testing.T) {
 		// noLink is a filter the Logs page cannot apply: the result carries no
 		// logs_link rather than a wider one.
 		noLink bool
+		// param is the page's name for the filter when it differs from the argument's.
+		param string
 	}
 	agent := "Mozilla/5.0 (KHTML, like Gecko) 100%"
 	cases := map[string]filterCase{
@@ -560,6 +567,7 @@ func TestWarpLogsLinkPerFilterArgument(t *testing.T) {
 		"customer_ids":          {arg: []any{"cust-acme"}, want: "cust-acme"},
 		"user_ids":              {arg: []any{"u-1", "u-2"}, want: "u-1,u-2"},
 		"business_unit_ids":     {arg: []any{"bu-1"}, want: "bu-1"},
+		"entity_ids":            {arg: []any{"team:t-1", "region:emea"}, want: "team:t-1,region:emea", param: "entity"},
 		"project_ids":           {arg: []any{"proj-1"}, want: "proj-1"},
 		"topic_ids":             {arg: []any{"topic-1"}, want: "topic-1"},
 		"apps":                  {arg: []any{"support-widget"}, want: "support-widget"},
@@ -625,14 +633,18 @@ func TestWarpLogsLinkPerFilterArgument(t *testing.T) {
 				return
 			}
 			want := matrixQuery(nil)
+			param := name
+			if tc.param != "" {
+				param = tc.param
+			}
 			switch {
 			case tc.array != nil:
-				raw := linkQuery(t, out["logs_link"]).Get(name)
+				raw := linkQuery(t, out["logs_link"]).Get(param)
 				require.Equal(t, tc.array, pageArray(t, raw), "the page reads %q back as different items", raw)
-				want.Set(name, raw)
+				want.Set(param, raw)
 			case tc.want != "":
-				want.Set(name, tc.want)
-				require.Contains(t, logsPageParams, name, "the Logs page has no %s parameter", name)
+				want.Set(param, tc.want)
+				require.Contains(t, logsPageParams, param, "the Logs page has no %s parameter", param)
 			}
 			requireLogsLink(t, out["logs_link"], want, name)
 		})

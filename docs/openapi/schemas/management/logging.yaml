@@ -48,6 +48,15 @@ LogEntry:
       type: string
     virtual_key_name:
       type: string
+    entity_ids:
+      type: array
+      items:
+        type: string
+      description: >-
+        Every organization record the request is attributed to, as `<entity_type>:<id>` (for example
+        `team:eng`, `customer:acme`, or a custom type such as `region:emea`). Includes the records
+        reached through links, so a team's customer appears too. Filter on it with the `entity`
+        query parameter.
       nullable: true
     routing_engines_used:
       type: array
@@ -307,6 +316,15 @@ MCPToolLogEntry:
     virtual_key_name:
       type: string
       description: Name of the virtual key used for this tool execution
+    entity_ids:
+      type: array
+      items:
+        type: string
+      description: >-
+        Every organization record the tool call is attributed to, as `<entity_type>:<id>` (for example
+        `team:eng`, `customer:acme`, or a custom type such as `region:emea`). Includes the records
+        reached through links, so a team's customer appears too. Filter on it with the `entity`
+        query parameter.
     user_email:
       type: string
       description: Email of the user the request was attributed to, recorded at request time. Set by enterprise governance for user sessions and for virtual keys assigned to a user.

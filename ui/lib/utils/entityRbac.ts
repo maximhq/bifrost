@@ -1,16 +1,16 @@
-import { RbacResource } from "@enterprise/lib";
+import type { EntityRbacResource } from "@enterprise/lib";
 import { formatEntityRef } from "@/lib/utils/entityRefs";
 
-// Built-in types keep the RBAC resources they always had; every custom type shares one.
-const BUILT_IN_RESOURCES: Record<string, RbacResource> = {
-	team: RbacResource.Teams,
-	customer: RbacResource.Customers,
-	business_unit: RbacResource.BusinessUnits,
-};
+const ENTITY_RESOURCE_PREFIX = "Entities:";
 
-/** The RBAC resource that gates records of an entity type. */
-export function entityRbacResource(entityType: string): RbacResource {
-	return BUILT_IN_RESOURCES[entityType] ?? RbacResource.Entities;
+/** The RBAC resource that gates records of an entity type; every type has its own. */
+export function entityRbacResource(entityType: string): EntityRbacResource {
+	return `${ENTITY_RESOURCE_PREFIX}${entityType}`;
+}
+
+/** The entity type slug a per-type resource gates, or undefined for any other resource. */
+export function entityTypeFromRbacResource(resource: string): string | undefined {
+	return resource.startsWith(ENTITY_RESOURCE_PREFIX) ? resource.slice(ENTITY_RESOURCE_PREFIX.length) : undefined;
 }
 
 // Built-in types keep the test id prefixes their screens always had.

@@ -85,7 +85,8 @@
 			"customerRankings": "顧客ランキング",
 			"buRankings": "BUランキング",
 			"projectRankings": "プロジェクトランキング",
-			"appRankings": "アプリランキング"
+			"appRankings": "アプリランキング",
+			"entityRankings": "タイプ別ランキング"
 		},
 		"export": {
 			"export": "輸出",
@@ -147,6 +148,7 @@
 			"groupByModelProvider": "モデル + プロバイダー",
 			"servedBy": "提供元: {{providers}}",
 			"newBadge": "新規",
+			"entityType": "エンティティタイプ",
 			"requestsCount_other": "{{formattedCount}} 件のリクエスト"
 		},
 		"noModelUsage": "この期間のモデル使用データは利用できません。"

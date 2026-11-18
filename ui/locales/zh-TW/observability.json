@@ -85,7 +85,8 @@
 			"customerRankings": "客戶排行",
 			"buRankings": "業務單元排行",
 			"projectRankings": "專案排行",
-			"appRankings": "應用排行"
+			"appRankings": "應用排行",
+			"entityRankings": "依類型排名"
 		},
 		"export": {
 			"export": "匯出",
@@ -147,6 +148,7 @@
 			"groupByModelProvider": "模型 + 供應商",
 			"servedBy": "服務供應商：{{providers}}",
 			"newBadge": "新增",
+			"entityType": "實體類型",
 			"requestsCount_other": "{{formattedCount}} 個請求"
 		},
 		"noModelUsage": "該時間段內暫無模型用量資料。"

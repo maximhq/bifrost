@@ -696,6 +696,15 @@ RelayLog:
       type: array
       items:
         type: string
+    entity_ids:
+      type: array
+      items:
+        type: string
+      description: >-
+        Every organization record the relay call is attributed to, as `<entity_type>:<id>` (for example
+        `team:eng`, `customer:acme`, or a custom type such as `region:emea`). Includes the records
+        reached through links, so a team's customer appears too. Filter on it with the `entity`
+        query parameter.
     session_id:
       type: string
       description: Session identity resolved at ingress (x-bf-session-id), as on LLM and MCP log rows.

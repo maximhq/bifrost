@@ -85,7 +85,8 @@
 			"customerRankings": "Classement des clients",
 			"buRankings": "Classement des BU",
 			"projectRankings": "Classement des projets",
-			"appRankings": "Classement des applications"
+			"appRankings": "Classement des applications",
+			"entityRankings": "Classement par type"
 		},
 		"export": {
 			"export": "Exporter",
@@ -148,6 +149,7 @@
 			"groupByModelProvider": "Modèle + fournisseur",
 			"servedBy": "Servi par {{providers}}",
 			"newBadge": "nouveau",
+			"entityType": "Type d'entité",
 			"requestsCount_one": "{{formattedCount}} requête",
 			"requestsCount_other": "{{formattedCount}} requêtes"
 		},

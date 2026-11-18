@@ -2245,8 +2245,8 @@ func (h *LoggingHandler) getDimensionRankings(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "Missing required query parameter: dimension. Valid values: team, customer, business_unit, project, user, virtual_key, app, user_agent")
 		return
 	}
-	if !logstore.ValidRankingDimensions[dim] {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid dimension: %s. Valid values: team, customer, business_unit, project, user, virtual_key, app, user_agent", dim))
+	if !logstore.IsValidRankingDimension(dim) {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid dimension: %s. Valid values: team, customer, business_unit, project, user, virtual_key, app, user_agent, or entity:<entity_type>", dim))
 		return
 	}
 
@@ -2315,7 +2315,13 @@ func (h *LoggingHandler) rankingNameResolver(dim logstore.RankingDimension) Rank
 		return fn
 	}
 	rk := h.redactedKeysResolver
-	cs := h.config.ConfigStore
+	var cs configstore.ConfigStore
+	if h.config != nil {
+		cs = h.config.ConfigStore
+	}
+	if entityType, ok := logstore.EntityTypeOfRankingDimension(dim); ok {
+		return entityNameResolver(cs, entityType)
+	}
 	switch dim {
 	case logstore.RankingDimensionVirtualKey:
 		return func(ctx context.Context, ids []string) (map[string]string, error) {
@@ -2341,28 +2347,32 @@ func (h *LoggingHandler) rankingNameResolver(dim logstore.RankingDimension) Rank
 			}
 			return names, nil
 		}
-	case logstore.RankingDimensionTeam, logstore.RankingDimensionCustomer:
-		lookup, ok := cs.(entityNames)
-		if !ok {
-			return nil
-		}
-		entityType := schemas.EntityTypeTeam
-		if dim == logstore.RankingDimensionCustomer {
-			entityType = schemas.EntityTypeCustomer
-		}
-		return func(ctx context.Context, ids []string) (map[string]string, error) {
-			rows, err := lookup.GetEntityNames(ctx, entityType, ids)
-			if err != nil {
-				return nil, err
-			}
-			names := make(map[string]string, len(rows))
-			for _, row := range rows {
-				names[row.ID] = row.Name
-			}
-			return names, nil
-		}
+	case logstore.RankingDimensionTeam:
+		return entityNameResolver(cs, schemas.EntityTypeTeam)
+	case logstore.RankingDimensionCustomer:
+		return entityNameResolver(cs, schemas.EntityTypeCustomer)
 	}
 	return nil
+}
+
+// entityNameResolver looks up record names of one entity type in the config store; nil when the
+// store has no batch name lookup, which keeps the log names.
+func entityNameResolver(cs configstore.ConfigStore, entityType string) RankingNameResolver {
+	lookup, ok := cs.(entityNames)
+	if !ok {
+		return nil
+	}
+	return func(ctx context.Context, ids []string) (map[string]string, error) {
+		rows, err := lookup.GetEntityNames(ctx, entityType, ids)
+		if err != nil {
+			return nil, err
+		}
+		names := make(map[string]string, len(rows))
+		for _, row := range rows {
+			names[row.ID] = row.Name
+		}
+		return names, nil
+	}
 }
 
 // rankingNameLookupBatchSize bounds how many ids one ranking name lookup

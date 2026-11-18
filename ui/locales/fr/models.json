@@ -2495,6 +2495,7 @@
 				"request": "Requêtes (%)",
 				"budgetUsed": "Budget utilisé (%)",
 				"complexityTier": "Niveau de complexité",
+				"entity": "Enregistrement d'organisation",
 				"queryParameter": "Paramètre de requête"
 			},
 			"placeholders": {
@@ -2510,7 +2511,8 @@
 				"requestType": "Filtrez les règles selon le type de requête d’API (chat, texte, embeddings, images, audio, etc.). Les requêtes en streaming et hors streaming sont des types distincts : sélectionnez les deux pour couvrir toutes les requêtes d’un même genre.",
 				"tokensUsed": "Vérifie l’utilisation des jetons en pourcentage. Comparée au maximum des configurations du modèle et du fournisseur.",
 				"request": "Vérifie l’utilisation des requêtes en pourcentage. Comparée au maximum des configurations du modèle et du fournisseur.",
-				"budgetUsed": "Vérifie l’utilisation du budget en pourcentage. Comparée au maximum des configurations du modèle et du fournisseur."
+				"budgetUsed": "Vérifie l’utilisation du budget en pourcentage. Comparée au maximum des configurations du modèle et du fournisseur.",
+				"entity": "Correspond aux requêtes qui appartiennent à l'enregistrement choisi, quel que soit le type d'entité (équipe, client ou type personnalisé)."
 			},
 			"noProvidersConfigured": "Aucun fournisseur configuré",
 			"providerLevel": "(niveau fournisseur)",

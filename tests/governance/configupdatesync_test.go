@@ -625,7 +625,7 @@ func TestTeamBudgetUpdateSyncToMemory(t *testing.T) {
 
 	createTeamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name: teamName,
 			Budgets: []BudgetRequest{{
@@ -635,7 +635,7 @@ func TestTeamBudgetUpdateSyncToMemory(t *testing.T) {
 		},
 	})
 
-	if createTeamResp.StatusCode != 200 {
+	if createTeamResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d", createTeamResp.StatusCode)
 	}
 
@@ -650,7 +650,7 @@ func TestTeamBudgetUpdateSyncToMemory(t *testing.T) {
 		Body: CreateVirtualKeyRequest{
 			Name:            vkName,
 			ProviderConfigs: defaultProviderConfigs(),
-			TeamID:          &teamID,
+			Owner:           TeamOwner(teamID),
 		},
 	})
 
@@ -666,15 +666,10 @@ func TestTeamBudgetUpdateSyncToMemory(t *testing.T) {
 
 	t.Logf("Created team with initial budget: $%.2f", initialBudget)
 
-	// Get initial in-memory state
-	getTeamsResp1 := MakeRequest(t, APIRequest{
-		Method: "GET",
-		Path:   "/api/governance/teams?from_memory=true",
-	})
-
-	teamData1 := FindListItem(t, getTeamsResp1.Body, "teams", "id", teamID)
+	// Records have no in-memory list; read the budget ID from the record.
+	teamData1 := GetEntity(t, "team", teamID)
 	if teamData1 == nil {
-		t.Fatalf("Team %s not found in memory", teamID)
+		t.Fatalf("Team %s not found", teamID)
 	}
 	// Teams now expose a `budgets` array instead of a single `budget_id`.
 	budgetsList, ok := teamData1["budgets"].([]interface{})
@@ -750,7 +745,7 @@ func TestTeamBudgetUpdateSyncToMemory(t *testing.T) {
 	resetDurationPtr := resetDuration
 	updateResp := MakeRequest(t, APIRequest{
 		Method: "PUT",
-		Path:   "/api/governance/teams/" + teamID,
+		Path:   teamsPath + "/" + teamID,
 		Body: UpdateTeamRequest{
 			Budgets: &[]BudgetRequest{{
 				MaxLimit:      newLowerBudget,
@@ -817,7 +812,7 @@ func TestCustomerBudgetUpdateSyncToMemory(t *testing.T) {
 
 	createCustomerResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/customers",
+		Path:   customersPath,
 		Body: CreateCustomerRequest{
 			Name: customerName,
 			Budgets: []BudgetRequest{{
@@ -827,7 +822,7 @@ func TestCustomerBudgetUpdateSyncToMemory(t *testing.T) {
 		},
 	})
 
-	if createCustomerResp.StatusCode != 200 {
+	if createCustomerResp.StatusCode != 201 {
 		t.Fatalf("Failed to create customer: status %d", createCustomerResp.StatusCode)
 	}
 
@@ -838,19 +833,19 @@ func TestCustomerBudgetUpdateSyncToMemory(t *testing.T) {
 	teamName := "test-team-under-customer-" + generateRandomID()
 	createTeamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
-			Name:       teamName,
-			CustomerID: &customerID,
+			Name: teamName,
 		},
 	})
 
-	if createTeamResp.StatusCode != 200 {
+	if createTeamResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d", createTeamResp.StatusCode)
 	}
 
 	teamID := ExtractIDFromResponse(t, createTeamResp)
 	testData.AddTeam(teamID)
+	LinkTeamToCustomer(t, teamID, customerID)
 
 	vkName := "test-vk-under-customer-" + generateRandomID()
 	createVKResp := MakeRequest(t, APIRequest{
@@ -859,7 +854,7 @@ func TestCustomerBudgetUpdateSyncToMemory(t *testing.T) {
 		Body: CreateVirtualKeyRequest{
 			Name:            vkName,
 			ProviderConfigs: defaultProviderConfigs(),
-			TeamID:          &teamID,
+			Owner:           TeamOwner(teamID),
 		},
 	})
 
@@ -875,15 +870,10 @@ func TestCustomerBudgetUpdateSyncToMemory(t *testing.T) {
 
 	t.Logf("Created customer with initial budget: $%.2f", initialBudget)
 
-	// Get initial in-memory state
-	getCustomersResp1 := MakeRequest(t, APIRequest{
-		Method: "GET",
-		Path:   "/api/governance/customers?from_memory=true",
-	})
-
-	customerData1 := FindListItem(t, getCustomersResp1.Body, "customers", "id", customerID)
+	// Records have no in-memory list; read the budget ID from the record.
+	customerData1 := GetEntity(t, "customer", customerID)
 	if customerData1 == nil {
-		t.Fatalf("Customer %s not found in memory", customerID)
+		t.Fatalf("Customer %s not found", customerID)
 	}
 	budgetID := FirstBudgetID(customerData1)
 
@@ -952,7 +942,7 @@ func TestCustomerBudgetUpdateSyncToMemory(t *testing.T) {
 	resetDurationPtr := resetDuration
 	updateResp := MakeRequest(t, APIRequest{
 		Method: "PUT",
-		Path:   "/api/governance/customers/" + customerID,
+		Path:   customersPath + "/" + customerID,
 		Body: UpdateCustomerRequest{
 			Budgets: []BudgetRequest{{
 				MaxLimit:      newLowerBudget,

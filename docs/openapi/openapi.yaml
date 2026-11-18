@@ -38,7 +38,7 @@ info:
     - `/api/config` - Configuration management
     - `/api/providers` - Provider and API key management
     - `/api/plugins` - Plugin management
-    - `/api/governance/*` - Virtual keys, teams, customers, budgets, rate limits, routing rules, and pricing overrides
+    - `/api/governance/*` - Virtual keys, organization records (entity types and records such as teams and customers), budgets, rate limits, routing rules, and pricing overrides
     - `/api/logs` - Log search and analytics
     - `/api/mcp/*` - MCP (Model Context Protocol) client management
     - `/api/session/*` - Authentication and session management
@@ -145,7 +145,7 @@ tags:
   - name: MCP
     description: Model Context Protocol endpoints
   - name: Governance
-    description: Virtual keys, teams, and customers management
+    description: Virtual keys, entity types and organization records, budgets and rate limits
   - name: Routing
     description: Routing rules and complexity analyzer configuration
   - name: Logging
@@ -785,8 +785,8 @@ paths:
     $ref: "./paths/management/users.yaml#/users-role"
   /api/governance/users/{user_id}/content-logging:
     $ref: "./paths/management/users.yaml#/users-content-logging"
-  /api/governance/users/{user_id}/teams:
-    $ref: "./paths/management/users.yaml#/users-teams"
+  /api/governance/users/{user_id}/entities:
+    $ref: "./paths/management/entities.yaml#/user-entities"
   /api/governance/users/{user_id}/virtual-keys:
     $ref: "./paths/management/governanceextensions.yaml#/user-virtual-keys"
   /api/governance/users/email/{email}/virtual-keys:
@@ -794,11 +794,11 @@ paths:
   /api/governance/users/email/{email}:
     $ref: "./paths/management/users.yaml#/users-by-email"
 
-  # Governance - Enterprise Team relationships
-  /api/governance/teams/{team_id}/members:
-    $ref: "./paths/management/users.yaml#/team-members"
-  /api/governance/teams/{team_id}/members/{user_id}:
-    $ref: "./paths/management/users.yaml#/team-member-by-id"
+  # Identity provider attribute mappings (Enterprise)
+  /api/scim/providers/{name}/attribute-mappings:
+    $ref: "./paths/management/attributemappings.yaml#/attribute-mappings"
+  /api/scim/providers/{name}/attribute-mappings/validate:
+    $ref: "./paths/management/attributemappings.yaml#/attribute-mappings-validate"
 
   # Session
   /api/session/login:
@@ -954,41 +954,41 @@ paths:
   /api/governance/virtual-keys/rotate:
     $ref: "./paths/management/governance.yaml#/virtual-keys-rotate"
 
-  # Governance - Teams
-  /api/governance/teams:
-    $ref: "./paths/management/governance.yaml#/teams"
-  /api/governance/teams/{team_id}:
-    $ref: "./paths/management/governance.yaml#/teams-by-id"
-  /api/governance/teams/{team_id}/customers:
-    $ref: "./paths/management/governanceextensions.yaml#/team-customers"
-  /api/governance/teams/{team_id}/customers/{customer_id}:
-    $ref: "./paths/management/governanceextensions.yaml#/team-customer"
+  # Governance - Entity types and organization records
+  /api/governance/entity-types:
+    $ref: "./paths/management/entities.yaml#/entity-types"
+  /api/governance/entity-types/{entity_type}:
+    $ref: "./paths/management/entities.yaml#/entity-type-by-slug"
+  /api/governance/entity-types/{entity_type}/attachment:
+    $ref: "./paths/management/entities.yaml#/entity-type-attachment"
+  /api/governance/entity-types/{entity_type}/relations:
+    $ref: "./paths/management/entities.yaml#/entity-type-relations"
+  /api/governance/entity-types/{entity_type}/relations/{member_type}:
+    $ref: "./paths/management/entities.yaml#/entity-type-relation-by-member"
+  /api/governance/entities/{entity_type}:
+    $ref: "./paths/management/entities.yaml#/entities"
+  /api/governance/entities/{entity_type}/{entity_id}:
+    $ref: "./paths/management/entities.yaml#/entities-by-id"
+  /api/governance/entities/{entity_type}/{entity_id}/links:
+    $ref: "./paths/management/entities.yaml#/entity-links"
+  /api/governance/entities/{entity_type}/{entity_id}/links/{parent_type}/{parent_id}:
+    $ref: "./paths/management/entities.yaml#/entity-link-by-parent"
+  /api/governance/entities/{entity_type}/{entity_id}/members:
+    $ref: "./paths/management/entities.yaml#/entity-members"
+  /api/governance/entities/{entity_type}/{entity_id}/members/{user_id}:
+    $ref: "./paths/management/entities.yaml#/entity-member-by-id"
+  /api/governance/entities/{entity_type}/{entity_id}/why/{user_id}:
+    $ref: "./paths/management/entities.yaml#/entity-membership-why"
 
-  # Governance - Customers
-  /api/governance/customers:
-    $ref: "./paths/management/governance.yaml#/customers"
-  /api/governance/customers/{customer_id}:
-    $ref: "./paths/management/governance.yaml#/customers-by-id"
-  /api/governance/customers/{customer_id}/teams:
-    $ref: "./paths/management/governanceextensions.yaml#/customer-teams"
-  /api/governance/customers/{customer_id}/business-units:
-    $ref: "./paths/management/governanceextensions.yaml#/customer-business-units"
-
-  # Governance - Business Units (Enterprise)
-  /api/governance/business-units:
-    $ref: "./paths/management/businessunits.yaml#/business-units"
-  /api/governance/business-units/{business_unit_id}:
-    $ref: "./paths/management/businessunits.yaml#/business-units-by-id"
-  /api/governance/business-units/{business_unit_id}/users:
-    $ref: "./paths/management/businessunits.yaml#/business-units-users"
-  /api/governance/business-units/{business_unit_id}/users/{user_id}:
-    $ref: "./paths/management/businessunits.yaml#/business-units-user-by-id"
-  /api/governance/business-units/{business_unit_id}/governance:
-    $ref: "./paths/management/businessunits.yaml#/business-units-governance"
-  /api/governance/business-units/{business_unit_id}/customers:
-    $ref: "./paths/management/governanceextensions.yaml#/business-unit-customers"
-  /api/governance/business-units/{business_unit_id}/customers/{customer_id}:
-    $ref: "./paths/management/governanceextensions.yaml#/business-unit-customer"
+  # Governance - Org chart (Enterprise)
+  /api/governance/org-chart/summary:
+    $ref: "./paths/management/orgchart.yaml#/org-chart-summary"
+  /api/governance/org-chart/children:
+    $ref: "./paths/management/orgchart.yaml#/org-chart-children"
+  /api/governance/org-chart/search:
+    $ref: "./paths/management/orgchart.yaml#/org-chart-search"
+  /api/governance/org-chart/cycles:
+    $ref: "./paths/management/orgchart.yaml#/org-chart-cycles"
 
   # Governance - Budgets and Rate Limits
   /api/governance/budgets:
@@ -1087,12 +1087,6 @@ paths:
     $ref: "./paths/management/governancelegacy.yaml#/legacy-virtual-key-users"
   /api/virtual-keys/{vk_id}/users/{user_id}:
     $ref: "./paths/management/governancelegacy.yaml#/legacy-virtual-key-user"
-  /api/teams/{team_id}/customers:
-    $ref: "./paths/management/governancelegacy.yaml#/legacy-team-customers"
-  /api/teams/{team_id}/customers/{customer_id}:
-    $ref: "./paths/management/governancelegacy.yaml#/legacy-team-customer"
-  /api/customers/{customer_id}/teams:
-    $ref: "./paths/management/governancelegacy.yaml#/legacy-customer-teams"
   /api/roles:
     $ref: "./paths/management/governancelegacy.yaml#/legacy-roles"
   /api/roles/{role_id}:
@@ -1113,20 +1107,10 @@ paths:
     $ref: "./paths/management/governancelegacy.yaml#/legacy-users-me-permissions"
   /api/users/{user_id}/role:
     $ref: "./paths/management/governancelegacy.yaml#/legacy-users-role"
-  /api/users/{user_id}/teams:
-    $ref: "./paths/management/governancelegacy.yaml#/legacy-users-teams"
   /api/users/email/{email}/virtual-keys:
     $ref: "./paths/management/governancelegacy.yaml#/legacy-users-email-virtual-keys"
   /api/users/email/{email}:
     $ref: "./paths/management/governancelegacy.yaml#/legacy-users-by-email"
-  /api/teams:
-    $ref: "./paths/management/governancelegacy.yaml#/legacy-teams"
-  /api/teams/{team_id}:
-    $ref: "./paths/management/governancelegacy.yaml#/legacy-teams-by-id"
-  /api/teams/{team_id}/members:
-    $ref: "./paths/management/governancelegacy.yaml#/legacy-team-members"
-  /api/teams/{team_id}/members/{user_id}:
-    $ref: "./paths/management/governancelegacy.yaml#/legacy-team-member-by-id"
   /api/access-profiles:
     $ref: "./paths/management/governancelegacy.yaml#/legacy-access-profiles"
   /api/access-profiles/{profile_id}:
@@ -2360,29 +2344,100 @@ components:
     UpdateVirtualKeyRequest:
       $ref: "./schemas/management/governance.yaml#/UpdateVirtualKeyRequest"
 
-    # Governance - Teams
-    Team:
-      $ref: "./schemas/management/governance.yaml#/Team"
-    TeamResponse:
-      $ref: "./schemas/management/governance.yaml#/TeamResponse"
-    ListTeamsResponse:
-      $ref: "./schemas/management/governance.yaml#/ListTeamsResponse"
-    CreateTeamRequest:
-      $ref: "./schemas/management/governance.yaml#/CreateTeamRequest"
-    UpdateTeamRequest:
-      $ref: "./schemas/management/governance.yaml#/UpdateTeamRequest"
+    VirtualKeyOwnerRef:
+      $ref: "./schemas/management/governance.yaml#/VirtualKeyOwnerRef"
+    VirtualKeyOwner:
+      $ref: "./schemas/management/governance.yaml#/VirtualKeyOwner"
 
-    # Governance - Customers
-    Customer:
-      $ref: "./schemas/management/governance.yaml#/Customer"
-    CustomerResponse:
-      $ref: "./schemas/management/governance.yaml#/CustomerResponse"
-    ListCustomersResponse:
-      $ref: "./schemas/management/governance.yaml#/ListCustomersResponse"
-    CreateCustomerRequest:
-      $ref: "./schemas/management/governance.yaml#/CreateCustomerRequest"
-    UpdateCustomerRequest:
-      $ref: "./schemas/management/governance.yaml#/UpdateCustomerRequest"
+    # Governance - Entity types and organization records
+    EntityRef:
+      $ref: "./schemas/management/entities.yaml#/EntityRef"
+    EntityType:
+      $ref: "./schemas/management/entities.yaml#/EntityType"
+    ListEntityTypesResponse:
+      $ref: "./schemas/management/entities.yaml#/ListEntityTypesResponse"
+    CreateEntityTypeRequest:
+      $ref: "./schemas/management/entities.yaml#/CreateEntityTypeRequest"
+    UpdateEntityTypeRequest:
+      $ref: "./schemas/management/entities.yaml#/UpdateEntityTypeRequest"
+    EntityTypeMutationResponse:
+      $ref: "./schemas/management/entities.yaml#/EntityTypeMutationResponse"
+    EntityTypeLinkInput:
+      $ref: "./schemas/management/entities.yaml#/EntityTypeLinkInput"
+    EntityTypeAttachmentRequest:
+      $ref: "./schemas/management/entities.yaml#/EntityTypeAttachmentRequest"
+    AddEntityTypeRelationRequest:
+      $ref: "./schemas/management/entities.yaml#/AddEntityTypeRelationRequest"
+    EntityTypeUserImpact:
+      $ref: "./schemas/management/entities.yaml#/EntityTypeUserImpact"
+    EntityTypeChangeImpact:
+      $ref: "./schemas/management/entities.yaml#/EntityTypeChangeImpact"
+    EntityTypeChangeResponse:
+      $ref: "./schemas/management/entities.yaml#/EntityTypeChangeResponse"
+    EntityParent:
+      $ref: "./schemas/management/entities.yaml#/EntityParent"
+    Entity:
+      $ref: "./schemas/management/entities.yaml#/Entity"
+    ListEntitiesResponse:
+      $ref: "./schemas/management/entities.yaml#/ListEntitiesResponse"
+    EntityResponse:
+      $ref: "./schemas/management/entities.yaml#/EntityResponse"
+    EntityMutationResponse:
+      $ref: "./schemas/management/entities.yaml#/EntityMutationResponse"
+    EntityRequest:
+      $ref: "./schemas/management/entities.yaml#/EntityRequest"
+    EntityLink:
+      $ref: "./schemas/management/entities.yaml#/EntityLink"
+    EntityLinkRef:
+      $ref: "./schemas/management/entities.yaml#/EntityLinkRef"
+    EntityLinksResponse:
+      $ref: "./schemas/management/entities.yaml#/EntityLinksResponse"
+    PutEntityLinkRequest:
+      $ref: "./schemas/management/entities.yaml#/PutEntityLinkRequest"
+    EntityMember:
+      $ref: "./schemas/management/entities.yaml#/EntityMember"
+    ListEntityMembersResponse:
+      $ref: "./schemas/management/entities.yaml#/ListEntityMembersResponse"
+    AddEntityMemberRequest:
+      $ref: "./schemas/management/entities.yaml#/AddEntityMemberRequest"
+    EntityMembershipExplanation:
+      $ref: "./schemas/management/entities.yaml#/EntityMembershipExplanation"
+    UserEntityMembership:
+      $ref: "./schemas/management/entities.yaml#/UserEntityMembership"
+    UserEntitiesResponse:
+      $ref: "./schemas/management/entities.yaml#/UserEntitiesResponse"
+    ReplaceUserEntitiesRequest:
+      $ref: "./schemas/management/entities.yaml#/ReplaceUserEntitiesRequest"
+    OrgChartUsage:
+      $ref: "./schemas/management/entities.yaml#/OrgChartUsage"
+    OrgChartBudget:
+      $ref: "./schemas/management/entities.yaml#/OrgChartBudget"
+    OrgChartCycle:
+      $ref: "./schemas/management/entities.yaml#/OrgChartCycle"
+    OrgChartNode:
+      $ref: "./schemas/management/entities.yaml#/OrgChartNode"
+    OrgChartChildrenResponse:
+      $ref: "./schemas/management/entities.yaml#/OrgChartChildrenResponse"
+    OrgChartPathEntry:
+      $ref: "./schemas/management/entities.yaml#/OrgChartPathEntry"
+    OrgChartSearchResponse:
+      $ref: "./schemas/management/entities.yaml#/OrgChartSearchResponse"
+    OrgChartSummary:
+      $ref: "./schemas/management/entities.yaml#/OrgChartSummary"
+    OrgChartCyclesResponse:
+      $ref: "./schemas/management/entities.yaml#/OrgChartCyclesResponse"
+    EntityMappingRule:
+      $ref: "./schemas/management/entities.yaml#/EntityMappingRule"
+    AttributeMappingsDocument:
+      $ref: "./schemas/management/entities.yaml#/AttributeMappingsDocument"
+    AttributeMappingsResponse:
+      $ref: "./schemas/management/entities.yaml#/AttributeMappingsResponse"
+    AttributeMappingsRequest:
+      $ref: "./schemas/management/entities.yaml#/AttributeMappingsRequest"
+    AttributeMappingsSaveResponse:
+      $ref: "./schemas/management/entities.yaml#/AttributeMappingsSaveResponse"
+    AttributeMappingsValidation:
+      $ref: "./schemas/management/entities.yaml#/AttributeMappingsValidation"
 
     # Governance - Budgets and Rate Limits
     Budget:

@@ -1840,10 +1840,10 @@ func seedBuiltInEntityTypes(t *testing.T, store *RDBConfigStore) {
 	t.Helper()
 	ctx := context.Background()
 	require.NoError(t, store.UpsertEntityType(ctx, &tables.TableEntityType{
-		Slug: tables.EntityTypeTeam, Name: "Team", PluralName: "Teams", Attachment: tables.EntityAttachmentUsers, BuiltIn: true,
+		Slug: tables.EntityTypeTeam, Name: "Team", Attachment: tables.EntityAttachmentUsers, BuiltIn: true,
 	}))
 	require.NoError(t, store.UpsertEntityType(ctx, &tables.TableEntityType{
-		Slug: tables.EntityTypeCustomer, Name: "Customer", PluralName: "Customers", Attachment: tables.EntityAttachmentEntities,
+		Slug: tables.EntityTypeCustomer, Name: "Customer", Attachment: tables.EntityAttachmentEntities,
 		ParsedMemberTypes: []string{tables.EntityTypeTeam}, BuiltIn: true, DisplayOrder: 100,
 	}))
 }
@@ -8061,7 +8061,7 @@ func TestUpdateBudgetKeepsTheBusinessUnitOwnerOnAnOwnerlessWrite(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 	require.NoError(t, store.UpsertEntityType(ctx, &tables.TableEntityType{
-		Slug: "business_unit", Name: "Business unit", PluralName: "Business units", Attachment: tables.EntityAttachmentUsers,
+		Slug: "business_unit", Name: "Business unit", Attachment: tables.EntityAttachmentUsers,
 	}))
 	for _, id := range []string{"bu-1", "bu-2"} {
 		require.NoError(t, store.CreateEntity(ctx, &tables.TableEntity{EntityType: "business_unit", ID: id, Name: id}))
@@ -8174,4 +8174,88 @@ func TestSafeguardsClassifierRollback(t *testing.T) {
 	for _, model := range models {
 		require.True(t, db.Migrator().HasColumn(model, "safeguards_classifier"))
 	}
+}
+
+// TestDeleteEntityReleasesWhatItOwned checks that deleting a record removes its links and budgets
+// and leaves its keys without an owner rather than pointing at nothing.
+func TestDeleteEntityReleasesWhatItOwned(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	createTestEntity(t, store, tables.EntityTypeCustomer, "cust-1", "cust-1")
+	createTestEntity(t, store, tables.EntityTypeTeam, "team-1", "team-1")
+	linkTestEntity(t, store, tables.EntityTypeTeam, "team-1", tables.EntityTypeCustomer, "cust-1")
+	require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{
+		ID: "bud-team", MaxLimit: 10, ResetDuration: "1M", OwnerType: schemas.Ptr(tables.EntityTypeTeam), OwnerID: schemas.Ptr("team-1"),
+	}))
+	require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
+		ID: "vk-team", Name: "vk-team", Value: *schemas.NewSecretVar("vk-team-val"), IsActive: schemas.Ptr(true),
+		OwnerType: schemas.Ptr(tables.EntityTypeTeam), OwnerID: schemas.Ptr("team-1"),
+	}))
+
+	require.NoError(t, store.DeleteEntity(ctx, tables.EntityTypeTeam, "team-1"))
+
+	_, err := store.GetEntity(ctx, tables.EntityTypeTeam, "team-1")
+	assert.ErrorIs(t, err, ErrNotFound)
+	links, err := store.GetEntityLinks(ctx, EntityLinksQueryParams{ParentType: tables.EntityTypeCustomer, ParentID: "cust-1"})
+	require.NoError(t, err)
+	assert.Empty(t, links)
+	_, err = store.GetBudget(ctx, "bud-team")
+	assert.ErrorIs(t, err, ErrNotFound)
+	vk, err := store.GetVirtualKey(ctx, "vk-team")
+	require.NoError(t, err)
+	assert.Nil(t, vk.OwnerType)
+
+	assert.ErrorIs(t, store.DeleteEntity(ctx, tables.EntityTypeTeam, "team-1"), ErrNotFound)
+}
+
+// TestEntityLinkRefusesATypeTheParentDoesNotContain checks that a customer cannot be placed in a team.
+func TestEntityLinkRefusesATypeTheParentDoesNotContain(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	createTestEntity(t, store, tables.EntityTypeCustomer, "cust-1", "cust-1")
+	createTestEntity(t, store, tables.EntityTypeTeam, "team-1", "team-1")
+	err := store.UpsertEntityLink(ctx, &tables.TableEntityLink{
+		ChildType: tables.EntityTypeCustomer, ChildID: "cust-1", ParentType: tables.EntityTypeTeam, ParentID: "team-1",
+	})
+	require.Error(t, err)
+}
+
+// TestUpdateBudgetKeepsTheOwnerOnAnOwnerlessWrite pins that a budget a record holds stays its own
+// when a write names no owner, as an edit of the budget's limits alone does; otherwise the record
+// would silently stop being capped. A
+// write that names an owner is an ownership change and wins.
+func TestUpdateBudgetKeepsTheOwnerOnAnOwnerlessWrite(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+	ownerType, ownerID := tables.EntityTypeTeam, "team-1"
+	createTestEntity(t, store, ownerType, ownerID, "Team 1")
+	createTestEntity(t, store, ownerType, "team-2", "Team 2")
+	require.NoError(t, store.CreateBudget(ctx, &tables.TableBudget{ID: "bud-bu", MaxLimit: 100, ResetDuration: "1M", OwnerType: &ownerType, OwnerID: &ownerID}))
+
+	// The file's edit: a new limit, no owner named.
+	require.NoError(t, store.UpdateBudget(ctx, &tables.TableBudget{ID: "bud-bu", MaxLimit: 200, ResetDuration: "1M"}))
+	edited, err := store.GetBudget(ctx, "bud-bu")
+	require.NoError(t, err)
+	assert.Equal(t, 200.0, edited.MaxLimit)
+	require.NotNil(t, edited.OwnerID, "an ownerless write must not detach the budget from its team")
+	assert.Equal(t, ownerType, *edited.OwnerType)
+	assert.Equal(t, ownerID, *edited.OwnerID)
+
+	// Another owner named outright takes it.
+	other := "team-2"
+	require.NoError(t, store.UpdateBudget(ctx, &tables.TableBudget{ID: "bud-bu", MaxLimit: 200, ResetDuration: "1M", OwnerType: &ownerType, OwnerID: &other}))
+	moved, err := store.GetBudget(ctx, "bud-bu")
+	require.NoError(t, err)
+	require.NotNil(t, moved.OwnerID)
+	assert.Equal(t, other, *moved.OwnerID)
+}
+
+// linkTestEntity places one record inside another as its primary parent.
+func linkTestEntity(t *testing.T, store *RDBConfigStore, childType, childID, parentType, parentID string) {
+	t.Helper()
+	require.NoError(t, store.UpsertEntityLink(context.Background(), &tables.TableEntityLink{
+		ChildType: childType, ChildID: childID, ParentType: parentType, ParentID: parentID, IsPrimary: true,
+	}))
 }

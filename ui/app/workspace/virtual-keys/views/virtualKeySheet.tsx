@@ -7,6 +7,7 @@ import { contentLoggingChoice, contentLoggingValue } from "@/components/contentL
 import { MCPClientConfigsEditor } from "@/components/mcp/mcpClientConfigsEditor";
 import { EntityRecordSelector } from "@/components/entitySelectors/entityRecordSelector";
 import { EntityTypeIcon } from "@/components/entities/entityTypeIcon";
+import { useEntityRbac } from "@/hooks/useEntityRbac";
 import { useEntityTypes } from "@/hooks/useEntityTypes";
 import { useGetEntityQuery } from "@/lib/store/apis/entitiesApi";
 import { OWNER_TYPE_USER } from "@/lib/types/entities";
@@ -435,6 +436,7 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 	const UserPicker = getUserPicker();
 	// Owner types come from the deployment's type list.
 	const { types: entityTypes, typeOf } = useEntityTypes();
+	const { allows: canViewOwnerType } = useEntityRbac(RbacOperation.View);
 	// A VK can have at most one user (enforced by a unique index server-side).
 	const assignedUserId = assignedUsers[0]?.id ?? "";
 	const assignedUserLabel = assignedUsers[0]?.name || assignedUsers[0]?.email || assignedUserId;
@@ -450,16 +452,18 @@ export default function VirtualKeySheet({ virtualKey, defaultOwner, onSave, onCa
 	);
 	const lockedOwnerName = lockedOwner?.name || lockedOwnerRecord?.entity?.name || lockedOwner?.id || "";
 
-	// "None", every entity type, and "User" when a user picker is registered. A current owner whose
-	// type is not offered stays listed so the state is never mislabelled.
+	// "None", every entity type the viewer can list records of, and "User" when a user picker is
+	// registered. A current owner whose type is not offered stays listed so the state is never mislabelled.
 	const ownerTypeOptions = (current: string) => {
 		const options = [
 			{ value: "none", label: t("virtualKeys.noAssignment") },
-			...entityTypes.map((type) => ({
-				value: type.slug,
-				label: type.name,
-				icon: <EntityTypeIcon icon={type.icon} slug={type.slug} className="h-3.5 w-3.5" />,
-			})),
+			...entityTypes
+				.filter((type) => canViewOwnerType(type.slug))
+				.map((type) => ({
+					value: type.slug,
+					label: type.name,
+					icon: <EntityTypeIcon icon={type.icon} slug={type.slug} className="h-3.5 w-3.5" />,
+				})),
 			...(UserPicker || current === OWNER_TYPE_USER ? [{ value: OWNER_TYPE_USER, label: t("virtualKeys.ownerUser") }] : []),
 		];
 		if (current && !options.some((o) => o.value === current)) options.push({ value: current, label: current });

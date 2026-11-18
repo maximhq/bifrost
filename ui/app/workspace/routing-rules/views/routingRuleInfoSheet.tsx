@@ -12,6 +12,7 @@ import { getProviderLabel } from "@/lib/constants/logs";
 import { useGetEntityQuery } from "@/lib/store/apis/entitiesApi";
 import { useGetVirtualKeyQuery } from "@/lib/store/apis/governanceApi";
 import { RoutingFallbackWire, RoutingRule } from "@/lib/types/routingRules";
+import { entityRbacResource } from "@/lib/utils/entityRbac";
 import { getScopeLabel } from "@/lib/utils/labels";
 import { normalizeFallback, summarizeTargetsTTFT } from "@/lib/utils/routingRules";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
@@ -50,12 +51,10 @@ function formatRuleValue(value: any): string {
 // find one name is wasted payload. A caller without View on the scope's entity
 // skips the lookup and gets no name.
 function useScopeName(scope: string, scopeId?: string): string | undefined {
-	const hasTeamsAccess = useRbac(RbacResource.Teams, RbacOperation.View);
-	const hasCustomersAccess = useRbac(RbacResource.Customers, RbacOperation.View);
+	const canReadEntity = useRbac(entityRbacResource(scope), RbacOperation.View);
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
 	// Team and customer scopes are records of the built-in types, read through the entity API.
 	const isEntityScope = scope === "team" || scope === "customer";
-	const canReadEntity = scope === "team" ? hasTeamsAccess : hasCustomersAccess;
 	const { data: entityData } = useGetEntityQuery(
 		{ entityType: scope, entityId: scopeId as string },
 		{ skip: !isEntityScope || !scopeId || !canReadEntity },

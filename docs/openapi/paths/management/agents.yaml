@@ -552,6 +552,19 @@ agent-history:
       schema:
         type: string
       description: Accepts repeated parameters or comma-separated values.
+    - name: entity
+      in: query
+      required: false
+      style: form
+      explode: true
+      schema:
+        type: array
+        items:
+          type: string
+          pattern: '^[^:]+:.+$'
+      description: >-
+        Only operations attributed to this organization record, as `<entity_type>:<id>`. Repeat
+        the parameter to name several records; an operation must be attributed to every one.
     - name: project_id
       in: query
       required: false
@@ -842,6 +855,19 @@ agent-history-stats:
       schema:
         type: string
       description: Accepts repeated parameters or comma-separated values.
+    - name: entity
+      in: query
+      required: false
+      style: form
+      explode: true
+      schema:
+        type: array
+        items:
+          type: string
+          pattern: '^[^:]+:.+$'
+      description: >-
+        Only operations attributed to this organization record, as `<entity_type>:<id>`. Repeat
+        the parameter to name several records; an operation must be attributed to every one.
     - name: project_id
       in: query
       required: false
@@ -1027,6 +1053,19 @@ agent-history-histogram:
       schema:
         type: string
       description: Accepts repeated parameters or comma-separated values.
+    - name: entity
+      in: query
+      required: false
+      style: form
+      explode: true
+      schema:
+        type: array
+        items:
+          type: string
+          pattern: '^[^:]+:.+$'
+      description: >-
+        Only operations attributed to this organization record, as `<entity_type>:<id>`. Repeat
+        the parameter to name several records; an operation must be attributed to every one.
     - name: project_id
       in: query
       required: false
@@ -1212,6 +1251,19 @@ agent-history-top-agents:
       schema:
         type: string
       description: Accepts repeated parameters or comma-separated values.
+    - name: entity
+      in: query
+      required: false
+      style: form
+      explode: true
+      schema:
+        type: array
+        items:
+          type: string
+          pattern: '^[^:]+:.+$'
+      description: >-
+        Only operations attributed to this organization record, as `<entity_type>:<id>`. Repeat
+        the parameter to name several records; an operation must be attributed to every one.
     - name: project_id
       in: query
       required: false

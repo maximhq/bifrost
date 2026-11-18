@@ -1735,7 +1735,9 @@ export type RankingDimension =
 	| "user_agent"
 	| "virtual_key"
 	| "model_router"
-	| "complexity_tier";
+	| "complexity_tier"
+	// The records of one entity type, read from each request's entity_ids.
+	| `entity:${string}`;
 
 export interface DimensionRankingTrend {
 	has_previous_period: boolean;

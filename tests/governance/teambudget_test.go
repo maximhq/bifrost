@@ -18,7 +18,7 @@ func TestTeamBudgetExceededWithMultipleVKs(t *testing.T) {
 	teamName := "test-team-budget-exceeded-" + generateRandomID()
 	createTeamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name: teamName,
 			Budgets: []BudgetRequest{{
@@ -28,7 +28,7 @@ func TestTeamBudgetExceededWithMultipleVKs(t *testing.T) {
 		},
 	})
 
-	if createTeamResp.StatusCode != 200 {
+	if createTeamResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d", createTeamResp.StatusCode)
 	}
 
@@ -44,7 +44,7 @@ func TestTeamBudgetExceededWithMultipleVKs(t *testing.T) {
 			Body: CreateVirtualKeyRequest{
 				Name:            "test-vk-" + generateRandomID(),
 				ProviderConfigs: defaultProviderConfigs(),
-				TeamID:          &teamID,
+				Owner:           TeamOwner(teamID),
 				Budgets: []BudgetRequest{{
 					MaxLimit:      1.0, // High VK budget so team is the limiting factor
 					ResetDuration: "1h",
@@ -189,7 +189,7 @@ func TestTeamBudgetCalendarAlignmentAppliesFromNextPeriod(t *testing.T) {
 
 	createResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name: "test-team-calendar-align-" + generateRandomID(),
 			Budgets: []BudgetRequest{{
@@ -198,7 +198,7 @@ func TestTeamBudgetCalendarAlignmentAppliesFromNextPeriod(t *testing.T) {
 			}},
 		},
 	})
-	if createResp.StatusCode != 200 {
+	if createResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d, body %v", createResp.StatusCode, createResp.Body)
 	}
 	teamID := ExtractIDFromResponse(t, createResp)
@@ -214,7 +214,7 @@ func TestTeamBudgetCalendarAlignmentAppliesFromNextPeriod(t *testing.T) {
 	aligned := true
 	updateResp := MakeRequest(t, APIRequest{
 		Method: "PUT",
-		Path:   "/api/governance/teams/" + teamID,
+		Path:   teamsPath + "/" + teamID,
 		Body:   UpdateTeamRequest{CalendarAligned: &aligned},
 	})
 	if updateResp.StatusCode != 200 {
@@ -231,11 +231,11 @@ func TestTeamBudgetCalendarAlignmentAppliesFromNextPeriod(t *testing.T) {
 // teamBudgetLastReset reads the first budget's last_reset off a team.
 func teamBudgetLastReset(t *testing.T, teamID string) time.Time {
 	t.Helper()
-	resp := MakeRequest(t, APIRequest{Method: "GET", Path: "/api/governance/teams/" + teamID})
+	resp := MakeRequest(t, APIRequest{Method: "GET", Path: teamsPath + "/" + teamID})
 	if resp.StatusCode != 200 {
 		t.Fatalf("Failed to read team %s: status %d, body %v", teamID, resp.StatusCode, resp.Body)
 	}
-	team, ok := resp.Body["team"].(map[string]interface{})
+	team, ok := resp.Body["entity"].(map[string]interface{})
 	if !ok {
 		team = resp.Body
 	}
@@ -274,13 +274,13 @@ func TestTeamRateLimitCalendarAlignmentAppliesFromNextPeriod(t *testing.T) {
 	tokenLimit := int64(100000)
 	createResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name:      "test-team-rl-calendar-align-" + generateRandomID(),
 			RateLimit: &CreateRateLimitRequest{TokenMaxLimit: &tokenLimit, TokenResetDuration: &monthly},
 		},
 	})
-	if createResp.StatusCode != 200 {
+	if createResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d, body %v", createResp.StatusCode, createResp.Body)
 	}
 	teamID := ExtractIDFromResponse(t, createResp)
@@ -291,7 +291,7 @@ func TestTeamRateLimitCalendarAlignmentAppliesFromNextPeriod(t *testing.T) {
 	aligned := true
 	updateResp := MakeRequest(t, APIRequest{
 		Method: "PUT",
-		Path:   "/api/governance/teams/" + teamID,
+		Path:   teamsPath + "/" + teamID,
 		Body:   UpdateTeamRequest{CalendarAligned: &aligned},
 	})
 	if updateResp.StatusCode != 200 {
@@ -308,11 +308,11 @@ func TestTeamRateLimitCalendarAlignmentAppliesFromNextPeriod(t *testing.T) {
 // teamRateLimitTokenLastReset reads a team's rate-limit token reset stamp.
 func teamRateLimitTokenLastReset(t *testing.T, teamID string) time.Time {
 	t.Helper()
-	resp := MakeRequest(t, APIRequest{Method: "GET", Path: "/api/governance/teams/" + teamID})
+	resp := MakeRequest(t, APIRequest{Method: "GET", Path: teamsPath + "/" + teamID})
 	if resp.StatusCode != 200 {
 		t.Fatalf("Failed to read team %s: status %d, body %v", teamID, resp.StatusCode, resp.Body)
 	}
-	team, ok := resp.Body["team"].(map[string]interface{})
+	team, ok := resp.Body["entity"].(map[string]interface{})
 	if !ok {
 		team = resp.Body
 	}
@@ -345,13 +345,13 @@ func TestTeamResetBudgetUsageClearsSpend(t *testing.T) {
 
 	createTeamResp := MakeRequest(t, APIRequest{
 		Method: "POST",
-		Path:   "/api/governance/teams",
+		Path:   teamsPath,
 		Body: CreateTeamRequest{
 			Name:    "test-team-reset-usage-" + generateRandomID(),
 			Budgets: []BudgetRequest{{MaxLimit: 50, ResetDuration: "1M"}},
 		},
 	})
-	if createTeamResp.StatusCode != 200 {
+	if createTeamResp.StatusCode != 201 {
 		t.Fatalf("Failed to create team: status %d, body %v", createTeamResp.StatusCode, createTeamResp.Body)
 	}
 	teamID := ExtractIDFromResponse(t, createTeamResp)
@@ -362,7 +362,7 @@ func TestTeamResetBudgetUsageClearsSpend(t *testing.T) {
 		Path:   "/api/governance/virtual-keys",
 		Body: CreateVirtualKeyRequest{
 			Name:            "test-vk-team-reset-" + generateRandomID(),
-			TeamID:          &teamID,
+			Owner:           TeamOwner(teamID),
 			ProviderConfigs: defaultProviderConfigs(),
 		},
 	})
@@ -380,7 +380,7 @@ func TestTeamResetBudgetUsageClearsSpend(t *testing.T) {
 	resetUsage := true
 	updateResp := MakeRequest(t, APIRequest{
 		Method: "PUT",
-		Path:   "/api/governance/teams/" + teamID,
+		Path:   teamsPath + "/" + teamID,
 		Body: UpdateTeamRequest{
 			Budgets:          &[]BudgetRequest{{MaxLimit: 60, ResetDuration: "1M"}},
 			ResetBudgetUsage: &resetUsage,
@@ -415,11 +415,11 @@ func spendVia(t *testing.T, vkValue string) {
 // teamBudgetUsage reads the first budget's current usage off a team.
 func teamBudgetUsage(t *testing.T, teamID string) float64 {
 	t.Helper()
-	resp := MakeRequest(t, APIRequest{Method: "GET", Path: "/api/governance/teams/" + teamID})
+	resp := MakeRequest(t, APIRequest{Method: "GET", Path: teamsPath + "/" + teamID})
 	if resp.StatusCode != 200 {
 		t.Fatalf("Failed to read team %s: status %d", teamID, resp.StatusCode)
 	}
-	team, ok := resp.Body["team"].(map[string]interface{})
+	team, ok := resp.Body["entity"].(map[string]interface{})
 	if !ok {
 		team = resp.Body
 	}

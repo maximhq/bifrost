@@ -148,6 +148,7 @@ logs:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/stop_reasons"
       - $ref: "#/_histogram-parameters/user_agents"
       - $ref: "#/_histogram-parameters/apps"
@@ -401,6 +402,7 @@ logs-stats:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/stop_reasons"
       - $ref: "#/_histogram-parameters/user_agents"
       - $ref: "#/_histogram-parameters/apps"
@@ -659,6 +661,7 @@ logs-search:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/start_time"
       - $ref: "#/_histogram-parameters/end_time"
       - $ref: "#/_histogram-parameters/period"
@@ -783,6 +786,7 @@ logs-histogram:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/project_ids"
       - $ref: "#/_histogram-parameters/topic_ids"
       - $ref: "#/_histogram-parameters/routing_rule_ids"
@@ -879,6 +883,7 @@ logs-histogram-tokens:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/stop_reasons"
       - $ref: "#/_histogram-parameters/tool_call_names"
       - $ref: "#/_histogram-parameters/user_agents"
@@ -958,6 +963,7 @@ logs-histogram-cost:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/stop_reasons"
       - $ref: "#/_histogram-parameters/tool_call_names"
       - $ref: "#/_histogram-parameters/user_agents"
@@ -1045,6 +1051,7 @@ logs-histogram-models:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/stop_reasons"
       - $ref: "#/_histogram-parameters/tool_call_names"
       - $ref: "#/_histogram-parameters/user_agents"
@@ -1125,6 +1132,7 @@ logs-histogram-latency:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/stop_reasons"
       - $ref: "#/_histogram-parameters/tool_call_names"
       - $ref: "#/_histogram-parameters/user_agents"
@@ -1204,6 +1212,7 @@ logs-histogram-cost-by-provider:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/stop_reasons"
       - $ref: "#/_histogram-parameters/tool_call_names"
       - $ref: "#/_histogram-parameters/user_agents"
@@ -1283,6 +1292,7 @@ logs-histogram-tokens-by-provider:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/stop_reasons"
       - $ref: "#/_histogram-parameters/tool_call_names"
       - $ref: "#/_histogram-parameters/user_agents"
@@ -1362,6 +1372,7 @@ logs-histogram-latency-by-provider:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/stop_reasons"
       - $ref: "#/_histogram-parameters/tool_call_names"
       - $ref: "#/_histogram-parameters/user_agents"
@@ -1424,6 +1435,7 @@ logs-histogram-throughput:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/project_ids"
       - $ref: "#/_histogram-parameters/topic_ids"
       - $ref: "#/_histogram-parameters/routing_rule_ids"
@@ -1502,6 +1514,7 @@ logs-histogram-throughput-by-provider:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/project_ids"
       - $ref: "#/_histogram-parameters/topic_ids"
       - $ref: "#/_histogram-parameters/routing_rule_ids"
@@ -1814,6 +1827,21 @@ _histogram-parameters:
     description: Comma-separated list of business unit IDs to filter by
     schema:
       type: string
+  entity:
+    name: entity
+    in: query
+    description: >-
+      Only rows attributed to this organization record, as `<entity_type>:<id>` (for example
+      `team:eng` or a custom type such as `region:emea`). Repeat the parameter to name several
+      records; a row must be attributed to every one. A value without both a type and an id is
+      refused with 400.
+    style: form
+    explode: true
+    schema:
+      type: array
+      items:
+        type: string
+        pattern: '^[^:]+:.+$'
   project_ids:
     name: project_ids
     in: query
@@ -2143,6 +2171,21 @@ _mcp-filter-parameters:
     description: Comma-separated list of business unit IDs to filter by
     schema:
       type: string
+  entity:
+    name: entity
+    in: query
+    description: >-
+      Only rows attributed to this organization record, as `<entity_type>:<id>` (for example
+      `team:eng` or a custom type such as `region:emea`). Repeat the parameter to name several
+      records; a row must be attributed to every one. A value without both a type and an id is
+      refused with 400.
+    style: form
+    explode: true
+    schema:
+      type: array
+      items:
+        type: string
+        pattern: '^[^:]+:.+$'
   project_ids:
     name: project_ids
     in: query
@@ -2413,6 +2456,7 @@ mcp-logs:
       - $ref: "#/_mcp-filter-parameters/team_ids"
       - $ref: "#/_mcp-filter-parameters/customer_ids"
       - $ref: "#/_mcp-filter-parameters/business_unit_ids"
+      - $ref: "#/_mcp-filter-parameters/entity"
       - $ref: "#/_mcp-filter-parameters/project_ids"
       - $ref: "#/_mcp-filter-parameters/device_ids"
       - $ref: "#/_mcp-filter-parameters/agent_names"
@@ -2583,6 +2627,7 @@ mcp-logs-stats:
       - $ref: "#/_mcp-filter-parameters/team_ids"
       - $ref: "#/_mcp-filter-parameters/customer_ids"
       - $ref: "#/_mcp-filter-parameters/business_unit_ids"
+      - $ref: "#/_mcp-filter-parameters/entity"
       - $ref: "#/_mcp-filter-parameters/project_ids"
       - $ref: "#/_mcp-filter-parameters/device_ids"
       - $ref: "#/_mcp-filter-parameters/agent_names"
@@ -2808,6 +2853,7 @@ logs-rankings:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/project_ids"
       - $ref: "#/_histogram-parameters/topic_ids"
       - $ref: "#/_histogram-parameters/routing_rule_ids"
@@ -2903,6 +2949,7 @@ logs-rankings-by-dimension:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/project_ids"
       - $ref: "#/_histogram-parameters/topic_ids"
       - $ref: "#/_histogram-parameters/routing_rule_ids"
@@ -2994,6 +3041,7 @@ logs-rankings-users:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/project_ids"
       - $ref: "#/_histogram-parameters/topic_ids"
       - $ref: "#/_histogram-parameters/start_time"
@@ -3056,6 +3104,7 @@ logs-dashboard:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/project_ids"
       - $ref: "#/_histogram-parameters/topic_ids"
       - $ref: "#/_histogram-parameters/routing_rule_ids"
@@ -3176,6 +3225,7 @@ logs-histogram-cost-by-dimension:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/stop_reasons"
       - $ref: "#/_histogram-parameters/tool_call_names"
       - $ref: "#/_histogram-parameters/user_agents"
@@ -3262,6 +3312,7 @@ logs-histogram-tokens-by-dimension:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/stop_reasons"
       - $ref: "#/_histogram-parameters/tool_call_names"
       - $ref: "#/_histogram-parameters/user_agents"
@@ -3348,6 +3399,7 @@ logs-histogram-latency-by-dimension:
       - $ref: "#/_histogram-parameters/customer_ids"
       - $ref: "#/_histogram-parameters/user_ids"
       - $ref: "#/_histogram-parameters/business_unit_ids"
+      - $ref: "#/_histogram-parameters/entity"
       - $ref: "#/_histogram-parameters/stop_reasons"
       - $ref: "#/_histogram-parameters/tool_call_names"
       - $ref: "#/_histogram-parameters/user_agents"
@@ -3408,6 +3460,7 @@ mcp-logs-histogram:
       - $ref: "#/_mcp-filter-parameters/team_ids"
       - $ref: "#/_mcp-filter-parameters/customer_ids"
       - $ref: "#/_mcp-filter-parameters/business_unit_ids"
+      - $ref: "#/_mcp-filter-parameters/entity"
       - $ref: "#/_mcp-filter-parameters/project_ids"
       - $ref: "#/_mcp-filter-parameters/device_ids"
       - $ref: "#/_mcp-filter-parameters/agent_names"
@@ -3466,6 +3519,7 @@ mcp-logs-histogram-latency:
       - $ref: "#/_mcp-filter-parameters/team_ids"
       - $ref: "#/_mcp-filter-parameters/customer_ids"
       - $ref: "#/_mcp-filter-parameters/business_unit_ids"
+      - $ref: "#/_mcp-filter-parameters/entity"
       - $ref: "#/_mcp-filter-parameters/project_ids"
       - $ref: "#/_mcp-filter-parameters/device_ids"
       - $ref: "#/_mcp-filter-parameters/agent_names"
@@ -3522,6 +3576,7 @@ mcp-logs-histogram-cost:
       - $ref: "#/_mcp-filter-parameters/team_ids"
       - $ref: "#/_mcp-filter-parameters/customer_ids"
       - $ref: "#/_mcp-filter-parameters/business_unit_ids"
+      - $ref: "#/_mcp-filter-parameters/entity"
       - $ref: "#/_mcp-filter-parameters/project_ids"
       - $ref: "#/_mcp-filter-parameters/device_ids"
       - $ref: "#/_mcp-filter-parameters/agent_names"
@@ -3578,6 +3633,7 @@ mcp-logs-histogram-top-tools:
       - $ref: "#/_mcp-filter-parameters/team_ids"
       - $ref: "#/_mcp-filter-parameters/customer_ids"
       - $ref: "#/_mcp-filter-parameters/business_unit_ids"
+      - $ref: "#/_mcp-filter-parameters/entity"
       - $ref: "#/_mcp-filter-parameters/project_ids"
       - $ref: "#/_mcp-filter-parameters/device_ids"
       - $ref: "#/_mcp-filter-parameters/agent_names"
