@@ -96,14 +96,17 @@ func BankTierExamples(bank complexity.EditableKeywordConfig) map[string][]string
 }
 
 // TierExamples picks each tier's examples from the router's phrases: those
-// not in the shipped defaults, in the router's order, at most MaxTierExamples
-// per tier. Phrases are compared the way the router embeds them, so a default
-// that differs only in case or spacing is still a default.
+// not in the shipped defaults of their tier, in the router's order, at most
+// MaxTierExamples per tier. A shipped phrase moved to another tier was put
+// there by the administrator, so it is an example of that tier. Phrases are
+// compared the way the router embeds them, so a default that differs only in
+// case or spacing is still a default.
 func TierExamples(live []Phrase, defaults map[string][]string) map[string][]string {
 	shipped := make(map[string]bool)
-	for _, phrases := range defaults {
+	for tier, phrases := range defaults {
+		tier = strings.ToUpper(strings.TrimSpace(tier))
 		for _, p := range phrases {
-			shipped[normalizePhrase(p)] = true
+			shipped[tier+"\x00"+normalizePhrase(p)] = true
 		}
 	}
 	out := make(map[string][]string)
@@ -111,7 +114,7 @@ func TierExamples(live []Phrase, defaults map[string][]string) map[string][]stri
 	for _, p := range live {
 		key := normalizePhrase(p.Text)
 		tier := strings.ToUpper(strings.TrimSpace(p.Tier))
-		if key == "" || shipped[key] || seen[key] || !validTier(tier) || len(out[tier]) >= MaxTierExamples {
+		if key == "" || shipped[tier+"\x00"+key] || seen[key] || !validTier(tier) || len(out[tier]) >= MaxTierExamples {
 			continue
 		}
 		seen[key] = true

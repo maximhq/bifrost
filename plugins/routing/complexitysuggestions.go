@@ -1398,13 +1398,22 @@ func SuggestionTierDefaults(cfg *complexity.AnalyzerConfig) (string, map[string]
 		guidance = cfg.LLM.Prompt
 	}
 	criteria := cfg.Decision.ResolvedCriteria()
+	// A judge's criteria hold at most the released number of signals per tier,
+	// fewer than a router's tiers can, so the judge gets each tier's first ones.
+	for tier, c := range criteria {
+		if len(c.Signals) > configstore.MaxComplexityDecisionReleasedItems {
+			c.Signals = append([]string{}, c.Signals[:configstore.MaxComplexityDecisionReleasedItems]...)
+			criteria[tier] = c
+		}
+	}
 	if cfg.Classifier == complexity.ClassifierDecision {
 		// A decision-model router's tiers are described by its decision
-		// guidance, examples included, so the judge is told the same: the
-		// tier definitions are its criteria's definitions and signals, not
+		// guidance, so the judge is told its definitions and signals, not
 		// the llm block's prompt, which this router does not classify with.
-		// The llm prompt shows the examples its administrator wrote, as a
-		// semantic router's shows its phrases.
+		// As examples it gets those the administrator wrote, at most
+		// MaxTierExamples per tier, as a semantic router's judge gets its
+		// phrases: every tier call sends them, and a judge's criteria, once
+		// edited, are stored where released gateways read them.
 		guidance = decisionTierGuidance(criteria)
 		var live []suggest.Phrase
 		for _, tier := range complexity.OrderedTiers() {
@@ -1416,7 +1425,12 @@ func SuggestionTierDefaults(cfg *complexity.AnalyzerConfig) (string, map[string]
 		for tier, c := range configstore.DefaultComplexityDecisionGuidance().Criteria {
 			shipped[tier] = c.Examples
 		}
-		return suggest.TierPrompt(guidance, suggest.TierExamples(live, shipped)), criteria
+		examples := suggest.TierExamples(live, shipped)
+		for tier, c := range criteria {
+			c.Examples = append([]string{}, examples[tier]...)
+			criteria[tier] = c
+		}
+		return suggest.TierPrompt(guidance, examples), criteria
 	}
 	examples := suggest.BankTierExamples(cfg.Keywords)
 	for tier, c := range criteria {
