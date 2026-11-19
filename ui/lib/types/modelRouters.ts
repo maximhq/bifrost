@@ -204,6 +204,8 @@ export interface SemanticStatusInfo {
 	// The shipped phrase-suggestion instructions, for the instructions editor.
 	suggestion_default_instructions?: string;
 	suggestion_default_tier_instructions?: string;
+	// A decision-model router's example step; model routers only.
+	suggestion_default_example_instructions?: string;
 	suggestion_default_tier_prompt?: string;
 	suggestion_default_tier_criteria?: SuggestionTierDefaults["criteria"];
 }
@@ -777,6 +779,22 @@ export interface SuggestionImpactTier {
 	model?: { provider: string; model: string };
 }
 
+// A request a decision-model router's decision model was asked about twice:
+// with the router's guidance as it is and with the draft added.
+export interface DecisionRouting {
+	tier: string;
+	confidence?: number;
+}
+
+export interface TestedRequest {
+	log_id: string;
+	// Empty when the request's text is gone or hidden from the reader.
+	text: string;
+	current: DecisionRouting;
+	with_examples: DecisionRouting;
+	changed: boolean;
+}
+
 // What a draft phrase bank would do to a router's recent captured traffic.
 // Costs are dollars over the window, for the changed requests only.
 export interface SuggestionImpact {
@@ -792,6 +810,45 @@ export interface SuggestionImpact {
 	savings: number;
 	priced: number;
 	unpriced: number;
+}
+
+// A decision-model router's impact report: a replay's report over a sample of
+// the window asked about with and without the draft, the staged suggestions'
+// own requests (focus), what the decision-model calls cost (USD), how many
+// sampled requests the decision model did not answer (left out), and how many
+// staged requests it did not answer (left out of focus).
+export interface ImpactCheckReport extends SuggestionImpact {
+	focus: TestedRequest[];
+	test_cost: number;
+	unanswered?: number;
+	focus_unanswered?: number;
+	// Why the changes could not be priced; the tier changes still stand.
+	pricing_error?: string;
+}
+
+export type ImpactCheckStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+export type ImpactCheckStage = "reading" | "asking" | "pricing";
+
+// A decision-model router's impact check: a job that asks its decision model
+// about the window's requests with and without a draft. Its report is set
+// once it succeeded.
+export interface ImpactCheck {
+	id: string;
+	status: ImpactCheckStatus;
+	stage?: ImpactCheckStage;
+	// 0 is the whole window.
+	max_requests: number;
+	window_seconds?: number;
+	// The draft the check was started with, as impactCheckDraft named it.
+	draft_key?: string;
+	total: number;
+	to_ask: number;
+	asked: number;
+	cost: number;
+	error?: string;
+	created_at: string;
+	completed_at?: string;
+	report?: ImpactCheckReport;
 }
 
 export interface SuggestionRunEstimate {
