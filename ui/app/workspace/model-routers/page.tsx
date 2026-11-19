@@ -5,6 +5,9 @@ import RouterDetailView from "./views/routerDetailView";
 import { RoutersTable } from "./views/routersTable";
 import RouterWizard from "./views/routerWizard";
 
+// LEAVE_ROUTER_PAGE clears the router page's own state from the URL.
+const LEAVE_ROUTER_PAGE = { tab: null, view: null, check: null } as const;
+
 // ModelRoutersPage is the Routers section: the list of model routers, a
 // router's own page when the URL names one, and the full-page wizard that
 // creates one.
@@ -15,8 +18,12 @@ export default function ModelRoutersPage() {
 			router: parseAsString,
 			action: parseAsString,
 			create: parseAsBoolean.withDefault(false),
-			// The router page's own tab, cleared when leaving it.
+			// The router page's own tab, suggestions view and impact check,
+			// cleared when leaving it so the next router's page does not open
+			// on them.
 			tab: parseAsString,
+			view: parseAsString,
+			check: parseAsString,
 		},
 		{ history: "push" },
 	);
@@ -37,7 +44,7 @@ export default function ModelRoutersPage() {
 		return (
 			<RouterWizard
 				onCancel={() => void setUrlState({ create: false }, { history: "replace" })}
-				onCreated={(id) => void setUrlState({ router: id, tab: null, create: false }, { history: "replace" })}
+				onCreated={(id) => void setUrlState({ router: id, ...LEAVE_ROUTER_PAGE, create: false }, { history: "replace" })}
 			/>
 		);
 	}
@@ -47,9 +54,13 @@ export default function ModelRoutersPage() {
 	return (
 		<div className="no-padding-parent mx-auto flex h-[calc(var(--app-content-viewport)_-_var(--app-bottom-padding))] min-h-0 w-full flex-col overflow-hidden p-4">
 			{urlState.router ? (
-				<RouterDetailView key={urlState.router} routerId={urlState.router} onBack={() => void setUrlState({ router: null, tab: null })} />
+				<RouterDetailView
+					key={urlState.router}
+					routerId={urlState.router}
+					onBack={() => void setUrlState({ router: null, ...LEAVE_ROUTER_PAGE })}
+				/>
 			) : (
-				<RoutersTable onOpenRouter={(id) => void setUrlState({ router: id, tab: null })} onCreate={openWizard} />
+				<RoutersTable onOpenRouter={(id) => void setUrlState({ router: id, ...LEAVE_ROUTER_PAGE })} onCreate={openWizard} />
 			)}
 		</div>
 	);

@@ -12,6 +12,8 @@ import {
 	AnalyzerConfig,
 	DecisionGuidanceDefaults,
 	DecisionTier,
+	EditableKeywordConfig,
+	MAX_DECISION_EXAMPLES,
 	MAX_SEMANTIC_PHRASES,
 	ModelRouter,
 	Suggestion,
@@ -30,26 +32,42 @@ import {
 	withGeneratedTierCriteriaCleared,
 	countCanonicalSemanticPhrases,
 	decisionCriteriaFromDefaults,
-	decisionGuidanceFormValues,
 	DEFAULT_FORM_VALUES,
 	getDecisionProviderState,
+	guidanceEdited,
+	hydratedGuidanceEdited,
+	type DecisionGuidanceField,
+	type HydratedGuidance,
 	isDecisionGuidanceDefault,
-	isDecisionGuidanceEmpty,
 	KnownTierDefaults,
 	lastKnownTierDefaults,
 	shouldSeedLLMPrompt,
 	tierCriteriaReseedValues,
 	toAnalyzerPayload,
 	toFormValues,
+	unsetDecisionGuidanceFills,
 } from "./classifierFormSchema";
 import {
 	addPhrases,
+	exampleLists,
 	newPhrases,
 	removePhrases,
 	replacePhrase,
+	entryToUnstage,
+	stagedEntryOf,
 	StagedSuggestion,
 	stagedPhraseCount,
+	StageResult,
+	stagingReady,
+	stagingRefusal,
+	stagingRoom,
 	stillStaged,
+	withStaged,
+	withStagedEdit,
+	withoutStaged,
+	SuggestionKind,
+	withExampleLists,
+	guidanceIsSavedWithStaged,
 } from "./suggestions.utils";
 
 // Embedding-capable providers gate the semantic classifier: built-ins are listed
@@ -171,6 +189,29 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 		handleSubmit,
 		formState: { errors, dirtyFields, isDirty, isSubmitted },
 	} = form;
+	// Read by effects that must not rerun on every edit.
+	const dirtyFieldsRef = useRef(dirtyFields);
+	dirtyFieldsRef.current = dirtyFields;
+	// What the shipped defaults filled guidance fields with since the last
+	// reset: a filled field cleared again is an edit the form does not mark
+	// dirty (guidanceEdited), so it is neither filled again nor waited for.
+	const hydratedGuidance = useRef<HydratedGuidance>({});
+	const resetForm = useCallback(
+		(values: AnalyzerFormValues) => {
+			hydratedGuidance.current = {};
+			reset(values);
+		},
+		[reset],
+	);
+	const isGuidanceEdited = useCallback(
+		(tier: DecisionTier, field: DecisionGuidanceField) =>
+			guidanceEdited(
+				(t, f) => Boolean(dirtyFieldsRef.current.decision?.criteria?.[t]?.[f]),
+				hydratedGuidance.current,
+				getValues("decision"),
+			)(tier, field),
+		[getValues],
+	);
 
 	const liveClassifier = watch("classifier");
 	const liveSemantic = watch("semantic");
@@ -212,6 +253,15 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 		dirtyFields.decision?.timeout ||
 		dirtyFields.decision?.min_confidence,
 	);
+	// What an impact check asks the decision model with is the saved router's:
+	// its provider, model, the turns it reads and its timeout (not the
+	// confidence floor, which a check does not apply).
+	const unsavedDecisionCheckSettings = Boolean(
+		dirtyFields.decision?.provider ||
+		dirtyFields.decision?.model ||
+		dirtyFields.decision?.previous_message_count ||
+		dirtyFields.decision?.timeout,
+	);
 	const hasUnsavedLLMSettingsChanges = Object.entries(dirtyFields.llm ?? {}).some(([field, dirty]) => field !== "prompt" && Boolean(dirty));
 	const hasUnsavedEmbeddingConfigChanges = Object.values(dirtyFields.semantic ?? {}).some(Boolean) || hasUnsavedLLMSettingsChanges;
 
@@ -249,7 +299,7 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 	// The suggestions tab's pending count: the counts alone, so one row is read.
 	const { data: openSuggestions } = useGetComplexitySuggestionsQuery(
 		{ statuses: ["open"], routerId: routerId ?? "", limit: 1 },
-		{ skip: isCreating || savedRouter?.mode === "conditional" || liveClassifier !== "semantic" },
+		{ skip: isCreating || savedRouter?.mode === "conditional" || (liveClassifier !== "semantic" && liveClassifier !== "decision") },
 	);
 
 	const totalPhrases = useMemo(
@@ -262,9 +312,37 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 		[liveKeywords],
 	);
 
-	// A staged phrase removed from its list on the configuration tab means the
+	// What staging adds a suggestion to: a semantic router's phrase lists, or a
+	// decision-model router's tier examples, read as lists of the same shape.
+	const stagingKind: SuggestionKind = liveClassifier === "decision" ? "examples" : "phrases";
+	const readStagingLists = (kind: SuggestionKind = stagingKind): EditableKeywordConfig =>
+		kind === "examples" ? exampleLists(getValues("decision.criteria")) : getValues("keywords");
+	const writeStagingLists = (lists: EditableKeywordConfig, validate: boolean, kind: SuggestionKind = stagingKind) => {
+		if (kind === "examples") {
+			setValue("decision.criteria", withExampleLists(getValues("decision.criteria"), lists), {
+				shouldDirty: true,
+				shouldValidate: validate,
+			});
+		} else {
+			setValue("keywords", lists, { shouldDirty: true, shouldValidate: validate });
+		}
+	};
+	const liveStagingLists = useMemo(
+		() => (stagingKind === "examples" ? (liveDecisionCriteria ? exampleLists(liveDecisionCriteria) : undefined) : liveKeywords),
+		[stagingKind, liveDecisionCriteria, liveKeywords],
+	);
+	// Shipped guidance initializes untouched drafts; an empty edited prompt is
+	// valid and means "use default guidance" when saved.
+	const defaultLLMPrompt = semanticStatus?.llm_default_prompt ?? createDefaults?.llmPrompt ?? "";
+	const decisionDefaults = semanticStatus?.decision_defaults ?? createDefaults?.decision;
+	const canStage = stagingReady(stagingKind, liveDecisionCriteria, decisionDefaults, saved?.decision, isGuidanceEdited);
+
+	// A staged item removed from its list on the configuration tab means the
 	// suggestion is no longer being accepted, so staging follows the lists.
-	const activeStaged = useMemo(() => (liveKeywords ? stillStaged(staged, liveKeywords) : []), [staged, liveKeywords]);
+	const activeStaged = useMemo(
+		() => (liveStagingLists ? stillStaged(staged, stagingKind, liveStagingLists) : []),
+		[staged, stagingKind, liveStagingLists],
+	);
 	const pendingSuggestions = Math.max(0, (openSuggestions?.counts.open ?? 0) - activeStaged.length);
 
 	// stageSuggestion adds a suggestion's phrases to its tier's draft list and
@@ -272,44 +350,54 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 	// Staging is closed while a save is in flight: the save sends the lists as
 	// they were when it started, and the reset after it would drop anything
 	// staged since.
-	const stageSuggestion = (suggestion: Suggestion, tier: DecisionTier, phrases: string[]): number => {
-		if (isSaving) return 0;
+	// Each acceptance is named, so the Undo shown for it takes back no later one.
+	const stageTokens = useRef(0);
+	const stageSuggestion = (suggestion: Suggestion, tier: DecisionTier, phrases: string[]): StageResult => {
+		if (isSaving) return { added: 0, refusal: null };
+		if (!canStage) return { added: 0, refusal: "notReady" };
 		// Read from the form, not the render: a drop of several rows stages them
 		// one after another before the page renders again.
-		const keywords = getValues("keywords");
-		const room = Math.max(0, MAX_SEMANTIC_PHRASES - countCanonicalSemanticPhrases(keywords).total);
-		const adding = newPhrases(keywords, phrases).slice(0, room);
-		if (adding.length === 0) return 0;
-		setValue("keywords", addPhrases(keywords, tier, adding), { shouldDirty: true, shouldValidate: isSubmitted });
-		setStaged((current) => [...current.filter((entry) => entry.id !== suggestion.id), { id: suggestion.id, tier, phrases: adding }]);
-		return adding.length;
+		const lists = readStagingLists();
+		const room =
+			stagingKind === "phrases"
+				? Math.max(0, MAX_SEMANTIC_PHRASES - countCanonicalSemanticPhrases(lists).total)
+				: stagingRoom(stagingKind, lists, tier, MAX_SEMANTIC_PHRASES, MAX_DECISION_EXAMPLES);
+		const adding = newPhrases(lists, phrases);
+		const refusal = stagingRefusal(adding.length, room);
+		if (refusal) return { added: 0, refusal };
+		writeStagingLists(addPhrases(lists, tier, adding), isSubmitted);
+		const token = ++stageTokens.current;
+		setStaged((current) => withStaged(current, { id: suggestion.id, kind: stagingKind, tier, phrases: adding, token }));
+		return { added: adding.length, refusal: null, token };
 	};
-	const unstageSuggestion = (id: string) => {
+	// unstageSuggestion takes back the suggestion's entry of the kind given,
+	// the current one unless the caller staged it as another (an Undo after
+	// the draft changed classifier), from that kind's lists. The entry is read
+	// against those lists, so it is found whatever kind the draft is on now.
+	// A token, from an acceptance's Undo, takes back only that acceptance.
+	const unstageSuggestion = (id: string, kind: SuggestionKind = stagingKind, token?: number) => {
 		if (isSaving) return;
-		const entry = activeStaged.find((candidate) => candidate.id === id);
-		if (entry) setValue("keywords", removePhrases(getValues("keywords"), entry.tier, entry.phrases), { shouldDirty: true });
-		setStaged((current) => current.filter((candidate) => candidate.id !== id));
+		const entry = entryToUnstage(staged, id, kind, readStagingLists, token);
+		if (!entry) return;
+		writeStagingLists(removePhrases(readStagingLists(kind), entry.tier, entry.phrases), false, kind);
+		setStaged((current) => withoutStaged(current, id, kind));
 	};
 	// editStagedPhrase reports whether the edit was taken, so a refused one
 	// can put its input back to the phrase that will be saved.
 	const editStagedPhrase = (id: string, from: string, to: string): boolean => {
-		const entry = activeStaged.find((candidate) => candidate.id === id);
+		const entry = stagedEntryOf(activeStaged, id, stagingKind);
 		if (!entry || isSaving) return false;
-		const keywords = getValues("keywords");
-		// An edit that collides with a phrase already in the bank is refused, as
+		const lists = readStagingLists();
+		// An edit that collides with an item already in the lists is refused, as
 		// the gateway would refuse the duplicate on save.
-		if (newPhrases(removePhrases(keywords, entry.tier, [from]), [to]).length === 0) {
-			toast.info(tcpx("suggestions.alreadyInBank"), { position: "top-right" });
+		if (newPhrases(removePhrases(lists, entry.tier, [from]), [to]).length === 0) {
+			toast.info(stagingKind === "examples" ? tcpx("suggestions.alreadyInExamples") : tcpx("suggestions.alreadyInBank"), {
+				position: "top-right",
+			});
 			return false;
 		}
-		setValue("keywords", replacePhrase(keywords, entry.tier, from, to.trim()), { shouldDirty: true });
-		setStaged((current) =>
-			current.map((candidate) =>
-				candidate.id === id
-					? { ...candidate, phrases: candidate.phrases.map((phrase) => (phrase === from ? to.trim() : phrase)) }
-					: candidate,
-			),
-		);
+		writeStagingLists(replacePhrase(lists, entry.tier, from, to.trim()), false);
+		setStaged((current) => withStagedEdit(current, id, stagingKind, from, to.trim()));
 		return true;
 	};
 
@@ -317,18 +405,15 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 	// lists, leaving the rest of the draft as it is.
 	const discardStaged = () => {
 		if (isSaving) return;
-		let keywords = getValues("keywords");
-		for (const entry of activeStaged) keywords = removePhrases(keywords, entry.tier, entry.phrases);
-		setValue("keywords", keywords, { shouldDirty: true, shouldValidate: isSubmitted });
-		setStaged([]);
+		let lists = readStagingLists();
+		for (const entry of activeStaged) lists = removePhrases(lists, entry.tier, entry.phrases);
+		writeStagingLists(lists, isSubmitted);
+		// Entries staged into the other kind's lists stay, as their items do.
+		setStaged((current) => current.filter((entry) => entry.kind !== stagingKind));
 		setSubmitError(null);
 		setInvalidFields(0);
 	};
 
-	// Shipped guidance initializes untouched drafts; an empty edited prompt is
-	// valid and means "use default guidance" when saved.
-	const defaultLLMPrompt = semanticStatus?.llm_default_prompt ?? createDefaults?.llmPrompt ?? "";
-	const decisionDefaults = semanticStatus?.decision_defaults ?? createDefaults?.decision;
 	// What the suggestions tier step sends while nothing is edited, rendered
 	// by the gateway from the saved router. A router being created has none.
 	const tierDefaultPrompt = semanticStatus?.suggestion_default_tier_prompt;
@@ -402,19 +487,42 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 	}, [saved, isClassifierConfigured, hasPendingSave, willReembedAll, liveKeywords, cachedPhrases]);
 
 	useEffect(() => {
-		if (!saved || isDirty || promptEdited.current) return;
-		reset(toFormValues(saved, decisionDefaults, tierDefaults));
+		// A cleared field the defaults filled is an edit the form does not mark
+		// dirty, so it holds the reset back as any other edit does.
+		if (!saved || isDirty || promptEdited.current || hydratedGuidanceEdited(hydratedGuidance.current, isGuidanceEdited)) return;
+		resetForm(toFormValues(saved, decisionDefaults, tierDefaults));
 		setSubmitError(null);
-	}, [saved, isDirty, reset, decisionDefaults, tierDefaults]);
+	}, [saved, isDirty, resetForm, decisionDefaults, tierDefaults, isGuidanceEdited]);
+
+	// An impact check adds the staged examples to the saved guidance, so it
+	// tests the draft only while the draft's guidance is exactly that.
+	const savedCheckCriteria = useMemo(
+		() => (saved ? toFormValues(saved, decisionDefaults, tierDefaults).decision.criteria : undefined),
+		[saved, decisionDefaults, tierDefaults],
+	);
+	const checkGuidanceMatches =
+		stagingKind !== "examples" ||
+		!liveDecisionCriteria ||
+		!savedCheckCriteria ||
+		guidanceIsSavedWithStaged(liveDecisionCriteria, savedCheckCriteria, activeStaged);
+	// While the draft changes what a check asks with (its decision settings, or
+	// guidance beyond the staged examples) and the change is not saved, a check
+	// would not test what Apply saves.
+	const hasUnsavedDecisionCheckChanges = unsavedDecisionCheckSettings || !checkGuidanceMatches;
 
 	// Status usually lands after the config, so guidance the form hydrated
-	// without defaults is filled in once they arrive. Only still-empty guidance
-	// is touched, so an operator's edits are never overwritten.
+	// without defaults is filled in once they arrive, field by field: each with
+	// no saved override that is still empty and was not edited, even when other
+	// fields are set or edited, so an operator's edits are never overwritten.
 	useEffect(() => {
-		if (!saved || !decisionDefaults || !isDecisionGuidanceEmpty(getValues("decision"))) return;
-		const seeded = decisionGuidanceFormValues(saved.decision, decisionDefaults);
-		setValue("decision.criteria", seeded.criteria, { shouldDirty: false });
-	}, [saved, decisionDefaults, getValues, setValue]);
+		if (!saved || !decisionDefaults) return;
+		const fills = unsetDecisionGuidanceFills(getValues("decision"), saved.decision, decisionDefaults, isGuidanceEdited);
+		for (const { tier, field, value } of fills) {
+			if (typeof value === "string") setValue(`decision.criteria.${tier}.definition`, value, { shouldDirty: false });
+			else if (field !== "definition") setValue(`decision.criteria.${tier}.${field}`, value, { shouldDirty: false });
+			hydratedGuidance.current[`${tier}.${field}`] = typeof value === "string" ? value : [...value];
+		}
+	}, [saved, decisionDefaults, getValues, setValue, isGuidanceEdited]);
 
 	// The tier step's criteria editors are seeded the same way once the
 	// generated criteria arrive: every tier still empty gets its saved edit or
@@ -443,7 +551,7 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 	const discard = () => {
 		promptEdited.current = false;
 		setStaged([]);
-		if (saved) reset(toFormValues(saved, decisionDefaults, tierDefaults));
+		if (saved) resetForm(toFormValues(saved, decisionDefaults, tierDefaults));
 		setSubmitError(null);
 		setInvalidFields(0);
 	};
@@ -463,7 +571,7 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 			.then((defaults) => {
 				promptEdited.current = false;
 				setStaged([]);
-				reset(toFormValues(defaults, decisionDefaults, tierDefaults));
+				resetForm(toFormValues(defaults, decisionDefaults, tierDefaults));
 				toast.success(t("routing.resetToDefaults"), { position: "top-right" });
 			})
 			.catch((err) => setSubmitError(tcpx("restoreFailed", { error: getErrorMessage(err) })));
@@ -494,7 +602,7 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 		try {
 			const stored = await save(payload);
 			promptEdited.current = false;
-			reset(toFormValues(stored, decisionDefaults, tierDefaults));
+			resetForm(toFormValues(stored, decisionDefaults, tierDefaults));
 			setOpenSheet(null);
 			setStaged([]);
 			setSaveCount((count) => count + 1);
@@ -594,6 +702,7 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 			reusedPhraseCount,
 			hasUnsavedEmbeddingConfigChanges,
 			hasUnsavedDecisionSettingsChanges,
+			hasUnsavedDecisionCheckChanges,
 			hasUnsavedLLMSettingsChanges,
 			isDecisionGuidanceAtDefaults,
 			blockedOnDecisionProvider,
@@ -610,6 +719,10 @@ export function useRouterConfigForm({ saved, routerId, canUpdate, createDefaults
 		},
 		sheets: { open: openSheet, setOpen: setOpenSheet },
 		staging: {
+			kind: stagingKind,
+			// The lists staging adds to, staged items included.
+			lists: liveStagingLists,
+			ready: canStage,
 			active: activeStaged,
 			count: stagedPhraseCount(activeStaged),
 			pendingSuggestions,

@@ -194,9 +194,10 @@ const llmSchema = z.object({
 	count_toward_budgets: z.boolean().optional(),
 });
 
-// suggestionsSchema holds the phrase-suggestion settings. The sample rate is
-// edited as a percentage; toAnalyzerPayload sends it as the fraction the
-// gateway stores.
+// suggestionsSchema holds the suggestion settings: phrases for a semantic
+// router, tier examples for a decision-model router. The sample rate is edited
+// as a percentage; toAnalyzerPayload sends it as the fraction the gateway
+// stores.
 const suggestionsSchema = z
 	.object({
 		enabled: z.boolean(),
@@ -243,6 +244,11 @@ const suggestionsSchema = z
 			MEDIUM: decisionTierFormShape,
 			COMPLEX: decisionTierFormShape,
 		}),
+		// A decision-model router's runs embed its logged requests and its
+		// examples with this model; a semantic router clusters in its own
+		// embedding space and sends none.
+		embedding_provider: z.string(),
+		embedding_model: z.string(),
 	})
 	.superRefine((data, ctx) => {
 		const maxEvery = MAX_SUGGESTION_EVERY[data.every_unit];
@@ -454,6 +460,34 @@ export const analyzerConfigSchema = z
 			ctx.addIssue({ code: "custom", message: complexityT("selectEmbeddingProvider"), path: ["semantic", "provider"] });
 			ctx.addIssue({ code: "custom", message: complexityT("selectEmbeddingModel"), path: ["semantic", "embedding_model"] });
 		}
+		// A decision-model router has no embedding space of its own: its runs
+		// embed its logged requests with the suggestions embedding model, which
+		// the gateway requires while suggestions are on. Only it sends one and
+		// shows its fields, so another classifier leaves the pair unchecked.
+		if (data.classifier === "decision") {
+			const embeddingProvider = data.suggestions.embedding_provider.trim();
+			const embeddingModel = data.suggestions.embedding_model.trim();
+			if (embeddingProvider !== "" && embeddingModel === "") {
+				ctx.addIssue({ code: "custom", message: complexityT("suggestions.modelRequired"), path: ["suggestions", "embedding_model"] });
+			}
+			if (embeddingProvider === "" && embeddingModel !== "") {
+				ctx.addIssue({ code: "custom", message: complexityT("suggestions.providerRequired"), path: ["suggestions", "embedding_provider"] });
+			}
+			if (data.suggestions.enabled && embeddingProvider === "" && embeddingModel === "") {
+				ctx.addIssue({ code: "custom", message: complexityT("suggestions.embeddingRequired"), path: ["suggestions", "embedding_model"] });
+			}
+		}
+		// Its tiers cannot be judged by its own decision model: the judge would
+		// agree with every tier it logged, so nothing would read as misrouted.
+		if (
+			data.classifier === "decision" &&
+			data.suggestions.tier_classifier === "decision" &&
+			data.suggestions.tier_provider.trim() !== "" &&
+			data.suggestions.tier_provider.trim() === data.decision.provider.trim() &&
+			data.suggestions.tier_model.trim() === data.decision.model.trim()
+		) {
+			ctx.addIssue({ code: "custom", message: complexityT("suggestions.tierOwnDecisionModel"), path: ["suggestions", "tier_model"] });
+		}
 
 		if (usesDecision(data)) {
 			const decision = decisionSchema.safeParse(data.decision);
@@ -590,6 +624,8 @@ export const DEFAULT_SUGGESTIONS_FORM_VALUES: SuggestionsFormValues = {
 	tier_prompt: "",
 	tier_instructions: "",
 	tier_criteria: emptyTierCriteria(),
+	embedding_provider: "",
+	embedding_model: "",
 };
 
 // rateToPercent and percentToRate convert the sample rate for the percent
@@ -672,6 +708,8 @@ export function suggestionsFormValues(
 		tier_prompt: saved.tier?.prompt ?? "",
 		tier_instructions: saved.tier?.instructions ?? "",
 		tier_criteria: tierCriteriaFormValues(saved.tier, tierDefaults?.criteria),
+		embedding_provider: saved.embedding?.provider ?? "",
+		embedding_model: saved.embedding?.model ?? "",
 	};
 }
 
@@ -781,20 +819,18 @@ function tierCriteriaPayload(
 // UTC, which is what the gateway counts runs from. The cluster sizes are not edited here; whatever was saved for them (through
 // config.json or the API) is sent back unchanged, and nothing is filled in, so
 // the gateway's defaults apply.
-// keepEmbedding is false when the router is saved with a classifier other than
-// decision: the gateway refuses suggestions.embedding there, so the saved one
-// is dropped rather than blocking the save.
 export function toSuggestionsPayload(
 	values: SuggestionsFormValues,
 	saved?: AnalyzerConfig["suggestions"],
 	tierDefaults?: SuggestionTierDefaults,
-	keepEmbedding = true,
 ): NonNullable<AnalyzerConfig["suggestions"]> {
 	const startAt = fromLocalDateTime(values.start_at);
 	const provider = values.provider.trim();
 	const model = values.model.trim();
 	const tierProvider = values.tier_provider.trim();
 	const tierModel = values.tier_model.trim();
+	const embeddingProvider = values.embedding_provider.trim();
+	const embeddingModel = values.embedding_model.trim();
 	// The prompt editor shows the generated prompt while it is empty; text
 	// identical to it is the generated prompt, and stays generated.
 	const tierPrompt = values.tier_prompt.trim() && values.tier_prompt.trim() !== tierDefaults?.prompt.trim() ? values.tier_prompt : "";
@@ -816,7 +852,7 @@ export function toSuggestionsPayload(
 		},
 		...(saved?.max_clustered_requests !== undefined ? { max_clustered_requests: saved.max_clustered_requests } : {}),
 		...(saved?.min_cluster_requests !== undefined ? { min_cluster_requests: saved.min_cluster_requests } : {}),
-		...(keepEmbedding && saved?.embedding ? { embedding: saved.embedding } : {}),
+		...(embeddingProvider && embeddingModel ? { embedding: { provider: embeddingProvider, model: embeddingModel } } : {}),
 		...(provider && model ? { provider, model } : {}),
 		...(values.instructions.trim() ? { instructions: values.instructions } : {}),
 		tier: {
@@ -880,6 +916,74 @@ export function decisionGuidanceFormValues(
 			COMPLEX: tier("COMPLEX"),
 		},
 	};
+}
+
+export type DecisionGuidanceField = "definition" | "signals" | "examples";
+
+// HydratedGuidance holds what each decision guidance field was filled with
+// from the shipped defaults since the form last reset, keyed by tier and field.
+export type HydratedGuidance = Partial<Record<`${DecisionTier}.${DecisionGuidanceField}`, string | string[]>>;
+
+// guidanceEdited reports whether the operator edited a decision guidance
+// field: the form marks it dirty, or it was filled from the shipped defaults
+// and no longer holds what it was filled with. A filled field keeps the empty
+// value the form was reset with as its baseline, so the form does not mark it
+// dirty when it is cleared again, though clearing it is an edit.
+export function guidanceEdited(
+	dirty: (tier: DecisionTier, field: DecisionGuidanceField) => boolean,
+	hydrated: HydratedGuidance,
+	current: DecisionGuidanceFormValues,
+): (tier: DecisionTier, field: DecisionGuidanceField) => boolean {
+	return (tier, field) => {
+		if (dirty(tier, field)) return true;
+		const filled = hydrated[`${tier}.${field}`];
+		if (filled === undefined) return false;
+		const now = current.criteria[tier][field];
+		if (typeof filled === "string" || typeof now === "string") return now !== filled;
+		return now.length !== filled.length || now.some((value, index) => value !== filled[index]);
+	};
+}
+
+// hydratedGuidanceEdited reports whether any guidance field the shipped
+// defaults filled was edited since: the form does not mark a cleared filled
+// field dirty, so a form that reads as unedited can still hold that edit.
+export function hydratedGuidanceEdited(
+	hydrated: HydratedGuidance,
+	edited: (tier: DecisionTier, field: DecisionGuidanceField) => boolean,
+): boolean {
+	return Object.keys(hydrated).some((key) => {
+		const [tier, field] = key.split(".") as [DecisionTier, DecisionGuidanceField];
+		return edited(tier, field);
+	});
+}
+
+// unsetDecisionGuidanceFills lists the guidance fields to fill from the
+// shipped defaults once they arrive: each with no saved override that is still
+// empty and was not edited. Defaults usually land after the saved config, and
+// a form already edited elsewhere is not reset then, so this fills the fields
+// it hydrated empty without touching anything set or edited.
+export function unsetDecisionGuidanceFills(
+	current: DecisionGuidanceFormValues,
+	saved: AnalyzerConfig["decision"] | undefined,
+	defaults: DecisionGuidanceDefaults | undefined,
+	edited: (tier: DecisionTier, field: DecisionGuidanceField) => boolean,
+): { tier: DecisionTier; field: DecisionGuidanceField; value: string | string[] }[] {
+	if (!defaults) return [];
+	const fills: { tier: DecisionTier; field: DecisionGuidanceField; value: string | string[] }[] = [];
+	for (const tier of COMPLEXITY_TIER_VALUES) {
+		const override = saved?.criteria?.[tier];
+		const shipped = defaults.criteria[tier];
+		const now = current.criteria[tier];
+		if (!override?.definition && !now.definition && !edited(tier, "definition") && shipped.definition) {
+			fills.push({ tier, field: "definition", value: shipped.definition });
+		}
+		for (const field of ["signals", "examples"] as const) {
+			if (!override?.[field]?.length && now[field].length === 0 && !edited(tier, field) && shipped[field].length > 0) {
+				fills.push({ tier, field, value: [...shipped[field]] });
+			}
+		}
+	}
+	return fills;
 }
 
 // decisionCriteriaFromDefaults copies the shipped per-tier criteria into form
@@ -977,22 +1081,26 @@ export function toAnalyzerPayload(
 		// Sent once suggestions have ever been turned on, so turning them off
 		// keeps their settings; never sent for a router that has not used them,
 		// so an ordinary save stays readable by gateways that predate them.
-		// Suggestions cluster in the semantic classifier's embedding space and
-		// the gateway refuses them on any other, so another classifier saves
-		// them turned off, settings kept.
-		...(values.suggestions.enabled || saved?.suggestions
-			? {
-					suggestions: toSuggestionsPayload(
-						values.classifier === "semantic" ? values.suggestions : { ...values.suggestions, enabled: false },
-						saved?.suggestions,
-						tierDefaults,
-						values.classifier === "decision",
-					),
-				}
-			: {}),
+		...(values.suggestions.enabled || saved?.suggestions ? { suggestions: suggestionsForClassifier(values, saved, tierDefaults) } : {}),
 		...(semantic ? { semantic } : {}),
 		...(llm ? { llm } : {}),
 	};
+}
+
+// suggestionsForClassifier is the suggestions block as the router's classifier
+// can take it. A semantic router clusters in its own embedding space and a
+// decision-model router in its suggestions embedding model; the llm classifier
+// has neither, and the gateway refuses suggestions on it, so it saves them
+// turned off, settings kept. The embedding model is only a decision-model
+// router's: the gateway refuses it on any other, so it is not sent there.
+function suggestionsForClassifier(
+	values: AnalyzerFormValues,
+	saved: AnalyzerConfig | undefined,
+	tierDefaults: SuggestionTierDefaults | undefined,
+): NonNullable<AnalyzerConfig["suggestions"]> {
+	const form = values.classifier === "llm" ? { ...values.suggestions, enabled: false } : values.suggestions;
+	const { embedding, ...payload } = toSuggestionsPayload(form, saved?.suggestions, tierDefaults);
+	return values.classifier === "decision" && embedding ? { ...payload, embedding } : payload;
 }
 
 // toDecisionPayload sends the editors' contents. The gateway drops anything equal

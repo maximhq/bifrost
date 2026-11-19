@@ -52,6 +52,7 @@ import {
 	SemanticStatusInfo,
 	DecisionTier,
 	SuggestionDetail,
+	ImpactCheck,
 	SuggestionImpact,
 	SuggestionRun,
 	SuggestionRunEstimate,
@@ -1056,6 +1057,41 @@ export const governanceApi = baseApi.injectEndpoints({
 				body: { phrases, ...(minSimilarity !== undefined ? { min_similarity: minSimilarity } : {}) },
 			}),
 		}),
+		// A decision-model router's impact check runs as a job: started here,
+		// then read until it ends, its report kept once it does.
+		startComplexityImpactCheck: builder.mutation<
+			{ check_id: string },
+			{
+				routerId: string;
+				window?: SuggestionRunWindow;
+				examples: { tier: DecisionTier; text: string }[];
+				suggestionIds: string[];
+				// 0 checks the whole window.
+				maxRequests: number;
+				draftKey: string;
+			}
+		>({
+			query: ({ routerId, window, examples, suggestionIds, maxRequests, draftKey }) => ({
+				url: suggestionsUrl(routerId, "/impact-examples"),
+				method: "POST",
+				params: { ...(window ? { window } : {}) },
+				body: { examples, suggestion_ids: suggestionIds, max_requests: maxRequests, draft_key: draftKey },
+			}),
+		}),
+		getComplexityImpactCheck: builder.query<ImpactCheck, { routerId: string; checkId: string }>({
+			query: ({ routerId, checkId }) => ({
+				url: suggestionsUrl(routerId, `/impact-examples/${encodeURIComponent(checkId)}`),
+				method: "GET",
+			}),
+			providesTags: (_result, _error, { checkId }) => [{ type: "ComplexityImpactCheck", id: checkId }],
+		}),
+		cancelComplexityImpactCheck: builder.mutation<ImpactCheck, { routerId: string; checkId: string }>({
+			query: ({ routerId, checkId }) => ({
+				url: suggestionsUrl(routerId, `/impact-examples/${encodeURIComponent(checkId)}/cancel`),
+				method: "POST",
+			}),
+			invalidatesTags: (_result, _error, { checkId }) => [{ type: "ComplexityImpactCheck", id: checkId }],
+		}),
 	}),
 });
 
@@ -1144,6 +1180,9 @@ export const {
 	useStartComplexitySuggestionRunMutation,
 	useCancelComplexitySuggestionRunMutation,
 	useGetComplexitySuggestionImpactMutation,
+	useStartComplexityImpactCheckMutation,
+	useGetComplexityImpactCheckQuery,
+	useCancelComplexityImpactCheckMutation,
 
 	// Lazy queries
 	useLazyGetVirtualKeysQuery,
