@@ -368894,6 +368894,108 @@
           }
         }
       ]
+    },
+    {
+      "name": "431. Bedrock list models includes cross-region inference profiles (bedrock inference profiles)",
+      "description": "Pins the ListInferenceProfiles merge in Bedrock list models. ListFoundationModels returns only bare model ids (anthropic.claude-...), and most Claude, Llama and Stability models are invokable on bedrock-runtime only through a system-defined cross-region profile (us./eu./apac./global. ...). Before the change none of those profile ids appeared in /v1/models even though the key could call them. Bifrost now calls GET /inference-profiles?type=SYSTEM_DEFINED in each key's region and merges the ACTIVE profile ids, so a us key lists us./global. ids and an eu key lists eu./global. ids. Red before the change: no geo-prefixed bedrock id in the list.",
+      "item": [
+        {
+          "name": "/v1/models - bedrock lists cross-region profile ids next to bare ids - bedrock inference profiles",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('/v1/models?provider=bedrock: 200', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                  "var data = (pm.response.json() || {}).data || [];",
+                  "var ids = data.map(function (m) { return m && m.id; }).filter(function (id) { return typeof id === 'string'; });",
+                  "var profileRe = /^bedrock\\/(us-gov|us|eu|apac|au|jp|ca|in|global)\\.[a-z0-9-]+\\./;",
+                  "var profiles = ids.filter(function (id) { return profileRe.test(id); });",
+                  "// A known ListFoundationModels id: on-demand in the US regions and not served by Mantle, so its presence proves the foundation source still merges.",
+                  "var foundationId = 'bedrock/amazon.nova-lite-v1:0';",
+                  "pm.test('cross-region inference profile ids are listed', function () { pm.expect(profiles, 'no us./eu./global. profile id in: ' + JSON.stringify(ids).slice(0, 800)).to.not.be.empty; });",
+                  "pm.test('foundation-model ids are still listed', function () { pm.expect(ids, foundationId + ' missing from: ' + JSON.stringify(ids).slice(0, 800)).to.include(foundationId); });",
+                  "pm.test('profile ids are listed once', function () { var seen = {}; profiles.forEach(function (id) { pm.expect(seen[id], 'duplicate ' + id).to.be.undefined; seen[id] = true; }); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models?provider=bedrock",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "bedrock"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/models - bedrock allowlist alias to a profile keeps the profile's metadata - bedrock inference profiles",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Key 'Bedrock List Models Profile Alias' allowlists only bf-listmodels-profile-alias -> global.anthropic.claude-sonnet-4-6.",
+                  "// Before the fix the foundation step backfilled a placeholder for it (generated name, no owner or modalities) and the",
+                  "// fetched profile entry was dropped as a duplicate. No other key has this alias, so the entry comes only from that key.",
+                  "pm.test('/v1/models?provider=bedrock: 200', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(200); });",
+                  "var data = (pm.response.json() || {}).data || [];",
+                  "var entry = data.filter(function (m) { return m && m.id === 'bedrock/bf-listmodels-profile-alias'; })[0];",
+                  "pm.test('alias entry is listed once', function () {",
+                  "  pm.expect(entry, 'bedrock/bf-listmodels-profile-alias missing: ' + pm.response.text().slice(0, 800)).to.be.an('object');",
+                  "  pm.expect(data.filter(function (m) { return m && m.id === 'bedrock/bf-listmodels-profile-alias'; }).length).to.eql(1);",
+                  "});",
+                  "pm.test('alias points at the profile', function () { pm.expect(entry && entry.alias, JSON.stringify(entry)).to.eql('global.anthropic.claude-sonnet-4-6'); });",
+                  "pm.test('entry carries the fetched profile name, not the backfill placeholder', function () {",
+                  "  var name = String((entry && entry.name) || '');",
+                  "  pm.expect(name, JSON.stringify(entry)).to.not.eql('Bf Listmodels Profile Alias');",
+                  "  pm.expect(name, JSON.stringify(entry)).to.match(/claude/i);",
+                  "});",
+                  "pm.test('entry carries owner and modalities from the foundation model', function () {",
+                  "  pm.expect(entry && entry.owned_by, JSON.stringify(entry)).to.eql('Anthropic');",
+                  "  pm.expect(((entry && entry.architecture) || {}).input_modalities || [], JSON.stringify(entry)).to.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models?provider=bedrock",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "bedrock"
+                }
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
