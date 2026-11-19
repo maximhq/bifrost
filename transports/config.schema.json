@@ -6960,15 +6960,15 @@
         },
         "signals": {
           "type": "array",
-          "maxItems": 12,
+          "maxItems": 30,
           "items": { "type": "string", "maxLength": 300 },
-          "description": "Replaces this tier's shipped signals. Omit to use the default."
+          "description": "Replaces this tier's shipped signals. Omit to use the default. Up to 30; a model router keeps those past 12 where gateways released before this limit do not read them."
         },
         "examples": {
           "type": "array",
           "maxItems": 60,
           "items": { "type": "string", "maxLength": 300 },
-          "description": "Replaces this tier's shipped examples. Omit to use the default."
+          "description": "Replaces this tier's shipped examples. Omit to use the default. Up to 60; a model router keeps those past 12 where gateways released before this limit do not read them."
         }
       },
       "additionalProperties": false
@@ -8184,7 +8184,7 @@
                 },
                 "examples": {
                   "type": "array",
-                  "maxItems": 60,
+                  "maxItems": 12,
                   "items": {
                     "type": "string",
                     "maxLength": 300
@@ -8214,7 +8214,7 @@
                 },
                 "examples": {
                   "type": "array",
-                  "maxItems": 60,
+                  "maxItems": 12,
                   "items": {
                     "type": "string",
                     "maxLength": 300
@@ -8244,7 +8244,7 @@
                 },
                 "examples": {
                   "type": "array",
-                  "maxItems": 60,
+                  "maxItems": 12,
                   "items": {
                     "type": "string",
                     "maxLength": 300
