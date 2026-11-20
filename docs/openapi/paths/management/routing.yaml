@@ -1295,11 +1295,11 @@ complexity-impact-checks:
         [How permissions work](/api/procuring-api-keys#required-permissions)
     summary: Check what a decision-model router's draft would do to recent traffic
     description: |
-      The decision-model router's counterpart of the impact replay. Starts a check that asks the router's decision model about the window's requests, each twice (with the router's guidance as it is and with the draft's examples added), and reports what the replay reports: each tier's request count on both sides, the requests that change tier, and what the change would save, priced as a replay prices it. It compares the tiers the decision model picks for each request's turns joined as one message, without min_confidence, not the decisions routing would make, so its savings are an estimate. The router is not changed: the draft is kept only with the check's record. A window that reaches back before the router captured requests is first filled from its logs, up to the router's backfill limit (its max clustered requests), newest first; older logs are not counted until a later run or check fills them. The check counts and samples the router's captured requests.
+      The decision-model router's counterpart of the impact replay. Starts a check that asks the router's decision model about the window's requests, each twice (with the router's guidance as it is and with the draft's examples and signals added), and reports what the replay reports: each tier's request count on both sides, the requests that change tier, and what the change would save, priced as a replay prices it. It compares the tiers the decision model picks for each request's turns joined as one message, without min_confidence, not the decisions routing would make, so its savings are an estimate. The router is not changed: the draft is kept only with the check's record. A window that reaches back before the router captured requests is first filled from its logs, up to the router's backfill limit (its max clustered requests), newest first; older logs are not counted until a later run or check fills them. The check counts and samples the router's captured requests.
 
       `max_requests` asks about a uniform sample of the window, scaled to the whole window as a sampled replay is; 0 asks about every request, up to 10,000. Every request is two decision-model calls when both are answered the first time; a call that fails is made once more, so a request takes up to four, and a request the decision model still does not answer is left out of the check and counted in the report's `unanswered`. So the check runs as a job: this call answers 202 with its id, and the check is read with the get endpoint, which reports its progress and, once it succeeded, its report. Checks of one router run one at a time, in the order started. Its record is kept for a day after it ends.
 
-      The draft is checked as saving it would check it: an example another tier has, one past 300 characters, or a tier past 60 examples is 400. A semantic router answers 409; its draft is checked with the free impact replay.
+      The draft is checked as saving it would check it: an example or signal another tier has, one past 300 characters, or a tier past 60 examples or 30 signals is 400. A semantic router answers 409; its draft is checked with the free impact replay.
     tags:
       - Routing
     security:
@@ -1333,7 +1333,7 @@ complexity-impact-checks:
             schema:
               $ref: '../../schemas/management/governance.yaml#/ComplexityImpactCheckStarted'
       '400':
-        description: An empty draft, an example another tier has or past 300 characters, a tier past 60 examples, more than 200 suggestions, a max_requests outside 0 to 10,000, a draft_key past 128 characters, a window that is not a duration, is not whole seconds or is longer than the lookback, or a conditional router, which has no classifier
+        description: An empty draft, an example or signal another tier has or past 300 characters, a tier past 60 examples or 30 signals, more than 200 suggestions, a max_requests outside 0 to 10,000, a draft_key past 128 characters, a window that is not a duration, is not whole seconds or is longer than the lookback, or a conditional router, which has no classifier
         content:
           application/json:
             schema:
@@ -1596,6 +1596,8 @@ model-router-phrases:
       Appends phrases, by tier, to the router's saved phrase bank and serves it; the one phrase suggestion endpoint that changes routing. A phrase its tier already holds is skipped and reported. A phrase another tier holds, a bank past its phrase limit, or a suggestion named that is not the router's or not open refuses the request, and nothing is saved. Once the phrases are saved, the suggestions named are marked accepted: the phrases stay saved even when one cannot be (a run superseded it meanwhile, or its status could not be written), and `accepted` lists only those that were. The router is served again even when every phrase was already there, so a retry after a failed reload reaches it. Unknown fields are refused with 400. Changed phrases are re-embedded in the background, as any phrase save is.
 
       For a decision-model router the phrases are tier examples, added to decision.criteria under the same rules: compared case- and whitespace-insensitively, at most 300 characters each and 60 per tier. A tier whose examples were never edited starts from its shipped examples, which an override would otherwise replace, and only tiers given an example are written. The phrase bank is left as it is.
+
+      `signals` adds a decision-model router's tier signals the same way, beside its examples: at most 300 characters each and 30 per tier, a signal its tier already holds skipped and one another tier holds refused. The response's `signals` reports what they did. A router of another classifier refuses signals with 400.
     tags:
       - Routing
     security:
@@ -1622,7 +1624,7 @@ model-router-phrases:
             schema:
               $ref: '../../schemas/management/governance.yaml#/AddModelRouterPhrasesResponse'
       '400':
-        description: No phrases, an empty or too-long phrase, an unknown tier, a tier given twice, a phrase another tier already holds, or a bank past its phrase limit (for a decision-model router, a tier past 60 examples)
+        description: No phrases, an empty or too-long phrase or signal, an unknown tier, a tier given twice, a phrase or signal another tier already holds, a bank past its phrase limit (for a decision-model router, a tier past 60 examples or 30 signals), or signals for a router that is not a decision-model router
         content:
           application/json:
             schema:

@@ -1068,6 +1068,33 @@ func TestComplexitySuggestionsDecisionRouterRuns(t *testing.T) {
 	}
 }
 
+// A decision-model router's run writes signals too: it is given each tier's
+// room for them and the signals and definitions its decision model reads,
+// the administrator's where they are set and the shipped ones elsewhere. A
+// semantic router's run writes none.
+func TestComplexitySuggestionDecisionRunSettingsCarrySignals(t *testing.T) {
+	p, _, _ := suggestionPlugin(t)
+	settings := suggestionTestSettings()
+	settings.Embedding = &configstore.ComplexitySuggestionsEmbedding{Provider: "openai", Model: "test-embedding-model"}
+	serveDecisionRouter(t, p, "decision-router", settings, &complexity.DecisionConfig{Criteria: map[string]configstore.ComplexityDecisionTierCriteria{
+		complexity.TierSimple: {Definition: "One short answer.", Signals: []string{"An administrator's signal"}},
+	}})
+	router, ok := p.suggestionRouter("decision-router")
+	require.True(t, ok)
+	s := runSettings(router, "run", logstore.ComplexitySuggestionTriggerManual, 0)
+	assert.Equal(t, suggest.ModeExamples, s.Mode)
+	assert.Equal(t, configstore.MaxComplexityDecisionSignals, s.MaxSignalsPerTier)
+	assert.Equal(t, []string{"An administrator's signal"}, s.Signals[complexity.TierSimple])
+	assert.Equal(t, "One short answer.", s.Definitions[complexity.TierSimple])
+	shipped := configstore.DefaultComplexityDecisionGuidance().Criteria[complexity.TierMedium]
+	assert.Equal(t, shipped.Signals, s.Signals[complexity.TierMedium])
+	assert.Equal(t, shipped.Definition, s.Definitions[complexity.TierMedium])
+
+	semantic, ok := p.suggestionRouter(captureRouterID)
+	require.True(t, ok)
+	assert.Zero(t, runSettings(semantic, "run", logstore.ComplexitySuggestionTriggerManual, 0).MaxSignalsPerTier)
+}
+
 // PromptHashOf is the prompt hash a router's run records.
 func PromptHashOf(t *testing.T, p *RoutingPlugin, routerID string) string {
 	t.Helper()

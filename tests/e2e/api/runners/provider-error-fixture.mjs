@@ -42,7 +42,22 @@ const behaviours = {
 // vector on its tier, so a phrase and a request that carry one marker are identical and any other pair is
 // orthogonal. Text with no marker classifies as nothing: classify answers words no parser reads, a decision
 // answers a tier that does not exist, and the embedding lies on a fourth axis no phrase shares.
+// A decision is the one classifier that also reads a router's criteria: with no marker in the text, it answers
+// the tier whose signals or examples hold an item "fixture-signal:<word>" or "fixture-example:<word>" for a word
+// the text contains, so a signal or example added to a tier moves the requests it names there.
 const TIERS = ["SIMPLE", "MEDIUM", "COMPLEX"];
+const criteriaTier = (text, questions) => {
+	const words = new Set(String(text).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+	for (const q of questions) {
+		for (const choice of Array.isArray(q.choices) ? q.choices : []) {
+			const described = typeof choice.description === "string" ? choice.description : JSON.stringify(choice.description ?? "");
+			for (const m of described.matchAll(/fixture-(?:signal|example):([a-z0-9]+)/gi)) {
+				if (words.has(m[1].toLowerCase())) return { tier: String(choice.value).toUpperCase(), confidence: 0.9 };
+			}
+		}
+	}
+	return null;
+};
 const tierMarker = (text) => {
 	// Case-insensitive: the semantic classifier lowercases what it embeds.
 	const m = /TIER=(SIMPLE|MEDIUM|COMPLEX)(?:@([0-9.]+))?/i.exec(text);
@@ -307,8 +322,9 @@ const server = http.createServer((req, res) => {
 			// so only the latest user message can carry the tier marker.
 			const turns = Array.isArray(parsed.input) ? parsed.input : [];
 			const latest = [...turns].reverse().find((message) => message && message.role === "user");
-			const marker = tierMarker(typeof latest?.content === "string" ? latest.content : JSON.stringify(latest?.content ?? ""));
+			const text = typeof latest?.content === "string" ? latest.content : JSON.stringify(latest?.content ?? "");
 			const questions = Array.isArray(parsed.questions) ? parsed.questions : [];
+			const marker = tierMarker(text) ?? criteriaTier(text, questions);
 			return send(200, {}, JSON.stringify({
 				model,
 				answers: questions.map((q) => ({ type: q.type || "choice", name: q.name, choice: marker ? marker.tier : "UNKNOWN", confidence: marker ? marker.confidence : 0 })),
