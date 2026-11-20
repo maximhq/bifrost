@@ -3,7 +3,7 @@ package routing
 // Impact checks: a decision-model router's counterpart of the impact replay.
 // A decision model is asked about every request it routes, so a check asks
 // it about the router's recent requests, each twice (with the router's
-// guidance as it is and with draft examples added), and
+// guidance as it is and with a draft of examples and signals added), and
 // reports how the tier mix moves and which requests change tier. A check of
 // the whole window can take thousands of calls, so it runs as a job: it is
 // started, reports its progress in its job record, can be cancelled, and
@@ -79,6 +79,7 @@ type ComplexityImpactCheckMeta struct {
 	// window, up to suggestrun.MaxImpactRequests.
 	MaxRequests int                           `json:"max_requests"`
 	Examples    []complexity.SuggestionPhrase `json:"examples,omitempty"`
+	Signals     []complexity.SuggestionPhrase `json:"signals,omitempty"`
 	// FocusLogIDs are the staged suggestions' requests, asked about apart
 	// from the sample.
 	FocusLogIDs []string `json:"focus_log_ids,omitempty"`
@@ -122,8 +123,8 @@ type ImpactCheckProgress func(stage string, total, toAsk, asked int, cost float6
 // ComplexitySuggestionExamplesImpact asks a decision-model router's decision
 // model about a uniform sample of its window, at most maxRequests requests
 // (0 is the whole window, up to suggestrun.MaxImpactRequests): each twice,
-// with the router's guidance as it is and with the draft examples added (the
-// whole draft at once, checked as accepting it would check it).
+// with the router's guidance as it is and with the draft examples and signals
+// added (the whole draft at once, checked as accepting it would check it).
 // The window is filled from the router's logs first, as a run's is. The
 // requests of the suggestions the draft was staged from (focus, at most
 // suggestrun.MaxExamplesImpactFocus) are asked about too, and reported apart
@@ -132,8 +133,8 @@ type ImpactCheckProgress func(stage string, total, toAsk, asked int, cost float6
 // not asked about. Nothing is stored. A window of 0 is the router's
 // lookback; the window used is returned. progress, when set, hears each
 // stage and the running counts.
-func (p *RoutingPlugin) ComplexitySuggestionExamplesImpact(ctx context.Context, routerID string, window time.Duration, maxRequests int, examples []complexity.SuggestionPhrase, focus []string, progress ImpactCheckProgress) (suggestrun.ExamplesImpact, time.Duration, error) {
-	router, drafted, executor, err := p.checkImpactRequest(routerID, window, maxRequests, examples)
+func (p *RoutingPlugin) ComplexitySuggestionExamplesImpact(ctx context.Context, routerID string, window time.Duration, maxRequests int, examples, signals []complexity.SuggestionPhrase, focus []string, progress ImpactCheckProgress) (suggestrun.ExamplesImpact, time.Duration, error) {
+	router, drafted, executor, err := p.checkImpactRequest(routerID, window, maxRequests, examples, signals)
 	if err != nil {
 		return suggestrun.ExamplesImpact{}, 0, err
 	}
@@ -278,7 +279,7 @@ func (p *RoutingPlugin) ComplexitySuggestionExamplesImpact(ctx context.Context, 
 // past its lookback, of a size out of range, with an empty draft or one
 // accepting would refuse, or with no decision-model path wired. It returns
 // the router, its drafted guidance and the decision-model path.
-func (p *RoutingPlugin) checkImpactRequest(routerID string, window time.Duration, maxRequests int, examples []complexity.SuggestionPhrase) (suggestionRouter, *complexity.DecisionConfig, DecisionRequestExecutor, error) {
+func (p *RoutingPlugin) checkImpactRequest(routerID string, window time.Duration, maxRequests int, examples, signals []complexity.SuggestionPhrase) (suggestionRouter, *complexity.DecisionConfig, DecisionRequestExecutor, error) {
 	router, ok := p.suggestionRouter(routerID)
 	if !ok {
 		return suggestionRouter{}, nil, nil, ErrUnknownComplexityRouter
@@ -305,10 +306,10 @@ func (p *RoutingPlugin) checkImpactRequest(routerID string, window time.Duration
 	if maxRequests < 0 || maxRequests > suggestrun.MaxImpactRequests {
 		return suggestionRouter{}, nil, nil, ErrImpactCheckSize
 	}
-	if len(examples) == 0 {
-		return suggestionRouter{}, nil, nil, fmt.Errorf("%w: the draft adds no examples", suggestrun.ErrInvalidPhraseTest)
+	if len(examples)+len(signals) == 0 {
+		return suggestionRouter{}, nil, nil, fmt.Errorf("%w: the draft adds no examples or signals", suggestrun.ErrInvalidPhraseTest)
 	}
-	drafted, err := draftDecisionExamples(router, examples)
+	drafted, err := draftDecisionCriteria(router, examples, signals)
 	if err != nil {
 		return suggestionRouter{}, nil, nil, err
 	}
@@ -327,7 +328,7 @@ func (p *RoutingPlugin) ValidateComplexityImpactCheck(_ context.Context, meta Co
 	if err != nil {
 		return err
 	}
-	if _, _, _, err := p.checkImpactRequest(meta.RouterID, window, meta.MaxRequests, meta.Examples); err != nil {
+	if _, _, _, err := p.checkImpactRequest(meta.RouterID, window, meta.MaxRequests, meta.Examples, meta.Signals); err != nil {
 		return err
 	}
 	if utf8.RuneCountInString(meta.DraftKey) > maxImpactCheckDraftKey {
@@ -418,7 +419,7 @@ func (p *RoutingPlugin) RunComplexityImpactCheckJob(ctx context.Context, job tab
 	if err != nil {
 		return suggestrun.ExamplesImpact{}, 0, meta, err
 	}
-	impact, window, err := p.ComplexitySuggestionExamplesImpact(ctx, meta.RouterID, asked, meta.MaxRequests, meta.Examples, meta.FocusLogIDs,
+	impact, window, err := p.ComplexitySuggestionExamplesImpact(ctx, meta.RouterID, asked, meta.MaxRequests, meta.Examples, meta.Signals, meta.FocusLogIDs,
 		func(stage string, total, toAsk, asked int, cost float64) {
 			mu.Lock()
 			defer mu.Unlock()

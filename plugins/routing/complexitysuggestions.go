@@ -1353,6 +1353,13 @@ func runSettings(router suggestionRouter, runID, triggeredBy string, window time
 	}
 	if decisionSuggestions(router) {
 		s.Mode, s.MaxPhrases, s.MaxPerTier = suggest.ModeExamples, 0, configstore.MaxComplexityDecisionExamples
+		// Signals are written per tier after the groups, beside the tier's
+		// signals and definition as its decision model reads them.
+		s.MaxSignalsPerTier = configstore.MaxComplexityDecisionSignals
+		s.Signals, s.Definitions = map[string][]string{}, map[string]string{}
+		for tier, c := range router.config.Decision.ResolvedCriteria() {
+			s.Signals[tier], s.Definitions[tier] = c.Signals, c.Definition
+		}
 	}
 	return s
 }
@@ -1880,14 +1887,17 @@ func routerLoggedTiers(logs ComplexitySuggestionRouterLogs, routerID string) com
 // the decision-model request path yet.
 var ErrDecisionRequestExecutorNotConfigured = errors.New("decision-model executor is not configured")
 
-// draftDecisionExamples is the router's decision guidance with draft
-// examples added, checked as accepting them would check them.
-func draftDecisionExamples(router suggestionRouter, examples []complexity.SuggestionPhrase) (*complexity.DecisionConfig, error) {
-	add := map[string][]string{}
-	for _, e := range examples {
-		add[e.Tier] = append(add[e.Tier], e.Text)
+// draftDecisionCriteria is the router's decision guidance with draft
+// examples and signals added, checked as accepting them would check them.
+func draftDecisionCriteria(router suggestionRouter, examples, signals []complexity.SuggestionPhrase) (*complexity.DecisionConfig, error) {
+	byTier := func(items []complexity.SuggestionPhrase) map[string][]string {
+		out := map[string][]string{}
+		for _, e := range items {
+			out[e.Tier] = append(out[e.Tier], e.Text)
+		}
+		return out
 	}
-	drafted, _, err := complexity.AppendDecisionExamples(router.config.Decision, add)
+	drafted, _, _, err := complexity.AppendDecisionCriteria(router.config.Decision, byTier(examples), byTier(signals))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", suggestrun.ErrInvalidPhraseTest, err)
 	}

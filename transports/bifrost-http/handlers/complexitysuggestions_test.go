@@ -1115,6 +1115,7 @@ func TestComplexityImpactCheckStart(t *testing.T) {
 	}
 	payload, err := json.Marshal(map[string]any{
 		"examples":       []map[string]string{{"tier": " simple ", "text": "  Check the status of a refund "}},
+		"signals":        []map[string]string{{"tier": "medium", "text": " Weigh a few dependent steps "}},
 		"suggestion_ids": staged,
 		"max_requests":   200,
 		"draft_key":      "draft-7",
@@ -1130,20 +1131,24 @@ func TestComplexityImpactCheckStart(t *testing.T) {
 	assert.Equal(t, 200, started.MaxRequests)
 	assert.Equal(t, "draft-7", started.DraftKey)
 	assert.Equal(t, []complexity.SuggestionPhrase{{Tier: "SIMPLE", Text: "Check the status of a refund"}}, started.Examples)
+	assert.Equal(t, []complexity.SuggestionPhrase{{Tier: "MEDIUM", Text: "Weigh a few dependent steps"}}, started.Signals)
 	require.Len(t, started.FocusLogIDs, suggestrun.MaxExamplesImpactFocus, "a few of each staged suggestion's requests, up to the cap")
 	assert.Equal(t, "s-0-log-0", started.FocusLogIDs[0])
 	assert.Equal(t, "s-1-log-0", started.FocusLogIDs[examplesImpactPerSuggestion], "each staged suggestion gets its share")
 
-	// Without staged suggestions, or a size, the whole window is checked.
-	code, body = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples", `{"examples":[{"tier":"COMPLEX","text":"Plan a migration across several services"}]}`)
+	// Without staged suggestions, or a size, the whole window is checked; a
+	// draft of signals alone is checked as one of examples is.
+	code, body = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/suggestions/impact-examples", `{"signals":[{"tier":"COMPLEX","text":"Weigh competing constraints"}]}`)
 	require.Equal(t, fasthttp.StatusAccepted, code, body)
 	assert.Empty(t, manager.started.FocusLogIDs)
 	assert.Zero(t, manager.started.MaxRequests)
+	assert.Empty(t, manager.started.Examples)
+	assert.Equal(t, []complexity.SuggestionPhrase{{Tier: "COMPLEX", Text: "Weigh competing constraints"}}, manager.started.Signals)
 
 	tooMany, err := json.Marshal(map[string]any{"examples": []map[string]string{{"tier": "SIMPLE", "text": "x"}}, "suggestion_ids": make([]string, maxComplexityExamplesImpactSuggestions+1)})
 	require.NoError(t, err)
 	for name, payload := range map[string]string{
-		"nothing drafted":      `{"examples":[]}`,
+		"nothing drafted":      `{"examples":[],"signals":[]}`,
 		"too many suggestions": string(tooMany),
 		"not json":             `{`,
 	} {
@@ -1326,6 +1331,20 @@ func TestComplexitySuggestionsForADecisionRouter(t *testing.T) {
 
 	code, body = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/phrases", `{"phrases":{"MEDIUM":["Check the status of a refund"]}}`)
 	assert.Equal(t, fasthttp.StatusBadRequest, code, "an example another tier has: %v", body)
+
+	// Signals go to the tiers' signals, beside the examples, with or without
+	// examples, and the response says what they did; a semantic router has
+	// none to take.
+	code, body = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/decision/phrases",
+		`{"signals":{"MEDIUM":["Weigh a few dependent steps"]}}`)
+	require.Equal(t, fasthttp.StatusOK, code, body)
+	medium := body["router"].(map[string]any)["decision"].(map[string]any)["criteria"].(map[string]any)["MEDIUM"].(map[string]any)
+	assert.Contains(t, medium["signals"], "Weigh a few dependent steps")
+	assert.Equal(t, map[string]any{"MEDIUM": []any{"Weigh a few dependent steps"}}, body["signals"].(map[string]any)["added"])
+	code, body = serve(t, r, fasthttp.MethodPost, "/api/routing/model-routers/default/phrases",
+		`{"phrases":{},"signals":{"SIMPLE":["x"]}}`)
+	assert.Equal(t, fasthttp.StatusBadRequest, code, body)
+	assert.Contains(t, errorText(body), "only a decision-model router has signals")
 
 	manager.impactErr = nil
 	manager.draft = nil
