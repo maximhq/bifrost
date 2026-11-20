@@ -913,6 +913,27 @@ func (s *PgVectorStore) DeleteAll(ctx context.Context, namespace string, queries
 	return results, nil
 }
 
+// CountVectors returns how many entries in the namespace match every query (all
+// of them, with none), with the same filter DeleteAll deletes by. A namespace
+// that does not exist holds none.
+func (s *PgVectorStore) CountVectors(ctx context.Context, namespace string, queries []Query) (int64, error) {
+	where, args, err := pgWhere(queries)
+	if err != nil {
+		return 0, err
+	}
+	var count int64
+	err = s.withNamespace(ctx, namespace, 0, func(db *gorm.DB, ns pgNamespace) error {
+		return db.Raw("SELECT count(*) FROM "+ns.table+pgWhereClause(where), args...).Scan(&count).Error
+	})
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return 0, nil
+		}
+		return 0, s.readError(namespace, "count entries", err)
+	}
+	return count, nil
+}
+
 // Close closes the store's connection pool. Like the Redis and Qdrant stores,
 // it closes the whole store whatever the namespace.
 func (s *PgVectorStore) Close(ctx context.Context, namespace string) error {
