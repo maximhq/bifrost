@@ -54,17 +54,19 @@ export function useImpactCheckStart(routerId: string, staged: StagedSuggestion[]
 		const draft = impactCheckDraft(staged, baseline);
 		// The acceptances the check is of: one taken back meanwhile, even if its
 		// group was staged again, is not what the check asks about.
-		const sent = staged.filter((entry) => entry.kind === "examples").map((entry) => entry.token);
+		const sent = staged.map((entry) => entry.token);
 		try {
 			const { check_id } = await startCheck({
 				routerId,
 				examples: draft.examples,
+				signals: draft.signals,
 				suggestionIds: draft.suggestionIds,
 				maxRequests,
 				draftKey: draft.key,
 			}).unwrap();
-			const now = new Set(stagedNow.current.map((entry) => entry.token));
-			if (!mounted.current || impactCheckDraft(stagedNow.current).examples.length === 0 || sent.some((token) => !now.has(token))) {
+			const now = impactCheckDraft(stagedNow.current);
+			const tokens = new Set(stagedNow.current.map((entry) => entry.token));
+			if (!mounted.current || now.examples.length + now.signals.length === 0 || sent.some((token) => !tokens.has(token))) {
 				// The page that started it is gone, or the draft it checks was
 				// discarded or taken back, and a check is found only by its ID, so
 				// nothing would show or stop it: cancel it instead of leaving it

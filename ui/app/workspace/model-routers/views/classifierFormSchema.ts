@@ -389,7 +389,7 @@ export function suggestionFirstRunValue(every: string, savedStartAt: string | un
 // semantic classifier's fallback. A fallback left set after another classifier is chosen
 // does not count: it is only the semantic classifier's, and its field is hidden then. The
 // block's controls are hidden and its values are not saved otherwise.
-function usesDecision(values: { classifier: string; semantic: { fallback: string } }): boolean {
+export function usesDecision(values: { classifier: string; semantic: { fallback: string } }): boolean {
 	return values.classifier === "decision" || (values.classifier === "semantic" && values.semantic.fallback === "decision");
 }
 
