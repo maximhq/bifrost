@@ -1,1 +1,2 @@
+- fix: redact authorization credentials separated by multiple spaces [@wsj040303](https://github.com/wsj040303)
 - fix: report partial OTLP trace rejections over HTTP and gRPC [@wsj040303](https://github.com/wsj040303)
