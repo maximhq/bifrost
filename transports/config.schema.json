@@ -2723,9 +2723,10 @@
             "redis",
             "qdrant",
             "pinecone",
-            "chromem"
+            "chromem",
+            "pgvector"
           ],
-          "description": "Vector store type (use \"redis\" for Redis or Valkey-compatible endpoints). \"chromem\" runs in-process rather than against a service, so its data is local to one node and is not shared between replicas"
+          "description": "Vector store type (use \"redis\" for Redis or Valkey-compatible endpoints). \"chromem\" runs in-process rather than against a service, so its data is local to one node and is not shared between replicas. \"pgvector\" keeps vectors in a Postgres database with the pgvector extension, which may be the one the config or logs store already uses"
         },
         "config": {
           "description": "Backend-specific settings. The block must match the backend named by the sibling \"type\"; the conditionals below pin it to that backend rather than accepting any backend's shape",
@@ -2744,6 +2745,9 @@
             },
             {
               "$ref": "#/$defs/chromem_config"
+            },
+            {
+              "$ref": "#/$defs/pgvector_config"
             }
           ]
         }
@@ -2852,6 +2856,28 @@
             "properties": {
               "config": {
                 "$ref": "#/$defs/chromem_config"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "pgvector"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/$defs/pgvector_config"
               }
             }
           }
@@ -7921,7 +7947,7 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "description": "Capture a sample of classified requests for phrase suggestions; default false. Captured requests are kept in Bifrost's vector store, which must be a shared one (Weaviate, Qdrant, Redis or Pinecone): with Chromem, or no vector store, nothing is captured and suggestion runs are refused. Runs started through the API need this block and a suggestion model (provider and model here, or an llm block), not enabled; with false, suggestions run only on demand, never on the schedule. A run started without a suggestion model is accepted and then fails."
+          "description": "Capture a sample of classified requests for phrase suggestions; default false. Captured requests are kept in Bifrost's vector store, which must be a shared one (Weaviate, Qdrant, Redis, Pinecone or pgvector): with Chromem, or no vector store, nothing is captured and suggestion runs are refused. Runs started through the API need this block and a suggestion model (provider and model here, or an llm block), not enabled; with false, suggestions run only on demand, never on the schedule. A run started without a suggestion model is accepted and then fails."
         },
         "sample_rate": {
           "type": "number",
@@ -12084,6 +12110,127 @@
       "required": [
         "api_key",
         "index_host"
+      ],
+      "additionalProperties": false
+    },
+    "pgvector_config": {
+      "type": "object",
+      "description": "pgvector configuration for vector store: the Postgres database the vectors live in. It can be the database the config or logs store uses or a separate one; pgvector opens a connection pool of its own either way. The database needs the pgvector extension, 0.8.0 or later; Bifrost installs it when its database user may, and otherwise refuses to start with the CREATE EXTENSION command an administrator has to run.",
+      "properties": {
+        "host": {
+          "type": "string",
+          "description": "Database host"
+        },
+        "port": {
+          "type": "string",
+          "description": "Database port"
+        },
+        "user": {
+          "type": "string",
+          "description": "Database user"
+        },
+        "password": {
+          "type": "string",
+          "description": "Database password. Use password_command instead when the password must be generated dynamically."
+        },
+        "password_command": {
+          "type": "object",
+          "description": "Command executed without a shell to produce the database password on stdout for each new physical connection.",
+          "properties": {
+            "command": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^\\S+$",
+              "description": "Executable path or name to run"
+            },
+            "args": {
+              "type": "array",
+              "description": "Arguments passed directly to the executable",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "timeout": {
+              "type": "string",
+              "description": "Command timeout as a Go duration string (default: 10s)",
+              "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$",
+              "default": "10s"
+            },
+            "cache_ttl": {
+              "type": "string",
+              "description": "How long a resolved password is reused across new physical connections (Go duration string, default 60s). Without caching the command runs on every new connection. Keep this below the credential's validity window: a rotation shorter than the TTL will fail connections until the cached value expires.",
+              "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$",
+              "default": "60s"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "additionalProperties": false
+        },
+        "db_name": {
+          "type": "string",
+          "description": "Database name"
+        },
+        "ssl_mode": {
+          "type": "string",
+          "description": "Database SSL mode"
+        },
+        "max_idle_conns": {
+          "type": "integer",
+          "description": "Maximum number of idle connections in the pool (default: 5). 0 also means the default, not zero idle connections.",
+          "minimum": 0,
+          "default": 5
+        },
+        "max_open_conns": {
+          "type": "integer",
+          "description": "Maximum number of open connections to the database (default: 50)",
+          "minimum": 2,
+          "default": 50
+        },
+        "conn_max_lifetime": {
+          "type": "string",
+          "description": "Maximum lifetime for physical database connections as a Go duration string",
+          "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$"
+        },
+        "conn_max_idle_time": {
+          "type": "string",
+          "description": "How long an idle physical connection is kept before being closed (Go duration string, default 5m). Without this the idle cap alone controls pool size, so bursts above max_idle_conns close and reopen connections repeatedly. Note the config store, logs store and pgvector each open their own pool, so a pod's connection ceiling is the sum of their max_open_conns.",
+          "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$",
+          "default": "5m"
+        },
+        "statement_timeout": {
+          "type": "string",
+          "description": "Server-side statement_timeout set on every runtime pool connection (Go duration string, default 120s). Bounds a runaway query so it cannot hold a pooled connection and its locks indefinitely. \"0\" or a negative value leaves the server default.",
+          "pattern": "^(0|[-+]?([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+)$",
+          "default": "120s"
+        },
+        "idle_in_transaction_session_timeout": {
+          "type": "string",
+          "description": "Server-side idle_in_transaction_session_timeout set on every runtime pool connection (Go duration string, default 120s). Ends a session left idle inside an open transaction, which would otherwise hold row locks and block vacuum. \"0\" or a negative value leaves the server default.",
+          "pattern": "^(0|[-+]?([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+)$",
+          "default": "120s"
+        }
+      },
+      "required": [
+        "host",
+        "port",
+        "user",
+        "db_name",
+        "ssl_mode"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "password"
+          ]
+        },
+        {
+          "required": [
+            "password_command"
+          ]
+        }
       ],
       "additionalProperties": false
     },
