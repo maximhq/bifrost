@@ -42722,6 +42722,116 @@
         }
       }
     },
+    "/api/governance/users/{user_id}/content-logging": {
+      "put": {
+        "operationId": "setUserContentLogging",
+        "x-mint": {
+          "metadata": {
+            "tag": "Enterprise"
+          },
+          "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n"
+        },
+        "summary": "Set a user's content-logging decision",
+        "description": "Available in Bifrost Enterprise only. Sets, flips or clears the user's own content-logging decision and reloads the user on every node. The user sits below their business units and teams and above their virtual keys, provider keys and access profiles. Requires Users (Update).\n",
+        "tags": [
+          "Users"
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "description": "User ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "disable_content_logging"
+                ],
+                "properties": {
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "The user's own content-logging decision: true forces content off for the user's traffic, false forces it on, null clears it back to inherit. The field is required, so an empty body is refused rather than read as a clear. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Decision stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "user_id": {
+                      "type": "string"
+                    },
+                    "disable_content_logging": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "User not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/governance/users/{user_id}/teams": {
       "get": {
         "operationId": "getUserTeams",
@@ -61305,6 +61415,13 @@
                           "customer_count": {
                             "type": "integer"
                           },
+                          "disable_content_logging": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ],
+                            "description": "The business unit's content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                          },
                           "created_at": {
                             "type": "string",
                             "format": "date-time"
@@ -61371,6 +61488,13 @@
                 "properties": {
                   "name": {
                     "type": "string"
+                  },
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "Omit or set null to inherit. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                   }
                 }
               }
@@ -61496,6 +61620,13 @@
                     "rate_limit": {
                       "$ref": "#/components/schemas/RateLimit"
                     },
+                    "disable_content_logging": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ],
+                      "description": "The business unit's content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                    },
                     "created_at": {
                       "type": "string",
                       "format": "date-time"
@@ -61540,7 +61671,7 @@
           "content": "<Note>\n  This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.\n</Note>\n\n**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `BusinessUnits:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Update business unit",
-        "description": "Updates the business unit name.\n",
+        "description": "Updates the business unit's content-logging decision. Renaming a business unit is refused.",
         "tags": [
           "Governance"
         ],
@@ -61561,13 +61692,18 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Create business unit request",
-                "required": [
-                  "name"
-                ],
+                "description": "Update business unit request. Renaming is refused; send the current name or omit it.",
                 "properties": {
                   "name": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "Must equal the current name when sent."
+                  },
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "Tri-state. Omit to leave the decision unchanged, null to clear it back to inherit, true or false to set it. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                   }
                 }
               }
@@ -62152,6 +62288,13 @@
                         "created_by_user_id": {
                           "type": "string"
                         },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The business unit's content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                        },
                         "created_at": {
                           "type": "string",
                           "format": "date-time"
@@ -62318,6 +62461,13 @@
                         },
                         "created_by_user_id": {
                           "type": "string"
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The business unit's content-logging decision. Absent or null inherits. The business unit is the highest content-logging layer, above every team, user and key below it. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "created_at": {
                           "type": "string",
@@ -65016,6 +65166,13 @@
                             "type": "boolean",
                             "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
                           },
+                          "disable_content_logging": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ],
+                            "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                          },
                           "auto_rotation_interval": {
                             "type": "integer",
                             "format": "int64",
@@ -65534,6 +65691,13 @@
                     "default": false,
                     "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
                   },
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "The profile's content-logging decision. Omit or set null to inherit. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                  },
                   "auto_rotation_interval": {
                     "oneOf": [
                       {
@@ -66024,6 +66188,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -66573,6 +66744,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -67127,6 +67305,13 @@
                     "nullable": true,
                     "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false, provider-wide access is disabled and access is deny-by-default via provider_configs. Omit to leave unchanged."
                   },
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "Tri-state. Omit to leave the decision unchanged, null to clear it back to inherit, true or false to set it. A change is written to every user and entity copy of the profile on this save, without a propagate. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                  },
                   "auto_rotation_interval": {
                     "oneOf": [
                       {
@@ -67626,6 +67811,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -68243,6 +68435,13 @@
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
                         },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                        },
                         "auto_rotation_interval": {
                           "type": "integer",
                           "format": "int64",
@@ -68781,6 +68980,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -69340,6 +69546,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -84223,6 +84436,13 @@
                             "type": "boolean",
                             "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
                           },
+                          "disable_content_logging": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ],
+                            "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                          },
                           "auto_rotation_interval": {
                             "type": "integer",
                             "format": "int64",
@@ -84744,6 +84964,13 @@
                     "default": false,
                     "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
                   },
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "The profile's content-logging decision. Omit or set null to inherit. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                  },
                   "auto_rotation_interval": {
                     "oneOf": [
                       {
@@ -85234,6 +85461,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -85786,6 +86020,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -86343,6 +86584,13 @@
                     "nullable": true,
                     "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false, provider-wide access is disabled and access is deny-by-default via provider_configs. Omit to leave unchanged."
                   },
+                  "disable_content_logging": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "Tri-state. Omit to leave the decision unchanged, null to clear it back to inherit, true or false to set it. A change is written to every user and entity copy of the profile on this save, without a propagate. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                  },
                   "auto_rotation_interval": {
                     "oneOf": [
                       {
@@ -86842,6 +87090,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -87465,6 +87720,13 @@
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
                         },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
+                        },
                         "auto_rotation_interval": {
                           "type": "integer",
                           "format": "int64",
@@ -88006,6 +88268,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -88568,6 +88837,13 @@
                         "allow_all_providers": {
                           "type": "boolean",
                           "description": "When true, grants access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs."
+                        },
+                        "disable_content_logging": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "The profile's content-logging decision. Absent or null inherits. A user's own copy counts in the credential tier; a copy attached to a team or business unit counts as that entity's decision. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store."
                         },
                         "auto_rotation_interval": {
                           "type": "integer",
@@ -162682,7 +162958,7 @@
               "boolean",
               "null"
             ],
-            "description": "The team's own content-logging decision. Absent or null inherits. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
+            "description": "The team's own content-logging decision. Absent or null inherits. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
           },
           "config_hash": {
             "type": [
@@ -162758,7 +163034,7 @@
               "boolean",
               "null"
             ],
-            "description": "Omit or set null to inherit. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
+            "description": "Omit or set null to inherit. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
           },
           "budgets": {
             "type": "array",
@@ -162807,7 +163083,7 @@
               "boolean",
               "null"
             ],
-            "description": "Tri-state. Omit to leave the current decision unchanged, null to clear it back to inheriting, true to force content off, false to force it on. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
+            "description": "Tri-state. Omit to leave the current decision unchanged, null to clear it back to inheriting, true to force content off, false to force it on. Precedence, highest first: business unit, team, user, then the credential tier (virtual key, provider key, access profile; any that says true wins), then client.disable_content_logging. A team that says true keeps content off even for a virtual key set to false, and a team that says false keeps content on even for a key set to true. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
           },
           "reset_budget_usage": {
             "type": "boolean",
@@ -166379,7 +166655,7 @@
               "boolean",
               "null"
             ],
-            "description": "The provider key's own content-logging decision. Omit or null to inherit. The key sits in the credential tier with the virtual key and access profile, below the business unit, team and user, so any of those that decides outranks it; inside the tier, any that says true wins. Stamped when the key is selected; once a request has been sent on a key that says true, a retry onto another key does not turn content back on. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
+            "description": "The provider key's own content-logging decision. Omit or null to inherit. The key sits in the credential tier with the virtual key and access profile, below the business unit, team and user, so any of those that decides outranks it; inside the tier, any that says true wins. Stamped when the key is selected; once a request has been sent on a key that says true, a retry onto another key does not turn content back on. true also strips content from OpenTelemetry export for this traffic; false never loosens a connector's own disable_content_logging. When content logging ends up disabled for a request, the log row is still written without content; with client.retain_content_in_object_storage on and an object-storage-backed log store, the full payload is then kept there as hidden content that the API and UI never serve. When client.allow_per_request_content_storage_override is on, the x-bf-disable-content-logging request header still takes precedence for the log store.\n"
           },
           "created_at": {
             "type": "string",
