@@ -162,6 +162,12 @@ type Key struct {
 	UseAnthropicEndpoints  *bool                   `json:"use_anthropic_endpoints,omitempty"`   // Whether to use anthropic endpoints for this key
 	UseOpenAIEndpoints     *bool                   `json:"use_openai_endpoints,omitempty"`      // Whether to use OpenAI-compatible endpoints for this key
 	ServiceTier            *BifrostServiceTier     `json:"service_tier,omitempty"`              // Tier enforced on chat and responses requests over the request's own; an alias's service_tier wins
+	// DisableContentLogging is the key's own content-logging decision: nil inherits, true turns
+	// content off and false turns it on, each subject to the tier order. It sits in the credential
+	// tier with the virtual key and access profile, below every org layer, so a business unit, team
+	// or user that decides outranks either value; inside the tier any true wins, so false holds only
+	// when no peer says true. It is stamped when core selects the key.
+	DisableContentLogging *bool `json:"disable_content_logging,omitempty"`
 	ConfigHash             string                  `json:"config_hash,omitempty"`               // Hash of config.json version, used for change detection
 	Status                 KeyStatusType           `json:"status,omitempty"`                    // Status of key
 	Description            string                  `json:"description,omitempty"`               // Description of key
