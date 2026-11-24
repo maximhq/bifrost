@@ -133,18 +133,26 @@ func (h *RoutingHandler) validateRoutingScopeID(ctx context.Context, scope strin
 			}
 			return fmt.Errorf("failed to verify virtual key: %w", err)
 		}
-	case "team", "customer":
+	case "user":
+		// User ids are not config store rows (they arrive on requests via the
+		// resolved identity context), so the id is not looked up here and is
+		// matched at eval time against the calling user. A store that does hold
+		// users may refuse one the caller cannot see when the router is saved.
+	case "global":
+	default:
+		// Any other scope is an entity type: the type and then the record must exist.
+		if _, err := h.configStore.GetEntityType(ctx, scope); err != nil {
+			if errors.Is(err, configstore.ErrNotFound) {
+				return fmt.Errorf("entity type '%s' not found: %w", scope, errRoutingScopeIDNotFound)
+			}
+			return fmt.Errorf("failed to verify entity type %s: %w", scope, err)
+		}
 		if _, err := h.configStore.GetEntity(ctx, scope, scopeID); err != nil {
 			if errors.Is(err, configstore.ErrNotFound) {
 				return fmt.Errorf("%s '%s' not found: %w", scope, scopeID, errRoutingScopeIDNotFound)
 			}
 			return fmt.Errorf("failed to verify %s: %w", scope, err)
 		}
-	case "user":
-		// User ids are not config store rows (they arrive on requests via the
-		// resolved identity context), so the id is not looked up here and is
-		// matched at eval time against the calling user. A store that does hold
-		// users may refuse one the caller cannot see when the router is saved.
 	}
 	return nil
 }

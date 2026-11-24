@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -170,4 +171,32 @@ func TestRoutingWritesAnswer400WhenTheStoreRefusesTheScope(t *testing.T) {
 
 	plainRouters := &RoutingHandler{configStore: base, manager: &modelRouterManagerFake{}}
 	modelRouterOK(t, plainRouters.createModelRouter, modelRouterBody("plain-store", "Plain store", userRouting("hidden-user")), nil)
+}
+
+// A model router can be scoped to a record of any entity type, and is refused when that type or
+// record does not exist.
+func TestModelRouterScopedToEntityType(t *testing.T) {
+	h, _, store := modelRouterHandler(t)
+	ctx := context.Background()
+	require.NoError(t, store.UpsertEntityType(ctx, &tables.TableEntityType{Slug: "region", Name: "Region", Attachment: tables.EntityAttachmentEntities, ParsedMemberTypes: []string{tables.EntityTypeCustomer}}))
+	require.NoError(t, store.CreateEntity(ctx, &tables.TableEntity{EntityType: "region", ID: "emea", Name: "EMEA"}))
+
+	create := func(id, scope, scopeID string) (int, map[string]any) {
+		return call(t, h.createModelRouter, modelRouterBody(id, id, fmt.Sprintf(`"routing":{"scope":%q,"scope_id":%q,"priority":0}`, scope, scopeID)), nil)
+	}
+
+	status, body := create("emea-router", "region", "emea")
+	require.Equal(t, fasthttp.StatusOK, status, "%v", body)
+
+	status, body = create("apac-router", "region", "apac")
+	require.Equal(t, fasthttp.StatusBadRequest, status)
+	require.Contains(t, fmt.Sprint(body), "region 'apac' not found")
+
+	status, body = create("dept-router", "department", "eng")
+	require.Equal(t, fasthttp.StatusBadRequest, status)
+	require.Contains(t, fmt.Sprint(body), "entity type 'department' not found")
+
+	status, body = create("bad-router", "Not A Slug", "x")
+	require.Equal(t, fasthttp.StatusBadRequest, status)
+	require.Contains(t, fmt.Sprint(body), "invalid scope")
 }

@@ -46,16 +46,16 @@ Virtual key scope (highest priority)
     ↓
 User scope
     ↓
-Team scope
-    ↓
-Customer scope
+Entity record scopes (team, then customer, then any other entity type)
     ↓
 Global scope (lowest priority, applies to every request)
 ```
 
+A router can be scoped to a record of any entity type, not just a team or customer. Set `scope` to the type's slug (for example `region`) and `scope_id` to the record's ID. A request matches it when it belongs to that record. Record scopes are ordered by how close their type sits to people: a type that people join directly comes first, then the types that contain it, outward. Team and customer keep their usual place, so a type at the same depth as team comes right after the request's team. When a request belongs to several records of one type, each is checked in turn. Custom entity type scopes are set through the API and dashboard; `config.json` routers support global, team, customer and virtual key scopes.
+
 **How it works:**
 
-1. Bifrost builds the request's scope chain from its virtual key and, on Enterprise, its user, then its team and customer.
+1. Bifrost builds the request's scope chain from its virtual key and, on Enterprise, its user, then every team, customer and other record the request belongs to.
 2. Routers are tried in scope order, most specific first. Within a scope, a lower priority is tried first (`0` before `10`). Only routers that are on are tried.
 3. The **first router whose condition holds takes the request**. A router without a condition takes every request in its scope.
    - A **conditional router** picks one of its targets by weight. A conditional router with no targets passes the request on to the next router.
@@ -131,7 +131,7 @@ Routers that the v3.0.0 upgrade made from routing rules carry a **Migrated** tag
 - **Name** and **Description**.
 - **Enable Router**. While it is off, the router takes no requests.
 - **Chain Router**: after this router picks a target, evaluate the routers again on the new provider and model. See [Chaining](#chaining).
-- **Scope**: global, or a team, customer, or virtual key (and a user, on Enterprise).
+- **Scope**: global, or a virtual key, or a record of any entity type (and a user, on Enterprise).
 - **Priority**: lower is tried first within a scope.
 - **Condition Builder**: build the condition visually, or switch to **CEL** to write it. Leave it empty to take every request in the scope. See [Router conditions](/features/router-conditions).
 - **Routing Targets**: provider, model, API key, and weight for each target. A classifier router has targets for each tier, and **When a tier has no model** to keep the request's model or try the next router.
@@ -433,7 +433,7 @@ A router's routing decides which requests it takes.
 | Field | Description |
 |---|---|
 | `enabled` | Whether the router takes requests |
-| `scope` | `global`, `team`, `customer`, `virtual_key`, or `user`. A `user` scope can be set through the API, or in the Enterprise dashboard; not in `config.json` |
+| `scope` | `global`, `virtual_key`, `user`, or an entity type slug such as `team`, `customer` or `region`. A `user` or custom entity type scope can be set through the API or the dashboard; not in `config.json` |
 | `scope_id` | The team, customer, virtual key, or user ID. Required unless the scope is `global`. A team, customer, or virtual key must exist |
 | `cel_expression` | Optional [CEL condition](/features/router-conditions). Empty takes every request in the scope |
 | `priority` | Order within the scope, lower first. `0` or higher; unique among the routers in the same scope |
