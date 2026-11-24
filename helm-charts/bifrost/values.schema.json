@@ -6940,7 +6940,7 @@
         "type": {
           "type": "string",
           "enum": ["none", "weaviate", "redis", "qdrant", "pinecone", "chromem", "pgvector"],
-          "description": "Vector store backend. pgvector has no settings: it keeps its vectors in the logs store's Postgres database (storage.logsStore must be postgres) and needs the pgvector extension 0.8.0 or later, which the default bundled postgres:16-alpine image does not include."
+          "description": "Vector store backend. pgvector keeps vectors in a PostgreSQL database with the pgvector extension 0.8.0 or later (vectorStore.pgvector.external, or the chart's PostgreSQL by default); the default bundled postgres:16-alpine image does not include the extension."
         },
         "weaviate": {
           "type": "object",
@@ -7394,6 +7394,60 @@
               "type": "boolean",
               "description": "Gzip-compress persisted documents (only used when path is set)"
             }
+          }
+        },
+        "pgvector": {
+          "type": "object",
+          "description": "pgvector configuration. pgvector opens its own connection pool, on vectorStore.pgvector.external when enabled and otherwise on the chart's PostgreSQL (postgresql.external, or the bundled one when storage.mode is postgres). Renders into vector_store.config in config.json.",
+          "properties": {
+            "external": {
+              "type": "object",
+              "description": "A separate PostgreSQL database for vectors. When enabled is false, pgvector uses the chart's PostgreSQL.",
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "host": {"type": "string"},
+                "port": {
+                  "description": "PostgreSQL port. Accepts an integer (e.g. 5432) or an env.VAR_NAME string for environment-variable substitution.",
+                  "anyOf": [{"type": "integer", "minimum": 1, "maximum": 65535}, {"type": "string"}]
+                },
+                "user": {"type": "string"},
+                "password": {"type": "string"},
+                "database": {"type": "string"},
+                "sslMode": {"type": "string", "enum": ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]},
+                "existingSecret": {"type": "string", "description": "Kubernetes secret holding the password; takes precedence over password"},
+                "passwordKey": {"type": "string"},
+                "passwordCommand": {
+                  "type": "object",
+                  "description": "Command executed by Bifrost to produce the PostgreSQL password on stdout. The result is cached for cache_ttl and shared across new physical connections",
+                  "properties": {
+                    "command": {"type": "string", "minLength": 1, "pattern": "^\\S+$"},
+                    "args": {"type": "array", "items": {"type": "string"}},
+                    "timeout": {"type": "string", "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$"},
+                    "cache_ttl": {"type": "string", "description": "How long a resolved password is reused across new physical connections (default 60s). Keep below the credential's validity window.", "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$"}
+                  },
+                  "required": ["command"],
+                  "additionalProperties": false
+                },
+                "connMaxLifetime": {"type": "string", "description": "Maximum lifetime of a physical connection (Go duration string)", "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$"}
+              },
+              "allOf": [
+                {"if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]}, "then": {"required": ["host", "user", "database"]}},
+                {
+                  "if": {"required": ["passwordCommand"]},
+                  "then": {
+                    "properties": {
+                      "password": {"const": "", "description": "Must be empty when passwordCommand is set: the password is produced by the command instead."},
+                      "existingSecret": {"const": "", "description": "Must be empty when passwordCommand is set: the password is produced by the command instead."}
+                    }
+                  }
+                }
+              ]
+            },
+            "maxIdleConns": {"type": "integer", "minimum": 0, "description": "Maximum idle connections in pgvector's pool (default 5). 0 also means the default, so it is left out of the rendered config."},
+            "maxOpenConns": {"type": "integer", "minimum": 2, "description": "Maximum open connections in pgvector's pool (default 50); adds to the config and logs stores' pools"},
+            "connMaxIdleTime": {"type": "string", "description": "How long an idle connection is kept before being closed (Go duration string, default 5m)", "pattern": "^[1-9][0-9]*(ns|us|\u00b5s|ms|s|m|h)$"},
+            "statementTimeout": {"type": "string", "description": "Server-side statement_timeout on every pgvector connection (Go duration string, default 120s); \"0\" leaves the server default", "pattern": "^(0|[-+]?([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+)$"},
+            "idleInTransactionSessionTimeout": {"type": "string", "description": "Server-side idle_in_transaction_session_timeout on every pgvector connection (Go duration string, default 120s); \"0\" leaves the server default", "pattern": "^(0|[-+]?([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+)$"}
           }
         }
       }

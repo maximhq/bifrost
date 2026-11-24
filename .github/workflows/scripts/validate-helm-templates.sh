@@ -1642,23 +1642,55 @@ expect_render_failure "gateways: enabled telemetry needs a destination" "destina
   --set "$GW.issuerUrl=https://bifrost.example.com" --set "$GW.gateways.claudeCode.enabled=true" \
   --set "$GW.gateways.claudeCode.telemetry.enabled=true"
 
-# pgvector keeps its vectors in the logs store's database, so it renders only
-# with a postgres logs store and has no settings of its own.
+# pgvector renders its own Postgres connection: the external block when enabled,
+# otherwise the chart's PostgreSQL, and refuses to render with neither.
 echo ""
 echo -e "${CYAN}🧭 Testing pgvector vector store...${NC}"
 echo "---------------------------------------------------"
-check_config "pgvector: renders with a postgres logs store and no settings" \
+check_config "pgvector: falls back to the chart's PostgreSQL" \
   'vs = cfg["vector_store"]
 assert vs["enabled"] is True and vs["type"] == "pgvector", "vector_store: %r" % vs
-assert vs.get("config") == {}, "pgvector config must be an empty object: %r" % vs.get("config")' \
-  --set storage.logsStore.enabled=true --set storage.mode=postgres --set postgresql.enabled=true \
+c = vs["config"]
+assert c["host"].endswith("-postgresql") and c["port"] == "5432" and c["db_name"] == "bifrost", "config: %r" % c
+assert c["user"] == "bifrost" and c["password"] == "testpass" and c["ssl_mode"] == "disable", "config: %r" % c' \
+  --set storage.mode=postgres --set postgresql.enabled=true \
   --set postgresql.auth.password=testpass --set vectorStore.enabled=true --set vectorStore.type=pgvector
-expect_render_failure "pgvector: refused without a logs store" "requires storage.logsStore.enabled=true with a postgres logs store" \
-  --set storage.logsStore.enabled=false --set storage.mode=postgres --set postgresql.enabled=true \
-  --set postgresql.auth.password=testpass --set vectorStore.enabled=true --set vectorStore.type=pgvector
-expect_render_failure "pgvector: refused with a sqlite logs store" "requires storage.logsStore.enabled=true with a postgres logs store" \
-  --set storage.logsStore.enabled=true --set storage.mode=sqlite \
+check_config "pgvector: the README fresh-install example renders on the bundled pgvector image" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"].endswith("-postgresql") and c["db_name"] == "bifrost", "config: %r" % c' \
+  --set storage.mode=postgres --set postgresql.enabled=true \
+  --set postgresql.image.repository=pgvector/pgvector --set postgresql.image.tag=0.8.0-pg16 \
   --set vectorStore.enabled=true --set vectorStore.type=pgvector
+check_config "pgvector: renders an external database with a secret password and pool settings" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"] == "vec.db" and c["db_name"] == "vectors" and c["user"] == "vec" and c["ssl_mode"] == "require", "config: %r" % c
+assert c["password"] == "env.BIFROST_PGVECTOR_PASSWORD", "password: %r" % c.get("password")
+assert c["max_open_conns"] == 20 and c["statement_timeout"] == "30s", "pool: %r" % c' \
+  --set storage.mode=sqlite --set vectorStore.enabled=true --set vectorStore.type=pgvector \
+  --set vectorStore.pgvector.external.enabled=true --set vectorStore.pgvector.external.host=vec.db \
+  --set vectorStore.pgvector.external.user=vec --set vectorStore.pgvector.external.database=vectors \
+  --set vectorStore.pgvector.external.existingSecret=vecsecret \
+  --set vectorStore.pgvector.maxOpenConns=20 --set vectorStore.pgvector.statementTimeout=30s
+check_config "pgvector: shares the external PostgreSQL's password command" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"] == "pg.db" and c["password_command"] == {"command": "aws"} and "password" not in c, "config: %r" % c' \
+  --set vectorStore.enabled=true --set vectorStore.type=pgvector \
+  --set postgresql.external.enabled=true --set postgresql.external.host=pg.db \
+  --set postgresql.external.database=bifrost --set postgresql.external.sslMode=require \
+  --set postgresql.external.passwordCommand.command=aws
+# helm upgrade --reuse-values keeps the old release's values, which predate the
+# vectorStore.pgvector block; enabling pgvector on such a release must still render.
+check_config "pgvector: renders when vectorStore.pgvector is missing (helm upgrade --reuse-values)" \
+  'c = cfg["vector_store"]["config"]
+assert c["host"].endswith("-postgresql") and c["db_name"] == "bifrost", "config: %r" % c' \
+  --set storage.mode=postgres --set postgresql.enabled=true \
+  --set vectorStore.enabled=true --set vectorStore.type=pgvector --set vectorStore.pgvector=null
+expect_render_failure "pgvector: refused with no PostgreSQL to connect to" "vectorStore.type pgvector needs a PostgreSQL database" \
+  --set storage.mode=sqlite --set vectorStore.enabled=true --set vectorStore.type=pgvector
+expect_render_failure "pgvector: refused when the external database has no host" "vectorStore.pgvector.external.host is required" \
+  --set vectorStore.enabled=true --set vectorStore.type=pgvector \
+  --set vectorStore.pgvector.external.enabled=true --set vectorStore.pgvector.external.user=u \
+  --set vectorStore.pgvector.external.database=d
 
 # Cleanup
 rm -f /tmp/helm-template-output.yaml

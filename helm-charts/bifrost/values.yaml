@@ -2423,8 +2423,8 @@ postgresql:
   # (alpine musl -> debian glibc) and with it text collation, which silently corrupts existing
   # text indexes. Stop Bifrost and every other database client before the switch, run
   # REINDEX DATABASE, and start them only after it succeeds; a helm upgrade restores
-  # replicaCount, so switch with kubectl first (see "pgvector" in the README). Or use an
-  # external PostgreSQL.
+  # replicaCount, so switch with kubectl first (see "Migration Guide for Existing Bundled
+  # PostgreSQL" in the README). Or use an external PostgreSQL.
   image:
     repository: postgres
     tag: "16-alpine"
@@ -2715,12 +2715,38 @@ vectorStore:
     path: ""       # Directory for file persistence; empty keeps an in-memory store that re-populates on restart
     compress: false # Gzip-compress persisted documents (only used when path is set)
 
-  # pgvector (type: pgvector) has no settings of its own. It keeps its tables in the logs
-  # store's Postgres database and shares that connection pool, so it requires
-  # storage.logsStore.enabled=true with a postgres logs store. The database needs the pgvector
-  # extension, 0.8.0 or later; Bifrost runs CREATE EXTENSION when its user may.
-  # Managed Postgres (RDS, Cloud SQL, Azure, Supabase, ...) ships the extension. The bundled
-  # postgres:16-alpine image does not; see postgresql.image below to opt in.
+  # pgvector configuration (type: pgvector). Vectors live in a PostgreSQL database with the
+  # pgvector extension, 0.8.0 or later; Bifrost runs CREATE EXTENSION when its user may.
+  # pgvector opens a connection pool of its own. With external.enabled false it connects to the
+  # chart's PostgreSQL (postgresql.external, or the bundled one when storage.mode is postgres),
+  # the database the config store uses. Managed Postgres (RDS, Cloud SQL, Azure, Supabase, ...)
+  # ships the extension; the bundled postgres:16-alpine image does not, see postgresql.image.
+  pgvector:
+    # Use a separate PostgreSQL database for vectors
+    external:
+      enabled: false
+      host: ""
+      port: 5432
+      user: ""
+      password: ""
+      database: ""
+      sslMode: require # disable, allow, prefer, require, verify-ca, verify-full
+      # Use existing Kubernetes secret for the password (takes precedence over password)
+      existingSecret: ""
+      passwordKey: "password"
+      # Command that prints the password on stdout, for dynamic credentials (e.g. RDS IAM auth).
+      # Mutually exclusive with password and existingSecret.
+      # passwordCommand:
+      #   command: aws
+      #   args: ["rds", "generate-db-auth-token", "--hostname", "db.example.com", "--port", "5432", "--username", "bifrost"]
+      #   cache_ttl: "10m"
+      # connMaxLifetime: "1h"   # Maximum lifetime of a physical connection
+    # Pool tuning for pgvector's own pool (applies with or without external)
+    # maxIdleConns: 5          # default 5
+    # maxOpenConns: 50         # default 50; adds to the config and logs stores' pools
+    # connMaxIdleTime: "5m"    # default 5m
+    # statementTimeout: "120s" # default 120s; "0" leaves the server default
+    # idleInTransactionSessionTimeout: "120s" # default 120s
 
 # Environment variables
 env: []

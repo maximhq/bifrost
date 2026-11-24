@@ -8,10 +8,10 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 ## Changelog
 
-### 2.1.51
+### Upcoming
 
-- Added `vectorStore.type: pgvector`, which keeps vectors in the logs store's Postgres database with no settings of its own. Renders into `vector_store` with an empty `config`. The chart refuses it unless the logs store is enabled and Postgres.
-- The bundled PostgreSQL image stays `postgres:16-alpine`, which has no pgvector. To use pgvector with it, set `postgresql.image.repository: pgvector/pgvector` and `postgresql.image.tag: "0.8.0-pg16"` on a new install. On an existing install, run `REINDEX DATABASE` after switching, or use an external PostgreSQL. See [pgvector](#pgvector).
+- Added `vectorStore.type: pgvector` with `vectorStore.pgvector` (`external` connection, `existingSecret`/`passwordCommand`, pool settings), rendered into `vector_store.config` as a Postgres connection. With `external.enabled: false` it connects to the chart's PostgreSQL; the chart refuses it when there is neither.
+- The bundled PostgreSQL image stays `postgres:16-alpine`, which has no pgvector. To use pgvector with it, set `postgresql.image.repository: pgvector/pgvector` and `postgresql.image.tag: "0.8.0-pg16"`. Switching an existing install needs a reindex first; follow the [pgvector migration steps](#migration-guide-for-existing-bundled-postgresql).
 
 ### 2.1.50
 
@@ -1106,14 +1106,41 @@ vectorStore:
 
 #### pgvector
 
-pgvector keeps vectors in the logs store's Postgres database, so a deployment that already runs Postgres needs no other service. It has no settings of its own and shares the logs store's connection pool. The logs store must be Postgres, and the database needs the [pgvector](https://github.com/pgvector/pgvector) extension, version 0.8.0 or later. Bifrost runs `CREATE EXTENSION vector` at startup when its database user is allowed to. Otherwise it refuses to start and prints the command an administrator has to run.
+pgvector keeps vectors in a PostgreSQL database, so a deployment that already runs Postgres needs no other service. It opens a connection pool of its own, which adds `vectorStore.pgvector.maxOpenConns` (default 50) to each pod's connections. The database needs the [pgvector](https://github.com/pgvector/pgvector) extension, version 0.8.0 or later. Bifrost runs `CREATE EXTENSION vector` at startup when its database user is allowed to. Otherwise it refuses to start and prints the command an administrator has to run.
+
+By default pgvector connects to the chart's PostgreSQL, the database the config store uses: `postgresql.external` when it is enabled, otherwise the bundled one when `storage.mode` is `postgres` and `postgresql.enabled` is true. The chart refuses to render pgvector with neither. On a fresh install with the bundled database, switch it to the pgvector image as well (see **Bundled PostgreSQL** below):
 
 ```yaml
 storage:
   mode: postgres
+postgresql:
+  enabled: true
+  image:
+    repository: pgvector/pgvector
+    tag: "0.8.0-pg16"
 vectorStore:
   enabled: true
   type: pgvector
+```
+
+With your own PostgreSQL, set `postgresql.external` (`enabled: true`, `host`, `database`, `user` and a password) in place of the `postgresql` block above; the database needs the extension, as described under **External PostgreSQL** below.
+
+To keep vectors in a separate database, enable `vectorStore.pgvector.external`. The password can come from `password`, `existingSecret` (with `passwordKey`), or `passwordCommand`:
+
+```yaml
+vectorStore:
+  enabled: true
+  type: pgvector
+  pgvector:
+    external:
+      enabled: true
+      host: "vectors.example.com"
+      port: 5432
+      user: "bifrost"
+      database: "vectors"
+      sslMode: require
+      existingSecret: "bifrost-pgvector"
+    maxOpenConns: 20
 ```
 
 **External PostgreSQL** (RDS, Cloud SQL, Azure Database for PostgreSQL, Supabase, and others): these make the extension available, but it still has to be created in the database, and older engine minor versions only offer 0.7. Before enabling pgvector, check the version on offer:
@@ -1124,8 +1151,8 @@ SELECT default_version, installed_version FROM pg_available_extensions WHERE nam
 
 `default_version` must be 0.8.0 or later; if it is not, upgrade the engine's minor version. Then:
 
-- If `installed_version` is empty and Bifrost's database user may not create extensions, have an administrator run `CREATE EXTENSION vector;` in the logs database before Bifrost starts.
-- If `installed_version` is set but below 0.8.0, Bifrost does not upgrade it and refuses to start. Have an administrator run `ALTER EXTENSION vector UPDATE;` in the logs database once `default_version` is 0.8.0 or later.
+- If `installed_version` is empty and Bifrost's database user may not create extensions, have an administrator run `CREATE EXTENSION vector;` in that database before Bifrost starts.
+- If `installed_version` is set but below 0.8.0, Bifrost does not upgrade it and refuses to start. Have an administrator run `ALTER EXTENSION vector UPDATE;` in that database once `default_version` is 0.8.0 or later.
 
 **Bundled PostgreSQL** (`postgresql.enabled: true`): the default `postgres:16-alpine` image does **not** include pgvector, and the chart keeps it as the default so existing installs are untouched. On a **new** install, opt in by switching the image:
 
@@ -1137,48 +1164,31 @@ postgresql:
     tag: "0.8.0-pg16"
 ```
 
-> **Warning: switching an existing bundled install.** `pgvector/pgvector` is Debian-based (glibc). `postgres:16-alpine` uses musl, and the two sort text differently. Indexes built under one can return wrong results or let duplicates past unique constraints under the other, often without any error. Nothing may use the database between the switch and the reindex, so stop Bifrost first and keep it stopped until the reindex succeeds. Do the switch with `kubectl` rather than `helm upgrade`: an upgrade restores `replicaCount` and would start Bifrost again before the reindex. Keep the same major version (`pg16`):
->
-> ```bash
-> # The commands select by label, so fullnameOverride and nameOverride do not matter.
-> # <release> is the Helm release name. <username> and <database> must match the release's
-> # postgresql.auth.username and postgresql.auth.database (both "bifrost" by default).
-> # The Bifrost Deployment is the release's only workload without a component label; its pods
-> # carry component=server.
-> BIFROST=$(kubectl get deploy -l "app.kubernetes.io/instance=<release>,!app.kubernetes.io/component" -o name)
-> SERVER_PODS="app.kubernetes.io/instance=<release>,app.kubernetes.io/component=server"
-> PG=$(kubectl get deploy -l "app.kubernetes.io/instance=<release>,app.kubernetes.io/component=database" -o name)
-> echo "$BIFROST $PG"   # expect exactly one Bifrost and one PostgreSQL deployment
->
-> # 1. Stop Bifrost (an HPA does not scale a workload back up from zero), and any other client
-> #    of the database. kubectl scale returns before pods exit, so wait until none are left.
-> kubectl scale "$BIFROST" --replicas=0
-> while kubectl get pods -l "$SERVER_PODS" -o name | grep -q .; do sleep 2; done
->
-> # 2. Back up the database now that nothing writes to it. Go on only once it prints
-> #    "backup OK": the redirect leaves a file behind even when pg_dump fails, and pg_dump
-> #    writes the final line only on success.
-> kubectl exec "$PG" -- pg_dump -U <username> -d <database> > bifrost-backup.sql \
->   && grep -q "PostgreSQL database dump complete" bifrost-backup.sql && echo "backup OK"
->
-> # 3. Switch the Postgres image.
-> kubectl set image "$PG" postgresql=pgvector/pgvector:0.8.0-pg16
-> kubectl rollout status "$PG"
->
-> # 4. Rebuild every index under the new collation.
-> kubectl exec "$PG" -- psql -U <username> -d <database> -c 'REINDEX DATABASE <database>;'
->
-> # 5. Only after the reindex succeeds, record the image in the release (the Postgres pod
-> #    already runs it, so it does not restart), then start Bifrost again. The upgrade alone
-> #    does not: with autoscaling on, the chart sets no replica count and an HPA does not
-> #    scale up from zero. <replicas> is replicaCount, or autoscaling.minReplicas when
-> #    autoscaling is on, after which the HPA takes over.
-> helm upgrade <release> bifrost/bifrost --reuse-values \
->   --set postgresql.image.repository=pgvector/pgvector --set postgresql.image.tag=0.8.0-pg16
-> kubectl scale "$BIFROST" --replicas=<replicas>
-> ```
->
-> The two images also run Postgres under different user IDs (70 on alpine, 999 on Debian). The image entrypoint takes ownership of the data directory when it starts as root, which is the chart default. If you set `postgresql.primary.containerSecurityContext.runAsUser`, fix ownership of the volume before switching. You can also leave the bundled database alone and use an external PostgreSQL that has pgvector.
+> **Warning: switching an existing bundled install.** `pgvector/pgvector` is Debian-based (glibc). `postgres:16-alpine` uses musl, and the two sort text differently. Indexes built under one can return wrong results or let duplicates past unique constraints under the other, often without any error, so every index has to be rebuilt before Bifrost uses the database again. If you would rather not do this by hand, leave the bundled database alone and use an external PostgreSQL that has pgvector.
+
+#### Migration Guide for Existing Bundled PostgreSQL
+
+Switch the image with `kubectl`, not `helm upgrade`: an upgrade restores `replicaCount` and would start Bifrost again before the reindex. Keep the same major version (`pg16`). If any step fails, stop there and leave Bifrost stopped until it is fixed.
+
+1. If a GitOps controller (Argo CD, Flux) manages the release, suspend its sync until step 6 is done and its source values carry the new image.
+2. Stop Bifrost, and any other client of the database, and wait until no Bifrost pod is left. Find the deployment names with `kubectl get deploy -n <namespace> -l app.kubernetes.io/instance=<release>`; the PostgreSQL one ends in `-postgresql`.
+   - `kubectl scale deployment <bifrost-deployment> -n <namespace> --replicas=0`
+   - `kubectl get pods -n <namespace> -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=server` (repeat until it lists no pods; an error is not an empty list)
+3. Back up the database. Go on only if the file ends with `-- PostgreSQL database dump complete`:
+   - `kubectl exec -n <namespace> deploy/<postgresql-deployment> -- pg_dump -U <username> -d <database> > bifrost-backup.sql`
+4. Switch the image and wait for the rollout:
+   - `kubectl set image deployment/<postgresql-deployment> -n <namespace> postgresql=pgvector/pgvector:0.8.0-pg16`
+   - `kubectl rollout status deployment/<postgresql-deployment> -n <namespace>`
+5. Rebuild every index. Without a name, `REINDEX DATABASE` (PostgreSQL 16+) rebuilds the database `-d` connects to. Go on only if it prints `REINDEX`:
+   - `kubectl exec -n <namespace> deploy/<postgresql-deployment> -- psql -U <username> -d <database> -v ON_ERROR_STOP=1 -c 'REINDEX DATABASE;'`
+6. Record the image in the release, pinned to the chart version it already runs (`<chart-version>` is the part after `bifrost-` in the `CHART` column of `helm list -n <namespace>`), so the upgrade changes nothing else. Check that `postgresql.image` in the release now shows `pgvector/pgvector` and `0.8.0-pg16`, then start Bifrost again:
+   - `helm upgrade <release> bifrost/bifrost -n <namespace> --version <chart-version> --reuse-values --set postgresql.image.repository=pgvector/pgvector --set postgresql.image.tag=0.8.0-pg16`
+   - `helm get values <release> -n <namespace> --all -o json | jq '.postgresql.image'`
+   - `kubectl scale deployment <bifrost-deployment> -n <namespace> --replicas=<replicas>` (`replicaCount`, or `autoscaling.minReplicas` when autoscaling is on; an HPA does not scale up from zero)
+
+`<username>` and `<database>` are `postgresql.auth.username` and `postgresql.auth.database` (both `bifrost` by default).
+
+**Note:** The two images run PostgreSQL under different user IDs (70 on alpine, 999 on Debian). The image entrypoint takes ownership of the data directory when it starts as root, which is the chart default. If you set `postgresql.primary.containerSecurityContext.runAsUser`, fix ownership of the volume before switching.
 
 ### Bifrost Application Configuration
 
