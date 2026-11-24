@@ -1,0 +1,1 @@
+- fix: batch jobs created through a key alias are retrieved and priced under the requested model
