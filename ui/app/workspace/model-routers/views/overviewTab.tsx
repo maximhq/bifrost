@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { getLocale } from "@/lib/i18n";
 import { COMPLEXITY_TIER_VALUES, DEFAULT_DECISION_CONFIG, ModelRouter, TIER_PHRASE_LIST_DEFINITIONS } from "@/lib/types/complexityRouter";
-import { getScopeLabel } from "@/lib/utils/labels";
+import { useScopeLabel } from "@/lib/hooks/useRoutingScopes";
 import { COMPACT_NUMBER_FORMAT, formatCompactNumber, formatCurrencyNumber } from "@/lib/utils/numbers";
 import { TIME_PERIODS } from "@/lib/utils/timeRange";
 import NumberFlow from "@number-flow/react";
@@ -115,6 +115,7 @@ export function OverviewTab({ router, traffic, trafficState, trafficFilter, onNa
 	const { t: tcpx } = useTranslation("models", { keyPrefix: "routing.complexityUi" });
 	const { t: tmr } = useTranslation("models", { keyPrefix: "routing.modelRouters" });
 	const { t: tc } = useTranslation("common");
+	const getScopeLabel = useScopeLabel();
 	const classifier = classifierSummary(router, tcpx);
 	const configured = isRouterConfigured(router);
 	const modelsSet = tiersWithModels(router);

@@ -29,12 +29,16 @@ Routing rules are organized by scope with **first-match-wins** evaluation:
 ```
 VirtualKey Scope (Highest Priority)
     ↓
-Team Scope
+User Scope
     ↓
-Customer Scope
+Entity record scopes (Team, then Customer, then any other entity type)
     ↓
 Global Scope (Lowest Priority, applies to all)
 ```
+
+A rule can be scoped to a record of any entity type, not just a team or customer. Set `scope` to the type's slug (for example `region`) and `scope_id` to the record's ID. A request matches it when it belongs to that record. Record scopes are ordered by how close their type sits to people: a type that people join directly comes first, then the types that contain it, outward. Team and customer keep their usual place, so a type at the same depth as Team comes right after the request's team. When a request belongs to several records of one type, each is checked in turn.
+
+Custom entity type scopes are set through the API and UI; `config.json` rules support global, team, customer and virtual key scopes.
 
 **How it works:**
 1. When a request arrives with a Virtual Key, Bifrost builds a scope chain
@@ -1020,7 +1024,7 @@ GET /api/routing/rules?from_memory=true
 
 **Solutions**:
 1. Lower priority of matching rules
-2. Verify scope precedence (VirtualKey > Team > Customer > Global)
+2. Verify scope precedence (VirtualKey > User > entity records > Global)
 3. Check if another rule has lower priority and matches first
 4. Review logs: `[RoutingEngine] Rule matched! Decision: provider=...`
 

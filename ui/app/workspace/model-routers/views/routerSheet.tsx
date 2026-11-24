@@ -20,7 +20,8 @@ import { useForm, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { RuleGroupType } from "react-querybuilder";
 import { toast } from "sonner";
-import { ConditionBuilder, type ConditionMode, initialConditionMode, ScopeEntityField, ScopeSelect } from "./formParts";
+import { ScopeEntityField, ScopeSelect } from "@/app/workspace/routing-rules/views/scopeFields";
+import { ConditionBuilder, type ConditionMode, initialConditionMode } from "./formParts";
 import { RouterIdentityFields } from "./routerIdentityFields";
 import {
 	hasRouterSheetChanges,

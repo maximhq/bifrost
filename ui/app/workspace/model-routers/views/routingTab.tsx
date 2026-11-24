@@ -6,7 +6,7 @@ import { getLocale } from "@/lib/i18n";
 import { useGetRoutingRulesQuery } from "@/lib/store/apis/routingRulesApi";
 import { ModelRouter } from "@/lib/types/complexityRouter";
 import type { RoutingRule } from "@/lib/types/routingRules";
-import { getScopeLabel } from "@/lib/utils/labels";
+import { useScopeLabel } from "@/lib/hooks/useRoutingScopes";
 import { getPriorityBadgeClass, truncateCELExpression } from "@/lib/utils/routingRules";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { Link } from "@tanstack/react-router";
@@ -94,6 +94,7 @@ export function RoutingTab({ router, canUpdate, onEdit }: RoutingTabProps) {
 	const { t } = useTranslation("models");
 	const { t: tmr } = useTranslation("models", { keyPrefix: "routing.modelRouters" });
 	const { t: trt } = useTranslation("models", { keyPrefix: "routing.modelRouters.routing" });
+	const getScopeLabel = useScopeLabel();
 	const { routing } = router;
 	// Only the rules that mention complexity_tier are read, and afresh each
 	// time the tab opens: a rule turned off on the routing rules page since

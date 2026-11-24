@@ -1,7 +1,8 @@
 import type { TFunction } from "i18next";
 import type { RuleGroupType } from "react-querybuilder";
 import { describe, expect, test } from "vitest";
-import { initialConditionMode, scopeNoun } from "./formParts";
+import { scopeNoun } from "@/app/workspace/routing-rules/views/scopeFields";
+import { initialConditionMode } from "./formParts";
 
 const builderQuery: RuleGroupType = {
 	combinator: "and",
@@ -60,6 +61,11 @@ describe("scopeNoun", () => {
 		expect(scopeNoun("customer", t)).toBe("routing.customer");
 		expect(scopeNoun("user", t)).toBe("routing.user");
 		expect(scopeNoun("virtual_key", t)).toBe("routing.scopeVirtualKey");
+	});
+
+	test("names an entity type scope by its type, falling back to the slug", () => {
+		expect(scopeNoun("region", t, "Region")).toBe("Region");
+		expect(scopeNoun("region", t)).toBe("region");
 	});
 
 	test("gives each scope its own name, so a missing-entity error says which one", () => {

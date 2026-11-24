@@ -168,6 +168,41 @@ func TestBuildScopeChain_FullHierarchyWithUser(t *testing.T) {
 	assert.Equal(t, "global", chain[4].ScopeName)
 }
 
+// testTypeDepths is an organization where departments hold people and regions hold customers.
+func testTypeDepths(entityType string) (int, bool) {
+	depth, ok := map[string]int{"team": 1, "department": 1, "customer": 2, "region": 3}[entityType]
+	return depth, ok
+}
+
+// Records of other entity types join the chain by how far their type sits from people, while team and
+// customer keep their place and still come from the single-valued scope.
+func TestBuildScopeChain_EntityRecordsOrderedByTypeDepth(t *testing.T) {
+	chain := buildScopeChain(GovernanceScope{
+		VirtualKeyID:    "vk-1",
+		UserID:          "user-1",
+		TeamID:          "team-1",
+		CustomerID:      "cust-1",
+		Entities:        []string{"region:emea", "team:team-2", "department:eng", "customer:cust-1", "department:ops"},
+		EntityTypeDepth: testTypeDepths,
+	})
+
+	assert.Equal(t, []string{
+		"virtual_key(vk-1)", "user(user-1)", "team(team-1)", "department(eng)", "department(ops)",
+		"customer(cust-1)", "region(emea)", "global",
+	}, scopeChainToStrings(chain))
+}
+
+// Without type depths, other records still match, after the team and customer.
+func TestBuildScopeChain_EntityRecordsWithoutDepthsComeLast(t *testing.T) {
+	chain := buildScopeChain(GovernanceScope{
+		TeamID:     "team-1",
+		CustomerID: "cust-1",
+		Entities:   []string{"region:emea", "department:eng"},
+	})
+
+	assert.Equal(t, []string{"team(team-1)", "customer(cust-1)", "region(emea)", "department(eng)", "global"}, scopeChainToStrings(chain))
+}
+
 // TestGetDefaultRouting tests getting default routing from context
 func TestGetDefaultRouting(t *testing.T) {
 	ctx := &EvaluationContext{
@@ -477,6 +512,40 @@ func TestEvaluateRoutingRules_ScopePrecedence(t *testing.T) {
 	assert.Equal(t, "azure", decision.Provider)
 	assert.Equal(t, "gpt-4-turbo", decision.Model)
 	assert.Equal(t, "2", decision.MatchedRuleID)
+}
+
+// A rule scoped to a record of a custom entity type matches requests that belong to that record, and
+// a closer type's rule wins over a farther one's.
+func TestEvaluateRoutingRules_EntityTypeScope(t *testing.T) {
+	store, err := newTestRuleStore(t)
+	require.NoError(t, err)
+	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
+	engine, err := NewEngine(store.Store, NewMockGovernanceStore(), NewMockLogger())
+	require.NoError(t, err)
+
+	rule := func(id, scope, scopeID, provider string) *configstoreTables.TableRoutingRule {
+		return &configstoreTables.TableRoutingRule{
+			ID: id, Name: id, CelExpression: "model == 'gpt-4o'", Enabled: bifrost.Ptr(true),
+			Scope: scope, ScopeID: bifrost.Ptr(scopeID),
+			Targets: []configstoreTables.TableRoutingTarget{{Provider: bifrost.Ptr(provider), Model: bifrost.Ptr("gpt-4o"), Weight: 1.0}},
+		}
+	}
+	require.NoError(t, store.Put(context.Background(), rule("region-rule", "region", "emea", "anthropic")))
+	require.NoError(t, store.Put(context.Background(), rule("department-rule", "department", "eng", "azure")))
+
+	evaluate := func(entities ...string) *Decision {
+		decision, err := engine.EvaluateRoutingRules(bgCtx, &EvaluationContext{
+			Scope:    GovernanceScope{CustomerID: "cust-1", Entities: entities, EntityTypeDepth: testTypeDepths},
+			Provider: schemas.OpenAI, Model: "gpt-4o", Headers: map[string]string{}, QueryParams: map[string]string{},
+		})
+		require.NoError(t, err)
+		return decision
+	}
+
+	require.NotNil(t, evaluate("region:emea"))
+	assert.Equal(t, "region-rule", evaluate("region:emea").MatchedRuleID)
+	assert.Equal(t, "department-rule", evaluate("region:emea", "department:eng").MatchedRuleID)
+	assert.Nil(t, evaluate("region:apac"))
 }
 
 // TestEvaluateRoutingRules_PriorityOrdering tests rules within scope are evaluated by priority.

@@ -13,7 +13,7 @@ import { useGetEntityQuery } from "@/lib/store/apis/entitiesApi";
 import { useGetVirtualKeyQuery } from "@/lib/store/apis/governanceApi";
 import { RoutingFallbackWire, RoutingRule } from "@/lib/types/routingRules";
 import { entityRbacResource } from "@/lib/utils/entityRbac";
-import { getScopeLabel } from "@/lib/utils/labels";
+import { isEntityTypeScope, useScopeLabel } from "@/lib/hooks/useRoutingScopes";
 import { normalizeFallback, summarizeTargetsTTFT } from "@/lib/utils/routingRules";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { formatDistanceToNow } from "date-fns";
@@ -53,8 +53,8 @@ function formatRuleValue(value: any): string {
 function useScopeName(scope: string, scopeId?: string): string | undefined {
 	const canReadEntity = useRbac(entityRbacResource(scope), RbacOperation.View);
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
-	// Team and customer scopes are records of the built-in types, read through the entity API.
-	const isEntityScope = scope === "team" || scope === "customer";
+	// Team, customer and other entity type scopes are records, read through the entity API.
+	const isEntityScope = scope === "team" || scope === "customer" || isEntityTypeScope(scope);
 	const { data: entityData } = useGetEntityQuery(
 		{ entityType: scope, entityId: scopeId as string },
 		{ skip: !isEntityScope || !scopeId || !canReadEntity },
@@ -289,6 +289,7 @@ export function RoutingRuleInfoSheet({ rule, open, onOpenChange, onNavigate, has
 	// Only claim "matches all requests" when neither is present; otherwise the CEL section speaks for itself.
 	const hasCel = !!rule?.cel_expression?.trim();
 	const scopeName = useScopeName(rule?.scope ?? "global", rule?.scope_id);
+	const getScopeLabel = useScopeLabel();
 
 	const { prev: prevKeys, next: nextKeys } = useSheetNavigation({
 		enabled: open,

@@ -980,3 +980,38 @@ func TestRoutingWritesAnswer400WhenTheStoreRefusesTheScope(t *testing.T) {
 	plainRouters := &RoutingHandler{configStore: base, manager: &modelRouterManagerFake{}}
 	modelRouterOK(t, plainRouters.createModelRouter, modelRouterBody("plain-store", "Plain store", userRouting("hidden-user")), nil)
 }
+
+// A rule can be scoped to a record of any entity type, and is refused when that type or record does
+// not exist.
+func TestRoutingRuleScopedToEntityType(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	handler := &RoutingHandler{configStore: store, routingManager: &reloadRecordingRoutingManager{}}
+	ctx := context.Background()
+	require.NoError(t, store.UpsertEntityType(ctx, &tables.TableEntityType{Slug: "region", Name: "Region", Attachment: tables.EntityAttachmentEntities, ParsedMemberTypes: []string{tables.EntityTypeCustomer}}))
+	require.NoError(t, store.CreateEntity(ctx, &tables.TableEntity{EntityType: "region", ID: "emea", Name: "EMEA"}))
+
+	create := func(name, scope, scopeID string) *fasthttp.RequestCtx {
+		req := newTestRequestCtx(fmt.Sprintf(`{"name":%q,"cel_expression":"true","targets":[{"provider":"openai","weight":1}],"priority":1,"scope":%q,"scope_id":%q}`, name, scope, scopeID))
+		handler.createRoutingRule(req)
+		return req
+	}
+
+	ok := create("emea rule", "region", "emea")
+	require.Equal(t, fasthttp.StatusOK, ok.Response.StatusCode(), string(ok.Response.Body()))
+	rules, err := store.GetRoutingRulesByScope(ctx, "region", "emea")
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+
+	missingRecord := create("apac rule", "region", "apac")
+	require.Equal(t, fasthttp.StatusBadRequest, missingRecord.Response.StatusCode())
+	require.Contains(t, string(missingRecord.Response.Body()), "region 'apac' not found")
+
+	missingType := create("dept rule", "department", "eng")
+	require.Equal(t, fasthttp.StatusBadRequest, missingType.Response.StatusCode())
+	require.Contains(t, string(missingType.Response.Body()), "entity type 'department' not found")
+
+	badScope := create("bad rule", "Not A Slug", "x")
+	require.Equal(t, fasthttp.StatusBadRequest, badScope.Response.StatusCode())
+	require.Contains(t, string(badScope.Response.Body()), "invalid scope")
+}

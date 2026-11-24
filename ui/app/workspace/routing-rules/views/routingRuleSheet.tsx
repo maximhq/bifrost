@@ -3,9 +3,6 @@
  * Create/Edit form for routing rules
  */
 
-import { CustomerSelector } from "@/components/entitySelectors/customerSelector";
-import { TeamSelector } from "@/components/entitySelectors/teamSelector";
-import { VirtualKeySelector } from "@/components/entitySelectors/virtualKeySelector";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -18,7 +15,8 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { resolveProviderIconKey } from "@/lib/constants/icons";
 import { getProviderLabel } from "@/lib/constants/logs";
-import { getUserPicker } from "@/lib/registries/userPicker";
+import { useScopeLabel } from "@/lib/hooks/useRoutingScopes";
+import { ScopeEntityField, ScopeSelect, scopeNoun } from "./scopeFields";
 import { getErrorMessage } from "@/lib/store";
 import { useGetAllKeysQuery, useGetProvidersQuery } from "@/lib/store/apis/providersApi";
 import { useCreateRoutingRuleMutation, useGetRoutingRulesQuery, useUpdateRoutingRuleMutation } from "@/lib/store/apis/routingRulesApi";
@@ -26,7 +24,6 @@ import {
 	DEFAULT_ROUTING_FALLBACK,
 	DEFAULT_ROUTING_RULE_FORM_DATA,
 	DEFAULT_ROUTING_TARGET,
-	ROUTING_RULE_SCOPES,
 	RoutingFallbackFormData,
 	RoutingRule,
 	RoutingRuleFormData,
@@ -47,12 +44,9 @@ import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { Plus, Trash2, X } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
-import type { ParseKeys, TFunction } from "i18next";
 import { Trans, useTranslation } from "react-i18next";
 import { RuleGroupType } from "react-querybuilder";
 import { toast } from "sonner";
-// Side-effect import: registers the enterprise user picker (no-op in OSS builds).
-import "@enterprise/lib/registrations/userPicker";
 
 interface RoutingRuleDialogProps {
 	open: boolean;
@@ -99,20 +93,6 @@ const CELRuleBuilder = (props: React.ComponentProps<typeof CELRuleBuilderLazy>) 
 	);
 };
 
-function scopeNoun(scope: string, t: TFunction<"models">) {
-	if (scope === "team") return t("routing.team");
-	if (scope === "customer") return t("routing.customer");
-	if (scope === "user") return t("routing.user");
-	return t("routing.scopeVirtualKey");
-}
-
-const SCOPE_OPTION_KEYS: Partial<Record<string, ParseKeys<"models">>> = {
-	global: "routing.scopeGlobal",
-	team: "routing.scopeTeam",
-	customer: "routing.scopeCustomer",
-	virtual_key: "routing.scopeVirtualKey",
-};
-
 export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }: RoutingRuleDialogProps) {
 	const { t } = useTranslation("models");
 	const { t: tc } = useTranslation("common");
@@ -156,9 +136,7 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 	const scope = watch("scope");
 	const scopeId = watch("scope_id");
 
-	// Registered by the downstream build at module load; undefined in builds
-	// without a user directory, which hides the "User" scope option.
-	const UserPicker = getUserPicker();
+	const scopeLabel = useScopeLabel();
 	const fallbacks = watch("fallbacks");
 	const ttftTimeoutInput = watch("ttft_timeout_ms");
 	const ttftDisplay = summarizeTTFTDisplay(editingRule?.targets, ttftTimeoutInput, ttftEdited);
@@ -294,7 +272,7 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 
 		// Validate scope_id is required when scope is not global
 		if (data.scope !== "global" && !data.scope_id?.trim()) {
-			toast.error(t("routing.scopeRequired", { scope: scopeNoun(data.scope, t) }));
+			toast.error(t("routing.scopeRequired", { scope: scopeNoun(data.scope, t, scopeLabel(data.scope)) }));
 			return;
 		}
 
@@ -456,32 +434,16 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 
 						{/* Scope and Priority - Side by Side */}
 						<div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-							<div className="space-y-3">
-								<Label htmlFor="scope">{t("routing.scope")}</Label>
-								<Select
-									value={scope}
-									onValueChange={(value) => {
-										setValue("scope", value as any);
-										// Clear scope_id when scope changes
-										setValue("scope_id", "");
-									}}
-								>
-									<SelectTrigger className="w-full">
-										<SelectValue placeholder={t("routing.selectScope")} />
-									</SelectTrigger>
-									<SelectContent>
-										{ROUTING_RULE_SCOPES.map((scopeOption) => {
-											const labelKey = SCOPE_OPTION_KEYS[scopeOption.value];
-											return (
-												<SelectItem key={scopeOption.value} value={scopeOption.value}>
-													{labelKey ? t(labelKey) : scopeOption.label}
-												</SelectItem>
-											);
-										})}
-										{(UserPicker || scope === "user") && <SelectItem value="user">{t("routing.user")}</SelectItem>}
-									</SelectContent>
-								</Select>
-							</div>
+							<ScopeSelect
+								id="scope"
+								value={scope}
+								onChange={(value) => {
+									setValue("scope", value);
+									// Clear scope_id when scope changes
+									setValue("scope_id", "");
+								}}
+								testId="routing-rule-scope-select"
+							/>
 
 							<div className="space-y-3">
 								<Label htmlFor="priority">
@@ -505,33 +467,13 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 						</div>
 
 						{scope !== "global" && (
-							<div className="space-y-2">
-								<Label htmlFor="scope_id">
-									{scopeNoun(scope, t)} <span className="text-red-500">*</span>
-								</Label>
-								{/* A rule stores only its scope_id, so there is no name to seed
-								    these with — each selector resolves its own selection. */}
-								{scope === "team" && <TeamSelector value={scopeId || ""} onChange={(value) => setValue("scope_id", value)} />}
-								{scope === "customer" && <CustomerSelector value={scopeId || ""} onChange={(value) => setValue("scope_id", value)} />}
-								{scope === "virtual_key" && <VirtualKeySelector value={scopeId || ""} onChange={(value) => setValue("scope_id", value)} />}
-								{scope === "user" &&
-									(UserPicker ? (
-										<UserPicker value={scopeId || ""} onChange={(value) => setValue("scope_id", value)} />
-									) : (
-										// No user directory in this build: keep a plain input so
-										// existing user-scoped rules remain editable.
-										<Input
-											id="scope_id"
-											data-testid="routing-rule-scope-user-input"
-											placeholder={t("routing.governanceUserId")}
-											value={scopeId || ""}
-											onChange={(e) => setValue("scope_id", e.target.value)}
-										/>
-									))}
-								{/* Teams, customers and virtual keys are all searched lazily inside their
-								    selectors, each of which surfaces its own empty state. */}
-								{errors.scope_id && <p className="text-destructive text-sm">{errors.scope_id.message}</p>}
-							</div>
+							<ScopeEntityField
+								scope={scope}
+								value={scopeId || ""}
+								onChange={(value) => setValue("scope_id", value)}
+								error={errors.scope_id?.message}
+								userInputTestId="routing-rule-scope-user-input"
+							/>
 						)}
 
 						<Separator />

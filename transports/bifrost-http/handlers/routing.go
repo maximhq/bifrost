@@ -221,15 +221,6 @@ func nilIfZero(ms *int) *int {
 	return ms
 }
 
-// validRoutingScopes contains the allowed scope values for routing rules
-var validRoutingScopes = map[string]bool{
-	"global":      true,
-	"team":        true,
-	"customer":    true,
-	"virtual_key": true,
-	"user":        true,
-}
-
 // errRoutingScopeIDNotFound marks a validateRoutingScopeID failure as a genuine
 // "entity doesn't exist" rejection, as opposed to a store error (DB down, timeout,
 // context cancellation). Callers use errors.Is to tell the two apart: the former
@@ -249,18 +240,26 @@ func (h *RoutingHandler) validateRoutingScopeID(ctx context.Context, scope strin
 			}
 			return fmt.Errorf("failed to verify virtual key: %w", err)
 		}
-	case "team", "customer":
+	case "user":
+		// User ids are not config store rows (they arrive on requests via the
+		// resolved identity context), so the id is not looked up here and is
+		// matched at eval time against the calling user. A store that does hold
+		// users may refuse one the caller cannot see when the rule is saved.
+	case "global":
+	default:
+		// Any other scope is an entity type: the type and then the record must exist.
+		if _, err := h.configStore.GetEntityType(ctx, scope); err != nil {
+			if errors.Is(err, configstore.ErrNotFound) {
+				return fmt.Errorf("entity type '%s' not found: %w", scope, errRoutingScopeIDNotFound)
+			}
+			return fmt.Errorf("failed to verify entity type %s: %w", scope, err)
+		}
 		if _, err := h.configStore.GetEntity(ctx, scope, scopeID); err != nil {
 			if errors.Is(err, configstore.ErrNotFound) {
 				return fmt.Errorf("%s '%s' not found: %w", scope, scopeID, errRoutingScopeIDNotFound)
 			}
 			return fmt.Errorf("failed to verify %s: %w", scope, err)
 		}
-	case "user":
-		// User ids are not config store rows (they arrive on requests via the
-		// resolved identity context), so the id is not looked up here and is
-		// matched at eval time against the calling user. A store that does hold
-		// users may refuse one the caller cannot see when the rule is saved.
 	}
 	return nil
 }
@@ -282,8 +281,8 @@ func validateRoutingScope(scope string) error {
 	if scope == "" {
 		return nil // Empty scope will default to "global" later
 	}
-	if !validRoutingScopes[scope] {
-		return fmt.Errorf("invalid scope %q: must be one of: global, team, customer, virtual_key, user", scope)
+	if !configstore.ValidRoutingScope(scope) {
+		return configstore.InvalidRoutingScopeError(scope)
 	}
 	return nil
 }

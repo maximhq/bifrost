@@ -33,17 +33,18 @@ func (p *RoutingPlugin) resolveGovernanceScope(ctx *schemas.BifrostContext) (rul
 	teamIDs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceTeamIDs).([]string)
 	customerIDs, _ := ctx.Value(schemas.BifrostContextKeyGovernanceCustomerIDs).([]string)
 	return rules.GovernanceScope{
-		VirtualKeyID:   bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyID),
-		VirtualKeyName: bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyName),
-		UserID:         bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyUserID),
-		TeamID:         bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceTeamID),
-		TeamName:       bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceTeamName),
-		TeamIDs:        teamIDs,
-		CustomerID:     bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceCustomerID),
-		CustomerName:   bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceCustomerName),
-		CustomerIDs:    customerIDs,
-		Entities:       schemas.ContextEntityKeys(ctx),
-		EntityNames:    schemas.ContextEntityNameKeys(ctx),
+		VirtualKeyID:    bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyID),
+		VirtualKeyName:  bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyName),
+		UserID:          bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyUserID),
+		TeamID:          bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceTeamID),
+		TeamName:        bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceTeamName),
+		TeamIDs:         teamIDs,
+		CustomerID:      bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceCustomerID),
+		CustomerName:    bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceCustomerName),
+		CustomerIDs:     customerIDs,
+		Entities:        schemas.ContextEntityKeys(ctx),
+		EntityNames:     schemas.ContextEntityNameKeys(ctx),
+		EntityTypeDepth: p.entityTypeDepth(),
 	}, true
 }
 
@@ -142,4 +143,17 @@ func withMatchedExemplar(message, exemplar string) string {
 		return message
 	}
 	return fmt.Sprintf("%s matched=%q", message, matched)
+}
+
+// entityTypeDepthReader is implemented by a governance plugin that knows the organization's entity types.
+type entityTypeDepthReader interface {
+	EntityTypeDepth(entityType string) (int, bool)
+}
+
+// entityTypeDepth returns the governance plugin's type depth lookup, or nil when it has none.
+func (p *RoutingPlugin) entityTypeDepth() func(string) (int, bool) {
+	if reader, ok := p.governance.(entityTypeDepthReader); ok {
+		return reader.EntityTypeDepth
+	}
+	return nil
 }

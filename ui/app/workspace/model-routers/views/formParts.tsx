@@ -1,6 +1,3 @@
-import { CustomerSelector } from "@/components/entitySelectors/customerSelector";
-import { TeamSelector } from "@/components/entitySelectors/teamSelector";
-import { VirtualKeySelector } from "@/components/entitySelectors/virtualKeySelector";
 import {
 	AlertDialog,
 	AlertDialogAction,
@@ -18,20 +15,16 @@ import { Label } from "@/components/ui/label";
 import { ModelSelector } from "@/components/ui/modelSelector";
 import { ProviderSelector, type ProviderSelectorOption } from "@/components/ui/providerSelector";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { getUserPicker } from "@/lib/registries/userPicker";
-import { ROUTING_RULE_SCOPES, RoutingFallbackFormData, RoutingTargetFormData } from "@/lib/types/routingRules";
+import { RoutingFallbackFormData, RoutingTargetFormData } from "@/lib/types/routingRules";
 import { isValidRuleGroupType } from "@/lib/utils/routingRuleGroupQuery";
-import type { TFunction } from "i18next";
 import { Edit, MoreHorizontal, Trash2, X } from "lucide-react";
 import { lazy, Suspense, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { RuleGroupType } from "react-querybuilder";
-// Side-effect import: registers the enterprise user picker (no-op in OSS builds).
-import "@enterprise/lib/registrations/userPicker";
 
-// Form pieces the model router views share: the routing condition and scope
-// fields, a row's actions and delete confirmation, and the target and fallback
-// rows. They follow the routing rule screens, which this section copies from
+// Form pieces the model router views share: the routing condition, a row's
+// actions and delete confirmation, and the target and fallback rows. The scope
+// fields are shared with routing rules, in routing-rules/views/scopeFields. They follow the routing rule screens, which this section copies from
 // rather than changes.
 
 export type ConditionMode = "builder" | "cel";
@@ -67,88 +60,6 @@ export const ConditionBuilder = (props: React.ComponentProps<typeof ConditionBui
 		</Suspense>
 	);
 };
-
-/** The name of the entity a scope points at, for its field label and error. */
-export function scopeNoun(scope: string, t: TFunction<"models">) {
-	if (scope === "team") return t("routing.team");
-	if (scope === "customer") return t("routing.customer");
-	if (scope === "user") return t("routing.user");
-	return t("routing.scopeVirtualKey");
-}
-
-interface ScopeSelectProps {
-	id: string;
-	value: string;
-	onChange: (scope: string) => void;
-	testId?: string;
-}
-
-/** The scope a router takes requests at. User is offered only when a user picker is registered, or the router already uses it. */
-export function ScopeSelect({ id, value, onChange, testId }: ScopeSelectProps) {
-	const { t } = useTranslation("models");
-	const UserPicker = getUserPicker();
-	return (
-		<div className="space-y-3">
-			<Label htmlFor={id}>{t("routing.scope")}</Label>
-			<Select value={value} onValueChange={onChange}>
-				<SelectTrigger id={id} className="w-full" data-testid={testId}>
-					<SelectValue placeholder={t("routing.selectScope")} />
-				</SelectTrigger>
-				<SelectContent>
-					{ROUTING_RULE_SCOPES.map((scopeOption) => (
-						<SelectItem key={scopeOption.value} value={scopeOption.value}>
-							{scopeOption.label}
-						</SelectItem>
-					))}
-					{(UserPicker || value === "user") && <SelectItem value="user">{t("routing.user")}</SelectItem>}
-				</SelectContent>
-			</Select>
-		</div>
-	);
-}
-
-interface ScopeEntityFieldProps {
-	scope: string;
-	value: string;
-	onChange: (scopeId: string) => void;
-	error?: string;
-	userInputTestId: string;
-}
-
-/** The entity a non-global scope points at, picked with the shared entity selectors. */
-export function ScopeEntityField({ scope, value, onChange, error, userInputTestId }: ScopeEntityFieldProps) {
-	const { t } = useTranslation("models");
-	const UserPicker = getUserPicker();
-	return (
-		<div className="space-y-2">
-			<Label htmlFor="scope_id">
-				{scopeNoun(scope, t)} <span className="text-red-500">*</span>
-			</Label>
-			{/* Routing stores only its scope_id, so there is no name to seed
-			    these with — each selector resolves its own selection. */}
-			{scope === "team" && <TeamSelector value={value} onChange={onChange} />}
-			{scope === "customer" && <CustomerSelector value={value} onChange={onChange} />}
-			{scope === "virtual_key" && <VirtualKeySelector value={value} onChange={onChange} />}
-			{scope === "user" &&
-				(UserPicker ? (
-					<UserPicker value={value} onChange={onChange} />
-				) : (
-					// No user directory in this build: keep a plain input so
-					// existing user-scoped routing remains editable.
-					<Input
-						id="scope_id"
-						data-testid={userInputTestId}
-						placeholder={t("routing.governanceUserId")}
-						value={value}
-						onChange={(e) => onChange(e.target.value)}
-					/>
-				))}
-			{/* Teams, customers and virtual keys are all searched lazily inside their
-			    selectors, each of which surfaces its own empty state. */}
-			{error && <p className="text-destructive text-sm">{error}</p>}
-		</div>
-	);
-}
 
 interface RowActionsMenuProps {
 	id: string;
