@@ -9,7 +9,8 @@ import { Card } from "@/components/ui/card";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { getProviderLabel } from "@/lib/constants/logs";
 import { getLocale } from "@/lib/i18n";
-import { useGetCustomerQuery, useGetTeamQuery, useGetVirtualKeyQuery } from "@/lib/store/apis/governanceApi";
+import { useGetEntityQuery } from "@/lib/store/apis/entitiesApi";
+import { useGetVirtualKeyQuery } from "@/lib/store/apis/governanceApi";
 import {
 	COMPLEXITY_TIER_VALUES,
 	DEFAULT_DECISION_CONFIG,
@@ -19,7 +20,7 @@ import {
 	TIER_PHRASE_LIST_DEFINITIONS,
 } from "@/lib/types/modelRouters";
 import { normalizeFallback, summarizeTargetsTTFT } from "@/lib/utils/routing";
-import { getScopeLabel } from "@/lib/utils/labels";
+import { useScopeLabel } from "@/lib/hooks/useRoutingScopes";
 import { COMPACT_NUMBER_FORMAT, formatCurrencyNumber } from "@/lib/utils/numbers";
 import NumberFlow from "@number-flow/react";
 import { Info } from "lucide-react";
@@ -190,17 +191,16 @@ export function targetEntries(split: TargetCount[]): SplitEntry[] {
 	});
 }
 
-// useScopeName reads the name of the team, customer or virtual key a router
-// is scoped to, one entity by its id; undefined for any other scope, while it
+// useScopeName reads the name of the virtual key or entity record a router is
+// scoped to, one by its id; undefined for global and user scopes, while it
 // loads, or when the caller may not read it.
 function useScopeName(scope: string, scopeId: string | null | undefined): string | undefined {
 	const id = scopeId ?? "";
-	const team = useGetTeamQuery(id, { skip: scope !== "team" || !id });
-	const customer = useGetCustomerQuery(id, { skip: scope !== "customer" || !id });
+	const isRecord = !!id && scope !== "global" && scope !== "user" && scope !== "virtual_key";
+	const record = useGetEntityQuery({ entityType: scope, entityId: id }, { skip: !isRecord });
 	const virtualKey = useGetVirtualKeyQuery(id, { skip: scope !== "virtual_key" || !id });
-	if (scope === "team") return team.data?.team.name;
-	if (scope === "customer") return customer.data?.customer.name;
 	if (scope === "virtual_key") return virtualKey.data?.virtual_key.name;
+	if (isRecord) return record.data?.entity.name;
 	return undefined;
 }
 
@@ -232,6 +232,7 @@ export function OverviewTab({ router, traffic, trafficState, trafficFilter, onNa
 	const { t: tcpx } = useTranslation("models", { keyPrefix: "routing.complexityUi" });
 	const { t: tmr } = useTranslation("models", { keyPrefix: "routing.modelRouters" });
 	const { t: tc } = useTranslation("common");
+	const getScopeLabel = useScopeLabel();
 	const classifier = classifierSummary(router, tcpx);
 	const configured = isRouterConfigured(router);
 	const modelsSet = tiersWithModels(router);

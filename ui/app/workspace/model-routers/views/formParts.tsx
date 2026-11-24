@@ -1,4 +1,5 @@
 import { CustomerSelector } from "@/components/entitySelectors/customerSelector";
+import { EntityRecordSelector } from "@/components/entitySelectors/entityRecordSelector";
 import { TeamSelector } from "@/components/entitySelectors/teamSelector";
 import { VirtualKeySelector } from "@/components/entitySelectors/virtualKeySelector";
 import {
@@ -20,6 +21,7 @@ import { ProviderSelector, type ProviderSelectorOption } from "@/components/ui/p
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ProviderIcons, ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
 import { getProviderLabel } from "@/lib/constants/logs";
+import { isEntityTypeScope, useEntityTypeScopes, useScopeLabel } from "@/lib/hooks/useRoutingScopes";
 import { getUserPicker } from "@/lib/registries/userPicker";
 import type { ModelRouterTarget } from "@/lib/types/modelRouters";
 import { ROUTING_SCOPES, RoutingFallbackFormData, RoutingTargetFormData } from "@/lib/types/routing";
@@ -72,10 +74,11 @@ export const ConditionBuilder = (props: React.ComponentProps<typeof ConditionBui
 };
 
 /** The name of the entity a scope points at, for its field label and error. */
-export function scopeNoun(scope: string, t: TFunction<"models">) {
+export function scopeNoun(scope: string, t: TFunction<"models">, typeName?: string) {
 	if (scope === "team") return t("routing.team");
 	if (scope === "customer") return t("routing.customer");
 	if (scope === "user") return t("routing.user");
+	if (isEntityTypeScope(scope)) return typeName ?? scope;
 	return t("routing.scopeVirtualKey");
 }
 
@@ -90,6 +93,7 @@ interface ScopeSelectProps {
 export function ScopeSelect({ id, value, onChange, testId }: ScopeSelectProps) {
 	const { t } = useTranslation("models");
 	const UserPicker = getUserPicker();
+	const entityTypes = useEntityTypeScopes();
 	return (
 		<div className="space-y-3">
 			<Label htmlFor={id}>{t("routing.scope")}</Label>
@@ -101,6 +105,11 @@ export function ScopeSelect({ id, value, onChange, testId }: ScopeSelectProps) {
 					{ROUTING_SCOPES.map((scopeOption) => (
 						<SelectItem key={scopeOption.value} value={scopeOption.value}>
 							{scopeOption.label}
+						</SelectItem>
+					))}
+					{entityTypes.map((type) => (
+						<SelectItem key={type.slug} value={type.slug}>
+							{type.name}
 						</SelectItem>
 					))}
 					{(UserPicker || value === "user") && <SelectItem value="user">{t("routing.user")}</SelectItem>}
@@ -122,16 +131,18 @@ interface ScopeEntityFieldProps {
 export function ScopeEntityField({ scope, value, onChange, error, userInputTestId }: ScopeEntityFieldProps) {
 	const { t } = useTranslation("models");
 	const UserPicker = getUserPicker();
+	const scopeLabel = useScopeLabel();
 	return (
 		<div className="space-y-2">
 			<Label htmlFor="scope_id">
-				{scopeNoun(scope, t)} <span className="text-red-500">*</span>
+				{scopeNoun(scope, t, scopeLabel(scope))} <span className="text-red-500">*</span>
 			</Label>
 			{/* Routing stores only its scope_id, so there is no name to seed
 			    these with — each selector resolves its own selection. */}
 			{scope === "team" && <TeamSelector value={value} onChange={onChange} />}
 			{scope === "customer" && <CustomerSelector value={value} onChange={onChange} />}
 			{scope === "virtual_key" && <VirtualKeySelector value={value} onChange={onChange} />}
+			{isEntityTypeScope(scope) && <EntityRecordSelector entityType={scope} value={value} onChange={onChange} />}
 			{scope === "user" &&
 				(UserPicker ? (
 					<UserPicker value={value} onChange={onChange} />
