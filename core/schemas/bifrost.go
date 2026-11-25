@@ -2209,6 +2209,17 @@ type BifrostMCPResponse struct {
 	ExtraFields BifrostMCPResponseExtraFields
 }
 
+// WithCost returns a copy of r with ExtraFields.Cost set to cost. Post-hook
+// plugins may still hold r, so r itself is never written.
+func (r *BifrostMCPResponse) WithCost(cost *BifrostCost) *BifrostMCPResponse {
+	if r == nil {
+		return nil
+	}
+	out := *r
+	out.ExtraFields.Cost = cost
+	return &out
+}
+
 // Latency for envelope MCP responses (ping, list_tools, execute_tool) is reported via
 // BifrostMCPResponse.ExtraFields.Latency (milliseconds). Connect carries its own
 // ExtraFields on BifrostMCPConnectResponse below — see typed Connect path.
@@ -2441,8 +2452,9 @@ type ResolvedKeyAlias struct {
 type BifrostMCPResponseExtraFields struct {
 	MCPRequestType MCPRequestType `json:"mcp_request_type"` // request type this response corresponds to — lets PostMCPHook discriminate ping/list_tools from tool execute on success too
 	ClientName     string         `json:"client_name"`
-	ToolName       string         `json:"tool_name"` // empty for all but MCPRequestTypeExecuteTool requests for backwards compat, will be a pointer from next major bump.
-	Latency        int64          `json:"latency"`   // in milliseconds
+	ToolName       string         `json:"tool_name"`      // empty for all but MCPRequestTypeExecuteTool requests for backwards compat, will be a pointer from next major bump.
+	Latency        int64          `json:"latency"`        // in milliseconds
+	Cost           *BifrostCost   `json:"cost,omitempty"` // tool_pricing cost of a successful execution, set only when send-back-cost is on
 }
 
 // BifrostCacheMetadata represents cache execution metadata.
