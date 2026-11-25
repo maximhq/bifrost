@@ -471,6 +471,28 @@ The cases are skipped unless `workloadIdentityFixture=1`.
 
 Stop the fixture and isolated gateway with Ctrl+C after testing.
 
+## Relay harness
+
+`collections/relay-harness.json` covers Relays (`/relay/{name}/{path}`) end to end: access grants,
+routes and header matchers, pricing and units, budgets and rate limits, body overrides, async jobs,
+upstream auth, streaming, timeouts, Relay Logs and the management API. **Generated, not committed:**
+`runners/build-relay-harness.mjs` builds it from the case modules in `runners/relay-harness/` (one
+per topic) and the shared builders and tables in `runners/lib/relay-harness.mjs`. Add or change a
+relay case there.
+
+`runners/individual/run-newman-relay-harness-tests.sh` generates the collection, starts the relay
+upstream fixture (`runners/relay-upstream-fixture.mjs`, port 8783) and boots its own Bifrost on the
+`harness-relay-*` relays of `tests/integrations/python/config.json`, so it calls nothing outside
+this machine. Folders run in order and share counters and logs.
+
+```bash
+make run-relay-harness-test                                   # builds tmp/bifrost-http first
+make run-relay-harness-test BINARY=tmp/bifrost-http FOLDER="Access: relay grants on virtual keys"
+make run-relay-harness-test HARNESS_PORT=8794 FIXTURE_PORT=8783
+node runners/build-relay-harness.mjs --out /tmp/relay-harness.json   # generate only
+node runners/lib/relay-harness.test.mjs
+```
+
 ## Relay and log-store matrix
 
 `runners/run-log-store-matrix.mjs` checks that relays behave as documented and that relay rows
@@ -530,8 +552,8 @@ Against every other cell it runs:
 
 A parity check that differs by design is listed in `KNOWN_GAPS` (`lib/relay-matrix.mjs`) and
 reports `GAP`; a listed gap that stops reproducing fails the run as `STALE`. The squid, stunnel
-and microsocks proxy matrix (`make run-e2e-api PROXY=1`) also sends the relays-e2e rows through
-every proxy cell, with the profile's relays given each cell's proxy.
+and microsocks proxy matrix (`make run-e2e-api PROXY=1`) also sends the relay harness's proxy
+pillar row through every proxy cell, with the profile's relays given each cell's proxy.
 
 ## Contents
 
