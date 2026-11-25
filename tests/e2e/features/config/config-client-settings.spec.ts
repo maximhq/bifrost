@@ -277,6 +277,24 @@ test.describe('Client Settings', () => {
     }
   })
 
+  test('should save and persist send back cost toggle', async ({ configSettingsPage, request }) => {
+    // Read the stored value and wait for the switch to show it, so the toggle never starts from a stale render.
+    const initialState = (await coreConfigApi.get(request)).client_config.send_back_cost === true
+    await expect(configSettingsPage.sendBackCostSwitch).toHaveAttribute('data-state', initialState ? 'checked' : 'unchecked')
+
+    await configSettingsPage.toggleSendBackCost()
+    expect(await configSettingsPage.hasPendingChanges()).toBe(true)
+    await configSettingsPage.saveSettings()
+
+    const expectedState = !initialState
+    await expect.poll(async () => (await coreConfigApi.get(request)).client_config.send_back_cost).toBe(expectedState)
+    await configSettingsPage.goto('client-settings')
+    await expect(configSettingsPage.sendBackCostSwitch).toHaveAttribute(
+      'data-state',
+      expectedState ? 'checked' : 'unchecked'
+    )
+  })
+
   test('should save and persist extra fields placement', async ({ configSettingsPage, page }) => {
     await expect(configSettingsPage.extraFieldsPlacementSelect).toBeVisible()
 
