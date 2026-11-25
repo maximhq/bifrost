@@ -127,6 +127,7 @@ export default function ClientSettingsView() {
 			localConfig.disable_db_pings_in_health !== config.disable_db_pings_in_health ||
 			localConfig.dump_errors_in_console_logs !== config.dump_errors_in_console_logs ||
 			!!localConfig.disable_bifrost_user_agent !== !!config.disable_bifrost_user_agent ||
+			localConfig.send_back_cost !== config.send_back_cost ||
 			localConfig.async_job_result_ttl !== config.async_job_result_ttl ||
 			JSON.stringify(localConfig.safeguards_classifier ?? null) !== JSON.stringify(config.safeguards_classifier ?? null) ||
 			(localConfig.extra_fields_placement ?? "body") !== (config.extra_fields_placement ?? "body") ||
@@ -436,6 +437,26 @@ export default function ClientSettingsView() {
 						size="md"
 						checked={!localConfig.disable_bifrost_user_agent}
 						onCheckedChange={(checked) => handleConfigChange("disable_bifrost_user_agent", !checked)}
+						disabled={!hasSettingsUpdateAccess}
+					/>
+				</div>
+
+				{/* Send Back Cost */}
+				<div className="flex items-center justify-between space-x-2">
+					<div className="space-y-0.5">
+						<label htmlFor="send-back-cost" className="text-sm font-medium">
+							{t("clientSettings.sendBackCost")}
+						</label>
+						<p className="text-muted-foreground text-sm">
+							<Trans t={t} i18nKey="clientSettings.sendBackCostHelp" components={{ b: <b /> }} />
+						</p>
+					</div>
+					<Switch
+						id="send-back-cost"
+						data-testid="client-settings-send-back-cost-switch"
+						size="md"
+						checked={localConfig.send_back_cost}
+						onCheckedChange={(checked) => handleConfigChange("send_back_cost", checked)}
 						disabled={!hasSettingsUpdateAccess}
 					/>
 				</div>
