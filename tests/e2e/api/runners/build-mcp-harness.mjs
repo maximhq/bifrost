@@ -6598,6 +6598,27 @@ const ADM68 = folder("ADM-68 verify-headers activates the admin credential", `Se
   deleteClient("ADM-68", "adm68-h"),
 ]);
 
+const ADM90 = folder("ADM-90 Unauthenticated verify calls cannot dial a private target", "Setup: alpha (echo_tool, add_tool) at 127.0.0.1 and adm90_h, a per_user_headers client on alpha with per_user_header_keys [\"x-key\"]; its verify-headers and verify-exchange paths in whitelisted_routes, so their requests carry no credential; then verify-headers with admin credentials.", [
+  ...freshServer("ADM-90", "alpha", ["echo_tool", "add_tool"]),
+  createClient("ADM-90", HEADERS_BASE("adm90-h", "adm90_h", { per_user_header_keys: ["x-key"], user_headers: { "x-key": "adm90-create" } }), "setup: create the per_user_headers client"),
+  readConfig("ADM-90"), whitelist("ADM-90", ["/api/mcp/client/adm90-h/verify-headers", "/api/mcp/client/adm90-h/verify-exchange"]),
+  mockGet("ADM-90", "alpha", "setup: record alpha's session count", [], ["pm.collectionVariables.set('adm90_sessions', pm.response.json().counters.sessions);"]),
+  unauthReq("ADM-90", "verify-headers without a credential", "POST", "/api/mcp/client/adm90-h/verify-headers", { user_headers: { "x-key": "adm90-unauth" } }, [A.status(403), A.msgContains(PRIVATE_MSG)]),
+  unauthReq("ADM-90", "verify-exchange without a credential", "POST", "/api/mcp/client/adm90-h/verify-exchange", {}, [A.status(403), A.msgContains(PRIVATE_MSG)]),
+  restoreConfig("ADM-90"),
+  mockGet("ADM-90", "alpha", "alpha opened no session and never saw the unauthenticated header", [A.custom("sessions unchanged; headers_seen[X-Key] has no adm90-unauth", [
+    "var b = pm.response.json();",
+    "var before = Number(pm.collectionVariables.get('adm90_sessions'));",
+    "pm.expect(b.counters.sessions, 'body: ' + pm.response.text()).to.equal(before);",
+    "pm.expect((b.counters.headers_seen || {})['X-Key'] || []).to.not.include('adm90-unauth');",
+  ])]),
+  verifyHeaders("ADM-90", "control: verify-headers with admin credentials", "adm90-h", { "x-key": "adm90-admin" }, [A.status(200), A.jsonEquals("status", "success"), A.jsonEquals("tools_count", 2)]),
+  mockGet("ADM-90", "alpha", "control: alpha saw the admin's header", [A.custom("headers_seen[X-Key] includes adm90-admin", [
+    "pm.expect((pm.response.json().counters.headers_seen || {})['X-Key'] || [], 'body: ' + pm.response.text()).to.include('adm90-admin');",
+  ])]),
+  deleteClient("ADM-90", "adm90-h"),
+]);
+
 // pollClientTools re-reads one client every 500ms until it lists n tools or a deadline passes: seconds after the time
 // (ms) kept in t0Var, or after the poll starts without one. It keeps how long after that time the client first listed n
 // tools in <clientId>_seen_ms, or -1 when it never did.
@@ -14326,7 +14347,7 @@ const collection = {
     { key: "admin_auth_header", value: "" },
   ],
   item: [
-    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89]),
+    section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
