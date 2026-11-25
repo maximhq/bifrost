@@ -808,7 +808,14 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 
 		logger.Debug("Performing OAuth discovery for missing endpoints", "server_url", config.ServerURL)
 
-		metadata, err := DiscoverOAuthMetadata(ctx, config.ServerURL)
+		// A supplied authorize URL overrides the discovered one, so only the token
+		// endpoint has to be usable; the authorization endpoint is checked only when
+		// discovery provides it.
+		discover := DiscoverOAuthMetadata
+		if authorizeURL != "" {
+			discover = DiscoverTokenEndpointMetadata
+		}
+		metadata, err := discover(ctx, config.ServerURL)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w. Please provide authorize_url, token_url, and registration_url manually", ErrOAuthDiscoveryFailed, err)
 		}
@@ -853,6 +860,9 @@ func (p *OAuth2Provider) InitiateOAuthFlow(ctx context.Context, config *schemas.
 	// Validate required fields after discovery
 	if authorizeURL == "" {
 		return nil, fmt.Errorf("authorize_url is required (provide manually or ensure server supports OAuth discovery)")
+	}
+	if err := ValidateAuthorizeURL(authorizeURL); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidAuthorizeURL, err)
 	}
 	if tokenURL == "" {
 		return nil, fmt.Errorf("token_url is required (provide manually or ensure server supports OAuth discovery)")
@@ -1270,6 +1280,9 @@ func (p *OAuth2Provider) buildUpstreamAuthorizeURLForFlow(ctx context.Context, f
 	scopes, err := templateConfig.ScopeList()
 	if err != nil {
 		return "", fmt.Errorf("failed to parse oauth scopes for flow %s: %w", flow.ID, err)
+	}
+	if err := ValidateAuthorizeURL(templateConfig.AuthorizeURL); err != nil {
+		return "", fmt.Errorf("oauth flow %s: %w: %w", flow.ID, ErrInvalidAuthorizeURL, err)
 	}
 	return p.buildAuthorizeURLWithPKCE(
 		templateConfig.AuthorizeURL,
@@ -1875,6 +1888,10 @@ var (
 	// ErrOAuthDiscoveryFailed means the authorization endpoints could not be discovered from the MCP
 	// server, so the caller has to provide them in the OAuth config.
 	ErrOAuthDiscoveryFailed = errors.New("OAuth discovery failed")
+
+	// ErrInvalidAuthorizeURL means the OAuth config's authorize URL is not an absolute http(s) URL
+	// with a host, so a browser cannot be sent to it.
+	ErrInvalidAuthorizeURL = errors.New("invalid authorize_url")
 )
 
 // ReregisterDynamicClient obtains a fresh client_id (and secret, if the
