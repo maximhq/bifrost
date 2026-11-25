@@ -16,7 +16,7 @@ import {
   getClient, toolNamesAre, clientState, waitForClient, httpClient, MCP_ACCEPT, rpc, rpcResultEquals, rpcError,
   rpcResult, setEnforce, toolNamesInList, toolResultError, mockCalls, call, init, vkCreate, vkDelete,
   mockAuth, identityCalls, identityCallsAre, noIdentity, serveTools, ALLOWLIST_TEXT, allowlistOn, asServer,
-  oauthBody, createOAuth, consentAs, followCallback, completeOAuth, oauthStatus, locationEnds, SUCCESS_CB,
+  oauthBody, createOAuth, consentAs, flowCookie, followCallback, completeOAuth, oauthStatus, locationEnds, SUCCESS_CB,
   callbackSuccess, connectOAuth, QS_FN, statusIs, credStatus, PU_TEXT, puConfig, PU_SERVER_TEXT,
   puBody, puConnect, PU_FLOWS, PU_SUCCESS, flowDetail, flowStart, puFinish, TT,
   keepFlow, authFlow, startUrl, SESSIONS, sessionRows, saveSession, sessionsHas, vkPred,
@@ -4953,20 +4953,39 @@ const ADM77 = folder("ADM-77 Per-user OAuth flow detail", `Setup: dashboard auth
   restoreConfig("ADM-77"),
 ]);
 
-const ADM78 = folder("ADM-78 Per-user OAuth start and callback", `Setup: dashboard auth on, admin credentials; ${PU_TEXT(false)}; ${PU_SERVER_TEXT("adm78")}, verified as admin. adm78-sess1's flow completes as alice through a callback with no cookie; adm78-sess2's completes as bob through a callback carrying the admin's dashboard session cookie.`, [
+// otherBrowser asserts a per-user callback was turned away as coming from another browser: it lands on the failure
+// page with the other-browser message, and the code is not redeemed.
+const otherBrowser = () => A.custom("Location is the failure page saying the sign-in was started in a different browser", [
+  "var loc = pm.response.headers.get('Location') || '';",
+  "pm.expect(loc, 'Location: ' + loc).to.include('/workspace/mcp-sessions/auth-failed?error=');",
+  "pm.expect(decodeURIComponent(loc.replace(/\\+/g, ' ')), 'Location: ' + loc).to.include('started in a different browser');",
+]);
+// adm78Callback follows the first flow's callback with exactly the Cookie header given.
+const adm78Callback = (title, cookie, asserts) => request("ADM-78", title, "GET", "", { base: "{{adm78_f1_cb}}", noAuth: true, noRedirect: true, noCookies: true, headers: cookie ? [{ key: "Cookie", value: cookie }] : [], asserts });
+const ADM78 = folder("ADM-78 Per-user OAuth start and callback", `Setup: dashboard auth on, admin credentials; ${PU_TEXT(false)}; ${PU_SERVER_TEXT("adm78")}, verified as admin. adm78-sess1's flow is started, consented as alice, and its callback is sent with no flow cookie, then with a wrong value, both refused with the flow left pending, then with the cookie its start set, which completes it. adm78-sess2's flow is started twice, as from two browsers, and consented as bob; the first start's cookie is refused, and the second start's, sent with the admin's dashboard session cookie, completes it.`, [
   ...puConfig("ADM-78", false),
   ...puConnect("ADM-78", "adm78"),
   execTool("ADM-78", "setup: execute as adm78-sess1 opens the first flow", "adm78-echo_tool", [A.status(400), keepFlow("adm78_f1")], { session: "adm78-sess1" }),
-  flowStart("ADM-78", "start the first flow", "adm78_f1", [A.status(200), startUrl("adm78")]),
+  flowStart("ADM-78", "start the first flow", "adm78_f1", [A.status(200), startUrl("adm78"), A.custom("the start sets an HttpOnly flow cookie", [
+    "var sc = pm.response.headers.all().filter(function (h) { return h.key.toLowerCase() === 'set-cookie' && h.value.indexOf('bf_oauth_flow_') === 0; });",
+    "pm.expect(sc.length, 'Set-Cookie: ' + JSON.stringify(sc)).to.equal(1);",
+    "pm.expect(sc[0].value.toLowerCase()).to.include('httponly');",
+  ])]),
   consentAs("ADM-78", "setup: consent for the first flow as alice", "adm78_f1", "alice"),
-  followCallback("ADM-78", "the callback without a cookie", "adm78_f1", [A.status(302), locationEnds(PU_SUCCESS)]),
+  adm78Callback("the callback without the flow cookie is refused", "", [A.status(302), otherBrowser()]),
+  flowDetail("ADM-78", "the first flow is still pending after the refusal", "adm78_f1", [A.status(200), A.jsonEquals("status", "pending")]),
+  adm78Callback("the callback with a wrong flow cookie value is refused", "{{adm78_f1_bc}}x", [A.status(302), otherBrowser()]),
+  flowDetail("ADM-78", "the first flow is still pending after the wrong value", "adm78_f1", [A.status(200), A.jsonEquals("status", "pending")]),
+  followCallback("ADM-78", "the callback with the cookie the start set completes the flow", "adm78_f1", [A.status(302), locationEnds(PU_SUCCESS)]),
   sessionsHas("ADM-78", "a token entry for adm78-sess1", "adm78-u", sessionPred("adm78-sess1"), "one token entry for adm78-sess1"),
   flowDetail("ADM-78", "the first flow is gone", "adm78_f1", [A.status(404), A.msgEquals(NO_FLOW)]),
   adminLogin("ADM-78"),
   execTool("ADM-78", "setup: execute as adm78-sess2 opens the second flow", "adm78-echo_tool", [A.status(400), keepFlow("adm78_f2")], { session: "adm78-sess2" }),
-  flowStart("ADM-78", "setup: start the second flow", "adm78_f2"),
+  flowStart("ADM-78", "setup: start the second flow in the first browser", "adm78_f2", [A.status(200)], { extraTests: ["pm.collectionVariables.set('adm78_f2_first_bc', pm.collectionVariables.get('adm78_f2_bc'));"] }),
+  flowStart("ADM-78", "setup: start the second flow again in a second browser", "adm78_f2"),
   consentAs("ADM-78", "setup: consent for the second flow as bob", "adm78_f2", "bob"),
-  request("ADM-78", "the callback with a dashboard cookie", "GET", "", { base: "{{adm78_f2_cb}}", noAuth: true, noRedirect: true, noCookies: true, headers: [{ key: "Cookie", value: "token={{admin_cookie}}" }], asserts: [A.status(302), locationEnds("/workspace/mcp-sessions?completed=1")] }),
+  request("ADM-78", "the callback with the first browser's cookie is refused once the second browser started the flow", "GET", "", { base: "{{adm78_f2_cb}}", noAuth: true, noRedirect: true, noCookies: true, headers: [{ key: "Cookie", value: "{{adm78_f2_first_bc}}" }], asserts: [A.status(302), otherBrowser()] }),
+  request("ADM-78", "the callback from the second browser, with a dashboard cookie", "GET", "", { base: "{{adm78_f2_cb}}", noAuth: true, noRedirect: true, noCookies: true, headers: [{ key: "Cookie", value: "token={{admin_cookie}}" }], pre: flowCookie("adm78_f2"), asserts: [A.status(302), locationEnds("/workspace/mcp-sessions?completed=1")] }),
   sessionsHas("ADM-78", "a token entry for adm78-sess2", "adm78-u", sessionPred("adm78-sess2"), "one token entry for adm78-sess2"),
   flowDetail("ADM-78", "the second flow is gone", "adm78_f2", [A.status(404), A.msgEquals(NO_FLOW)]),
   adminLogout("ADM-78"),
@@ -10154,7 +10173,7 @@ const toolDescIs = (name, desc) => A.custom(`${name}'s description is ${lit(desc
   `var t = ((pm.response.json().result || {}).tools || []).filter(function (x) { return x.name === ${lit(name)}; })[0];`,
   `pm.expect(t && t.description, 'body: ' + pm.response.text()).to.equal(${lit(desc)});`,
 ]);
-const followWithCookie = (id, title, v, asserts) => request(id, title, "GET", "", { base: `{{${v}_cb}}`, noAuth: true, noRedirect: true, noCookies: true, headers: [{ key: "Cookie", value: "token={{admin_cookie}}" }], asserts });
+const followWithCookie = (id, title, v, asserts) => request(id, title, "GET", "", { base: `{{${v}_cb}}`, noAuth: true, noRedirect: true, noCookies: true, headers: [{ key: "Cookie", value: "token={{admin_cookie}}" }], pre: flowCookie(v), asserts });
 const execAfterVK = (id, title, tool, p, l, ms, asserts) => request(id, title, "POST", "/v1/mcp/tool/execute", {
   noAuth: true, noCookies: true, headers: [vkOf(p, l)], asserts, pre: [`setTimeout(function () {}, ${ms});`],
   body: { id: "c1", type: "function", function: { name: tool, arguments: lit({ text: "hi" }) } },
@@ -12444,7 +12463,7 @@ const PUD86 = folder("PUD-86 A session on the slug endpoint and in initialize; p
 
 // ================================================================ AUTH-64 a code moved between per-user flows
 
-const AUTH64 = folder("AUTH-64 One caller's code cannot finish another caller's flow", `Setup: ${PU_TEXT(false)}; ${PU_SERVER_TEXT("auth64")}, verified as admin; VK-A and VK-B granted every tool of auth64, each sent to its own per-user flow by a call to auth64-echo_tool. Both flows are started, and VK-B's is consented as bob. Then VK-B's callback is sent with VK-A's state in place of its own, then as it was.`, [
+const AUTH64 = folder("AUTH-64 One caller's code cannot finish another caller's flow", `Setup: ${PU_TEXT(false)}; ${PU_SERVER_TEXT("auth64")}, verified as admin; VK-A and VK-B granted every tool of auth64, each sent to its own per-user flow by a call to auth64-echo_tool. Both flows are started, and VK-B's is consented as bob. Then VK-B's callback is sent with VK-A's state in place of its own, first from a browser without VK-A's flow cookie, then from VK-A's browser, then as it was.`, [
   ...puConfig("AUTH-64", false),
   ...puConnect("AUTH-64", "auth64"),
   puVK("AUTH-64", "A", "auth64", "auth64_va"),
@@ -12454,13 +12473,24 @@ const AUTH64 = folder("AUTH-64 One caller's code cannot finish another caller's 
   flowStart("AUTH-64", "setup: start VK-A's flow", "auth64_fa"),
   flowStart("AUTH-64", "setup: start VK-B's flow", "auth64_fb"),
   consentAs("AUTH-64", "setup: consent for VK-B's flow as bob", "auth64_fb", "bob"),
-  request("AUTH-64", "VK-B's callback carrying VK-A's state", "GET", "", {
+  // A browser that did not start VK-A's flow is turned away before the code is exchanged.
+  request("AUTH-64", "VK-B's callback carrying VK-A's state, from a browser without VK-A's flow cookie, is refused", "GET", "", {
     base: "{{auth64_mixed_cb}}", noAuth: true, noRedirect: true, noCookies: true,
     pre: [QS_FN,
       "var a = qs(pm.collectionVariables.get('auth64_fa_au')), cb = pm.collectionVariables.get('auth64_fb_cb'), q = qs(cb);",
       "q.state = a.state;",
       "pm.collectionVariables.set('auth64_mixed_cb', cb.split('?')[0] + '?' + Object.keys(q).map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(q[k]); }).join('&'));",
     ],
+    asserts: [A.status(302), A.custom("it lands on the failure page saying the sign-in was started in a different browser", [
+      "var loc = pm.response.headers.get('Location') || '';",
+      "pm.expect(decodeURIComponent(loc.replace(/\\+/g, ' ')), 'Location: ' + loc).to.include('started in a different browser');",
+    ])],
+  }),
+  flowDetail("AUTH-64", "VK-A's flow is still pending after the refusal", "auth64_fa", [A.status(200), A.jsonEquals("status", "pending")]),
+  // From VK-A's own browser, the moved code still fails: it was issued for VK-B's PKCE verifier.
+  request("AUTH-64", "VK-B's callback carrying VK-A's state, from VK-A's browser", "GET", "", {
+    base: "{{auth64_mixed_cb}}", noAuth: true, noRedirect: true, noCookies: true,
+    pre: flowCookie("auth64_fa"),
     asserts: [A.status(302), A.custom("it does not land on the success page", ["var loc = pm.response.headers.get('Location') || '';", `pm.expect(loc, 'Location: ' + loc).to.not.include(${lit(PU_SUCCESS)});`])],
   }),
   mockGet("AUTH-64", "auth64", "the exchange of VK-B's code with VK-A's flow failed PKCE", [A.custom("the authorization_code token requests' pkce are ok (the admin's verification), then mismatch", [
