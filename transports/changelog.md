@@ -25,6 +25,7 @@
 
 ## ✨ Features
 
+- **Send back cost** - The `send_back_cost` client setting (config.json `client.send_back_cost`, Helm `bifrost.client.sendBackCost`, `PUT /api/config`) returns Bifrost's computed cost of each request that cost something: as `extra_fields.cost` on `/v1` responses, errors and a stream's final chunk, and as the `x-bifrost-cost` response header (total in USD) on non-streaming responses and errors. Streams on the SDK routes other than the OpenAI-compatible ones, and streams with `extra_fields_placement` set to `headers`, carry no cost. A request can turn it on or off for itself with `x-bf-send-back-cost: true` or `false`. Off by default.
 - **Bedrock S3 locations for virtual keys** - Bedrock reads and writes S3 with the key's own AWS credentials, so a request made with a virtual key may now name only the S3 locations a key allows: file operations, batch input, output and inline records, batch results and job counts, and `s3://` media in Converse, Nova embeddings, rerank and passthrough bodies. Maps keyed by names the caller picks (request metadata, prompt variables, agent session attributes) are not read as locations. Bifrost picks only among the keys that allow the request's locations. A key that lists buckets in `batch_s3_config.buckets` accepts only those buckets (inside their prefix). A key that lists none refuses them with a 403 unless it sets the new `batch_s3_config.allow_any_bucket`, and Bifrost logs one warning per provider at startup, naming such keys. Requests without a virtual key are unchanged
   <Warning>
   Breaking for Bedrock keys that list no buckets and serve virtual-key file, batch or `s3://` media requests. To keep the old behavior on a key, set:
@@ -150,6 +151,7 @@
 
 ## 🗄️ Database Migrations
 
+- **add_client_config_send_back_cost_column** - Adds `send_back_cost` to `config_client`, default false. Reversible: rolls back by dropping the column.
 - **add_agent_push_config_secret_storage_column** - Adds a nullable `secret_storage` column to `config_agent_push_configs`. It is a catalog change only: no row is read, rewritten or backfilled, and the lock wait is bounded. Older binaries ignore the column. Non-reversible: dropping it would lose how each push registration's callback secrets are stored.
 - `normalize_virtual_key_is_active` sets legacy NULL active states to `true` during startup. The migration is irreversible because repaired keys and previously active keys have the same stored value.
 <Warning>
