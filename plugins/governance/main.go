@@ -702,7 +702,7 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 	// Step 1: was any authentication presented at all? A credential that was presented and turned out to
 	// grant nothing is a different answer, reported by the identity step below; telling a caller who
 	// supplied a key to supply one is not a useful refusal.
-	if !PresentedAnyCredential(ctx) && p.vkMandatory() {
+	if !presentedCredentialFor(ctx, evaluationRequest) && p.vkMandatory() {
 		message := "virtual key is required. Provide a virtual key via the x-bf-vk header."
 		if p.isEnterprise {
 			message = "authentication is required. Provide a virtual key (x-bf-vk), API key, or user token."
