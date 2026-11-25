@@ -8496,6 +8496,70 @@ const CONN29 = folder("CONN-29 Audio, resources and links on execute", `Setup: $
   deleteClient("CONN-29", "conn29-c"),
 ]);
 
+// CONN-30 checks the MCP HTTP client's redirect policy: a redirect is followed only on the registered origin.
+const CONN30_KEY = { auth_type: "headers", headers: { "X-Api-Key": "conn30-key" }, tools_to_execute: ["*"] };
+const headersSeenIs = (name, values) => A.custom(`headers_seen[${name}] is ${lit(values)}`, [
+  `pm.expect((pm.response.json().counters.headers_seen || {})[${lit(name)}] || [], 'body: ' + pm.response.text()).to.eql(${lit(values)});`,
+]);
+const CONN30 = folder("CONN-30 Redirects stay on the registered origin", `Setup: fleet servers conn30a and conn30c, each registered as an HTTP client (per call) with auth_type headers, X-Api-Key "conn30-key", tools_to_execute ["*"]; conn30b and conn30d serve echo_tool and add_tool. conn30a answers every request with a 307 to conn30b on the same fleet URL (same origin). conn30c answers every request, after its client is created, with a 307 to conn30d on the same port but the other loopback host name (localhost for 127.0.0.1, or the reverse), which is a different origin. The same two cases run on SSE clients: conn30e redirects its stream to conn30f on the same origin, and conn30g, after its SSE client is created, redirects message posts to conn30h on the other loopback host name. conn30b and conn30f accept only requests carrying X-Api-Key "conn30-key".`, [
+  ...freshServer("CONN-30", "conn30b", ["echo_tool", "add_tool"]),
+  mockAuth("CONN-30", "conn30b", "setup: conn30b accepts only requests carrying X-Api-Key conn30-key", { require_headers: { "X-Api-Key": "conn30-key" } }),
+  ...freshServer("CONN-30", "conn30a", ["echo_tool", "add_tool"]),
+  mockPost("CONN-30", "conn30a", "faults", "setup: conn30a redirects every request to conn30b with a 307", { faults: { redirect_to: `${CHAOS}/s/conn30b/mcp` } }),
+  createExpect("CONN-30", "create a client on conn30a, which redirects on its own origin", httpClient("conn30-same", "conn30_same", "conn30a", CONN30_KEY), [A.status(200), A.jsonMessage("MCP client connected successfully")]),
+  mockPost("CONN-30", "conn30b", "counters/reset", "setup: reset conn30b's counters so they describe only the execute"),
+  execTool("CONN-30", "execute echo_tool through the same-origin redirect", "conn30_same-echo_tool", [A.status(200)]),
+  mockGet("CONN-30", "conn30b", "the redirect target ran the call with the configured X-Api-Key", [callsIs("echo_tool", 1), headersSeenIs("X-Api-Key", ["conn30-key"])]),
+  mockGet("CONN-30", "conn30a", "conn30a redirected and ran nothing itself", [callsIs("echo_tool", 0)]),
+  deleteClient("CONN-30", "conn30-same"),
+  mockPost("CONN-30", "conn30a", "faults/clear", "teardown: clear conn30a's redirect"),
+  ...freshServer("CONN-30", "conn30d", ["echo_tool", "add_tool"]),
+  ...freshServer("CONN-30", "conn30c", ["echo_tool", "add_tool"]),
+  createClient("CONN-30", httpClient("conn30-cross", "conn30_cross", "conn30c", CONN30_KEY), "setup: create a client on conn30c while it answers normally"),
+  request("CONN-30", "setup: conn30c redirects every request with a 307 to conn30d on the other loopback host name", "POST", "/control/conn30c/faults", {
+    base: CHAOS, noAuth: true, body: { faults: { redirect_to: "{{conn30_cross}}" } }, asserts: [A.status(200)],
+    pre: [
+      "var u = pm.variables.get('chaos_url');",
+      "var cross = u.indexOf('127.0.0.1') >= 0 ? u.replace('127.0.0.1', 'localhost') : u.replace('localhost', '127.0.0.1');",
+      "pm.variables.set('conn30_cross', cross + '/s/conn30d/mcp');",
+    ],
+  }),
+  mockPost("CONN-30", "conn30c", "counters/reset", "setup: reset conn30c's counters"),
+  execTool("CONN-30", "execute echo_tool: the cross-origin 307 is not followed", "conn30_cross-echo_tool", [A.status(400), A.msgContains("failed to establish ephemeral MCP connection"), A.msgContains("request failed with status 307")]),
+  mockGet("CONN-30", "conn30d", "the cross-origin target received no request and never saw X-Api-Key", [counterIs("requests", 0), callsIs("echo_tool", 0), headersSeenIs("X-Api-Key", [])]),
+  mockGet("CONN-30", "conn30c", "the configured X-Api-Key went only to the registered server, which ran nothing", [callsIs("echo_tool", 0), headersSeenIs("X-Api-Key", ["conn30-key"])]),
+  mockPost("CONN-30", "conn30c", "faults/clear", "teardown: clear conn30c's redirect"),
+  deleteClient("CONN-30", "conn30-cross"),
+  ...freshServer("CONN-30", "conn30f", ["echo_tool", "add_tool"]),
+  mockAuth("CONN-30", "conn30f", "setup: conn30f accepts only requests carrying X-Api-Key conn30-key", { require_headers: { "X-Api-Key": "conn30-key" } }),
+  ...freshServer("CONN-30", "conn30e", ["echo_tool", "add_tool"]),
+  mockPost("CONN-30", "conn30e", "faults", "setup: conn30e redirects every request to conn30f's SSE stream with a 307", { faults: { redirect_to: `${CHAOS}/s/conn30f/sse` } }),
+  createExpect("CONN-30", "create an SSE client on conn30e, which redirects its stream on its own origin", sseClient("conn30-sse-same", "conn30_sse_same", "conn30e", CONN30_KEY), [A.status(200), A.jsonMessage("MCP client connected successfully")]),
+  mockPost("CONN-30", "conn30f", "counters/reset", "setup: reset conn30f's counters so they describe only the execute"),
+  execTool("CONN-30", "execute echo_tool on the SSE client that followed the same-origin redirect", "conn30_sse_same-echo_tool", [A.status(200)]),
+  mockGet("CONN-30", "conn30f", "the SSE redirect target ran the call with the configured X-Api-Key", [callsIs("echo_tool", 1), headersSeenIs("X-Api-Key", ["conn30-key"])]),
+  mockGet("CONN-30", "conn30e", "conn30e redirected and ran nothing itself", [callsIs("echo_tool", 0)]),
+  deleteClient("CONN-30", "conn30-sse-same"),
+  mockPost("CONN-30", "conn30e", "faults/clear", "teardown: clear conn30e's redirect"),
+  ...freshServer("CONN-30", "conn30h", ["echo_tool", "add_tool"]),
+  ...freshServer("CONN-30", "conn30g", ["echo_tool", "add_tool"]),
+  createClient("CONN-30", sseClient("conn30-sse-cross", "conn30_sse_cross", "conn30g", CONN30_KEY), "setup: create an SSE client on conn30g while it answers normally"),
+  request("CONN-30", "setup: conn30g redirects every request with a 307 to conn30h on the other loopback host name", "POST", "/control/conn30g/faults", {
+    base: CHAOS, noAuth: true, body: { faults: { redirect_to: "{{conn30_sse_cross}}" } }, asserts: [A.status(200)],
+    pre: [
+      "var u = pm.variables.get('chaos_url');",
+      "var cross = u.indexOf('127.0.0.1') >= 0 ? u.replace('127.0.0.1', 'localhost') : u.replace('localhost', '127.0.0.1');",
+      "pm.variables.set('conn30_sse_cross', cross + '/s/conn30h/sse');",
+    ],
+  }),
+  mockPost("CONN-30", "conn30g", "counters/reset", "setup: reset conn30g's counters"),
+  execTool("CONN-30", "execute echo_tool on the SSE client: the cross-origin 307 on the message post is not followed", "conn30_sse_cross-echo_tool", [A.status(400)]),
+  mockGet("CONN-30", "conn30h", "the cross-origin SSE target received no request and never saw X-Api-Key", [counterIs("requests", 0), callsIs("echo_tool", 0), headersSeenIs("X-Api-Key", [])]),
+  mockGet("CONN-30", "conn30g", "conn30g redirected the message post and ran nothing", [callsIs("echo_tool", 0)]),
+  mockPost("CONN-30", "conn30g", "faults/clear", "teardown: clear conn30g's redirect"),
+  deleteClient("CONN-30", "conn30-sse-cross"),
+]);
+
 const MEDIA_GATEWAY_CONTENT = MEDIA_CONTENT.map((c) => (c.type === "resource_link" ? { ...c, description: "" } : c));
 const mediaUnchanged = (version) => A.custom(`on ${version}, the upstream's content and structuredContent come back`, [
   "var r = pm.response.json().result;",
@@ -14233,7 +14297,7 @@ const collection = {
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69]),
-    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
+    section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, CONN30, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
