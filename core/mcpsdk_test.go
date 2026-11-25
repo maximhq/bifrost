@@ -809,3 +809,41 @@ func testSDKInProcessResults(t *testing.T) {
 		t.Fatalf("tools after reconnect = %s (before %s), want echo,error,image,slow,stops", after, before)
 	}
 }
+
+// A tool execution's response carries its send-back cost in ExtraFields.Cost, as an inference
+// response does: the tool's price with the setting on, nothing with it off, for chat and Responses.
+func TestMCPSDKToolCost(t *testing.T) {
+	a := newAlphaServer(t)
+	b := connectedAlpha(t, a, func(c *schemas.MCPClientConfig) { c.ToolPricing = map[string]float64{"echo_tool": 0.003} })
+	echo := func() *schemas.BifrostCost {
+		t.Helper()
+		resp, bErr := b.ExecuteChatMCPTool(newCtx(), &schemas.ChatAssistantMessageToolCall{
+			ID:       schemas.Ptr("c1"),
+			Type:     schemas.Ptr("function"),
+			Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr("alpha-echo_tool"), Arguments: `{"text":"priced"}`},
+		})
+		if bErr != nil {
+			t.Fatalf("chat execute: %s", errorText(bErr))
+		}
+		return resp.ExtraFields.Cost
+	}
+
+	if cost := echo(); cost != nil {
+		t.Fatalf("cost = %+v with the setting off, want none", cost)
+	}
+
+	if err := b.ReloadConfig(schemas.BifrostConfig{SendBackCost: true}); err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	if cost := echo(); cost == nil || cost.TotalCost != 0.003 || cost.AdditionalCostDetails == nil || cost.AdditionalCostDetails.MCPCost != 0.003 {
+		t.Fatalf("cost = %+v, want the tool's price 0.003 as mcp cost", cost)
+	}
+
+	resp, bErr := b.ExecuteResponsesMCPTool(newCtx(), &schemas.ResponsesToolMessage{CallID: schemas.Ptr("r1"), Name: schemas.Ptr("alpha-echo_tool"), Arguments: schemas.Ptr(`{"text":"priced"}`)})
+	if bErr != nil {
+		t.Fatalf("Responses execute: %s", errorText(bErr))
+	}
+	if cost := resp.ExtraFields.Cost; cost == nil || cost.TotalCost != 0.003 {
+		t.Fatalf("Responses cost = %+v, want 0.003", cost)
+	}
+}

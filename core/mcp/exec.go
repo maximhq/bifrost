@@ -98,6 +98,7 @@ func (m *MCPManager) executeToolWithHooks(
 		}
 	}
 
+	ctx = m.codeModeCallContext(ctx, request)
 	resp, bErr := m.RunWithPluginPipeline(ctx, request, func(preReq *schemas.BifrostMCPRequest) (*schemas.BifrostMCPResponse, error) {
 		// A plugin may have retargeted the request; connect runs only for the
 		// tool it was decided on, and only as the plugins were told it would.
