@@ -1,3 +1,4 @@
+- feat: send back cost - a stream carries the cost on its final chunk and on error chunks, not on chunks a plugin drops
 - feat: send back cost - with `BifrostConfig.SendBackCost` on, or `schemas.BifrostContextKeySendBackCost` set on a request's context, a response or error carries Bifrost's computed cost in `ExtraFields.Cost`; `ReloadConfig` updates the setting. Pricing needs `BifrostConfig.ModelCatalog`, and errors are priced only when it implements `schemas.ErrorCostProvider`
 - fix: agent - the A2A get-push-config operation reads push configuration metadata only, without callback secrets
 - fix: agent - the push relay never sends callback secrets the store suspended or that are gateway env or vault references; the delivery dead-letters at once with a reason that carries no secret. An explicit push registration whose secrets cannot be stored is refused before the upstream agent is called, as invalid params naming the encryption key
