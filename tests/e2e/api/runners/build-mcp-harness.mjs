@@ -5384,6 +5384,52 @@ const LIB36 = folder("LIB-36 Interval validation over the API", "Setup: PUT /api
   frameworkPut("LIB-36", "teardown: restore the stored mcp_library_sync_interval", "mcp_library_sync_interval", "Number(pm.collectionVariables.get('lib36_interval'))", [A.status(200)]),
 ]);
 
+// lib38Put sends the saved client_config back with the stored framework_config, its mcp_library_sync_interval set by intervalSrc.
+const lib38Put = (title, intervalSrc) => request("LIB-38", title, "PUT", "/api/config", {
+  raw: "{{config_body}}", asserts: [A.status(200)],
+  pre: [
+    "var cc = JSON.parse(pm.collectionVariables.get('client_config'));",
+    "var fc = JSON.parse(pm.collectionVariables.get('lib38_fc'));",
+    `fc.mcp_library_sync_interval = ${intervalSrc};`,
+    "pm.variables.set('config_body', JSON.stringify({ client_config: cc, framework_config: fc }));",
+  ],
+});
+const LIB38 = folder("LIB-38 A save that resends the loopback catalog URL unchanged keeps it syncing", `Setup: Bifrost boots from config.json with mcp_library_url at the loopback mock catalog. PUT /api/config with the whole stored framework_config, the URL unchanged and mcp_library_sync_interval 7200; then ${LIB_BOOT_TEXT} plus entry "LIB-38 entry". The URL was not set through the API, so it is not held to the public-address rule.`, [
+  readConfig("LIB-38"),
+  request("LIB-38", "setup: read the stored framework_config", "GET", "/api/config?from_db=true", {
+    asserts: [A.status(200), A.custom("control: mcp_library_url is the loopback mock catalog and the interval is not 7200", [
+      "var fc = pm.response.json().framework_config;",
+      "pm.expect(fc.mcp_library_url, 'body: ' + pm.response.text()).to.equal(pm.variables.get('chaos_url') + '/s/library/rest/catalog.json');",
+      "pm.expect(fc.mcp_library_sync_interval).to.not.equal(7200);",
+    ])],
+    extraTests: [
+      "var fc = pm.response.json().framework_config;",
+      "pm.collectionVariables.set('lib38_fc', JSON.stringify(fc));",
+      "pm.collectionVariables.set('lib38_url', fc.mcp_library_url);",
+      "pm.collectionVariables.set('lib38_interval', String(fc.mcp_library_sync_interval || 0));",
+    ],
+  }),
+  lib38Put("PUT the stored framework_config with mcp_library_sync_interval 7200", "7200"),
+  request("LIB-38", "the URL is unchanged and the interval is 7200", "GET", "/api/config?from_db=true", { asserts: [A.status(200), A.custom("mcp_library_url unchanged, mcp_library_sync_interval 7200", [
+    "var fc = pm.response.json().framework_config;",
+    "pm.expect(fc.mcp_library_url, 'body: ' + pm.response.text()).to.equal(pm.collectionVariables.get('lib38_url'));",
+    "pm.expect(fc.mcp_library_sync_interval).to.equal(7200);",
+  ])] }),
+  readBoot("LIB-38"),
+  setCatalog("LIB-38", "setup: the catalog adds LIB-38 entry", [libEntry("LIB-38 entry", "lib38")]),
+  mockPost("LIB-38", "library", "counters/reset", "setup: clear library's request log", {}),
+  forceSync("LIB-38", "force-sync", 6),
+  mockGet("LIB-38", "library", "the catalog was hit once", [A.custom("1 request for /catalog.json, answered 200", [
+    "var calls = ((pm.response.json().rest || {}).calls || []).filter(function (c) { return c.path === '/catalog.json'; });",
+    "pm.expect(calls.length, 'body: ' + pm.response.text()).to.equal(1);",
+    "pm.expect(calls[0].status).to.equal(200);",
+  ])]),
+  saveLibEntry("LIB-38", "LIB-38 entry is remote", "LIB-38 entry", "lib38_e", [A.custom("source is \"remote\"", [byName("LIB-38 entry"), "pm.expect(found[0].source).to.equal('remote');"])]),
+  lib38Put("teardown: restore the stored mcp_library_sync_interval", "Number(pm.collectionVariables.get('lib38_interval'))"),
+  resetLibrary("LIB-38"),
+  libDeleteAs("LIB-38", "teardown: delete LIB-38 entry", "lib38_e"),
+]);
+
 // ================================================================ MCP tools inside model requests, on the mock LLM
 
 // The runner points the openai, anthropic and gemini providers at fleet server llm, which answers each model request
@@ -14385,7 +14431,7 @@ const collection = {
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39]),
     section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83]),
-    section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37]),
+    section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
     section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
     section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, GO37]),
