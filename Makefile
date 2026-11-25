@@ -2637,8 +2637,10 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 		VERTEX_ACCESS_TOKEN_VAL=""; \
 		say "$(YELLOW)gcloud not found - Vertex direct-provider parity cells will 401 (install the gcloud CLI and auth to enable them).$(NC)"; \
 	fi; \
+	VIDEO_JSON_FIXTURE_PID=""; \
 	STARTED_BY_US=0; \
 	cleanup() { \
+		if [ -n "$$VIDEO_JSON_FIXTURE_PID" ]; then kill "$$VIDEO_JSON_FIXTURE_PID" 2>/dev/null || true; fi; \
 		if [ -f tmp/harness-monitor.pid ]; then \
 			MPID=$$(cat tmp/harness-monitor.pid); \
 			kill $$MPID 2>/dev/null; \
@@ -2695,6 +2697,26 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 			say "$(GREEN)Modalities: $$PICKED_FEATURES$(NC)"; \
 		else \
 			say "$(GREEN)Modalities: all (no filter)$(NC)"; \
+		fi; \
+	fi; \
+	: "The shared profile routes the JSON video cases to this loopback fixture."; \
+	if grep -q '"openai-video-json-fixture"[[:space:]]*:' "$$APP_DIR_VAL/config.json" 2>/dev/null; then \
+		video_fixture_ready() { \
+			curl -fsS --max-time 1 http://127.0.0.1:9097/v1/models 2>/dev/null | grep -q '"id":"fixture-video"'; \
+		}; \
+		if ! video_fixture_ready; then \
+			$(USE_NODE); \
+			OPENAI_VIDEO_JSON_FIXTURE_PORT=9097 node tests/e2e/api/runners/openai-video-json-fixture.mjs > tmp/harness-openai-video-json-fixture.log 2>&1 & \
+			VIDEO_JSON_FIXTURE_PID=$$!; \
+			for i in $$(seq 1 40); do \
+				video_fixture_ready && break; \
+				kill -0 "$$VIDEO_JSON_FIXTURE_PID" 2>/dev/null || break; \
+				sleep 0.25; \
+			done; \
+			if ! video_fixture_ready; then \
+				say "$(RED)OpenAI JSON video fixture did not become ready. See tmp/harness-openai-video-json-fixture.log$(NC)"; \
+				exit 1; \
+			fi; \
 		fi; \
 	fi; \
 	: "The profile's sse_mcp client (localhost:3012) serves the injected web_search tool."; \

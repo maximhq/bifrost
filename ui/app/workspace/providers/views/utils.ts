@@ -15,7 +15,7 @@ export const buildProviderUpdatePayload = (provider: ModelProvider, updates: Par
 		ignore_provider_cost: updates.ignore_provider_cost ?? provider.ignore_provider_cost,
 		raw_request_response_mode: updates.raw_request_response_mode ?? provider.raw_request_response_mode,
 		custom_provider_config: updates.custom_provider_config ?? provider.custom_provider_config,
-		openai_config: updates.openai_config ?? provider.openai_config,
+		openai_config: updates.openai_config ? { ...provider.openai_config, ...updates.openai_config } : provider.openai_config,
 		safeguards_classifier: "safeguards_classifier" in updates ? updates.safeguards_classifier : provider.safeguards_classifier,
 		prompt_cache: updates.prompt_cache ?? provider.prompt_cache,
 		// null is how the tools tab clears the list, so presence decides, not ??.

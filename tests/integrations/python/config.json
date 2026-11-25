@@ -143,6 +143,29 @@
         "default_request_timeout_in_seconds": 300
       }
     },
+    "openai-video-json-fixture": {
+      "keys": [
+        {
+          "name": "OpenAI JSON video fixture key",
+          "value": "fixture-key",
+          "weight": 1,
+          "models": ["fixture-video"]
+        }
+      ],
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "list_models": true,
+          "video_generation": true
+        }
+      },
+      "network_config": {
+        "base_url": "http://127.0.0.1:9097"
+      },
+      "openai_config": {
+        "video_generation_json": true
+      }
+    },
     "openai_decisions_optin": {
       "keys": [
         {
