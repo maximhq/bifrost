@@ -14,6 +14,9 @@ VERSION ?= dev-build
 LOCAL ?=
 DEBUG ?=
 COMPAT ?=
+# Fixed, non-secret value the relays-e2e harness reads through an env. extra header and asserts.
+RELAY_E2E_HEADER := relay-e2e-header-value
+export RELAY_E2E_HEADER
 
 # Colors for output
 RED=\033[0;31m
@@ -2687,12 +2690,17 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 	fi; \
 	: "The profile's relays (harness-relay-*) point at a local upstream on 127.0.0.1:8783, so the"; \
 	: "relays-e2e rows never reach a third party. The gateway dials it per request, not at boot."; \
+	: "A listener is reused only at the FIXTURE_VERSION in relay-upstream-fixture.mjs; an older one lacks routes the rows call."; \
 	if nc -z 127.0.0.1 8783 2>/dev/null; then \
-		if curl -fsS --max-time 2 http://127.0.0.1:8783/__relay/health 2>/dev/null | grep -q '"fixture":"relay-upstream"'; then \
+		RELAY_HEALTH="$$(curl -fsS --max-time 2 http://127.0.0.1:8783/__relay/health 2>/dev/null)"; \
+		if printf '%s' "$$RELAY_HEALTH" | grep -q '"fixture":"relay-upstream","version":2,'; then \
 			say "$(GREEN)Relay upstream fixture already listening on 8783$(NC)"; \
+		elif printf '%s' "$$RELAY_HEALTH" | grep -q '"fixture":"relay-upstream"'; then \
+			say "$(RED)Port 8783 has a stale relay upstream fixture (not version 2); stop it so this run starts the current one. relays-e2e rows will fail until then.$(NC)"; \
+			case "$$(printf '%s' "$(FEATURE)" | tr '[:upper:]' '[:lower:]')" in *relay*) exit 1;; esac; \
 		else \
 			say "$(RED)Port 8783 is taken by something other than the relay upstream fixture (no /__relay/health match); relays-e2e rows will fail until it is freed.$(NC)"; \
-			case "$(FEATURE)" in *relay*) exit 1;; esac; \
+			case "$$(printf '%s' "$(FEATURE)" | tr '[:upper:]' '[:lower:]')" in *relay*) exit 1;; esac; \
 		fi; \
 	else \
 		$(USE_NODE); RELAY_UPSTREAM_FIXTURE_PORT=8783 node tests/e2e/api/runners/relay-upstream-fixture.mjs > tmp/harness-relay-fixture.log 2>&1 & \
@@ -2702,7 +2710,7 @@ run-provider-harness-test: $(if $(HELP),,install-newman) ## Run the Bifrost prov
 			say "$(GREEN)Relay upstream fixture up on 8783 (log: tmp/harness-relay-fixture.log)$(NC)"; \
 		else \
 			say "$(RED)Relay upstream fixture did not open 8783; relays-e2e rows will fail. See tmp/harness-relay-fixture.log$(NC)"; \
-			case "$(FEATURE)" in *relay*) exit 1;; esac; \
+			case "$$(printf '%s' "$(FEATURE)" | tr '[:upper:]' '[:lower:]')" in *relay*) exit 1;; esac; \
 		fi; \
 	fi; \
 	if curl -fsS --max-time 2 "$$BASE_URL_VAL/health" > /dev/null 2>&1; then \
