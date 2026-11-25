@@ -73,7 +73,8 @@ func (h *MCPInferenceHandler) executeChatMCPTool(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Execute MCP tool
+	// Execute MCP tool. The body stays the bare tool message, so the call's
+	// send-back cost goes out as x-bifrost-cost.
 	resp, bifrostErr := h.client.ExecuteChatMCPTool(bifrostCtx, &req)
 	if bifrostErr != nil {
 		SendBifrostError(ctx, bifrostErr)
@@ -81,6 +82,7 @@ func (h *MCPInferenceHandler) executeChatMCPTool(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Send successful response
+	lib.ApplyBifrostCostHeader(ctx, resp.ExtraFields.Cost)
 	SendJSON(ctx, resp.ChatMessage)
 }
 
@@ -106,7 +108,8 @@ func (h *MCPInferenceHandler) executeResponsesMCPTool(ctx *fasthttp.RequestCtx) 
 		return
 	}
 
-	// Execute MCP tool
+	// Execute MCP tool. The body stays the bare tool message, so the call's
+	// send-back cost goes out as x-bifrost-cost.
 	resp, bifrostErr := h.client.ExecuteResponsesMCPTool(bifrostCtx, &req)
 	if bifrostErr != nil {
 		SendBifrostError(ctx, bifrostErr)
@@ -114,5 +117,6 @@ func (h *MCPInferenceHandler) executeResponsesMCPTool(ctx *fasthttp.RequestCtx) 
 	}
 
 	// Send successful response
+	lib.ApplyBifrostCostHeader(ctx, resp.ExtraFields.Cost)
 	SendJSON(ctx, resp.ResponsesMessage)
 }
