@@ -1752,7 +1752,7 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 // marshalGeminiToolParameters marshals tool parameters, bounding recursive maps that
 // Gemini and Vertex both reject.
 func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
-	raw, err := providerUtils.MarshalSorted(schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0))
+	raw, err := providerUtils.MarshalSorted(schemas.FlattenRootCompositionIf(params, flattenRoot && !params.HasRootProperties()))
 	if err != nil || !bound {
 		return raw, err
 	}

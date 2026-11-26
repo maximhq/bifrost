@@ -6102,4 +6102,30 @@ func TestToOpenAIResponsesRequest_RootSchemaComposition(t *testing.T) {
 			require.Len(t, params.OneOf, 2, "the caller's schema must not be mutated")
 		})
 	}
+
+	for _, tc := range []struct {
+		model string
+		kept  bool
+	}{
+		{"gpt-4o-mini", false},
+		{"gpt-5-mini", true},
+	} {
+		t.Run("raw parameters/"+tc.model, func(t *testing.T) {
+			params, raw := rawRootUnionParams(t)
+			result := ToOpenAIResponsesRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI,
+				Model:    tc.model,
+				Input:    []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hi")}}},
+				Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{
+					Type:                  schemas.ResponsesToolTypeFunction,
+					Name:                  new("fetch_report"),
+					ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: params},
+				}}},
+			})
+			require.NotNil(t, result)
+			require.Len(t, result.Tools, 1)
+			requireRawRootUnion(t, result.Tools[0].ResponsesToolFunction.Parameters, raw, tc.kept)
+			require.True(t, params.HasRawJSON(), "the caller's schema must not be changed")
+		})
+	}
 }
