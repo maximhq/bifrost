@@ -2516,11 +2516,25 @@ func (s *BifrostHTTPServer) vectorStoreSettings(name string) (retentionDays, max
 	if s.Config == nil || s.Config.LiveStore == nil || name == "" {
 		return 0, 0
 	}
+	// A store that shares another's connection holds that store's data and follows its settings,
+	// as the Vector Stores page shows them.
+	if entry, ok := s.Config.VectorStores.Get(name); ok && entry.SharedWith != "" {
+		name = entry.SharedWith
+	}
 	settings, ok := s.Config.LiveStore.Collections.VectorStoreSettings.Get(name)
 	if !ok {
 		return 0, 0
 	}
 	return settings.RetentionDays, settings.MaxSizeMB
+}
+
+// warpVectorStores is the configured stores, from which Warp takes the one config.json names
+// for its log index, or nil (not a typed nil) when config.json configures none.
+func (s *BifrostHTTPServer) warpVectorStores() warp.VectorStoreResolver {
+	if s.Config == nil || s.Config.VectorStores == nil {
+		return nil
+	}
+	return s.Config.VectorStores
 }
 
 // primaryVectorStoreName is the name of the store a consumer that selects none
@@ -3096,6 +3110,8 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 		ExternalQuotaBudgets: s.ExternalQuotaBudgetResolver,
 		VirtualKeyAssignees:  s.VirtualKeyAssigneeResolver,
 		UserGovernance:       s.WarpUserGovernanceReader,
+		VectorStores:         s.warpVectorStores(),
+		VectorStoreName:      s.Config.WarpVectorStore(),
 		CallerRestriction:    s.WarpCallerRestrictionResolver,
 	})); ok {
 		s.WarpHandler = h
@@ -3104,8 +3120,12 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 		}
 		// Read at each sweep rather than once: the cleaner is built in Bootstrap,
 		// after this, and both retentions can change at runtime. Warp's log index is
-		// in the primary store.
-		h.Service().SetVectorRetention(s.vectorRetentionDaysFor(s.primaryVectorStoreName()))
+		// in the store config.json names for it, the primary one when it names none.
+		warpStore := s.Config.WarpVectorStore()
+		if warpStore == "" {
+			warpStore = s.primaryVectorStoreName()
+		}
+		h.Service().SetVectorRetention(s.vectorRetentionDaysFor(warpStore))
 		// config.json's warp section saves through the service, so it is validated and provisions its
 		// vector namespace exactly like a save from the settings page.
 		s.Config.ApplyWarpFileConfig(s.Ctx, h.Service())
