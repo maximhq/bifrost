@@ -3,13 +3,18 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +25,7 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/valyala/fasthttp"
 )
 
 // newTestPlugin builds a PrometheusPlugin on a fresh registry with no pricing manager (cost
@@ -1485,6 +1491,305 @@ func BenchmarkPostLLMHook(b *testing.B) {
 	for recorded() < uint64(b.N) {
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// footprintKeyPrefix marks the virtual keys BenchmarkPerKeyFootprint records, so its series can be told apart in a scrape.
+const footprintKeyPrefix = "0069d1f4-0000-4000-8000-"
+
+// liveHeap returns the heap still reachable after a full collection.
+func liveHeap() uint64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// footprintResponse is a chat response or stream chunk with usage, so the token and cost counters record.
+func footprintResponse(reqType schemas.RequestType, chunkIndex int) *schemas.BifrostResponse {
+	resp := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+		Usage: &schemas.BifrostLLMUsage{PromptTokens: 120, CompletionTokens: 40, TotalTokens: 160},
+	}}
+	resp.PopulateExtraFields(reqType, schemas.OpenAI, "gpt-4o-mini", "gpt-4o-mini")
+	resp.ChatResponse.ExtraFields.ChunkIndex = chunkIndex
+	resp.ChatResponse.ExtraFields.Latency = 20
+	return resp
+}
+
+// footprintContext is a hook context carrying the governance identity of virtual key i.
+func footprintContext(reqType schemas.RequestType, i int) *schemas.BifrostContext {
+	// No deadline: a context with one holds a goroutine until it passes.
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(startTimeKey, time.Now())
+	ctx.SetValue(activeRequestTypeKey, reqType)
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, fmt.Sprintf("%s%012d", footprintKeyPrefix, i))
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, "user-"+strconv.Itoa(i)+"-key")
+	ctx.SetValue(schemas.BifrostContextKeySelectedKeyID, "11111111-0000-4000-8000-000000000001")
+	ctx.SetValue(schemas.BifrostContextKeySelectedKeyName, "openai-primary")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamID, "22222222-0000-4000-8000-000000000002")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamName, "engineering")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerID, "33333333-0000-4000-8000-000000000003")
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerName, "example-co")
+	ctx.ResetUpstreamLatency()
+	ctx.MarkAttemptStart()
+	schemas.AddUpstreamLatency(ctx, 1200*time.Millisecond)
+	schemas.RecordQueueWait(ctx, 400*time.Microsecond)
+	return ctx
+}
+
+// footprintMeasure runs f and returns the bytes it allocated and the peak heap above the starting
+// live heap. GC runs often meanwhile, so the peak is close to what f keeps reachable.
+func footprintMeasure(f func()) (allocated, peak uint64) {
+	base := liveHeap()
+	defer debug.SetGCPercent(debug.SetGCPercent(10))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	top := base
+	done, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		var m runtime.MemStats
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			runtime.ReadMemStats(&m)
+			top = max(top, m.HeapAlloc)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	f()
+	close(done)
+	<-stopped
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc, top - base
+}
+
+// footprintSink discards a scrape body, counting its bytes and the series lines that carry footprintKeyPrefix.
+type footprintSink struct {
+	bytes, series, text int
+	partial             []byte // start of a line split across writes
+}
+
+func (s *footprintSink) Write(p []byte) (int, error) {
+	s.bytes += len(p)
+	for rest := p; len(rest) > 0; {
+		i := bytes.IndexByte(rest, '\n')
+		if i < 0 {
+			s.partial = append(s.partial, rest...)
+			break
+		}
+		line := rest[:i]
+		if len(s.partial) > 0 {
+			s.partial = append(s.partial, line...)
+			line = s.partial
+		}
+		if bytes.Contains(line, []byte(footprintKeyPrefix)) {
+			s.series++
+			s.text += len(line) + 1
+		}
+		s.partial = s.partial[:0]
+		rest = rest[i+1:]
+	}
+	return len(p), nil
+}
+
+// footprintScrape serves one /metrics scrape through the plugin's handler, reads the body to the
+// end as a scraper would, and returns what was sent with what footprintMeasure saw.
+func footprintScrape(p *PrometheusPlugin, encoding string) (sink *footprintSink, allocated, peak uint64) {
+	var req fasthttp.Request
+	req.SetRequestURI("http://bifrost/metrics")
+	if encoding != "" {
+		req.Header.Set("Accept-Encoding", encoding)
+	}
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&req, nil, nil)
+	sink = &footprintSink{}
+	allocated, peak = footprintMeasure(func() {
+		p.ServeMetrics(&ctx)
+		_ = ctx.Response.BodyWriteTo(sink)
+	})
+	return sink, allocated, peak
+}
+
+// footprintKeyCount is the number of virtual keys the footprint benchmarks record: BIFROST_TELEMETRY_BENCH_KEYS, default 7001.
+func footprintKeyCount(b *testing.B) int {
+	v := os.Getenv("BIFROST_TELEMETRY_BENCH_KEYS")
+	if v == "" {
+		return 7001
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		b.Fatalf("BIFROST_TELEMETRY_BENCH_KEYS = %q, want a positive integer", v)
+	}
+	return n
+}
+
+// footprintCatalog prices gpt-4o-mini, so the footprint benchmarks record the cost counter too.
+func footprintCatalog(b *testing.B) *modelcatalog.ModelCatalog {
+	ds := testDatasheet(b, nil)
+	ds.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
+		{Model: "gpt-4o-mini", Provider: string(schemas.OpenAI), Mode: "chat", InputCostPerToken: new(15e-8), OutputCostPerToken: new(6e-7)},
+	})
+	return catalogWithDatasheetForTest(b, ds)
+}
+
+// footprintDrain waits for the metric goroutines PostLLMHook started, down to idle goroutines.
+func footprintDrain(b *testing.B, idle int) {
+	for deadline := time.Now().Add(10 * time.Second); runtime.NumGoroutine() > idle; {
+		if time.Now().After(deadline) {
+			b.Fatalf("metric goroutines still running: %d, idle %d", runtime.NumGoroutine(), idle)
+		}
+		runtime.Gosched()
+	}
+}
+
+// footprintPopulate records one request per key and waits for the metrics to land. unary is one
+// completed request; stream adds a first and a later chunk before the final one.
+func footprintPopulate(b *testing.B, p *PrometheusPlugin, scenario string, keys int) {
+	idle := runtime.NumGoroutine()
+	post := func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse) {
+		if _, _, err := p.PostLLMHook(ctx, resp, nil); err != nil {
+			b.Fatalf("PostLLMHook: %v", err)
+		}
+	}
+	if scenario == "unary" {
+		resp := footprintResponse(schemas.ChatCompletionRequest, 0)
+		for i := range keys {
+			post(footprintContext(schemas.ChatCompletionRequest, i), resp)
+		}
+	} else {
+		first := footprintResponse(schemas.ChatCompletionStreamRequest, 0)
+		later := footprintResponse(schemas.ChatCompletionStreamRequest, 1)
+		for i := range keys {
+			ctx := footprintContext(schemas.ChatCompletionStreamRequest, i)
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+			post(ctx, first)
+			post(ctx, later)
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			post(ctx, later)
+		}
+	}
+	footprintDrain(b, idle)
+}
+
+// BenchmarkPerKeyFootprint measures what one more virtual key costs: heap retained by its metric
+// series, the series and text it adds to a scrape, and the memory one scrape needs, plain and gzipped.
+// Run it with -benchtime=1x; ns/op is not reported because one iteration is the whole population.
+func BenchmarkPerKeyFootprint(b *testing.B) {
+	keys := footprintKeyCount(b)
+	mc := footprintCatalog(b)
+	for _, scenario := range []string{"unary", "stream"} {
+		b.Run(scenario, func(b *testing.B) {
+			var heap, series, text, alloc, peak, gzText, gzAlloc, gzPeak float64
+			for b.Loop() {
+				before := liveHeap()
+				p, err := Init(&Config{}, mc, bifrost.NewDefaultLogger(schemas.LogLevelError))
+				if err != nil {
+					b.Fatalf("Init: %v", err)
+				}
+				footprintPopulate(b, p, scenario, keys)
+				heap += float64(liveHeap() - before)
+
+				sink, allocated, top := footprintScrape(p, "")
+				series += float64(sink.series)
+				text += float64(sink.text)
+				alloc += float64(allocated)
+				peak += float64(top)
+				sink, allocated, top = footprintScrape(p, "gzip")
+				gzText += float64(sink.bytes)
+				gzAlloc += float64(allocated)
+				gzPeak += float64(top)
+				runtime.KeepAlive(p)
+			}
+			per := float64(b.N) * float64(keys)
+			b.ReportMetric(0, "ns/op")
+			b.ReportMetric(heap/per, "heap-B/key")
+			b.ReportMetric(series/per, "series/key")
+			b.ReportMetric(text/per, "scrape-B/key")
+			b.ReportMetric(alloc/per, "scrape-alloc-B/key")
+			b.ReportMetric(peak/per, "scrape-peak-B/key")
+			b.ReportMetric(gzText/per, "gzip-scrape-B/key")
+			b.ReportMetric(gzAlloc/per, "gzip-scrape-alloc-B/key")
+			b.ReportMetric(gzPeak/per, "gzip-scrape-peak-B/key")
+		})
+	}
+}
+
+// BenchmarkRecordPerKey measures one request for a virtual key that already has its series, with
+// many keys present: the hook plus the metric goroutine it starts, which the loop waits for.
+func BenchmarkRecordPerKey(b *testing.B) {
+	keys := footprintKeyCount(b)
+	p, err := Init(&Config{}, footprintCatalog(b), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		b.Fatalf("Init: %v", err)
+	}
+	footprintPopulate(b, p, "unary", keys)
+	ctxs := make([]*schemas.BifrostContext, keys)
+	for i := range ctxs {
+		ctxs[i] = footprintContext(schemas.ChatCompletionRequest, i)
+	}
+	resp := footprintResponse(schemas.ChatCompletionRequest, 0)
+	idle := runtime.NumGoroutine()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := p.PostLLMHook(ctxs[i%keys], resp, nil); err != nil {
+			b.Fatalf("PostLLMHook: %v", err)
+		}
+		// Drain in batches so the goroutines do not pile up and contend.
+		if i%256 == 255 {
+			footprintDrain(b, idle)
+		}
+	}
+	footprintDrain(b, idle)
+}
+
+// BenchmarkPushGatewayPush measures one push with many keys present: the payload sent and the memory
+// building it needs. Run it with -benchtime=1x.
+func BenchmarkPushGatewayPush(b *testing.B) {
+	keys := footprintKeyCount(b)
+	p, err := Init(&Config{}, footprintCatalog(b), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		b.Fatalf("Init: %v", err)
+	}
+	footprintPopulate(b, p, "unary", keys)
+
+	var pushes, received atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		received.Add(n)
+		pushes.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	// A long interval, so only the initial push and the ones measured below are sent.
+	if err := p.EnablePushGateway(&PushGatewayConfig{Enabled: true, PushGatewayURL: schemas.NewSecretVar(srv.URL), PushInterval: 3600}); err != nil {
+		b.Fatalf("EnablePushGateway: %v", err)
+	}
+	defer p.DisablePushGateway()
+	for deadline := time.Now().Add(30 * time.Second); pushes.Load() == 0; {
+		if time.Now().After(deadline) {
+			b.Fatal("fake push gateway received no initial push within 30s")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	var sent, alloc, peak float64
+	for b.Loop() {
+		start := received.Load()
+		allocated, top := footprintMeasure(p.doPush)
+		sent += float64(received.Load() - start)
+		alloc += float64(allocated)
+		peak += float64(top)
+	}
+	per := float64(b.N) * float64(keys)
+	b.ReportMetric(0, "ns/op")
+	b.ReportMetric(sent/per, "push-B/key")
+	b.ReportMetric(alloc/per, "push-alloc-B/key")
+	b.ReportMetric(peak/per, "push-peak-B/key")
 }
 
 // catalogWithDatasheetForTest returns a test model catalog over ds that is
