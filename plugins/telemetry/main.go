@@ -21,7 +21,6 @@ import (
 	"github.com/maximhq/bifrost/framework/overhead"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
-	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/push"
 	"github.com/valyala/fasthttp"
 )
@@ -250,6 +249,8 @@ type PrometheusPlugin struct {
 	overheadSweepStop     chan struct{}
 	overheadSweepWG       sync.WaitGroup
 	overheadSweepOnce     sync.Once // Cleanup runs once; the plugin is registered under multiple types
+
+	scrapeFamilies []scrapeFamily // the plugin's metrics by name; nil when Config.Registry was supplied
 }
 
 type pendingOverheadEntry struct {
@@ -444,7 +445,7 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		return append(out, filteredCustomLabels...)
 	}
 
-	factory := promauto.With(registry)
+	factory := newMetricFactory(registry)
 
 	httpRequestsTotal := factory.NewCounterVec(
 		prometheus.CounterOpts{
@@ -834,6 +835,11 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		metricsEnabled = *config.MetricsEnabled
 	}
 	plugin.metricsEnabled.Store(metricsEnabled)
+
+	// A caller's registry may hold collectors the plugin does not know, so it is gathered whole.
+	if config.Registry == nil {
+		plugin.scrapeFamilies = factory.sorted()
+	}
 
 	// Opt-in: the per-component histogram multiplies overhead cardinality by component count.
 	if config.OverheadBreakdownEnabled != nil {
