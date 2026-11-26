@@ -139,6 +139,41 @@ func TestRelaysHandlerCRUD(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusNotFound, missing.Response.StatusCode())
 }
 
+// TestRelaysHandlerKeepsRouteIDs checks the API returns route IDs, a PUT keeps each route sent back
+// with its ID, a route sent without one is new, and an ID the relay does not have is refused.
+func TestRelaysHandlerKeepsRouteIDs(t *testing.T) {
+	h, store, _ := newRelaysTestHandler(t)
+	create := pteRequest(fasthttp.MethodPost, `{"name":"ids","base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"method":"POST","path":"/search"},{"method":"POST","path":"/extract"}]}`, "")
+	h.create(create)
+	require.Equal(t, fasthttp.StatusCreated, create.Response.StatusCode(), string(create.Response.Body()))
+	var created schemas.RelayConfig
+	require.NoError(t, json.Unmarshal(create.Response.Body(), &created))
+	require.Len(t, created.Routes, 2)
+	require.NotEmpty(t, created.Routes[0].ID, "the response carries each route's ID")
+	searchID, extractID := created.Routes[0].ID, created.Routes[1].ID
+
+	update := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"id":"`+extractID+`","method":"POST","path":"/extract"},{"id":"`+searchID+`","method":"POST","path":"/search"}]}`, "ids")
+	h.update(update)
+	require.Equal(t, fasthttp.StatusOK, update.Response.StatusCode(), string(update.Response.Body()))
+	stored, err := store.GetRelay(context.Background(), "ids")
+	require.NoError(t, err)
+	require.Len(t, stored.Routes, 2)
+	assert.Equal(t, []string{searchID, extractID}, []string{stored.Routes[0].ID, stored.Routes[1].ID}, "routes sent back keep their IDs and stored order")
+
+	// A client that predates route IDs sends routes without them; they keep their IDs by method and path.
+	noIDs := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"method":"POST","path":"/search"}]}`, "ids")
+	h.update(noIDs)
+	require.Equal(t, fasthttp.StatusOK, noIDs.Response.StatusCode(), string(noIDs.Response.Body()))
+	stored, err = store.GetRelay(context.Background(), "ids")
+	require.NoError(t, err)
+	require.Len(t, stored.Routes, 1)
+	assert.Equal(t, searchID, stored.Routes[0].ID, "a route sent without an ID is matched by method and path")
+
+	unknown := pteRequest(fasthttp.MethodPut, `{"base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"id":"`+extractID+`","method":"POST","path":"/extract"}]}`, "ids")
+	h.update(unknown)
+	assert.Equal(t, fasthttp.StatusBadRequest, unknown.Response.StatusCode(), "an ID the relay no longer has is refused")
+}
+
 // relayChangeRecorder stands in for the virtual-key reloader and records what it was asked to
 // reload; a failed reload is logged, never surfaced, as for agent grants.
 type relayChangeRecorder struct {
