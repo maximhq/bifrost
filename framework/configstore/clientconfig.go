@@ -1776,15 +1776,15 @@ func GenerateVirtualKeyHash(vk tables.TableVirtualKey) (string, error) {
 		hash.Write([]byte("metadata:"))
 		hash.Write(data)
 	}
-	// Hash relay grants only when the key declares them, so every key that predates
-	// relays keeps its hash. Grant names are sorted so file order cannot move it.
-	if vk.RelayGrants != nil {
-		names := make([]string, 0, len(vk.RelayGrants))
-		for _, g := range vk.RelayGrants {
-			names = append(names, g.RelayName)
+	// Hash relay access only when the key declares it, so every key that predates relays keeps its
+	// hash, and by what it grants: whole relays hash as relay_grants did before routes existed.
+	if configs := vk.DeclaredRelayConfigs(); configs != nil {
+		prefix := "relayConfigs:"
+		entries, wholeRelays := RelayAccessHashEntries(configs)
+		if wholeRelays {
+			prefix = "relayGrants:"
 		}
-		sort.Strings(names)
-		hash.Write([]byte("relayGrants:" + strings.Join(names, ",")))
+		hash.Write([]byte(prefix + strings.Join(entries, ",")))
 	}
 	// Hash ExpiresAt only when set, so rows created before expiry existed keep their hash
 	if vk.ExpiresAt != nil {
@@ -2840,6 +2840,32 @@ func GenerateAgentRegistrationHash(r *schemas.AgentRegistration) (string, error)
 	hashAgentUpstreamAuth(hash, "discovery_auth", r.DiscoveryAuth)
 	hashAgentUpstreamAuth(hash, "runtime_auth", r.RuntimeAuth)
 	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// RelayAccessHashEntries renders a holder's relay access for a config hash, sorted, by what it
+// grants. When every relay is granted on every route it renders the relay names alone, as
+// relay_grants hashed before routes existed, so those declarations keep their hash whether they
+// move to relay_configs or not; otherwise each relay renders with its sorted routes.
+func RelayAccessHashEntries[G tables.RelayGrant](configs []G) (entries []string, wholeRelays bool) {
+	wholeRelays = true
+	for _, g := range configs {
+		if !g.GetRoutes().IsUnrestricted() {
+			wholeRelays = false
+			break
+		}
+	}
+	entries = make([]string, 0, len(configs))
+	for _, g := range configs {
+		if wholeRelays {
+			entries = append(entries, g.GetRelayName())
+			continue
+		}
+		ids := slices.Clone([]string(g.GetRoutes()))
+		sort.Strings(ids)
+		entries = append(entries, g.GetRelayName()+"="+strings.Join(ids, "|"))
+	}
+	sort.Strings(entries)
+	return entries, wholeRelays
 }
 
 // GenerateRelayHash generates a SHA256 hash of a relay as config.json declares it, the way

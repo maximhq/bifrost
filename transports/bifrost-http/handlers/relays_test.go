@@ -237,7 +237,7 @@ func TestRelaysHandlerReloadsGrantedKeysOnDelete(t *testing.T) {
 	recorder := &relayChangeRecorder{failReloads: true}
 	h := NewRelaysHandler(relay.NewManager(store, nil), nil, nil, recorder)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
-	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
+	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
 	del := pteRequest("DELETE", "", "tavily")
 	h.delete(del)
 	assert.Equal(t, fasthttp.StatusNoContent, del.Response.StatusCode(), "a failed key reload does not fail the delete")
@@ -246,6 +246,39 @@ func TestRelaysHandlerReloadsGrantedKeysOnDelete(t *testing.T) {
 	ctx := pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-2"}}`, "")
 	h.create(ctx)
 	assert.Equal(t, fasthttp.StatusCreated, ctx.Response.StatusCode(), "the name is free to reuse at once")
+}
+
+// TestRelaysHandlerPrunesGrantsWhenRoutesRemoved checks an edit that removes a route prunes it from
+// stored grants and reloads the keys granted the relay, as a delete does, and an edit that sends
+// every route back by ID leaves grants and keys as they were.
+func TestRelaysHandlerPrunesGrantsWhenRoutesRemoved(t *testing.T) {
+	_, store, _ := newRelaysTestHandler(t)
+	recorder := &relayChangeRecorder{}
+	h := NewRelaysHandler(relay.NewManager(store, nil), nil, nil, recorder)
+	create := pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"none"},"routes":[{"method":"POST","path":"/search"},{"method":"POST","path":"/extract"}]}`, "")
+	h.create(create)
+	require.Equal(t, fasthttp.StatusCreated, create.Response.StatusCode(), string(create.Response.Body()))
+	stored, err := store.GetRelay(context.Background(), "tavily")
+	require.NoError(t, err)
+	search, extract := stored.Routes[0].ID, stored.Routes[1].ID
+	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true)}))
+	require.NoError(t, store.ReplaceVirtualKeyRelayGrants(context.Background(), "vk-granted", []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily", Routes: schemas.WhiteList{extract}}}))
+
+	keep := pteRequest("PUT", `{"base_url":"https://api.tavily.com","description":"kept","auth":{"type":"none"},"routes":[{"id":"`+search+`","method":"POST","path":"/search"},{"id":"`+extract+`","method":"POST","path":"/extract"}]}`, "tavily")
+	h.update(keep)
+	require.Equal(t, fasthttp.StatusOK, keep.Response.StatusCode(), string(keep.Response.Body()))
+	ids, err := store.GetRelayGrantedVirtualKeyIDs(context.Background(), "tavily")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"vk-granted"}, ids, "an edit that keeps every route keeps the grant")
+	assert.Empty(t, recorder.reloads, "an edit that removes no route reloads no key")
+
+	drop := pteRequest("PUT", `{"base_url":"https://api.tavily.com","auth":{"type":"none"},"routes":[{"id":"`+search+`","method":"POST","path":"/search"}]}`, "tavily")
+	h.update(drop)
+	require.Equal(t, fasthttp.StatusOK, drop.Response.StatusCode(), string(drop.Response.Body()))
+	ids, err = store.GetRelayGrantedVirtualKeyIDs(context.Background(), "tavily")
+	require.NoError(t, err)
+	assert.Empty(t, ids, "its only granted route is gone, so the stored grant is too")
+	assert.Equal(t, []string{"vk-granted"}, recorder.reloads, "the key granted the relay is reloaded, as on a delete")
 }
 
 // relayMutationRecorder stands in for a clustered server's RelayManager: it mutates locally and
@@ -290,7 +323,7 @@ func TestRelaysHandlerDelegatesMutationsAndReloads(t *testing.T) {
 
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
 	h.update(pteRequest("PUT", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"},"description":"edited"}`, "tavily"))
-	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
+	require.NoError(t, store.CreateVirtualKey(context.Background(), &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("sk-bf-granted"), IsActive: schemas.Ptr(true), RelayConfigs: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
 	h.delete(pteRequest("DELETE", "", "tavily"))
 	assert.Equal(t, []string{"create:tavily", "update:tavily", "delete:tavily:vk-granted"}, recorder.changes)
 	assert.Empty(t, manager.Names(), "the local runtime followed the delete")

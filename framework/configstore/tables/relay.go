@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/encrypt"
 	"gorm.io/gorm"
@@ -275,16 +276,98 @@ func (t *TableRelay) AfterFind(*gorm.DB) error {
 	return nil
 }
 
-// TableVirtualKeyRelayGrant lets a virtual key call one relay; a key with no rows
-// can call none. The composite primary key makes a grant
-// idempotent, and both foreign keys cascade so deleting either side leaves no dangling grant.
+// TableVirtualKeyRelayGrant lets a virtual key call routes of one relay; a key with no rows
+// can call none. Routes follows WhiteList semantics with route IDs: ["*"] allows every route
+// (and calls no route matched), a list allows only those routes. The composite primary key makes
+// a grant idempotent, and both foreign keys cascade so deleting either side leaves no dangling grant.
 type TableVirtualKeyRelayGrant struct {
-	VirtualKeyID string    `gorm:"primaryKey;type:varchar(255);not null" json:"virtual_key_id"`
-	RelayName    string    `gorm:"primaryKey;type:varchar(64);not null;index" json:"relay_name"`
-	CreatedAt    time.Time `gorm:"not null" json:"created_at"`
+	VirtualKeyID string            `gorm:"primaryKey;type:varchar(255);not null" json:"virtual_key_id"`
+	RelayName    string            `gorm:"primaryKey;type:varchar(64);not null;index" json:"relay_name"`
+	Routes       schemas.WhiteList `gorm:"type:text;serializer:json" json:"routes"`
+	CreatedAt    time.Time         `gorm:"not null" json:"created_at"`
 
 	// Endpoint exists to declare the cascade constraint and is never serialized.
 	Endpoint *TableRelay `gorm:"foreignKey:RelayName;references:Name;constraint:OnDelete:CASCADE" json:"-"`
+}
+
+// WholeRelayGrants returns the deprecated relay_grants view of a holder's relay configs: the relays
+// it reaches on every route, as grants read before routes existed.
+func WholeRelayGrants[G RelayGrant](configs []G) []G {
+	out := make([]G, 0, len(configs))
+	for _, g := range configs {
+		if g.GetRoutes().IsUnrestricted() {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// DeclaredRelayConfigs returns the key's relay_configs or, when it sends none, the deprecated
+// relay_grants with each relay granted on every route, as before routes existed. Nil when the key
+// declares neither.
+func (vk *TableVirtualKey) DeclaredRelayConfigs() []TableVirtualKeyRelayGrant {
+	if vk.RelayConfigs != nil || vk.RelayGrants == nil {
+		return vk.RelayConfigs
+	}
+	configs := make([]TableVirtualKeyRelayGrant, 0, len(vk.RelayGrants))
+	for _, g := range vk.RelayGrants {
+		configs = append(configs, TableVirtualKeyRelayGrant{VirtualKeyID: g.VirtualKeyID, RelayName: g.RelayName, Routes: schemas.WhiteList{"*"}})
+	}
+	return configs
+}
+
+// PromoteDeprecatedRelayGrants moves the deprecated relay_grants into relay_configs, so the rest of
+// the stack reads one list; relay_configs wins when both are sent.
+func (vk *TableVirtualKey) PromoteDeprecatedRelayGrants() {
+	vk.RelayConfigs = vk.DeclaredRelayConfigs()
+	vk.RelayGrants = nil
+}
+
+// BeforeSave refuses a malformed route list.
+func (g *TableVirtualKeyRelayGrant) BeforeSave(*gorm.DB) error {
+	return ValidateRelayGrantRoutes(g.Routes)
+}
+
+// GetRelayName implements RelayGrant.
+func (g TableVirtualKeyRelayGrant) GetRelayName() string { return g.RelayName }
+
+// GetRoutes implements RelayGrant.
+func (g TableVirtualKeyRelayGrant) GetRoutes() schemas.WhiteList { return g.Routes }
+
+// RelayGrant is one holder's grant on one relay, whatever table holds it.
+type RelayGrant interface {
+	GetRelayName() string
+	GetRoutes() schemas.WhiteList
+}
+
+// ValidateRelayGrantRoutes refuses a route list naming something other than "*" or route IDs. An
+// empty list is valid and allows no route, as an empty allowed_models allows no model. Whether each
+// ID belongs to the relay is checked against the store.
+func ValidateRelayGrantRoutes(routes schemas.WhiteList) error {
+	if len(routes) == 0 {
+		return nil
+	}
+	if err := routes.Validate(); err != nil {
+		return fmt.Errorf("routes: %w", err)
+	}
+	if routes.IsUnrestricted() {
+		return nil
+	}
+	for _, id := range routes {
+		if parsed, err := uuid.Parse(id); err != nil || parsed.String() != id {
+			return fmt.Errorf("routes: %q is not a route ID", id)
+		}
+	}
+	return nil
+}
+
+// RelayGrantPermits turns a holder's relay grants into permits, each with its routes.
+func RelayGrantPermits[G RelayGrant](grants []G) []schemas.RelayPermit {
+	out := make([]schemas.RelayPermit, 0, len(grants))
+	for _, g := range grants {
+		out = append(out, schemas.RelayPermit{Relay: g.GetRelayName(), Routes: g.GetRoutes()})
+	}
+	return out
 }
 
 // TableName namespaces the grant under governance, since it is an authorization record.
