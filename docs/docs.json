@@ -1784,7 +1784,9 @@
                   "POST /api/governance/projects/{project_id}/members",
                   "PUT /api/governance/projects/{project_id}/members/{member_id}",
                   "DELETE /api/governance/projects/{project_id}/members/{member_id}",
-                  "GET /api/governance/users/{user_id}/projects"
+                  "GET /api/governance/users/{user_id}/projects",
+                  "GET /api/scim/providers/{name}/attribute-mappings/project",
+                  "PUT /api/scim/providers/{name}/attribute-mappings/project"
                 ]
               },
               {
