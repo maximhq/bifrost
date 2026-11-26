@@ -501,3 +501,53 @@ func TestPostgresDatasheetOverrideConcurrentPricingClaim(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 20, "one stored override per folded pricing row")
 }
+
+// TestPostgresRelayDeleteAndKeyGrantSaveDoNotDeadlock races deleting a relay with saving a key that
+// keeps its grant on it. The delete locks the relay and then its grant rows; the save must not
+// re-insert the kept grant, which would wait on that relay lock while the delete waits on it.
+func TestPostgresRelayDeleteAndKeyGrantSaveDoNotDeadlock(t *testing.T) {
+	store := setupPostgresDeadlockStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.DB().Callback().Delete().After("gorm:delete").Register("bifrost:test_sleep_after_relay_grant_delete", func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "governance_virtual_key_relay_grants" {
+			_ = tx.Session(&gorm.Session{NewDB: true}).Exec("SELECT pg_sleep(0.1)").Error
+		}
+	}))
+	require.NoError(t, store.CreateRelay(ctx, testRelay("extra"), ""))
+
+	for i := 0; i < 10; i++ {
+		relayName := fmt.Sprintf("doomed-%02d", i)
+		vkID := fmt.Sprintf("vk-relay-deadlock-%02d", i)
+		require.NoError(t, store.CreateRelay(ctx, testRelay(relayName), ""))
+		require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
+			ID: vkID, Name: vkID, Value: *schemas.NewSecretVar("v-" + vkID), IsActive: schemas.Ptr(true),
+			RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: vkID, RelayName: relayName}},
+		}))
+
+		errs := make(chan error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			errs <- store.ReplaceVirtualKeyRelayGrants(ctx, vkID, []string{relayName, "extra"})
+		}()
+		go func() {
+			defer wg.Done()
+			// Lands while the save is between its grant delete and its inserts.
+			time.Sleep(30 * time.Millisecond)
+			errs <- store.DeleteRelay(ctx, relayName)
+		}()
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if isPostgresDeadlock(err) {
+				t.Fatalf("relay delete and key grant save deadlocked on iteration %d: %v", i, err)
+			}
+			// A delete that commits before the save checks the relay exists refuses the save; no deadlock.
+			if errors.Is(err, ErrInvalidRelayGrant) {
+				continue
+			}
+			require.NoError(t, err, "iteration %d", i)
+		}
+	}
+}
