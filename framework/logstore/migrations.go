@@ -359,6 +359,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_add_model_routing_columns"}, run: migrationAddModelRoutingColumns},
 	{IDs: []string{"logs_tune_retention_autovacuum"}, run: migrationTuneRetentionAutovacuum},
 	{IDs: []string{"relay_logs_add_job_debug_widen_job_status"}, run: migrationRelayLogJobColumns},
+	{IDs: []string{"logs_widen_model_router_id_columns"}, run: migrationWidenModelRouterIDColumns},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -4585,6 +4586,93 @@ func modelRoutingColumnsMigration(ctx context.Context, logger schemas.Logger) *m
 			return nil
 		},
 	}
+}
+
+// modelRouterIDColumns hold a model router's id in the log store, with what has
+// to go before the column can be widened: a partial index on it, which the
+// widening would rebuild under the lock, and the materialized views that read
+// it, which Postgres refuses to widen it under. The team, customer and business
+// unit filter views select every column of logs (teamOrBUFanoutFrom), so they
+// read this one when they were made after it was added.
+var modelRouterIDColumns = []struct {
+	model        any
+	table        string
+	column       string
+	partialIndex string
+	views        []string
+}{
+	{&Log{}, "logs", "model_router_id", "idx_logs_model_router_id", []string{"mv_filter_teams", "mv_filter_customers", "mv_filter_business_units"}},
+	{&ComplexitySuggestion{}, "model_routing_suggestions", "router_id", "", nil},
+	{&ComplexitySuggestionRun{}, "model_routing_suggestion_runs", "router_id", "", nil},
+}
+
+// migrationWidenModelRouterIDColumns widens the columns that hold a model
+// router's id to 255 characters, the width of the id itself since a router can
+// keep the id of the routing rule it is made from. A column already that wide
+// is left as it is. Before widening a column the step drops its partial index,
+// which the background index build replaces without blocking writes (until
+// then a router-filtered log read scans logs), and the views that read it,
+// which the view upkeep after the migrations makes again (until then their
+// readers read logs). Raising a varchar's length then rewrites neither the
+// table nor its other indexes, so the lock is held briefly, and its wait is
+// bounded as for any other change to that table. SQLite does not enforce
+// varchar(n), so nothing runs there. There is no rollback: narrowing would
+// fail on an id written since.
+func migrationWidenModelRouterIDColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "logs_widen_model_router_id_columns"
+	logger.Info("[logstore] starting migration %s", migrationName)
+	defer logger.Info("[logstore] finished migration %s", migrationName)
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			mg := tx.Migrator()
+			for _, c := range modelRouterIDColumns {
+				if !mg.HasTable(c.model) || !mg.HasColumn(c.model, c.column) {
+					continue
+				}
+				var width *int64
+				if err := tx.Raw(`SELECT character_maximum_length FROM information_schema.columns
+					WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`, c.table, c.column).Scan(&width).Error; err != nil {
+					return fmt.Errorf("read the width of %s.%s: %w", c.table, c.column, err)
+				}
+				if width == nil || *width >= 255 {
+					continue
+				}
+				for _, view := range c.views {
+					if err := tx.Exec("DROP MATERIALIZED VIEW IF EXISTS " + view + " CASCADE").Error; err != nil {
+						return fmt.Errorf("drop %s: %w", view, err)
+					}
+				}
+				if c.partialIndex != "" {
+					if err := tx.Exec("DROP INDEX IF EXISTS " + c.partialIndex).Error; err != nil {
+						return fmt.Errorf("drop %s: %w", c.partialIndex, err)
+					}
+				}
+				if err := tx.Exec("ALTER TABLE " + c.table + " ALTER COLUMN " + c.column + " TYPE varchar(255)").Error; err != nil {
+					return fmt.Errorf("widen %s.%s: %w", c.table, c.column, err)
+				}
+			}
+			return nil
+		},
+		// Non-rollbackable: narrowing the columns back fails once an id longer than the old
+		// width is stored, and it reads the whole logs table under a lock that blocks log writes.
+		Rollback: func(tx *gorm.DB) error {
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while widening model router id columns: %w", err)
+	}
+	return nil
 }
 
 // migrationAddSessionIDColumn adds the generic session identity resolved at

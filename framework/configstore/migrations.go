@@ -619,6 +619,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_mcp_oauth_flow_origin_column"}, run: migrationAddMCPOauthFlowOriginColumn},
 	{IDs: []string{"add_notification_subject_index"}, run: migrationAddNotificationSubjectIndex},
 	{IDs: []string{"add_governance_usage_reset_epochs"}, run: migrationAddGovernanceUsageResetEpochs},
+	{IDs: []string{"add_model_router_modes"}, run: migrationAddModelRouterModes},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -13976,6 +13977,92 @@ func migrationAddModelRouterSuggestionTierColumns(ctx context.Context, db *gorm.
 			}
 			return nil
 		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// rollbackModelRouterModes refuses to undo migrationAddModelRouterModes. Its columns hold what
+// an operator set on each router: whether it is conditional, whether it chains, what it does
+// with a tier it has no model for, and each target's first-token deadline. Dropping them would
+// lose those, and running the migration again would make every conditional router a
+// classifier. The columns are additive and older binaries ignore them. The index stays dropped
+// and the ids wide either way: names two routers now share could not be made unique again, and
+// narrowing would fail on an id written since.
+func rollbackModelRouterModes(*gorm.DB) error {
+	return fmt.Errorf("add_model_router_modes is non-rollbackable: dropping its columns would delete each router's mode, chaining, empty target and first-token deadlines, and running it again would turn every conditional router into a classifier; the columns are additive and older binaries safely ignore them")
+}
+
+// modelRouterModeColumns give a router its mode, chaining, and its choice for a
+// request no tier places.
+var modelRouterModeColumns = []string{"Mode", "ChainRouter", "EmptyTarget"}
+
+// modelRouterNameIndex is the unique index router names had before a router
+// could share its name with one in another scope.
+const modelRouterNameIndex = "idx_model_router_name"
+
+// modelRouterIDColumns hold a router's id. They are widened to the width of a
+// routing rule's id.
+var modelRouterIDColumns = []struct {
+	model  any
+	table  string
+	column string
+}{
+	{&tables.TableModelRouter{}, "model_routers", "id"},
+	{&tables.TableModelRouterTarget{}, "model_router_targets", "router_id"},
+	{&tables.TableComplexitySuggestionSchedule{}, "model_routing_suggestion_schedules", "router_id"},
+}
+
+// migrationAddModelRouterModes adds a router's mode, chaining and no-model
+// setting and a target's first-token deadline, drops the unique index
+// on router names, and widens the router id columns to 255 characters.
+//
+// The new columns default to what a router did before they existed: a
+// classifier that is not chained and keeps the request's model when a tier
+// has none. So no router that routes today changes. SQLite does not enforce
+// varchar(n), so the widening runs on Postgres only, where it rewrites
+// nothing. It is non-rollbackable (rollbackModelRouterModes).
+func migrationAddModelRouterModes(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_model_router_modes"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, column := range modelRouterModeColumns {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableModelRouter{}, column); err != nil {
+					return fmt.Errorf("add %s column to model_routers: %w", column, err)
+				}
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableModelRouterTarget{}, "TTFTTimeoutMs"); err != nil {
+				return fmt.Errorf("add ttft_timeout_ms column to model_router_targets: %w", err)
+			}
+			mg := tx.Migrator()
+			if mg.HasIndex(&tables.TableModelRouter{}, modelRouterNameIndex) {
+				if err := mg.DropIndex(&tables.TableModelRouter{}, modelRouterNameIndex); err != nil {
+					return fmt.Errorf("drop %s on model_routers: %w", modelRouterNameIndex, err)
+				}
+			}
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			for _, c := range modelRouterIDColumns {
+				if !mg.HasTable(c.model) {
+					continue
+				}
+				if err := tx.Exec("ALTER TABLE " + c.table + " ALTER COLUMN " + c.column + " TYPE varchar(255)").Error; err != nil {
+					return fmt.Errorf("widen %s.%s: %w", c.table, c.column, err)
+				}
+			}
+			return nil
+		},
+		Rollback: rollbackModelRouterModes,
 	}})
 	if err := m.Migrate(); err != nil {
 		return fmt.Errorf("error running %s migration: %w", migrationName, err)
