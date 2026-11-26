@@ -28236,15 +28236,34 @@ func TestLoadRelaysConfig(t *testing.T) {
 	assert.Equal(t, "changed", stored["tavily"].Description, "a changed declaration updates the row")
 }
 
-// A key's relay_grants in config.json may repeat a name or name a relay that was never stored (a
-// typo, or a declaration skipped as invalid): both would be refused by the store and fail the
-// governance sync, so they are dropped before the store call, the unknown one with a warning.
-func TestGrantableRelayNames(t *testing.T) {
+// A key's relay_grants in config.json may repeat a relay, name a relay that was never stored (a
+// typo, or a declaration skipped as invalid) or name a route the relay does not have: the store
+// would refuse each and fail the governance sync, so they are dropped first, the unknown ones with
+// a warning.
+func TestGrantableRelayGrants(t *testing.T) {
 	initTestLogger()
-	stored := map[string]bool{"tavily": true, "textract": true}
-	assert.Equal(t, []string{"tavily", "textract"}, grantableRelayNames([]string{"tavily", "tavily", "textract", "tavi1y"}, stored, "vk-1", "search"))
-	assert.Equal(t, []string{}, grantableRelayNames([]string{"missing"}, stored, "vk-1", "search"))
-	assert.Equal(t, []string{}, grantableRelayNames(nil, stored, "vk-1", "search"), "no grants stays an explicit empty replacement")
+	const search, gone = "11111111-1111-4111-8111-111111111111", "99999999-9999-4999-8999-999999999999"
+	stored := map[string][]string{"tavily": {search}, "textract": nil}
+	grant := func(name string, routes ...string) configstoreTables.TableVirtualKeyRelayGrant {
+		g := configstoreTables.TableVirtualKeyRelayGrant{RelayName: name}
+		if routes != nil {
+			g.Routes = routes
+		}
+		return g
+	}
+	got := grantableRelayGrants([]configstoreTables.TableVirtualKeyRelayGrant{
+		grant("tavily", search, gone), grant("tavily"), grant("textract", "*"), grant("tavi1y"),
+	}, stored, "vk-1", "search")
+	assert.Equal(t, []configstoreTables.TableVirtualKeyRelayGrant{
+		{RelayName: "tavily", Routes: schemas.WhiteList{search}},
+		{RelayName: "textract", Routes: schemas.WhiteList{"*"}},
+	}, got, "an unknown route is dropped from its grant")
+	assert.Empty(t, grantableRelayGrants([]configstoreTables.TableVirtualKeyRelayGrant{grant("tavily", gone)}, stored, "vk-1", "search"),
+		"a grant left with no route is skipped")
+	assert.Equal(t, []configstoreTables.TableVirtualKeyRelayGrant{}, grantableRelayGrants(nil, stored, "vk-1", "search"), "no grants stays an explicit empty replacement")
+	empty := configstoreTables.TableVirtualKeyRelayGrant{RelayName: "textract", Routes: schemas.WhiteList{}}
+	assert.Empty(t, grantableRelayGrants([]configstoreTables.TableVirtualKeyRelayGrant{grant("textract"), empty}, stored, "vk-1", "search"),
+		"a missing or empty list allows no route, as allowed_models does, so the grant is skipped")
 }
 
 // loadRelayGrantsConfig writes config.json into dir with the given relays and virtual keys, runs
@@ -28309,7 +28328,11 @@ func TestRelayGrantsFromConfigFile(t *testing.T) {
 		ctx := context.Background()
 		config, err := LoadConfig(ctx, dir)
 		require.NoError(t, err)
-		require.NoError(t, config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, vkID, names))
+		grants := make([]configstoreTables.TableVirtualKeyRelayGrant, len(names))
+		for i, name := range names {
+			grants[i] = configstoreTables.TableVirtualKeyRelayGrant{RelayName: name, Routes: schemas.WhiteList{"*"}}
+		}
+		require.NoError(t, config.ConfigStore.ReplaceVirtualKeyRelayGrants(ctx, vkID, grants))
 		config.Close(ctx)
 	}
 	search := vk("vk-search", "", `[{"relay_name": "tavily"}]`)
@@ -28347,6 +28370,45 @@ func TestRelayGrantsFromConfigFile_NewKeyUnknownRelay(t *testing.T) {
 		`"relays": [{"name": "tavily", "base_url": "https://api.tavily.com", "auth": {"type": "none"}}],`,
 		`[{"id": "vk-new", "name": "vk-new", "value": "sk-bf-new", "relay_grants": [{"relay_name": "tavily"}, {"relay_name": "tavi1y"}]}]`)
 	assert.Equal(t, map[string][]string{"vk-new": {"tavily"}}, got)
+}
+
+// TestRelayConfigsFromConfigFile checks relay_configs in config.json reads routes as allowed_models
+// does, that the deprecated relay_grants still grants whole relays, and that relay_configs wins when
+// a key sends both.
+func TestRelayConfigsFromConfigFile(t *testing.T) {
+	initTestLogger()
+	const search = "11111111-1111-4111-8111-111111111111"
+	dir := t.TempDir()
+	relays := `"relays": [
+		{"name": "tavily", "base_url": "https://api.tavily.com", "auth": {"type": "none"}, "routes": [{"id": "` + search + `", "method": "POST", "path": "/search"}]},
+		{"name": "exa", "base_url": "https://api.exa.ai", "auth": {"type": "none"}}
+	],`
+	loadRelayGrantsConfig(t, dir, "", relays, `[
+		{"id": "vk-all", "name": "vk-all", "value": "sk-bf-all", "relay_configs": [{"relay_name": "tavily", "routes": ["*"]}]},
+		{"id": "vk-some", "name": "vk-some", "value": "sk-bf-some", "relay_configs": [{"relay_name": "tavily", "routes": ["`+search+`"]}]},
+		{"id": "vk-none", "name": "vk-none", "value": "sk-bf-none", "relay_configs": [{"relay_name": "tavily"}, {"relay_name": "exa", "routes": []}]},
+		{"id": "vk-legacy", "name": "vk-legacy", "value": "sk-bf-legacy", "relay_grants": [{"relay_name": "tavily"}]},
+		{"id": "vk-both", "name": "vk-both", "value": "sk-bf-both", "relay_configs": [{"relay_name": "exa", "routes": ["*"]}], "relay_grants": [{"relay_name": "tavily"}]}
+	]`)
+
+	ctx := context.Background()
+	config, err := LoadConfig(ctx, dir)
+	require.NoError(t, err)
+	defer config.Close(ctx)
+	rdb, ok := config.ConfigStore.(*configstore.RDBConfigStore)
+	require.True(t, ok, "fixture check: a sqlite config store")
+	var rows []tables.TableVirtualKeyRelayGrant
+	require.NoError(t, rdb.DB().Find(&rows).Error)
+	got := map[string]schemas.WhiteList{}
+	for _, row := range rows {
+		got[row.VirtualKeyID+"/"+row.RelayName] = row.Routes
+	}
+	assert.Equal(t, map[string]schemas.WhiteList{
+		"vk-all/tavily":    {"*"},
+		"vk-some/tavily":   {search},
+		"vk-legacy/tavily": {"*"},
+		"vk-both/exa":      {"*"},
+	}, got, "no routes grants nothing, relay_grants grants the whole relay, and relay_configs wins over it")
 }
 
 // A relay edited in the dashboard keeps the edit across a restart in split mode when config.json is

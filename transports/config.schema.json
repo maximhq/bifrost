@@ -1766,9 +1766,17 @@
                   "$ref": "#/$defs/virtual_key_agent_grant"
                 }
               },
+              "relay_configs": {
+                "type": "array",
+                "description": "Relays this virtual key may call, and which of their routes (empty means no relays allowed, deny-by-default)",
+                "items": {
+                  "$ref": "#/$defs/relay_config"
+                }
+              },
               "relay_grants": {
                 "type": "array",
-                "description": "Relays this virtual key may call, one by one (empty means no relays allowed, deny-by-default)",
+                "deprecated": true,
+                "description": "Deprecated: use relay_configs. Relays this virtual key may call on every route; ignored when relay_configs is set",
                 "items": {
                   "$ref": "#/$defs/virtual_key_relay_grant"
                 }
@@ -6411,7 +6419,29 @@
       "properties": {
         "relay_name": {
           "type": "string",
-          "description": "Name of a relay this key may call"
+          "description": "Name of a relay granted on every route"
+        }
+      },
+      "required": [
+        "relay_name"
+      ],
+      "additionalProperties": false
+    },
+    "relay_config": {
+      "type": "object",
+      "properties": {
+        "relay_name": {
+          "type": "string",
+          "description": "Name of a relay this holder may call"
+        },
+        "routes": {
+          "type": "array",
+          "description": "Routes of the relay allowed, as allowed_models works: [\"*\"] for every route, including calls no route matches, route IDs for only those routes, and an omitted or empty list for none.",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+          }
         }
       },
       "required": [
@@ -14342,9 +14372,17 @@
           "description": "Grant access to every provider, including ones without a provider_configs entry and providers added later. A listed provider keeps its own model allow/blacklist, budgets, rate limits, and key selection; an unlisted provider gets all models, all keys, and no per-provider limits. When false (default), access is deny-by-default via provider_configs.",
           "default": false
         },
+        "relay_configs": {
+          "type": "array",
+          "description": "Relays keys governed by this access profile may call, and which of their routes",
+          "items": {
+            "$ref": "#/$defs/relay_config"
+          }
+        },
         "relay_grants": {
           "type": "array",
-          "description": "Relays keys governed by this access profile may call, one by one",
+          "deprecated": true,
+          "description": "Deprecated: use relay_configs. Relays keys governed by this access profile may call on every route; ignored when relay_configs is set",
           "items": {
             "$ref": "#/$defs/virtual_key_relay_grant"
           }
@@ -14617,9 +14655,17 @@
           "description": "Grant access to every provider, including ones without a provider_configs entry and providers added later. Listed providers keep their own model, key, budget, and rate-limit rules.",
           "default": false
         },
+        "relay_configs": {
+          "type": "array",
+          "description": "Relays requests scoped to this project may call, and which of their routes",
+          "items": {
+            "$ref": "#/$defs/relay_config"
+          }
+        },
         "relay_grants": {
           "type": "array",
-          "description": "Relays requests scoped to this project may call, one by one",
+          "deprecated": true,
+          "description": "Deprecated: use relay_configs. Relays requests scoped to this project may call on every route; ignored when relay_configs is set",
           "items": {
             "$ref": "#/$defs/virtual_key_relay_grant"
           }

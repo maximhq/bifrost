@@ -19,16 +19,33 @@ func TestGenerateVirtualKeyHashCoversRelayAccess(t *testing.T) {
 	base := tables.TableVirtualKey{ID: "vk-1", Name: "prod", Value: *schemas.NewSecretVar("sk-bf-1")}
 	plain := hash(base)
 
+	// The deprecated relay_grants hashes as it did before routes existed (pinned against main), so
+	// a config.json key that still uses it never resyncs on upgrade.
 	granted := base
 	granted.RelayGrants = []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily"}, {RelayName: "exa"}}
+	require.Equal(t, "d18ed12bed65d1724376baefb514531bbc8d0de8e83c61316fd16e646a15d53d", hash(granted), "the relay_grants hash changed")
 	reordered := base
 	reordered.RelayGrants = []tables.TableVirtualKeyRelayGrant{{RelayName: "exa"}, {RelayName: "tavily"}}
 	require.NotEqual(t, plain, hash(granted), "declared grants are a change")
 	require.Equal(t, hash(granted), hash(reordered), "file order does not move the hash")
-
 	cleared := base
 	cleared.RelayGrants = []tables.TableVirtualKeyRelayGrant{}
 	require.NotEqual(t, hash(granted), hash(cleared), "clearing the grants is a change")
+
+	all := base
+	all.RelayConfigs = []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily", Routes: schemas.WhiteList{"*"}}}
+	some := base
+	some.RelayConfigs = []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily", Routes: schemas.WhiteList{"11111111-1111-4111-8111-111111111111"}}}
+	none := base
+	none.RelayConfigs = []tables.TableVirtualKeyRelayGrant{{RelayName: "tavily"}}
+	allBoth := base
+	allBoth.RelayConfigs = []tables.TableVirtualKeyRelayGrant{{RelayName: "exa", Routes: schemas.WhiteList{"*"}}, {RelayName: "tavily", Routes: schemas.WhiteList{"*"}}}
+	require.Equal(t, hash(granted), hash(allBoth), "relay_configs granting the same whole relays keeps the relay_grants hash")
+	require.NotEqual(t, hash(all), hash(some), "the route list is part of the declaration")
+	require.NotEqual(t, hash(all), hash(none), "no routes is not every route")
+	both := all
+	both.RelayGrants = granted.RelayGrants
+	require.Equal(t, hash(all), hash(both), "relay_configs wins, so relay_grants beside it is not hashed")
 }
 
 // TestGenerateRelayHash pins the relay hash formula and what moves it. The expected value is
