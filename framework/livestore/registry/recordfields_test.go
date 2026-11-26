@@ -259,9 +259,9 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 // TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills holds the kinds
 // TestRecordsHoldOnlyWhatTheirLoaderFills does not write to the same rule: for providers, provider
 // keys, budgets, rate limits, agents, folders, prompts, prompt versions, model routers, routing
-// rules, pricing overrides, virtual MCPs, webhook endpoints and MCP user discoveries it writes rows
-// that together set every column the records are read from, through the store's own writes where
-// it has one, reads them through each kind's loader, and fails for a record field no record fills
+// rules, pricing overrides, virtual MCPs, webhook endpoints, vector store settings and MCP user
+// discoveries it writes rows that together set every column the records are read from, through
+// the store's own writes where it has one, reads them through each kind's loader, and fails for a record field no record fills
 // unless the kind's list names it with the reason its loader leaves it empty. A record that holds
 // a configuration type declared outside the registry (a provider's config, a key) has that type's
 // fields checked apart, as the MCP client's are; a model router's settings are held to the rule by
@@ -485,6 +485,13 @@ func TestEveryOtherRecordKindHoldsOnlyWhatItsLoaderFills(t *testing.T) {
 	endpoints, err := WebhookEndpointsByID(ctx, db, []string{"wh-1"})
 	require.NoError(t, err)
 	requireLoaderFillsEveryField(t, "webhook endpoint", endpoints, nil)
+
+	require.NoError(t, store.UpsertVectorStoreSettings(ctx, &tables.TableVectorStoreSettings{
+		Name: "log-vectors", RetentionDays: 7, MaxSizeMB: 512, ConfigHash: "vector-hash",
+	}))
+	vectorSettings, err := VectorStoreSettingsByName(ctx, db, []string{"log-vectors"})
+	require.NoError(t, err)
+	requireLoaderFillsEveryField(t, "vector store settings", vectorSettings, nil)
 
 	router := &configstore.ModelRouter{ID: "support", Name: "Support", Description: "support traffic", ComplexityAnalyzerConfig: configstore.ComplexityAnalyzerConfig{
 		TierBoundaries: configstore.ComplexityTierBoundaries{SimpleMedium: 0.1, MediumComplex: 0.3},
