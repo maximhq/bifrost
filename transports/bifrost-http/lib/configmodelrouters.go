@@ -2,17 +2,41 @@ package lib
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 	"gorm.io/gorm"
 )
+
+// defaultConditionalRoutersOn turns on each conditional router of config.json
+// whose routing does not say enabled, as a routing rule that did not say it
+// was on. section is the model_routers list as written, which is the only
+// place a routing that leaves enabled out can be told from one that says
+// false. A classifier router stays off until its routing turns it on.
+func defaultConditionalRoutersOn(section json.RawMessage, routers []configstore.ModelRouter) {
+	var written []struct {
+		Routing *struct {
+			Enabled *bool `json:"enabled"`
+		} `json:"routing"`
+	}
+	if json.Unmarshal(section, &written) != nil || len(written) != len(routers) {
+		return
+	}
+	for i := range routers {
+		conditional := strings.EqualFold(strings.TrimSpace(routers[i].Mode), configstoreTables.ModelRouterModeConditional)
+		if conditional && routers[i].Routing != nil && written[i].Routing != nil && written[i].Routing.Enabled == nil {
+			routers[i].Routing.Enabled = true
+		}
+	}
+}
 
 // fileModelRouters validates config.json's model_routers entries and returns
 // the valid ones, keeping the first valid declaration of an id and skipping,
@@ -463,6 +487,14 @@ func syncModelRoutersFromFile(ctx context.Context, config *Config, configData *C
 		logger.Warn("config file declares model_routers, but there is no config store to keep them; skipping")
 		return
 	}
+	// A target's fallback may name a custom provider, and one is known only once the live store
+	// has loaded it, which is after this check. The providers this boot loads are made known first,
+	// so a router that falls back to one is not refused as naming no provider.
+	if config.boot != nil {
+		for provider := range config.boot.providers {
+			schemas.RegisterKnownProvider(provider)
+		}
+	}
 	declared := fileModelRouters(configData)
 
 	stored, err := config.ConfigStore.GetModelRouters(ctx)
@@ -488,6 +520,14 @@ func syncModelRoutersFromFile(ctx context.Context, config *Config, configData *C
 		}
 		for _, router := range stored {
 			if keep[router.ID] {
+				continue
+			}
+			if router.Meta != nil && router.ConfigHash == "" {
+				// The upgrade made this router from a routing rule, after the file was written,
+				// and the file has never declared it: it has no config hash. Deleting it would drop
+				// routing the gateway had, so it stays until the file declares it or it is deleted
+				// by hand. Once declared it is the file's, and leaving the file deletes it.
+				logger.Warn("model router %q was made from a routing rule and the config file has never declared it; it is kept. Declare it under model_routers to make the file the source of truth for it, or delete it", router.ID)
 				continue
 			}
 			if err := config.ConfigStore.DeleteModelRouter(ctx, router.ID); err != nil && !errors.Is(err, configstore.ErrNotFound) {
@@ -580,7 +620,10 @@ func syncModelRoutersFromFile(ctx context.Context, config *Config, configData *C
 				err = config.ConfigStore.UpdateModelRouter(ctx, &next)
 			}
 		} else {
-			next.Routing = &configstore.ModelRouterRouting{Scope: "global", Priority: nextGlobal}
+			// An entry with routing of its own is created off and gets that routing next. One
+			// without is on when it is conditional, as the store's default routing is.
+			next.Routing = &configstore.ModelRouterRouting{Scope: "global", Priority: nextGlobal,
+				Enabled: c.router.Routing == nil && next.Mode == configstoreTables.ModelRouterModeConditional}
 			err = config.ConfigStore.CreateModelRouter(ctx, &next)
 			if errors.Is(err, configstore.ErrModelRouterPriorityTaken) {
 				// A row this version cannot read is not in the stored list, so

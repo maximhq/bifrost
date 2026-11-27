@@ -7132,6 +7132,36 @@ func TestRoutingRulesMigrationMergesTargetsHeaviestFirst(t *testing.T) {
 	assert.Equal(t, 2000, *router.Targets[0].TTFTTimeoutMs, "the heavier target's deadline")
 }
 
+// TestRoutingRulesBecomeModelRoutersAtStartUp pins the upgrade itself: a database that holds
+// routing rules and has not run the migration yet gets its routers from the ordinary migration
+// run at start-up, the migration being the last step of the list.
+func TestRoutingRulesBecomeModelRoutersAtStartUp(t *testing.T) {
+	ctx := context.Background()
+	const step = "routing_rules_to_model_routers"
+	assert.Equal(t, []string{step}, configstoreMigrationSteps[len(configstoreMigrationSteps)-1].IDs)
+
+	store, db := setupFullMigrationDB(t)
+	// The state of a gateway on the release before: rules stored, the step not applied.
+	seedRoutingRule(t, db, migrationRule("gpt", `model == "gpt-4o"`, 0, migrationRuleTarget("azure", "gpt-4o", 1)))
+	seedRoutingRule(t, db, migrationRule("simple", `complexity_tier == "SIMPLE"`, 1, migrationRuleTarget("openai", "gpt-4o-mini", 1)))
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", step).Error)
+
+	require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+
+	routers, err := store.GetModelRouters(ctx)
+	require.NoError(t, err)
+	ids := make([]string, 0, len(routers))
+	for _, router := range routers {
+		ids = append(ids, router.ID+" "+router.Mode)
+	}
+	assert.ElementsMatch(t, []string{"gpt conditional", "simple classifier"}, ids)
+
+	require.NoError(t, triggerMigrations(ctx, db, testMigrationLogger))
+	again, err := store.GetModelRouters(ctx)
+	require.NoError(t, err)
+	assert.Len(t, again, 2, "a later start runs nothing")
+}
+
 // TestMigrationRoutingRulesToModelRouters runs the migration on a database: the rules stored there
 // become the routers the mapping gives, the routers already there keep their place after them, the
 // rules are left as they were, and a second run changes nothing.
@@ -7187,6 +7217,9 @@ func TestMigrationRoutingRulesToModelRouters(t *testing.T) {
 		want, err := ModelRoutersFromRoutingRules(stored, saved, before)
 		require.NoError(t, err)
 
+		// The database was opened before it had rules, which applied the step. Take it back to
+		// where a gateway with rules is when it upgrades: the step not applied yet.
+		require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "routing_rules_to_model_routers").Error)
 		require.NoError(t, migrationRoutingRulesToModelRouters(ctx, db, testMigrationLogger))
 
 		routers, err := store.GetModelRouters(ctx)

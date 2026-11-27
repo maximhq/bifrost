@@ -208,6 +208,46 @@ func TestModelRouterConfigSourceOfTruth(t *testing.T) {
 		require.NoError(t, err, "an invalid entry must not delete the router it names")
 	})
 
+	t.Run("routers made from routing rules are kept", func(t *testing.T) {
+		// The upgrade turned stored routing rules into routers after the file was written, so
+		// the file cannot declare them yet. Pruning them would drop routing the gateway had.
+		store := createTestSQLiteConfigStore(t, t.TempDir())
+		seed(t, store, "support", "Support desk")
+		seed(t, store, "retired", "Retired")
+		for _, id := range []string{"was-a-rule", "was-a-rule-2"} {
+			fromRule := keywords("piece")
+			fromRule.ID, fromRule.Name = id, "Made from "+id
+			fromRule.Meta = &tables.ModelRouterMeta{RoutingRuleIDs: []string{"was-a-rule"}}
+			require.NoError(t, store.CreateModelRouter(ctx, fromRule))
+		}
+
+		bootFromJSON(t, store, `{"source_of_truth":"config.json","model_routers":[`+
+			routerJSON("support", "Support", "", "file-simple", "file-medium", "file-complex")+`]}`)
+
+		for _, id := range []string{"support", "was-a-rule", "was-a-rule-2"} {
+			_, err := store.GetModelRouter(ctx, id)
+			require.NoError(t, err, "router %s must still be there", id)
+		}
+		requireModelRouterAbsent(t, store, "retired")
+
+		// Once the file declares it, the file configures it and its meta stays.
+		bootFromJSON(t, store, `{"source_of_truth":"config.json","model_routers":[`+
+			routerJSON("was-a-rule", "Declared", "", "file-simple", "file-medium", "file-complex")+`]}`)
+		declared, err := store.GetModelRouter(ctx, "was-a-rule")
+		require.NoError(t, err)
+		assert.Equal(t, "Declared", declared.Name)
+		require.NotNil(t, declared.Meta, "the file sync leaves a stored router's meta alone")
+		assert.Equal(t, []string{"was-a-rule"}, declared.Meta.RoutingRuleIDs)
+
+		// A router the file has declared is the file's, as any other: taken out of the file, it is
+		// deleted. One the file never declared is still kept.
+		bootFromJSON(t, store, `{"source_of_truth":"config.json","model_routers":[`+
+			routerJSON("support", "Support", "", "file-simple", "file-medium", "file-complex")+`]}`)
+		requireModelRouterAbsent(t, store, "was-a-rule")
+		_, err = store.GetModelRouter(ctx, "was-a-rule-2")
+		require.NoError(t, err, "a router made from a rule that the file never declared stays")
+	})
+
 	t.Run("a declared router can take the name of a pruned one", func(t *testing.T) {
 		store := createTestSQLiteConfigStore(t, t.TempDir())
 		seed(t, store, "retired", "Support")
@@ -325,6 +365,40 @@ func TestModelRouterConfigConditionalRouters(t *testing.T) {
 	requireModelRouterAbsent(t, store, "tiered")
 }
 
+// TestModelRouterConfigConditionalRouterIsOnUnlessToldOtherwise pins the routing a config.json
+// router gets when its entry does not say whether it is on: a conditional router is on, as a
+// routing rule that did not say otherwise was, with a routing block or without one; a classifier
+// router is off until its routing turns it on.
+func TestModelRouterConfigConditionalRouterIsOnUnlessToldOtherwise(t *testing.T) {
+	initTestLogger()
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	ctx := context.Background()
+	conditional := func(id, routing string) string {
+		entry := `{"id":"` + id + `","name":"` + id + `","mode":"conditional","targets":[{"provider":"openai","model":"gpt-4o-mini","weight":1}]`
+		if routing != "" {
+			entry += `,"routing":` + routing
+		}
+		return entry + `}`
+	}
+	bootFromJSON(t, store, `{"model_routers":[`+
+		conditional("no-routing", "")+","+
+		conditional("silent", `{"scope":"global","priority":10,"cel_expression":"model == \"gpt-4o\""}`)+","+
+		conditional("says-on", `{"enabled":true,"scope":"global","priority":11}`)+","+
+		conditional("says-off", `{"enabled":false,"scope":"global","priority":12}`)+","+
+		routerJSON("tiered", "Tiered", "", "s", "m", "c")+","+
+		routerJSON("tiered-silent", "Tiered silent", `"routing":{"scope":"global","priority":13}`, "s", "m", "c")+","+
+		routerJSON("tiered-on", "Tiered on", `"routing":{"enabled":true,"scope":"global","priority":14}`, "s", "m", "c")+
+		`]}`)
+
+	want := map[string]bool{"no-routing": true, "silent": true, "says-on": true, "says-off": false, "tiered": false, "tiered-silent": false, "tiered-on": true}
+	for id, on := range want {
+		router, err := store.GetModelRouter(ctx, id)
+		require.NoError(t, err, id)
+		require.NotNil(t, router.Routing, id)
+		assert.Equal(t, on, router.Routing.Enabled, id)
+	}
+}
+
 // syncLogger records the warnings and errors a config sync logs.
 type syncLogger struct {
 	testLogger
@@ -422,9 +496,10 @@ func TestModelRouterConfigSchema(t *testing.T) {
 		// An id may carry any character, as a routing rule's may.
 		routerJSON("support desk/eu", "Support EU", `"mode":"classifier","targets":[{"tier":"SIMPLE","weight":1,"ttft_timeout_ms":1500}],`+
 			`"routing":{"scope":"global","priority":3,"chain":true,"empty_target":"next_router"}`, "s", "m", "c") + "," +
-		// A conditional router needs no classifier settings, and its targets name no tier.
+		// A conditional router needs no classifier settings, its targets name no tier, and each
+		// target carries its own fallbacks.
 		`{"id":"fast-lane","name":"Fast lane","mode":"conditional",` +
-		`"targets":[{"provider":"openai","model":"gpt-4o-mini","weight":0.5},{"weight":0.5,"fallbacks":["anthropic/claude-sonnet"]}],` +
+		`"targets":[{"provider":"openai","model":"gpt-4o-mini","weight":0.5,"fallbacks":["anthropic/claude-sonnet",{"provider":"openai","model":"gpt-4o","provider_key_name":"OpenAI"}]},{"weight":0.5}],` +
 		`"routing":{"enabled":true,"scope":"global","priority":4,"chain":true}}` +
 		`]}`
 	require.NoError(t, ValidateConfigSchema([]byte(valid), schema))
@@ -438,6 +513,8 @@ func TestModelRouterConfigSchema(t *testing.T) {
 		"classifier router without phrases":       `{"model_routers":[{"id":"support","name":"Support"}]}`,
 		"classifier target without a tier":        `{"model_routers":[` + routerJSON("support", "Support", `"targets":[{"model":"m","weight":1}]`, "s", "m", "c") + `]}`,
 		"conditional target with a tier":          `{"model_routers":[{"id":"fast-lane","name":"Fast lane","mode":"conditional","targets":[{"tier":"SIMPLE","model":"m","weight":1}]}]}`,
+		"conditional router with own fallbacks":   `{"model_routers":[{"id":"fast-lane","name":"Fast lane","mode":"conditional","targets":[{"model":"m","weight":1}],"fallbacks":["openai/gpt-4o"]}]}`,
+		"classifier router with own fallbacks":    `{"model_routers":[` + routerJSON("support", "Support", `"fallbacks":["openai/gpt-4o"]`, "s", "m", "c") + `]}`,
 		"first-token deadline of zero":            `{"model_routers":[` + routerJSON("support", "Support", `"targets":[{"tier":"SIMPLE","model":"m","weight":1,"ttft_timeout_ms":0}]`, "s", "m", "c") + `]}`,
 		"first-token deadline too long":           `{"model_routers":[` + routerJSON("support", "Support", `"targets":[{"tier":"SIMPLE","model":"m","weight":1,"ttft_timeout_ms":300001}]`, "s", "m", "c") + `]}`,
 		"missing name":                            `{"model_routers":[{"id":"support","keywords":{"simple_keywords":["s"],"medium_keywords":["m"],"complex_keywords":["c"]}}]}`,
@@ -1179,15 +1256,72 @@ func tierByTextDecision(tiers map[string]string) routing.DecisionRequestExecutor
 	}
 }
 
-// TestModelRouterConfigFileToLiveRouting follows one config.json from the file
-// to a routed request: the file declares a routing rule and two model routers,
-// LoadConfig syncs both into the store, and a routing plugin started from that
-// store serves them. It pins the order an operator relies on: the routing rule
-// rewrites the model first, the router whose condition names the rewritten
-// model takes the request, and its target for the classified tier is the
-// final model. A router tried ahead of it whose condition names the model the
-// client asked for does not take a request the rule rewrote, although it is
-// live for the requests the rule leaves alone.
+// TestModelRouterConfigFallbackToACustomProvider pins that a config.json router can fall back to a
+// custom provider the same file declares, in each form a fallback takes, on a conditional router's
+// target and on a classifier router's target. The file's routers are
+// checked before the live store loads the providers, which is when a custom provider becomes
+// known, so the check has to know this boot's providers already. Without that the router is
+// refused on a cold start and the gateway comes up without it.
+func TestModelRouterConfigFallbackToACustomProvider(t *testing.T) {
+	initTestLogger()
+	const custom = "router-fallback-custom"
+	t.Cleanup(func() { schemas.UnregisterKnownProvider(custom) })
+	require.False(t, schemas.IsKnownProvider(custom), "the provider must be unknown until the gateway loads the file")
+
+	dir := createTempDir(t)
+	file := `{
+  "config_store": {"enabled": true, "type": "sqlite", "config": {"path": "` + filepath.Join(dir, "config.db") + `"}},
+  "providers": {
+    "openai": {"keys": [{"name": "OpenAI", "value": "sk-test", "models": ["*"], "weight": 1}]},
+    "` + custom + `": {"keys": [{"name": "Custom key", "value": "sk-custom", "models": ["*"], "weight": 1}],
+      "custom_provider_config": {"base_provider_type": "openai", "is_key_less": false}}
+  },
+  "model_routers": [{
+    "id": "falls-back", "name": "Falls back", "mode": "conditional",
+    "targets": [{"provider": "openai", "model": "gpt-4o", "weight": 1, "fallbacks": [
+      "` + custom + `/gpt-4o-mini",
+      "` + custom + `/",
+      {"provider": "` + custom + `", "model": "gpt-4o"},
+      {"provider": "` + custom + `", "provider_key_name": "Custom key"}
+    ]}],
+    "routing": {"enabled": true, "scope": "global", "priority": 0, "cel_expression": "model == \"gpt-4o\""}
+  }, {
+    "id": "tiered", "name": "Tiered", "classifier": "decision",
+    "keywords": {"simple_keywords": ["s"], "medium_keywords": ["m"], "complex_keywords": ["c"]},
+    "targets": [{"tier": "SIMPLE", "provider": "openai", "model": "gpt-4o-mini", "weight": 1, "fallbacks": ["` + custom + `/gpt-4o-mini"]}]
+  }]
+}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(file), 0o600))
+
+	ctx := context.Background()
+	config, err := LoadConfig(ctx, dir)
+	require.NoError(t, err)
+	defer config.Close(ctx)
+
+	router, err := config.ConfigStore.GetModelRouter(ctx, "falls-back")
+	require.NoError(t, err, "the router is stored on a cold start")
+	require.Len(t, router.Targets, 1)
+	fallbacks := router.Targets[0].ParsedFallbacks
+	require.Equal(t, []string{custom + "/gpt-4o-mini", custom + "/", custom + "/gpt-4o", custom + "/"}, tables.RoutingFallbackStrings(fallbacks))
+	for i, fallback := range fallbacks {
+		require.Equal(t, schemas.ModelProvider(custom), fallback.Resolved().Provider, "fallback %d names the custom provider", i)
+	}
+	require.NotEmpty(t, fallbacks[3].KeyID, "the key the fallback names is stored as its id")
+
+	tiered, err := config.ConfigStore.GetModelRouter(ctx, "tiered")
+	require.NoError(t, err, "the classifier router is stored on a cold start")
+	require.Len(t, tiered.Targets, 1)
+	require.Equal(t, []string{custom + "/gpt-4o-mini"}, tables.RoutingFallbackStrings(tiered.Targets[0].ParsedFallbacks))
+}
+
+// TestModelRouterConfigFileToLiveRouting takes routers from a config.json to
+// the routing plugin that serves them. It pins the order an operator relies
+// on: a chained conditional router rewrites the model first, the router whose
+// condition names the rewritten model takes the request, and its target for
+// the classified tier is the final model; a tier it has no target for leaves the
+// chained router's choice, recorded under the chained router. A router whose condition names the
+// model the client asked for does not take a request the first router
+// rewrote, although it is live for the requests that router leaves alone.
 func TestModelRouterConfigFileToLiveRouting(t *testing.T) {
 	initTestLogger()
 	const (
@@ -1195,20 +1329,19 @@ func TestModelRouterConfigFileToLiveRouting(t *testing.T) {
 		mediumText  = "refactor this module to remove the global state"
 		simpleText  = "what does this regex match"
 	)
-	governance := `{"routing_rules":[{
-		"id":"support-alias","name":"Support alias","enabled":true,"scope":"global","priority":0,
-		"cel_expression":"model == \"assistant\"",
-		"targets":[{"provider":"openai","model":"support-assistant","weight":1}]}]}`
 	routers := `[` +
+		`{"id":"support-alias","name":"Support alias","mode":"conditional",` +
+		`"targets":[{"provider":"openai","model":"support-assistant","weight":1}],` +
+		`"routing":{"enabled":true,"scope":"global","cel_expression":"model == \"assistant\"","priority":0,"chain":true}},` +
 		routerJSON("client-model", "Client model", `"classifier":"decision",`+
 			targetsJSON(tierTargetJSON("COMPLEX", "openai", "legacy-large", 1))+","+
-			globalRoutingJSON(true, `model == "assistant" || model == "legacy-assistant"`, 0), "s", "m", "c") + "," +
+			globalRoutingJSON(true, `model == "assistant" || model == "legacy-assistant"`, 1), "s", "m", "c") + "," +
 		routerJSON("support", "Support", `"classifier":"decision",`+
 			targetsJSON(tierTargetJSON("SIMPLE", "openai", "gpt-4o-mini", 1), tierTargetJSON("COMPLEX", "anthropic", "claude-opus", 1))+","+
-			globalRoutingJSON(true, `model == "support-assistant"`, 1), "s", "m", "c") +
+			globalRoutingJSON(true, `model == "support-assistant"`, 2), "s", "m", "c") +
 		`]`
-	require.NoError(t, ValidateConfigSchema([]byte(`{"governance":`+governance+`,"model_routers":`+routers+`}`), loadLocalSchema(t)),
-		"the two sections are ones the schema accepts")
+	require.NoError(t, ValidateConfigSchema([]byte(`{"model_routers":`+routers+`}`), loadLocalSchema(t)),
+		"the section is one the schema accepts")
 
 	tempDir := createTempDir(t)
 	// createConfigFile writes the provider's keys nested in its entry, which marshalling a
@@ -1217,8 +1350,6 @@ func TestModelRouterConfigFileToLiveRouting(t *testing.T) {
 		"openai": makeProviderConfigWithNetwork("openai-key-1", "sk-test-123", "https://api.openai.com"),
 	}, tempDir))
 	file, err := os.ReadFile(filepath.Join(tempDir, "config.json"))
-	require.NoError(t, err)
-	file, err = sjson.SetRawBytes(file, "governance", []byte(governance))
 	require.NoError(t, err)
 	file, err = sjson.SetRawBytes(file, "model_routers", []byte(routers))
 	require.NoError(t, err)
@@ -1234,13 +1365,13 @@ func TestModelRouterConfigFileToLiveRouting(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	plugin.SetDecisionRequestExecutor(tierByTextDecision(map[string]string{complexText: "COMPLEX", mediumText: "MEDIUM", simpleText: "SIMPLE"}))
 
-	type routed struct {
+	type routedTo struct {
 		provider schemas.ModelProvider
 		model    string
 		routerID any
 		engines  []string
 	}
-	route := func(model, text string) routed {
+	route := func(model, text string) routedTo {
 		t.Helper()
 		reqCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 		req := &schemas.BifrostRequest{
@@ -1252,31 +1383,32 @@ func TestModelRouterConfigFileToLiveRouting(t *testing.T) {
 			},
 		}
 		require.NoError(t, plugin.PreRequestHook(reqCtx, req))
-		got := routed{routerID: reqCtx.Value(schemas.BifrostContextKeyModelRouterID)}
+		got := routedTo{routerID: reqCtx.Value(schemas.BifrostContextKeyModelRouterID)}
 		got.provider, got.model, _ = req.GetRequestFields()
 		got.engines, _ = reqCtx.Value(schemas.BifrostContextKeyRoutingEnginesUsed).([]string)
 		return got
 	}
-	ruleThenRouter := []string{schemas.RoutingEngineRoutingRule, schemas.RoutingEngineModelRouter}
+	routed := func(provider schemas.ModelProvider, model string, routerID any) routedTo {
+		return routedTo{provider: provider, model: model, routerID: routerID, engines: []string{schemas.RoutingEngineModelRouter}}
+	}
 
 	got := route("assistant", complexText)
-	assert.Equal(t, routed{provider: "anthropic", model: "claude-opus", routerID: "support", engines: ruleThenRouter}, got,
-		"the rule rewrites the model, the router that names the rewritten model takes it, and its COMPLEX target is final")
+	assert.Equal(t, routed("anthropic", "claude-opus", "support"), got,
+		"the chained router rewrites the model, the router that names the rewritten model takes it, and its COMPLEX target is final")
 
 	got = route("assistant", simpleText)
-	assert.Equal(t, routed{provider: "openai", model: "gpt-4o-mini", routerID: "support", engines: ruleThenRouter}, got,
-		"the same router sends a SIMPLE request to its SIMPLE target")
+	assert.Equal(t, routed("openai", "gpt-4o-mini", "support"), got, "the same router sends a SIMPLE request to its SIMPLE target")
 
 	got = route("assistant", mediumText)
-	assert.Equal(t, routed{provider: "openai", model: "support-assistant", routerID: "support", engines: ruleThenRouter}, got,
-		"a tier the router has no target for keeps the model the routing rule chose")
+	assert.Equal(t, routed("openai", "support-assistant", "support-alias"), got,
+		"a tier the router has no target for keeps the model the chained router chose, and the request is recorded under that router")
 
 	got = route("legacy-assistant", complexText)
-	assert.Equal(t, routed{provider: "openai", model: "legacy-large", routerID: "client-model", engines: []string{schemas.RoutingEngineModelRouter}}, got,
-		"the router that names the client's model is live for a request the rule leaves alone")
+	assert.Equal(t, routed("openai", "legacy-large", "client-model"), got,
+		"the router that names the client's model is live for a request the chained router leaves alone")
 
 	got = route("gpt-4o", complexText)
-	assert.Equal(t, routed{provider: "openai", model: "gpt-4o"}, got, "a request no rule and no router names is left as it was")
+	assert.Equal(t, routedTo{provider: "openai", model: "gpt-4o"}, got, "a request no router names is left as it was")
 }
 
 // TestModelRouterConfigIdempotentBoot pins that booting twice from the same
