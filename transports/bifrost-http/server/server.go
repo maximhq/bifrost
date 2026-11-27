@@ -1357,6 +1357,23 @@ func (s *BifrostHTTPServer) VirtualKeyID(ctx context.Context, value string) (str
 	return vk.ID, true
 }
 
+// ReloadRateLimit re-reads one rate limit into the live store, with retries. A rate limit is held
+// under one holder there and drops out when that holder stops naming it, though others may still
+// name it; reading it again by id puts it back under one of them.
+func (s *BifrostHTTPServer) ReloadRateLimit(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	return s.refreshRow(ctx, livestore.KindRateLimit, id, opts...)
+}
+
+// LoadRateLimit returns the governance store's live copy of one rate limit, or nil when the
+// governance plugin is not loaded or does not hold it.
+func (s *BifrostHTTPServer) LoadRateLimit(ctx context.Context, id string) *tables.TableRateLimit {
+	governancePlugin, err := lib.FindPluginAs[governance.BaseGovernancePlugin](s.Config, s.getGovernancePluginName())
+	if err != nil {
+		return nil
+	}
+	return governancePlugin.GetGovernanceStore().LoadRateLimit(ctx, id)
+}
+
 // getRoutingPlugin safely retrieves the routing plugin, or an error.
 //
 // The lookup must name *RoutingPlugin: Init registers a pointer, and FindPluginAs

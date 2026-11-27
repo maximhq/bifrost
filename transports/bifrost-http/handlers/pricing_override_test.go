@@ -30,6 +30,12 @@ func (pricingOverrideTestGovernanceManager) GetGovernanceData(ctx context.Contex
 func (pricingOverrideTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
 	return false
 }
+func (pricingOverrideTestGovernanceManager) LoadRateLimit(context.Context, string) *configstoreTables.TableRateLimit {
+	return nil
+}
+func (pricingOverrideTestGovernanceManager) ReloadRateLimit(context.Context, string, ...livestore.RefreshOption) error {
+	return nil
+}
 func (pricingOverrideTestGovernanceManager) ResetBudgetUsageInMemory(context.Context, BudgetUsageResetOwner, []string) error {
 	return nil
 }

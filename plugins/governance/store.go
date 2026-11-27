@@ -1169,10 +1169,29 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 		}
 	}
 
+	// A holder's request limits are rows of their own; each takes its live copy, which carries the
+	// usage counted since the row was written, and a row memory does not hold keeps its stored values.
+	liveRequestLimits := func(rows []configstoreTables.TableRateLimit) []configstoreTables.TableRateLimit {
+		if len(rows) == 0 {
+			return rows
+		}
+		out := make([]configstoreTables.TableRateLimit, len(rows))
+		for i, row := range rows {
+			out[i] = row
+			if live, exists := src.rateLimits.Load(row.ID); exists && live != nil {
+				if rl, ok := live.(*configstoreTables.TableRateLimit); ok {
+					out[i] = *rl
+				}
+			}
+		}
+		return out
+	}
+
 	refreshTeamAssociations := func(team *configstoreTables.TableTeam) {
 		if team == nil {
 			return
 		}
+		team.RequestLimits = liveRequestLimits(team.RequestLimits)
 		// Allocate a fresh slice: shallow-copying `team` (via `clone := *team` at the caller)
 		// reuses the backing array, so in-place writes would change the source row. Mirrors the
 		// VK pattern above. Budgets missing from the live budgets are dropped rather than kept
@@ -1241,6 +1260,7 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 			refreshedBudgets = append(refreshedBudgets, b)
 		}
 		clone.Budgets = refreshedBudgets
+		clone.RequestLimits = liveRequestLimits(clone.RequestLimits)
 		if clone.RateLimitID != nil {
 			if liveRL, exists := src.rateLimits.Load(*clone.RateLimitID); exists && liveRL != nil {
 				if rl, ok := liveRL.(*configstoreTables.TableRateLimit); ok {
@@ -1342,6 +1362,7 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 			}
 			clone.Budgets = liveBudgets
 		}
+		clone.RequestLimits = liveRequestLimits(clone.RequestLimits)
 		if clone.RateLimitID != nil {
 			if liveRL, exists := src.rateLimits.Load(*clone.RateLimitID); exists && liveRL != nil {
 				if rl, ok := liveRL.(*configstoreTables.TableRateLimit); ok {
