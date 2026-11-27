@@ -1145,6 +1145,11 @@
               "description": "Allow callers to bypass the registered key pool by supplying x-bf-direct-key: true with an Authorization header carrying the provider key. Maps to client.allow_direct_keys.",
               "default": false
             },
+            "sendBackCost": {
+              "type": "boolean",
+              "description": "Return Bifrost's computed cost of each request that cost something: in extra_fields.cost on native /v1 responses, errors and final stream chunks, and in the x-bifrost-cost response header (USD) on non-streaming responses and non-streaming errors. Streams carry it only in extra_fields, on the final chunk or an error chunk, so streams with extra_fields_placement set to headers, and streams on the SDK routes other than the OpenAI-compatible ones, get no cost. A request can override it with x-bf-send-back-cost: true|false. Maps to client.send_back_cost.",
+              "default": false
+            },
             "vkRotationCooldown": {
               "type": ["string", "integer"],
               "minimum": 0,
