@@ -5960,7 +5960,7 @@
   "$defs": {
     "object_storage_tag_logs": {
       "allOf": [{ "$ref": "#/$defs/object_storage_tag" }],
-      "properties": { "field": { "enum": ["provider", "model", "status", "object_type", "virtual_key_id", "virtual_key_name", "selected_key_id", "selected_key_name", "routing_rule_id", "routing_rule_name", "alias", "app", "stream", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] } }
+      "properties": { "field": { "enum": ["provider", "model", "status", "object_type", "virtual_key_id", "virtual_key_name", "selected_key_id", "selected_key_name", "routing_rule_id", "routing_rule_name", "model_router_id", "model_router_name", "alias", "app", "stream", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] } }
     },
     "object_storage_tag_mcp_logs": {
       "allOf": [{ "$ref": "#/$defs/object_storage_tag" }],

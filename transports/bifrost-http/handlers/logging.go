@@ -171,7 +171,7 @@ var filterDataMatViewBackedDims = map[string]struct{}{
 	filterDimAliases:        {},
 	filterDimSelectedKeys:   {},
 	filterDimVirtualKeys:    {},
-	filterDimRoutingRules:   {},
+	filterDimModelRouters:   {},
 	filterDimRoutingEngines: {},
 	filterDimStopReasons:    {},
 	filterDimToolCallNames:  {},
@@ -275,7 +275,7 @@ const (
 	filterDimAliases        = "aliases"
 	filterDimSelectedKeys   = "selected_keys"
 	filterDimVirtualKeys    = "virtual_keys"
-	filterDimRoutingRules   = "routing_rules"
+	filterDimModelRouters   = "model_routers"
 	filterDimRoutingEngines = "routing_engines"
 	filterDimStopReasons    = "stop_reasons"
 	filterDimToolCallNames  = "tool_call_names"
@@ -306,7 +306,7 @@ const (
 
 var allFilterDimensions = []string{
 	filterDimModels, filterDimAliases, filterDimSelectedKeys, filterDimVirtualKeys,
-	filterDimRoutingRules, filterDimRoutingEngines, filterDimStopReasons, filterDimToolCallNames, filterDimApps,
+	filterDimModelRouters, filterDimRoutingEngines, filterDimStopReasons, filterDimToolCallNames, filterDimApps,
 	filterDimUserAgents, filterDimTeams, filterDimCustomers, filterDimUsers,
 	filterDimBusinessUnits, filterDimProjects, filterDimTopics, filterDimMetadataKeys,
 }
@@ -452,12 +452,11 @@ func parseParentRequestIDFilter(ctx *fasthttp.RequestCtx) string {
 	return ""
 }
 
-// RedactedKeysResolver looks up the keys, virtual keys and routing rules a log names, with their
-// secrets redacted, so a log view can show what a request used.
+// RedactedKeysResolver looks up the keys and virtual keys a log names, with their secrets
+// redacted, so a log view can show what a request used.
 type RedactedKeysResolver interface {
 	GetAllRedactedKeys(ctx context.Context, ids []string) []schemas.Key
 	GetAllRedactedVirtualKeys(ctx context.Context, ids []string) []tables.TableVirtualKey
-	GetAllRedactedRoutingRules(ctx context.Context, ids []string) []tables.TableRoutingRule
 }
 
 // LogRedactionMappingResolver optionally exposes decoded redaction mappings on log-detail responses.
@@ -802,16 +801,12 @@ func (h *LoggingHandler) getLogSessionByID(ctx *fasthttp.RequestCtx) {
 
 	selectedKeyIDs := make(map[string]struct{})
 	virtualKeyIDs := make(map[string]struct{})
-	routingRuleIDs := make(map[string]struct{})
 	for _, log := range result.Logs {
 		if log.SelectedKeyID != "" {
 			selectedKeyIDs[log.SelectedKeyID] = struct{}{}
 		}
 		if log.VirtualKeyID != nil && *log.VirtualKeyID != "" {
 			virtualKeyIDs[*log.VirtualKeyID] = struct{}{}
-		}
-		if log.RoutingRuleID != nil && *log.RoutingRuleID != "" {
-			routingRuleIDs[*log.RoutingRuleID] = struct{}{}
 		}
 	}
 
@@ -836,10 +831,6 @@ func (h *LoggingHandler) getLogSessionByID(ctx *fasthttp.RequestCtx) {
 	if len(virtualKeyIDs) > 0 {
 		redactedVirtualKeys = h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, toSlice(virtualKeyIDs))
 	}
-	var redactedRoutingRules []tables.TableRoutingRule
-	if len(routingRuleIDs) > 0 {
-		redactedRoutingRules = h.redactedKeysResolver.GetAllRedactedRoutingRules(ctx, toSlice(routingRuleIDs))
-	}
 
 	for i, log := range result.Logs {
 		if log.SelectedKeyID != "" && log.SelectedKeyName != "" {
@@ -848,9 +839,7 @@ func (h *LoggingHandler) getLogSessionByID(ctx *fasthttp.RequestCtx) {
 		if log.VirtualKeyID != nil && log.VirtualKeyName != nil && *log.VirtualKeyID != "" && *log.VirtualKeyName != "" {
 			result.Logs[i].VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
 		}
-		if log.RoutingRuleID != nil && log.RoutingRuleName != nil && *log.RoutingRuleID != "" && *log.RoutingRuleName != "" {
-			result.Logs[i].RoutingRule = findRedactedRoutingRule(redactedRoutingRules, *log.RoutingRuleID, *log.RoutingRuleName)
-		}
+		readRuleRowAsRouter(h.liveStore(), &result.Logs[i])
 	}
 
 	SendJSON(ctx, result)
@@ -904,9 +893,6 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 	}
 	if virtualKeyIDs := string(ctx.QueryArgs().Peek("virtual_key_ids")); virtualKeyIDs != "" {
 		filters.VirtualKeyIDs = parseCommaSeparated(virtualKeyIDs)
-	}
-	if routingRuleIDs := string(ctx.QueryArgs().Peek("routing_rule_ids")); routingRuleIDs != "" {
-		filters.RoutingRuleIDs = parseCommaSeparated(routingRuleIDs)
 	}
 	if teamIDs := string(ctx.QueryArgs().Peek("team_ids")); teamIDs != "" {
 		filters.TeamIDs = parseCommaSeparated(teamIDs)
@@ -1022,6 +1008,7 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	parseMetadataFilters(ctx, filters)
+	h.withRouterRules(filters)
 
 	// Extract pagination parameters
 	pagination.Limit = 50 // Default limit
@@ -1074,16 +1061,12 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 
 	selectedKeyIDs := make(map[string]struct{})
 	virtualKeyIDs := make(map[string]struct{})
-	routingRuleIDs := make(map[string]struct{})
 	for _, log := range result.Logs {
 		if log.SelectedKeyID != "" {
 			selectedKeyIDs[log.SelectedKeyID] = struct{}{}
 		}
 		if log.VirtualKeyID != nil && *log.VirtualKeyID != "" {
 			virtualKeyIDs[*log.VirtualKeyID] = struct{}{}
-		}
-		if log.RoutingRuleID != nil && *log.RoutingRuleID != "" {
-			routingRuleIDs[*log.RoutingRuleID] = struct{}{}
 		}
 	}
 
@@ -1108,12 +1091,8 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 	if len(virtualKeyIDs) > 0 {
 		redactedVirtualKeys = h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, toSlice(virtualKeyIDs))
 	}
-	var redactedRoutingRules []tables.TableRoutingRule
-	if len(routingRuleIDs) > 0 {
-		redactedRoutingRules = h.redactedKeysResolver.GetAllRedactedRoutingRules(ctx, toSlice(routingRuleIDs))
-	}
 
-	// Add selected key, virtual key, and routing rule to the result
+	// Add selected key and virtual key to the result
 	for i, log := range result.Logs {
 		if log.SelectedKeyID != "" && log.SelectedKeyName != "" {
 			result.Logs[i].SelectedKey = findRedactedKey(redactedKeys, &log)
@@ -1121,9 +1100,7 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 		if log.VirtualKeyID != nil && log.VirtualKeyName != nil && *log.VirtualKeyID != "" && *log.VirtualKeyName != "" {
 			result.Logs[i].VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
 		}
-		if log.RoutingRuleID != nil && log.RoutingRuleName != nil && *log.RoutingRuleID != "" && *log.RoutingRuleName != "" {
-			result.Logs[i].RoutingRule = findRedactedRoutingRule(redactedRoutingRules, *log.RoutingRuleID, *log.RoutingRuleName)
-		}
+		readRuleRowAsRouter(h.liveStore(), &result.Logs[i])
 	}
 
 	SendJSON(ctx, result)
@@ -1243,7 +1220,7 @@ func parseLogSearchBound(v string) error {
 var logSearchParams = map[string]bool{
 	"query": true, "limit": true,
 	"providers": true, "models": true, "aliases": true, "status": true, "objects": true,
-	"selected_key_ids": true, "virtual_key_ids": true, "routing_rule_ids": true, "team_ids": true,
+	"selected_key_ids": true, "virtual_key_ids": true, "model_router_ids": true, "team_ids": true,
 	"customer_ids": true, "user_ids": true, "business_unit_ids": true, "project_ids": true,
 	"topic_ids": true, "routing_engine_used": true, "stop_reasons": true, "user_agents": true,
 	"apps": true, "session_id": true, "start_time": true, "end_time": true, "period": true,
@@ -1259,7 +1236,7 @@ var logSearchParams = map[string]bool{
 var logSearchListParams = map[string]func(string) []string{
 	"providers": parseCommaSeparated, "models": parseCommaSeparated, "aliases": parseCommaSeparated,
 	"status": parseCommaSeparated, "objects": parseCommaSeparated, "selected_key_ids": parseCommaSeparated,
-	"virtual_key_ids": parseCommaSeparated, "routing_rule_ids": parseCommaSeparated, "team_ids": parseCommaSeparated,
+	"virtual_key_ids": parseCommaSeparated, "model_router_ids": parseCommaSeparated, "team_ids": parseCommaSeparated,
 	"customer_ids": parseCommaSeparated, "user_ids": parseCommaSeparated, "business_unit_ids": parseCommaSeparated,
 	"project_ids": parseCommaSeparated, "routing_engine_used": parseCommaSeparated, "stop_reasons": parseCommaSeparated,
 	"cache_hit_types": parseCommaSeparated, "user_agents": parseStringArrayParam, "apps": parseStringArrayParam,
@@ -1387,7 +1364,7 @@ func (h *LoggingHandler) getLogByID(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Assemble virtual key, selected key, and routing rule objects (gorm:"-" fields not
+	// Assemble virtual key and selected key objects (gorm:"-" fields not
 	// populated by GetLog) so the detail view receives the same structure as the list endpoint.
 	if log.SelectedKeyID != "" && log.SelectedKeyName != "" {
 		redactedKeys := h.redactedKeysResolver.GetAllRedactedKeys(ctx, []string{log.SelectedKeyID})
@@ -1397,10 +1374,7 @@ func (h *LoggingHandler) getLogByID(ctx *fasthttp.RequestCtx) {
 		redactedVirtualKeys := h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, []string{*log.VirtualKeyID})
 		log.VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
 	}
-	if log.RoutingRuleID != nil && log.RoutingRuleName != nil && *log.RoutingRuleID != "" && *log.RoutingRuleName != "" {
-		redactedRoutingRules := h.redactedKeysResolver.GetAllRedactedRoutingRules(ctx, []string{*log.RoutingRuleID})
-		log.RoutingRule = findRedactedRoutingRule(redactedRoutingRules, *log.RoutingRuleID, *log.RoutingRuleName)
-	}
+	readRuleRowAsRouter(h.liveStore(), log)
 
 	SendJSON(ctx, log)
 }
@@ -1434,9 +1408,6 @@ func (h *LoggingHandler) getLogsStats(ctx *fasthttp.RequestCtx) {
 	}
 	if virtualKeyIDs := string(ctx.QueryArgs().Peek("virtual_key_ids")); virtualKeyIDs != "" {
 		filters.VirtualKeyIDs = parseCommaSeparated(virtualKeyIDs)
-	}
-	if routingRuleIDs := string(ctx.QueryArgs().Peek("routing_rule_ids")); routingRuleIDs != "" {
-		filters.RoutingRuleIDs = parseCommaSeparated(routingRuleIDs)
 	}
 	if teamIDs := string(ctx.QueryArgs().Peek("team_ids")); teamIDs != "" {
 		filters.TeamIDs = parseCommaSeparated(teamIDs)
@@ -1542,6 +1513,7 @@ func (h *LoggingHandler) getLogsStats(ctx *fasthttp.RequestCtx) {
 		filters.RequestID = requestID
 	}
 	parseMetadataFilters(ctx, filters)
+	h.withRouterRules(filters)
 
 	stats, err := h.logManager.GetStats(ctx, filters)
 	if err != nil {
@@ -1624,7 +1596,7 @@ func previousPeriodFilters(filters *logstore.SearchFilters) *logstore.SearchFilt
 
 // getLogsHistogram handles GET /api/logs/histogram - Get time-bucketed request counts
 func (h *LoggingHandler) getLogsHistogram(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -1684,6 +1656,71 @@ func parseAgentCorrelationIDFilter(ctx *fasthttp.RequestCtx, filters *logstore.S
 	filters.AgentCorrelationID = strings.TrimSpace(string(ctx.QueryArgs().Peek("agent_correlation_id")))
 }
 
+// withRouterRules resolves a router filter for the log store and returns filters; see
+// WithRouterRules.
+func (h *LoggingHandler) withRouterRules(filters *logstore.SearchFilters) *logstore.SearchFilters {
+	return WithRouterRules(h.liveStore(), filters)
+}
+
+// WithRouterRules resolves a router filter for the log store and returns filters, for any handler
+// that filters logs by router. Logs written before model routers replaced routing rules (or by a
+// node still on that release) name a routing rule and no router, and belong to the router
+// routerOfLogged finds for the rule. So a router asked for also asks for the rules whose rows belong
+// to it. A routing rule id a caller sends (an old routing_rule_ids link or body) is read as a
+// router id, since routerOfLogged finds a router by either. An id no router takes (a router since
+// deleted, or a rule no router was made from) is matched as a rule too. A router's own id is always
+// among the rules, since a router made from a rule keeps its id; the log list reads the router
+// column alone when none of the rules' rows falls in its window. A filter of blank ids only is
+// kept as sent, so it matches no row rather than resolving to no filter. Resolving filters it
+// already resolved gives the same filters.
+func WithRouterRules(live *livestore.Store, filters *logstore.SearchFilters) *logstore.SearchFilters {
+	if filters == nil || (len(filters.ModelRouterIDs) == 0 && len(filters.RoutingRuleIDs) == 0) || live == nil {
+		return filters
+	}
+	routers := live.Collections.ModelRouters
+	// Collected with repeats and made unique once at the end, so a long id list costs one pass,
+	// not one scan of the list per id.
+	asked := append(slices.Clone(filters.ModelRouterIDs), filters.RoutingRuleIDs...)
+	if !slices.ContainsFunc(asked, func(id string) bool { return strings.TrimSpace(id) != "" }) {
+		return filters
+	}
+	var rules []string
+	for _, id := range slices.Clone(asked) {
+		if r, ok := routerOfLogged(routers, id); ok {
+			asked = append(asked, r.Router.ID)
+			rules = append(rules, routingRulesLoggedAs(routers, r)...)
+		} else {
+			rules = append(rules, id)
+		}
+	}
+	filters.ModelRouterIDs, filters.RoutingRuleIDs = uniqueTrimmed(asked), uniqueTrimmed(rules)
+	return filters
+}
+
+// routerOfLogged returns the model router a log's router-or-rule id (logstore.ModelRouterOrRuleID)
+// belongs to: the router with that id, else the router made from the routing rule with that id, the
+// lowest id when the rule was split. ok is false when neither exists.
+func routerOfLogged(routers *livestore.Collection[registry.ModelRouter], id string) (*registry.ModelRouter, bool) {
+	if r, ok := routers.Get(id); ok {
+		return r, true
+	}
+	return routers.GetBy(registry.ModelRouterByRoutingRule, id)
+}
+
+// routingRulesLoggedAs returns the routing rules whose logged rows belong to r by routerOfLogged:
+// each rule in its meta that no other router takes first, and its own id, since a rule's rows go
+// with the router that has the rule's id whether or not that router was made from it.
+func routingRulesLoggedAs(routers *livestore.Collection[registry.ModelRouter], r *registry.ModelRouter) []string {
+	candidates := append(slices.Clone(registry.ModelRouterRoutingRules(r)), r.Router.ID)
+	var rules []string
+	for _, rule := range candidates {
+		if owner, ok := routerOfLogged(routers, rule); ok && owner.Router.ID == r.Router.ID {
+			rules = append(rules, rule)
+		}
+	}
+	return uniqueTrimmed(rules)
+}
+
 // parseComplexityFilters extracts the structured complexity and model routing
 // filters shared by log search, aggregate, and histogram endpoints.
 func parseComplexityFilters(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters) {
@@ -1695,6 +1732,10 @@ func parseComplexityFilters(ctx *fasthttp.RequestCtx, filters *logstore.SearchFi
 	}
 	if modelRouterIDs := string(ctx.QueryArgs().Peek("model_router_ids")); modelRouterIDs != "" {
 		filters.ModelRouterIDs = parseCommaSeparated(modelRouterIDs)
+	}
+	// Deprecated: links from before model routers replaced routing rules (see withRouterRules).
+	if routingRuleIDs := string(ctx.QueryArgs().Peek("routing_rule_ids")); routingRuleIDs != "" {
+		filters.RoutingRuleIDs = parseCommaSeparated(routingRuleIDs)
 	}
 }
 
@@ -1741,6 +1782,12 @@ func parseTopicIDsFilter(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilte
 	return true
 }
 
+// histogramFilters parses the common filter parameters (parseHistogramFilters) and resolves the
+// router filter in them (withRouterRules).
+func (h *LoggingHandler) histogramFilters(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
+	return h.withRouterRules(parseHistogramFilters(ctx))
+}
+
 // parseHistogramFilters extracts common filter parameters from query args. It
 // returns nil after writing a 400 when a parameter is unusable.
 func parseHistogramFilters(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
@@ -1769,9 +1816,6 @@ func parseHistogramFilters(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
 	}
 	if virtualKeyIDs := string(ctx.QueryArgs().Peek("virtual_key_ids")); virtualKeyIDs != "" {
 		filters.VirtualKeyIDs = parseCommaSeparated(virtualKeyIDs)
-	}
-	if routingRuleIDs := string(ctx.QueryArgs().Peek("routing_rule_ids")); routingRuleIDs != "" {
-		filters.RoutingRuleIDs = parseCommaSeparated(routingRuleIDs)
 	}
 	if teamIDs := string(ctx.QueryArgs().Peek("team_ids")); teamIDs != "" {
 		filters.TeamIDs = parseCommaSeparated(teamIDs)
@@ -1883,7 +1927,7 @@ func parseHistogramFilters(ctx *fasthttp.RequestCtx) *logstore.SearchFilters {
 
 // getLogsTokenHistogram handles GET /api/logs/histogram/tokens - Get time-bucketed token usage
 func (h *LoggingHandler) getLogsTokenHistogram(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -1901,7 +1945,7 @@ func (h *LoggingHandler) getLogsTokenHistogram(ctx *fasthttp.RequestCtx) {
 
 // getLogsCostHistogram handles GET /api/logs/histogram/cost - Get time-bucketed cost data with model breakdown
 func (h *LoggingHandler) getLogsCostHistogram(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -1927,7 +1971,7 @@ func (h *LoggingHandler) getLogsCostHistogram(ctx *fasthttp.RequestCtx) {
 
 // getLogsModelHistogram handles GET /api/logs/histogram/models - Get time-bucketed model usage with success/error breakdown
 func (h *LoggingHandler) getLogsModelHistogram(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil || !ParseModelGroupBy(ctx, filters) {
 		return
 	}
@@ -1945,7 +1989,7 @@ func (h *LoggingHandler) getLogsModelHistogram(ctx *fasthttp.RequestCtx) {
 
 // getLogsLatencyHistogram handles GET /api/logs/histogram/latency - Get time-bucketed latency percentiles
 func (h *LoggingHandler) getLogsLatencyHistogram(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -1963,7 +2007,7 @@ func (h *LoggingHandler) getLogsLatencyHistogram(ctx *fasthttp.RequestCtx) {
 
 // getLogsProviderCostHistogram handles GET /api/logs/histogram/cost/by-provider - Get time-bucketed cost data with provider breakdown
 func (h *LoggingHandler) getLogsProviderCostHistogram(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -1981,7 +2025,7 @@ func (h *LoggingHandler) getLogsProviderCostHistogram(ctx *fasthttp.RequestCtx) 
 
 // getLogsProviderTokenHistogram handles GET /api/logs/histogram/tokens/by-provider - Get time-bucketed token usage with provider breakdown
 func (h *LoggingHandler) getLogsProviderTokenHistogram(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -1999,7 +2043,7 @@ func (h *LoggingHandler) getLogsProviderTokenHistogram(ctx *fasthttp.RequestCtx)
 
 // getLogsProviderLatencyHistogram handles GET /api/logs/histogram/latency/by-provider - Get time-bucketed latency percentiles with provider breakdown
 func (h *LoggingHandler) getLogsProviderLatencyHistogram(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -2017,7 +2061,7 @@ func (h *LoggingHandler) getLogsProviderLatencyHistogram(ctx *fasthttp.RequestCt
 
 // getLogsThroughputHistogram handles GET /api/logs/histogram/throughput - Get time-bucketed token-generation throughput (tokens/sec)
 func (h *LoggingHandler) getLogsThroughputHistogram(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -2035,7 +2079,7 @@ func (h *LoggingHandler) getLogsThroughputHistogram(ctx *fasthttp.RequestCtx) {
 
 // getLogsProviderThroughputHistogram handles GET /api/logs/histogram/throughput/by-provider - Get time-bucketed tokens/sec with provider breakdown
 func (h *LoggingHandler) getLogsProviderThroughputHistogram(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -2073,7 +2117,7 @@ func (h *LoggingHandler) getLogsDimensionCostHistogram(ctx *fasthttp.RequestCtx)
 	if !ok {
 		return
 	}
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -2095,7 +2139,7 @@ func (h *LoggingHandler) getLogsDimensionTokenHistogram(ctx *fasthttp.RequestCtx
 	if !ok {
 		return
 	}
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -2117,7 +2161,7 @@ func (h *LoggingHandler) getLogsDimensionLatencyHistogram(ctx *fasthttp.RequestC
 	if !ok {
 		return
 	}
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -2205,7 +2249,7 @@ func ParseModelGroupBy(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters
 
 // getModelRankings handles GET /api/logs/rankings - Get models ranked by usage with trends
 func (h *LoggingHandler) getModelRankings(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -2235,7 +2279,7 @@ func (h *LoggingHandler) getDimensionRankings(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -2243,7 +2287,16 @@ func (h *LoggingHandler) getDimensionRankings(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	result, err := h.logManager.GetDimensionRankings(ctx, filters, dim)
+	rank := func(f *logstore.SearchFilters) (*logstore.DimensionRankingResult, error) {
+		return h.logManager.GetDimensionRankings(ctx, f, dim)
+	}
+	var result *logstore.DimensionRankingResult
+	var err error
+	if dim == logstore.RankingDimensionModelRouter {
+		result, err = rankModelRouters(h.liveStore(), filters, rank)
+	} else {
+		result, err = rank(filters)
+	}
 	if err != nil {
 		logger.Error("failed to get dimension rankings: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Dimension rankings calculation failed: %v", err))
@@ -2316,14 +2369,6 @@ func (h *LoggingHandler) rankingNameResolver(dim logstore.RankingDimension) Rank
 			}
 			return names, nil
 		}
-	case logstore.RankingDimensionRoutingRule:
-		return func(ctx context.Context, ids []string) (map[string]string, error) {
-			names := make(map[string]string, len(ids))
-			for _, rule := range rk.GetAllRedactedRoutingRules(ctx, ids) {
-				names[rule.ID] = rule.Name
-			}
-			return names, nil
-		}
 	case logstore.RankingDimensionSelectedKey:
 		return func(ctx context.Context, ids []string) (map[string]string, error) {
 			names := make(map[string]string, len(ids))
@@ -2366,6 +2411,183 @@ func (h *LoggingHandler) rankingNameResolver(dim logstore.RankingDimension) Rank
 		}
 	}
 	return nil
+}
+
+// liveStore returns the live store the handler reads configuration from, nil without one.
+func (h *LoggingHandler) liveStore() *livestore.Store {
+	return h.config.LiveStore
+}
+
+// currentModelRouterNames lists each model router the logs name once, under its
+// current name, with a routing rule's rows (from before model routers replaced
+// them) listed under the router they belong to (routerOfLogged). One no router
+// takes keeps the name it was last logged under, marked as deleted, so its logs
+// can still be filtered. Without a live store the logged names stay as they are.
+func currentModelRouterNames(live *livestore.Store, logged []logging.KeyPair) []logging.KeyPair {
+	if live == nil {
+		return logged
+	}
+	routers := live.Collections.ModelRouters
+	listed := make(map[string]struct{}, len(logged))
+	current := make([]logging.KeyPair, 0, len(logged))
+	for _, pair := range logged {
+		if r, ok := routerOfLogged(routers, pair.ID); ok {
+			pair = logging.KeyPair{ID: r.Router.ID, Name: r.Router.Name}
+		} else {
+			pair.Name += " (deleted)"
+		}
+		if _, seen := listed[pair.ID]; seen {
+			continue
+		}
+		listed[pair.ID] = struct{}{}
+		current = append(current, pair)
+	}
+	return current
+}
+
+// readRuleRowAsRouter shows a log written before model routers replaced routing
+// rules, which stores its rule and no router, under the router its rule's rows
+// belong to (routerOfLogged), so the row links to that router. Like every other
+// name a log row shows, the router's is the one logged with the request: the
+// rule's. A rule no router takes, or a read without a live store, shows the
+// rule's id. A row a router took is left as logged. It sets the router fields
+// for the response only: the rule fields stay as read, and nothing writes the
+// row back.
+func readRuleRowAsRouter(live *livestore.Store, log *logstore.Log) {
+	if log == nil || (log.ModelRouterID != nil && *log.ModelRouterID != "") || log.RoutingRuleID == nil || *log.RoutingRuleID == "" {
+		return
+	}
+	id, name := *log.RoutingRuleID, ""
+	if log.RoutingRuleName != nil {
+		name = *log.RoutingRuleName
+	}
+	if live != nil {
+		if r, ok := routerOfLogged(live.Collections.ModelRouters, id); ok {
+			id = r.Router.ID
+		}
+	}
+	log.ModelRouterID, log.ModelRouterName = &id, &name
+}
+
+// rankModelRouters ranks model routers through rank, which reads the log store. Each ranked
+// routing rule (a row from before model routers replaced them) is added to the router its rows
+// belong to (routerOfLogged) before the limit applies, so a router ranks by the sum of its rows;
+// the rows come under the router's current name, and one no router takes keeps its logged name.
+// A merged row's trend compares its summed totals with the sum of its rows' previous totals
+// (previousTotals); a row nothing was added to keeps the store's trend. Without a live store the
+// store's ranking is returned as it is.
+func rankModelRouters(live *livestore.Store, filters *logstore.SearchFilters, rank func(*logstore.SearchFilters) (*logstore.DimensionRankingResult, error)) (*logstore.DimensionRankingResult, error) {
+	if live == nil {
+		return rank(filters)
+	}
+	all := *filters
+	unlimited := 0
+	all.RankingLimit = &unlimited
+	result, err := rank(&all)
+	if err != nil || result == nil {
+		return result, err
+	}
+	routers := live.Collections.ModelRouters
+	merged := make([]logstore.DimensionRankingWithTrend, 0, len(result.Rankings))
+	previous := make([]rankingTotals, 0, len(result.Rankings))
+	added := make([]bool, 0, len(result.Rankings))
+	at := make(map[string]int, len(result.Rankings))
+	for _, row := range result.Rankings {
+		if r, ok := routerOfLogged(routers, row.ID); ok {
+			row.ID, row.Name = r.Router.ID, r.Router.Name
+		}
+		if i, ok := at[row.ID]; ok {
+			merged[i].TotalRequests += row.TotalRequests
+			merged[i].TotalTokens += row.TotalTokens
+			merged[i].TotalCost += row.TotalCost
+			previous[i] = previous[i].plus(previousTotals(row))
+			added[i] = true
+			continue
+		}
+		at[row.ID] = len(merged)
+		merged = append(merged, row)
+		previous = append(previous, previousTotals(row))
+		added = append(added, false)
+	}
+	for i := range merged {
+		if added[i] {
+			merged[i].Trend = previous[i].trendTo(merged[i].DimensionRankingEntry)
+		}
+	}
+	sort.SliceStable(merged, func(i, j int) bool { return merged[i].TotalRequests > merged[j].TotalRequests })
+	if limit := filters.EffectiveRankingLimit(logstore.DefaultRankingLimit); limit > 0 && len(merged) > limit {
+		merged = merged[:limit]
+	}
+	result.Rankings = merged
+	return result, nil
+}
+
+// rankingTotals is a ranking row's requests, tokens and cost over one period.
+type rankingTotals struct {
+	requests, tokens int64
+	cost             float64
+}
+
+// plus adds o to t.
+func (t rankingTotals) plus(o rankingTotals) rankingTotals {
+	return rankingTotals{requests: t.requests + o.requests, tokens: t.tokens + o.tokens, cost: t.cost + o.cost}
+}
+
+// trendTo is the trend from t to current by the store's rules: none when t has no requests, and a
+// nil token or cost trend when t's total is zero and current's is not.
+func (t rankingTotals) trendTo(current logstore.DimensionRankingEntry) logstore.DimensionRankingTrend {
+	if t.requests <= 0 {
+		return logstore.DimensionRankingTrend{}
+	}
+	return logstore.DimensionRankingTrend{
+		HasPreviousPeriod: true,
+		RequestsTrend:     percentChange(float64(t.requests), float64(current.TotalRequests)),
+		TokensTrend:       percentChangeOrNil(float64(t.tokens), float64(current.TotalTokens)),
+		CostTrend:         percentChangeOrNil(t.cost, current.TotalCost),
+	}
+}
+
+// previousTotals is row's totals over the period before the ranking window, read back from its
+// trend: the store sets a trend only for a row with requests then, as a percent change. A token or
+// cost total with a nil trend was zero then, and one that fell to zero has no ratio to read back,
+// so both count as zero.
+func previousTotals(row logstore.DimensionRankingWithTrend) rankingTotals {
+	if !row.Trend.HasPreviousPeriod {
+		return rankingTotals{}
+	}
+	return rankingTotals{
+		requests: int64(math.Round(beforeChange(float64(row.TotalRequests), &row.Trend.RequestsTrend))),
+		tokens:   int64(math.Round(beforeChange(float64(row.TotalTokens), row.Trend.TokensTrend))),
+		cost:     beforeChange(row.TotalCost, row.Trend.CostTrend),
+	}
+}
+
+// beforeChange is the value a change of percent led from to current, or zero when there is none
+// to read back: a nil percent, or a fall of 100% or more.
+func beforeChange(current float64, percent *float64) float64 {
+	if percent == nil || *percent <= -100 {
+		return 0
+	}
+	return current / (1 + *percent/100)
+}
+
+// percentChange is the percent change from old to current, and zero when old is zero, as the log
+// store computes ranking trends.
+func percentChange(old, current float64) float64 {
+	if old == 0 {
+		return 0
+	}
+	return (current - old) / old * 100
+}
+
+// percentChangeOrNil is percentChange, but nil when old is zero and current is not, as the log
+// store reports a token or cost trend with no base.
+func percentChangeOrNil(old, current float64) *float64 {
+	if old == 0 && current != 0 {
+		return nil
+	}
+	change := percentChange(old, current)
+	return &change
 }
 
 // rankingNameLookupBatchSize bounds how many ids one ranking name lookup
@@ -2445,7 +2667,7 @@ const dashboardMCPTopToolsLimit = 10
 // concurrently; if any fails the whole request fails, so consumers always get a
 // complete payload or a clear error, never partial data.
 func (h *LoggingHandler) getDashboard(ctx *fasthttp.RequestCtx) {
-	filters := parseHistogramFilters(ctx)
+	filters := h.histogramFilters(ctx)
 	if filters == nil {
 		return
 	}
@@ -2668,7 +2890,7 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 		aliases        []string
 		selectedKeys   []logging.KeyPair
 		virtualKeys    []logging.KeyPair
-		routingRules   []logging.KeyPair
+		modelRouters   []logging.KeyPair
 		routingEngines []string
 		stopReasons    []string
 		toolCallNames  []string
@@ -2737,14 +2959,14 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 			return nil
 		})
 	}
-	if _, ok := want[filterDimRoutingRules]; ok {
+	if _, ok := want[filterDimModelRouters]; ok {
 		g.Go(func() error {
-			result, err := h.logManager.GetAvailableRoutingRules(gCtx, defaultFilterDataLimit, query)
+			result, err := h.logManager.GetAvailableModelRouters(gCtx, defaultFilterDataLimit, query)
 			if err != nil {
 				return err
 			}
 			mu.Lock()
-			routingRules = result
+			modelRouters = result
 			mu.Unlock()
 			return nil
 		})
@@ -2930,15 +3152,8 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 			redactedVirtualKeys[virtualKey.ID] = virtualKey
 		}
 	}
-	redactedRoutingRules := make(map[string]tables.TableRoutingRule)
-	if _, ok := want[filterDimRoutingRules]; ok && len(routingRules) > 0 {
-		routingRuleIDs := make([]string, len(routingRules))
-		for i, rule := range routingRules {
-			routingRuleIDs[i] = rule.ID
-		}
-		for _, routingRule := range h.redactedKeysResolver.GetAllRedactedRoutingRules(ctx, routingRuleIDs) {
-			redactedRoutingRules[routingRule.ID] = routingRule
-		}
+	if _, ok := want[filterDimModelRouters]; ok && len(modelRouters) > 0 {
+		modelRouters = currentModelRouterNames(h.liveStore(), modelRouters)
 	}
 
 	// Check if all selected key ids are present in the redacted selected keys (will not be present in case a key is deleted, but we still need to show its filter)
@@ -2966,17 +3181,6 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Check if all routing rule ids are present in the redacted routing rules (will not be present in case a routing rule is deleted, but we still need to show its filter)
-	for _, routingRule := range routingRules {
-		if _, ok := redactedRoutingRules[routingRule.ID]; !ok {
-			// Create a new routing rule struct directly since we know it doesn't exist
-			redactedRoutingRules[routingRule.ID] = tables.TableRoutingRule{
-				ID:   routingRule.ID,
-				Name: routingRule.Name + " (deleted)",
-			}
-		}
-	}
-
 	// Convert maps to arrays for frontend consumption
 	selectedKeysArray := make([]schemas.Key, 0, len(redactedSelectedKeys))
 	for _, key := range redactedSelectedKeys {
@@ -2986,11 +3190,6 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 	virtualKeysArray := make([]tables.TableVirtualKey, 0, len(redactedVirtualKeys))
 	for _, key := range redactedVirtualKeys {
 		virtualKeysArray = append(virtualKeysArray, key)
-	}
-
-	routingRulesArray := make([]tables.TableRoutingRule, 0, len(redactedRoutingRules))
-	for _, rule := range redactedRoutingRules {
-		routingRulesArray = append(routingRulesArray, rule)
 	}
 
 	payload := make(map[string]interface{}, len(dims))
@@ -3006,8 +3205,8 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 	if _, ok := want[filterDimVirtualKeys]; ok {
 		payload[filterDimVirtualKeys] = virtualKeysArray
 	}
-	if _, ok := want[filterDimRoutingRules]; ok {
-		payload[filterDimRoutingRules] = routingRulesArray
+	if _, ok := want[filterDimModelRouters]; ok {
+		payload[filterDimModelRouters] = modelRouters
 	}
 	if _, ok := want[filterDimRoutingEngines]; ok {
 		payload[filterDimRoutingEngines] = routingEngines
@@ -3114,6 +3313,9 @@ func (h *LoggingHandler) recalculateLogCosts(ctx *fasthttp.RequestCtx) {
 		filters.StartTime = start
 		filters.EndTime = end
 	}
+	// A router filter covers the router's rows from before routers replaced routing rules too, as
+	// on every other log read; the job stores the resolved ids and runs on them.
+	h.withRouterRules(&filters)
 	// MissingCostOnly is driven by the request payload:
 	//   true  -> only logs that currently have no cost are recalculated
 	//   false -> every log matching the filters/time window is recalculated
@@ -3343,37 +3545,6 @@ func findRedactedVirtualKey(redactedVirtualKeys []tables.TableVirtualKey, id str
 		}
 	}
 	return &tables.TableVirtualKey{
-		ID: id,
-		Name: func() string {
-			if name != "" {
-				return name + " (deleted)"
-			} else {
-				return ""
-			}
-		}(),
-	}
-}
-
-// findRedactedRoutingRule matches a redacted routing rule or returns a deleted-rule placeholder.
-func findRedactedRoutingRule(redactedRoutingRules []tables.TableRoutingRule, id string, name string) *tables.TableRoutingRule {
-	if len(redactedRoutingRules) == 0 {
-		return &tables.TableRoutingRule{
-			ID: id,
-			Name: func() string {
-				if name != "" {
-					return name + " (deleted)"
-				} else {
-					return ""
-				}
-			}(),
-		}
-	}
-	for _, routingRule := range redactedRoutingRules {
-		if routingRule.ID == id {
-			return &routingRule
-		}
-	}
-	return &tables.TableRoutingRule{
 		ID: id,
 		Name: func() string {
 			if name != "" {
