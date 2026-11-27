@@ -202,6 +202,9 @@ var ignoreGoFields = map[string]string{
 	// on governance.budgets with a warning (ignoreBudgetBusinessUnitIDs). Mirrors excludedGoFields in
 	// transports/bifrost-http/lib/config_test.go.
 	"/properties/governance/properties/budgets/items|business_unit_id": "owner FK set from business_units[]; the loader clears it on governance.budgets (ignoreBudgetBusinessUnitIDs)",
+	// Set on every read from the router's meta (the routing rules it was made from) and never stored,
+	// so a config.json entry that sets it changes nothing.
+	"/properties/model_routers/items|migrated_from_routing_rules": "read-only; derived on read from the router's meta, ignored in config.json",
 }
 
 // ignoreGoFieldNames are field names (regardless of parent path) that are
