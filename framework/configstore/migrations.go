@@ -626,6 +626,8 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_framework_config_url_public_only_columns"}, run: migrationAddFrameworkConfigURLPublicOnlyColumns},
 	{IDs: []string{"add_model_router_modes"}, run: migrationAddModelRouterModes},
 	{IDs: []string{"add_model_router_meta_column"}, run: migrationAddModelRouterMetaColumn},
+	{IDs: []string{"add_model_router_fallbacks_column"}, run: migrationAddModelRouterFallbacksColumn},
+	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -14163,6 +14165,42 @@ func migrationAddModelRouterMetaColumn(ctx context.Context, db *gorm.DB, logger 
 	return nil
 }
 
+// rollbackModelRouterFallbacksColumn refuses to undo migrationAddModelRouterFallbacksColumn. The
+// column holds the fallback chain an operator set on each conditional router; dropping it would
+// lose them, and running the migration again would leave every such router without its chain.
+// The column is additive and older binaries ignore it.
+func rollbackModelRouterFallbacksColumn(*gorm.DB) error {
+	return fmt.Errorf("add_model_router_fallbacks_column is non-rollbackable: dropping fallbacks would delete every conditional router's fallback chain; the column is additive and older binaries safely ignore it")
+}
+
+// migrationAddModelRouterFallbacksColumn adds the column a conditional router keeps its fallback
+// chain in, for whichever of its targets is chosen, as a routing rule kept one. NULL is no chain,
+// which is what every router stored before the column has, so none of them routes differently.
+// It is non-rollbackable (rollbackModelRouterFallbacksColumn).
+func migrationAddModelRouterFallbacksColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_model_router_fallbacks_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableModelRouter{}, "Fallbacks"); err != nil {
+				return fmt.Errorf("add fallbacks column to model_routers: %w", err)
+			}
+			return nil
+		},
+		Rollback: rollbackModelRouterFallbacksColumn,
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
 // migrationAddMCPClientMetadataURLColumns adds the hosted Client ID Metadata Document URL setting and
 // the marker for oauth configs whose client_id is Bifrost's own document. Existing configs stay unmarked
 // and are recognised by the document's path under their callback base.
@@ -18483,7 +18521,7 @@ var (
 		"suggestions_max_clustered_requests", "suggestions_min_cluster_requests", "suggestions_provider", "suggestions_model",
 		"suggestions_instructions", "suggestions_schedule_every", "suggestions_schedule_start_at",
 		"suggestions_tier_classifier", "suggestions_tier_provider", "suggestions_tier_model", "suggestions_tier_instructions",
-		"suggestions_tier_prompt", "suggestions_tier_criteria_json", "config_hashes_json", "config_hash", "created_at", "updated_at",
+		"suggestions_tier_prompt", "suggestions_tier_criteria_json", "config_hashes_json", "config_hash", "fallbacks", "created_at", "updated_at",
 	}
 	routingRulesMigrationTargetColumns = []string{"router_id", "tier", "provider", "model", "key_id", "weight", "ttft_timeout_ms", "fallbacks"}
 )
@@ -18529,9 +18567,8 @@ func readRoutingRulesForMigration(tx *gorm.DB) ([]tables.TableRoutingRule, error
 // are left as they are, so an installation that goes back to a release with routing rules finds
 // them. It writes nothing when there are no rules.
 //
-// It is not in configstoreMigrationSteps yet: routing rules still run on every request, and a rule
-// copied while they do would route the request twice. It joins the steps with the change that
-// takes rules off the request path.
+// Routing rules no longer route a request: from the release that runs this, only model routers
+// do, so a rule and the router made from it never both act on one.
 //
 // Its rollback removes the routers it made (deleteModelRoutersMadeFromRoutingRules) and keeps
 // every other router.
