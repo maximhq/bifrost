@@ -31,7 +31,20 @@ func (p *GovernancePlugin) PreRelayHook(ctx *schemas.BifrostContext, req *schema
 		return req, &schemas.RelayPluginShortCircuit{Error: bifrostErr}, nil
 	}
 	access := ctx.Grant().Access()
-	if access != nil && !relayCallAllowed(access, req) {
+	if access == nil {
+		return req, nil, nil
+	}
+	allowed, lookupErr := relayCallAllowed(access, req)
+	if lookupErr != nil {
+		// A failed store read is no refusal: the caller retries instead of being told it lacks access.
+		return req, &schemas.RelayPluginShortCircuit{Error: &schemas.BifrostError{
+			IsBifrostError: true,
+			StatusCode:     bifrost.Ptr(503),
+			Error:          &schemas.ErrorField{Message: fmt.Sprintf("Relay '%s': could not check access for this status check: %v", req.RelayName, lookupErr)},
+			ExtraFields:    schemas.BifrostErrorExtraFields{RequestType: schemas.RelayRequest},
+		}}, nil
+	}
+	if !allowed {
 		ctx.SetValue(governanceRejectedContextKey, true)
 		denied := deniedRelayRoute(access, req)
 		return req, &schemas.RelayPluginShortCircuit{Error: &schemas.BifrostError{
@@ -127,21 +140,29 @@ func (p *GovernancePlugin) ReportRelayUsage(ctx context.Context, report jobaccou
 
 // relayCallAllowed reports whether access allows this relay call: its matched route along with
 // every route a variant of its path would match, or for a status check on a job Bifrost started,
-// the route that started the job.
-func relayCallAllowed(access schemas.Access, req *schemas.BifrostRelayRequest) bool {
+// the route that started the job. That route is looked up only when the matched route does not
+// already allow the call, and a failed lookup is returned.
+func relayCallAllowed(access schemas.Access, req *schemas.BifrostRelayRequest) (bool, error) {
 	allowed := access.IsRelayAllowed(req.RelayName, req.RouteID)
 	for _, routeID := range req.ShadowRouteIDs {
 		allowed = allowed && access.IsRelayAllowed(req.RelayName, routeID)
 	}
 	if allowed {
-		return true
+		return true, nil
 	}
-	for _, routeID := range req.JobRouteIDs {
+	if req.JobRouteIDs == nil {
+		return false, nil
+	}
+	jobRouteIDs, err := req.JobRouteIDs()
+	if err != nil {
+		return false, err
+	}
+	for _, routeID := range jobRouteIDs {
 		if access.IsRelayAllowed(req.RelayName, routeID) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // deniedRelayRoute returns the route a refusal is about: the matched route when it is not granted,

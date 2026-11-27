@@ -18,9 +18,11 @@ type BifrostRelayRequest struct {
 	// slash, ;params, letter case), which an upstream may serve as the same resource. A grant
 	// limited to some routes must cover these too, so a broad route cannot reach a narrower one.
 	ShadowRouteIDs []string
-	// JobRouteIDs, on a caller's status check for a job Bifrost started, are the IDs of the routes
-	// that start that job, so access to the start route covers checking on it.
-	JobRouteIDs []string
+	// JobRouteIDs, set only on a caller's status check for a job Bifrost started, names the routes
+	// that start that job, so access to the start route covers checking on it. It may read the store
+	// on its first call and is memoized; call it only while the request's hooks run. An error is a
+	// failed read, which the caller answers as retryable rather than refusing the call.
+	JobRouteIDs func() ([]string, error)
 	// RouteHeaders holds, by lower-cased name, the value of each header the matched route matches
 	// on: the one that selected the route (the relay's own extra header when it sets one, else the
 	// caller's). A value the relay reads from a secret is already redacted. The logging plugin keeps

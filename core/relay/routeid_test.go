@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -169,12 +170,59 @@ func TestStatusCheckCarriesJobRouteIDs(t *testing.T) {
 	require.Nil(t, bErr)
 	require.Len(t, pipeline.pre, 1)
 	assert.Empty(t, pipeline.pre[0].RouteID, "the status check matches no route")
-	assert.Equal(t, []string{startID}, pipeline.pre[0].JobRouteIDs)
+	require.NotNil(t, pipeline.pre[0].JobRouteIDs)
+	ids, err := pipeline.pre[0].JobRouteIDs()
+	require.NoError(t, err)
+	assert.Equal(t, []string{startID}, ids)
+}
+
+// TestStatusCheckResolvesJobRoutesLazily checks the start route of a status check is read only when
+// asked for and then once, however many callers ask, and that a call that is no status check has none.
+func TestStatusCheckResolvesJobRoutesLazily(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"RUNNING"}`)
+	}))
+	defer upstream.Close()
+	const startID = "cccccccc-0000-4000-8000-0000000000c1"
+	cfg := bearerConfig("jobs", upstream.URL)
+	cfg.Routes = []schemas.RelayRouteConfig{{
+		ID: startID, Method: "POST", Path: "/start",
+		Job: &schemas.RelayJobConfig{IDPath: "id", StatusPath: "status", Succeeded: []string{"DONE"}, Poll: schemas.RelayJobPoll{Method: "GET", Path: "/jobs/{{job.id}}"}},
+	}}
+	m, pipeline := newTestManager(t, cfg)
+	var lookups atomic.Int32
+	m.SetJobStartRouteLookup(func(context.Context, string, string, string) (string, error) {
+		lookups.Add(1)
+		return startID, nil
+	})
+
+	_, bErr := m.Serve(testCtx(t), Request{Endpoint: "jobs", Method: "GET", Path: "/jobs/j-1", Headers: map[string]string{}})
+	require.Nil(t, bErr)
+	resolve := pipeline.pre[len(pipeline.pre)-1].JobRouteIDs
+	require.NotNil(t, resolve)
+	assert.Zero(t, lookups.Load(), "nothing is read until access asks")
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ids, err := resolve()
+			assert.NoError(t, err)
+			assert.Equal(t, []string{startID}, ids)
+		}()
+	}
+	wg.Wait()
+	assert.EqualValues(t, 1, lookups.Load(), "the lookup runs once")
+
+	_, bErr = m.Serve(testCtx(t), Request{Endpoint: "jobs", Method: "POST", Path: "/start", Headers: map[string]string{}, Body: []byte(`{}`)})
+	require.Nil(t, bErr)
+	assert.Nil(t, pipeline.pre[len(pipeline.pre)-1].JobRouteIDs, "a call that is no status check has none")
 }
 
 // TestStatusCheckNamesTheRouteThatStartedTheJob checks a status check is attributed to the start
 // route its job row recorded, not every route sharing the poll template, falls back to all of them
-// only for a row that predates recording it, and answers 503 when the lookup fails.
+// only for a row that predates recording it, and returns a failed lookup rather than naming none.
 func TestStatusCheckNamesTheRouteThatStartedTheJob(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -194,19 +242,19 @@ func TestStatusCheckNamesTheRouteThatStartedTheJob(t *testing.T) {
 	poll := func() []string {
 		_, bErr := m.Serve(testCtx(t), Request{Endpoint: "jobs", Method: "GET", Path: "/jobs/j-1", Headers: map[string]string{}})
 		require.Nil(t, bErr)
-		return pipeline.pre[len(pipeline.pre)-1].JobRouteIDs
+		ids, err := pipeline.pre[len(pipeline.pre)-1].JobRouteIDs()
+		require.NoError(t, err)
+		return ids
 	}
 
 	assert.ElementsMatch(t, []string{startA, startB}, poll(), "without a recorded start route, every route sharing the template")
 	m.SetJobStartRouteLookup(func(context.Context, string, string, string) (string, error) { return startB, nil })
 	assert.Equal(t, []string{startB}, poll(), "the recorded start route alone")
 	m.SetJobStartRouteLookup(func(context.Context, string, string, string) (string, error) { return "", io.ErrUnexpectedEOF })
-	ran := len(pipeline.pre)
 	_, bErr := m.Serve(testCtx(t), Request{Endpoint: "jobs", Method: "GET", Path: "/jobs/j-1", Headers: map[string]string{}})
-	require.NotNil(t, bErr, "a failed lookup is retryable, not judged on the status route alone")
-	require.NotNil(t, bErr.StatusCode)
-	assert.Equal(t, http.StatusServiceUnavailable, *bErr.StatusCode)
-	assert.Len(t, pipeline.pre, ran, "access is never checked without the start route")
+	require.Nil(t, bErr)
+	_, err := pipeline.pre[len(pipeline.pre)-1].JobRouteIDs()
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF, "a failed lookup is returned, so access is never judged without the start route")
 }
 
 // TestShadowRoutesCoverPathVariants checks a path variant an upstream may serve as the same
@@ -245,5 +293,91 @@ func TestShadowRoutesKeepPathCase(t *testing.T) {
 		req := pipeline.pre[len(pipeline.pre)-1]
 		assert.Equal(t, broad, req.RouteID, "%s routes through the broad route", path)
 		assert.Empty(t, req.ShadowRouteIDs, "%s is another resource, not a spelling of a narrower route", path)
+	}
+}
+
+// BenchmarkServeJobRelayCalls measures calls on a relay with an async job: one that is no status
+// check, a status check its matched route already allows, and one whose access needs the start
+// route. lookups/op counts the start-route reads, each a config store read in production.
+func BenchmarkServeJobRelayCalls(b *testing.B) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"RUNNING"}`)
+	}))
+	defer upstream.Close()
+	const startID, searchID = "cccccccc-0000-4000-8000-0000000000e1", "cccccccc-0000-4000-8000-0000000000e2"
+	cfg := bearerConfig("jobs", upstream.URL)
+	cfg.Routes = []schemas.RelayRouteConfig{
+		{ID: startID, Method: "POST", Path: "/start", Job: &schemas.RelayJobConfig{IDPath: "id", StatusPath: "status", Succeeded: []string{"DONE"}, Poll: schemas.RelayJobPoll{Method: "GET", Path: "/jobs/{{job.id}}"}}},
+		{ID: searchID, Method: "POST", Path: "/search"},
+	}
+	for _, bc := range []struct {
+		name      string
+		req       Request
+		needsJobs bool
+	}{
+		{name: "not_a_status_check", req: Request{Endpoint: "jobs", Method: "POST", Path: "/search", Headers: map[string]string{}, Body: []byte(`{}`)}},
+		{name: "status_check", req: Request{Endpoint: "jobs", Method: "GET", Path: "/jobs/j-1", Headers: map[string]string{}}},
+		{name: "status_check_needing_start_route", req: Request{Endpoint: "jobs", Method: "GET", Path: "/jobs/j-1", Headers: map[string]string{}}, needsJobs: true},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			m, pipeline := newTestManager(b, cfg)
+			var lookups atomic.Int64
+			m.SetJobStartRouteLookup(func(context.Context, string, string, string) (string, error) {
+				lookups.Add(1)
+				return startID, nil
+			})
+			if bc.needsJobs {
+				// As governance does when the matched route does not allow the call.
+				pipeline.rewrite = func(req *schemas.BifrostRelayRequest) {
+					if req.JobRouteIDs != nil {
+						_, _ = req.JobRouteIDs()
+					}
+				}
+			}
+			ctx := testCtx(b)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, bErr := m.Serve(ctx, bc.req); bErr != nil {
+					b.Fatal(bErr.Error.Message)
+				}
+				pipeline.mu.Lock()
+				pipeline.pre, pipeline.post = pipeline.pre[:0], pipeline.post[:0]
+				pipeline.mu.Unlock()
+			}
+			b.ReportMetric(float64(lookups.Load())/float64(b.N), "lookups/op")
+		})
+	}
+}
+
+// TestShadowRoutesAllocateNothingForAPlainPath checks an ordinary path, which no variant changes,
+// costs routed requests no allocation.
+func TestShadowRoutesAllocateNothingForAPlainPath(t *testing.T) {
+	cfg := &schemas.RelayConfig{Routes: []schemas.RelayRouteConfig{{ID: "broad", Method: "POST", Path: "/v1/**"}, {ID: "admin", Method: "POST", Path: "/v1/admin"}}}
+	e := &endpoint{cfg: cfg, routes: compileRoutes(cfg)}
+	matched := e.matchRoute("POST", "/v1/search", nil)
+	require.NotNil(t, matched)
+	assert.Zero(t, testing.AllocsPerRun(100, func() { _ = e.shadowRouteIDs("POST", "/v1/search", nil, matched) }))
+	assert.Equal(t, []string{"admin"}, e.shadowRouteIDs("POST", "/v1/admin/", nil, e.matchRoute("POST", "/v1/admin/", nil)), "a changed path still checks its variants")
+
+	// Letter case is not a change: /v1/Admin is its own path, so it has no variants either.
+	upper := e.matchRoute("POST", "/v1/Admin", nil)
+	assert.Zero(t, testing.AllocsPerRun(100, func() { _ = e.shadowRouteIDs("POST", "/v1/Admin", nil, upper) }))
+	assert.Empty(t, e.shadowRouteIDs("POST", "/v1/Admin", nil, upper))
+}
+
+// BenchmarkShadowRouteIDs measures the shadow-route check every routed request runs, for an
+// ordinary path and for one whose variants differ.
+func BenchmarkShadowRouteIDs(b *testing.B) {
+	cfg := &schemas.RelayConfig{Routes: []schemas.RelayRouteConfig{{ID: "broad", Method: "POST", Path: "/v1/**"}, {ID: "admin", Method: "POST", Path: "/v1/admin"}}}
+	e := &endpoint{cfg: cfg, routes: compileRoutes(cfg)}
+	for _, path := range []string{"/v1/search", "/v1/admin/"} {
+		matched := e.matchRoute("POST", path, nil)
+		b.Run(path, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = e.shadowRouteIDs("POST", path, nil, matched)
+			}
+		})
 	}
 }

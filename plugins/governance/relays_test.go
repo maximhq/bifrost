@@ -2,6 +2,7 @@ package governance
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -159,9 +160,13 @@ func TestPreRelayHookRouteGrants(t *testing.T) {
 	const search, extract = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 	p, _ := newPluginWithRelayGrants(t, nil, configstoreTables.TableVirtualKeyRelayGrant{RelayName: "tavily", Routes: schemas.WhiteList{search}})
 	var shadow []string
+	lookups := 0
 	call := func(routeID, routePath string, jobRouteIDs ...string) *schemas.RelayPluginShortCircuit {
 		req := endpointReq("tavily")
-		req.RouteID, req.RoutePath, req.JobRouteIDs, req.ShadowRouteIDs = routeID, routePath, jobRouteIDs, shadow
+		req.RouteID, req.RoutePath, req.ShadowRouteIDs = routeID, routePath, shadow
+		if jobRouteIDs != nil {
+			req.JobRouteIDs = func() ([]string, error) { lookups++; return jobRouteIDs, nil }
+		}
 		_, short, err := p.PreRelayHook(a2aVKCtx(pteTestVKValue), req)
 		require.NoError(t, err)
 		return short
@@ -175,6 +180,16 @@ func TestPreRelayHookRouteGrants(t *testing.T) {
 	assert.NotNil(t, call("", ""), "a call no route matched needs every route")
 	assert.Nil(t, call("", "", search), "a status check on a job started on a granted route is allowed")
 	assert.NotNil(t, call("", "", extract), "a status check on a job started elsewhere is refused")
+	lookups = 0
+	assert.Nil(t, call(search, "/search", extract), "a matched route that is granted needs no job lookup")
+	assert.Zero(t, lookups, "the start route is not looked up when the matched route allows the call")
+
+	failed := endpointReq("tavily")
+	failed.JobRouteIDs = func() ([]string, error) { return nil, errors.New("connection reset") }
+	_, short, err := p.PreRelayHook(a2aVKCtx(pteTestVKValue), failed)
+	require.NoError(t, err)
+	require.NotNil(t, short, "a status check whose start route cannot be read is not let through")
+	assert.Equal(t, 503, *short.Error.StatusCode, "and is retryable rather than a 403")
 
 	shadow = []string{extract}
 	variant := call(search, "/search")
@@ -182,6 +197,15 @@ func TestPreRelayHookRouteGrants(t *testing.T) {
 	assert.Contains(t, variant.Error.Error.Message, "the path also matches a route this caller is not granted", "the reason names the shadow route, not the granted one")
 	shadow = []string{search}
 	assert.Nil(t, call(search, "/search"), "a variant reaching a granted route is allowed")
+
+	all, _ := newPluginForEndpoints(t, "tavily")
+	req := endpointReq("tavily")
+	looked := false
+	req.JobRouteIDs = func() ([]string, error) { looked = true; return nil, nil }
+	_, short, err = all.PreRelayHook(a2aVKCtx(pteTestVKValue), req)
+	require.NoError(t, err)
+	assert.Nil(t, short, "an all-routes grant allows an unmatched status check")
+	assert.False(t, looked, "and never looks up the job's start route")
 }
 
 func TestPostRelayHookChargesOverallLimits(t *testing.T) {

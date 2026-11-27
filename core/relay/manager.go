@@ -587,12 +587,10 @@ func (m *Manager) Serve(ctx *schemas.BifrostContext, in Request) (*Result, *sche
 		Streams:    p.stream == streamOn,
 	}
 	req.ShadowRouteIDs = p.shadowIDs
+	// Looked up only when access needs it: a caller already allowed by the matched route pays nothing.
 	if p.statusJobID != "" {
-		jobRouteIDs, lookupErr := m.statusCheckRouteIDs(ctx, e, p.statusJobID, p.statusMatches)
-		if lookupErr != nil {
-			return nil, statusError(http.StatusServiceUnavailable, lookupErr.Error())
-		}
-		req.JobRouteIDs = jobRouteIDs
+		jobID, matches := p.statusJobID, p.statusMatches
+		req.JobRouteIDs = sync.OnceValues(func() ([]string, error) { return m.statusCheckRouteIDs(ctx, e, jobID, matches) })
 	}
 	if p.route != nil {
 		req.RouteID = p.route.id
