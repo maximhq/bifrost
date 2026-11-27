@@ -239,6 +239,12 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	if routedModel != "" {
 		model = routedModel
 	}
+	// Capture governance/routing values for the session: those the transport middleware copied to
+	// fasthttp UserValue slots, and those the pre-request hooks set on preReqCtx, the selected
+	// model router among them, as the bootstrapped path takes them. We snapshot them now because
+	// preReqCtx is cancelled next and the fasthttp RequestCtx is recycled after the handler
+	// returns, while the WebSocket session outlives both.
+	middlewareContextValues := snapshotRealtimeMiddlewareValuesWithContext(ctx, preReqCtx)
 	preReqCancel()
 
 	provider := h.client.GetProviderByKey(providerKey)
@@ -256,13 +262,6 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 		}
 		return
 	}
-
-	// Capture governance/routing values set by the transport middleware.
-	// TransportInterceptorMiddleware copies BifrostContext user values to individual
-	// fasthttp UserValue slots after HTTPTransportPreHook runs. We snapshot them now
-	// because the fasthttp RequestCtx is recycled after the handler returns — the
-	// WebSocket session outlives it.
-	middlewareContextValues := snapshotRealtimeMiddlewareValues(ctx)
 
 	upgrader := h.websocketUpgrader(realtimeClientProtocol(rtProvider, model, "").RealtimeWebSocketSubprotocol())
 	err = upgrader.Upgrade(ctx, func(conn *ws.Conn) {
@@ -1550,13 +1549,13 @@ const governanceVirtualKeyMetadataContextKey schemas.BifrostContextKey = "bifros
 // realtimeMiddlewareKeys lists the BifrostContext keys that TransportInterceptorMiddleware
 // copies from the governance plugin's context onto individual fasthttp UserValue slots.
 // We snapshot exactly these keys before the WebSocket upgrade so the long-lived session
-// has access to routing rule info, virtual key resolution, routing engine logs, etc.
+// has access to model router info, virtual key resolution, routing engine logs, etc.
 var realtimeMiddlewareKeys = []any{
 	schemas.BifrostContextKeyGovernanceVirtualKeyID,
 	schemas.BifrostContextKeyGovernanceVirtualKeyName,
 	governanceVirtualKeyMetadataContextKey,
-	schemas.BifrostContextKeyGovernanceRoutingRuleID,
-	schemas.BifrostContextKeyGovernanceRoutingRuleName,
+	schemas.BifrostContextKeyModelRouterID,
+	schemas.BifrostContextKeyModelRouterName,
 	schemas.BifrostContextKeyGovernanceCustomerID,
 	schemas.BifrostContextKeyGovernanceCustomerName,
 	schemas.BifrostContextKeyGovernanceTeamID,
