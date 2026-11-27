@@ -227,6 +227,7 @@
 			"user": "Crear usuario",
 			"mcpServer": "Añadir servidor MCP",
 			"modelLimit": "Crear límite de modelo",
+			"mcpLimit": "Crear límite de MCP",
 			"webhook": "Crear webhook",
 			"mcpLibraryServer": "Añadir servidor a la biblioteca MCP",
 			"virtualMcp": "Crear MCP virtual",

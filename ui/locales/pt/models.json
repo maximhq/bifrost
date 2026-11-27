@@ -1454,7 +1454,6 @@
 		"requests": "Pedidos",
 		"currentUsage": "Utilização atual",
 		"atLeastOneRequired": "É necessário pelo menos um orçamento ou limite de taxa",
-		"mcpBudgetNeedsAllModels": "Um orçamento MCP só se aplica a todos os modelos de todos os provedores. Altere o escopo ou remova-o antes de salvar um limite mais específico.",
 		"vkRequiredForScope": "É necessária uma chave virtual para o âmbito Chave virtual",
 		"clearFilters": "Limpar filtros",
 		"noPermission": "Não tem permissão para realizar esta ação",
@@ -2678,5 +2677,15 @@
 		"resetAll": "Redefinir para a ficha técnica",
 		"noPermission": "Você não tem permissão para editar a ficha técnica",
 		"saving": "Salvando..."
+	},
+	"mcpLimits": {
+		"titleDescription": "Configure orçamentos para execuções de ferramentas MCP, globalmente ou por chave virtual. As linhas MCP são debitadas apenas por execuções de ferramentas; as linhas partilhadas também por pedidos a modelos.",
+		"emptyTitle": "Orçamentos de MCP",
+		"emptyDescription": "Limite os gastos das execuções de ferramentas MCP globalmente ou por chave virtual, isoladamente ou partilhados com pedidos a modelos.",
+		"createDescription": "Configure orçamentos MCP e partilhados para a implementação ou uma chave virtual.",
+		"editDescription": "Atualize os orçamentos MCP e partilhados deste âmbito.",
+		"deleteTitle": "Remover limites de MCP",
+		"deleteDescription": "Remover os orçamentos MCP e partilhados de \"{{name}}\"? Os orçamentos de modelos e o limite de taxa definidos na página Modelos mantêm-se.",
+		"atLeastOneBudget": "É necessário pelo menos um orçamento"
 	}
 }
