@@ -849,6 +849,8 @@ Files operations are supported for OpenAI models only.
 
 Files are stored in Azure and can be used with batch operations.
 
+An upload accepts `expires_after[anchor]` (`created_at`) and `expires_after[seconds]` as form fields, and Bifrost passes them to Azure. Azure accepts 1209600 through 2592000 seconds (14 to 30 days). Setting an expiry on batch input files also raises Azure's limit on how many of them a resource can hold.
+
 ## Batch API
 
 Batch jobs run on Azure OpenAI's Batch API (`/openai/v1/batches`) and work with OpenAI models only. Each model you batch needs a deployment of the **Global Batch** or **Data Zone Batch** type in your Azure resource. A standard deployment rejects batch rows.
@@ -856,7 +858,7 @@ Batch jobs run on Azure OpenAI's Batch API (`/openai/v1/batches`) and work with 
 A batch request has no model to route on, so name the provider on every call:
 
 - On Bifrost's own `/v1/batches` routes, add `?provider=azure` to every call. Create also accepts the `x-model-provider: azure` header instead, but list, retrieve, cancel and results read only the query parameter and return `400` without it.
-- With the OpenAI SDK pointed at `/openai`, pass `extra_body={"provider": "azure"}` on create and `extra_query={"provider": "azure"}` on list, retrieve and cancel. A query parameter on create is ignored there. Requests from the `AzureOpenAI` client, or sent under `/azure/openai/`, route to Azure without either.
+- With the OpenAI SDK pointed at `/openai`, pass `extra_query={"provider": "azure"}` on every call, or `extra_body={"provider": "azure"}` on create. On create, a provider in the body wins over the query parameter. Requests from the `AzureOpenAI` client, or sent under `/azure/openai/`, route to Azure without either.
 
 | Operation | Support | Endpoint |
 | --------- | ------- | -------- |
@@ -882,6 +884,7 @@ Name the batch's work in exactly one of three ways. Mixing a file or blob with i
 | `endpoint` | string | Target endpoint, such as `/v1/chat/completions` |
 | `completion_window` | string | Defaults to `24h` |
 | `metadata` | object | Custom metadata. Azure does not accept it on `input_blob` batches |
+| `output_expires_after` | object | `{"anchor": "created_at", "seconds": <n>}`, how long Azure keeps the output file |
 
 The `model` in each row (in a JSONL file or in inline `requests`) is sent to Azure unchanged, so it must be the name of your batch deployment. Bifrost's `deployments` mapping is not applied to batch rows.
 
