@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -2838,5 +2839,31 @@ func TestCodeMode_SendsParamHeadersAtModernProtocol(t *testing.T) {
 	defer mu.Unlock()
 	if len(seenHeaders) != 1 || seenHeaders[0] != "project.list" {
 		t.Fatalf("expected Mcp-Param-Action=project.list on upstream request, got %v", seenHeaders)
+	}
+}
+
+// TestRunSandboxMemoryLimitDuringRecursionReturnsError checks that running out of the
+// memory budget while the call stack grows ends the execution with an error. The
+// interpreter can fault on a half-pushed frame at that point; the sandbox must not let
+// that panic escape to the caller's goroutine.
+func TestRunSandboxMemoryLimitDuringRecursionReturnsError(t *testing.T) {
+	limits := schemas.MCPCodeModeLimits{}.WithDefaults()
+	for _, memory := range []int{1 << 20, 4 << 20} {
+		limits.MaxMemoryBytes = memory
+		for pad := 0; pad < 200_000; pad += 1000 {
+			code := fmt.Sprintf("pad = \"x\" * %d\ndef f(n):\n    return f(n + 1)\nresult = f(0)\n", pad)
+			var result ExecutionResult
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("memory=%d pad=%d: runSandbox panicked: %v", memory, pad, r)
+					}
+				}()
+				result = runSandbox(context.Background(), limits, code, nil, nil)
+			}()
+			if result.Errors == nil || result.Errors.Kind != ExecutionErrorTypeRuntime {
+				t.Fatalf("memory=%d pad=%d: want a runtime error, got %+v", memory, pad, result)
+			}
+		}
 	}
 }
