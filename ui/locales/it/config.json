@@ -38,7 +38,7 @@
 		"bifrostUserAgent": "Invia lo User-Agent di Bifrost ai provider",
 		"bifrostUserAgentHelp": "Se abilitato, le richieste alle API dei provider portano lo User-Agent <code>bifrost/&lt;version&gt;</code>, così un provider sa che il traffico proviene da Bifrost. Se disabilitato, viene inviato il valore predefinito della libreria HTTP. Un provider che imposta il proprio User-Agent lo mantiene. Richiede un riavvio.",
 		"sendBackCost": "Restituisci il costo",
-		"sendBackCostHelp": "Restituisce al chiamante il costo di ogni richiesta calcolato da Bifrost, per le richieste ai modelli e le chiamate a strumenti MCP con prezzo, in <b>extra_fields.cost</b> e nell'intestazione di risposta <b>x-bifrost-cost</b>. Una richiesta può attivarlo o disattivarlo per sé con l'intestazione <b>x-bf-send-back-cost</b>.",
+		"sendBackCostHelp": "Restituisce al chiamante il costo di ogni richiesta calcolato da Bifrost, per le richieste ai modelli e le chiamate a strumenti MCP con prezzo, in <b>extra_fields.cost</b> e nell'intestazione di risposta <b>x-bifrost-cost</b>. Con la posizione dei campi extra impostata su <b>Headers</b>, il corpo non contiene extra_fields, quindi leggi il costo da <b>x-bifrost-cost</b>. Le chiamate a strumenti su <b>/mcp</b> lo riportano invece in <b>_meta[\"bifrost/cost\"]</b>. Una richiesta può attivarlo o disattivarlo per sé con l'intestazione <b>x-bf-send-back-cost</b>.",
 		"asyncJobTtl": "TTL dei risultati dei job asincroni (secondi)",
 		"asyncJobTtlHelp": "Time-to-live predefinito per i risultati dei job asincroni in secondi. I risultati vengono rimossi automaticamente dopo la scadenza.",
 		"bifrostUrl": "URL di Bifrost",
