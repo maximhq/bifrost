@@ -197,6 +197,8 @@ func TestWarpLogsViewLinkCarriesEveryFilter(t *testing.T) {
 		"roots_only":     "a display mode of the page (grouped), not a filter a tool sets",
 		"group_sessions": "a display mode of the page (sessions collapsed), not a filter a tool sets",
 		"ranking_limit":  "a row cap on ranking queries, not a filter",
+		// No tool sets it: they filter by model_router_ids, which the link carries.
+		"routing_rule_ids": "a deprecated Logs parameter no tool sets",
 		// Deliberately absent from the Logs page, so a query narrowed by one
 		// gets no link at all (TestWarpResultsFilteredByErrorFieldsCarryNoLogsLink)
 		// rather than a link that is silently wider.
@@ -568,7 +570,6 @@ func TestWarpLogsLinkPerFilterArgument(t *testing.T) {
 		"min_cost":              {arg: float64(0), want: "0"},
 		"max_cost":              {arg: 0.002, want: "0.002"},
 		"cache_hit_types":       {arg: []any{"direct", "semantic"}, want: "direct,semantic"},
-		"routing_rule_ids":      {arg: []any{"rule-premium"}, want: "rule-premium"},
 		"routing_engine_used":   {arg: []any{"routing-rule", "governance"}, want: "routing-rule,governance"},
 		"selected_key_ids":      {arg: []any{"key-1"}, want: "key-1"},
 		"aliases":               {arg: []any{"fast"}, want: "fast"},
@@ -804,7 +805,6 @@ func TestWarpRankingLinksPerDimension(t *testing.T) {
 		logstore.RankingDimensionProject:             "project_ids",
 		logstore.RankingDimensionApp:                 "apps",
 		logstore.RankingDimensionUserAgent:           "user_agents",
-		logstore.RankingDimensionRoutingRule:         "routing_rule_ids",
 		logstore.RankingDimensionModelRouter:         "model_router_ids",
 		logstore.RankingDimensionRoutingEngine:       "routing_engine_used",
 		logstore.RankingDimensionSelectedKey:         "selected_key_ids",

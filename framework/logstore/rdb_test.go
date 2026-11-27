@@ -17,8 +17,8 @@ import (
 )
 
 // TestModelRoutingColumnsFilter pins that a log records the model router that
-// took it, and that the router filters the log list from the raw table rather
-// than the hourly view, which does not carry it.
+// took it, that a list row names it, and that a router filter keeps the hourly
+// view's aggregates, which carry the router.
 func TestModelRoutingColumnsFilter(t *testing.T) {
 	store, _ := newFanoutTestStore(t)
 	ctx := context.Background()
@@ -61,15 +61,16 @@ func TestModelRoutingColumnsFilter(t *testing.T) {
 	res, err := store.SearchLogs(ctx, byRouter, PaginationOptions{Limit: 1})
 	require.NoError(t, err)
 	require.Len(t, res.Logs, 1)
-	// The router columns are detail-only: the list row leaves them out and
-	// the by-id read returns them.
-	assert.Nil(t, res.Logs[0].ModelRouterName, "/api/logs leaves model_router_name to the detail read")
+	// The logs table shows the router, so a list row carries its id and name,
+	// as the by-id read does.
+	require.NotNil(t, res.Logs[0].ModelRouterName, "/api/logs names the router on a list row")
+	assert.Equal(t, "Support", *res.Logs[0].ModelRouterName)
 	got, err := store.FindByID(ctx, res.Logs[0].ID)
 	require.NoError(t, err)
 	require.NotNil(t, got.ModelRouterName)
 	assert.Equal(t, "Support", *got.ModelRouterName)
 
-	assert.False(t, canUseMatViewFilters(byRouter), "a router filter must not be served from the hourly view")
+	assert.True(t, canUseMatViewFilters(byRouter), "a router filter is served from the hourly view, which carries model_router_id")
 
 	// The Model Routers page ranks requests by router.
 	assert.True(t, ValidRankingDimensions[RankingDimensionModelRouter], "the rankings endpoint accepts model_router")
@@ -92,6 +93,180 @@ func TestModelRoutingColumnsFilter(t *testing.T) {
 		tierCounts[entry.ID] = entry.TotalRequests
 	}
 	assert.Equal(t, map[string]int64{"SIMPLE": 1, "COMPLEX": 1}, tierCounts, "another router's tiers are not counted")
+}
+
+// TestModelRouterReadsLogsFromBeforeRouters pins how a log written before model routers replaced
+// routing rules (or by a node still on that release) reads: a row with no router is filtered,
+// ranked and listed under its routing rule, which the router it became kept as its id or lists in
+// its meta, and reads as stored. Nothing is written to the logs table; a row that has both keeps
+// its router.
+func TestModelRouterReadsLogsFromBeforeRouters(t *testing.T) {
+	store, _ := newFanoutTestStore(t)
+	ctx := context.Background()
+	base := time.Now().UTC().Truncate(time.Second)
+	cost := 1.0
+	row := func(id string, cols map[string]any) {
+		require.NoError(t, store.Create(ctx, &Log{
+			ID: id, Timestamp: base, CreatedAt: base, Object: "chat_completion", Provider: "openai", Model: "m",
+			Status: "success", Cost: &cost, TotalTokens: 10,
+		}))
+		// The routing rule columns are read only, so the release before routers is played by SQL.
+		for column, value := range cols {
+			require.NoError(t, store.db.Exec("UPDATE logs SET "+column+" = ? WHERE id = ?", value, id).Error)
+		}
+	}
+	// Written by the release before routers: the rule only.
+	row("req-1001", map[string]any{"routing_rule_id": "eu-azure", "routing_rule_name": "EU to Azure"})
+	row("req-1002", map[string]any{"routing_rule_id": "tier-medium", "routing_rule_name": "Medium tier"})
+	// A rule and a v2.6 router both acted: the router decided last.
+	row("req-1003", map[string]any{"routing_rule_id": "eu-azure", "routing_rule_name": "EU to Azure", "model_router_id": "support", "model_router_name": "Support desk"})
+	// Written since: the router only.
+	row("req-2001", map[string]any{"model_router_id": "tier-simple", "model_router_name": "Simple tier"})
+	row("req-2002", map[string]any{"model_router_id": "eu-azure", "model_router_name": "EU to Azure"})
+
+	start, end := base.Add(-time.Hour), base.Add(time.Hour)
+	search := func(routers, ruleIDs []string) []string {
+		res, err := store.SearchLogs(ctx, SearchFilters{StartTime: &start, EndTime: &end, ModelRouterIDs: routers, RoutingRuleIDs: ruleIDs}, PaginationOptions{Limit: 10})
+		require.NoError(t, err)
+		ids := make([]string, 0, len(res.Logs))
+		for _, l := range res.Logs {
+			ids = append(ids, l.ID)
+		}
+		return ids
+	}
+	// The caller names each router with the rules in its meta, which hold its own id when it kept one.
+	assert.ElementsMatch(t, []string{"req-1001", "req-2002"}, search([]string{"eu-azure"}, []string{"eu-azure"}), "a rule that kept its id: its old rows and the router's new ones")
+	assert.ElementsMatch(t, []string{"req-1002", "req-2001"}, search([]string{"tier-simple"}, []string{"tier-simple", "tier-medium"}),
+		"a merged router takes the rows of every rule in its meta")
+	assert.ElementsMatch(t, []string{"req-1003"}, search([]string{"support"}, nil), "a router never made from a rule: its rows only")
+	assert.ElementsMatch(t, []string{"req-1002"}, search(nil, []string{"tier-medium"}), "a rule on its own matches the rows that name it")
+
+	// A row reads as stored, on the list and by id: its rule, and no router. Where logs are shown
+	// (the logs API, Warp) such a row is shown under its router.
+	got, err := store.FindByID(ctx, "req-1002")
+	require.NoError(t, err)
+	assert.Nil(t, got.ModelRouterID, "a row from before routers reads with no router")
+	require.NotNil(t, got.RoutingRuleID)
+	assert.Equal(t, "tier-medium", *got.RoutingRuleID)
+	assert.Equal(t, "Medium tier", *got.RoutingRuleName)
+	res, err := store.SearchLogs(ctx, SearchFilters{StartTime: &start, EndTime: &end, RoutingRuleIDs: []string{"tier-medium"}}, PaginationOptions{Limit: 1})
+	require.NoError(t, err)
+	require.Len(t, res.Logs, 1)
+	assert.Nil(t, res.Logs[0].ModelRouterID, "a list row reads the same")
+	assert.Equal(t, "tier-medium", *res.Logs[0].RoutingRuleID)
+
+	type storedRouting struct{ ModelRouterID, RoutingRuleID, RoutingRuleName *string }
+	routingOf := func(id string) storedRouting {
+		var row storedRouting
+		require.NoError(t, store.db.Model(&Log{}).Select("model_router_id", "routing_rule_id", "routing_rule_name").Where("id = ?", id).Scan(&row).Error)
+		return row
+	}
+	require.NoError(t, store.Update(ctx, "req-1002", map[string]any{"status": "success", "routing_rule_id": "changed", "routing_rule_name": "Changed"}))
+	updated := routingOf("req-1002")
+	assert.Nil(t, updated.ModelRouterID, "an update never writes a router")
+	assert.Equal(t, "tier-medium", *updated.RoutingRuleID, "and never changes a row's rule")
+
+	// A store that updates a row by inserting it again (as ClickHouse does) writes it as it was
+	// read, which is as it was stored: no router, and its rule.
+	again := *got
+	again.ID = "req-1002-again"
+	again.Timestamp = base.Add(-24 * time.Hour) // outside the window the ranking below reads
+	require.NoError(t, store.db.Session(&gorm.Session{SkipHooks: true}).Create(&again).Error)
+	written := routingOf("req-1002-again")
+	assert.Nil(t, written.ModelRouterID, "no router is written")
+	require.NotNil(t, written.RoutingRuleID)
+	assert.Equal(t, "tier-medium", *written.RoutingRuleID, "the rule is inserted again")
+	assert.Equal(t, "Medium tier", *written.RoutingRuleName)
+
+	// The router ranking and the filter list read the same way.
+	rankings, err := store.GetDimensionRankings(ctx, SearchFilters{StartTime: &start, EndTime: &end}, RankingDimensionModelRouter)
+	require.NoError(t, err)
+	counts := map[string]int64{}
+	for _, entry := range rankings.Rankings {
+		counts[entry.ID] = entry.TotalRequests
+	}
+	assert.Equal(t, map[string]int64{"eu-azure": 2, "tier-medium": 1, "support": 1, "tier-simple": 1}, counts,
+		"ranked by router, else rule; the handler adds a merged rule's rows to its router")
+	pairs, err := store.GetDistinctKeyPairs(ctx, ModelRouterOrRuleID, ModelRouterOrRuleName, 10, "")
+	require.NoError(t, err)
+	listed := map[string]string{}
+	for _, p := range pairs {
+		listed[p.ID] = p.Name
+	}
+	assert.Equal(t, map[string]string{"eu-azure": "EU to Azure", "tier-medium": "Medium tier", "support": "Support desk", "tier-simple": "Simple tier"}, listed)
+}
+
+// TestModelRouterFilterListReadsItsMatView checks that on Postgres the model router filter list is
+// served by mv_filter_model_routers, like every other filter list, reading each log's router, else
+// its routing rule: it still lists every value once the logs are gone, until the next refresh.
+func TestModelRouterFilterListReadsItsMatView(t *testing.T) {
+	store, db := setupPerfTestDB(t)
+	store.matViewsReady.Store(true)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	insert := func(id, ruleID, ruleName, routerID, routerName string) {
+		nz := func(s string) any {
+			if s == "" {
+				return nil
+			}
+			return s
+		}
+		require.NoError(t, db.Exec(`
+			INSERT INTO logs (id, timestamp, object_type, provider, model, status, routing_rule_id, routing_rule_name, model_router_id, model_router_name, created_at)
+			VALUES (?, ?, 'chat_completion', 'openai', 'gpt-4', 'success', ?, ?, ?, ?, ?)`,
+			id, now, nz(ruleID), nz(ruleName), nz(routerID), nz(routerName), now).Error)
+	}
+	insert("req-1001", "eu-azure", "EU to Azure", "", "")                    // the release before routers: the rule only
+	insert("req-1003", "eu-azure", "EU to Azure", "support", "Support desk") // a rule and a router: the router decided last
+	insert("req-2001", "", "", "tier-simple", "Simple tier")                 // since routers: the router only
+	refreshTestMatViews(t, db)
+	require.NoError(t, db.Exec("DELETE FROM logs").Error)
+
+	pairs, err := store.GetDistinctKeyPairs(ctx, ModelRouterOrRuleID, ModelRouterOrRuleName, 100, "")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"eu-azure": "EU to Azure", "support": "Support desk", "tier-simple": "Simple tier"}, keyPairsByID(pairs))
+}
+
+// TestModelRouterRankingReadsTheHourlyView checks that on Postgres the model router ranking is
+// served by mv_logs_hourly, grouped by each log's router, else its routing rule, with names from
+// mv_filter_model_routers: it still ranks every router once the logs are gone, until the next
+// refresh. A row with a rule and a router counts for its router.
+func TestModelRouterRankingReadsTheHourlyView(t *testing.T) {
+	store, db := setupPerfTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	at := now.Add(-24 * time.Hour)
+	insert := func(id, ruleID, ruleName, routerID, routerName string) {
+		nz := func(s string) any {
+			if s == "" {
+				return nil
+			}
+			return s
+		}
+		require.NoError(t, db.Exec(`
+			INSERT INTO logs (id, timestamp, object_type, provider, model, status, routing_rule_id, routing_rule_name, model_router_id, model_router_name, created_at, total_tokens, cost)
+			VALUES (?, ?, 'chat_completion', 'openai', 'gpt-4', 'success', ?, ?, ?, ?, ?, 10, 0.01)`,
+			id, at, nz(ruleID), nz(ruleName), nz(routerID), nz(routerName), at).Error)
+	}
+	insert("req-1001", "eu-azure", "EU to Azure", "", "")
+	insert("req-1003", "eu-azure", "EU to Azure", "support", "Support desk")
+	insert("req-2001", "", "", "tier-simple", "Simple tier")
+	insert("req-2002", "", "", "tier-simple", "Simple tier")
+	refreshTestMatViews(t, db)
+	store.matViewsReady.Store(true)
+	require.NoError(t, db.Exec("DELETE FROM logs").Error)
+
+	start, end := now.Add(-48*time.Hour), now
+	filters := SearchFilters{StartTime: &start, EndTime: &end}
+	require.True(t, store.canUseMatViewForFreshAggregate(filters))
+	rankings, err := store.GetDimensionRankings(ctx, filters, RankingDimensionModelRouter)
+	require.NoError(t, err)
+	counts, names := map[string]int64{}, map[string]string{}
+	for _, entry := range rankings.Rankings {
+		counts[entry.ID], names[entry.ID] = entry.TotalRequests, entry.Name
+	}
+	assert.Equal(t, map[string]int64{"tier-simple": 2, "eu-azure": 1, "support": 1}, counts)
+	assert.Equal(t, map[string]string{"tier-simple": "Simple tier", "eu-azure": "EU to Azure", "support": "Support desk"}, names)
 }
 
 // seedExpiredLogs inserts total rows where every keepEvery-th is fresh and the

@@ -47,13 +47,14 @@ type WarpHandler struct {
 	live *livestore.Store
 }
 
-// NewWarpLogReader adapts a log manager to what Warp reads through. Exported so
-// the server can rebind it when the logging plugin is reloaded.
-func NewWarpLogReader(manager logging.LogManager) warp.LogReader {
+// NewWarpLogReader adapts a log manager to what Warp reads through, reading model routers from
+// live as the logs API does. Exported so the server can rebind it when the logging plugin is
+// reloaded.
+func NewWarpLogReader(manager logging.LogManager, live *livestore.Store) warp.LogReader {
 	if manager == nil {
 		return nil
 	}
-	return warpLogReader{manager}
+	return warpLogReader{LogManager: manager, live: live}
 }
 
 // WarpResolvers are the governance overlays the server may have, handed to Warp
@@ -154,7 +155,7 @@ func NewWarpHandler(store configstore.ConfigStore, live *livestore.Store, logger
 		opts = append(opts, warp.WithEmbeddingExecutor(client.EmbeddingRequest), warp.WithResponsesExecutor(warp.StreamedResponses(client.ResponsesStreamRequest)))
 	}
 	if loggerPlugin != nil {
-		opts = append(opts, warp.WithLogReader(warpLogReader{loggerPlugin.GetPluginLogManager()}))
+		opts = append(opts, warp.WithLogReader(warpLogReader{LogManager: loggerPlugin.GetPluginLogManager(), live: live}))
 	}
 	if logsStore != nil {
 		opts = append(opts, warp.WithConversationStore(logsStore))

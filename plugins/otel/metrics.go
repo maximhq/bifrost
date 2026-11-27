@@ -727,8 +727,8 @@ type BifrostMetricLabels struct {
 	VirtualKeyName      string
 	SelectedKeyID       string
 	SelectedKeyName     string
-	RoutingRuleID       string
-	RoutingRuleName     string
+	ModelRouterID       string
+	ModelRouterName     string
 	ComplexityTier      string
 	ComplexityMechanism string
 	TeamIDs             string
@@ -755,8 +755,8 @@ func BuildBifrostAttributes(l BifrostMetricLabels) []attribute.KeyValue {
 		attribute.String("virtual_key_name", l.VirtualKeyName),
 		attribute.String("selected_key_id", l.SelectedKeyID),
 		attribute.String("selected_key_name", l.SelectedKeyName),
-		attribute.String("routing_rule_id", l.RoutingRuleID),
-		attribute.String("routing_rule_name", l.RoutingRuleName),
+		attribute.String("model_router_id", l.ModelRouterID),
+		attribute.String("model_router_name", l.ModelRouterName),
 		attribute.String("complexity_tier", l.ComplexityTier),
 		attribute.String("complexity_mechanism", l.ComplexityMechanism),
 		attribute.String("team_id", l.TeamIDs),
