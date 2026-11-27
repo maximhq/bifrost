@@ -317,9 +317,16 @@ func allowsRelay(p schemas.Permit, endpointName, routeID string) bool {
 	if isNilPermit(p) {
 		return false
 	}
-	for _, rp := range p.RelayPermits() {
-		if rp.Relay == endpointName {
-			return rp.AllowsRoute(routeID)
+	// This package's own permit is read in place; RelayPermits hands out a copy.
+	var rps []schemas.RelayPermit
+	if own, ok := p.(*Permit); ok {
+		rps = own.relayPermits
+	} else {
+		rps = p.RelayPermits()
+	}
+	for i := range rps {
+		if rps[i].Relay == endpointName {
+			return rps[i].AllowsRoute(routeID)
 		}
 	}
 	return false

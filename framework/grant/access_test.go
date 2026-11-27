@@ -2738,3 +2738,22 @@ func TestIsRelayAllowedPerRoute(t *testing.T) {
 	assert.False(t, NewAccess(held(every), "", some, Intersect, nil).IsRelayAllowed("tavily", extract))
 	assert.True(t, NewAccess(held(every), "", some, Intersect, nil).IsRelayAllowed("tavily", search))
 }
+
+// BenchmarkAccessIsRelayAllowed measures the relay check every relay call makes, for a key granted a
+// few relays with route lists.
+func BenchmarkAccessIsRelayAllowed(b *testing.B) {
+	const search, extract = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	permit := NewPermit(PermitVirtualKey, "vk-1", "vk", true, false, nil, nil, WithRelayPermits([]schemas.RelayPermit{
+		{Relay: "exa", Routes: schemas.WhiteList{"*"}},
+		{Relay: "firecrawl", Routes: schemas.WhiteList{search, extract}},
+		{Relay: "tavily", Routes: schemas.WhiteList{search, extract}},
+	}))
+	access := NewAccess([]schemas.Permit{permit}, "", nil, "", nil)
+	if !access.IsRelayAllowed("tavily", extract) {
+		b.Fatal("extract should be allowed")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		access.IsRelayAllowed("tavily", extract)
+	}
+}

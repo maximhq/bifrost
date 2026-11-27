@@ -344,33 +344,15 @@ func (e *endpoint) jobRouteIDs(routeKey string) []string {
 	return out
 }
 
-// statusCheckRouteIDs names the routes that started the job a confirmed status check reads, one
-// per matched template: the start route its row recorded, or for an older row every route sharing
-// the template. A failed lookup is returned, so the caller answers a retryable error rather than
-// judging the call on the status route alone.
-func (m *Manager) statusCheckRouteIDs(ctx context.Context, e *endpoint, jobID string, matches []schemas.RelayJobMatch) ([]string, error) {
-	lookup := m.jobStartRoute.Load()
-	var out []string
+// statusJob names the job a confirmed status check reads and the templates it matched, each with
+// the routes that start jobs with it. Core reads nothing here: access reads the job's row for its
+// start route, and only when it needs to.
+func (e *endpoint) statusJob(jobID string, matches []schemas.RelayJobMatch) *schemas.RelayStatusJob {
+	job := &schemas.RelayStatusJob{JobID: jobID, Templates: make([]schemas.RelayStatusTemplate, 0, len(matches))}
 	for _, match := range matches {
-		startID := ""
-		if lookup != nil {
-			id, err := (*lookup)(ctx, e.cfg.Name, match.RouteKey, jobID)
-			if err != nil {
-				return nil, fmt.Errorf("could not read the start route of job %s: %w", jobID, err)
-			}
-			startID = id
-		}
-		ids := []string{startID}
-		if startID == "" {
-			ids = e.jobRouteIDs(match.RouteKey)
-		}
-		for _, id := range ids {
-			if !slices.Contains(out, id) {
-				out = append(out, id)
-			}
-		}
+		job.Templates = append(job.Templates, schemas.RelayStatusTemplate{RouteKey: match.RouteKey, FallbackRouteIDs: e.jobRouteIDs(match.RouteKey)})
 	}
-	return out, nil
+	return job
 }
 
 // pollFixedText is how much fixed text a poll template's path, headers and body carry, so a more
