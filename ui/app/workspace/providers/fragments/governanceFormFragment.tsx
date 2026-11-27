@@ -275,6 +275,7 @@ export function GovernanceFormFragment({ provider }: GovernanceFormFragmentProps
 					/>
 					<NumberAndSelect
 						id="providerTokenMaxLimit"
+						dataTestId="provider-governance-token-max-limit"
 						labelClassName="font-normal"
 						label={<TokenLimitLabel label={t("modelLimits.maximumTokens")} data-testid="provider-governance-token-limit-info" />}
 						value={form.watch("tokenMaxLimit")}
