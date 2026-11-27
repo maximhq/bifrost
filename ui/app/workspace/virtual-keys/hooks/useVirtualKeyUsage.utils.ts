@@ -113,6 +113,7 @@ export function profileBudgetLines(profiles: PayingProfile[]): (Budget & { label
 	return profiles.flatMap((p) =>
 		(p.budgets ?? []).map((line) => ({
 			id: line.id,
+			scope: line.scope,
 			max_limit: line.max_limit,
 			reset_duration: line.reset_duration,
 			reset_config: line.reset_config,

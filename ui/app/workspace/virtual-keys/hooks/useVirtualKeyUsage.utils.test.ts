@@ -151,6 +151,13 @@ describe("profileBudgetLines", () => {
 	it("leaves a single profile's lines unlabelled", () => {
 		expect(profileBudgetLines([profile(1, "Admin", 0, 500)])[0].label).toBeUndefined();
 	});
+
+	it("keeps each line's scope, so its scope badge shows", () => {
+		const mcpOnly = profile(1, "Admin", 0, 500, {
+			budgets: [{ id: "b-1", scope: "mcp", max_limit: 500, reset_duration: "1M", current_usage: 0, last_reset: "2026-11-01T00:00:00Z" }],
+		});
+		expect(profileBudgetLines([mcpOnly])[0].scope).toBe("mcp");
+	});
 });
 
 describe("allProfilesSpent", () => {
