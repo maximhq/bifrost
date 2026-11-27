@@ -211,6 +211,9 @@ var ignoreGoFields = map[string]string{
 	// relay_grants shares TableVirtualKeyRelayGrant with relay_configs, but the deprecated shape only names a relay.
 	"/properties/governance/properties/virtual_keys/items/properties/relay_grants/items|virtual_key_id": "owner FK filled from the enclosing virtual key, not user-configurable via config.json",
 	"/properties/governance/properties/virtual_keys/items/properties/relay_grants/items|routes":         "deprecated relay_grants grant every route; per-route access is configured through relay_configs",
+	// Set on every read from the router's meta (the routing rules it was made from) and never stored,
+	// so a config.json entry that sets it changes nothing.
+	"/properties/model_routers/items|migrated_from_routing_rules": "read-only; derived on read from the router's meta, ignored in config.json",
 }
 
 // ignoreGoFieldNames are field names (regardless of parent path) that are

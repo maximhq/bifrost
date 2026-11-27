@@ -636,6 +636,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{safeguardsClassifierMigrationID}, run: migrateSafeguardsClassifierColumns},
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
 	{IDs: []string{"add_model_router_modes"}, run: migrationAddModelRouterModes},
+	{IDs: []string{"add_model_router_meta_column"}, run: migrationAddModelRouterMetaColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -14290,6 +14291,39 @@ func migrationAddModelRouterModes(ctx context.Context, db *gorm.DB, logger schem
 	return nil
 }
 
+// migrationAddModelRouterMetaColumn adds the meta column, where the upgrade from
+// routing rules records the rules each router was made from. Routers that were
+// not made from rules leave it NULL.
+func migrationAddModelRouterMetaColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_model_router_meta_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableModelRouter{}, "Meta"); err != nil {
+				return fmt.Errorf("add meta column to model_routers: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := dropColumnIfExists(tx, logger, &tables.TableModelRouter{}, "Meta"); err != nil {
+				return fmt.Errorf("drop meta column from model_routers: %w", err)
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
 // migrationAddMCPClientMetadataURLColumns adds the hosted Client ID Metadata Document URL setting and
 // the marker for oauth configs whose client_id is Bifrost's own document. Existing configs stay unmarked
 // and are recognised by the document's path under their callback base.
@@ -18761,6 +18795,235 @@ func migrationAddMCPClientDescriptionColumn(ctx context.Context, db *gorm.DB, lo
 				return fmt.Errorf("drop description column from config_mcp_clients: %w", err)
 			}
 			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// storedComplexityRouterSettings reads the Complexity Router settings as the gateway served them
+// to routing rules: nil when none are saved, and nil with a warning when the saved ones cannot be
+// read, since the gateway then classified with defaults that know no tier.
+func storedComplexityRouterSettings(tx *gorm.DB, logger schemas.Logger, migrationName string) (*ComplexityAnalyzerConfig, error) {
+	analyzerRaw, err := readComplexityConfigRow(tx, tables.ConfigComplexityAnalyzerConfigKey)
+	if err != nil || analyzerRaw == "" {
+		return nil, err
+	}
+	semanticRaw, err := readComplexityConfigRow(tx, tables.ConfigComplexitySemanticConfigKey)
+	if err != nil {
+		return nil, err
+	}
+	analyzer, err := DecodeComplexityAnalyzerConfig([]byte(analyzerRaw))
+	var semantic *complexitySemanticConfigRecord
+	if err == nil {
+		semantic, err = decodeComplexitySemanticConfigRow([]byte(semanticRaw))
+	}
+	if err != nil {
+		logger.Warn("[configstore] %s: the saved Complexity Router settings cannot be read, so routers made from tier rules get the default phrases and no classifier: %v", migrationName, err)
+		return nil, nil
+	}
+	combined := applyComplexitySemanticConfigRow(analyzer, semantic)
+	if combined == nil {
+		return nil, nil
+	}
+	normalized := combined.Normalized()
+	if err := normalized.Validate(); err != nil {
+		logger.Warn("[configstore] %s: the saved Complexity Router settings are not valid, so routers made from tier rules get the default phrases and no classifier: %v", migrationName, err)
+		return nil, nil
+	}
+	return &normalized, nil
+}
+
+// deleteModelRoutersMadeFromRoutingRules removes the routers migrationRoutingRulesToModelRouters
+// made, the ones whose meta names a routing rule, with their targets. That migration changed no
+// routing rule, so a release that reads rules finds them as they were. Any edit made to those
+// routers after the upgrade, their targets included, goes with them: the rules keep what they had
+// before it. The routers it moved after the rules keep their new priorities, which keep their order.
+func deleteModelRoutersMadeFromRoutingRules(tx *gorm.DB) error {
+	mg := tx.Migrator()
+	if !mg.HasTable(&tables.TableModelRouter{}) || !mg.HasColumn(&tables.TableModelRouter{}, "Meta") {
+		return nil
+	}
+	var rows []tables.TableModelRouter
+	if err := tx.Select("id", "meta").Where("meta IS NOT NULL").Find(&rows).Error; err != nil {
+		return fmt.Errorf("read model router meta: %w", err)
+	}
+	var ids []string
+	for _, row := range rows {
+		if row.Meta != nil && len(row.Meta.RoutingRuleIDs) > 0 {
+			ids = append(ids, row.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	targets, targetArg := queryscope.InStrings(tx, "router_id", ids)
+	if err := tx.Where(targets, targetArg).Delete(&tables.TableModelRouterTarget{}).Error; err != nil {
+		return fmt.Errorf("delete the targets of model routers made from routing rules: %w", err)
+	}
+	routers, routerArg := queryscope.InStrings(tx, "id", ids)
+	if err := tx.Where(routers, routerArg).Delete(&tables.TableModelRouter{}).Error; err != nil {
+		return fmt.Errorf("delete model routers made from routing rules: %w", err)
+	}
+	return nil
+}
+
+// routingRulesMigrationRouterColumns and routingRulesMigrationTargetColumns are the model_routers
+// and model_router_targets columns routing_rules_to_model_routers writes, all of which exist when
+// that step runs. Columns added by later steps are left out on purpose: an upgrade that skips this
+// release runs this step before them, and an insert that named one would fail. Never extend them.
+var (
+	routingRulesMigrationRouterColumns = []string{
+		"id", "name", "description", "mode", "meta", "classifier", "enabled", "scope", "scope_id", "cel_expression", "query",
+		"priority", "chain_router", "empty_target", "simple_medium_boundary", "medium_complex_boundary",
+		"simple_phrases_json", "medium_phrases_json", "complex_phrases_json",
+		"semantic_provider", "semantic_embedding_model", "semantic_timeout_ns", "semantic_min_similarity",
+		"semantic_message_history_count", "semantic_count_toward_budgets", "semantic_vector_store", "semantic_fallback",
+		"decision_provider", "decision_model", "decision_previous_message_count", "decision_timeout_ns",
+		"decision_min_confidence", "decision_criteria_json",
+		"llm_provider", "llm_model", "llm_timeout_ns", "llm_prompt", "llm_message_history_count", "llm_count_toward_budgets",
+		"session_enabled", "suggestions_enabled", "suggestions_sample_rate", "suggestions_lookback_days",
+		"suggestions_max_clustered_requests", "suggestions_min_cluster_requests", "suggestions_provider", "suggestions_model",
+		"suggestions_instructions", "suggestions_schedule_every", "suggestions_schedule_start_at",
+		"suggestions_tier_classifier", "suggestions_tier_provider", "suggestions_tier_model", "suggestions_tier_instructions",
+		"suggestions_tier_prompt", "suggestions_tier_criteria_json", "config_hashes_json", "config_hash", "created_at", "updated_at",
+	}
+	routingRulesMigrationTargetColumns = []string{"router_id", "tier", "provider", "model", "key_id", "weight", "ttft_timeout_ms", "fallbacks"}
+)
+
+// routersBeforeRulesMigration reads, of the routers stored before routing_rules_to_model_routers
+// runs, only what the mapping needs: each router's id, which no router made from a rule may take,
+// and whether, where and how early it is tried. It reads those columns of model_routers and no
+// other table, and decodes nothing, unlike the store's reader, which later releases may extend:
+// so nothing a later release adds can fail it, and a router whose settings cannot be decoded is
+// read too.
+func routersBeforeRulesMigration(tx *gorm.DB) ([]ModelRouter, error) {
+	var rows []struct {
+		ID       string
+		Enabled  bool
+		Scope    string
+		ScopeID  *string
+		Priority int
+	}
+	if err := tx.Table(tables.TableModelRouter{}.TableName()).Select("id", "enabled", "scope", "scope_id", "priority").Order("id").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	routers := make([]ModelRouter, 0, len(rows))
+	for _, row := range rows {
+		routers = append(routers, ModelRouter{ID: row.ID, Routing: &ModelRouterRouting{Enabled: row.Enabled, Scope: row.Scope, ScopeID: row.ScopeID, Priority: row.Priority}})
+	}
+	return routers, nil
+}
+
+// readRoutingRulesForMigration reads every routing rule by id, each with its targets in the order the
+// routing rules read them, heaviest first: targets a router takes as one are merged into the first of
+// them (routerTargetsFromRule), which then keeps the deadline of the one that carried most of the
+// traffic.
+func readRoutingRulesForMigration(tx *gorm.DB) ([]tables.TableRoutingRule, error) {
+	var rules []tables.TableRoutingRule
+	err := tx.Preload("Targets", func(db *gorm.DB) *gorm.DB {
+		return db.Order("weight DESC").Order("COALESCE(provider, '') ASC").Order("COALESCE(model, '') ASC").Order("COALESCE(key_id, '') ASC")
+	}).Order("id").Find(&rules).Error
+	return rules, err
+}
+
+// migrationRoutingRulesToModelRouters copies every routing rule into the model routers that route
+// as it does (see ModelRoutersFromRoutingRules), in one transaction. The rules and their targets
+// are left as they are, so an installation that goes back to a release with routing rules finds
+// them. It writes nothing when there are no rules.
+//
+// It is not in configstoreMigrationSteps yet: routing rules still run on every request, and a rule
+// copied while they do would route the request twice. It joins the steps with the change that
+// takes rules off the request path.
+//
+// Its rollback removes the routers it made (deleteModelRoutersMadeFromRoutingRules) and keeps
+// every other router.
+func migrationRoutingRulesToModelRouters(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	const migrationName = "routing_rules_to_model_routers"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			mg := tx.Migrator()
+			if !mg.HasTable(&tables.TableRoutingRule{}) || !mg.HasTable(&tables.TableModelRouter{}) {
+				return nil
+			}
+			rules, err := readRoutingRulesForMigration(tx)
+			if err != nil {
+				return fmt.Errorf("read routing rules: %w", err)
+			}
+			if len(rules) == 0 {
+				return nil
+			}
+			settings, err := storedComplexityRouterSettings(tx, logger, migrationName)
+			if err != nil {
+				return fmt.Errorf("read the Complexity Router settings: %w", err)
+			}
+			existing, err := routersBeforeRulesMigration(tx)
+			if err != nil {
+				return fmt.Errorf("read model routers: %w", err)
+			}
+			migration, err := ModelRoutersFromRoutingRules(rules, settings, existing)
+			if err != nil {
+				return err
+			}
+			made := 0
+			for i := range migration.Routers {
+				// A router that cannot be saved is left out with a warning: failing here
+				// would stop this migration and every migration queued behind it.
+				router, err := prepareModelRouter(&migration.Routers[i])
+				if err == nil {
+					err = ValidateModelRouterRouting(router.Routing)
+				}
+				if err != nil {
+					logger.Warn("[configstore] %s: model router %q cannot be saved and is left out: %v", migrationName, migration.Routers[i].ID, err)
+					continue
+				}
+				row, err := modelRouterToTable(&router)
+				if err != nil {
+					return fmt.Errorf("model router %q: %w", router.ID, err)
+				}
+				if err := tx.Select(routingRulesMigrationRouterColumns).Create(row).Error; err != nil {
+					return fmt.Errorf("create model router %q: %w", router.ID, err)
+				}
+				// Targets carry no foreign key, so rows stored under this id without a router are
+				// cleared first and the router holds only its own, as writeModelRouterTargets does.
+				if err := tx.Where("router_id = ?", router.ID).Delete(&tables.TableModelRouterTarget{}).Error; err != nil {
+					return fmt.Errorf("clear the targets stored under model router %q: %w", router.ID, err)
+				}
+				for j := range router.Targets {
+					target := router.Targets[j]
+					target.RouterID = router.ID
+					if err := tx.Select(routingRulesMigrationTargetColumns).Create(&target).Error; err != nil {
+						return fmt.Errorf("write the targets of model router %q: %w", router.ID, err)
+					}
+				}
+				made++
+			}
+			for _, moved := range migration.Moved {
+				if err := tx.Model(&tables.TableModelRouter{}).Where("id = ?", moved.RouterID).Update("priority", moved.Routing.Priority).Error; err != nil {
+					return fmt.Errorf("move model router %q: %w", moved.RouterID, err)
+				}
+			}
+			for _, note := range migration.Notes {
+				for _, adjusted := range note.Adjusted {
+					logger.Info("[configstore] %s: routing rule %q (%s): %s", migrationName, note.RuleName, note.RuleID, adjusted)
+				}
+				for _, flagged := range note.Flagged {
+					logger.Warn("[configstore] %s: routing rule %q (%s): %s", migrationName, note.RuleName, note.RuleID, flagged)
+				}
+			}
+			logger.Info("[configstore] %s: %d routing rule(s) became %d model router(s); %d existing router(s) moved after them", migrationName, len(rules), made, len(migration.Moved))
+			return nil
+		},
+		// The rollback is partial: it deletes the routers made from the rules, but the existing
+		// routers the migration moved after them keep their new priorities, which keep their order.
+		Rollback: func(tx *gorm.DB) error {
+			return deleteModelRoutersMadeFromRoutingRules(tx.WithContext(ctx))
 		},
 	}})
 	if err := m.Migrate(); err != nil {
