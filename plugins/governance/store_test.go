@@ -1496,6 +1496,35 @@ func TestGovernanceStore_RateLimitStatus(t *testing.T) {
 	assert.Equal(t, 100.0, status.RateLimitTokenPercentUsed)
 }
 
+// TestGetBudgetAndRateLimitStatus_IgnoresMCPBudgets pins that status, which describes a model request
+// and is what a model router's budget_used reads, is not steered by a spent MCP-only budget, while the
+// shared and model budgets a model request is charged by still count.
+func TestGetBudgetAndRateLimitStatus_IgnoresMCPBudgets(t *testing.T) {
+	logger := NewMockLogger()
+	vk := buildVirtualKeyWithProviders("vk1", "sk-bf-test", "Test VK", []configstoreTables.TableVirtualKeyProviderConfig{buildProviderConfig("openai", []string{"*"})})
+	mc := buildVKScopedModelConfig("mc-vk", "*", nil, vk.ID, nil, nil)
+	var budgets []configstoreTables.TableBudget
+	for _, b := range []struct {
+		id    string
+		spent float64
+		scope configstoreTables.LimitScope
+	}{{"budget-mcp", 10, configstoreTables.LimitScopeMCP}, {"budget-shared", 4, configstoreTables.LimitScopeShared}, {"budget-model", 2, configstoreTables.LimitScopeModel}} {
+		budget := buildBudgetWithUsage(b.id, 10, b.spent, "1d")
+		budget.Scope = b.scope
+		budget.ModelConfigID = &mc.ID
+		budgets = append(budgets, *budget)
+	}
+	mc.Budgets = budgets
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
+		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
+		ModelConfigs: []configstoreTables.TableModelConfig{*mc},
+		Budgets:      budgets,
+	}, nil, nil)
+	require.NoError(t, err)
+	status := store.GetBudgetAndRateLimitStatus(resolverCtx(store, "sk-bf-test"), schemas.OpenAI, "gpt-4o", nil, nil, nil)
+	assert.InDelta(t, 40.0, status.BudgetPercentUsed, 0.001, "the fullest budget a model request answers to is the shared one")
+}
+
 // Routing can ask for status on a request nothing has resolved access for yet. That is not an error
 // and must not panic: the deployment's own limits still apply, and there is simply no holder to add.
 func TestGovernanceStore_StatusWithNoResolvedAccess(t *testing.T) {
