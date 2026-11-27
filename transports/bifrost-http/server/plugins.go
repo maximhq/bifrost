@@ -24,19 +24,19 @@ import (
 // InferPluginTypes determines which interface types a plugin implements
 func InferPluginTypes(plugin schemas.BasePlugin) []schemas.PluginType {
 	var types []schemas.PluginType
-	if _, ok := plugin.(schemas.LLMPlugin); ok {
+	if _, ok := schemas.AsLLMPlugin(plugin); ok {
 		types = append(types, schemas.PluginTypeLLM)
 	}
-	if _, ok := plugin.(schemas.MCPPlugin); ok {
+	if _, ok := schemas.AsMCPPlugin(plugin); ok {
 		types = append(types, schemas.PluginTypeMCP)
 	}
-	if _, ok := plugin.(schemas.A2APlugin); ok {
+	if _, ok := schemas.AsA2APlugin(plugin); ok {
 		types = append(types, schemas.PluginTypeA2A)
 	}
-	if _, ok := plugin.(schemas.RelayPlugin); ok {
+	if _, ok := schemas.AsRelayPlugin(plugin); ok {
 		types = append(types, schemas.PluginTypeRelay)
 	}
-	if _, ok := plugin.(schemas.HTTPTransportPlugin); ok {
+	if _, ok := schemas.AsHTTPTransportPlugin(plugin); ok {
 		types = append(types, schemas.PluginTypeHTTP)
 	}
 	return types
@@ -441,4 +441,45 @@ func (s *BifrostHTTPServer) loadCustomPlugins(ctx context.Context) error {
 			[]string{fmt.Sprintf("plugin %s initialized successfully", cfg.Name)}, InferPluginTypes(plugin))
 	}
 	return nil
+}
+
+// inCorePipeline reports whether core holds plugin in one of its pipelines. Core calls Cleanup on
+// such a plugin itself when it replaces or removes it.
+func inCorePipeline(plugin schemas.BasePlugin) bool {
+	for _, kind := range InferPluginTypes(plugin) {
+		switch kind {
+		case schemas.PluginTypeLLM, schemas.PluginTypeMCP, schemas.PluginTypeA2A, schemas.PluginTypeRelay:
+			return true
+		}
+	}
+	return false
+}
+
+// cleanupOutsideCore calls Cleanup on a plugin that has left the registry when no core pipeline
+// held it, as with an HTTP-only or observability-only plugin; core cleans up the others.
+func cleanupOutsideCore(plugin schemas.BasePlugin) {
+	if plugin == nil || inCorePipeline(plugin) {
+		return
+	}
+	if err := plugin.Cleanup(); err != nil {
+		logger.Warn("failed to clean up plugin %s: %v", plugin.GetName(), err)
+	}
+}
+
+// cleanupPluginsOutsideCore calls Cleanup at shutdown on every registered plugin that core's own
+// shutdown leaves alone: core cleans up only the plugins in its LLM and MCP pipelines.
+func (s *BifrostHTTPServer) cleanupPluginsOutsideCore() {
+	plugins := s.Config.BasePlugins.Load()
+	if plugins == nil {
+		return
+	}
+	for _, plugin := range *plugins {
+		kinds := InferPluginTypes(plugin)
+		if slices.Contains(kinds, schemas.PluginTypeLLM) || slices.Contains(kinds, schemas.PluginTypeMCP) {
+			continue
+		}
+		if err := plugin.Cleanup(); err != nil {
+			logger.Warn("failed to clean up plugin %s: %v", plugin.GetName(), err)
+		}
+	}
 }

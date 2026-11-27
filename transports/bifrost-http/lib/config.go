@@ -9506,19 +9506,19 @@ func (c *Config) rebuildInterfaceCaches() {
 	var httpTransport []schemas.HTTPTransportPlugin
 
 	for _, p := range *basePlugins {
-		if llmPlugin, ok := p.(schemas.LLMPlugin); ok {
+		if llmPlugin, ok := schemas.AsLLMPlugin(p); ok {
 			llm = append(llm, llmPlugin)
 		}
-		if mcpPlugin, ok := p.(schemas.MCPPlugin); ok {
+		if mcpPlugin, ok := schemas.AsMCPPlugin(p); ok {
 			mcp = append(mcp, mcpPlugin)
 		}
-		if a2aPlugin, ok := p.(schemas.A2APlugin); ok {
+		if a2aPlugin, ok := schemas.AsA2APlugin(p); ok {
 			a2aPlugins = append(a2aPlugins, a2aPlugin)
 		}
-		if endpointPlugin, ok := p.(schemas.RelayPlugin); ok {
+		if endpointPlugin, ok := schemas.AsRelayPlugin(p); ok {
 			endpointPlugins = append(endpointPlugins, endpointPlugin)
 		}
-		if httpPlugin, ok := p.(schemas.HTTPTransportPlugin); ok {
+		if httpPlugin, ok := schemas.AsHTTPTransportPlugin(p); ok {
 			httpTransport = append(httpTransport, httpPlugin)
 		}
 		if cm, ok := p.(schemas.ConfigMarshallerPlugin); ok {
