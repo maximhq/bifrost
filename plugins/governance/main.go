@@ -372,6 +372,36 @@ func (p *GovernancePlugin) vkMandatory() bool {
 	return p.live.Singletons.ClientSettings.Get().EnforceAuthOnInference
 }
 
+// mcpFreeCallsAllowedWhenBudgetExhausted reports client.mcp_allow_free_calls_when_budget_exhausted.
+// It is off unless configured on.
+func (p *GovernancePlugin) mcpFreeCallsAllowedWhenBudgetExhausted() bool {
+	return p.live.Singletons.ClientSettings.Get().MCPAllowFreeCallsWhenBudgetExhausted
+}
+
+// mcpToolCost is what a successful call to clientName's toolName (unprefixed) is charged: its MCP
+// catalog price, or 0 when the catalog has no entry for it or there is no catalog.
+func (p *GovernancePlugin) mcpToolCost(clientName, toolName string) float64 {
+	if p.mcpCatalog == nil || clientName == "" || toolName == "" {
+		return 0
+	}
+	if pricingEntry, ok := p.mcpCatalog.GetPricingData(clientName, toolName); ok {
+		return pricingEntry.CostPerExecution
+	}
+	return 0
+}
+
+// mcpCallIsFree reports whether a call is free: PostMCPHook would charge it nothing.
+func (p *GovernancePlugin) mcpCallIsFree(req *schemas.BifrostMCPRequest, toolName string, isRead bool) bool {
+	if isRead || bifrost.IsCodemodeTool(toolName) {
+		return true
+	}
+	if req.ClientName == "" {
+		return false
+	}
+	// Client names cannot contain hyphens, so this yields the unprefixed name PostMCPHook prices by.
+	return p.mcpToolCost(req.ClientName, strings.TrimPrefix(toolName, req.ClientName+"-")) == 0
+}
+
 // HTTPTransportPreAuthHook is a no-op: this plugin does no credential work, so it has
 // nothing to do before the transport authenticates the request (HTTPTransportPlugin interface).
 func (*GovernancePlugin) HTTPTransportPreAuthHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
@@ -1357,6 +1387,10 @@ func (p *GovernancePlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.
 	evaluationRequest := &EvaluationRequest{
 		RequestType: schemas.MCPToolExecutionRequest,
 	}
+	// A call that will be charged nothing may run over an exhausted budget when the deployment allows it.
+	if p.mcpFreeCallsAllowedWhenBudgetExhausted() {
+		evaluationRequest.SkipBudgetCheck = p.mcpCallIsFree(req, toolName, isRead)
+	}
 
 	// Evaluate governance using common function
 	_, bifrostError := p.Evaluate(ctx, evaluationRequest)
@@ -1453,10 +1487,9 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 
 	// Calculate MCP tool cost from catalog if available
 	var toolCost float64
-	if success && resp != nil && p.mcpCatalog != nil && resp.ExtraFields.ClientName != "" && resp.ExtraFields.ToolName != "" {
-		// Use separate client name and tool name fields
-		if pricingEntry, ok := p.mcpCatalog.GetPricingData(resp.ExtraFields.ClientName, resp.ExtraFields.ToolName); ok {
-			toolCost = pricingEntry.CostPerExecution
+	if success && resp != nil {
+		toolCost = p.mcpToolCost(resp.ExtraFields.ClientName, resp.ExtraFields.ToolName)
+		if toolCost != 0 {
 			p.logger.Debug("MCP tool cost for %s.%s: $%.6f", resp.ExtraFields.ClientName, resp.ExtraFields.ToolName, toolCost)
 		}
 	}
