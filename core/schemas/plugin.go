@@ -653,3 +653,96 @@ type OverheadSpanConsumer interface {
 type RawPayloadConsumer interface {
 	ConsumesRawPayloads() bool
 }
+
+// Kinds of plugin a PluginTypeDeclarer can decline besides the pipeline PluginType values.
+// Neither is ever reported in PluginStatus.Types. PluginTypeMCPConnection only counts together
+// with PluginTypeMCP, since connection hooks run through the MCP pipeline.
+const (
+	PluginTypeObservability PluginType = "observability"
+	PluginTypeMCPConnection PluginType = "mcp_connection"
+)
+
+// PluginTypeDeclarer is implemented by a plugin whose Go type has every hook method but whose
+// hooks are only known at load time, such as a scripted plugin. DeclaresPluginType reports
+// whether the plugin has any hook of kind t; a plugin that does not is left out of that kind's
+// pipeline entirely instead of being called with a hook that does nothing. A plugin that does
+// not implement PluginTypeDeclarer belongs to every kind whose interface its Go type satisfies.
+//
+// Use the As*Plugin functions below, never a bare type assertion, to decide whether a plugin
+// joins a pipeline.
+type PluginTypeDeclarer interface {
+	DeclaresPluginType(t PluginType) bool
+}
+
+// declines reports whether p is a PluginTypeDeclarer that has no hook of kind t.
+func declines(p BasePlugin, t PluginType) bool {
+	d, ok := p.(PluginTypeDeclarer)
+	return ok && !d.DeclaresPluginType(t)
+}
+
+// AsLLMPlugin returns p as an LLMPlugin when it implements one and has not declined LLM hooks.
+func AsLLMPlugin(p BasePlugin) (LLMPlugin, bool) {
+	llm, ok := p.(LLMPlugin)
+	if !ok || declines(p, PluginTypeLLM) {
+		return nil, false
+	}
+	return llm, true
+}
+
+// AsMCPPlugin returns p as an MCPPlugin when it implements one and has not declined MCP hooks.
+func AsMCPPlugin(p BasePlugin) (MCPPlugin, bool) {
+	mcp, ok := p.(MCPPlugin)
+	if !ok || declines(p, PluginTypeMCP) {
+		return nil, false
+	}
+	return mcp, true
+}
+
+// AsA2APlugin returns p as an A2APlugin when it implements one and has not declined A2A hooks.
+func AsA2APlugin(p BasePlugin) (A2APlugin, bool) {
+	a2a, ok := p.(A2APlugin)
+	if !ok || declines(p, PluginTypeA2A) {
+		return nil, false
+	}
+	return a2a, true
+}
+
+// AsRelayPlugin returns p as a RelayPlugin when it implements one and has not declined relay hooks.
+func AsRelayPlugin(p BasePlugin) (RelayPlugin, bool) {
+	relay, ok := p.(RelayPlugin)
+	if !ok || declines(p, PluginTypeRelay) {
+		return nil, false
+	}
+	return relay, true
+}
+
+// AsHTTPTransportPlugin returns p as an HTTPTransportPlugin when it implements one and has not
+// declined HTTP transport hooks.
+func AsHTTPTransportPlugin(p BasePlugin) (HTTPTransportPlugin, bool) {
+	http, ok := p.(HTTPTransportPlugin)
+	if !ok || declines(p, PluginTypeHTTP) {
+		return nil, false
+	}
+	return http, true
+}
+
+// AsObservabilityPlugin returns p as an ObservabilityPlugin when it implements one and has not
+// declined Inject.
+func AsObservabilityPlugin(p BasePlugin) (ObservabilityPlugin, bool) {
+	obs, ok := p.(ObservabilityPlugin)
+	if !ok || declines(p, PluginTypeObservability) {
+		return nil, false
+	}
+	return obs, true
+}
+
+// AsMCPConnectionPlugin returns p as an MCPConnectionPlugin when it implements one and has
+// declined neither MCP connection hooks nor MCP hooks. Connection hooks run only for the plugins
+// in the MCP pipeline, so a declarer with connection hooks must declare PluginTypeMCP as well.
+func AsMCPConnectionPlugin(p BasePlugin) (MCPConnectionPlugin, bool) {
+	conn, ok := p.(MCPConnectionPlugin)
+	if !ok || declines(p, PluginTypeMCPConnection) || declines(p, PluginTypeMCP) {
+		return nil, false
+	}
+	return conn, true
+}

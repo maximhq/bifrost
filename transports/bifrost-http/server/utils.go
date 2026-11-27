@@ -85,24 +85,19 @@ func (s *BifrostHTTPServer) registerPluginWithStatus(ctx context.Context, name s
 	return nil
 }
 
-// CollectObservabilityPlugins gathers all loaded plugins that implement ObservabilityPlugin interface
+// CollectObservabilityPlugins gathers every loaded plugin that implements ObservabilityPlugin and
+// has not declined Inject, once each, whichever request hook kinds it also has.
 func (s *BifrostHTTPServer) CollectObservabilityPlugins() []schemas.ObservabilityPlugin {
+	plugins := s.Config.BasePlugins.Load()
+	if plugins == nil {
+		return nil
+	}
 	var observabilityPlugins []schemas.ObservabilityPlugin
-
-	// Check LLM plugins
-	for _, plugin := range s.Config.GetLoadedLLMPlugins() {
-		if observabilityPlugin, ok := plugin.(schemas.ObservabilityPlugin); ok {
+	for _, plugin := range *plugins {
+		if observabilityPlugin, ok := schemas.AsObservabilityPlugin(plugin); ok {
 			observabilityPlugins = append(observabilityPlugins, observabilityPlugin)
 		}
 	}
-
-	// Check MCP plugins
-	for _, plugin := range s.Config.GetLoadedMCPPlugins() {
-		if observabilityPlugin, ok := plugin.(schemas.ObservabilityPlugin); ok {
-			observabilityPlugins = append(observabilityPlugins, observabilityPlugin)
-		}
-	}
-
 	return observabilityPlugins
 }
 

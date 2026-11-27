@@ -1,11 +1,21 @@
 package server
 
 import (
+	"context"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/logstore"
+	dynamicPlugins "github.com/maximhq/bifrost/framework/plugins"
+	"github.com/maximhq/bifrost/framework/tracing"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
+	"github.com/stretchr/testify/require"
 )
 
 // TestLoggingPluginConfigTakesCaptureClientIPFromLogsStore pins that every load of the logging plugin, a reload from the
@@ -50,5 +60,194 @@ func TestGovernanceLogTimestampPrecisionFollowsTheLogsStore(t *testing.T) {
 		if got := GovernanceLogTimestampPrecision(tc.config); got != tc.want {
 			t.Errorf("%s: precision = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// declaringDynamicPlugin is a .so adapter, which has every hook method, that declares only kinds.
+type declaringDynamicPlugin struct {
+	*dynamicPlugins.DynamicPlugin
+	name  string
+	kinds []schemas.PluginType
+}
+
+func (p *declaringDynamicPlugin) GetName() string { return p.name }
+func (p *declaringDynamicPlugin) Cleanup() error  { return nil }
+func (p *declaringDynamicPlugin) DeclaresPluginType(t schemas.PluginType) bool {
+	return slices.Contains(p.kinds, t)
+}
+
+func TestInferPluginTypesHonoursDeclaredKinds(t *testing.T) {
+	plain := &declaringDynamicPlugin{DynamicPlugin: &dynamicPlugins.DynamicPlugin{}, name: "all"}
+	// Without a declarer every interface the Go type has counts.
+	all := InferPluginTypes(struct{ *dynamicPlugins.DynamicPlugin }{plain.DynamicPlugin})
+	want := []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP, schemas.PluginTypeA2A, schemas.PluginTypeHTTP}
+	if !slices.Equal(all, want) {
+		t.Fatalf("InferPluginTypes(.so adapter) = %v, want %v", all, want)
+	}
+	plain.kinds = []schemas.PluginType{schemas.PluginTypeHTTP}
+	if got := InferPluginTypes(plain); !slices.Equal(got, []schemas.PluginType{schemas.PluginTypeHTTP}) {
+		t.Fatalf("InferPluginTypes(HTTP only) = %v", got)
+	}
+	plain.kinds = nil
+	if got := InferPluginTypes(plain); len(got) != 0 {
+		t.Fatalf("InferPluginTypes(no hooks) = %v, want none", got)
+	}
+}
+
+func TestTouchesObservabilityCoversTheReplacedInstance(t *testing.T) {
+	observing := &declaringDynamicPlugin{DynamicPlugin: &dynamicPlugins.DynamicPlugin{}, name: "p", kinds: []schemas.PluginType{schemas.PluginTypeObservability}}
+	silent := &declaringDynamicPlugin{DynamicPlugin: &dynamicPlugins.DynamicPlugin{}, name: "p", kinds: []schemas.PluginType{schemas.PluginTypeLLM}}
+	for _, tc := range []struct {
+		name             string
+		previous, plugin schemas.BasePlugin
+		want             bool
+	}{
+		{"new instance observes", nil, observing, true},
+		{"replaced instance observed", observing, silent, true},
+		{"neither observes", silent, silent, false},
+		{"first load without Inject", nil, silent, false},
+	} {
+		if got := touchesObservability(tc.previous, tc.plugin); got != tc.want {
+			t.Errorf("%s: touchesObservability = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestCollectObservabilityPluginsIncludesObserversWithoutRequestHooks(t *testing.T) {
+	config := &lib.Config{}
+	observerOnly := &declaringDynamicPlugin{DynamicPlugin: &dynamicPlugins.DynamicPlugin{}, name: "observer-only", kinds: []schemas.PluginType{schemas.PluginTypeObservability}}
+	everything := &declaringDynamicPlugin{DynamicPlugin: &dynamicPlugins.DynamicPlugin{}, name: "everything", kinds: []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP, schemas.PluginTypeObservability}}
+	silent := &declaringDynamicPlugin{DynamicPlugin: &dynamicPlugins.DynamicPlugin{}, name: "silent", kinds: []schemas.PluginType{schemas.PluginTypeLLM}}
+	for _, p := range []schemas.BasePlugin{observerOnly, everything, silent} {
+		if err := config.ReloadPlugin(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var names []string
+	for _, p := range (&BifrostHTTPServer{Config: config}).CollectObservabilityPlugins() {
+		names = append(names, p.GetName())
+	}
+	// Each observer appears once, whatever other kinds it declares.
+	if want := []string{"observer-only", "everything"}; !slices.Equal(names, want) {
+		t.Fatalf("CollectObservabilityPlugins = %v, want %v", names, want)
+	}
+}
+
+// countingPlugin declares kinds and counts the Cleanup calls it receives.
+type countingPlugin struct {
+	*declaringDynamicPlugin
+	cleanups atomic.Int32
+}
+
+func (p *countingPlugin) Cleanup() error {
+	p.cleanups.Add(1)
+	return nil
+}
+
+func newCountingPlugin(name string, kinds ...schemas.PluginType) *countingPlugin {
+	return &countingPlugin{declaringDynamicPlugin: &declaringDynamicPlugin{DynamicPlugin: &dynamicPlugins.DynamicPlugin{}, name: name, kinds: kinds}}
+}
+
+// TestPluginsOutsideCorePipelinesAreCleanedUp pins that a plugin no core pipeline holds, such as
+// an HTTP-only one, is cleaned up exactly once when it is replaced, removed or shut down, and that
+// a plugin core holds is still cleaned up by core alone.
+func TestPluginsOutsideCorePipelinesAreCleanedUp(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prevLogger }()
+
+	cfg := libtest.FileOnly(t, &lib.Config{}, nil, nil)
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: lib.NewBaseAccount(cfg),
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	server := &BifrostHTTPServer{Config: cfg, Client: client, Ctx: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)}
+	ctx := context.Background()
+
+	first := newCountingPlugin("http-only", schemas.PluginTypeHTTP)
+	require.NoError(t, server.SyncLoadedPlugin(ctx, "http-only", first, nil, nil))
+	second := newCountingPlugin("http-only", schemas.PluginTypeHTTP)
+	require.NoError(t, server.SyncLoadedPlugin(ctx, "http-only", second, nil, nil))
+	require.EqualValues(t, 1, first.cleanups.Load(), "the replaced HTTP-only instance was not cleaned up")
+	require.EqualValues(t, 0, second.cleanups.Load(), "the live instance was cleaned up")
+
+	require.NoError(t, server.RemovePlugin(ctx, "http-only"))
+	require.EqualValues(t, 1, second.cleanups.Load(), "the removed HTTP-only instance was not cleaned up")
+
+	// An instance core holds is cleaned up by core when replaced, and only once.
+	llm := newCountingPlugin("llm", schemas.PluginTypeLLM, schemas.PluginTypeHTTP)
+	require.NoError(t, server.SyncLoadedPlugin(ctx, "llm", llm, nil, nil))
+	require.NoError(t, server.SyncLoadedPlugin(ctx, "llm", newCountingPlugin("llm", schemas.PluginTypeHTTP), nil, nil))
+	require.EqualValues(t, 1, llm.cleanups.Load(), "an instance leaving core's LLM pipeline must be cleaned up once")
+
+	// At shutdown, everything core does not clean up itself.
+	remaining := newCountingPlugin("http-at-shutdown", schemas.PluginTypeHTTP)
+	coreHeld := newCountingPlugin("core-held", schemas.PluginTypeMCP)
+	require.NoError(t, server.SyncLoadedPlugin(ctx, "http-at-shutdown", remaining, nil, nil))
+	require.NoError(t, server.SyncLoadedPlugin(ctx, "core-held", coreHeld, nil, nil))
+	server.cleanupPluginsOutsideCore()
+	require.EqualValues(t, 1, remaining.cleanups.Load(), "a plugin outside core was not cleaned up at shutdown")
+	require.EqualValues(t, 0, coreHeld.cleanups.Load(), "a plugin core cleans up at shutdown was cleaned up twice")
+}
+
+// headerObserver is an observability-only plugin that asks the tracer to capture one header,
+// and records, when cleaned up, which header patterns the tracer still had.
+type headerObserver struct {
+	*countingPlugin
+	header       string
+	tracer       *tracing.Tracer
+	atCleanupHas atomic.Bool
+}
+
+func (p *headerObserver) RequestHeaderPatterns() []string { return []string{p.header} }
+func (p *headerObserver) Cleanup() error {
+	p.atCleanupHas.Store(slices.Contains(p.tracer.CollectRequestHeaderPatterns(), p.header))
+	return p.countingPlugin.Cleanup()
+}
+
+// TestObservabilityPluginLeavesTheTracerBeforeCleanup pins that a replaced or removed
+// observability plugin is out of the tracer's plugin list before its Cleanup runs, so no new
+// trace export reaches an instance that is closing.
+func TestObservabilityPluginLeavesTheTracerBeforeCleanup(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prevLogger }()
+
+	cfg := libtest.FileOnly(t, &lib.Config{}, nil, nil)
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: lib.NewBaseAccount(cfg),
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+	tracer := tracing.NewTracer(tracing.NewTraceStore(time.Minute, noopTestLogger{}), nil, noopTestLogger{})
+	server := &BifrostHTTPServer{
+		Config:            cfg,
+		Client:            client,
+		Ctx:               schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
+		TracingMiddleware: handlers.NewTracingMiddleware(tracer),
+	}
+	ctx := context.Background()
+	// Core cleans up an instance its LLM pipeline holds; the server cleans up the rest.
+	for _, kinds := range [][]schemas.PluginType{
+		{schemas.PluginTypeObservability},
+		{schemas.PluginTypeLLM, schemas.PluginTypeObservability},
+	} {
+		observer := func(header string) *headerObserver {
+			return &headerObserver{countingPlugin: newCountingPlugin("observer", kinds...), header: header, tracer: tracer}
+		}
+		first := observer("x-first")
+		require.NoError(t, server.SyncLoadedPlugin(ctx, "observer", first, nil, nil))
+		require.Contains(t, tracer.CollectRequestHeaderPatterns(), "x-first")
+		second := observer("x-second")
+		require.NoError(t, server.SyncLoadedPlugin(ctx, "observer", second, nil, nil))
+		require.EqualValues(t, 1, first.cleanups.Load(), "kinds %v", kinds)
+		require.False(t, first.atCleanupHas.Load(), "kinds %v: the replaced observer was still in the tracer when it was cleaned up", kinds)
+
+		require.NoError(t, server.RemovePlugin(ctx, "observer"))
+		require.EqualValues(t, 1, second.cleanups.Load(), "kinds %v", kinds)
+		require.False(t, second.atCleanupHas.Load(), "kinds %v: the removed observer was still in the tracer when it was cleaned up", kinds)
 	}
 }

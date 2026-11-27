@@ -391,6 +391,7 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/oauth2"
 	"github.com/maximhq/bifrost/framework/objectstore"
+	dynamicplugins "github.com/maximhq/bifrost/framework/plugins"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	otelPlugin "github.com/maximhq/bifrost/plugins/otel"
@@ -29114,4 +29115,53 @@ func TestProcessProvider_KeyServiceTier(t *testing.T) {
 			}
 		})
 	}
+}
+
+// declaringSOPlugin is a .so adapter, which has every hook method, that declares only kinds.
+type declaringSOPlugin struct {
+	*dynamicplugins.DynamicPlugin
+	name  string
+	kinds []schemas.PluginType
+}
+
+func (p *declaringSOPlugin) GetName() string { return p.name }
+func (p *declaringSOPlugin) Cleanup() error  { return nil }
+func (p *declaringSOPlugin) DeclaresPluginType(t schemas.PluginType) bool {
+	return slices.Contains(p.kinds, t)
+}
+
+// TestRebuildInterfaceCachesLeavesOutDeclinedKinds pins that a plugin which declares its hook
+// kinds joins only those caches, and that a reloaded instance with fewer kinds leaves the rest.
+func TestRebuildInterfaceCachesLeavesOutDeclinedKinds(t *testing.T) {
+	config := newTestConfigForPlugins()
+	names := func(n int, name func(int) string) []string {
+		out := []string{}
+		for i := 0; i < n; i++ {
+			out = append(out, name(i))
+		}
+		return out
+	}
+	llmNames := func() []string {
+		p := config.GetLoadedLLMPlugins()
+		return names(len(p), func(i int) string { return p[i].GetName() })
+	}
+	mcpNames := func() []string {
+		p := config.GetLoadedMCPPlugins()
+		return names(len(p), func(i int) string { return p[i].GetName() })
+	}
+	httpNames := func() []string {
+		p := config.GetLoadedHTTPTransportPlugins()
+		return names(len(p), func(i int) string { return p[i].GetName() })
+	}
+
+	require.NoError(t, config.ReloadPlugin(&declaringSOPlugin{DynamicPlugin: &dynamicplugins.DynamicPlugin{}, name: "scripted",
+		kinds: []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeHTTP}}))
+	require.Equal(t, []string{"scripted"}, llmNames())
+	require.Equal(t, []string{"scripted"}, httpNames())
+	require.Empty(t, mcpNames(), "a plugin that declines MCP hooks must not be in the MCP cache")
+
+	require.NoError(t, config.ReloadPlugin(&declaringSOPlugin{DynamicPlugin: &dynamicplugins.DynamicPlugin{}, name: "scripted",
+		kinds: []schemas.PluginType{schemas.PluginTypeHTTP}}))
+	require.Empty(t, llmNames(), "the replaced instance's LLM hooks must leave the cache")
+	require.Equal(t, []string{"scripted"}, httpNames())
 }
