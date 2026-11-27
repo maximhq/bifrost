@@ -674,7 +674,7 @@ func (s *BifrostHTTPServer) heldUnaligned(kind livestore.Kind, id string) bool {
 // previous duration's grid, and by governance onto the new duration's once the refresh brings it in
 // when that boundary is later. A window never moves back, so its next reset is the new duration's
 // next boundary either way.
-func adoptCalendarBeforeRefresh(ctx context.Context, store governance.GovernanceStore, switchedOn bool, budgets []tables.TableBudget, rateLimitID *string) {
+func adoptCalendarBeforeRefresh(ctx context.Context, store governance.GovernanceStore, switchedOn bool, budgets []tables.TableBudget, rateLimitID *string, requestLimits []tables.TableRateLimit) {
 	if !switchedOn {
 		return
 	}
@@ -684,11 +684,18 @@ func adoptCalendarBeforeRefresh(ctx context.Context, store governance.Governance
 			store.AdoptCalendarAlignmentInMemory(ctx, budgets[i].ID, now)
 		}
 	}
-	if rateLimitID == nil || *rateLimitID == "" {
-		return
+	// The owner's request limits take its flag too, as its rate limit does.
+	rateLimitIDs := make([]string, 0, len(requestLimits)+1)
+	if rateLimitID != nil && *rateLimitID != "" {
+		rateLimitIDs = append(rateLimitIDs, *rateLimitID)
 	}
-	if live := store.LoadRateLimit(ctx, *rateLimitID); live != nil && !live.IsCalendarAligned {
-		store.AdoptRateLimitCalendarAlignmentInMemory(ctx, *rateLimitID, now)
+	for i := range requestLimits {
+		rateLimitIDs = append(rateLimitIDs, requestLimits[i].ID)
+	}
+	for _, id := range rateLimitIDs {
+		if live := store.LoadRateLimit(ctx, id); live != nil && !live.IsCalendarAligned {
+			store.AdoptRateLimitCalendarAlignmentInMemory(ctx, id, now)
+		}
 	}
 }
 
@@ -740,15 +747,15 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opt
 		}
 		store := governancePlugin.GetGovernanceStore()
 		switchedOn := virtualKey.CalendarAligned && s.heldUnaligned(livestore.KindVirtualKey, id)
-		adoptCalendarBeforeRefresh(ctx, store, switchedOn, virtualKey.Budgets, virtualKey.RateLimitID)
+		adoptCalendarBeforeRefresh(ctx, store, switchedOn, virtualKey.Budgets, virtualKey.RateLimitID, virtualKey.RequestLimits)
 		for i := range virtualKey.ProviderConfigs {
 			pc := &virtualKey.ProviderConfigs[i]
-			adoptCalendarBeforeRefresh(ctx, store, switchedOn, pc.Budgets, pc.RateLimitID)
+			adoptCalendarBeforeRefresh(ctx, store, switchedOn, pc.Budgets, pc.RateLimitID, pc.RequestLimits)
 		}
 		// Each tier holds its limits with its own flag.
 		for i := range tiers {
 			tier := &tiers[i]
-			adoptCalendarBeforeRefresh(ctx, store, tier.CalendarAligned && s.heldUnaligned(livestore.KindModelConfig, tier.ID), tier.Budgets, tier.RateLimitID)
+			adoptCalendarBeforeRefresh(ctx, store, tier.CalendarAligned && s.heldUnaligned(livestore.KindModelConfig, tier.ID), tier.Budgets, tier.RateLimitID, tier.RequestLimits)
 		}
 	}
 	refreshErr := s.refreshRow(ctx, livestore.KindVirtualKey, id, opts...)
@@ -925,7 +932,7 @@ func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...l
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
 	if pluginErr == nil && preloadedTeam != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedTeam.CalendarAligned && s.heldUnaligned(livestore.KindTeam, id), preloadedTeam.Budgets, preloadedTeam.RateLimitID)
+		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedTeam.CalendarAligned && s.heldUnaligned(livestore.KindTeam, id), preloadedTeam.Budgets, preloadedTeam.RateLimitID, preloadedTeam.RequestLimits)
 	}
 	refreshErr := s.refreshRow(ctx, livestore.KindTeam, id, opts...)
 	if pluginErr != nil {
@@ -963,7 +970,7 @@ func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts 
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
 	if pluginErr == nil && preloadedCustomer != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedCustomer.CalendarAligned && s.heldUnaligned(livestore.KindCustomer, id), preloadedCustomer.Budgets, preloadedCustomer.RateLimitID)
+		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedCustomer.CalendarAligned && s.heldUnaligned(livestore.KindCustomer, id), preloadedCustomer.Budgets, preloadedCustomer.RateLimitID, preloadedCustomer.RequestLimits)
 	}
 	refreshErr := s.refreshRow(ctx, livestore.KindCustomer, id, opts...)
 	if pluginErr != nil {
@@ -1030,7 +1037,7 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
 	if pluginErr == nil && preloadedMC != nil {
-		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedMC.CalendarAligned && s.heldUnaligned(livestore.KindModelConfig, id), preloadedMC.Budgets, preloadedMC.RateLimitID)
+		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedMC.CalendarAligned && s.heldUnaligned(livestore.KindModelConfig, id), preloadedMC.Budgets, preloadedMC.RateLimitID, preloadedMC.RequestLimits)
 	}
 	refreshErr := s.refreshRow(readCtx, livestore.KindModelConfig, id, opts...)
 	if pluginErr != nil {

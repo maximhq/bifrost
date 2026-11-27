@@ -215,6 +215,9 @@ func TestRecordsHoldOnlyWhatTheirLoaderFills(t *testing.T) {
 	keyBudget.VirtualKeyID, pcBudget.ProviderConfigID = ptr("vk-team"), ptr(pc.ID)
 	teamBudget.TeamID, custBudget.CustomerID, mcBudget.ModelConfigID = ptr("team-1"), ptr("cust-1"), ptr("mc-1")
 	insert(t, db, keyBudget, pcBudget, teamBudget, custBudget, mcBudget)
+	teamRequests, custRequests, mcRequests := rateLimitRow("rl-team-requests", 1), rateLimitRow("rl-cust-requests", 2), rateLimitRow("rl-mc-requests", 3)
+	teamRequests.TeamID, custRequests.CustomerID, mcRequests.ModelConfigID = ptr("team-1"), ptr("cust-1"), ptr("mc-1")
+	insert(t, db, teamRequests, custRequests, mcRequests)
 
 	keys, err := VirtualKeysByID(ctx, db, []string{"vk-team", "vk-customer", "vk-business-unit"})
 	require.NoError(t, err)
