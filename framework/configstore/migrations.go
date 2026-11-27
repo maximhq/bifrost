@@ -637,6 +637,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
 	{IDs: []string{"add_model_router_modes"}, run: migrationAddModelRouterModes},
 	{IDs: []string{"add_model_router_meta_column"}, run: migrationAddModelRouterMetaColumn},
+	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18934,9 +18935,8 @@ func readRoutingRulesForMigration(tx *gorm.DB) ([]tables.TableRoutingRule, error
 // are left as they are, so an installation that goes back to a release with routing rules finds
 // them. It writes nothing when there are no rules.
 //
-// It is not in configstoreMigrationSteps yet: routing rules still run on every request, and a rule
-// copied while they do would route the request twice. It joins the steps with the change that
-// takes rules off the request path.
+// Routing rules no longer route a request: from the release that runs this, only model routers
+// do, so a rule and the router made from it never both act on one.
 //
 // Its rollback removes the routers it made (deleteModelRoutersMadeFromRoutingRules) and keeps
 // every other router.
