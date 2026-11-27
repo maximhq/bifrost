@@ -186,6 +186,34 @@ func TestConvertToBifrostContext_SendBackCostHeader(t *testing.T) {
 	}
 }
 
+// A forwarding allowlist or an MCP header allowlist that matches every header must
+// not swallow x-bf-send-back-cost before it is read, or a caller could not turn the
+// cost off for one request while client.send_back_cost is on.
+func TestConvertToBifrostContext_SendBackCostHeaderSurvivesStarAllowlists(t *testing.T) {
+	for name, store := range map[string]testHandlerStore{
+		"forwarding allowlist": {matcher: NewHeaderMatcher(&configstoreTables.GlobalHeaderFilterConfig{Allowlist: []string{"*"}})},
+		"mcp header allowlist": {mcpHeaderAllowlist: schemas.WhiteList{"*"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.Set("x-bf-send-back-cost", "false")
+			bifrostCtx, cancel := ConvertToBifrostContext(ctx, store)
+			defer cancel()
+			if got := bifrostCtx.Value(schemas.BifrostContextKeySendBackCost); got != false {
+				t.Fatalf("send-back-cost override = %v, want false", got)
+			}
+			extraHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyExtraHeaders).(map[string][]string)
+			mcpHeaders, _ := bifrostCtx.Value(schemas.BifrostContextKeyMCPExtraHeaders).(map[string][]string)
+			if _, ok := extraHeaders["x-bf-send-back-cost"]; ok {
+				t.Error("x-bf-send-back-cost was forwarded as an extra header")
+			}
+			if _, ok := mcpHeaders["x-bf-send-back-cost"]; ok {
+				t.Error("x-bf-send-back-cost was forwarded as an MCP header")
+			}
+		})
+	}
+}
+
 func TestConvertToBifrostContext_SecondCallReturnsSameSharedContext(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
 

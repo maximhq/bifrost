@@ -720,6 +720,15 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 			}
 			return true
 		}
+		// Per-request override of client.send_back_cost, in either direction. Not gated:
+		// the cost carries no request or response content. Read before the allowlist
+		// checks below, which would otherwise consume the header and drop the override.
+		if keyStr == "x-bf-send-back-cost" {
+			if b, err := strconv.ParseBool(string(value)); err == nil {
+				bifrostCtx.SetValue(schemas.BifrostContextKeySendBackCost, b)
+			}
+			return true
+		}
 		mcpNamed, mcpAllowed := matchMCPHeaderAllowlist(mcpHeaderCombinedAllowlist, keyStr)
 		// A header an MCP client names always goes to MCP servers, and to providers
 		// only when the global allowlist names it too and the global filter passes it.
@@ -784,14 +793,6 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 		if keyStr == "x-bf-send-back-raw-response" {
 			if b, err := strconv.ParseBool(string(value)); err == nil {
 				bifrostCtx.SetValue(schemas.BifrostContextKeySendBackRawResponse, b)
-			}
-			return true
-		}
-		// Per-request override of client.send_back_cost, in either direction. Not gated:
-		// the cost carries no request or response content.
-		if keyStr == "x-bf-send-back-cost" {
-			if b, err := strconv.ParseBool(string(value)); err == nil {
-				bifrostCtx.SetValue(schemas.BifrostContextKeySendBackCost, b)
 			}
 			return true
 		}
