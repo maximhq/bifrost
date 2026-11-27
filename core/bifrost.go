@@ -148,6 +148,10 @@ type Bifrost struct {
 	mcpPlugins                 atomic.Pointer[[]schemas.MCPPlugin]   // list of mcp plugins
 	a2aPlugins                 atomic.Pointer[[]schemas.A2APlugin]   // list of a2a (agent gateway) plugins
 	relayPlugins               atomic.Pointer[[]schemas.RelayPlugin] // list of Relays plugins
+	pluginSwapMu               sync.Mutex                            // runs one plugin reload or removal's pipeline changes at a time
+	retiringPlugins            []schemas.BasePlugin                  // replaced instances whose Cleanup has not returned; guarded by pluginSwapMu
+	unadmittedPlugins          []schemas.BasePlugin                  // plugins the client owns that are in no pipeline, cleaned when removed, replaced or at Shutdown; guarded by pluginSwapMu
+	pluginsShutDown            bool                                  // Shutdown has taken over every plugin's cleanup; guarded by pluginSwapMu
 	providers                  atomic.Pointer[[]schemas.Provider]    // list of providers
 	requestQueues              sync.Map                              // provider request queues (thread-safe), stores *ProviderQueue
 	waitGroups                 sync.Map                              // wait groups for each provider (thread-safe)
@@ -353,10 +357,12 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 	if config.RelayPlugins == nil {
 		config.RelayPlugins = make([]schemas.RelayPlugin, 0)
 	}
-	bifrost.llmPlugins.Store(&config.LLMPlugins)
-	bifrost.mcpPlugins.Store(&config.MCPPlugins)
-	bifrost.a2aPlugins.Store(&config.A2APlugins)
-	bifrost.relayPlugins.Store(&config.RelayPlugins)
+	// A plugin joins only the pipelines of the kinds it declares, as on reload.
+	bifrost.llmPlugins.Store(declaredPlugins(config.LLMPlugins, schemas.AsLLMPlugin))
+	bifrost.mcpPlugins.Store(declaredPlugins(config.MCPPlugins, schemas.AsMCPPlugin))
+	bifrost.a2aPlugins.Store(declaredPlugins(config.A2APlugins, schemas.AsA2APlugin))
+	bifrost.relayPlugins.Store(declaredPlugins(config.RelayPlugins, schemas.AsRelayPlugin))
+	bifrost.unadmittedPlugins = bifrost.configuredPluginsInNoPipeline(config)
 
 	// Initialize providers slice
 	bifrost.providers.Store(&[]schemas.Provider{})
@@ -3947,227 +3953,447 @@ func (bifrost *Bifrost) ContainerFileDeleteRequest(ctx *schemas.BifrostContext, 
 	return response.ContainerFileDeleteResponse, nil
 }
 
-// RemovePlugin removes a plugin from the server.
+// ErrPluginCleaningUp is returned when a reload names a plugin instance whose Cleanup, after an
+// earlier reload or removal replaced it, has not returned yet.
+var ErrPluginCleaningUp = errors.New("plugin instance is still being cleaned up")
+
+// ErrPluginsShutDown is returned when a reload names a plugin after Shutdown has taken over the
+// cleanup of every plugin the client holds.
+var ErrPluginsShutDown = errors.New("the client is shut down and installs no plugins")
+
+// RemovePlugin removes a plugin from the server. An instance held by several of the given
+// pipelines is cleaned up once, after it has left all of them. A configured plugin of this name
+// that Init admitted to no pipeline is cleaned up too.
 func (bifrost *Bifrost) RemovePlugin(name string, pluginTypes []schemas.PluginType) error {
+	bifrost.pluginSwapMu.Lock()
+	var removed []schemas.BasePlugin
+	var err error
 	for _, pluginType := range pluginTypes {
-		switch pluginType {
-		case schemas.PluginTypeLLM:
-			err := bifrost.removeLLMPlugin(name)
-			if err != nil {
-				return err
-			}
-		case schemas.PluginTypeMCP:
-			err := bifrost.removeMCPPlugin(name)
-			if err != nil {
-				return err
-			}
-		case schemas.PluginTypeA2A:
-			err := bifrost.removeA2APlugin(name)
-			if err != nil {
-				return err
-			}
-		case schemas.PluginTypeRelay:
-			err := bifrost.removeRelayPlugin(name)
-			if err != nil {
-				return err
-			}
+		var old []schemas.BasePlugin
+		old, err = bifrost.detachPlugin(pluginType, name)
+		removed = append(removed, old...)
+		if err != nil {
+			break
 		}
 	}
-	return nil
+	retiring := bifrost.retirePlugins(append(removed, bifrost.unadmittedNamed(name)...), nil)
+	bifrost.pluginSwapMu.Unlock()
+	bifrost.cleanupRetiredPlugins(retiring)
+	return err
 }
 
-// removeLLMPlugin removes an LLM plugin from the server.
-func (bifrost *Bifrost) removeLLMPlugin(name string) error {
+// unadmittedNamed returns the plugins of this name the client owns that are in no pipeline and
+// nothing has cleaned up yet. The caller holds pluginSwapMu.
+func (bifrost *Bifrost) unadmittedNamed(name string) []schemas.BasePlugin {
+	var named []schemas.BasePlugin
+	for _, p := range bifrost.unadmittedPlugins {
+		if p.GetName() == name {
+			named = append(named, p)
+		}
+	}
+	return named
+}
+
+// detachPlugin takes every plugin with this name out of one kind's pipeline and returns the
+// instances it held, without cleaning them up. It returns nil when that pipeline holds none.
+func (bifrost *Bifrost) detachPlugin(pluginType schemas.PluginType, name string) ([]schemas.BasePlugin, error) {
+	switch pluginType {
+	case schemas.PluginTypeLLM:
+		return bifrost.removeLLMPlugin(name)
+	case schemas.PluginTypeMCP:
+		return bifrost.removeMCPPlugin(name)
+	case schemas.PluginTypeA2A:
+		return bifrost.removeA2APlugin(name)
+	case schemas.PluginTypeRelay:
+		return bifrost.removeRelayPlugin(name)
+	}
+	return nil, nil
+}
+
+// retirePlugins picks, from instances just taken out of pipelines, each distinct one that is not
+// keep and is in no pipeline any more, and marks it as being cleaned up so a reload cannot put it
+// back before its Cleanup returns. The caller holds pluginSwapMu.
+func (bifrost *Bifrost) retirePlugins(detached []schemas.BasePlugin, keep schemas.BasePlugin) []schemas.BasePlugin {
+	var retiring []schemas.BasePlugin
+	for _, p := range detached {
+		if p == nil || schemas.SamePluginInstance(p, keep) || bifrost.pluginInstalled(p) || slices.ContainsFunc(retiring, func(q schemas.BasePlugin) bool {
+			return schemas.SamePluginInstance(p, q)
+		}) {
+			continue
+		}
+		retiring = append(retiring, p)
+		// Its cleanup is this retirement's now, not shutdown's.
+		bifrost.unadmittedPlugins = slices.DeleteFunc(bifrost.unadmittedPlugins, func(q schemas.BasePlugin) bool {
+			return schemas.SamePluginInstance(p, q)
+		})
+	}
+	bifrost.retiringPlugins = append(bifrost.retiringPlugins, retiring...)
+	return retiring
+}
+
+// cleanupRetiredPlugins calls Cleanup on each instance retirePlugins picked, without holding
+// pluginSwapMu, so a Cleanup may itself reload or remove plugins. Each instance can be installed
+// again once its Cleanup has returned.
+func (bifrost *Bifrost) cleanupRetiredPlugins(retiring []schemas.BasePlugin) {
+	for _, p := range retiring {
+		if err := p.Cleanup(); err != nil {
+			bifrost.logger.Warn("failed to cleanup old plugin %s: %v", p.GetName(), err)
+		}
+		bifrost.pluginSwapMu.Lock()
+		if i := slices.IndexFunc(bifrost.retiringPlugins, func(q schemas.BasePlugin) bool { return schemas.SamePluginInstance(p, q) }); i >= 0 {
+			bifrost.retiringPlugins = slices.Delete(bifrost.retiringPlugins, i, i+1)
+		}
+		bifrost.pluginSwapMu.Unlock()
+	}
+}
+
+// claimPluginsForShutdown empties every pipeline and the list of configured plugins admitted to
+// none, and returns each distinct instance they held, marked as being cleaned up. From then on
+// no reload installs a plugin, and a removal or a second shutdown finds nothing to clean, so a
+// Cleanup that removes or reloads plugins cannot have an instance cleaned twice. An instance
+// another removal is cleaning up right now stays that removal's.
+func (bifrost *Bifrost) claimPluginsForShutdown() []schemas.BasePlugin {
+	bifrost.pluginSwapMu.Lock()
+	defer bifrost.pluginSwapMu.Unlock()
+	bifrost.pluginsShutDown = true
+	var held []schemas.BasePlugin
+	held = appendPipeline(held, bifrost.llmPlugins.Swap(&[]schemas.LLMPlugin{}))
+	held = appendPipeline(held, bifrost.mcpPlugins.Swap(&[]schemas.MCPPlugin{}))
+	held = appendPipeline(held, bifrost.a2aPlugins.Swap(&[]schemas.A2APlugin{}))
+	held = appendPipeline(held, bifrost.relayPlugins.Swap(&[]schemas.RelayPlugin{}))
+	held = append(held, bifrost.unadmittedPlugins...)
+	bifrost.unadmittedPlugins = nil
+	var claimed []schemas.BasePlugin
+	for _, p := range held {
+		same := func(q schemas.BasePlugin) bool { return schemas.SamePluginInstance(p, q) }
+		if p == nil || slices.ContainsFunc(claimed, same) || slices.ContainsFunc(bifrost.retiringPlugins, same) {
+			continue
+		}
+		claimed = append(claimed, p)
+	}
+	bifrost.retiringPlugins = append(bifrost.retiringPlugins, claimed...)
+	return claimed
+}
+
+// appendPipeline appends the plugins of a pipeline list to out.
+func appendPipeline[T schemas.BasePlugin](out []schemas.BasePlugin, list *[]T) []schemas.BasePlugin {
+	if list == nil {
+		return out
+	}
+	for _, p := range *list {
+		out = append(out, p)
+	}
+	return out
+}
+
+// pluginInstalled reports whether any core pipeline holds instance p.
+func (bifrost *Bifrost) pluginInstalled(p schemas.BasePlugin) bool {
+	same := func(q schemas.BasePlugin) bool { return schemas.SamePluginInstance(p, q) }
+	return pipelineHolds(bifrost.llmPlugins.Load(), same) || pipelineHolds(bifrost.mcpPlugins.Load(), same) ||
+		pipelineHolds(bifrost.a2aPlugins.Load(), same) || pipelineHolds(bifrost.relayPlugins.Load(), same)
+}
+
+// pipelineHolds reports whether a pipeline list holds a plugin matching same.
+func pipelineHolds[T schemas.BasePlugin](list *[]T, same func(schemas.BasePlugin) bool) bool {
+	if list == nil {
+		return false
+	}
+	return slices.ContainsFunc(*list, func(p T) bool { return same(p) })
+}
+
+// removeLLMPlugin removes an LLM plugin from the server and returns every instance
+// of the name its pipeline held.
+func (bifrost *Bifrost) removeLLMPlugin(name string) ([]schemas.BasePlugin, error) {
 	for {
 		oldPlugins := bifrost.llmPlugins.Load()
 		if oldPlugins == nil {
-			return nil
+			return nil, nil
 		}
-		var pluginToCleanup schemas.LLMPlugin
-		found := false
+		var detached []schemas.BasePlugin
 		// Create new slice without the plugin to remove
 		newPlugins := make([]schemas.LLMPlugin, 0, len(*oldPlugins))
 		for _, p := range *oldPlugins {
 			if p.GetName() == name {
-				pluginToCleanup = p
+				detached = append(detached, p)
 				bifrost.logger.Debug("removing LLM plugin %s", name)
-				found = true
 			} else {
 				newPlugins = append(newPlugins, p)
 			}
 		}
-		if !found {
-			return nil
+		if len(detached) == 0 {
+			return nil, nil
 		}
 		// Atomic compare-and-swap
 		if bifrost.llmPlugins.CompareAndSwap(oldPlugins, &newPlugins) {
-			// Cleanup the old plugin
-			err := pluginToCleanup.Cleanup()
-			if err != nil {
-				bifrost.logger.Warn("failed to cleanup old LLM plugin %s: %v", pluginToCleanup.GetName(), err)
-			}
-			return nil
+			return detached, nil
 		}
 		// Retrying as swapping did not work
 	}
 }
 
-// removeMCPPlugin removes an MCP plugin from the server.
-func (bifrost *Bifrost) removeMCPPlugin(name string) error {
+// removeMCPPlugin removes an MCP plugin from the server and returns every instance
+// of the name its pipeline held.
+func (bifrost *Bifrost) removeMCPPlugin(name string) ([]schemas.BasePlugin, error) {
 	for {
 		oldPlugins := bifrost.mcpPlugins.Load()
 		if oldPlugins == nil {
-			return nil
+			return nil, nil
 		}
-		var pluginToCleanup schemas.MCPPlugin
-		found := false
+		var detached []schemas.BasePlugin
 		// Create new slice without the plugin to remove
 		newPlugins := make([]schemas.MCPPlugin, 0, len(*oldPlugins))
 		for _, p := range *oldPlugins {
 			if p.GetName() == name {
-				pluginToCleanup = p
+				detached = append(detached, p)
 				bifrost.logger.Debug("removing MCP plugin %s", name)
-				found = true
 			} else {
 				newPlugins = append(newPlugins, p)
 			}
 		}
-		if !found {
-			return nil
+		if len(detached) == 0 {
+			return nil, nil
 		}
 		// Atomic compare-and-swap
 		if bifrost.mcpPlugins.CompareAndSwap(oldPlugins, &newPlugins) {
-			// Cleanup the old plugin
-			err := pluginToCleanup.Cleanup()
-			if err != nil {
-				bifrost.logger.Warn("failed to cleanup old MCP plugin %s: %v", pluginToCleanup.GetName(), err)
-			}
-			return nil
+			return detached, nil
 		}
 		// Retrying as swapping did not work
 	}
 }
 
-// removeA2APlugin removes an A2A plugin from the server.
-func (bifrost *Bifrost) removeA2APlugin(name string) error {
+// removeA2APlugin removes an A2A plugin from the server and returns every instance
+// of the name its pipeline held.
+func (bifrost *Bifrost) removeA2APlugin(name string) ([]schemas.BasePlugin, error) {
 	for {
 		oldPlugins := bifrost.a2aPlugins.Load()
 		if oldPlugins == nil {
-			return nil
+			return nil, nil
 		}
-		var pluginToCleanup schemas.A2APlugin
-		found := false
+		var detached []schemas.BasePlugin
 		// Create new slice without the plugin to remove
 		newPlugins := make([]schemas.A2APlugin, 0, len(*oldPlugins))
 		for _, p := range *oldPlugins {
 			if p.GetName() == name {
-				pluginToCleanup = p
+				detached = append(detached, p)
 				bifrost.logger.Debug("removing A2A plugin %s", name)
-				found = true
 			} else {
 				newPlugins = append(newPlugins, p)
 			}
 		}
-		if !found {
-			return nil
+		if len(detached) == 0 {
+			return nil, nil
 		}
 		// Atomic compare-and-swap
 		if bifrost.a2aPlugins.CompareAndSwap(oldPlugins, &newPlugins) {
-			// Cleanup the old plugin
-			err := pluginToCleanup.Cleanup()
-			if err != nil {
-				bifrost.logger.Warn("failed to cleanup old A2A plugin %s: %v", pluginToCleanup.GetName(), err)
-			}
-			return nil
+			return detached, nil
 		}
 		// Retrying as swapping did not work
 	}
 }
 
-// removeRelayPlugin removes a Relays plugin from the server.
-func (bifrost *Bifrost) removeRelayPlugin(name string) error {
+// removeRelayPlugin removes a Relays plugin from the server and returns every instance
+// of the name its pipeline held.
+func (bifrost *Bifrost) removeRelayPlugin(name string) ([]schemas.BasePlugin, error) {
 	for {
 		oldPlugins := bifrost.relayPlugins.Load()
 		if oldPlugins == nil {
-			return nil
+			return nil, nil
 		}
-		var pluginToCleanup schemas.RelayPlugin
-		found := false
+		var detached []schemas.BasePlugin
 		// Create new slice without the plugin to remove
 		newPlugins := make([]schemas.RelayPlugin, 0, len(*oldPlugins))
 		for _, p := range *oldPlugins {
 			if p.GetName() == name {
-				pluginToCleanup = p
+				detached = append(detached, p)
 				bifrost.logger.Debug("removing Relays plugin %s", name)
-				found = true
 			} else {
 				newPlugins = append(newPlugins, p)
 			}
 		}
-		if !found {
-			return nil
+		if len(detached) == 0 {
+			return nil, nil
 		}
 		// Atomic compare-and-swap
 		if bifrost.relayPlugins.CompareAndSwap(oldPlugins, &newPlugins) {
-			// Cleanup the old plugin
-			err := pluginToCleanup.Cleanup()
-			if err != nil {
-				bifrost.logger.Warn("failed to cleanup old Relays plugin %s: %v", pluginToCleanup.GetName(), err)
-			}
-			return nil
+			return detached, nil
 		}
 		// Retrying as swapping did not work
 	}
 }
 
-// ReloadPlugin reloads a plugin with new instance
-// During the reload - it's stop the world phase where we take a global lock on the plugin mutex
+// ReloadPlugin reloads a plugin with new instance. The new instance joins exactly the requested
+// kinds' pipelines, and the instance it replaces leaves every pipeline, so a kind the caller
+// leaves out ends up without the plugin even when the new instance declares it. Every requested
+// kind is checked before any pipeline changes, so a kind the new instance declines leaves every
+// pipeline as it was. The replaced instance is cleaned up once, after it has left every pipeline.
+// An installed instance reloaded with no kind at all leaves its pipelines with nothing serving it,
+// and is cleaned up once too: at shutdown, or when its name is removed or reloaded with another
+// instance.
 func (bifrost *Bifrost) ReloadPlugin(plugin schemas.BasePlugin, pluginTypes []schemas.PluginType) error {
 	for _, pluginType := range pluginTypes {
+		var ok bool
 		switch pluginType {
 		case schemas.PluginTypeLLM:
-			llmPlugin, ok := plugin.(schemas.LLMPlugin)
-			if !ok {
-				return fmt.Errorf("plugin %s is not an LLMPlugin", plugin.GetName())
-			}
-			err := bifrost.reloadLLMPlugin(llmPlugin)
-			if err != nil {
-				return err
-			}
+			_, ok = schemas.AsLLMPlugin(plugin)
 		case schemas.PluginTypeMCP:
-			mcpPlugin, ok := plugin.(schemas.MCPPlugin)
-			if !ok {
-				return fmt.Errorf("plugin %s is not an MCPPlugin", plugin.GetName())
-			}
-			err := bifrost.reloadMCPPlugin(mcpPlugin)
-			if err != nil {
-				return err
-			}
+			_, ok = schemas.AsMCPPlugin(plugin)
 		case schemas.PluginTypeA2A:
-			a2aPlugin, ok := plugin.(schemas.A2APlugin)
-			if !ok {
-				return fmt.Errorf("plugin %s is not an A2APlugin", plugin.GetName())
-			}
-			err := bifrost.reloadA2APlugin(a2aPlugin)
-			if err != nil {
-				return err
-			}
+			_, ok = schemas.AsA2APlugin(plugin)
 		case schemas.PluginTypeRelay:
-			relaysPlugin, ok := plugin.(schemas.RelayPlugin)
-			if !ok {
-				return fmt.Errorf("plugin %s is not a RelayPlugin", plugin.GetName())
-			}
-			err := bifrost.reloadRelayPlugin(relaysPlugin)
-			if err != nil {
-				return err
-			}
+			_, ok = schemas.AsRelayPlugin(plugin)
+		case schemas.PluginTypeHTTP:
+			_, ok = schemas.AsHTTPTransportPlugin(plugin)
+		case schemas.PluginTypeObservability:
+			_, ok = schemas.AsObservabilityPlugin(plugin)
+		case schemas.PluginTypeMCPConnection:
+			_, ok = schemas.AsMCPConnectionPlugin(plugin)
+		default:
+			return fmt.Errorf("unknown plugin type %q", pluginType)
+		}
+		if !ok {
+			return fmt.Errorf("plugin %s is not a %s plugin", plugin.GetName(), pluginType)
+		}
+	}
+	if slices.Contains(pluginTypes, schemas.PluginTypeMCPConnection) && !slices.Contains(pluginTypes, schemas.PluginTypeMCP) {
+		return fmt.Errorf("plugin %s: mcp_connection hooks run in the mcp pipeline, so a reload that asks for them must ask for mcp too", plugin.GetName())
+	}
+	return bifrost.swapPlugin(plugin, pluginTypes)
+}
+
+// swapPlugin puts plugin into each given kind's pipeline, takes the instance it replaces out
+// of every other pipeline and cleans up the instances it replaced, also when it stops early on
+// an error. Pipeline changes run one reload or removal at a time, so overlapping reloads of one
+// name cannot take out the instance the other installed. A configured plugin of the same name
+// that is in no pipeline and the client still owns counts as replaced. Cleanup runs after the
+// lock is released;
+// until it returns, a reload of the instance being cleaned up is refused with ErrPluginCleaningUp.
+// Once Shutdown has taken over the plugins, every reload is refused with ErrPluginsShutDown.
+func (bifrost *Bifrost) swapPlugin(plugin schemas.BasePlugin, pluginTypes []schemas.PluginType) error {
+	bifrost.pluginSwapMu.Lock()
+	if bifrost.pluginsShutDown {
+		bifrost.pluginSwapMu.Unlock()
+		return fmt.Errorf("plugin %s: %w", plugin.GetName(), ErrPluginsShutDown)
+	}
+	if slices.ContainsFunc(bifrost.retiringPlugins, func(q schemas.BasePlugin) bool { return schemas.SamePluginInstance(plugin, q) }) {
+		bifrost.pluginSwapMu.Unlock()
+		return fmt.Errorf("plugin %s: %w", plugin.GetName(), ErrPluginCleaningUp)
+	}
+	var replaced []schemas.BasePlugin
+	err := bifrost.installPlugin(plugin, pluginTypes, &replaced)
+	retiring := bifrost.retirePlugins(append(replaced, bifrost.unadmittedNamed(plugin.GetName())...), plugin)
+	if err == nil {
+		bifrost.keepOwningOutsidePipelines(plugin, pluginTypes, replaced)
+	}
+	bifrost.pluginSwapMu.Unlock()
+	bifrost.cleanupRetiredPlugins(retiring)
+	return err
+}
+
+// keepOwningOutsidePipelines keeps the cleanup of an instance a reload took out of its last
+// pipeline without putting it in another, when none of the requested kinds runs outside the
+// client's pipelines, so nothing else serves it: it is then cleaned up like a configured plugin
+// admitted to no pipeline. An instance no pipeline held before the reload was never the
+// client's to clean up, and one reloaded with a kind that runs elsewhere is the cleanup of
+// whoever serves that kind. An instance the reload left in a pipeline, or with a kind that runs
+// elsewhere, leaves the list of plugins in no pipeline, since something serves it now. The caller
+// holds pluginSwapMu.
+func (bifrost *Bifrost) keepOwningOutsidePipelines(plugin schemas.BasePlugin, pluginTypes []schemas.PluginType, detached []schemas.BasePlugin) {
+	same := func(q schemas.BasePlugin) bool { return schemas.SamePluginInstance(plugin, q) }
+	servedElsewhere := slices.ContainsFunc(pluginTypes, func(kind schemas.PluginType) bool {
+		return !slices.Contains(pipelinePluginTypes, kind)
+	})
+	if servedElsewhere || bifrost.pluginInstalled(plugin) {
+		bifrost.unadmittedPlugins = slices.DeleteFunc(bifrost.unadmittedPlugins, same)
+		return
+	}
+	if slices.ContainsFunc(detached, same) && !slices.ContainsFunc(bifrost.unadmittedPlugins, same) {
+		bifrost.unadmittedPlugins = append(bifrost.unadmittedPlugins, plugin)
+	}
+}
+
+// installPlugin makes swapPlugin's pipeline changes, appending each instance it takes out to
+// replaced. The caller holds pluginSwapMu.
+func (bifrost *Bifrost) installPlugin(plugin schemas.BasePlugin, pluginTypes []schemas.PluginType, replaced *[]schemas.BasePlugin) error {
+	for _, pluginType := range pluginTypes {
+		var old schemas.BasePlugin
+		var err error
+		switch pluginType {
+		case schemas.PluginTypeLLM:
+			llmPlugin, _ := schemas.AsLLMPlugin(plugin)
+			old, err = bifrost.reloadLLMPlugin(llmPlugin)
+		case schemas.PluginTypeMCP:
+			mcpPlugin, _ := schemas.AsMCPPlugin(plugin)
+			old, err = bifrost.reloadMCPPlugin(mcpPlugin)
+		case schemas.PluginTypeA2A:
+			a2aPlugin, _ := schemas.AsA2APlugin(plugin)
+			old, err = bifrost.reloadA2APlugin(a2aPlugin)
+		case schemas.PluginTypeRelay:
+			relayPlugin, _ := schemas.AsRelayPlugin(plugin)
+			old, err = bifrost.reloadRelayPlugin(relayPlugin)
+		}
+		if old != nil {
+			*replaced = append(*replaced, old)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	// A new instance can have fewer hook kinds than the one it replaces, as a scripted plugin
+	// edited to drop its LLM hooks does. Take the old instance out of every pipeline the new
+	// one no longer belongs to; for a kind the plugin never had this finds nothing.
+	for _, kind := range pipelinePluginTypes {
+		if slices.Contains(pluginTypes, kind) {
+			continue
+		}
+		old, err := bifrost.detachPlugin(kind, plugin.GetName())
+		*replaced = append(*replaced, old...)
+		if err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
+// configuredPluginsInNoPipeline returns each distinct plugin in the four configured lists that no
+// pipeline admitted, because it declines the kind of every list that names it. The client still
+// owns their cleanup: they were handed to it, whether or not a hook runs.
+func (bifrost *Bifrost) configuredPluginsInNoPipeline(config schemas.BifrostConfig) []schemas.BasePlugin {
+	var out []schemas.BasePlugin
+	out = appendUninstalled(bifrost, out, config.LLMPlugins)
+	out = appendUninstalled(bifrost, out, config.MCPPlugins)
+	out = appendUninstalled(bifrost, out, config.A2APlugins)
+	out = appendUninstalled(bifrost, out, config.RelayPlugins)
+	return out
+}
+
+// appendUninstalled appends to out each plugin of list that no pipeline holds and out lacks.
+func appendUninstalled[T schemas.BasePlugin](bifrost *Bifrost, out []schemas.BasePlugin, list []T) []schemas.BasePlugin {
+	for _, p := range list {
+		var base schemas.BasePlugin = p
+		if base == nil || bifrost.pluginInstalled(base) || slices.ContainsFunc(out, func(q schemas.BasePlugin) bool { return schemas.SamePluginInstance(base, q) }) {
+			continue
+		}
+		out = append(out, base)
+	}
+	return out
+}
+
+// declaredPlugins returns the plugins in list that as admits to its kind, in list order.
+func declaredPlugins[T schemas.BasePlugin](list []T, as func(schemas.BasePlugin) (T, bool)) *[]T {
+	out := make([]T, 0, len(list))
+	for _, p := range list {
+		if admitted, ok := as(p); ok {
+			out = append(out, admitted)
+		}
+	}
+	return &out
+}
+
+// pipelinePluginTypes are the plugin kinds core keeps a pipeline for.
+var pipelinePluginTypes = []schemas.PluginType{schemas.PluginTypeLLM, schemas.PluginTypeMCP, schemas.PluginTypeA2A, schemas.PluginTypeRelay}
+
 // reloadLLMPlugin reloads an LLM plugin with new instance
-func (bifrost *Bifrost) reloadLLMPlugin(plugin schemas.LLMPlugin) error {
+func (bifrost *Bifrost) reloadLLMPlugin(plugin schemas.LLMPlugin) (schemas.BasePlugin, error) {
 	for {
 		var pluginToCleanup schemas.LLMPlugin
 		found := false
@@ -4185,7 +4411,7 @@ func (bifrost *Bifrost) reloadLLMPlugin(plugin schemas.LLMPlugin) error {
 
 		for i, p := range newPlugins {
 			if p.GetName() == plugin.GetName() {
-				// Cleaning up old plugin before replacing it
+				// ReloadPlugin cleans up the replaced instance once it has left every pipeline.
 				pluginToCleanup = p
 				bifrost.logger.Debug("replacing LLM plugin %s with new instance", plugin.GetName())
 				newPlugins[i] = plugin
@@ -4200,34 +4426,30 @@ func (bifrost *Bifrost) reloadLLMPlugin(plugin schemas.LLMPlugin) error {
 		}
 		// Atomic compare-and-swap
 		if bifrost.llmPlugins.CompareAndSwap(oldPlugins, &newPlugins) {
-			// Cleanup the old plugin
-			if found && pluginToCleanup != nil {
-				err := pluginToCleanup.Cleanup()
-				if err != nil {
-					bifrost.logger.Warn("failed to cleanup old LLM plugin %s: %v", pluginToCleanup.GetName(), err)
-				}
+			if found {
+				return pluginToCleanup, nil
 			}
-			return nil
+			return nil, nil
 		}
 		// Retrying as swapping did not work
 	}
 }
 
 // reloadMCPPlugin reloads an MCP plugin with new instance
-func (bifrost *Bifrost) reloadMCPPlugin(plugin schemas.MCPPlugin) error {
+func (bifrost *Bifrost) reloadMCPPlugin(plugin schemas.MCPPlugin) (schemas.BasePlugin, error) {
 	for {
 		var pluginToCleanup schemas.MCPPlugin
 		found := false
 		oldPlugins := bifrost.mcpPlugins.Load()
 		if oldPlugins == nil {
-			return nil
+			return nil, nil
 		}
 		// Create new slice with replaced plugin
 		newPlugins := make([]schemas.MCPPlugin, len(*oldPlugins))
 		copy(newPlugins, *oldPlugins)
 		for i, p := range newPlugins {
 			if p.GetName() == plugin.GetName() {
-				// Cleaning up old plugin before replacing it
+				// ReloadPlugin cleans up the replaced instance once it has left every pipeline.
 				pluginToCleanup = p
 				bifrost.logger.Debug("replacing MCP plugin %s with new instance", plugin.GetName())
 				newPlugins[i] = plugin
@@ -4242,34 +4464,30 @@ func (bifrost *Bifrost) reloadMCPPlugin(plugin schemas.MCPPlugin) error {
 		}
 		// Atomic compare-and-swap
 		if bifrost.mcpPlugins.CompareAndSwap(oldPlugins, &newPlugins) {
-			// Cleanup the old plugin
-			if found && pluginToCleanup != nil {
-				err := pluginToCleanup.Cleanup()
-				if err != nil {
-					bifrost.logger.Warn("failed to cleanup old MCP plugin %s: %v", pluginToCleanup.GetName(), err)
-				}
+			if found {
+				return pluginToCleanup, nil
 			}
-			return nil
+			return nil, nil
 		}
 		// Retrying as swapping did not work
 	}
 }
 
 // reloadA2APlugin reloads an A2A plugin with new instance
-func (bifrost *Bifrost) reloadA2APlugin(plugin schemas.A2APlugin) error {
+func (bifrost *Bifrost) reloadA2APlugin(plugin schemas.A2APlugin) (schemas.BasePlugin, error) {
 	for {
 		var pluginToCleanup schemas.A2APlugin
 		found := false
 		oldPlugins := bifrost.a2aPlugins.Load()
 		if oldPlugins == nil {
-			return nil
+			return nil, nil
 		}
 		// Create new slice with replaced plugin
 		newPlugins := make([]schemas.A2APlugin, len(*oldPlugins))
 		copy(newPlugins, *oldPlugins)
 		for i, p := range newPlugins {
 			if p.GetName() == plugin.GetName() {
-				// Cleaning up old plugin before replacing it
+				// ReloadPlugin cleans up the replaced instance once it has left every pipeline.
 				pluginToCleanup = p
 				bifrost.logger.Debug("replacing A2A plugin %s with new instance", plugin.GetName())
 				newPlugins[i] = plugin
@@ -4284,34 +4502,30 @@ func (bifrost *Bifrost) reloadA2APlugin(plugin schemas.A2APlugin) error {
 		}
 		// Atomic compare-and-swap
 		if bifrost.a2aPlugins.CompareAndSwap(oldPlugins, &newPlugins) {
-			// Cleanup the old plugin
-			if found && pluginToCleanup != nil {
-				err := pluginToCleanup.Cleanup()
-				if err != nil {
-					bifrost.logger.Warn("failed to cleanup old A2A plugin %s: %v", pluginToCleanup.GetName(), err)
-				}
+			if found {
+				return pluginToCleanup, nil
 			}
-			return nil
+			return nil, nil
 		}
 		// Retrying as swapping did not work
 	}
 }
 
 // reloadRelayPlugin reloads a Relays plugin with new instance
-func (bifrost *Bifrost) reloadRelayPlugin(plugin schemas.RelayPlugin) error {
+func (bifrost *Bifrost) reloadRelayPlugin(plugin schemas.RelayPlugin) (schemas.BasePlugin, error) {
 	for {
 		var pluginToCleanup schemas.RelayPlugin
 		found := false
 		oldPlugins := bifrost.relayPlugins.Load()
 		if oldPlugins == nil {
-			return nil
+			return nil, nil
 		}
 		// Create new slice with replaced plugin
 		newPlugins := make([]schemas.RelayPlugin, len(*oldPlugins))
 		copy(newPlugins, *oldPlugins)
 		for i, p := range newPlugins {
 			if p.GetName() == plugin.GetName() {
-				// Cleaning up old plugin before replacing it
+				// ReloadPlugin cleans up the replaced instance once it has left every pipeline.
 				pluginToCleanup = p
 				bifrost.logger.Debug("replacing Relays plugin %s with new instance", plugin.GetName())
 				newPlugins[i] = plugin
@@ -4326,14 +4540,10 @@ func (bifrost *Bifrost) reloadRelayPlugin(plugin schemas.RelayPlugin) error {
 		}
 		// Atomic compare-and-swap
 		if bifrost.relayPlugins.CompareAndSwap(oldPlugins, &newPlugins) {
-			// Cleanup the old plugin
-			if found && pluginToCleanup != nil {
-				err := pluginToCleanup.Cleanup()
-				if err != nil {
-					bifrost.logger.Warn("failed to cleanup old Relays plugin %s: %v", pluginToCleanup.GetName(), err)
-				}
+			if found {
+				return pluginToCleanup, nil
 			}
-			return nil
+			return nil, nil
 		}
 		// Retrying as swapping did not work
 	}
@@ -11217,7 +11427,7 @@ func (p *PluginPipeline) RunMCPPreConnectionHooks(ctx *schemas.BifrostContext, r
 		shortCircuit = nil
 		err = nil
 
-		if cp, ok := plugin.(schemas.MCPConnectionPlugin); ok {
+		if cp, ok := schemas.AsMCPConnectionPlugin(plugin); ok {
 			req, shortCircuit, err = cp.PreMCPConnectionHook(pluginCtx, req)
 		} else {
 			// Plugin only implements MCPPlugin — Connect is invisible to it.
@@ -11277,7 +11487,7 @@ func (p *PluginPipeline) RunMCPPostConnectionHooks(ctx *schemas.BifrostContext, 
 		pluginCtx := ctx.WithPluginScope(&pluginName)
 		err = nil
 
-		cp, ok := plugin.(schemas.MCPConnectionPlugin)
+		cp, ok := schemas.AsMCPConnectionPlugin(plugin)
 		if !ok {
 			pluginCtx.ReleasePluginScope()
 			p.tracer.EndSpan(handle, schemas.SpanStatusOk, "skipped (not MCPConnectionPlugin)")
@@ -12645,22 +12855,6 @@ func (bifrost *Bifrost) Shutdown() {
 		tracerWrapper.tracer.Stop()
 	}
 
-	// Cleanup plugins
-	if llmPlugins := bifrost.llmPlugins.Load(); llmPlugins != nil {
-		for _, plugin := range *llmPlugins {
-			err := plugin.Cleanup()
-			if err != nil {
-				bifrost.logger.Warn(fmt.Sprintf("Error cleaning up LLM plugin: %s", err.Error()))
-			}
-		}
-	}
-	if mcpPlugins := bifrost.mcpPlugins.Load(); mcpPlugins != nil {
-		for _, plugin := range *mcpPlugins {
-			err := plugin.Cleanup()
-			if err != nil {
-				bifrost.logger.Warn(fmt.Sprintf("Error cleaning up MCP plugin: %s", err.Error()))
-			}
-		}
-	}
+	bifrost.cleanupRetiredPlugins(bifrost.claimPluginsForShutdown())
 	bifrost.logger.Info("all request channels closed")
 }

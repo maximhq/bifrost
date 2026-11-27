@@ -3,7 +3,9 @@ package schemas
 
 import (
 	"context"
+	"math"
 	"net/textproto"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -652,4 +654,163 @@ type OverheadSpanConsumer interface {
 // RawPayloadConsumer opts a connector into raw provider bodies. Unimplemented means no.
 type RawPayloadConsumer interface {
 	ConsumesRawPayloads() bool
+}
+
+// Kinds of plugin a PluginTypeDeclarer can decline besides the pipeline PluginType values.
+// Neither is ever reported in PluginStatus.Types. PluginTypeMCPConnection only counts together
+// with PluginTypeMCP, since connection hooks run through the MCP pipeline.
+const (
+	PluginTypeObservability PluginType = "observability"
+	PluginTypeMCPConnection PluginType = "mcp_connection"
+)
+
+// PluginTypeDeclarer is implemented by a plugin whose Go type has every hook method but whose
+// hooks are only known at load time, such as a scripted plugin. DeclaresPluginType reports
+// whether the plugin has any hook of kind t; a plugin that does not is left out of that kind's
+// pipeline entirely instead of being called with a hook that does nothing. A plugin that does
+// not implement PluginTypeDeclarer belongs to every kind whose interface its Go type satisfies.
+//
+// Use the As*Plugin functions below, never a bare type assertion, to decide whether a plugin
+// joins a pipeline.
+type PluginTypeDeclarer interface {
+	DeclaresPluginType(t PluginType) bool
+}
+
+// declines reports whether p is a PluginTypeDeclarer that has no hook of kind t.
+func declines(p BasePlugin, t PluginType) bool {
+	d, ok := p.(PluginTypeDeclarer)
+	return ok && !d.DeclaresPluginType(t)
+}
+
+// SamePluginInstance reports whether a and b are the same plugin instance. Pointers compare by
+// address. A value-receiver plugin is the same instance when every map, slice, pointer, channel
+// and function it holds is the same one and its other fields hold the same bits: a copy of a
+// value is the same instance, and a value built separately, with maps of its own, is not.
+// Functions compare by their code, so two values that differ only in what their closures capture
+// count as one instance; a plugin whose instances must be told apart is a pointer.
+func SamePluginInstance(a, b BasePlugin) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta := reflect.TypeOf(a)
+	if ta != reflect.TypeOf(b) {
+		return false
+	}
+	if ta.Kind() == reflect.Pointer {
+		return a == b
+	}
+	// A value is compared field by field, never with ==: a value holding a NaN does not equal
+	// itself, and one holding a map, slice or function cannot be compared at all.
+	return sameReferences(reflect.ValueOf(a), reflect.ValueOf(b))
+}
+
+// sameReferences compares two values of one type field by field, comparing maps, slices,
+// pointers, channels and functions by what they point at rather than by their contents.
+func sameReferences(a, b reflect.Value) bool {
+	switch a.Kind() {
+	case reflect.Map, reflect.Pointer, reflect.Chan, reflect.Func, reflect.UnsafePointer:
+		return a.Pointer() == b.Pointer()
+	case reflect.Slice:
+		return a.Pointer() == b.Pointer() && a.Len() == b.Len() && a.Cap() == b.Cap()
+	case reflect.Interface:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() && b.IsNil()
+		}
+		return a.Elem().Type() == b.Elem().Type() && sameReferences(a.Elem(), b.Elem())
+	case reflect.Struct:
+		for i := 0; i < a.NumField(); i++ {
+			if !sameReferences(a.Field(i), b.Field(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Array:
+		for i := 0; i < a.Len(); i++ {
+			if !sameReferences(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Bool:
+		return a.Bool() == b.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return a.Int() == b.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return a.Uint() == b.Uint()
+	case reflect.Float32, reflect.Float64:
+		return math.Float64bits(a.Float()) == math.Float64bits(b.Float())
+	case reflect.Complex64, reflect.Complex128:
+		x, y := a.Complex(), b.Complex()
+		return math.Float64bits(real(x)) == math.Float64bits(real(y)) && math.Float64bits(imag(x)) == math.Float64bits(imag(y))
+	case reflect.String:
+		return a.String() == b.String()
+	}
+	return false
+}
+
+// AsLLMPlugin returns p as an LLMPlugin when it implements one and has not declined LLM hooks.
+func AsLLMPlugin(p BasePlugin) (LLMPlugin, bool) {
+	llm, ok := p.(LLMPlugin)
+	if !ok || declines(p, PluginTypeLLM) {
+		return nil, false
+	}
+	return llm, true
+}
+
+// AsMCPPlugin returns p as an MCPPlugin when it implements one and has not declined MCP hooks.
+func AsMCPPlugin(p BasePlugin) (MCPPlugin, bool) {
+	mcp, ok := p.(MCPPlugin)
+	if !ok || declines(p, PluginTypeMCP) {
+		return nil, false
+	}
+	return mcp, true
+}
+
+// AsA2APlugin returns p as an A2APlugin when it implements one and has not declined A2A hooks.
+func AsA2APlugin(p BasePlugin) (A2APlugin, bool) {
+	a2a, ok := p.(A2APlugin)
+	if !ok || declines(p, PluginTypeA2A) {
+		return nil, false
+	}
+	return a2a, true
+}
+
+// AsRelayPlugin returns p as a RelayPlugin when it implements one and has not declined relay hooks.
+func AsRelayPlugin(p BasePlugin) (RelayPlugin, bool) {
+	relay, ok := p.(RelayPlugin)
+	if !ok || declines(p, PluginTypeRelay) {
+		return nil, false
+	}
+	return relay, true
+}
+
+// AsHTTPTransportPlugin returns p as an HTTPTransportPlugin when it implements one and has not
+// declined HTTP transport hooks.
+func AsHTTPTransportPlugin(p BasePlugin) (HTTPTransportPlugin, bool) {
+	http, ok := p.(HTTPTransportPlugin)
+	if !ok || declines(p, PluginTypeHTTP) {
+		return nil, false
+	}
+	return http, true
+}
+
+// AsObservabilityPlugin returns p as an ObservabilityPlugin when it implements one and has not
+// declined Inject.
+func AsObservabilityPlugin(p BasePlugin) (ObservabilityPlugin, bool) {
+	obs, ok := p.(ObservabilityPlugin)
+	if !ok || declines(p, PluginTypeObservability) {
+		return nil, false
+	}
+	return obs, true
+}
+
+// AsMCPConnectionPlugin returns p as an MCPConnectionPlugin when it implements one and has
+// declined neither MCP connection hooks nor MCP hooks. Connection hooks run only for the plugins
+// in the MCP pipeline, so a declarer with connection hooks must declare PluginTypeMCP as well.
+func AsMCPConnectionPlugin(p BasePlugin) (MCPConnectionPlugin, bool) {
+	conn, ok := p.(MCPConnectionPlugin)
+	if !ok || declines(p, PluginTypeMCPConnection) || declines(p, PluginTypeMCP) {
+		return nil, false
+	}
+	return conn, true
 }
