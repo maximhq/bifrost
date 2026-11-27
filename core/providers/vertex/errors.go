@@ -116,6 +116,12 @@ func parseVertexErrorBody(resp *fasthttp.Response) *schemas.BifrostError {
 		}
 	}
 	bifrostErr := createError(openAIErr.Error.Message, openAIStatus)
+	// Only an OpenAI-shaped body (it has a type) carries a real code and param; a Google
+	// body's code is the HTTP status.
+	if openAIErr.Error.Type != nil {
+		bifrostErr.Error.Code = openAIErr.Error.Code
+		bifrostErr.Error.Param = openAIErr.Error.Param
+	}
 	gemini.ApplyRetryInfo(bifrostErr, single.Error.Details)
 	return bifrostErr
 }

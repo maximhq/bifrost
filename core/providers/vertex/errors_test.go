@@ -39,6 +39,35 @@ func TestParseVertexError_NoStatusNoType(t *testing.T) {
 	assert.Nil(t, bifrostErr.Error.Type, "no status present, so none should be fabricated")
 }
 
+// TestParseVertexError_OpenAIShapeKeepsCodeAndParam verifies an OpenAI-shaped body keeps its
+// code and param, while a Google-shaped body, whose numeric code is the HTTP status, gains no code.
+func TestParseVertexError_OpenAIShapeKeepsCodeAndParam(t *testing.T) {
+	var openAIShaped fasthttp.Response
+	openAIShaped.SetStatusCode(fasthttp.StatusBadRequest)
+	openAIShaped.SetBodyString(`{"error":{"code":"unsupported_feature","message":"Background mode is not supported on Google Cloud.","param":"background","type":"invalid_request_error"}}`)
+
+	bifrostErr := parseVertexError(&openAIShaped)
+
+	require.NotNil(t, bifrostErr)
+	require.NotNil(t, bifrostErr.Error)
+	require.NotNil(t, bifrostErr.Error.Code)
+	assert.Equal(t, "unsupported_feature", *bifrostErr.Error.Code)
+	assert.Equal(t, "background", bifrostErr.Error.Param)
+	require.NotNil(t, bifrostErr.Error.Type)
+	assert.Equal(t, "invalid_request_error", *bifrostErr.Error.Type)
+
+	var googleShaped fasthttp.Response
+	googleShaped.SetStatusCode(fasthttp.StatusTooManyRequests)
+	googleShaped.SetBodyString(`{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}`)
+
+	bifrostErr = parseVertexError(&googleShaped)
+
+	require.NotNil(t, bifrostErr)
+	require.NotNil(t, bifrostErr.Error)
+	assert.Nil(t, bifrostErr.Error.Code, "a Google status code must not become error.code")
+	assert.Nil(t, bifrostErr.Error.Param)
+}
+
 // TestParseVertexError_RetryInfo verifies a google.rpc.RetryInfo detail in the body
 // becomes the error's retry hint, and that a body without one leaves it unset.
 func TestParseVertexError_RetryInfo(t *testing.T) {
