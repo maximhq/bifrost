@@ -303,3 +303,68 @@ func BenchmarkCallArmedThread(b *testing.B) {
 		}
 	}
 }
+
+func TestConversionCustomToGo(t *testing.T) {
+	marker := starlark.String("host")
+	opts := &ConversionOptions{Subject: "test", ToGo: func(_ *starlark.Thread, v starlark.Value, _ int) (interface{}, int, bool, error) {
+		if _, ok := v.(*starlark.Builtin); ok {
+			return "builtin", len("builtin"), true, nil
+		}
+		return nil, 0, false, nil
+	}}
+	host := starlark.NewBuiltin(string(marker), func(*starlark.Thread, *starlark.Builtin, starlark.Tuple, []starlark.Tuple) (starlark.Value, error) {
+		return starlark.None, nil
+	})
+	c := NewConversion(NewThread("convert", 0, 0), 1<<20, 16, opts)
+	got, err := c.ToGo(starlark.NewList([]starlark.Value{host}), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, []interface{}{"builtin"}) {
+		t.Fatalf("got %#v", got)
+	}
+	c = NewConversion(NewThread("convert", 0, 0), 1<<20, 16, &ConversionOptions{Subject: "test"})
+	if _, err := c.ToGo(host, 0); err == nil || !strings.Contains(err.Error(), "unsupported test value type") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestConversionCustomToGoRespectsTheRemainingDepth(t *testing.T) {
+	nested := map[string]interface{}{"a": map[string]interface{}{"b": int64(1)}}
+	opts := &ConversionOptions{Subject: "test", ToGo: func(*starlark.Thread, starlark.Value, int) (interface{}, int, bool, error) {
+		return nested, 16, true, nil
+	}}
+	host := starlark.NewBuiltin("host", func(*starlark.Thread, *starlark.Builtin, starlark.Tuple, []starlark.Tuple) (starlark.Value, error) {
+		return starlark.None, nil
+	})
+	c := NewConversion(NewThread("convert", 0, 0), 1<<20, 1, opts)
+	if _, err := c.ToGo(host, 0); err == nil || !strings.Contains(err.Error(), "nesting limit") {
+		t.Fatalf("a host value nested past the limit converted: %v", err)
+	}
+	c = NewConversion(NewThread("convert", 0, 0), 1<<20, 2, opts)
+	got, err := c.ToGo(host, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, nested) {
+		t.Fatalf("got %#v", got)
+	}
+}
+
+func TestConversionCustomToGoReceivesTheRemainingBudget(t *testing.T) {
+	var gotBudget int
+	opts := &ConversionOptions{Subject: "test", ToGo: func(_ *starlark.Thread, _ starlark.Value, maxBytes int) (interface{}, int, bool, error) {
+		gotBudget = maxBytes
+		return "x", 1, true, nil
+	}}
+	host := starlark.NewBuiltin("host", func(*starlark.Thread, *starlark.Builtin, starlark.Tuple, []starlark.Tuple) (starlark.Value, error) {
+		return starlark.None, nil
+	})
+	c := NewConversion(NewThread("convert", 0, 0), 1000, 4, opts)
+	if _, err := c.ToGo(host, 0); err != nil {
+		t.Fatal(err)
+	}
+	if gotBudget <= 0 || gotBudget >= 1000 {
+		t.Fatalf("hook budget = %d, want what remains after the node charge", gotBudget)
+	}
+}
