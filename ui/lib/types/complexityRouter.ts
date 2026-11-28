@@ -216,18 +216,32 @@ export interface AnalyzerConfig {
 	suggestions?: SuggestionsConfig;
 }
 
-// A named model router: its identity, the classifier configuration the
-// Complexity Router page edits (phrase suggestions included), the model each
-// tier gets, and the requests it takes.
-// Targets and routing are read-only on the router itself: each is replaced
-// through its own endpoint.
+// How a router routes: a classifier router classifies each request it takes
+// and sends it to its target for that tier; a conditional router classifies
+// nothing and sends every request its routing takes to one of its targets.
+export type ModelRouterMode = "classifier" | "conditional";
+
+// A named model router: its identity, its mode, its classifier configuration
+// (classifier routers only, phrase suggestions included), its targets, and the
+// requests it takes. Targets, fallbacks and routing are read-only on the router
+// itself: targets and fallbacks are replaced together through their own
+// endpoint, and routing through another.
 export interface ModelRouter extends AnalyzerConfig {
 	id: string;
 	name: string;
 	description?: string;
+	/** Omitted for a classifier router, the default. */
+	mode?: ModelRouterMode;
 	targets?: ModelRouterTarget[];
+	/** A conditional router's fallback chain, for whichever of its targets is chosen. */
+	fallbacks?: RoutingFallbackWire[];
 	routing: ModelRouterRouting;
+	/** Read-only: the router was made from routing rules when the gateway was upgraded to v3.0. */
+	migrated_from_routing_rules?: boolean;
 }
+
+// isConditionalRouter reports whether a router routes on its condition alone.
+export const isConditionalRouter = (router: Pick<ModelRouter, "mode">): boolean => router.mode === "conditional";
 
 // What a new router starts from, before anything is saved.
 export interface ModelRouterDefaults {
@@ -764,22 +778,28 @@ export interface SuggestionRunEstimate {
 	backfill_unknown?: boolean;
 }
 
-/** One model for one tier of a model router. Omitting provider or model keeps the request's value. */
+/**
+ * One target of a model router: a classifier router's model for one tier, or
+ * one of a conditional router's targets, which name no tier. Omitting provider
+ * or model keeps the request's value.
+ */
 export interface ModelRouterTarget {
-	tier: DecisionTier;
+	tier?: DecisionTier;
 	provider?: string;
 	model?: string;
 	key_id?: string;
 	weight: number;
-	/** Replaces the request's fallback chain when this target is chosen. */
+	/** Streaming first-token deadline in milliseconds; omitted is off. */
+	ttft_timeout_ms?: number;
+	/** A classifier router's fallback chain for this target; a conditional router keeps one on the router. */
 	fallbacks?: RoutingFallbackWire[];
 }
 
 /**
- * Which requests a model router takes. Routers are tried after the routing
- * rules, on the request as they left it: narrowest scope first, then lowest
- * priority, and the first enabled router whose condition holds takes the
- * request. Saved on its own endpoint, so a classifier save never changes it.
+ * Which requests a model router takes: narrowest scope first, then lowest
+ * priority, and the first enabled router whose condition holds and that has a
+ * target for the request takes it. Saved on its own endpoint, so a classifier
+ * save never changes it.
  */
 export interface ModelRouterRouting {
 	enabled: boolean;
@@ -790,4 +810,12 @@ export interface ModelRouterRouting {
 	/** The condition builder's state, kept so an edit reopens in the builder. */
 	query?: RuleGroupType;
 	priority: number;
+	/** After this router applies a target, the routers are walked again on what it chose. */
+	chain?: boolean;
+	/** A classifier router's choice for a request it has no target for; omitted keeps the request's model. */
+	empty_target?: ModelRouterEmptyTarget;
 }
+
+// What a classifier router does with a request it has no target for.
+export const MODEL_ROUTER_EMPTY_TARGETS = ["original_model", "next_router"] as const;
+export type ModelRouterEmptyTarget = (typeof MODEL_ROUTER_EMPTY_TARGETS)[number];

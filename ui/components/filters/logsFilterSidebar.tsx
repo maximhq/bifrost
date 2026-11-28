@@ -22,13 +22,11 @@ import {
 	COMPLEXITY_TIER_VALUES,
 	LEGACY_COMPLEXITY_TIER_VALUES,
 } from "@/lib/types/complexityRouter";
-import { useGetModelRoutersQuery } from "@/lib/store/apis/governanceApi";
 import type { LogFilters } from "@/lib/types/logs";
 import { cn } from "@/lib/utils";
 import { metadataFilterValueCount, normalizeMetadataFilters, toggleMetadataFilterValue } from "@/lib/utils/metadataFilters";
 import { getRangeForPeriod } from "@/lib/utils/timeRange";
 import "@enterprise/lib/registrations/logs";
-import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { ChevronDown, LoaderCircle, PanelLeftClose, Plus, RotateCcw, Search } from "lucide-react";
 import { Ref, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -130,7 +128,6 @@ export function LogsFilterSidebar({ filters, onFiltersChange }: LogsSidebarProps
 					<TypeFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<AliasesFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<RoutingEnginesFilter filters={filters} onFiltersChange={onFiltersChange} />
-					<RoutingRulesFilter filters={filters} onFiltersChange={onFiltersChange} />
 					<ModelRouterFilter filters={filters} onFiltersChange={onFiltersChange} />
 					{getMetadataFilterGroups().map((group) => (
 						<LabelledMetadataFilter key={group.title} group={group} filters={filters} onFiltersChange={onFiltersChange} />
@@ -908,12 +905,15 @@ function RoutingEnginesFilter({ filters, onFiltersChange, defaultOpen }: FilterC
 }
 
 // ---------------------------------------------------------------------------
-// RoutingRulesFilter
+// ModelRouterFilter – the model routers the logs name, so the list needs no
+// access to the routers themselves and offers a router that has since been
+// deleted, marked as such.
 // ---------------------------------------------------------------------------
 
-function RoutingRulesFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
+function ModelRouterFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
 	const { t } = useTranslation("observability");
-	const hasActive = (filters.routing_rule_ids || []).length > 0;
+	const selected = filters.model_router_ids || [];
+	const hasActive = selected.length > 0;
 	const [opened, setOpened] = useState(defaultOpen || hasActive);
 	const searchInputRef = useAutoFocusOnOpen(opened);
 	const [searchQuery, setSearchQuery] = useState("");
@@ -922,98 +922,51 @@ function RoutingRulesFilter({ filters, onFiltersChange, defaultOpen }: FilterCom
 		isUninitialized,
 		isLoading,
 		isFetching,
-	} = useGetAvailableFilterDataQuery({ dimensions: ["routing_rules"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
-	const availableRoutingRules = filterData?.routing_rules || [];
-	const nameToIds = useMemo(() => groupByName(availableRoutingRules), [availableRoutingRules]);
+	} = useGetAvailableFilterDataQuery({ dimensions: ["model_routers"], q: searchQuery || undefined }, { skip: !opened && !hasActive });
+	const availableRouters = filterData?.model_routers || [];
+	const nameToIds = useMemo(() => groupByName(availableRouters), [availableRouters]);
 
-	if (!isUninitialized && !isLoading && availableRoutingRules.length === 0 && !hasActive && !opened) return null;
+	if (!isUninitialized && !isLoading && availableRouters.length === 0 && !hasActive && !opened) return null;
 
 	const toggle = (name: string) => {
 		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.routing_rule_ids || [];
-		const allSelected = resolvedIds.every((id) => current.includes(id));
+		const allSelected = resolvedIds.every((id) => selected.includes(id));
 		const next = allSelected
-			? current.filter((v) => !resolvedIds.includes(v))
-			: [...current, ...resolvedIds.filter((id) => !current.includes(id))];
-		onFiltersChange({ ...filters, routing_rule_ids: next });
+			? selected.filter((v) => !resolvedIds.includes(v))
+			: [...selected, ...resolvedIds.filter((id) => !selected.includes(id))];
+		onFiltersChange({ ...filters, model_router_ids: next });
 	};
 
 	const isSelected = (name: string) => {
 		const resolvedIds = nameToIds.get(name) || [name];
-		const current = filters.routing_rule_ids || [];
-		return resolvedIds.every((id) => current.includes(id));
+		return resolvedIds.every((id) => selected.includes(id));
 	};
 
-	return (
-		<FilterSection
-			title={t("filters.routingRules")}
-			defaultOpen={defaultOpen || hasActive}
-			loading={isLoading}
-			onOpenChange={setOpened}
-			testId="routing-rules-filter-toggle"
-		>
-			<SearchableCheckboxList
-				inputRef={searchInputRef}
-				placeholder={t("filters.searchRules")}
-				items={dedup(availableRoutingRules).map((name) => ({ key: name, label: name }))}
-				isSelected={isSelected}
-				onToggle={toggle}
-				onSearch={setSearchQuery}
-				fetching={isFetching}
-				testIdPrefix="routing-rules-filter"
-			/>
-		</FilterSection>
-	);
-}
+	// A router a log link selected may be older than the list looks back, so
+	// outside a search it stays offered, by its id, and can be removed.
+	const listed = new Set(availableRouters.map((router) => router.id));
+	const items = [
+		...dedup(availableRouters).map((name) => ({ key: name, label: name })),
+		...(searchQuery ? [] : selected.filter((id) => !listed.has(id)).map((id) => ({ key: id, label: id }))),
+	];
 
-// ---------------------------------------------------------------------------
-// ModelRouterFilter – model routers, listed from the gateway's configuration,
-// whose API is gated on Governance, so the list is hidden without it.
-// ---------------------------------------------------------------------------
-
-// ModelRouterFilter filters on the model router that took a request, by id,
-// listed by name. The list is fetched only once the section is opened.
-function ModelRouterFilter({ filters, onFiltersChange, defaultOpen }: FilterComponentProps) {
-	const { t } = useTranslation("observability");
-	const { t: tc } = useTranslation("common");
-	const canView = useRbac(RbacResource.Routers, RbacOperation.View);
-	const selected = filters.model_router_ids || [];
-	const [opened, setOpened] = useState(defaultOpen || selected.length > 0);
-	const searchInputRef = useAutoFocusOnOpen(opened);
-	const query = useGetModelRoutersQuery(undefined, { skip: !canView || (!opened && selected.length === 0) });
-	// Without Routers access the list cannot be read, but a filter a log
-	// link applied must still be visible and removable.
-	if (!canView && selected.length === 0) return null;
-	const testIdPrefix = "model-routers-filter";
-	const listed = (query.data?.routers ?? []).map((router) => ({ key: router.id, label: router.name }));
-	// Logs keep the id of a router that has since been deleted, so a selected
-	// id the list no longer has stays offered, by its id.
-	const items = [...listed, ...selected.filter((id) => !listed.some((item) => item.key === id)).map((id) => ({ key: id, label: id }))];
-	const toggle = (id: string) =>
-		onFiltersChange({ ...filters, model_router_ids: selected.includes(id) ? selected.filter((v) => v !== id) : [...selected, id] });
 	return (
 		<FilterSection
 			title={t("filters.modelRouters")}
-			defaultOpen={defaultOpen || selected.length > 0}
-			loading={query.isLoading}
+			defaultOpen={defaultOpen || hasActive}
+			loading={isLoading}
 			onOpenChange={setOpened}
-			testId={`${testIdPrefix}-toggle`}
+			testId="model-routers-filter-toggle"
 		>
-			{query.isError && (
-				<div className="text-destructive flex items-center justify-between gap-2 px-1 pb-2 text-xs" data-testid={`${testIdPrefix}-error`}>
-					<span>{t("filters.loadFailed")}</span>
-					<Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => void query.refetch()}>
-						{tc("retry")}
-					</Button>
-				</div>
-			)}
 			<SearchableCheckboxList
 				inputRef={searchInputRef}
 				placeholder={t("filters.searchModelRouters")}
 				items={items}
-				isSelected={(id) => selected.includes(id)}
+				isSelected={isSelected}
 				onToggle={toggle}
-				testIdPrefix={testIdPrefix}
+				onSearch={setSearchQuery}
+				fetching={isFetching}
+				testIdPrefix="model-routers-filter"
 			/>
 		</FilterSection>
 	);

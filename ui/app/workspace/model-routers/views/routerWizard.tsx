@@ -5,7 +5,10 @@ import { Button } from "@/components/ui/button";
 import { Form } from "@/components/ui/form";
 import { WizardLayout, type WizardStep } from "@/components/wizardLayout";
 import { useCreateModelRouterMutation, useGetModelRouterDefaultsQuery } from "@/lib/store/apis/governanceApi";
-import { ModelRouter } from "@/lib/types/complexityRouter";
+import { ModelRouter, type ModelRouterMode } from "@/lib/types/complexityRouter";
+import { normalizeRoutingRuleGroupQuery } from "@/lib/utils/routingRuleGroupQuery";
+import { validateRateLimitAndBudgetRules, validateRoutingRules } from "@/lib/utils/celConverterRouting";
+import { getErrorMessage } from "@/lib/store";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { ArrowLeft, ArrowRight, LoaderCircle } from "lucide-react";
@@ -21,10 +24,29 @@ import {
 } from "./routerConfigurationEditor";
 import { modelRouterIdentitySchema, type ModelRouterIdentityFormSchema } from "@/lib/types/schemas";
 import { RouterIdentityFields } from "./routerIdentityFields";
-import { ClassifierChoice } from "@/app/workspace/complexity-router/views/sections";
+import { ClassifierChoice, ModeChoice } from "./sections";
 import { useRouterConfigForm } from "./useRouterConfigForm";
+import {
+	type ConditionalRouterCondition,
+	type ConditionalRouterForm,
+	conditionalRouterFallbacks,
+	conditionalRouterForm,
+	conditionalRouterRouting,
+	conditionalRouterTargets,
+	validateConditionalRouter,
+} from "./conditionalRouter";
+import { ConditionalRouterFields } from "./conditionalRouterForm";
 
-const STEP_KEYS = ["general", "classifier", "configuration"] as const;
+// The steps each mode takes: a conditional router is set up in one form, a
+// classifier router picks its classifier on the mode step, beside the mode,
+// and then configures it.
+const STEPS_BY_MODE = {
+	conditional: ["general", "mode", "routing"],
+	classifier: ["general", "mode", "configuration"],
+} as const satisfies Record<ModelRouterMode, readonly string[]>;
+type StepKey = (typeof STEPS_BY_MODE)[ModelRouterMode][number];
+
+const NEW_CONDITION: ConditionalRouterCondition = { mode: "builder", celExpression: "", query: normalizeRoutingRuleGroupQuery(undefined) };
 
 interface RouterWizardProps {
 	onCancel: () => void;
@@ -32,17 +54,26 @@ interface RouterWizardProps {
 	onCreated: (id: string) => void;
 }
 
-// RouterWizard creates a model router in three steps: its name, its
-// classifier, and what that classifier works from. Nothing is saved until the
-// last step, so leaving part-way leaves nothing behind. The router's models
-// and routing are set on its page once it exists.
+// RouterWizard creates a model router: its name, then its mode. A conditional
+// router is set up in one form (condition, scope, priority, targets, fallbacks)
+// and created with all of it in one call. A classifier router picks its
+// classifier and what it works from; its models and routing are set on its page
+// once it exists. Nothing is saved until the last step, so leaving part-way
+// leaves nothing behind.
 export default function RouterWizard({ onCancel, onCreated }: RouterWizardProps) {
 	const { t } = useTranslation("models", { keyPrefix: "routing.modelRouters" });
 	const { t: tc } = useTranslation("common");
+	const { t: tm } = useTranslation("models");
 	const canCreate = useRbac(RbacResource.Routers, RbacOperation.Create);
 	const { data: defaults, isLoading, error, refetch } = useGetModelRouterDefaultsQuery();
 	const [createRouter] = useCreateModelRouterMutation();
 	const [stepIndex, setStepIndex] = useState(0);
+	const [mode, setMode] = useState<ModelRouterMode>("conditional");
+	const [conditional, setConditional] = useState<ConditionalRouterForm>(() => conditionalRouterForm());
+	const [condition, setCondition] = useState<ConditionalRouterCondition>(NEW_CONDITION);
+	const [conditionalErrors, setConditionalErrors] = useState<ReturnType<typeof validateConditionalRouter>>({});
+	const [celError, setCelError] = useState<string | null>(null);
+	const [creatingConditional, setCreatingConditional] = useState(false);
 
 	const identity = useForm<ModelRouterIdentityFormSchema>({
 		resolver: zodResolver(modelRouterIdentitySchema),
@@ -65,25 +96,62 @@ export default function RouterWizard({ onCancel, onCreated }: RouterWizardProps)
 		},
 	});
 
-	const steps: WizardStep[] = STEP_KEYS.map((key) => ({
+	const stepKeys: readonly StepKey[] = STEPS_BY_MODE[mode];
+	const steps: WizardStep[] = stepKeys.map((key) => ({
 		key,
 		title: t(`wizard.${key}`),
 		description: t(`wizard.${key}Description`),
 	}));
-	const stepKey = STEP_KEYS[stepIndex];
+	const stepKey = stepKeys[stepIndex];
+	const lastStep = stepIndex === stepKeys.length - 1;
 
+	// The configuration step opens on the phrases; a semantic classifier's
+	// embedding model is set from the status card at its top.
 	const next = async () => {
 		if (stepKey === "general" && !(await identity.trigger())) return;
-		const nextIndex = Math.min(STEP_KEYS.length - 1, stepIndex + 1);
-		setStepIndex(nextIndex);
-		// Semantic cannot classify without an embedding model, so go straight
-		// to the one place that sets it.
-		if (STEP_KEYS[nextIndex] === "configuration" && config.live.classifier === "semantic" && !config.derived.isClassifierConfigured) {
-			config.sheets.setOpen("embedding");
-		}
+		setStepIndex(Math.min(stepKeys.length - 1, stepIndex + 1));
 	};
 
-	const pageTitle = <PageTitle breadcrumbs={[{ label: t("title"), to: "/workspace/model-routers" }, { label: t("newRouter") }]} beta />;
+	// createConditional creates a conditional router with its routing, targets
+	// and fallbacks in one call, as creating a routing rule did.
+	const createConditional = async () => {
+		// One create at a time: a classifier save still pending would make a second router.
+		if (config.isSaving || creatingConditional) return;
+		const checked = validateConditionalRouter(conditional, tm);
+		setConditionalErrors(checked);
+		setCelError(null);
+		if (Object.keys(checked).length > 0) return;
+		if (condition.mode === "builder") {
+			const regexErrors = validateRoutingRules(condition.query);
+			if (regexErrors.length > 0) return void toast.error(tm("routing.invalidRegex", { errors: regexErrors.join("\n") }));
+			const ruleErrors = validateRateLimitAndBudgetRules(condition.query);
+			if (ruleErrors.length > 0) return void toast.error(tm("routing.invalidRuleConfig", { errors: ruleErrors.join("\n") }));
+		}
+		const { name, description } = identity.getValues();
+		setCreatingConditional(true);
+		try {
+			const created = await createRouter({
+				name,
+				description,
+				mode: "conditional",
+				routing: conditionalRouterRouting(conditional, condition),
+				targets: conditionalRouterTargets(conditional, "", true),
+				fallbacks: conditionalRouterFallbacks(conditional),
+			} as ModelRouter).unwrap();
+			toast.success(t("created"), { position: "top-right" });
+			onCreated(created.id);
+		} catch (err) {
+			const message = getErrorMessage(err);
+			if (condition.mode === "cel" && /cel expression/i.test(message)) setCelError(message);
+			else if (/priority/i.test(message)) setConditionalErrors({ priority: message });
+			else toast.error(message);
+		} finally {
+			setCreatingConditional(false);
+		}
+	};
+	const isSaving = config.isSaving || creatingConditional;
+
+	const pageTitle = <PageTitle breadcrumbs={[{ label: t("title"), to: "/workspace/model-routers" }, { label: t("newRouter") }]} />;
 
 	if (isLoading) {
 		return (
@@ -113,7 +181,9 @@ export default function RouterWizard({ onCancel, onCreated }: RouterWizardProps)
 			<WizardLayout
 				steps={steps}
 				currentIndex={stepIndex}
-				onSelect={setStepIndex}
+				onSelect={(index: number) => {
+					if (!isSaving) setStepIndex(index);
+				}}
 				testIdPrefix="model-router-wizard"
 				actions={stepKey === "configuration" ? <RouterConfigurationActions config={config} /> : undefined}
 				footer={
@@ -122,7 +192,7 @@ export default function RouterWizard({ onCancel, onCreated }: RouterWizardProps)
 							type="button"
 							variant="ghost"
 							onClick={stepIndex === 0 ? onCancel : () => setStepIndex(stepIndex - 1)}
-							disabled={config.isSaving}
+							disabled={isSaving}
 							data-testid="model-router-wizard-back"
 						>
 							<ArrowLeft className="h-4 w-4" />
@@ -130,14 +200,14 @@ export default function RouterWizard({ onCancel, onCreated }: RouterWizardProps)
 						</Button>
 						<div className="flex items-center gap-2">
 							{stepKey === "configuration" && <RouterConfigurationRestoreButton config={config} />}
-							{stepKey === "configuration" ? (
+							{lastStep ? (
 								<Button
 									type="button"
-									onClick={() => void config.submit()}
-									disabled={!config.canSave || config.isSaving}
+									onClick={() => void (mode === "conditional" ? createConditional() : config.submit())}
+									disabled={isSaving || (mode !== "conditional" && !config.canSave)}
 									data-testid="model-router-wizard-create"
 								>
-									{config.isSaving && <LoaderCircle className="h-4 w-4 animate-spin" />}
+									{isSaving && <LoaderCircle className="h-4 w-4 animate-spin" />}
 									{t("createRouter")}
 								</Button>
 							) : (
@@ -164,7 +234,31 @@ export default function RouterWizard({ onCancel, onCreated }: RouterWizardProps)
 						</form>
 					</Form>
 				)}
-				{stepKey === "classifier" && <ClassifierChoice value={config.live.classifier} onChange={config.selectClassifier} includeLlm />}
+				{stepKey === "mode" && (
+					<div className="max-w-3xl space-y-6">
+						<ModeChoice value={mode} onChange={setMode} />
+						{mode === "classifier" && (
+							<div className="space-y-3" data-testid="model-router-wizard-classifier-choice">
+								<p className="text-sm font-medium">{t("mode.classifierQuestion")}</p>
+								<ClassifierChoice value={config.live.classifier} onChange={config.selectClassifier} includeLlm />
+							</div>
+						)}
+					</div>
+				)}
+				{stepKey === "routing" && (
+					<div className="max-w-3xl">
+						<ConditionalRouterFields
+							form={conditional}
+							onChange={setConditional}
+							condition={condition}
+							onConditionChange={setCondition}
+							initialCondition={condition}
+							errors={conditionalErrors}
+							celError={celError}
+							disabled={creatingConditional}
+						/>
+					</div>
+				)}
 				{stepKey === "configuration" && <RouterConfigurationEditor config={config} />}
 			</WizardLayout>
 			<RouterConfigurationSheets config={config} />
