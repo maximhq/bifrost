@@ -3,6 +3,7 @@ package schemas
 
 import (
 	"context"
+	"fmt"
 	"net/textproto"
 	"strings"
 	"sync"
@@ -745,4 +746,53 @@ func AsMCPConnectionPlugin(p BasePlugin) (MCPConnectionPlugin, bool) {
 		return nil, false
 	}
 	return conn, true
+}
+
+// StarlarkPluginLimits bound what one hook call of a Starlark plugin may do. A zero field takes
+// code mode's default for the same limit.
+type StarlarkPluginLimits struct {
+	MaxSteps        int `json:"max_steps,omitempty"`         // interpreter steps per hook call
+	MaxMemoryBytes  int `json:"max_memory_bytes,omitempty"`  // memory a hook call may claim
+	MaxValueBytes   int `json:"max_value_bytes,omitempty"`   // largest value converted into or out of a script
+	MaxNestingDepth int `json:"max_nesting_depth,omitempty"` // deepest value converted into or out of a script
+}
+
+// WithDefaults fills every zero limit with code mode's default.
+func (l StarlarkPluginLimits) WithDefaults() StarlarkPluginLimits {
+	orDefault := func(value, fallback int) int {
+		if value == 0 {
+			return fallback
+		}
+		return value
+	}
+	return StarlarkPluginLimits{
+		MaxSteps:        orDefault(l.MaxSteps, DefaultCodeModeMaxSteps),
+		MaxMemoryBytes:  orDefault(l.MaxMemoryBytes, DefaultCodeModeMaxMemoryBytes),
+		MaxValueBytes:   orDefault(l.MaxValueBytes, DefaultCodeModeMaxValueBytes),
+		MaxNestingDepth: orDefault(l.MaxNestingDepth, DefaultCodeModeMaxNestingDepth),
+	}
+}
+
+// Validate rejects negative limits and values outside the bounds code mode enforces.
+func (l StarlarkPluginLimits) Validate() error {
+	for _, field := range []struct {
+		name  string
+		value int
+	}{
+		{"max_steps", l.MaxSteps},
+		{"max_memory_bytes", l.MaxMemoryBytes},
+		{"max_value_bytes", l.MaxValueBytes},
+		{"max_nesting_depth", l.MaxNestingDepth},
+	} {
+		if field.value < 0 {
+			return fmt.Errorf("starlark plugin limit %s must not be negative", field.name)
+		}
+	}
+	if l.MaxValueBytes != 0 && l.MaxValueBytes < MinCodeModeValueBytes {
+		return fmt.Errorf("starlark plugin limit max_value_bytes must be at least %d", MinCodeModeValueBytes)
+	}
+	if l.MaxNestingDepth > MaxCodeModeNestingDepth {
+		return fmt.Errorf("starlark plugin limit max_nesting_depth must be at most %d", MaxCodeModeNestingDepth)
+	}
+	return nil
 }
