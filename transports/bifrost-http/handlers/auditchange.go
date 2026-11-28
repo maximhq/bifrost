@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	neturl "net/url"
 	"strings"
@@ -173,6 +175,12 @@ type pluginAuditSnapshot struct {
 	Placement *schemas.PluginPlacement `json:"placement,omitempty"`
 	Order     *int                     `json:"order,omitempty"`
 	Config    map[string]any           `json:"config,omitempty"`
+
+	Type           *schemas.CustomPluginType     `json:"type,omitempty"`
+	SourceSHA256   string                        `json:"source_sha256,omitempty"` // a Starlark script is recorded by digest and size, never by its text
+	SourceBytes    int                           `json:"source_bytes,omitempty"`
+	SHA256         *string                       `json:"sha256,omitempty"`
+	StarlarkLimits *schemas.StarlarkPluginLimits `json:"starlark_limits,omitempty"`
 }
 
 // auditPlugin snapshots a plugin row, keeping its config only when the loaded plugin redacts it.
@@ -187,6 +195,15 @@ func (h *PluginsHandler) auditPlugin(plugin *configstoreTables.TablePlugin) json
 		IsCustom:  plugin.IsCustom,
 		Placement: plugin.Placement,
 		Order:     plugin.Order,
+
+		Type:           plugin.Type,
+		SHA256:         plugin.SHA256,
+		StarlarkLimits: plugin.StarlarkLimits,
+	}
+	if plugin.Source != nil {
+		sum := sha256.Sum256([]byte(*plugin.Source))
+		snap.SourceSHA256 = hex.EncodeToString(sum[:])
+		snap.SourceBytes = len(*plugin.Source)
 	}
 	if configMap, ok := plugin.Config.(map[string]any); ok {
 		if redacted, err := h.manager.ExpandPluginConfigForAPI(plugin.Name, configMap); err == nil && redacted != nil {

@@ -620,6 +620,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_notification_subject_index"}, run: migrationAddNotificationSubjectIndex},
 	{IDs: []string{"add_client_config_mcp_oauth_client_identity_columns"}, run: migrationAddClientConfigMCPOAuthClientIdentityColumns},
 	{IDs: []string{"add_governance_usage_reset_epochs"}, run: migrationAddGovernanceUsageResetEpochs},
+	{IDs: []string{"add_plugin_starlark_columns"}, run: migrationAddPluginStarlarkColumns},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -9813,7 +9814,9 @@ func migrationNormalizeOtelTraceType(ctx context.Context, db *gorm.DB, logger sc
 			plugin.ConfigJSON = ""
 			plugin.EncryptionStatus = tables.EncryptionStatusPlainText
 
-			if err := tx.Save(&plugin).Error; err != nil {
+			// Only the columns this step changes: Save would write every column the current
+			// TablePlugin has, including ones a later migration adds.
+			if err := tx.Model(&plugin).Select("config_json", "encryption_status", "updated_at").Updates(&plugin).Error; err != nil {
 				return fmt.Errorf("failed to save normalized otel config: %w", err)
 			}
 			logger.Info("[Migration] Normalized otel trace_type 'otel' to 'genai_extension'")
@@ -18137,6 +18140,52 @@ func migrationAddMCPOauthFlowOriginColumn(ctx context.Context, db *gorm.DB, logg
 	}})
 	if err := m.Migrate(); err != nil {
 		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// pluginStarlarkColumns are the config_plugins columns a Starlark plugin needs, by column name
+// and TablePlugin field.
+var pluginStarlarkColumns = []struct{ column, field string }{
+	{"type", "Type"},
+	{"source", "SourceStored"},
+	{"sha256", "SHA256"},
+	{"starlark_limits_json", "StarlarkLimitsJSON"},
+}
+
+// migrationAddPluginStarlarkColumns adds the nullable config_plugins columns that hold a custom
+// plugin's type and a Starlark plugin's script, pin and limits. Existing rows need no backfill:
+// a row with none of them is a Go plugin or a built-in, as before.
+func migrationAddPluginStarlarkColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_plugin_starlark_columns"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, c := range pluginStarlarkColumns {
+				if err := addColumnIfNotExists(tx, logger, &tables.TablePlugin{}, c.field); err != nil {
+					return fmt.Errorf("add config_plugins.%s column: %w", c.column, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			for _, c := range pluginStarlarkColumns {
+				if err := dropColumnIfExists(tx, logger, &tables.TablePlugin{}, c.column); err != nil {
+					return fmt.Errorf("drop config_plugins.%s column: %w", c.column, err)
+				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while running plugin starlark columns migration: %w", err)
 	}
 	return nil
 }

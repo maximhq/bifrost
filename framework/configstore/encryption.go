@@ -488,6 +488,10 @@ func (s *RDBConfigStore) encryptPlaintextVectorStoreConfigs(ctx context.Context)
 // encryptPlaintextPlugins finds all config_plugins rows that have a non-empty config with
 // plaintext encryption status and re-saves them one row per transaction. The TablePlugin.BeforeSave hook
 // handles encryption.
+// pluginHasSecretsSQL matches a config_plugins row with something to encrypt: a non-empty
+// config or a Starlark script.
+const pluginHasSecretsSQL = "((config_json != '' AND config_json != '{}') OR (source IS NOT NULL AND source != ''))"
+
 func (s *RDBConfigStore) encryptPlaintextPlugins(ctx context.Context) (int, error) {
 	var count int
 	var cursor uint
@@ -498,7 +502,7 @@ func (s *RDBConfigStore) encryptPlaintextPlugins(ctx context.Context) (int, erro
 		var ids []uint
 		if err := s.DB().WithContext(ctx).
 			Model(&tables.TablePlugin{}).
-			Where("(encryption_status = ? OR encryption_status IS NULL OR encryption_status = '') AND config_json != '' AND config_json != '{}' AND id > ?", encryptionStatusPlainText, cursor).
+			Where("(encryption_status = ? OR encryption_status IS NULL OR encryption_status = '') AND "+pluginHasSecretsSQL+" AND id > ?", encryptionStatusPlainText, cursor).
 			Order("id").
 			Limit(encryptionBatchSize).
 			Pluck("id", &ids).Error; err != nil {
@@ -508,7 +512,7 @@ func (s *RDBConfigStore) encryptPlaintextPlugins(ctx context.Context) (int, erro
 			break
 		}
 		cursor = ids[len(ids)-1]
-		n, err := encryptClaimedRows(ctx, s, ids, "(encryption_status = ? OR encryption_status IS NULL OR encryption_status = '') AND config_json != '' AND config_json != '{}' AND id = ?",
+		n, err := encryptClaimedRows(ctx, s, ids, "(encryption_status = ? OR encryption_status IS NULL OR encryption_status = '') AND "+pluginHasSecretsSQL+" AND id = ?",
 			func(r *tables.TablePlugin) string { return r.EncryptionStatus })
 		count += n
 		if err != nil {

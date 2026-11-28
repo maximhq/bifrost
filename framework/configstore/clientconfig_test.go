@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/bytedance/sonic"
+
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/stretchr/testify/require"
@@ -257,4 +259,54 @@ func TestGenerateClientConfigHashCoversEntityAccessProfileMode(t *testing.T) {
 	unset := hash("")
 	require.Equal(t, unset, hash(tables.EntityAccessProfileModeUnion), "union is the default and hashes as unset")
 	require.NotEqual(t, unset, hash(tables.EntityAccessProfileModeIntersect), "intersect is a change")
+}
+
+// TestGeneratePluginHashStarlarkFields pins that a plugin without the custom-plugin fields keeps
+// the hash it had before they existed, and that each of them is a file edit once set.
+func TestGeneratePluginHashStarlarkFields(t *testing.T) {
+	base := tables.TablePlugin{Name: "p", Enabled: true, Path: schemas.Ptr("/p.so"), Version: 1}
+	baseHash, err := GeneratePluginHash(base)
+	require.NoError(t, err)
+	// The hash this row had before the Starlark fields existed, as stored in config_hash.
+	require.Equal(t, "3b3924135ce35d5c16a994ef0ae2d0126f1f76c671d2be6b6e8df1145ce0b14a", baseHash)
+	starlarkType := schemas.CustomPluginTypeStarlark
+	seen := map[string]string{baseHash: "base"}
+	for name, edit := range map[string]func(p *tables.TablePlugin){
+		"type":            func(p *tables.TablePlugin) { p.Type = &starlarkType },
+		"source":          func(p *tables.TablePlugin) { p.Source = schemas.Ptr("x = 1") },
+		"sha256":          func(p *tables.TablePlugin) { p.SHA256 = schemas.Ptr("ab") },
+		"starlark_limits": func(p *tables.TablePlugin) { p.StarlarkLimits = &schemas.StarlarkPluginLimits{MaxSteps: 10} },
+	} {
+		p := base
+		edit(&p)
+		h, err := GeneratePluginHash(p)
+		require.NoError(t, err)
+		if other, dup := seen[h]; dup {
+			t.Fatalf("setting %s hashes like %s", name, other)
+		}
+		seen[h] = name
+	}
+}
+
+// TestGeneratePluginHashSeparatesSourceFromLimits pins that a script whose text ends with what the
+// limits would contribute does not hash like the same script carrying those limits.
+func TestGeneratePluginHashSeparatesSourceFromLimits(t *testing.T) {
+	limits := &schemas.StarlarkPluginLimits{MaxSteps: 10}
+	encoded, err := sonic.Marshal(limits)
+	require.NoError(t, err)
+	crafted := tables.TablePlugin{Name: "p", Enabled: true, Source: schemas.Ptr("x = 1\n#starlark_limits:" + string(encoded))}
+	limited := tables.TablePlugin{Name: "p", Enabled: true, Source: schemas.Ptr("x = 1\n#"), StarlarkLimits: limits}
+	craftedHash, err := GeneratePluginHash(crafted)
+	require.NoError(t, err)
+	limitedHash, err := GeneratePluginHash(limited)
+	require.NoError(t, err)
+	require.NotEqual(t, craftedHash, limitedHash, "a limits edit must change the hash")
+
+	pinned := tables.TablePlugin{Name: "p", Enabled: true, Path: schemas.Ptr("/p.star"), SHA256: schemas.Ptr("ab")}
+	suffixed := tables.TablePlugin{Name: "p", Enabled: true, Path: schemas.Ptr("/p.star"), SHA256: schemas.Ptr("a"), Source: nil}
+	pinnedHash, err := GeneratePluginHash(pinned)
+	require.NoError(t, err)
+	suffixedHash, err := GeneratePluginHash(suffixed)
+	require.NoError(t, err)
+	require.NotEqual(t, pinnedHash, suffixedHash)
 }

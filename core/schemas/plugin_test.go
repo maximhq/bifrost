@@ -415,3 +415,49 @@ func BenchmarkAsLLMPlugin(b *testing.B) {
 		})
 	}
 }
+
+func TestPluginSourceValidate(t *testing.T) {
+	starlark, goType, bogus := CustomPluginTypeStarlark, CustomPluginTypeGo, CustomPluginType("wasm")
+	for _, tc := range []struct {
+		name string
+		cfg  PluginConfig
+		kind CustomPluginType
+		err  string
+	}{
+		{name: "go path", cfg: PluginConfig{Path: Ptr("/p.so")}, kind: CustomPluginTypeGo},
+		{name: "inline source implies starlark", cfg: PluginConfig{Source: Ptr("x = 1")}, kind: CustomPluginTypeStarlark},
+		{name: "starlark path with pin", cfg: PluginConfig{Type: &starlark, Path: Ptr("/p.star"), SHA256: Ptr("ab")}, kind: CustomPluginTypeStarlark},
+		{name: "go with source", cfg: PluginConfig{Type: &goType, Path: Ptr("/p.so"), Source: Ptr("x")}, kind: CustomPluginTypeGo, err: "apply to starlark plugins only"},
+		{name: "go without path", cfg: PluginConfig{Type: &goType}, kind: CustomPluginTypeGo, err: "needs a path"},
+		{name: "starlark with both", cfg: PluginConfig{Type: &starlark, Path: Ptr("/p.star"), Source: Ptr("x")}, kind: CustomPluginTypeStarlark, err: "exactly one of source or path"},
+		{name: "starlark with neither", cfg: PluginConfig{Type: &starlark}, kind: CustomPluginTypeStarlark, err: "exactly one of source or path"},
+		{name: "pin on inline source", cfg: PluginConfig{Source: Ptr("x"), SHA256: Ptr("ab")}, kind: CustomPluginTypeStarlark, err: "sha256 applies"},
+		{name: "negative limit", cfg: PluginConfig{Source: Ptr("x"), StarlarkLimits: &StarlarkPluginLimits{MaxSteps: -1}}, kind: CustomPluginTypeStarlark, err: "must not be negative"},
+		{name: "unknown type", cfg: PluginConfig{Type: &bogus, Path: Ptr("/p.wasm")}, kind: "wasm", err: `unknown plugin type "wasm"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := tc.cfg.CustomSource()
+			if !assert.NotNil(t, src) {
+				return
+			}
+			assert.Equal(t, tc.kind, src.Kind())
+			err := src.Validate()
+			if tc.err == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tc.err)
+			}
+		})
+	}
+	assert.Nil(t, (&PluginConfig{Name: "logging"}).CustomSource(), "a built-in plugin has no source")
+}
+
+func TestStarlarkPluginLimitsDefaultToCodeMode(t *testing.T) {
+	got := StarlarkPluginLimits{MaxSteps: 5}.WithDefaults()
+	assert.Equal(t, 5, got.MaxSteps)
+	assert.Equal(t, DefaultCodeModeMaxMemoryBytes, got.MaxMemoryBytes)
+	assert.Equal(t, DefaultCodeModeMaxValueBytes, got.MaxValueBytes)
+	assert.Equal(t, DefaultCodeModeMaxNestingDepth, got.MaxNestingDepth)
+	assert.ErrorContains(t, StarlarkPluginLimits{MaxValueBytes: 1}.Validate(), "max_value_bytes must be at least")
+	assert.ErrorContains(t, StarlarkPluginLimits{MaxNestingDepth: MaxCodeModeNestingDepth + 1}.Validate(), "max_nesting_depth must be at most")
+}
