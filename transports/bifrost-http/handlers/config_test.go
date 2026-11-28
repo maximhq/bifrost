@@ -1890,7 +1890,7 @@ type recordingCompatPluginManager struct {
 	failReload bool
 }
 
-func (m *recordingCompatPluginManager) ReloadPlugin(_ context.Context, name string, _ *string, cfg any, _ *schemas.PluginPlacement, _ *int) error {
+func (m *recordingCompatPluginManager) ReloadPlugin(_ context.Context, name string, _ *schemas.PluginSource, cfg any, _ *schemas.PluginPlacement, _ *int) error {
 	if name == compat.PluginName {
 		m.reloaded = append(m.reloaded, cfg.(*compat.Config))
 		if m.failReload {

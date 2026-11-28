@@ -2990,6 +2990,27 @@ func GeneratePluginHash(p tables.TablePlugin) (string, error) {
 		hash.Write([]byte("order:" + strconv.Itoa(*p.Order)))
 	}
 
+	// Hash a custom plugin's type, script, pin and limits when set, so a plugin that has none
+	// keeps the hash it had before these fields existed.
+	if p.Type != nil {
+		hash.Write([]byte("type:" + string(*p.Type)))
+	}
+	// Length-prefixed, so no script text can spell out what a later field would contribute.
+	if p.Source != nil {
+		hash.Write([]byte("source:" + strconv.Itoa(len(*p.Source)) + ":" + *p.Source))
+	}
+	if p.SHA256 != nil {
+		hash.Write([]byte("sha256:" + strconv.Itoa(len(*p.SHA256)) + ":" + *p.SHA256))
+	}
+	if p.StarlarkLimits != nil {
+		data, err := sonic.Marshal(p.StarlarkLimits)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte("starlark_limits:"))
+		hash.Write(data)
+	}
+
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 

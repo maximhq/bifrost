@@ -5355,6 +5355,40 @@ func TestValidateConfigSchema_RelayJob(t *testing.T) {
 	}
 }
 
+// TestValidateConfigSchema_PluginSourceFollowsTheInferredType pins that config.schema.json
+// rejects the plugin entries the runtime rejects, whether type is set or inferred: an inline
+// script takes no sha256, a path with no type is a Go plugin, and max_value_bytes is 0 or at
+// least 1024.
+func TestValidateConfigSchema_PluginSourceFollowsTheInferredType(t *testing.T) {
+	pin := strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name   string
+		plugin string
+		valid  bool
+	}{
+		{"inline script", `{"name": "s", "enabled": true, "source": "x = 1"}`, true},
+		{"inline script with sha256, type inferred", `{"name": "s", "enabled": true, "source": "x = 1", "sha256": "` + pin + `"}`, false},
+		{"inline script with sha256, type set", `{"name": "s", "enabled": true, "type": "starlark", "source": "x = 1", "sha256": "` + pin + `"}`, false},
+		{"typed starlark path with sha256", `{"name": "s", "enabled": true, "type": "starlark", "path": "/p.star", "sha256": "` + pin + `"}`, true},
+		{"untyped path with sha256", `{"name": "s", "enabled": true, "path": "/p.star", "sha256": "` + pin + `"}`, false},
+		{"untyped path with starlark_limits", `{"name": "s", "enabled": true, "path": "/p.so", "starlark_limits": {"max_steps": 10}}`, false},
+		{"untyped .so path", `{"name": "s", "enabled": true, "path": "/p.so"}`, true},
+		{"max_value_bytes unset", `{"name": "s", "enabled": true, "source": "x = 1", "starlark_limits": {"max_value_bytes": 0}}`, true},
+		{"max_value_bytes below 1024", `{"name": "s", "enabled": true, "source": "x = 1", "starlark_limits": {"max_value_bytes": 512}}`, false},
+		{"max_value_bytes 1024", `{"name": "s", "enabled": true, "source": "x = 1", "starlark_limits": {"max_value_bytes": 1024}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateConfigSchema([]byte(`{"plugins": [`+tc.plugin+`]}`), loadLocalSchema(t))
+			if tc.valid && err != nil {
+				t.Fatalf("expected the plugin entry to pass validation: %v", err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatal("expected the plugin entry to fail validation")
+			}
+		})
+	}
+}
+
 // TestValidateConfigSchema_RelayInheritBodyOverrides pins the route switch that turns the relay's
 // body_overrides off.
 func TestValidateConfigSchema_RelayInheritBodyOverrides(t *testing.T) {

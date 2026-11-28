@@ -4589,9 +4589,200 @@
             "description": "For plugins that implement ObservabilityPlugin: timeout for a single Inject call from the tracer, as a Go duration string (default: 5s). Bounds how long a hung connector can hold a concurrency-budget slot. Ignored by plugins that don't receive traces.",
             "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+$",
             "default": "5s"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "go",
+              "starlark"
+            ],
+            "description": "Kind of custom plugin. go (the default for a path) loads a Go plugin built as a .so; starlark runs a Starlark script given inline in source or loaded from path. Not used by built-in plugins."
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 262144,
+            "description": "A Starlark plugin's script, inline. Exclusive with path; setting it makes the plugin a starlark plugin. Put secrets in config with env. references, never in the script."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "description": "Hex SHA-256 digest a Starlark script loaded from path must match. Checked on every load, so a changed file or URL is refused instead of run."
+          },
+          "starlark_limits": {
+            "type": "object",
+            "description": "Limits on one hook call of a Starlark plugin. An unset or zero limit takes code mode's default.",
+            "additionalProperties": false,
+            "properties": {
+              "max_steps": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Interpreter steps one hook call may run (default: 1000000)."
+              },
+              "max_memory_bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Memory one hook call may claim, in bytes (default: 67108864)."
+              },
+              "max_value_bytes": {
+                "type": "integer",
+                "oneOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "minimum": 1024
+                  }
+                ],
+                "description": "Largest value converted into or out of a script, in bytes (default: 1048576; 0 takes the default, otherwise at least 1024)."
+              },
+              "max_nesting_depth": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000,
+                "description": "Deepest value converted into or out of a script (default: 64)."
+              }
+            }
           }
         },
         "allOf": [
+          {
+            "if": {
+              "required": [
+                "type"
+              ],
+              "properties": {
+                "type": {
+                  "const": "starlark"
+                }
+              }
+            },
+            "then": {
+              "oneOf": [
+                {
+                  "required": [
+                    "source"
+                  ],
+                  "not": {
+                    "anyOf": [
+                      {
+                        "required": [
+                          "path"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "sha256"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "required": [
+                    "path"
+                  ],
+                  "not": {
+                    "required": [
+                      "source"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "type"
+              ],
+              "properties": {
+                "type": {
+                  "const": "go"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "path"
+              ],
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "source"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "sha256"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "starlark_limits"
+                    ]
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "source"
+              ]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "path"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "sha256"
+                    ]
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "type"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "source"
+                    ]
+                  }
+                ]
+              }
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "sha256"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "starlark_limits"
+                    ]
+                  }
+                ]
+              }
+            }
+          },
           {
             "if": {
               "properties": {

@@ -373286,6 +373286,469 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "418. Starlark plugins edit, stream and short-circuit chat (starlark plugin)",
+      "description": "Pins Starlark plugins end to end on the chat route. A plugin created through POST /api/plugins with an inline script is loaded at once and runs on every LLM request; only requests marked by the message prefix \"starlark-harness:\" or the x-starlark-harness header are touched, so other traffic sharing the gateway is unaffected. pre_llm_hook caps max_completion_tokens at 1 (the reply stops at one token with finish_reason length although the request asked for 50), post_llm_hook stamps system_fingerprint on the response and on every stream chunk, http_response_headers_hook adds X-Starlark-Plugin to the response headers, bifrost.short_circuit answers without calling the provider, and http_pre_hook removes a request header and a query parameter before Bifrost reads them (an x-bf-api-key naming no key, and a /v1/models provider filter naming no provider, either of which fails the request if it gets through). pre_llm_hook reads messages only on chat requests, so an embeddings request through the plugin is not refused. A script that does not compile is refused with 400 and its position. Deleting the plugin stops its hooks at once.",
+      "item": [
+        {
+          "name": "Create a starlark plugin from an inline script (openai gpt-4o-mini) [EXPECT-201] - starlark plugin",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Remove a plugin a previous interrupted run left behind, so the create below starts clean.",
+                  "pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/plugins/harness-starlark', method: 'DELETE', header: { 'X-Bifrost-Setup-Token': pm.variables.get('setupToken') || 'bifrost-e2e-setup-token' } }, function (err, res) {",
+                  "  pm.test('the leftover plugin is removed or absent', function () {",
+                  "    pm.expect(err, 'cleanup DELETE failed: ' + err).to.eql(null);",
+                  "    pm.expect([200, 404], 'cleanup DELETE answered ' + res.code + ': ' + res.text()).to.include(res.code);",
+                  "  });",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the plugin is created and loaded', function () {",
+                  "  pm.expect(pm.response.code, 'create failed: ' + pm.response.text()).to.eql(201);",
+                  "  var plugin = pm.response.json().plugin;",
+                  "  pm.expect(plugin.name).to.eql('harness-starlark');",
+                  "  pm.expect(plugin.type).to.eql('starlark');",
+                  "  pm.expect(plugin.isCustom).to.eql(true);",
+                  "  pm.expect(plugin.status.status, 'status: ' + pm.response.text()).to.eql('active');",
+                  "  pm.expect(plugin.status.types).to.include.members(['llm', 'http']);",
+                  "  pm.expect(plugin.status.types).to.not.include('mcp');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"harness-starlark\",\n  \"enabled\": true,\n  \"type\": \"starlark\",\n  \"source\": \"def pre_llm_hook(ctx, req):\\n    if ctx.request_type not in (\\\"chat_completion\\\", \\\"chat_completion_stream\\\") or not req.input:\\n        return\\n    last = req.input[len(req.input) - 1]\\n    content = last.get(\\\"content\\\")\\n    if type(content) != \\\"string\\\" or not content.startswith(\\\"starlark-harness:\\\"):\\n        return\\n    ctx.set(\\\"starlark_harness\\\", True)\\n    if content.startswith(\\\"starlark-harness:short-circuit\\\"):\\n        return bifrost.short_circuit(response={\\n            \\\"id\\\": \\\"starlark-short-circuit\\\",\\n            \\\"object\\\": \\\"chat.completion\\\",\\n            \\\"created\\\": 1,\\n            \\\"model\\\": req.model,\\n            \\\"choices\\\": [{\\\"index\\\": 0, \\\"message\\\": {\\\"role\\\": \\\"assistant\\\", \\\"content\\\": \\\"from starlark\\\"}, \\\"finish_reason\\\": \\\"stop\\\"}],\\n        })\\n    if req.params != None:\\n        req.params.max_completion_tokens = 1\\n\\ndef post_llm_hook(ctx, resp, err):\\n    if resp != None and ctx.get(\\\"starlark_harness\\\", False):\\n        resp.system_fingerprint = \\\"starlark\\\"\\n\\ndef http_pre_hook(ctx, req):\\n    if req.header(\\\"x-starlark-harness\\\") == \\\"drop\\\":\\n        req.delete_header(\\\"x-bf-api-key\\\")\\n        req.query.pop(\\\"provider\\\", None)\\n\\ndef http_response_headers_hook(ctx, req, resp):\\n    if req.header(\\\"x-starlark-harness\\\") == \\\"1\\\":\\n        resp.set_header(\\\"X-Starlark-Plugin\\\", \\\"on\\\")\\n\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/plugins",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "plugins"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Starlark pre and post hooks edit a chat completion (openai gpt-4o-mini) - starlark plugin",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the request and response were edited by the script', function () {",
+                  "  pm.expect(pm.response.code, 'chat failed: ' + pm.response.text()).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.system_fingerprint, pm.response.text()).to.eql('starlark');",
+                  "  pm.expect(body.choices[0].finish_reason, 'max_completion_tokens was not capped: ' + pm.response.text()).to.eql('length');",
+                  "  pm.expect(body.usage.completion_tokens, pm.response.text()).to.be.at.most(1);",
+                  "  pm.expect(pm.response.headers.get('X-Starlark-Plugin'), 'response header missing').to.eql('on');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-starlark-harness",
+                "value": "1"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"starlark-harness:edit Count from 1 to 40, one number per line.\"\n    }\n  ],\n  \"max_tokens\": 50\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Starlark post hook runs on every stream chunk (openai gpt-4o-mini) - starlark plugin",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('every chunk carries the script fingerprint', function () {",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + pm.response.text()).to.eql(200);",
+                  "  var chunks = pm.response.text().split('\\n').filter(function (l) { return l.indexOf('data: {') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); });",
+                  "  pm.expect(chunks.length, pm.response.text()).to.be.above(0);",
+                  "  chunks.forEach(function (c) {",
+                  "    if (c.error) { throw new Error('stream error: ' + JSON.stringify(c)); }",
+                  "    pm.expect(c.system_fingerprint, JSON.stringify(c)).to.eql('starlark');",
+                  "  });",
+                  "  pm.expect(pm.response.headers.get('X-Starlark-Plugin'), 'response header missing').to.eql('on');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-starlark-harness",
+                "value": "1"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"starlark-harness:stream Say hi.\"\n    }\n  ],\n  \"max_tokens\": 20,\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Starlark short-circuit answers without the provider (openai gpt-4o-mini) - starlark plugin",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the script answered the request', function () {",
+                  "  pm.expect(pm.response.code, 'chat failed: ' + pm.response.text()).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.id, pm.response.text()).to.eql('starlark-short-circuit');",
+                  "  pm.expect(body.choices[0].message.content, pm.response.text()).to.eql('from starlark');",
+                  "  pm.expect(body.system_fingerprint, 'post hooks run on a short-circuit response too: ' + pm.response.text()).to.eql('starlark');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-starlark-harness",
+                "value": "1"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"starlark-harness:short-circuit\"\n    }\n  ],\n  \"max_tokens\": 5\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Starlark http_pre_hook removes a request header before key selection (openai gpt-4o-mini) - starlark plugin",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the x-bf-api-key the script removed never reached key selection', function () {",
+                  "  pm.expect(pm.response.code, 'an x-bf-api-key naming no key fails the request unless the plugin removed it: ' + pm.response.text()).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.choices, pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-starlark-harness",
+                "value": "drop"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "starlark-harness-no-such-key"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hi.\"\n    }\n  ],\n  \"max_tokens\": 5\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Starlark http_pre_hook removes a query parameter before the handler reads it (openai) - starlark plugin",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the provider filter the script removed never reached the handler', function () {",
+                  "  pm.expect(pm.response.code, 'a provider filter naming no provider fails the listing unless the plugin removed it: ' + pm.response.text()).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.data, pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-starlark-harness",
+                "value": "drop"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models?provider=starlark-harness-no-such-provider",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "starlark-harness-no-such-provider"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "A starlark script that does not compile is refused (openai gpt-4o-mini) [EXPECT-400] - starlark plugin",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the create is refused with the syntax error position', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(400);",
+                  "  var msg = pm.response.json().error.message;",
+                  "  pm.expect(msg, pm.response.text()).to.include('Invalid plugin');",
+                  "  pm.expect(msg, pm.response.text()).to.include('harness-starlark-broken.star:2:1');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"harness-starlark-broken\",\n  \"enabled\": true,\n  \"type\": \"starlark\",\n  \"source\": \"def pre_llm_hook(ctx, req)\\n    pass\\n\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/plugins",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "plugins"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Delete the starlark plugin (openai gpt-4o-mini) - starlark plugin",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the plugin is deleted', function () {",
+                  "  pm.expect(pm.response.code, 'delete failed: ' + pm.response.text()).to.eql(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/plugins/harness-starlark",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "plugins",
+                "harness-starlark"
+              ]
+            }
+          }
+        },
+        {
+          "name": "A deleted starlark plugin no longer edits chat (openai gpt-4o-mini) - starlark plugin",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('no script ran', function () {",
+                  "  pm.expect(pm.response.code, 'chat failed: ' + pm.response.text()).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.system_fingerprint, pm.response.text()).to.not.eql('starlark');",
+                  "  pm.expect(pm.response.headers.get('X-Starlark-Plugin'), 'header still added').to.not.eql('on');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-starlark-harness",
+                "value": "1"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"starlark-harness:after-delete Say ok.\"\n    }\n  ],\n  \"max_tokens\": 5\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

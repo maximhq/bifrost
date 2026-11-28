@@ -1718,3 +1718,55 @@ func TestEncryptPlaintextRelays(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, count, "an encrypted row is not processed again")
 }
+
+// TestPluginStarlarkSourceIsEncryptedAtRest pins that an inline Starlark script is stored
+// encrypted, even when the plugin has no config, and reads back as written with its limits.
+func TestPluginStarlarkSourceIsEncryptedAtRest(t *testing.T) {
+	store, db := setupEncryptionTestStore(t)
+	ctx := context.Background()
+	starlarkType := schemas.CustomPluginTypeStarlark
+	script := "TOKEN = 'sk-inline-secret'\ndef pre_llm_hook(ctx, req):\n    req.model = 'x'\n"
+	plugin := &tables.TablePlugin{
+		Name: "scripted", Enabled: true, Type: &starlarkType, Source: &script,
+		StarlarkLimits: &schemas.StarlarkPluginLimits{MaxSteps: 5000},
+	}
+	require.NoError(t, store.CreatePlugin(ctx, plugin))
+	assert.Equal(t, script, *plugin.Source, "saving must not leave ciphertext in the caller's row")
+
+	var raw map[string]any
+	require.NoError(t, db.Table("config_plugins").Where("name = ?", "scripted").Take(&raw).Error)
+	assert.Equal(t, "encrypted", raw["encryption_status"])
+	assert.NotContains(t, raw["source"], "sk-inline-secret")
+	assert.Equal(t, "{}", raw["config_json"])
+	assert.EqualValues(t, 1, raw["is_custom"], "an inline script makes the plugin custom")
+
+	got, err := store.GetPlugin(ctx, "scripted")
+	require.NoError(t, err)
+	require.NotNil(t, got.Source)
+	assert.Equal(t, script, *got.Source)
+	assert.Equal(t, schemas.CustomPluginTypeStarlark, *got.Type)
+	require.NotNil(t, got.StarlarkLimits)
+	assert.Equal(t, 5000, got.StarlarkLimits.MaxSteps)
+}
+
+// TestEncryptPlaintextPlugins_EncryptsAStarlarkSource pins that the startup pass picks up a
+// plaintext inline script even when the plugin's config is empty.
+func TestEncryptPlaintextPlugins_EncryptsAStarlarkSource(t *testing.T) {
+	store, db := setupEncryptionTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	insertPlaintextRow(t, db,
+		`INSERT INTO config_plugins (name, enabled, config_json, source, type, is_custom, encryption_status, created_at, updated_at)
+		 VALUES (?, ?, '{}', ?, 'starlark', 1, 'plain_text', ?, ?)`,
+		"plain-script", true, "TOKEN = 'sk-plain'", now, now)
+	count, err := store.encryptPlaintextPlugins(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+	var raw map[string]any
+	require.NoError(t, db.Table("config_plugins").Where("name = ?", "plain-script").Take(&raw).Error)
+	assert.Equal(t, "encrypted", raw["encryption_status"])
+	assert.NotContains(t, raw["source"], "sk-plain")
+	got, err := store.GetPlugin(ctx, "plain-script")
+	require.NoError(t, err)
+	assert.Equal(t, "TOKEN = 'sk-plain'", *got.Source)
+}
