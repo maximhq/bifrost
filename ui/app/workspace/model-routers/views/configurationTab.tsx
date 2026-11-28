@@ -1,7 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { LoaderCircle, Save } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { toFormValues } from "@/app/workspace/complexity-router/formSchema";
+import { toFormValues } from "./classifierFormSchema";
 import {
 	CLASSIFIER_NAME_KEYS,
 	RouterConfigurationActions,

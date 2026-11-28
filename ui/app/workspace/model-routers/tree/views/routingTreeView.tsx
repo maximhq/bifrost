@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { useGetRoutingRulesQuery } from "@/lib/store/apis/routingRulesApi";
+import { useGetModelRoutersQuery } from "@/lib/store/apis/governanceApi";
 import { useNavigate } from "@tanstack/react-router";
 import type { Node, NodeChange } from "@xyflow/react";
 import { Background, BackgroundVariant, Controls, Panel, ReactFlow, useEdgesState, useNodesState } from "@xyflow/react";
@@ -20,7 +20,7 @@ import "@xyflow/react/dist/style.css";
 import { AlertCircle, ArrowLeft, GitBranch, Info, Link2, Loader2, RotateCcw, Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useCookies } from "react-cookie";
-import { FIT_VIEW_PADDING, SCOPE_CONFIG, SCOPE_ORDER } from "./constants";
+import { FIT_VIEW_PADDING, SCOPE_CONFIG, SCOPE_ORDER, treeRoutes } from "./constants";
 import { buildGraph } from "./graphBuilder";
 import { RFConditionNode } from "./node/rfConditionNode";
 import { RFRuleNode } from "./node/rfRuleNode";
@@ -53,8 +53,8 @@ export function RoutingTreeView() {
 	const { t: tc } = useTranslation("common");
 	const isMobile = useIsMobile();
 	const navigate = useNavigate();
-	const { data, isLoading, isError } = useGetRoutingRulesQuery();
-	const rules = data?.rules ?? [];
+	const { data, isLoading, isError } = useGetModelRoutersQuery();
+	const rules = useMemo(() => treeRoutes(data?.routers ?? []), [data]);
 
 	// ── Position persistence ───────────────────────────────────────────────
 	const [cookies, setCookie, removeCookie] = useCookies([POSITIONS_COOKIE]);
@@ -363,7 +363,7 @@ export function RoutingTreeView() {
 						<h2 className="font-semibold">{t("routing.treeNeedsLargerScreen")}</h2>
 						<p className="text-muted-foreground mt-1 text-sm">{t("routing.mobileHelp")}</p>
 					</div>
-					<Button onClick={() => navigate({ to: "/workspace/routing-rules" })} data-testid="routing-tree-mobile-list-btn">
+					<Button onClick={() => navigate({ to: "/workspace/model-routers" })} data-testid="routing-tree-mobile-list-btn">
 						<ArrowLeft className="size-4" />
 						{t("routing.viewRoutingRules")}
 					</Button>
@@ -396,7 +396,7 @@ export function RoutingTreeView() {
 					variant="outline"
 					size="sm"
 					data-testid="routing-tree-back-empty-btn"
-					onClick={() => navigate({ to: "/workspace/routing-rules" })}
+					onClick={() => navigate({ to: "/workspace/model-routers" })}
 				>
 					<ArrowLeft className="mr-1.5 h-4 w-4" />
 					{t("routing.backToRules")}
@@ -441,7 +441,7 @@ export function RoutingTreeView() {
 							size="sm"
 							className="-ml-1 gap-1.5 !pl-0 hover:bg-transparent"
 							data-testid="routing-tree-back-toolbar-btn"
-							onClick={() => navigate({ to: "/workspace/routing-rules" })}
+							onClick={() => navigate({ to: "/workspace/model-routers" })}
 						>
 							<ArrowLeft className="h-4 w-4" />
 							{tc("back")}

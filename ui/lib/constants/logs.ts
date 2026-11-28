@@ -521,6 +521,7 @@ export const RequestTypeColors = {
 
 export const RoutingEngineUsedLabels = {
 	"routing-rule": "Routing Rule",
+	"model-router": "Model Router",
 	governance: "Governance",
 	loadbalancing: "Loadbalancing",
 	"model-catalog": "Model Catalog",
@@ -535,6 +536,7 @@ export function getRoutingEngineLabel(engine: string, t: TFunction<"observabilit
 
 export const RoutingEngineUsedColors = {
 	"routing-rule": "bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-300",
+	"model-router": "bg-indigo-100 text-indigo-800 dark:bg-indigo-900 dark:text-indigo-300",
 	governance: "bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-300",
 	loadbalancing: "bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-300",
 	"model-catalog": "bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-300",

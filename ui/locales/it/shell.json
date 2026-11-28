@@ -247,7 +247,8 @@
 			"prompt": "Crea prompt",
 			"promptFolder": "Crea cartella di prompt",
 			"skill": "Crea skill",
-			"apiKey": "Crea chiave API"
+			"apiKey": "Crea chiave API",
+			"modelRouter": "Crea router"
 		},
 		"toast": {
 			"linkCopied": "Link copiato",
@@ -571,12 +572,17 @@
 			"no_bifrost_mcp": {
 				"summary": "Warp non è configurato su questo deployment.",
 				"cause": "Warp richiede il Bifrost MCP per leggere la configurazione di questo deployment, e non è caricato.",
-				"suggestions": ["Chiedi a un amministratore di impostare l'URL di Bifrost in Impostazioni client."]
+				"suggestions": [
+					"Chiedi a un amministratore di impostare l'URL di Bifrost in Impostazioni client."
+				]
 			},
 			"not_configured": {
 				"summary": "Warp non è ancora configurato.",
 				"cause": "Nessun fornitore e modello impostati, oppure Warp è disattivato nelle impostazioni.",
-				"suggestions": ["Apri le impostazioni Warp e scegli un fornitore e un modello.", "Assicurati che Enable Warp sia attivo."]
+				"suggestions": [
+					"Apri le impostazioni Warp e scegli un fornitore e un modello.",
+					"Assicurati che Enable Warp sia attivo."
+				]
 			},
 			"max_iterations": {
 				"summary": "Warp non è riuscito a chiudere una risposta.",
@@ -622,7 +628,10 @@
 			"unknown": {
 				"summary": "Qualcosa è andato storto.",
 				"cause": "Warp ha restituito un errore senza un codice riconosciuto.",
-				"suggestions": ["Riprova la domanda.", "Se continua, segnalalo con i dettagli qui sotto."]
+				"suggestions": [
+					"Riprova la domanda.",
+					"Se continua, segnalalo con i dettagli qui sotto."
+				]
 			},
 			"access_denied": {
 				"summary": "Il tuo account non ha accesso al modello di Warp.",
