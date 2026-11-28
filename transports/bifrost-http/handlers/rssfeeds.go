@@ -53,13 +53,13 @@ var rssItemsFetchTimeout = 15 * time.Second
 // None of this is on the inference path.
 type RSSFeedsHandler struct {
 	store   configstore.RSSFeedStore
-	manager *rssfeed.Manager
+	runtime *rssfeed.Manager
 }
 
 // NewRSSFeedsHandler serves the feed API over store, fetching and caching feeds through manager.
-func NewRSSFeedsHandler(store configstore.ConfigStore, manager *rssfeed.Manager) *RSSFeedsHandler {
+func NewRSSFeedsHandler(store configstore.ConfigStore, runtime *rssfeed.Manager) *RSSFeedsHandler {
 	feedStore, _ := store.(configstore.RSSFeedStore)
-	return &RSSFeedsHandler{store: feedStore, manager: manager}
+	return &RSSFeedsHandler{store: feedStore, runtime: runtime}
 }
 
 func (h *RSSFeedsHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
@@ -227,7 +227,7 @@ func (h *RSSFeedsHandler) updateFeed(ctx *fasthttp.RequestCtx) {
 	}
 	lib.RecordAuditChange(ctx, "rss_feed.updated", "rss_feed", strconv.FormatUint(uint64(feed.ID), 10), feed.Name, before, auditRSSFeed(feed))
 	if feed.URL != previousURL {
-		h.manager.Forget(previousURL)
+		h.runtime.Forget(previousURL)
 	}
 	feed.UpdatedAt = time.Now().UTC()
 	SendJSON(ctx, feed)
@@ -258,7 +258,7 @@ func (h *RSSFeedsHandler) deleteFeed(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	lib.RecordAuditChange(ctx, "rss_feed.deleted", "rss_feed", strconv.FormatUint(uint64(feed.ID), 10), feed.Name, auditRSSFeed(feed), nil)
-	h.manager.Forget(feed.URL)
+	h.runtime.Forget(feed.URL)
 	SendJSON(ctx, map[string]string{"message": "Feed deleted"})
 }
 
@@ -402,7 +402,7 @@ func (h *RSSFeedsHandler) listItems(ctx *fasthttp.RequestCtx) {
 				return
 			}
 			defer func() { <-slots }()
-			items, fetchErr := h.manager.Get(fetchCtx, enabled[i].URL)
+			items, fetchErr := h.runtime.Get(fetchCtx, enabled[i].URL)
 			mu.Lock()
 			results[i] = result{items: items, err: fetchErr}
 			finished[i] = true
@@ -468,7 +468,7 @@ func (h *RSSFeedsHandler) listItems(ctx *fasthttp.RequestCtx) {
 func (h *RSSFeedsHandler) probeFeed(feedURL string) string {
 	probeCtx, cancel := context.WithTimeout(context.Background(), rssItemsFetchTimeout)
 	defer cancel()
-	if _, err := h.manager.Fetch(probeCtx, feedURL); err != nil {
+	if _, err := h.runtime.Fetch(probeCtx, feedURL); err != nil {
 		logger.Debug("rss feed probe for %s failed: %v", feedURL, err)
 		if errors.Is(err, rssfeed.ErrNotAFeed) || strings.HasPrefix(err.Error(), "parse feed:") {
 			return "URL did not return a valid RSS or Atom feed"

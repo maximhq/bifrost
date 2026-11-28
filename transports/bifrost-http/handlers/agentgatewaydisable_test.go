@@ -78,7 +78,7 @@ func TestAgentDisabledWhileItsRecordIsStaleCannotBeCalled(t *testing.T) {
 	// The PUT's registration write disables the agent. Its refresh then fails, and a failed refresh
 	// keeps the previous record (TestAgentRefreshFailureKeepsTheRecord), so none is run here.
 	enabled := false
-	_, err = h.registrationManager.UpdateAgentRegistration(ctx, "alpha", agent.UpdateRequest{AgentCardURL: &cardURL, Enabled: &enabled, CredentialOrigins: []string{"http://unused"}, VirtualKeyIDs: []string{"vk-1"}})
+	_, err = h.manager.UpdateAgentRegistration(ctx, "alpha", agent.UpdateRequest{AgentCardURL: &cardURL, Enabled: &enabled, CredentialOrigins: []string{"http://unused"}, VirtualKeyIDs: []string{"vk-1"}})
 	require.NoError(t, err)
 	record, ok := config.LiveStore.Collections.Agents.Get("alpha")
 	require.True(t, ok)

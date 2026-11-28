@@ -278,7 +278,7 @@ func TestVirtualKeyProviderConfigsHoldOneConfigPerProvider(t *testing.T) {
 	SetLogger(&mockLogger{})
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 	// Configured, so the only thing wrong with each request below is the repeated provider.
 	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
 
@@ -332,7 +332,7 @@ func TestVirtualKeyAgentAssignmentsHTTPContract(t *testing.T) {
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	agentStore, ok := store.(interface {
 		CreateAgentRegistration(context.Context, *schemas.AgentRegistration) error
 	})
@@ -441,7 +441,7 @@ func TestVirtualKeyBudgetOverrideLifecycle(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	ctx := context.Background()
 
 	active := true
@@ -519,7 +519,7 @@ func TestVirtualKeyBudgetOverrideRejectsDirectMirrorBudget(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	ctx := context.Background()
 
 	active := true
@@ -602,7 +602,7 @@ func TestVirtualKeyContentLoggingRoundTrip(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	ctx := context.Background()
 
 	createCtx := newTestRequestCtx(`{"name":"vk-content-off","disable_content_logging":true}`)
@@ -684,7 +684,7 @@ func (m *modelConfigTestGovernanceManager) ModelConfigIndexKey(model string, pro
 func TestModelConfig_RejectsCanonicalNameCollision(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &modelConfigTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &modelConfigTestGovernanceManager{store: store}}
 
 	create := func(body string) *fasthttp.RequestCtx {
 		ctx := newTestRequestCtx(body)
@@ -737,7 +737,7 @@ func TestModelConfig_RejectsCanonicalNameCollision(t *testing.T) {
 func TestModelConfig_RejectsProviderlessBaseAliasCollision(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &modelConfigTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &modelConfigTestGovernanceManager{store: store}}
 
 	base := newTestRequestCtx(`{"model_name":"gpt-4o","budgets":[{"max_limit":1,"reset_duration":"1h"}]}`)
 	handler.createModelConfig(base)
@@ -758,7 +758,7 @@ func TestModelConfig_RejectsProviderlessBaseAliasCollision(t *testing.T) {
 func TestCreateVirtualKeyWithNullContentLoggingInherits(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 
 	createCtx := newTestRequestCtx(`{"name":"vk-content-null","disable_content_logging":null}`)
 	handler.createVirtualKey(createCtx)
@@ -1648,7 +1648,7 @@ func TestRotateVirtualKey_OnlyChangesValueAndReloads(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1719,7 +1719,7 @@ func TestRotateVirtualKey_CooldownStoresPreviousValue(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1770,7 +1770,7 @@ func TestRotateVirtualKey_ZeroCooldownClearsPreviousValue(t *testing.T) {
 		// No client config row: cooldown resolves to 0 (immediate flip).
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1798,7 +1798,7 @@ func TestRotateVirtualKey_ZeroCooldownClearsPreviousValue(t *testing.T) {
 func rotateWithDefaultCooldownStore(store *mockRotateConfigStore, t *testing.T) *configstoreTables.TableVirtualKey {
 	t.Helper()
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1889,7 +1889,7 @@ func TestRotateVirtualKeys_BulkDefaultCooldownRevokesImmediately(t *testing.T) {
 		clientConfig: &configstore.ClientConfig{LogRetentionDays: 30},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBody([]byte(`{"ids":["vk-1"]}`))
@@ -1909,7 +1909,7 @@ func TestRotateVirtualKey_NotFound(t *testing.T) {
 
 	store := &mockRotateConfigStore{virtualKeys: map[string]*configstoreTables.TableVirtualKey{}}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "missing")
@@ -1937,7 +1937,7 @@ func TestRotateVirtualKey_UpdateFailureDoesNotReload(t *testing.T) {
 		updateErr: errors.New("database unavailable"),
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -1964,7 +1964,7 @@ func TestRotateVirtualKey_ReloadFailureStillReturnsNewValue(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store, reloadErr: errors.New("reload failed")}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("vk_id", "vk-1")
@@ -2008,7 +2008,7 @@ func TestRotateVirtualKey_ReloadFailureReturnsPlaintext(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create model config: %v", err)
 	}
-	h := &GovernanceHandler{configStore: store, governanceManager: &mockRotateGovernanceManager{reloadErr: errors.New("reload failed")}}
+	h := &GovernanceHandler{configStore: store, manager: &mockRotateGovernanceManager{reloadErr: errors.New("reload failed")}}
 
 	ctx := newTestRequestCtx("")
 	ctx.SetUserValue("vk_id", "vk-enc")
@@ -2051,7 +2051,7 @@ func TestRotateVirtualKeys_ReloadFailureCountsAsRotated(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store, reloadErr: errors.New("reload failed")}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBody([]byte(`{"ids":["vk-1"]}`))
@@ -2087,7 +2087,7 @@ func TestRotateVirtualKeys_PartialSuccess(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBodyString(`{"ids":["vk-1","missing","vk-2","vk-1"]}`)
@@ -2143,7 +2143,7 @@ func TestRotateVirtualKeys_RejectsInvalidRequests(t *testing.T) {
 				},
 			}
 			manager := &mockRotateGovernanceManager{store: store}
-			h := &GovernanceHandler{configStore: store, governanceManager: manager}
+			h := &GovernanceHandler{configStore: store, manager: manager}
 
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.SetBodyString(tt.body)
@@ -2176,7 +2176,7 @@ func TestRotateVirtualKeys_TrimsAndDeduplicatesIDs(t *testing.T) {
 		},
 	}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBodyString(`{"ids":[" vk-1 ","vk-1","vk-2"]}`)
@@ -2199,7 +2199,7 @@ func TestRotateVirtualKeys_AllFailuresReturnsServerError(t *testing.T) {
 
 	store := &mockRotateConfigStore{virtualKeys: map[string]*configstoreTables.TableVirtualKey{}}
 	manager := &mockRotateGovernanceManager{store: store}
-	h := &GovernanceHandler{configStore: store, governanceManager: manager}
+	h := &GovernanceHandler{configStore: store, manager: manager}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetBodyString(`{"ids":["missing-1","missing-2"]}`)
@@ -3278,8 +3278,8 @@ func TestGetVirtualKeys_PaginatedEndpoint_ResponseShape(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	h := &GovernanceHandler{
-		configStore:       &mockConfigStoreForVK{},
-		governanceManager: &mockGovernanceManagerForVK{},
+		configStore: &mockConfigStoreForVK{},
+		manager:     &mockGovernanceManagerForVK{},
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -3351,8 +3351,8 @@ func TestGetVirtualKeys_PaginatedEndpoint_QueryParams(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	h := &GovernanceHandler{
-		configStore:       &mockConfigStoreForVK{},
-		governanceManager: &mockGovernanceManagerForVK{},
+		configStore: &mockConfigStoreForVK{},
+		manager:     &mockGovernanceManagerForVK{},
 	}
 
 	tests := []struct {
@@ -3421,8 +3421,8 @@ func TestGetVirtualKeys_FromMemoryUsesGovernanceData(t *testing.T) {
 		},
 	}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -3486,8 +3486,8 @@ func TestGetVirtualKeys_FromMemoryTakesPrecedenceOverLimit(t *testing.T) {
 		},
 	}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -3524,8 +3524,8 @@ func TestGetVirtualKeys_FromMemoryRejectsUserFilter(t *testing.T) {
 		},
 	}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -3559,8 +3559,8 @@ func TestGetVirtualKeys_FromMemoryIgnoresOtherFilters(t *testing.T) {
 		},
 	}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	ctx := &fasthttp.RequestCtx{}
@@ -4182,7 +4182,7 @@ func (m *mockCustomerGovernanceManager) ReloadCustomer(_ context.Context, _ stri
 func TestCreateCustomer_CalendarAligned_SnapsBudgetLastReset(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newMockCustomerStore()
-	h := &GovernanceHandler{configStore: store, governanceManager: &mockCustomerGovernanceManager{}}
+	h := &GovernanceHandler{configStore: store, manager: &mockCustomerGovernanceManager{}}
 
 	body, _ := json.Marshal(map[string]any{
 		"name":             "ACME",
@@ -4225,7 +4225,7 @@ func TestCreateCustomer_CalendarAligned_SnapsBudgetLastReset(t *testing.T) {
 func TestCreateCustomer_CalendarAligned_False(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newMockCustomerStore()
-	h := &GovernanceHandler{configStore: store, governanceManager: &mockCustomerGovernanceManager{}}
+	h := &GovernanceHandler{configStore: store, manager: &mockCustomerGovernanceManager{}}
 
 	body, _ := json.Marshal(map[string]any{
 		"name": "Globex",
@@ -4286,7 +4286,7 @@ func TestUpdateCustomer_CalendarAligned_DoesNotTouchBudgets(t *testing.T) {
 		}},
 	}
 	governanceManager := &mockCustomerGovernanceManager{}
-	h := &GovernanceHandler{configStore: store, governanceManager: governanceManager}
+	h := &GovernanceHandler{configStore: store, manager: governanceManager}
 
 	body, _ := json.Marshal(map[string]any{"calendar_aligned": true})
 	ctx := &fasthttp.RequestCtx{}
@@ -4338,7 +4338,7 @@ func TestUpdateCustomer_LegacyBudgetLeavesTheQuarterBehind(t *testing.T) {
 			LastReset:     time.Now(),
 		}},
 	}
-	h := &GovernanceHandler{configStore: store, governanceManager: &mockCustomerGovernanceManager{}}
+	h := &GovernanceHandler{configStore: store, manager: &mockCustomerGovernanceManager{}}
 
 	body, _ := json.Marshal(map[string]any{"budget": map[string]any{"reset_duration": "1M"}})
 	ctx := &fasthttp.RequestCtx{}
@@ -4387,7 +4387,7 @@ func TestUpdateCustomer_CalendarAligned_NoSnapWhenAlreadyEnabled(t *testing.T) {
 		},
 	}
 	governanceManager := &mockCustomerGovernanceManager{}
-	h := &GovernanceHandler{configStore: store, governanceManager: governanceManager}
+	h := &GovernanceHandler{configStore: store, manager: governanceManager}
 
 	body, _ := json.Marshal(map[string]any{"calendar_aligned": true})
 	ctx := &fasthttp.RequestCtx{}
@@ -4467,7 +4467,7 @@ func TestUpdateVirtualKey_AdoptsStandaloneBudgetFromConfigJSON(t *testing.T) {
 	SetLogger(&mockLogger{})
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 
 	const vkID = "vk-from-config"
 	active := true
@@ -4557,8 +4557,8 @@ func TestProviderGovernance_DecodesEncodedProviderName(t *testing.T) {
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	// Seed a custom provider whose name contains a space.
@@ -4607,8 +4607,8 @@ func TestProviderGovernance_UnknownProviderStill404(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	putCtx := newGovernanceProviderNameCtx("Nope%20Missing", `{"budgets":[{"max_limit":10,"reset_duration":"1M"}]}`)
@@ -4651,7 +4651,7 @@ func TestUpdateProviderGovernance_AdoptsReconciledBudgetsNotStaleOnes(t *testing
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &providerGovernanceAdoptionManager{}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 
 	const providerName = "openai"
 	require.NoError(t, store.AddProvider(ctx, schemas.ModelProvider(providerName), configstore.ProviderConfig{}))
@@ -4700,8 +4700,8 @@ func TestProviderGovernance_MalformedEncodingReturns400(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	const malformedName = "OpenRouter%2"
@@ -4738,8 +4738,8 @@ func TestTeam_DecodesEncodedTeamID(t *testing.T) {
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	cases := []struct {
@@ -4818,8 +4818,8 @@ func TestTeam_MalformedEncodingReturns400(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	const malformedID = "Team%2"
@@ -5222,7 +5222,7 @@ func TestUpdateVirtualKey_PutWithoutKeyIDsPreservesKeyAssociations(t *testing.T)
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	ctx := context.Background()
 
 	const providerName = "openai"
@@ -5322,7 +5322,7 @@ func TestUpdateVirtualKey_PutWithoutKeyIDsPreservesKeyAssociations(t *testing.T)
 func TestVirtualKeyProviderConfigWeight_RejectsNegative(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 	ctx := context.Background()
 	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
 	require.NoError(t, store.AddProvider(ctx, schemas.Anthropic, configstore.ProviderConfig{}))
@@ -5486,9 +5486,9 @@ func newExpiryCleanupHandler(now time.Time, keys ...*configstoreTables.TableVirt
 	manager := &expiryCleanupTestManager{}
 	published := &[]schemas.NotificationInput{}
 	h := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: manager,
-		now:               func() time.Time { return now },
+		configStore: store,
+		manager:     manager,
+		now:         func() time.Time { return now },
 		notify: func(_ context.Context, input schemas.NotificationInput) (*schemas.Notification, error) {
 			*published = append(*published, input)
 			return &schemas.Notification{}, nil
@@ -5678,7 +5678,7 @@ func TestVirtualKeyDeleteAfterExpire_APIValidation(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &budgetOverrideTestGovernanceManager{store: store}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	ctx := context.Background()
 
 	// Create: the flag without an expiry is rejected.
@@ -5813,7 +5813,7 @@ func TestRunVKExpiryCleanupJob_ClientConfigErrorFailsJob(t *testing.T) {
 func TestVirtualKeyMetadataRoundTrip(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 	ctx := context.Background()
 
 	createCtx := newTestRequestCtx(`{"name":"vk-metadata","metadata":{"cost_center":"cc-42","owner":"a@example.com"}}`)
@@ -5873,7 +5873,7 @@ func TestVirtualKeyMetadataRoundTrip(t *testing.T) {
 func TestGetVirtualKeysMetadataFilter(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 
 	for _, body := range []string{
 		`{"name":"vk-a","metadata":{"cost_center":"cc-42","env":"prod"}}`,
@@ -5933,7 +5933,7 @@ func TestGetVirtualKeysMetadataFilter(t *testing.T) {
 	for i := range keys {
 		cached[keys[i].Value.GetValue()] = &keys[i]
 	}
-	handler.governanceManager = &mockGovernanceManagerForVK{data: &governance.GovernanceData{VirtualKeys: cached}}
+	handler.manager = &mockGovernanceManagerForVK{data: &governance.GovernanceData{VirtualKeys: cached}}
 	status, names = list(t, "from_memory=true&metadata_cost_center=cc-42&metadata_env=dev")
 	require.Equal(t, fasthttp.StatusOK, status)
 	assert.Equal(t, []string{"vk-b"}, names, "from_memory must apply metadata filters")
@@ -5951,7 +5951,7 @@ func TestVirtualKeyMCPConfigCallerErrorsAre400(t *testing.T) {
 	SetLogger(&mockLogger{})
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: &budgetOverrideTestGovernanceManager{store: store}}
+	handler := &GovernanceHandler{configStore: store, manager: &budgetOverrideTestGovernanceManager{store: store}}
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID:               "client-alpha",
 		Name:             "alpha",
@@ -6217,7 +6217,7 @@ func TestUpdateTeamNewBudgetStartsAtZero(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
 			store := setupPricingOverrideHandlerStore(t)
-			handler := &GovernanceHandler{configStore: store, governanceManager: pricingOverrideTestGovernanceManager{}}
+			handler := &GovernanceHandler{configStore: store, manager: pricingOverrideTestGovernanceManager{}}
 			ctx := context.Background()
 			teamID := "team-carry"
 			require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: teamID, Name: "Carry " + tc.name}))
@@ -6250,7 +6250,7 @@ func TestUpdateTeamNewBudgetStartsAtZero(t *testing.T) {
 func TestTeamContentLoggingRoundTrip(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: pricingOverrideTestGovernanceManager{}}
+	handler := &GovernanceHandler{configStore: store, manager: pricingOverrideTestGovernanceManager{}}
 	ctx := context.Background()
 
 	createCtx := newTestRequestCtx(`{"name":"team-content-off","disable_content_logging":true}`)
@@ -6320,7 +6320,7 @@ func TestDeleteTeamAndCustomerDeleteTheRowBeforeRemovingTheRecord(t *testing.T) 
 	ctx := context.Background()
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &deleteOrderGovernanceManager{store: store, readErr: map[string]error{}}
-	handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+	handler := &GovernanceHandler{configStore: store, manager: manager}
 	require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: "cust-1", Name: "Acme"}))
 	require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-1", Name: "Platform"}))
 
@@ -6431,7 +6431,7 @@ func TestCreate_ReloadFailureAnswers500AfterTheWrite(t *testing.T) {
 		t.Run(tc.entity, func(t *testing.T) {
 			store := setupPricingOverrideHandlerStore(t)
 			manager := &createReloadFailureGovernanceManager{}
-			handler := &GovernanceHandler{configStore: store, governanceManager: manager}
+			handler := &GovernanceHandler{configStore: store, manager: manager}
 
 			ctx := newTestRequestCtx(tc.body)
 			tc.create(handler, ctx)

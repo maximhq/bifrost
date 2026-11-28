@@ -220,7 +220,7 @@ func (h *MCPServerHandler) perCallerServerTools(entries *perCallerEntries, share
 // Bifrost, which answers it as on every other path (already connected, a sign-in link, or refused).
 func (h *MCPServerHandler) perCallerToolHandler(name string, connect bool) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		own, ok := callersTool(h.toolManager.GetAvailableMCPTools(ctx), name)
+		own, ok := callersTool(h.toolExecutor.GetAvailableMCPTools(ctx), name)
 		if !ok && connect {
 			return h.runTool(ctx, name, false, request), nil
 		}

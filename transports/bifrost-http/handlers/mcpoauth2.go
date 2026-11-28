@@ -25,11 +25,11 @@ type OAuthHandler struct {
 	client        *bifrost.Bifrost
 	store         *lib.Config
 	oauthProvider *oauth2.OAuth2Provider
-	mcpManager    MCPManager // discovers with a caller's new token; nil skips that
+	manager       MCPManager // discovers with a caller's new token; nil skips that
 }
 
 // NewOAuthHandler creates a new OAuth handler instance
-func NewOAuthHandler(oauthProvider *oauth2.OAuth2Provider, client *bifrost.Bifrost, store *lib.Config, mcpManager MCPManager) *OAuthHandler {
+func NewOAuthHandler(oauthProvider *oauth2.OAuth2Provider, client *bifrost.Bifrost, store *lib.Config, manager MCPManager) *OAuthHandler {
 	// A metadata-document client_id follows the base these paths are served under.
 	oauthProvider.SetClientMetadataDocumentPaths(oauthCallbackPath, oauthClientMetadataPath)
 	oauthProvider.SetHostedClientMetadataDocumentURL(store.GetMCPClientMetadataURL)
@@ -37,7 +37,7 @@ func NewOAuthHandler(oauthProvider *oauth2.OAuth2Provider, client *bifrost.Bifro
 		client:        client,
 		store:         store,
 		oauthProvider: oauthProvider,
-		mcpManager:    mcpManager,
+		manager:       manager,
 	}
 }
 
@@ -163,7 +163,7 @@ func (h *OAuthHandler) handleOAuthCallback(ctx *fasthttp.RequestCtx) {
 // discovers with the new token.
 func (h *OAuthHandler) discoverAfterOAuthSignIn(parent context.Context, completion *schemas.UserOAuthCompletion) string {
 	store := perUserDiscoveryStore(h.store)
-	if completion == nil || store == nil || h.mcpManager == nil || h.store.ConfigStore == nil {
+	if completion == nil || store == nil || h.manager == nil || h.store.ConfigStore == nil {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(parent, signInDiscoveryTimeout)
@@ -192,7 +192,7 @@ func (h *OAuthHandler) discoverAfterOAuthSignIn(parent context.Context, completi
 		dropSignInDiscovery(parent, store, config, mode, identity)
 		return config.Name
 	}
-	discovery, err := h.mcpManager.VerifyPerUserOAuthConnection(ctx, config, accessToken)
+	discovery, err := h.manager.VerifyPerUserOAuthConnection(ctx, config, accessToken)
 	if err != nil {
 		logger.Warn("[oauth] failed to discover the tools of MCP client %s after a per-user sign-in: %v", config.Name, err)
 		dropSignInDiscovery(parent, store, config, mode, identity)

@@ -54,12 +54,6 @@ func (pricingOverrideTestGovernanceManager) ReloadModelConfig(context.Context, s
 func (pricingOverrideTestGovernanceManager) RemoveModelConfig(context.Context, string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) ReloadProvider(context.Context, schemas.ModelProvider, bool) (*configstoreTables.TableProvider, error) {
-	return nil, nil
-}
-func (pricingOverrideTestGovernanceManager) RemoveProvider(context.Context, schemas.ModelProvider) error {
-	return nil
-}
 func (pricingOverrideTestGovernanceManager) ReloadRoutingRule(context.Context, string) error {
 	return nil
 }
@@ -105,8 +99,8 @@ func TestUpdatePricingOverride_ReplacesFullBody(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &GovernanceHandler{
-		configStore:       store,
-		governanceManager: pricingOverrideTestGovernanceManager{},
+		configStore: store,
+		manager:     pricingOverrideTestGovernanceManager{},
 	}
 
 	now := time.Now().UTC()
@@ -158,7 +152,7 @@ func TestUpdatePricingOverride_ReplacesFullBody(t *testing.T) {
 func TestUpdatePricingOverride_CacheCreationAbove12hrFields(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &GovernanceHandler{configStore: store, governanceManager: pricingOverrideTestGovernanceManager{}}
+	handler := &GovernanceHandler{configStore: store, manager: pricingOverrideTestGovernanceManager{}}
 
 	now := time.Now().UTC()
 	override := configstoreTables.TablePricingOverride{

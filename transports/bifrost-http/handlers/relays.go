@@ -25,28 +25,28 @@ import (
 // hooks see the credential) and then updates the runtime, the way the Agent Gateway handler
 // delegates registration writes to its manager.
 type RelaysHandler struct {
-	manager      *relay.Manager
-	relayManager RelayManager
-	config       *lib.Config
+	runtime *relay.Manager
+	manager RelayManager
+	config  *lib.Config
 	// governanceManager reloads every virtual key a relay delete took a grant from, as the Agent
 	// Gateway handler does for agent grants. Optional.
 	governanceManager GovernanceManager
-	// redactedKeys resolves the virtual keys the filter data names, so a deleted key is dropped or
-	// labelled as the LLM logs filter data does; nil leaves the stored names as they are.
-	redactedKeys RedactedKeysManager
+	// redactedKeysResolver resolves the virtual keys the filter data names, so a deleted key is
+	// dropped or labelled as the LLM logs filter data does; nil leaves the stored names as they are.
+	redactedKeysResolver RedactedKeysResolver
 }
 
-// SetRedactedKeysManager gives the Relay Logs filter data the same virtual-key resolution the LLM
+// SetRedactedKeysResolver gives the Relay Logs filter data the same virtual-key resolution the LLM
 // logs filter data has (deleted keys hidden or labelled per hide_deleted_virtual_keys_in_filters).
-func (h *RelaysHandler) SetRedactedKeysManager(manager RedactedKeysManager) {
+func (h *RelaysHandler) SetRedactedKeysResolver(resolver RedactedKeysResolver) {
 	if h != nil {
-		h.redactedKeys = manager
+		h.redactedKeysResolver = resolver
 	}
 }
 
 // RelayManager owns relay mutations and the local runtime updates they require. Deployments may
 // wrap these with additional coordination (a cluster broadcast) without exposing that concern to
-// the HTTP handler, as AgentRegistrationManager does for agents.
+// the HTTP handler, as AgentManager does for agents.
 type RelayManager interface {
 	CreateRelay(ctx context.Context, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error)
 	UpdateRelay(ctx context.Context, name string, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error)
@@ -56,49 +56,54 @@ type RelayManager interface {
 	DeleteRelay(ctx context.Context, name string) ([]string, error)
 }
 
+// localRelayManager is the RelayManager a handler uses when none is wired: it hands each write
+// straight to the relay runtime.
 type localRelayManager struct {
-	manager *relay.Manager
+	runtime *relay.Manager
 }
 
+// CreateRelay creates the relay through the runtime.
 func (m localRelayManager) CreateRelay(ctx context.Context, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error) {
-	return m.manager.Create(ctx, cfg)
+	return m.runtime.Create(ctx, cfg)
 }
 
+// UpdateRelay updates the relay through the runtime.
 func (m localRelayManager) UpdateRelay(ctx context.Context, name string, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error) {
-	return m.manager.Update(ctx, name, cfg)
+	return m.runtime.Update(ctx, name, cfg)
 }
 
+// DeleteRelay deletes the relay through the runtime.
 func (m localRelayManager) DeleteRelay(ctx context.Context, name string) ([]string, error) {
-	return m.manager.Delete(ctx, name)
+	return m.runtime.Delete(ctx, name)
 }
 
-// NewRelaysHandler builds the handler. A nil relayManager mutates the manager directly.
-func NewRelaysHandler(manager *relay.Manager, relayManager RelayManager, config *lib.Config, governanceManager GovernanceManager) *RelaysHandler {
-	if manager == nil {
+// NewRelaysHandler builds the handler. A nil manager applies writes to the runtime directly.
+func NewRelaysHandler(runtime *relay.Manager, manager RelayManager, config *lib.Config, governanceManager GovernanceManager) *RelaysHandler {
+	if runtime == nil {
 		return nil
 	}
-	if relayManager == nil {
-		relayManager = localRelayManager{manager: manager}
+	if manager == nil {
+		manager = localRelayManager{runtime: runtime}
 	}
-	return &RelaysHandler{manager: manager, relayManager: relayManager, config: config, governanceManager: governanceManager}
+	return &RelaysHandler{runtime: runtime, manager: manager, config: config, governanceManager: governanceManager}
 }
 
 // ReloadRelay brings the live relay named in line with its stored row. It is what another node
 // calls when told the relay was created or updated here.
 func (h *RelaysHandler) ReloadRelay(ctx context.Context, name string) error {
-	_, err := h.manager.ReloadRelay(ctx, name)
+	_, err := h.runtime.ReloadRelay(ctx, name)
 	return err
 }
 
 // RemoveRelay takes the relay named out of service after its row was deleted on another node.
 func (h *RelaysHandler) RemoveRelay(name string) {
-	h.manager.RemoveRuntime(name)
+	h.runtime.RemoveRuntime(name)
 }
 
 // ReloadFromStore recompiles every relay from the store. It runs after the global proxy changes,
 // since a relay without its own proxy resolved the inherited one when built.
 func (h *RelaysHandler) ReloadFromStore(ctx context.Context) error {
-	return h.manager.Reload(ctx)
+	return h.runtime.Reload(ctx)
 }
 
 // RegisterRoutes mounts the management routes behind the dashboard middleware. The Relay Logs
@@ -175,7 +180,7 @@ func (h *RelaysHandler) list(ctx *fasthttp.RequestCtx) {
 		}
 		offset = n
 	}
-	cfgs, err := h.manager.List(workCtx)
+	cfgs, err := h.runtime.List(workCtx)
 	if err != nil {
 		h.storeError(ctx, err)
 		return
@@ -206,7 +211,7 @@ const relaysMaxPageSize = 1000
 func (h *RelaysHandler) get(ctx *fasthttp.RequestCtx) {
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()
-	cfg, err := h.manager.Get(workCtx, pathName(ctx))
+	cfg, err := h.runtime.Get(workCtx, pathName(ctx))
 	if err != nil {
 		h.storeError(ctx, err)
 		return
@@ -226,7 +231,7 @@ func (h *RelaysHandler) create(ctx *fasthttp.RequestCtx) {
 	if requireGenuineAuthForRelayChange(ctx, nil, &cfg) {
 		return
 	}
-	stored, err := h.relayManager.CreateRelay(workCtx, &cfg)
+	stored, err := h.manager.CreateRelay(workCtx, &cfg)
 	if err != nil {
 		h.storeError(ctx, err)
 		return
@@ -239,7 +244,7 @@ func (h *RelaysHandler) update(ctx *fasthttp.RequestCtx) {
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()
 	name := pathName(ctx)
-	previous, err := h.manager.Get(workCtx, name)
+	previous, err := h.runtime.Get(workCtx, name)
 	if err != nil {
 		h.storeError(ctx, err)
 		return
@@ -255,7 +260,7 @@ func (h *RelaysHandler) update(ctx *fasthttp.RequestCtx) {
 	if requireGenuineAuthForRelayChange(ctx, previous, &cfg) {
 		return
 	}
-	updated, err := h.relayManager.UpdateRelay(workCtx, name, &cfg)
+	updated, err := h.manager.UpdateRelay(workCtx, name, &cfg)
 	if err != nil {
 		h.storeError(ctx, err)
 		return
@@ -268,13 +273,13 @@ func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()
 	name := pathName(ctx)
-	previous, err := h.manager.Get(workCtx, name)
+	previous, err := h.runtime.Get(workCtx, name)
 	if err != nil {
 		h.storeError(ctx, err)
 		return
 	}
 	// The keys whose cascade-deleted grants just disappeared stop carrying them in memory.
-	granted, err := h.relayManager.DeleteRelay(workCtx, name)
+	granted, err := h.manager.DeleteRelay(workCtx, name)
 	followUpErr := err
 	if err != nil && !errors.Is(err, ErrSavedButNotReloaded) {
 		h.storeError(ctx, err)
@@ -434,7 +439,7 @@ func (h *RelaysHandler) preview(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, "config or the name of a saved endpoint is required")
 			return
 		}
-		stored, err := h.manager.Get(workCtx, req.Name)
+		stored, err := h.runtime.Get(workCtx, req.Name)
 		if err != nil {
 			h.storeError(ctx, err)
 			return
@@ -812,7 +817,7 @@ func (h *RelaysHandler) logFilterData(ctx *fasthttp.RequestCtx) {
 // labelled "(deleted)" otherwise. Keys are resolved only when the rows named some, since an empty
 // id list would read every key in the deployment.
 func (h *RelaysHandler) resolveRelayVirtualKeyOptions(ctx *fasthttp.RequestCtx, options []logstore.RelayFilterOption) []logstore.RelayFilterOption {
-	if h.redactedKeys == nil || len(options) == 0 {
+	if h.redactedKeysResolver == nil || len(options) == 0 {
 		return options
 	}
 	ids := make([]string, len(options))
@@ -820,7 +825,7 @@ func (h *RelaysHandler) resolveRelayVirtualKeyOptions(ctx *fasthttp.RequestCtx, 
 		ids[i] = option.ID
 	}
 	existing := make(map[string]struct{}, len(ids))
-	for _, key := range h.redactedKeys.GetAllRedactedVirtualKeys(ctx, ids) {
+	for _, key := range h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, ids) {
 		existing[key.ID] = struct{}{}
 	}
 	hideDeleted := h.config != nil && h.config.ClientConfig != nil && h.config.ClientConfig.HideDeletedVirtualKeysInFilters

@@ -18,8 +18,8 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// PromptCacheReloader keeps memory in step with prompt repository writes.
-type PromptCacheReloader interface {
+// PromptManager keeps memory in step with prompt repository writes.
+type PromptManager interface {
 	// RefreshPrompts brings the named prompts, with their versions, into memory after a write, or
 	// drops them when removed is set, and tells listeners the repository changed. With no IDs it
 	// refreshes nothing: a session write changes nothing memory holds.
@@ -28,25 +28,25 @@ type PromptCacheReloader interface {
 
 // PromptsHandler handles prompt repository endpoints
 type PromptsHandler struct {
-	store    configstore.ConfigStore
-	reloader PromptCacheReloader // optional; nil when the prompts plugin is not loaded
+	store   configstore.ConfigStore
+	manager PromptManager // optional; nil when the prompts plugin is not loaded
 }
 
 // NewPromptsHandler creates a new PromptsHandler. store is nil when the config store is
 // disabled; the routes then answer 503 from RequireConfigStoreMiddleware.
-// reloader may be nil; when set, the in-memory prompt cache is refreshed after mutations.
-func NewPromptsHandler(store configstore.ConfigStore, reloader PromptCacheReloader) *PromptsHandler {
-	return &PromptsHandler{store: store, reloader: reloader}
+// manager may be nil; when set, the in-memory prompt cache is refreshed after mutations.
+func NewPromptsHandler(store configstore.ConfigStore, manager PromptManager) *PromptsHandler {
+	return &PromptsHandler{store: store, manager: manager}
 }
 
 // refreshPrompts brings the prompts a write changed into memory, or drops them when removed is set.
 // A failure is logged and answered 500, naming what was written, and false is returned so the
 // caller stops there: the write stands, but memory still holds the previous prompts.
 func (h *PromptsHandler) refreshPrompts(ctx *fasthttp.RequestCtx, subject, action string, promptIDs []string, removed bool) bool {
-	if h.reloader == nil {
+	if h.manager == nil {
 		return true
 	}
-	if err := h.reloader.RefreshPrompts(ctx, promptIDs, removed); err != nil {
+	if err := h.manager.RefreshPrompts(ctx, promptIDs, removed); err != nil {
 		logger.Error("failed to reload %s after it was %s: %v", strings.ToLower(subject), action, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("%s %s in database but failed to reload in-memory state", subject, action))
 		return false
@@ -322,7 +322,7 @@ func (h *PromptsHandler) deleteFolder(ctx *fasthttp.RequestCtx) {
 	existing, _ := h.store.GetFolderByID(ctx, id)
 	// The delete takes the folder's prompts with it, so they are listed first to be dropped after.
 	var promptIDs []string
-	if h.reloader != nil {
+	if h.manager != nil {
 		prompts, err := h.store.GetPrompts(ctx, &id)
 		if err != nil {
 			logger.Error("failed to list the prompts of folder %s: %v", id, err)

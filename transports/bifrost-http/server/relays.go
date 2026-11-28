@@ -19,15 +19,15 @@ import (
 // InitializeRelays builds the Relays manager from the config store,
 // wires it to the core plugin pipeline (so governance and logging see every call) and to the global
 // proxy, and builds the management handler. Without a config store there is nothing to serve.
-// callbacks is the same object RegisterAPIRoutes receives: it owns relay writes, which a
+// managers is the same object RegisterAPIRoutes receives: it owns relay writes, which a
 // deployment may wrap with its own coordination, and reloads the keys a relay delete touches, as it
 // does for the other governance handlers. nil uses this server.
-func (s *BifrostHTTPServer) InitializeRelays(ctx context.Context, callbacks ServerCallbacks) {
+func (s *BifrostHTTPServer) InitializeRelays(ctx context.Context, managers Managers) {
 	if s.relays != nil || s.Config == nil || s.Config.ConfigStore == nil {
 		return
 	}
-	if callbacks == nil {
-		callbacks = s
+	if managers == nil {
+		managers = s
 	}
 	manager := relay.NewManager(s.Config.ConfigStore, logger)
 	if s.Client != nil {
@@ -45,9 +45,9 @@ func (s *BifrostHTTPServer) InitializeRelays(ctx context.Context, callbacks Serv
 		logger.Warn("failed to load relays: %v", err)
 	}
 	s.relays = manager
-	s.RelaysHandler = handlers.NewRelaysHandler(manager, callbacks, s.Config, callbacks)
+	s.RelaysHandler = handlers.NewRelaysHandler(manager, managers, s.Config, managers)
 	// The server resolves redacted keys for the LLM logs filter data; Relay Logs use the same.
-	s.RelaysHandler.SetRedactedKeysManager(s)
+	s.RelaysHandler.SetRedactedKeysResolver(s)
 	if names := manager.Names(); len(names) > 0 {
 		logger.Info("relays initialized: %d endpoint(s)", len(names))
 	}

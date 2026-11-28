@@ -2532,7 +2532,7 @@ func TestIssue8212RetentionChange(t *testing.T) {
 
 				// Exercise the production route and the actual server reload callback.
 				r := router.New()
-				handlers.NewConfigHandler(s, cfg).RegisterRoutes(r)
+				handlers.NewConfigHandler(s, s, cfg).RegisterRoutes(r)
 				var req fasthttp.Request
 				req.Header.SetMethod("PUT")
 				req.Header.SetContentType("application/json")

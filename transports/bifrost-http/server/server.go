@@ -77,173 +77,20 @@ var enterprisePlugins = []string{
 	"kafka",
 }
 
-// ServerCallbacks is a interface that defines the callbacks for the server.
-type ServerCallbacks interface {
-	// Agent Gateway registration and relay writes, which a deployment may wrap with its own
-	// coordination before the local runtime changes.
-	handlers.AgentRegistrationManager
+// Managers is every manager the server hands its handlers, one per handler domain. Each
+// applies a saved change of its domain to memory and the runtime. A deployment may pass its
+// own implementation to wrap any method, for example to reach other nodes.
+type Managers interface {
+	handlers.AgentManager
+	handlers.ConfigManager
+	handlers.GovernanceManager
+	handlers.MCPManager
+	handlers.PluginManager
+	handlers.PromptManager
+	handlers.ProviderManager
 	handlers.RelayManager
-	// Plugins callbacks
-	ReloadPlugin(ctx context.Context, name string, path *string, pluginConfig any, placement *schemas.PluginPlacement, order *int) error
-	RemovePlugin(ctx context.Context, name string) error
-	GetPluginStatus(ctx context.Context) map[string]schemas.PluginStatus
-	GetLoadedPluginNames() []string
-	NormalizePluginConfig(name string, config map[string]any) (map[string]any, error)
-	IsFixedBuiltinPlugin(name string) bool
-	ExpandPluginConfigForAPI(name string, config map[string]any) (map[string]any, error)
-	// Auth related callbacks
-	UpdateAuthConfig(ctx context.Context, authConfig *configstore.AuthConfig) error
-	ValidateSetupToken(token string) bool
-	ValidateConfiguredSetupToken(token string) bool
-	ReloadClientConfigFromConfigStore(ctx context.Context) error
-	// Pricing related callbacks
-	UpdateSyncConfig(ctx context.Context) error
-	ForceReloadPricing(ctx context.Context) error
-	UpsertPricingOverride(ctx context.Context, override *tables.TablePricingOverride) error
-	DeletePricingOverride(ctx context.Context, id string) error
-	// UpsertModelPricingAttributes writes the additional_attributes JSON on
-	// pricing rows. Enterprise wraps this so that after the local DB write
-	// succeeds it can broadcast a peer reload via the existing pricing
-	// EntityTypeModelCatalog/ActionReloadFromDB gossip path.
-	UpsertModelPricingAttributes(ctx context.Context, entries []handlers.ModelPricingAttributesEntry) error
-	// Proxy related callbacks
-	ReloadProxyConfig(ctx context.Context, config *tables.GlobalProxyConfig) error
-	// Client config related callbacks
-	ReloadHeaderFilterConfig(ctx context.Context, config *tables.GlobalHeaderFilterConfig) error
-	UpdateDropExcessRequests(ctx context.Context, value bool)
-	// Governance related callbacks
-	GetGovernanceData(ctx context.Context) *governance.GovernanceData
-	ReloadTeam(ctx context.Context, id string) (*tables.TableTeam, error)
-	RemoveTeam(ctx context.Context, id string) error
-	ReloadCustomer(ctx context.Context, id string) (*tables.TableCustomer, error)
-	RemoveCustomer(ctx context.Context, id string) error
-	// Virtual key related callbacks
-	ReloadVirtualKey(ctx context.Context, id string) (*tables.TableVirtualKey, error)
-	// Virtual MCP cache refresh after a write, surgically per operation (mirrors the VK/team callbacks).
-	ReloadVirtualMCP(ctx context.Context, id uint) (*tables.TableVirtualMCP, error)
-	RemoveVirtualMCP(ctx context.Context, id uint) error
-	ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool) error
-	// ReloadVirtualKeys reloads many virtual keys exactly as ReloadVirtualKey
-	// reloads one, from batched reads. Enterprise also propagates it to peers.
-	ReloadVirtualKeys(ctx context.Context, ids []string) error
-	// ResetBudgetUsageInMemory clears usage for the given budgets in the governance
-	// store, leaving each reset boundary untouched. owner identifies the entity that
-	// owns them so enterprise can address the cluster broadcast that propagates the
-	// reset to peers.
-	ResetBudgetUsageInMemory(ctx context.Context, owner handlers.BudgetUsageResetOwner, budgetIDs []string) error
-	// AdoptCalendarAlignmentInMemory re-anchors an owner's budgets and rate limits
-	// onto their calendar boundaries after alignment was switched on, preserving
-	// usage. owner identifies the entity so enterprise can address the cluster
-	// broadcast, exactly as the usage reset above does.
-	AdoptCalendarAlignmentInMemory(ctx context.Context, owner handlers.BudgetUsageResetOwner, budgetIDs []string, rateLimitIDs []string) error
-	RemoveVirtualKey(ctx context.Context, id string) error
-	// Provider related callbacks
-	GetModelsForProvider(provider schemas.ModelProvider) []string
-	GetUnfilteredModelsForProvider(provider schemas.ModelProvider) []string
-	ReloadModelConfig(ctx context.Context, id string) (*tables.TableModelConfig, error)
-	ModelConfigIndexKey(model string, provider *string) string
-	RemoveModelConfig(ctx context.Context, id string) error
-	ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool) (*tables.TableProvider, error)
-	RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error
-	OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
-	OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
-	OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error
-	RefreshLiveModelsForKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error
-	RefreshLiveModelsForAllKeys(ctx context.Context, provider schemas.ModelProvider) error
-	// Routing related callbacks
-	ReloadRoutingRule(ctx context.Context, id string) error
-	RemoveRoutingRule(ctx context.Context, id string) error
-	ReloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error
-	ValidateComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error
-	GetComplexitySemanticStatus(ctx context.Context) (complexity.SemanticStatusInfo, error)
-	RetryComplexitySemanticWarmup(ctx context.Context) (complexity.SemanticStatusInfo, bool, error)
-	GetComplexityLLMStatus(ctx context.Context) (complexity.LLMStatusInfo, error)
-	ListComplexityGenerations(ctx context.Context) ([]complexity.GenerationInfo, error)
-	DeleteComplexityGeneration(ctx context.Context, namespace string) error
-	ReloadModelRouter(ctx context.Context, id string) error
-	ReloadModelRouterTargets(ctx context.Context, id string) error
-	ReloadModelRouterRouting(ctx context.Context, id string) error
-	RemoveModelRouter(ctx context.Context, id string) error
-	GetModelRouterStatus(ctx context.Context, id string) (complexity.SemanticStatusInfo, complexity.LLMStatusInfo, error)
-	RetryModelRouterWarmup(ctx context.Context, id string) (complexity.SemanticStatusInfo, bool, error)
-	// Prompt repository related callbacks
-	RefreshPrompts(ctx context.Context, promptIDs []string, removed bool) error
-	// Webhook related callbacks
-	ReloadWebhookEndpoint(ctx context.Context, id string) error
-	RemoveWebhookEndpoint(ctx context.Context, id string) error
-	// MCP related callbacks
-	// IsMCPAllowedForUser reports whether the user may call the named MCP client.
-	IsMCPAllowedForUser(ctx context.Context, mcpClientName, userID string) bool
-	// IsMCPCredentialActionAllowedOnOthers reports whether the caller may take action on another user's credential.
-	IsMCPCredentialActionAllowedOnOthers(ctx *fasthttp.RequestCtx, action handlers.MCPCredentialAction) bool
-	AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig) error
-	RemoveMCPClient(ctx context.Context, id string) error
-	UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig) error
-	// UpdateMCPClientCredentials reconnects an existing MCP client using updated headers
-	UpdateMCPClientCredentials(ctx context.Context, id string, newConfig *schemas.MCPClientConfig) error
-	UpdateMCPToolManagerConfig(ctx context.Context, maxAgentDepth int, toolExecutionTimeoutInSeconds int, codeModeBindingLevel string, disableAutoToolInject bool, maxInstructionsPerClient int, maxInstructionsTotal int, codeModeLimits *schemas.MCPCodeModeLimits) error
-	// VerifyPerUserOAuthConnection verifies an MCP server using a temporary token and discovers tools.
-	VerifyPerUserOAuthConnection(ctx context.Context, config *schemas.MCPClientConfig, accessToken string) (*schemas.MCPDiscovery, error)
-	// VerifyHeadersConnection verifies an MCP server using user-supplied header values and discovers tools.
-	VerifyHeadersConnection(ctx context.Context, config *schemas.MCPClientConfig, userHeaders map[string]string) (*schemas.MCPDiscovery, error)
-	// SetClientDiscovery installs discovery on an existing client.
-	SetClientDiscovery(clientID string, discovery *schemas.MCPDiscovery)
-	// RequiresPerCallConnection reports whether config resolves to a
-	// per-call connection (true) or a persistent shared one (false), taking
-	// auth type, connection type, and needs_session_stickiness into account
-	// together.
-	RequiresPerCallConnection(config *schemas.MCPClientConfig) bool
-	ReconnectMCPClient(ctx context.Context, id string) error
-	// RefreshMCPClientTools re-discovers a client's tools from its upstream
-	// server on demand and reports how many it serves afterwards. Unlike
-	// ReconnectMCPClient it applies to per-call clients too.
-	RefreshMCPClientTools(ctx context.Context, id string) (int, error)
-	// CloseAndMarkNeedsReauth closes a shared client's live upstream
-	// connection and flips it to needs_reauth, without attempting a new
-	// dial. Used after OAuth credential rotation.
-	CloseAndMarkNeedsReauth(ctx context.Context, id string) error
-	DisableMCPClient(ctx context.Context, id string) error
-	EnableMCPClient(ctx context.Context, id string) error
-	// EvictOauthTokenCacheByID drops the cached per-user MCP OAuth access
-	// token backed by the given token row ID after a database write that
-	// bypassed the OAuth provider's own write paths. The server also forwards
-	// the provider's own write evictions here, since those reach only this
-	// process.
-	EvictOauthTokenCacheByID(ctx context.Context, tokenID string)
-	// EvictOauthTokenCacheByMCPClient drops every cached per-user MCP OAuth
-	// access token bound to the given MCP client after a client-level
-	// mutation that invalidates its token rows as a set (credential
-	// rotation, access reconciliation, client deletion).
-	EvictOauthTokenCacheByMCPClient(ctx context.Context, mcpClientID string)
-	// EvictMCPHeaderCredentialCacheByID drops the cached per-user MCP header
-	// credential backed by the given credential row ID after a database
-	// write that bypassed the headers provider's own write paths. The server
-	// also forwards the provider's own write evictions here, since those
-	// reach only this process.
-	EvictMCPHeaderCredentialCacheByID(ctx context.Context, credentialID string)
-	// EvictMCPHeaderCredentialCacheByMCPClient drops every cached per-user
-	// MCP header credential bound to the given MCP client after a
-	// client-level mutation that invalidates its credential rows as a set
-	// (needs_update schema flip, access reconciliation, client deletion).
-	EvictMCPHeaderCredentialCacheByMCPClient(ctx context.Context, mcpClientID string)
-	// EvictMCPPerUserDiscoveryCache drops one caller's cached per-user
-	// discovery of one MCP client. The server forwards every write the
-	// per-user discovery store makes here, since the store's own eviction
-	// reaches only this process; handlers call it after deleting a caller's
-	// credential, whose discovery is deleted with it.
-	EvictMCPPerUserDiscoveryCache(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string)
-	// EvictMCPPerUserDiscoveryCacheByMCPClient drops every caller's cached
-	// per-user discovery of one MCP client after a client-level write deleted
-	// them with the credentials or settings they were made under (OAuth
-	// credential rotation, required header keys added, connection settings
-	// edited).
-	EvictMCPPerUserDiscoveryCacheByMCPClient(ctx context.Context, mcpClientID string)
-	// ResolveAccess answers what a request may reach, resolving it once onto the request's grant,
-	// for the listing routes that run outside the request pipeline and so cannot wait for a hook
-	// to resolve it.
-	ResolveAccess(ctx *schemas.BifrostContext) (schemas.Access, error)
-	// The models listing narrows its provider fan-out to what the request may reach.
-	NarrowListModelsProviders(bifrostCtx *schemas.BifrostContext)
+	handlers.RoutingManager
+	handlers.WebhookEndpointManager
 }
 
 // GovernanceRouteOverridesProvider lets downstream editions replace selected OSS governance route families.
@@ -2308,7 +2155,7 @@ func (s *BifrostHTTPServer) beginAllKeysRefresh(provider schemas.ModelProvider) 
 }
 
 // RefreshLiveModelsForKey re-fetches list-models for one key on demand. It is
-// the ModelsManager entrypoint behind the per-key refresh button.
+// the ProviderManager entrypoint behind the per-key refresh button.
 func (s *BifrostHTTPServer) RefreshLiveModelsForKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error {
 	if s.Config == nil || s.Config.ModelCatalog == nil || s.Client == nil {
 		return fmt.Errorf("model catalog is not initialized")
@@ -2324,7 +2171,7 @@ func (s *BifrostHTTPServer) RefreshLiveModelsForKey(ctx context.Context, provide
 }
 
 // RefreshLiveModelsForAllKeys re-fetches list-models across every enabled key
-// of the provider on demand. It is the ModelsManager entrypoint behind the
+// of the provider on demand. It is the ProviderManager entrypoint behind the
 // provider-level refresh button.
 func (s *BifrostHTTPServer) RefreshLiveModelsForAllKeys(ctx context.Context, provider schemas.ModelProvider) error {
 	if s.Config == nil || s.Config.ModelCatalog == nil || s.Client == nil {
@@ -2660,7 +2507,7 @@ func (s *BifrostHTTPServer) GetLoadedPluginNames() []string {
 	return s.Config.GetLoadedPluginNames()
 }
 
-// NormalizePluginConfig implements handlers.PluginsLoader. It looks up the plugin
+// NormalizePluginConfig implements handlers.PluginManager. It looks up the plugin
 // by name in the ConfigMarshallers cache and calls MarshalConfigForStorage if found.
 // Returns nil, nil when the plugin is not loaded or does not implement ConfigMarshallerPlugin.
 func (s *BifrostHTTPServer) NormalizePluginConfig(name string, config map[string]any) (map[string]any, error) {
@@ -2672,7 +2519,7 @@ func (s *BifrostHTTPServer) NormalizePluginConfig(name string, config map[string
 	return nil, nil
 }
 
-// ExpandPluginConfigForAPI implements handlers.PluginsLoader. It looks up the plugin
+// ExpandPluginConfigForAPI implements handlers.PluginManager. It looks up the plugin
 // by name in the ConfigMarshallers cache and calls RedactConfig if found.
 // Returns nil, nil when the plugin is not loaded or does not implement ConfigMarshallerPlugin.
 func (s *BifrostHTTPServer) ExpandPluginConfigForAPI(name string, config map[string]any) (map[string]any, error) {
@@ -3004,15 +2851,15 @@ func (s *BifrostHTTPServer) DeleteAgentRegistration(ctx context.Context, name st
 }
 
 // InitializeAgentGateway constructs the shared Agent Gateway handler before any
-// routes that depend on it are registered. callbacks is the same object RegisterAPIRoutes receives:
+// routes that depend on it are registered. managers is the same object RegisterAPIRoutes receives:
 // it owns registration mutations and reloads virtual keys after grant changes, as it does for the
 // other governance handlers. nil uses this server.
-func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, callbacks ServerCallbacks) error {
+func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, managers Managers) error {
 	if s.AgentGatewayHandler != nil || s.Config == nil || s.Config.ConfigStore == nil {
 		return nil
 	}
-	if callbacks == nil {
-		callbacks = s
+	if managers == nil {
+		managers = s
 	}
 	gatewayStore, ok := s.Config.ConfigStore.(agent.Store)
 	if !ok {
@@ -3051,7 +2898,7 @@ func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, callback
 	if err != nil {
 		return fmt.Errorf("failed to initialize agent gateway: %v", err)
 	}
-	s.AgentGatewayHandler = handlers.NewAgentGatewayHandler(manager, callbacks, s.Config, callbacks)
+	s.AgentGatewayHandler = handlers.NewAgentGatewayHandler(manager, managers, s.Config, managers)
 	s.agentGatewayManager = manager
 	agentCount := 0
 	if registrations, err := manager.List(ctx); err == nil {
@@ -3188,21 +3035,21 @@ type staleMCPOAuthDropper interface {
 
 // dropStaleMCPOAuthState drops an MCP client's cached tokens, its callers' cached discoveries (the
 // rotation deleted them with the tokens) and its shared connection after the OAuth provider rotated
-// its credentials. It goes through callbacks so every node drops theirs too, and finishes before
+// its credentials. It goes through the manager so every node drops theirs too, and finishes before
 // the sign-in it rotated for starts: a late drop would close that sign-in's connection.
-func dropStaleMCPOAuthState(callbacks staleMCPOAuthDropper) func(ctx context.Context, mcpClientID string) {
+func dropStaleMCPOAuthState(manager staleMCPOAuthDropper) func(ctx context.Context, mcpClientID string) {
 	return func(ctx context.Context, mcpClientID string) {
 		ctx = context.WithoutCancel(ctx)
-		callbacks.EvictOauthTokenCacheByMCPClient(ctx, mcpClientID)
-		callbacks.EvictMCPPerUserDiscoveryCacheByMCPClient(ctx, mcpClientID)
-		if err := callbacks.CloseAndMarkNeedsReauth(ctx, mcpClientID); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
+		manager.EvictOauthTokenCacheByMCPClient(ctx, mcpClientID)
+		manager.EvictMCPPerUserDiscoveryCacheByMCPClient(ctx, mcpClientID)
+		if err := manager.CloseAndMarkNeedsReauth(ctx, mcpClientID); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
 			logger.Warn("failed to close MCP client %s's connection after its OAuth credentials rotated: %v", mcpClientID, err)
 		}
 	}
 }
 
 // RegisterAPIRoutes initializes the routes for the Bifrost HTTP server.
-func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks ServerCallbacks, middlewares ...schemas.BifrostHTTPMiddleware) error {
+func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Managers, middlewares ...schemas.BifrostHTTPMiddleware) error {
 	var err error
 	// Initializing plugin specific handlers
 	var loggingHandler *handlers.LoggingHandler
@@ -3213,10 +3060,10 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 		if err != nil {
 			return fmt.Errorf("failed to create the logging handler: %w", err)
 		}
-		if resolverProvider, ok := callbacks.(LogRedactionMappingResolverProvider); ok {
+		if resolverProvider, ok := managers.(LogRedactionMappingResolverProvider); ok {
 			loggingHandler.SetLogRedactionMappingResolver(resolverProvider.GetLogRedactionMappingResolver())
 		}
-		if resolverProvider, ok := callbacks.(MCPLogRedactionMappingResolverProvider); ok {
+		if resolverProvider, ok := managers.(MCPLogRedactionMappingResolverProvider); ok {
 			loggingHandler.SetMCPLogRedactionMappingResolver(resolverProvider.GetMCPLogRedactionMappingResolver())
 		}
 		// Wire the sidekiq runner so cost recalculation runs as a durable background
@@ -3234,7 +3081,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	}
 	governancePlugin, _ := lib.FindPluginAs[schemas.LLMPlugin](s.Config, governancePluginName)
 	if governancePlugin != nil {
-		governanceHandler, err = handlers.NewGovernanceHandler(callbacks, s.Config.ConfigStore, govLogManager, s.ExternalQuotaBudgetResolver, s.VirtualKeyAssigneeResolver, s.VirtualKeyBusinessUnitResolver)
+		governanceHandler, err = handlers.NewGovernanceHandler(managers, s.Config.ConfigStore, govLogManager, s.ExternalQuotaBudgetResolver, s.VirtualKeyAssigneeResolver, s.VirtualKeyBusinessUnitResolver)
 		if err != nil {
 			return fmt.Errorf("failed to initialize governance handler: %v", err)
 		}
@@ -3247,7 +3094,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	}
 	// Routing rules and the complexity analyzer config live in the config store. With the store
 	// disabled the handler is still built, and its routes answer 503 like every configuration route.
-	routingHandler, err := handlers.NewRoutingHandler(callbacks, s.Config.ConfigStore)
+	routingHandler, err := handlers.NewRoutingHandler(managers, s.Config.ConfigStore)
 	if err != nil {
 		return fmt.Errorf("failed to initialize routing handler: %v", err)
 	}
@@ -3335,28 +3182,28 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	// Chaining all middlewares
 	// lib.ChainMiddlewares chains multiple middlewares together
 	healthHandler := handlers.NewHealthHandler(s.Config)
-	providerHandler := handlers.NewProviderHandler(callbacks, s.Config, s.Client)
-	oauthHandler := handlers.NewOAuthHandler(s.Config.OAuthProvider, s.Client, s.Config, callbacks)
-	mcpHandler := handlers.NewMCPHandler(callbacks, callbacks, s.Client, s.Config, oauthHandler, callbacks)
-	virtualMCPHandler := handlers.NewVirtualMCPHandler(s.Config, s.Client, callbacks, logger)
-	mcpPerUserHeadersHandler := handlers.NewMCPPerUserHeadersHandler(callbacks, callbacks, s.Config, s.TempTokens)
+	providerHandler := handlers.NewProviderHandler(managers, s.Config, s.Client)
+	oauthHandler := handlers.NewOAuthHandler(s.Config.OAuthProvider, s.Client, s.Config, managers)
+	mcpHandler := handlers.NewMCPHandler(managers, managers, s.Client, s.Config, oauthHandler)
+	virtualMCPHandler := handlers.NewVirtualMCPHandler(s.Config, s.Client, managers, logger)
+	mcpPerUserHeadersHandler := handlers.NewMCPPerUserHeadersHandler(managers, s.Config, s.TempTokens)
 	// The per-user discovery store evicts a discovery it writes only from this
-	// process's cache. Forward those evictions to callbacks so a deployment
+	// process's cache. Forward those evictions to the managers so a deployment
 	// that overrides EvictMCPPerUserDiscoveryCache reaches every process, off
 	// the write path so a slow listener never delays the write.
 	if s.Config.MCPPerUserDiscoveryStore != nil {
 		s.Config.MCPPerUserDiscoveryStore.SetOnDiscoveryWritten(func(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) {
-			go callbacks.EvictMCPPerUserDiscoveryCache(context.WithoutCancel(ctx), mode, identity, mcpClientID)
+			go managers.EvictMCPPerUserDiscoveryCache(context.WithoutCancel(ctx), mode, identity, mcpClientID)
 		})
 	}
-	mcpSessionsHandler := handlers.NewMCPSessionsHandler(s.Config, callbacks, callbacks)
+	mcpSessionsHandler := handlers.NewMCPSessionsHandler(s.Config, managers)
 	// The headers provider evicts a credential it writes only from this
-	// process's cache. Forward those evictions to callbacks so a deployment
+	// process's cache. Forward those evictions to the managers so a deployment
 	// that overrides EvictMCPHeaderCredentialCacheByID reaches every process,
 	// off the write path so a slow listener never delays the write.
 	if s.Config.MCPHeadersProvider != nil {
 		s.Config.MCPHeadersProvider.SetOnCredentialWritten(func(ctx context.Context, credentialID string) {
-			go callbacks.EvictMCPHeaderCredentialCacheByID(context.WithoutCancel(ctx), credentialID)
+			go managers.EvictMCPHeaderCredentialCacheByID(context.WithoutCancel(ctx), credentialID)
 		})
 	}
 	// Same for token rows the OAuth provider writes. Off the write path
@@ -3364,18 +3211,18 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	// callers are waiting on.
 	if s.Config.OAuthProvider != nil {
 		s.Config.OAuthProvider.SetOnTokenWritten(func(ctx context.Context, tokenID string) {
-			go callbacks.EvictOauthTokenCacheByID(context.WithoutCancel(ctx), tokenID)
+			go managers.EvictOauthTokenCacheByID(context.WithoutCancel(ctx), tokenID)
 		})
 		// A rotation the provider makes itself drops what the update API drops after its own, inline as there.
-		s.Config.OAuthProvider.SetCredentialsRotatedHook(dropStaleMCPOAuthState(callbacks))
+		s.Config.OAuthProvider.SetCredentialsRotatedHook(dropStaleMCPOAuthState(managers))
 	}
-	configHandler := handlers.NewConfigHandler(callbacks, s.Config)
-	pluginsHandler := handlers.NewPluginsHandler(callbacks, s.Config.ConfigStore)
+	configHandler := handlers.NewConfigHandler(managers, managers, s.Config)
+	pluginsHandler := handlers.NewPluginsHandler(managers, s.Config.ConfigStore)
 	sessionHandler := handlers.NewSessionHandler(s.Config.ConfigStore, s.WSTicketStore)
 	if s.setupLockInstalled && s.AuthMiddleware != nil {
 		sessionHandler.SetSetupLock(s.AuthMiddleware)
 	}
-	promptsHandler := handlers.NewPromptsHandler(s.Config.ConfigStore, callbacks)
+	promptsHandler := handlers.NewPromptsHandler(s.Config.ConfigStore, managers)
 	featureFlagsHandler := handlers.NewFeatureFlagsHandler(s.Config.FeatureFlags, s.Config.ConfigStore)
 	if s.AgentGatewayHandler != nil {
 		s.AgentGatewayHandler.RegisterManagementRoutes(s.Router, middlewares...)
@@ -3419,7 +3266,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	sessionHandler.RegisterRoutes(s.Router, middlewares...)
 	promptsHandler.RegisterRoutes(s.Router, configRoutes...)
 	handlers.NewSkillsHandler(s.Config.ConfigStore, s.Config.ObjectStore).RegisterRoutes(s.Router, configRoutes...)
-	webhookHandler := handlers.NewWebhookHandler(callbacks, s.Config, s.WebhookDispatcher)
+	webhookHandler := handlers.NewWebhookHandler(managers, s.Config, s.WebhookDispatcher)
 	webhookHandler.RegisterRoutes(s.Router, configRoutes...)
 	skillsServingHandler := handlers.NewSkillsServingHandler(s.Config.ConfigStore, s.Config.ObjectStore, s.Config)
 	if skillsServingHandler != nil {
@@ -3430,7 +3277,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	featureFlagsHandler.RegisterRoutes(s.Router, configRoutes...)
 	if governanceHandler != nil {
 		var overrides handlers.GovernanceRouteOverrides
-		if provider, ok := callbacks.(GovernanceRouteOverridesProvider); ok {
+		if provider, ok := managers.(GovernanceRouteOverridesProvider); ok {
 			overrides = provider.GetGovernanceRouteOverrides(ctx)
 		}
 		governanceHandler.RegisterRoutesWithOverrides(s.Router, overrides, configRoutes...)
