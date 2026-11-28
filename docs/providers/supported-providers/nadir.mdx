@@ -149,21 +149,14 @@ Lists the models available to your key. Nadir requires authentication on `/v1/mo
 
 # 4. Decisions
 
-Nadir answers [`/v1/decisions`](/quickstart/gateway/decisions) with its complexity classifier, so it can be the [complexity router's](/features/complexity-router#choosing-the-decision-model) decision model. Nadir returns only the tier. Bifrost still calls the model that tier maps to, through your own providers and keys, so the prompt is sent to Nadir for classification and the completion never runs there.
+A [Bifrost router](/features/routers#choosing-the-decision-model) can send the user's text to Nadir for a complexity tier. Bifrost runs the completion through the provider and key assigned to that tier.
 
-With a Nadir key configured as in [Setup & Configuration](#setup--configuration), point the decision model at it. `PUT` replaces the whole [complexity router configuration](/features/complexity-router), so read the current one, change the classifier and decision model, and write it back:
+1. Configure a Nadir key with decision access under [Setup & Configuration](#setup--configuration).
+2. Open the router's **Configuration** tab, choose the decision model classifier and select **Nadir**. The model field shows `auto`.
+3. In **Models**, assign a provider and model to each tier. In **Routing**, scope the router to the traffic you want to try.
+4. Send a request within that scope and check the request log for the router and selected model.
 
-```bash
-curl -s http://localhost:8080/api/routing/complexity-analyzer-config \
-  | jq '.classifier = "decision"
-        | .decision = ((.decision // {}) + {"provider": "nadir", "model": "auto"})' \
-  | curl -X PUT http://localhost:8080/api/routing/complexity-analyzer-config \
-      -H "Content-Type: application/json" -d @-
-```
-
-This keeps your keyword lists, session pinning, and any other saved settings, including the decision model's history window and timeout.
-
-In the UI, pick **Nadir** as the decision provider; the model is shown as `auto` and is not a choice.
+A keyed call to Nadir's hosted service uses the account's monthly free allowance, then its prepaid balance. An empty balance after the allowance returns HTTP 402. Check the classifier error if a request keeps its original model.
 
 Bifrost sends the request in OpenAI's Decisions shape to `POST /v1/decisions`. What Nadir answers:
 
