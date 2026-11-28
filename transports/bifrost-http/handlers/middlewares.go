@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"maps"
 	"runtime/debug"
 	"slices"
@@ -519,12 +520,27 @@ func (c *CorsMiddleware) UpdateConfig(config *lib.Config) {
 // client may send its own as key. The parsed names are checked, so a percent-encoded name is redacted too.
 func logRequestTarget(ctx *fasthttp.RequestCtx) string {
 	uri := ctx.RequestURI()
-	if bytes.IndexByte(uri, '?') < 0 || (!ctx.QueryArgs().Has("api-key") && !ctx.QueryArgs().Has("key")) {
+	q := bytes.IndexByte(uri, '?')
+	if q < 0 {
+		return string(uri)
+	}
+	// Both secret names contain "key"; any other query is parsed only when it percent-encodes
+	// something, which can spell a secret name.
+	raw := uri[q+1:]
+	if !bytes.Contains(raw, []byte("key")) && bytes.IndexByte(raw, '%') < 0 {
+		return string(uri)
+	}
+	// The target logged is the one the client sent, so redaction reads that query, not the
+	// parsed query args, from which a pre hook may have deleted the credential.
+	sent := fasthttp.AcquireArgs()
+	defer fasthttp.ReleaseArgs(sent)
+	sent.ParseBytes(raw)
+	if !sent.Has("api-key") && !sent.Has("key") {
 		return string(uri)
 	}
 	// Args.Set would replace only the first of a repeated name, so every pair is rebuilt.
 	var args fasthttp.Args
-	for name, value := range ctx.QueryArgs().All() {
+	for name, value := range sent.All() {
 		if string(name) == "api-key" || string(name) == "key" {
 			args.AddBytesK(name, schemas.RedactedAttrValue)
 			continue
@@ -1350,7 +1366,7 @@ func applyHTTPResponseMetadataToCtx(ctx *fasthttp.RequestCtx, original, resp *sc
 	}
 
 	for key := range original.Headers {
-		if isTransportControlledResponseHeader(key) {
+		if isTransportControlledHeader(key) {
 			continue
 		}
 		if !responseMetadataHasHeader(resp, key) {
@@ -1358,7 +1374,7 @@ func applyHTTPResponseMetadataToCtx(ctx *fasthttp.RequestCtx, original, resp *sc
 		}
 	}
 	for key, value := range resp.Headers {
-		if isTransportControlledResponseHeader(key) {
+		if isTransportControlledHeader(key) {
 			continue
 		}
 		if responseMetadataHasHeader(original, key) && original.Header(key) == value {
@@ -1379,7 +1395,7 @@ func responseMetadataHasHeader(resp *schemas.HTTPResponseMetadata, key string) b
 	return false
 }
 
-func isTransportControlledResponseHeader(key string) bool {
+func isTransportControlledHeader(key string) bool {
 	switch strings.ToLower(key) {
 	case "content-length", "transfer-encoding", "connection":
 		return true
@@ -1423,7 +1439,7 @@ func runTransportPostHooks(ctx *fasthttp.RequestCtx, plugins []schemas.HTTPTrans
 			// Drain plugin logs before returning on error
 			appendTransportPluginLogs(ctx, bifrostCtx.DrainPluginLogs())
 			if shouldApplyShortCircuit {
-				applyHTTPResponseToCtx(ctx, httpResp)
+				applyHTTPPostHookResponseToCtx(ctx, httpResp)
 			}
 			return fmt.Errorf("transport post-hook plugin %s: %w", pluginName, err)
 		}
@@ -1431,7 +1447,7 @@ func runTransportPostHooks(ctx *fasthttp.RequestCtx, plugins []schemas.HTTPTrans
 	// Drain post-hook plugin logs and merge with the earlier phases' logs
 	appendTransportPluginLogs(ctx, bifrostCtx.DrainPluginLogs())
 	if shouldApplyShortCircuit {
-		applyHTTPResponseToCtx(ctx, httpResp)
+		applyHTTPPostHookResponseToCtx(ctx, httpResp)
 	}
 	return nil
 }
@@ -1639,6 +1655,15 @@ func applyHTTPRequestToCtx(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) b
 	// How the body reached the plugins, decided before their headers are applied: a plugin that
 	// rewrites Content-Type must not turn a multipart upload into a body compared byte by byte.
 	bodyMode := pluginRequestBodyMode(ctx)
+	// req started as a copy of every request header and query parameter, so a name it no
+	// longer holds was removed by a plugin. Removals go first: a plugin that re-adds a header
+	// under a different case keeps the value it set.
+	for _, key := range removedKeys(ctx.Request.Header.All(), req.Headers, true) {
+		ctx.Request.Header.Del(key)
+	}
+	for _, key := range removedKeys(ctx.Request.URI().QueryArgs().All(), req.Query, false) {
+		ctx.Request.URI().QueryArgs().Del(key)
+	}
 	// Apply headers
 	for key, value := range req.Headers {
 		// Set replaces only the first ordinary header value. Remove all original values
@@ -1677,6 +1702,46 @@ func appendTransportPluginLogs(ctx *fasthttp.RequestCtx, logs []schemas.PluginLo
 		return
 	}
 	ctx.SetUserValue(schemas.BifrostContextKeyTransportPluginLogs, logs)
+}
+
+// removedKeys lists the names in all that kept no longer holds, comparing header names
+// without case when fold is set. Transport-controlled headers are never listed. It allocates
+// only when something was removed.
+func removedKeys(all iter.Seq2[[]byte, []byte], kept map[string]string, fold bool) []string {
+	var removed []string
+	for key := range all {
+		if _, ok := kept[string(key)]; ok {
+			continue
+		}
+		name := string(key)
+		if fold && (isTransportControlledHeader(name) || hasKeyFold(kept, name)) {
+			continue
+		}
+		removed = append(removed, name)
+	}
+	return removed
+}
+
+func hasKeyFold(m map[string]string, key string) bool {
+	for candidate := range m {
+		if strings.EqualFold(candidate, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyHTTPPostHookResponseToCtx writes the response post hooks returned. resp started as a
+// copy of the response headers, so a header it no longer holds was removed by a plugin.
+func applyHTTPPostHookResponseToCtx(ctx *fasthttp.RequestCtx, resp *schemas.HTTPResponse) {
+	for _, key := range removedKeys(ctx.Response.Header.All(), resp.Headers, true) {
+		ctx.Response.Header.Del(key)
+		// fasthttp writes a default Content-Type for a body that has none; a removed one stays off.
+		if strings.EqualFold(key, fasthttp.HeaderContentType) {
+			ctx.Response.Header.SetNoDefaultContentType(true)
+		}
+	}
+	applyHTTPResponseToCtx(ctx, resp)
 }
 
 // applyHTTPResponseToCtx writes a short-circuit response to fasthttp context.

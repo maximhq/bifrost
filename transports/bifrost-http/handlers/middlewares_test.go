@@ -4426,10 +4426,11 @@ func TestTracingMiddleware_AccessLogIncludesRequestID(t *testing.T) {
 }
 
 // fakePreAuthPlugin is a minimal HTTPTransportPlugin whose pre-auth hook is supplied per test;
-// the remaining transport hooks are inert.
+// the remaining transport hooks are inert unless postHook is set.
 type fakePreAuthPlugin struct {
-	name string
-	hook func(ctx *schemas.BifrostContext, req *schemas.HTTPRequest) (*schemas.HTTPResponse, error)
+	name     string
+	hook     func(ctx *schemas.BifrostContext, req *schemas.HTTPRequest) (*schemas.HTTPResponse, error)
+	postHook func(resp *schemas.HTTPResponse)
 }
 
 func (p *fakePreAuthPlugin) GetName() string { return p.name }
@@ -4444,7 +4445,10 @@ func (p *fakePreAuthPlugin) HTTPTransportPreHook(_ *schemas.BifrostContext, _ *s
 	return nil, nil
 }
 
-func (p *fakePreAuthPlugin) HTTPTransportPostHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, _ *schemas.HTTPResponse) error {
+func (p *fakePreAuthPlugin) HTTPTransportPostHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest, resp *schemas.HTTPResponse) error {
+	if p.postHook != nil {
+		p.postHook(resp)
+	}
 	return nil
 }
 
@@ -4503,6 +4507,130 @@ func TestTransportPreAuthInterceptorMiddleware_HeaderVisibleToNext(t *testing.T)
 	}
 	if seenQuery != "yes" {
 		t.Errorf("expected next middleware to see the injected query param, got %q", seenQuery)
+	}
+}
+
+// TestTransportPreAuthInterceptorMiddleware_DeletionsReachNext asserts that a header or query
+// parameter a plugin removes is gone from the request the next middleware sees, whatever case
+// the plugin used for its name, and that a header it re-adds under a new case keeps the new
+// value.
+func TestTransportPreAuthInterceptorMiddleware_DeletionsReachNext(t *testing.T) {
+	config := preAuthTestConfig(&fakePreAuthPlugin{
+		name: "credential-stripper",
+		hook: func(_ *schemas.BifrostContext, req *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
+			for key := range req.Headers {
+				switch strings.ToLower(key) {
+				case "x-bf-vk", "authorization":
+					delete(req.Headers, key)
+				case "x-team":
+					delete(req.Headers, key)
+					req.Headers["x-team"] = "rewritten"
+				}
+			}
+			delete(req.Query, "debug")
+			return nil, nil
+		},
+	})
+
+	var seenVK, seenAuth, seenTeam, seenDebug, seenStream string
+	var hasVK, hasAuth, hasDebug bool
+	handler := TransportPreAuthInterceptorMiddleware(config)(func(ctx *fasthttp.RequestCtx) {
+		seenVK = string(ctx.Request.Header.Peek("x-bf-vk"))
+		seenAuth = string(ctx.Request.Header.Peek("Authorization"))
+		hasVK = ctx.Request.Header.Peek("x-bf-vk") != nil
+		hasAuth = ctx.Request.Header.Peek("Authorization") != nil
+		seenTeam = string(ctx.Request.Header.Peek("X-Team"))
+		seenDebug = string(ctx.Request.URI().QueryArgs().Peek("debug"))
+		hasDebug = ctx.Request.URI().QueryArgs().Has("debug")
+		seenStream = string(ctx.Request.URI().QueryArgs().Peek("stream"))
+	})
+
+	ctx := preAuthTestCtx()
+	ctx.Request.Header.Set("X-Bf-Vk", "sk-bf-client")
+	ctx.Request.Header.Set("Authorization", "Bearer client")
+	ctx.Request.Header.Set("X-Team", "original")
+	ctx.Request.URI().QueryArgs().Set("debug", "1")
+	handler(ctx)
+
+	if hasVK || hasAuth {
+		t.Errorf("expected removed headers to be gone, got x-bf-vk=%q authorization=%q", seenVK, seenAuth)
+	}
+	if hasDebug {
+		t.Errorf("expected removed query param to be gone, got debug=%q", seenDebug)
+	}
+	if seenTeam != "rewritten" {
+		t.Errorf("expected the re-added header to keep the plugin's value, got %q", seenTeam)
+	}
+	if seenStream != "false" {
+		t.Errorf("expected untouched query params to stay, got stream=%q", seenStream)
+	}
+}
+
+// TestTransportPostHooksApplyHeaderDeletions asserts that a response header a post hook removes
+// is gone from the response, while headers it left alone stay.
+func TestTransportPostHooksApplyHeaderDeletions(t *testing.T) {
+	plugins := []schemas.HTTPTransportPlugin{&fakePreAuthPlugin{
+		name: "header-stripper",
+		postHook: func(resp *schemas.HTTPResponse) {
+			for key := range resp.Headers {
+				if strings.EqualFold(key, "x-internal-route") {
+					delete(resp.Headers, key)
+				}
+			}
+		},
+	}}
+	ctx := preAuthTestCtx()
+	ctx.SetStatusCode(fasthttp.StatusOK)
+	ctx.Response.Header.Set("X-Internal-Route", "pool-7")
+	ctx.Response.Header.Set("X-Request-Id", "req-1")
+	ctx.SetBodyString(`{"ok":true}`)
+
+	if err := runTransportPostHooks(ctx, plugins, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), true); err != nil {
+		t.Fatalf("post hooks: %v", err)
+	}
+	if v := ctx.Response.Header.Peek("X-Internal-Route"); v != nil {
+		t.Errorf("expected the removed response header to be gone, got %q", v)
+	}
+	if v := string(ctx.Response.Header.Peek("X-Request-Id")); v != "req-1" {
+		t.Errorf("expected untouched response header to stay, got %q", v)
+	}
+	if string(ctx.Response.Body()) != `{"ok":true}` {
+		t.Errorf("expected the body to stay, got %q", ctx.Response.Body())
+	}
+}
+
+// TestTransportPostHooksRemovedContentTypeStaysOff pins that a post hook removing Content-Type
+// from a response with a body sends no Content-Type, rather than fasthttp's default, and that a
+// response whose Content-Type was kept still sends it.
+func TestTransportPostHooksRemovedContentTypeStaysOff(t *testing.T) {
+	for _, remove := range []bool{true, false} {
+		plugins := []schemas.HTTPTransportPlugin{&fakePreAuthPlugin{
+			name: "content-type-stripper",
+			postHook: func(resp *schemas.HTTPResponse) {
+				if !remove {
+					return
+				}
+				for key := range resp.Headers {
+					if strings.EqualFold(key, "content-type") {
+						delete(resp.Headers, key)
+					}
+				}
+			},
+		}}
+		ctx := preAuthTestCtx()
+		ctx.SetStatusCode(fasthttp.StatusOK)
+		ctx.SetContentType("application/json")
+		ctx.SetBodyString(`{"ok":true}`)
+		if err := runTransportPostHooks(ctx, plugins, schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), true); err != nil {
+			t.Fatalf("post hooks: %v", err)
+		}
+		wire := strings.ToLower(ctx.Response.String())
+		if remove && strings.Contains(wire, "content-type:") {
+			t.Errorf("a removed Content-Type was sent anyway:\n%s", ctx.Response.String())
+		}
+		if !remove && !strings.Contains(wire, "content-type: application/json") {
+			t.Errorf("a kept Content-Type was not sent:\n%s", ctx.Response.String())
+		}
 	}
 }
 
@@ -6370,6 +6498,23 @@ func TestLogRequestTargetRedactsLiveKeyQuery(t *testing.T) {
 	}
 }
 
+// TestLogRequestTargetRedactsACredentialAHookDeleted pins that the access log redacts the target
+// the client sent, even after a pre hook deleted the credential from the parsed query.
+func TestLogRequestTargetRedactsACredentialAHookDeleted(t *testing.T) {
+	for _, name := range []string{"key", "api-key"} {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetRequestURI("/genai/ws/live?" + name + "=sk-bf-secret&alt=json")
+		ctx.QueryArgs().Del(name)
+		got := logRequestTarget(ctx)
+		if strings.Contains(got, "sk-bf-secret") {
+			t.Errorf("logRequestTarget after deleting %s = %q, which carries the credential", name, got)
+		}
+		if want := "/genai/ws/live?" + name + "=REDACTED&alt=json"; got != want {
+			t.Errorf("logRequestTarget after deleting %s = %q, want %q", name, got, want)
+		}
+	}
+}
+
 // BenchmarkLogRequestTarget measures the access log target on a request without a query string, the common case.
 func BenchmarkLogRequestTarget(b *testing.B) {
 	ctx := &fasthttp.RequestCtx{}
@@ -6777,6 +6922,47 @@ func TestApplyHTTPRequestToCtxAcceptsUnchangedEncodedPath(t *testing.T) {
 	req.Path = "/api/skills/serve/x"
 	if applyHTTPRequestToCtx(ctx, req) {
 		t.Fatal("a plugin rewrite to the normalized path must be refused")
+	}
+}
+
+// BenchmarkApplyHTTPRequestToCtxRemovals measures writing a transport plugin's request back to
+// fasthttp on a request with eight headers and two query parameters: unchanged, the common case,
+// and with one header and one query parameter removed. Request setup runs with the timer stopped.
+func BenchmarkApplyHTTPRequestToCtxRemovals(b *testing.B) {
+	newCtx := func() *fasthttp.RequestCtx {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI("/v1/chat/completions?api-version=2026-07-15&trace=1")
+		for i := 0; i < 8; i++ {
+			ctx.Request.Header.Set(fmt.Sprintf("X-Header-%d", i), "value")
+		}
+		return ctx
+	}
+	for _, tc := range []struct {
+		name   string
+		remove bool
+	}{{"unchanged", false}, {"one-header-one-query-removed", true}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			req := schemas.AcquireHTTPRequest()
+			defer schemas.ReleaseHTTPRequest(req)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				ctx := newCtx()
+				clear(req.Headers)
+				clear(req.Query)
+				fasthttpToHTTPRequest(ctx, req)
+				if tc.remove {
+					delete(req.Headers, "X-Header-3")
+					delete(req.Query, "trace")
+				}
+				b.StartTimer()
+				if !applyHTTPRequestToCtx(ctx, req) {
+					b.Fatal("apply refused an unchanged path")
+				}
+			}
+		})
 	}
 }
 

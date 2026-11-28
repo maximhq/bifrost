@@ -33,11 +33,20 @@ type Conversion struct {
 	options   *ConversionOptions
 }
 
+// ToGoFunc converts a Starlark value ToGo has no case for, typically a host-defined value,
+// returning its JSON-shaped Go form and the number of encoded bytes it stands for, which the
+// conversion charges. maxBytes is what remains of the conversion's budget: a value that would
+// encode to more must be refused before it is built, and any memory spent measuring it is
+// charged to thread. It reports false when it does not handle v either. The conversion checks
+// the returned value against the nesting depth that remains.
+type ToGoFunc func(thread *starlark.Thread, v starlark.Value, maxBytes int) (value interface{}, encodedBytes int, ok bool, err error)
+
 // ConversionOptions describe the caller of a conversion. They are meant to be a package-level
 // value shared by every conversion of that caller.
 type ConversionOptions struct {
 	Subject string     // names the caller in error messages, e.g. "code mode"
 	FromGo  FromGoFunc // optional, for caller-specific Go types
+	ToGo    ToGoFunc   // optional, for caller-specific Starlark values
 }
 
 // NewConversion returns a conversion that may produce at most maxValueBytes of encoded value,
@@ -191,8 +200,43 @@ func (c *Conversion) ToGo(v starlark.Value, depth int) (interface{}, error) {
 		}
 		return result, nil
 	default:
+		if c.options.ToGo != nil {
+			value, encodedBytes, ok, err := c.options.ToGo(c.thread, v, c.remaining)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				if err := c.reserve(encodedBytes + 2); err != nil {
+					return nil, err
+				}
+				return value, c.checkDepth(value, depth)
+			}
+		}
 		return nil, fmt.Errorf("unsupported %s value type %s; return JSON-compatible values", c.options.Subject, v.Type())
 	}
+}
+
+// checkDepth rejects a JSON-shaped Go value whose containers nest deeper than the conversion
+// allows, counting from depth, the position of v within the value being converted.
+func (c *Conversion) checkDepth(v interface{}, depth int) error {
+	if depth > c.maxDepth {
+		return fmt.Errorf("%s value exceeds nesting limit or contains a cycle", c.options.Subject)
+	}
+	switch val := v.(type) {
+	case []interface{}:
+		for _, item := range val {
+			if err := c.checkDepth(item, depth+1); err != nil {
+				return err
+			}
+		}
+	case map[string]interface{}:
+		for _, item := range val {
+			if err := c.checkDepth(item, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (c *Conversion) key(v starlark.Value) (string, error) {
