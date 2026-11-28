@@ -862,6 +862,7 @@ type Config struct {
 	HTTPTransportPlugins atomic.Pointer[[]schemas.HTTPTransportPlugin]             // Derived cache (auto-rebuilt)
 	ConfigMarshallers    atomic.Pointer[map[string]schemas.ConfigMarshallerPlugin] // Derived cache (auto-rebuilt)
 	PluginLoader         plugins.PluginLoader
+	StarlarkLoader       *plugins.StarlarkPluginLoader
 
 	// PluginLimits is config.json's semaphore_size and inject_timeout of each plugin that sets them,
 	// which no plugin row stores; set at boot and read whenever the tracer's plugins are set.
@@ -6716,13 +6717,17 @@ func loadPlugins(ctx context.Context, config *Config, configData *ConfigData) {
 			config.boot.plugins = make([]*schemas.PluginConfig, len(plugins))
 			for i, plugin := range plugins {
 				pluginConfig := &schemas.PluginConfig{
-					Name:      plugin.Name,
-					Enabled:   plugin.Enabled,
-					Config:    plugin.Config,
-					Path:      plugin.Path,
-					Version:   bifrost.Ptr(plugin.Version),
-					Placement: plugin.Placement,
-					Order:     plugin.Order,
+					Name:           plugin.Name,
+					Enabled:        plugin.Enabled,
+					Config:         plugin.Config,
+					Path:           plugin.Path,
+					Type:           plugin.Type,
+					Source:         plugin.Source,
+					SHA256:         plugin.SHA256,
+					StarlarkLimits: plugin.StarlarkLimits,
+					Version:        bifrost.Ptr(plugin.Version),
+					Placement:      plugin.Placement,
+					Order:          plugin.Order,
 				}
 				if plugin.Name == semanticcache.PluginName {
 					if err := config.ValidateSemanticCacheConfig(pluginConfig); err != nil {
@@ -6767,13 +6772,17 @@ func generatePluginConfigHash(p *schemas.PluginConfig) (string, error) {
 		return "", fmt.Errorf("nil plugin config")
 	}
 	return configstore.GeneratePluginHash(configstoreTables.TablePlugin{
-		Name:      p.Name,
-		Enabled:   p.Enabled,
-		Path:      p.Path,
-		Config:    p.Config,
-		Version:   pluginVersionOrDefault(p.Version),
-		Placement: p.Placement,
-		Order:     p.Order,
+		Name:           p.Name,
+		Enabled:        p.Enabled,
+		Path:           p.Path,
+		Type:           p.Type,
+		Source:         p.Source,
+		SHA256:         p.SHA256,
+		StarlarkLimits: p.StarlarkLimits,
+		Config:         p.Config,
+		Version:        pluginVersionOrDefault(p.Version),
+		Placement:      p.Placement,
+		Order:          p.Order,
 	})
 }
 
@@ -6876,14 +6885,18 @@ func mergePlugins(ctx context.Context, config *Config, configData *ConfigData, s
 				configHash = storedHashes[plugin.Name]
 			}
 			pluginConfig := &configstoreTables.TablePlugin{
-				Name:       plugin.Name,
-				Enabled:    plugin.Enabled,
-				Config:     pluginConfigCopy,
-				Path:       plugin.Path,
-				Version:    pluginVersionOrDefault(plugin.Version),
-				Placement:  plugin.Placement,
-				Order:      plugin.Order,
-				ConfigHash: configHash,
+				Name:           plugin.Name,
+				Enabled:        plugin.Enabled,
+				Config:         pluginConfigCopy,
+				Path:           plugin.Path,
+				Type:           plugin.Type,
+				Source:         plugin.Source,
+				SHA256:         plugin.SHA256,
+				StarlarkLimits: plugin.StarlarkLimits,
+				Version:        pluginVersionOrDefault(plugin.Version),
+				Placement:      plugin.Placement,
+				Order:          plugin.Order,
+				ConfigHash:     configHash,
 			}
 			if err := config.ConfigStore.UpsertPlugin(ctx, pluginConfig); err != nil {
 				logger.Warn("failed to update plugin: %v", err)
@@ -6941,14 +6954,18 @@ func syncPluginsFromFile(ctx context.Context, config *Config, configData *Config
 				return fmt.Errorf("failed to deep copy plugin config for %s: %w", plugin.Name, err)
 			}
 			tablePlugin := &configstoreTables.TablePlugin{
-				Name:       plugin.Name,
-				Enabled:    plugin.Enabled,
-				Config:     pluginConfigCopy,
-				Path:       plugin.Path,
-				Version:    pluginVersionOrDefault(plugin.Version),
-				Placement:  plugin.Placement,
-				Order:      plugin.Order,
-				ConfigHash: configHash,
+				Name:           plugin.Name,
+				Enabled:        plugin.Enabled,
+				Config:         pluginConfigCopy,
+				Path:           plugin.Path,
+				Type:           plugin.Type,
+				Source:         plugin.Source,
+				SHA256:         plugin.SHA256,
+				StarlarkLimits: plugin.StarlarkLimits,
+				Version:        pluginVersionOrDefault(plugin.Version),
+				Placement:      plugin.Placement,
+				Order:          plugin.Order,
+				ConfigHash:     configHash,
 			}
 			if err := config.ConfigStore.UpdatePlugin(ctx, tablePlugin, tx); err != nil {
 				return fmt.Errorf("failed to update plugin %s: %w", plugin.Name, err)
