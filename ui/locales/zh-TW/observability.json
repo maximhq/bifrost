@@ -28,7 +28,6 @@
 		"toolName": "工具名稱",
 		"serviceTier": "服務層級",
 		"virtualKey": "虛擬金鑰",
-		"routingRule": "路由規則",
 		"team": "團隊",
 		"customer": "客戶",
 		"user": "使用者",
@@ -1238,7 +1237,6 @@
 		"searchVirtualKeys": "搜尋虛擬金鑰",
 		"routingEngines": "路由引擎",
 		"searchEngines": "搜尋引擎",
-		"searchRules": "搜尋規則",
 		"exactSessionID": "完整會話 ID",
 		"searchOrAddAUser": "搜尋或新增使用者",
 		"searchOrAddATeam": "搜尋或新增團隊",
@@ -1254,7 +1252,6 @@
 		"status": "狀態",
 		"models": "模型",
 		"virtualKeys": "虛擬金鑰",
-		"routingRules": "路由規則",
 		"sessionID": "會話 ID",
 		"useValue": "使用“{{value}}”",
 		"search": "搜尋…",
@@ -1268,8 +1265,7 @@
 		"topics": "主題",
 		"searchTopics": "搜尋主題",
 		"modelRouters": "路由器",
-		"searchModelRouters": "搜尋路由器",
-		"loadFailed": "無法載入此清單。"
+		"searchModelRouters": "搜尋路由器"
 	},
 	"requestTypes": {
 		"chat_completion": "對話",

@@ -65,7 +65,7 @@ const routeTitleOverrides: Record<string, string> = {
 	"/workspace/observability": "Observability Connectors",
 	"/workspace/prompt-repo": "Prompt Repository",
 	"/workspace/providers": "Model Providers",
-	"/workspace/routing-rules/tree": "Routing Tree",
+	"/workspace/model-routers/tree": "Routing Tree",
 	"/workspace/scim": "User Provisioning",
 };
 
@@ -90,7 +90,7 @@ const routeTitleI18nKeys: Partial<Record<string, ParseKeys<"shell">>> = {
 	"/workspace/observability": "titles.observabilityConnectors",
 	"/workspace/prompt-repo": "titles.promptRepository",
 	"/workspace/providers": "titles.modelProviders",
-	"/workspace/routing-rules/tree": "titles.routingTree",
+	"/workspace/model-routers/tree": "titles.routingTree",
 	"/workspace/scim": "titles.userProvisioning",
 };
 

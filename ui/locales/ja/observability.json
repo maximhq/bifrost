@@ -28,7 +28,6 @@
 		"toolName": "ツール名",
 		"serviceTier": "サービス層",
 		"virtualKey": "仮想キー",
-		"routingRule": "ルーティングルール",
 		"team": "チーム",
 		"customer": "顧客",
 		"user": "ユーザー",
@@ -1237,7 +1236,6 @@
 		"searchVirtualKeys": "仮想キーを検索",
 		"routingEngines": "ルーティングエンジン",
 		"searchEngines": "検索エンジン",
-		"searchRules": "検索ルール",
 		"exactSessionID": "正確なセッション ID",
 		"searchOrAddAUser": "ユーザーを検索または追加",
 		"searchOrAddATeam": "チームを検索または追加",
@@ -1253,7 +1251,6 @@
 		"status": "ステータス",
 		"models": "モデル",
 		"virtualKeys": "仮想キー",
-		"routingRules": "ルーティングルール",
 		"sessionID": "セッション ID",
 		"useValue": "「{{value}}」を使用する",
 		"search": "検索…",
@@ -1267,8 +1264,7 @@
 		"topics": "トピック",
 		"searchTopics": "トピックを検索",
 		"modelRouters": "ルーター",
-		"searchModelRouters": "ルーターを検索",
-		"loadFailed": "このリストを読み込めませんでした。"
+		"searchModelRouters": "ルーターを検索"
 	},
 	"requestTypes": {
 		"chat_completion": "チャット",

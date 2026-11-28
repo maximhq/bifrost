@@ -28,7 +28,6 @@
 		"toolName": "도구 이름",
 		"serviceTier": "서비스 계층",
 		"virtualKey": "가상 키",
-		"routingRule": "라우팅 규칙",
 		"team": "팀",
 		"customer": "고객",
 		"user": "사용자",
@@ -1238,7 +1237,6 @@
 		"searchVirtualKeys": "가상 키 검색",
 		"routingEngines": "라우팅 엔진",
 		"searchEngines": "검색 엔진",
-		"searchRules": "검색 규칙",
 		"exactSessionID": "정확한 세션 ID",
 		"searchOrAddAUser": "사용자 검색 또는 추가",
 		"searchOrAddATeam": "팀 검색 또는 추가",
@@ -1254,7 +1252,6 @@
 		"status": "상태",
 		"models": "모델",
 		"virtualKeys": "가상 키",
-		"routingRules": "라우팅 규칙",
 		"sessionID": "세션 ID",
 		"useValue": "\"{{value}}\"를 사용하세요",
 		"search": "검색...",
@@ -1268,8 +1265,7 @@
 		"topics": "주제",
 		"searchTopics": "주제 검색",
 		"modelRouters": "라우터",
-		"searchModelRouters": "라우터 검색",
-		"loadFailed": "이 목록을 불러오지 못했어요."
+		"searchModelRouters": "라우터 검색"
 	},
 	"requestTypes": {
 		"chat_completion": "채팅",

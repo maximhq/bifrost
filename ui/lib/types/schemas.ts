@@ -2503,26 +2503,6 @@ export const globalHeaderFilterFormSchema = z.object({
 	header_filter_config: globalHeaderFilterConfigSchema,
 });
 
-// Routing rule creation schema
-export const routingRuleSchema = z
-	.object({
-		name: z.string().min(1, msg("validation.ruleNameIsRequired")).max(255, msg("validation.ruleNameMustBeLessThan255Characters")),
-		description: z.string().max(1000, msg("validation.descriptionMustBeLessThan1000Characters")).optional(),
-		cel_expression: z.string().optional(),
-		provider: z.string().min(1, msg("validation.providerIsRequired")),
-		model: z.string().optional(),
-		fallbacks: z.array(z.string()).optional().default([]),
-		scope: z.enum(["global", "team", "customer", "virtual_key"]),
-		scope_id: z.string().optional(),
-		priority: z.number().min(0, msg("validation.priorityMustBe0OrGreater")).max(1000, msg("validation.priorityMustBe1000OrLess")),
-		enabled: z.boolean().default(true),
-		chain_rule: z.boolean().default(false),
-	})
-	.refine((data) => data.scope === "global" || (data.scope_id != null && data.scope_id.trim() !== ""), {
-		error: () => i18n.t("validation.scopeIdIsRequiredWhenScopeIsNotGlobal"),
-		path: ["scope_id"],
-	});
-
 // Budget override form schema (BudgetOverrideDialog)
 export const budgetOverrideFormSchema = z
 	.object({
@@ -2580,7 +2560,6 @@ export type GlobalProxyConfigSchema = z.infer<typeof globalProxyConfigSchema>;
 export type GlobalProxyFormSchema = z.infer<typeof globalProxyFormSchema>;
 export type GlobalHeaderFilterConfigSchema = z.infer<typeof globalHeaderFilterConfigSchema>;
 export type GlobalHeaderFilterFormSchema = z.infer<typeof globalHeaderFilterFormSchema>;
-export type RoutingRuleSchema = z.infer<typeof routingRuleSchema>;
 export type BudgetOverrideFormSchema = z.infer<typeof budgetOverrideFormSchema>;
 // OSS setup lock: the operator's setup token entered on the login setup view.
 export const setupTokenFormSchema = z.object({
@@ -3283,6 +3262,8 @@ function modelRouterScopeNoun(scope: string): string {
 export const modelRouterSheetSchema = modelRouterIdentitySchema
 	.extend({
 		enabled: z.boolean(),
+		chain: z.boolean(),
+		empty_target: z.enum(["original_model", "next_router"]),
 		scope: z.string(),
 		scope_id: z.string(),
 		priority: z.string(),
@@ -3296,7 +3277,7 @@ export const modelRouterSheetSchema = modelRouterIdentitySchema
 			});
 		}
 		const priority = Number(data.priority);
-		if (data.priority.trim() === "" || !Number.isInteger(priority) || priority < 0 || priority > 1000) {
+		if (data.priority.trim() === "" || !Number.isInteger(priority) || priority < 0) {
 			ctx.addIssue({
 				code: "custom",
 				path: ["priority"],

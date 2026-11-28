@@ -1734,7 +1734,7 @@
 		"newRuleAria": "ルーティングルールを追加",
 		"createFirstAria": "最初のルーティングルールを作成する",
 		"viewTree": "木を見る",
-		"viewTreeAria": "ルーティングルールツリーを表示",
+		"viewTreeAria": "ルーティングツリーを表示",
 		"createTitle": "新しいルーティングルールを作成",
 		"editTitle": "ルーティングルールを編集",
 		"saveRule": "ルールを保存",
@@ -1785,12 +1785,12 @@
 		"entries": "項目",
 		"treeTitle": "ルーティングツリー",
 		"treeEmpty": "表示するルーティングルールがありません",
-		"treeLoadFailed": "ルーティングルールの読み込みに失敗しました",
+		"treeLoadFailed": "ルーターを読み込めませんでした",
 		"treeNeedsLargerScreen": "ルーティングツリーにはより大きな画面が必要です",
 		"rulesSubtitle": "プロバイダー間でのインテリジェントなリクエストルーティングのために、CELベースのルーティングルールを管理する",
 		"complexitySubtitle": "受信リクエストが4つの階層に分類される方法を調整します。しきい値とキーワードリストは、ルーティングルールが対象にできるcomplexity_tierフィールドに使用されます。",
 		"complexityDocs": "ドキュメント",
-		"noRulesDisplay": "表示するルーティングルールがありません",
+		"noRulesDisplay": "表示するルーターがありません",
 		"searchAria": "名前でルーティングルールを検索",
 		"deleteConfirm": "「{{name}}」を削除してもよろしいですか？この操作は元に戻せません。",
 		"complexityLoadFailed": "Complexity Routerの設定を読み込めませんでした。",
@@ -1814,7 +1814,6 @@
 			"phraseCount_one": "{{count}} フレーズ",
 			"phraseCount_other": "{{count}} フレーズ",
 			"phrasesCap": "{{count}} / {{max}} フレーズ",
-			"phraseDefaultsCallout": "追加された参照フレーズは、始めるための例です。監査、精査、そして自分自身の参照フレーズを追加することをお勧めします。",
 			"phrasesEmpty": "{{tier}} のフレーズは空にできません",
 			"phrasePlaceholder": "参照フレーズを入力してEnterキーを押してください",
 			"tierSimple": "シンプル",
@@ -2407,8 +2406,8 @@
 		"chainRuleTooltip": "このルールが一致した後、解決されたプロバイダー/モデルを新しいコンテキストとして使用してルーティングルールが再評価されます。",
 		"disabled": "無効",
 		"backToRules": "ルールに戻る",
-		"viewRoutingRules": "ルーティングルールを表示",
-		"mobileHelp": "ルーティングルールのリストを使用して、モバイルでルールを確認および修正します。",
+		"viewRoutingRules": "ルーターを表示",
+		"mobileHelp": "モバイルではルーター一覧からルーターを確認・変更してください。",
 		"searchConditions": "検索条件またはルール…",
 		"resetLayout": "レイアウトをリセット",
 		"resetLayoutTitle": "デフォルトのレイアウトにリセット",
@@ -2432,7 +2431,7 @@
 		"passthroughOriginal": "元のプロバイダーとモデル",
 		"treeTargetCount_one": "{{count}} 件のターゲット",
 		"treeTargetCount_other": "{{count}} 件のターゲット",
-		"treeChainRuleHelp": "チェーンルール：解決されたプロバイダー/モデルが新しい入力として戻され、スコープチェーン全体が再評価されます。",
+		"treeChainRuleHelp": "チェーンルーター: 解決されたプロバイダー/モデルが新しい入力として戻り、スコープチェーン全体が再評価されます。",
 		"treeResolvedTarget": "解決済みターゲット（新しい入力）",
 		"treePriority": "優先度 {{value}}",
 		"actionsAria": "ルーティングルール {{name}} の操作",
@@ -2531,10 +2530,16 @@
 			"created": "ルーターを作成しました",
 			"columnName": "名前",
 			"columnRequests": "リクエスト",
-			"columnActive": "有効",
+			"columnEnabled": "有効",
+			"targetAny": "すべて",
+			"targetAnyModel": "すべてのモデル",
+			"columnRoutesTo": "送信先",
+			"routesModelCount_other": "{{count}} 件のモデル",
 			"emptyTitle": "ルーターはまだありません",
 			"emptyDescription": "ルーターを作成すると、リクエストを分類して各ティアをそれぞれのモデルに送れます。",
 			"noDescription": "説明なし",
+			"migrated": "移行済み",
+			"migratedHint": "v3.0 へのアップグレード時にルーティングルールから作成されました。",
 			"deleted": "ルーターを削除しました",
 			"deleteTitle": "{{name}} を削除しますか？",
 			"deleteDescription": "ルーターはリクエストの受け持ちを停止し、モデルとルーティングとともに削除されます。この操作は元に戻せません。",
@@ -2552,19 +2557,25 @@
 			"wizard": {
 				"general": "一般",
 				"generalDescription": "ルーターに名前を付けます。モデルとルーティングの選択、およびオンへの切り替えは作成後に行います。",
-				"classifier": "分類器",
-				"classifierDescription": "各リクエストに複雑さの階層を割り当てる方法を選択します。",
 				"configuration": "構成",
-				"configurationDescription": "分類器が判断に使う設定です。これらはすべて後から変更できます。"
+				"configurationDescription": "分類器が判断に使う設定です。これらはすべて後から変更できます。",
+				"mode": "タイプ",
+				"modeDescription": "このルーターがリクエストの送り先を決める方法を選びます。",
+				"routing": "ルーティング",
+				"routingDescription": "どのリクエストを受け取り、どこへ送るか。後からすべて変更できます。"
 			},
 			"overview": {
 				"metrics": {
 					"requests": "リクエスト",
-					"cost": "コスト",
-					"tierCount": "{{tier}} {{requests}}",
+					"cost": "ルーティングされたリクエストのコスト",
+					"splitShare": "{{label}} {{share}}%",
+					"splitRow": "{{requests}} ({{share}}%)",
 					"costTrend": "前の期間比 <change>{{change}}</change>",
-					"noComparison": "まだ比較できるデータがありません",
-					"none": "まだリクエストはありません"
+					"noCostTrend": "比較できる以前のコストはありません",
+					"none": "まだリクエストはありません",
+					"targetShare": "{{target}} {{share}}%",
+					"costInfo": "この期間にこのルーターが処理したリクエストの合計コストで、ログから集計しています。",
+					"costInfoAria": "このコストに含まれるもの"
 				},
 				"setup": {
 					"title": "セットアップを完了",
@@ -2573,19 +2584,38 @@
 					"classifierPending": "ルーターがリクエストを振り分けられるよう、分類器を設定してください。",
 					"modelsDone": "すべての階層にモデルが設定されています。",
 					"modelsPending": "モデルのない階層では、リクエストで指定されたモデルがそのまま使われます。",
-					"pickModels": "モデルを選択"
+					"pickModels": "モデルを選択",
+					"targets": "ターゲット",
+					"targetsDone": "ルーターにターゲットがあります。",
+					"targetsPending": "ルーターがリクエストをルーティングできるようにターゲットを追加してください。"
 				},
 				"facts": {
 					"notConfigured": "未設定",
-					"tiers": "階層",
 					"sessionOn": "セッション対応ルーティング：オン",
 					"sessionOff": "セッション対応ルーティング：オフ",
 					"modelsSet_one": "モデル {{count}} 件 · 3 階層中 {{tiers}} 階層",
 					"modelsSet_other": "モデル {{count}} 件 · 3 階層中 {{tiers}} 階層",
 					"pickModels": "各階層のモデルを選択",
 					"priority": "優先度 {{priority}}",
-					"everyRequest": "すべてのリクエスト",
-					"withCondition": "条件あり"
+					"type": "タイプ",
+					"chained": "チェーン",
+					"targets": "ターゲット",
+					"addTarget": "ターゲットを追加",
+					"requestModel": "リクエストのモデル",
+					"fallbacks": "フォールバック",
+					"noFallbacks": "リクエスト自身のものを維持",
+					"targetCount_other": "{{count}} 件のターゲット",
+					"fallbackCount_other": "{{count}} 件のフォールバック",
+					"byWeight": "重みに従ってターゲットを選択",
+					"fallbackTiers": "{{total}} ティア中 {{count}} ティア",
+					"cutoff": "カットオフ {{ms}} ms",
+					"noCutoff": "最初のトークンのカットオフなし",
+					"cutoffMixed": "モデルごとにカットオフが異なります",
+					"tierModel": "{{tier}} {{model}}",
+					"tierDetail": "{{tier}}: {{targets}}",
+					"modelAndMore": "{{model}} +{{count}}",
+					"nextRouter": "次のルーター",
+					"scopeEntity": "{{scope}}: {{name}}"
 				},
 				"status": {
 					"offTitle": "このルーターはオフです",
@@ -2595,45 +2625,62 @@
 					"noTrafficDetail": "この期間、このルーターのルーティングに一致したリクエストはありません。",
 					"servingTitle": "リクエストを受け持っています",
 					"servingDetail": "ルーティングに一致するリクエストは分類され、そのティアのモデルに送られます。",
+					"conditionalServingDetail": "ルーティングに一致するリクエストは、重みに従ってターゲットに送られます。",
 					"viewRequests": "リクエストを表示",
 					"turnOn": "オンにする"
 				}
 			},
 			"models": {
-				"description": "各ティアがリクエストを送るモデルを選択します。",
-				"saved": "モデルを保存しました",
-				"saveFailed": "モデルを保存できませんでした: {{error}}",
+				"description": "各複雑度ティアは、それぞれのターゲットにルーティングします。ティア内の重みの合計は1でなければなりません。受信リクエストの値を使用するには、プロバイダーまたはモデルを空のままにしてください。",
 				"tierKeepsModel": "リクエストのモデルをそのまま使います。",
 				"addModel": "モデルを追加",
+				"fallbacksMixed": "このティアのモデルには異なるフォールバックが設定されています。ここで編集すると、このリストがティア内のすべてのモデルに設定されます。",
 				"providerOrModel": "この階層のすべてのモデルに、プロバイダー、モデル、またはその両方を設定してください。",
 				"weightPositive": "すべての重みは0より大きくする必要があります。",
 				"weightsMustSum": "この階層の重みの合計は1にする必要があります（現在 {{total}}）。"
 			},
 			"sheet": {
 				"title": "ルーターを編集",
-				"description": "名前と説明、オンかどうか、どのリクエストを処理するかを設定します。",
-				"enabledLabel": "ルーターをオンにする",
-				"enabledHelp": "オフの間、ルーターはリクエストを処理しません。",
+				"description": "ルーターの設定を更新する",
+				"update": "ルーターを更新",
 				"saved": "ルーターを保存しました",
 				"saveFailed": "ルーターを保存できませんでした: {{error}}"
 			},
 			"routing": {
-				"description": "このルーターが受け持つリクエストを選択します。",
-				"orderNote": "ルーティングルールが先に実行されます。その後、最初に一致したルーターが、ルールが変更したモデルやプロバイダーも含め、ルールが処理した後の状態でリクエストを受け持ちます。",
-				"complexityRules": {
-					"title": "複雑度ティアを使用するルーティングルールを検出しました",
-					"bodySingle": "ルーティングルール <rules/> は <code>complexity_tier</code> を使用しており、有効になっています。従来の複雑度ルーターがこのルーターより先にリクエストを分類するため、同じリクエストが 2 回分類されます。レイテンシが増えるため、このルールをルーターの設定に移行することをおすすめします。",
-					"bodyMany": "次のルーティングルールは <code>complexity_tier</code> を使用しており、有効になっています: <rules/>。従来の複雑度ルーターがこのルーターより先にリクエストを分類するため、同じリクエストが 2 回分類されます。レイテンシが増えるため、これらのルールをルーターの設定に移行することをおすすめします。",
-					"more_one": "他 {{count}} 件",
-					"more_other": "他 {{count}} 件",
-					"openRules": "ルーティングルールを開く",
-					"readMore": "詳細を読む"
-				},
 				"everyRequest": "スコープ内のすべてのリクエスト",
-				"priorityHelp": "スコープ内では値が小さいほど先に評価されます。ルーターの優先度はルーティングルールの優先度とは別です。",
-				"priorityInvalid": "0 から 1000 までの整数を入力してください。",
-				"conditionLabel": "条件",
-				"conditionHelp": "空のままにすると、スコープ内のすべてのリクエストを受け持ちます。モデルフィールドを条件にすると、アプリがこのルーターを名前で指定できます。ティアはここでは使えません。ルーターはリクエストを受け持った後にティアを決定します。"
+				"priorityInvalid": "0 以上の整数を入力してください。",
+				"emptyTargetColumn": "ティアにモデルがないとき",
+				"emptyTargetHelp": "リクエストを分類できない場合にも適用されます。",
+				"emptyTarget": {
+					"original_model": "リクエストのモデルを維持",
+					"next_router": "次のルーターを試す"
+				}
+			},
+			"columnType": "タイプ",
+			"typeClassifier": "分類器 · {{classifier}}",
+			"mode": {
+				"label": "ルーターの種類",
+				"classifierQuestion": "リクエストをどのように分類しますか？",
+				"conditional": {
+					"title": "条件付き",
+					"description": "条件に一致するすべてのリクエストを、重み・キー固定・フォールバック付きで選んだターゲットに送ります。ルーティングルールが行っていたことです。"
+				},
+				"classifier": {
+					"title": "分類器",
+					"description": "各リクエストの複雑さを Simple・Medium・Complex に分類し、各ティアを専用のモデルに送ります。"
+				}
+			},
+			"conditional": {
+				"enabledLabel": "ルーターを有効にする",
+				"enabledHelp": "ルーターは有効になり、一致するリクエストに適用されます",
+				"chainLabel": "ルーターをチェーン",
+				"chainHelp": "このルーターが一致した後、解決されたプロバイダー/モデルを新しいコンテキストとして使用してルーターを再評価します。ルーターを組み合わせる際に便利です。例えば、最初にモデルのエイリアスを正規化し、その後で正規名に基づいてルーティングします。",
+				"priorityPlaceholder": "同じスコープ内の他のルーターの後",
+				"priorityHelp": "数字が小さいほど優先度が高い（0が最も高い）",
+				"conditionHelp": "このルーターを適用する条件を設定します。すべてのリクエストにこのルーターを適用する場合は空のままにしてください。",
+				"scopeEntityRequired": "このルーターの適用対象を選んでください。",
+				"ttftNoFallbackWarning": "このルーターにはフォールバックがないため、カットオフはリクエスト自体がフォールバックを持つ場合にのみ適用されます。",
+				"saveFailed": "ルーティングを保存できませんでした: {{error}}"
 			}
 		}
 	},

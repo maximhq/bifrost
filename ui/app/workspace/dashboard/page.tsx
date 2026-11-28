@@ -61,6 +61,8 @@ export default function DashboardPage() {
 			selected_key_ids: parseAsSafeArrayOf.withDefault([]),
 			objects: parseAsSafeArrayOf.withDefault([]),
 			status: parseAsSafeArrayOf.withDefault([]),
+			// Older links filter by routing rule ID. The API reads a rule's ID as its router's, so the
+			// filters carry them as router IDs, and the next filter change drops this parameter.
 			routing_rule_ids: parseAsSafeArrayOf.withDefault([]),
 			model_router_ids: parseAsSafeArrayOf.withDefault([]),
 			routing_engine_used: parseAsSafeArrayOf.withDefault([]),
@@ -136,10 +138,9 @@ export default function DashboardPage() {
 			}),
 			...(urlState.objects.length > 0 && { objects: urlState.objects }),
 			...(urlState.status.length > 0 && { status: urlState.status }),
-			...(urlState.routing_rule_ids.length > 0 && {
-				routing_rule_ids: urlState.routing_rule_ids,
+			...(urlState.model_router_ids.length + urlState.routing_rule_ids.length > 0 && {
+				model_router_ids: [...new Set([...urlState.model_router_ids, ...urlState.routing_rule_ids])],
 			}),
-			...(urlState.model_router_ids.length > 0 && { model_router_ids: urlState.model_router_ids }),
 			...(urlState.routing_engine_used.length > 0 && {
 				routing_engine_used: urlState.routing_engine_used,
 			}),
@@ -396,7 +397,7 @@ export default function DashboardPage() {
 				virtual_key_ids: newFilters.virtual_key_ids || [],
 				objects: newFilters.objects || [],
 				status: newFilters.status || [],
-				routing_rule_ids: newFilters.routing_rule_ids || [],
+				routing_rule_ids: [],
 				model_router_ids: newFilters.model_router_ids || [],
 				routing_engine_used: newFilters.routing_engine_used || [],
 				stop_reasons: newFilters.stop_reasons || [],

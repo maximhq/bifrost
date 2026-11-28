@@ -18,13 +18,28 @@ import {
 	MAX_LLM_PROMPT_CHARACTERS,
 	SELF_HOSTED_DECISION_MODELS,
 	TIER_PHRASE_LIST_DEFINITIONS,
+	type ModelRouterMode,
 } from "@/lib/types/complexityRouter";
 import type { ModelProvider } from "@/lib/types/config";
 import { cn } from "@/lib/utils";
 import { clefModelFromProvider, isDecisionProvider } from "@/lib/utils/decisionModelProviders";
 import { Link } from "@tanstack/react-router";
 import type { ParseKeys } from "i18next";
-import { ArrowRight, Bot, Check, ChevronRight, Info, LoaderCircle, Pencil, RotateCcw, Scale, TriangleAlert, Waypoints } from "lucide-react";
+import {
+	ArrowRight,
+	Bot,
+	Check,
+	ChevronRight,
+	Filter,
+	Info,
+	Layers,
+	LoaderCircle,
+	Pencil,
+	RotateCcw,
+	Scale,
+	TriangleAlert,
+	Waypoints,
+} from "lucide-react";
 import { useCallback, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import {
@@ -41,7 +56,7 @@ import {
 	type AnalyzerFormValues,
 	type DecisionGuidanceFormValues,
 	type DecisionProviderState,
-} from "../formSchema";
+} from "./classifierFormSchema";
 import { FieldLabel, InfoTip, SectionHeading } from "./formPrimitives";
 
 // The classifier editor's sections, used by the Complexity Router page and by
@@ -91,11 +106,6 @@ export function PhraseTierGrid({ control, errors }: PhraseTierGridProps) {
 	const { t: tcpx } = useTranslation("models", { keyPrefix: "routing.complexityUi" });
 	return (
 		<div className="space-y-3">
-			<Alert variant="info" data-testid="complexity-router-phrase-defaults-callout">
-				<Info className="h-4 w-4" />
-				<AlertDescription>{tcpx("phraseDefaultsCallout")}</AlertDescription>
-			</Alert>
-
 			{/* Root-level phrase issues such as cross-tier duplicates have no single
 			    field to attach to, so they render above the lists. */}
 			{errors?.message && (
@@ -952,49 +962,43 @@ export function ClassifierChoice({
 	);
 }
 
-interface StepRailProps {
-	steps: { key: string; title: string; enabled: boolean }[];
-	currentIndex: number;
-	onSelect: (index: number) => void;
-}
+const MODE_OPTIONS: { value: ModelRouterMode; icon: typeof Scale }[] = [
+	{ value: "conditional", icon: Filter },
+	{ value: "classifier", icon: Layers },
+];
 
-// StepRail is the page's step nav. It takes the row style of the Edge inventory
-// nav, and is narrower still: two short labels need little width, and every
-// pixel it gives back goes to the phrase lists.
-export function StepRail({ steps, currentIndex, onSelect }: StepRailProps) {
-	const { t: tcpx } = useTranslation("models", { keyPrefix: "routing.complexityUi" });
+// ModeChoice picks how a new router routes, as explained cards like the
+// classifier choice: a conditional router sends every request its condition
+// takes to its targets; a classifier router classifies each request and sends
+// it to the model for its tier.
+export function ModeChoice({ value, onChange }: { value: ModelRouterMode; onChange: (value: ModelRouterMode) => void }) {
+	const { t } = useTranslation("models", { keyPrefix: "routing.modelRouters.mode" });
 	return (
-		<nav className="flex w-full shrink-0 gap-1 overflow-x-auto md:block md:w-44" aria-label={tcpx("stepsAria")}>
-			{steps.map((step, index) => {
-				const current = index === currentIndex;
+		<div role="radiogroup" aria-label={t("label")} className="grid max-w-3xl gap-3 sm:grid-cols-2">
+			{MODE_OPTIONS.map(({ value: option, icon: Icon }) => {
+				const selected = option === value;
 				return (
 					<button
-						key={step.key}
+						key={option}
 						type="button"
-						onClick={() => !current && onSelect(index)}
-						disabled={!step.enabled}
-						aria-current={current ? "step" : undefined}
-						data-testid={`complexity-router-step-${step.key}`}
+						role="radio"
+						aria-checked={selected}
+						onClick={() => onChange(option)}
+						data-testid={`model-router-mode-option-${option}`}
 						className={cn(
-							"mb-1 flex h-8 w-auto shrink-0 items-center gap-2 rounded-sm border px-3 text-sm md:w-full md:min-w-0",
-							current
-								? "bg-secondary font-medium"
-								: "text-muted-foreground hover:bg-secondary border-transparent hover:border enabled:cursor-pointer",
-							!step.enabled && "cursor-not-allowed opacity-50 hover:border-transparent hover:bg-transparent",
+							"hover:bg-accent/50 flex h-full flex-col gap-2 rounded-md border p-4 text-left transition-colors",
+							selected && "border-primary bg-primary/5",
 						)}
 					>
-						<span
-							className={cn(
-								"flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-medium",
-								current ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground",
-							)}
-						>
-							{index + 1}
-						</span>
-						{step.title}
+						<div className="flex w-full items-center gap-2">
+							<Icon className="text-muted-foreground size-4" />
+							<span className="text-sm font-medium">{t(`${option}.title`)}</span>
+							{selected && <Check className="ml-auto size-4 text-green-600" />}
+						</div>
+						<p className="text-muted-foreground text-xs leading-relaxed">{t(`${option}.description`)}</p>
 					</button>
 				);
 			})}
-		</nav>
+		</div>
 	);
 }
