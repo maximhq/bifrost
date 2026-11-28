@@ -3096,3 +3096,49 @@ func BenchmarkHTTPJSONErrorResponse(b *testing.B) {
 		})
 	}
 }
+
+type staticStatusRoundTripper struct {
+	resp *http.Response
+}
+
+func (s staticStatusRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return s.resp, nil
+}
+
+// BenchmarkCredentialTransportRoundTrip measures the outbound POST status-guard
+// path in credentialTransport.RoundTrip for 200 OK and 201 Created responses.
+func BenchmarkCredentialTransportRoundTrip(b *testing.B) {
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		status     string
+	}{
+		{"StatusOK", http.StatusOK, "200 OK"},
+		{"StatusCreated", http.StatusCreated, "201 Created"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			req, err := http.NewRequest(http.MethodPost, "http://agent.example/oauth2/token", nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			transport := &credentialTransport{
+				base: staticStatusRoundTripper{
+					resp: &http.Response{
+						StatusCode: tc.statusCode,
+						Status:     tc.status,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       http.NoBody,
+					},
+				},
+				headers: http.Header{"Authorization": []string{"Bearer token"}},
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, err := transport.RoundTrip(req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
