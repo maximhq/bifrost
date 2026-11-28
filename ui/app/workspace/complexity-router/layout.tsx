@@ -1,16 +1,9 @@
-import { NoPermissionView } from "@/components/noPermissionView";
-import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { createFileRoute } from "@tanstack/react-router";
-import ComplexityRouterPage from "./page";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
-function RouteComponent() {
-	const hasRoutingRulesAccess = useRbac(RbacResource.Governance, RbacOperation.View);
-	if (!hasRoutingRulesAccess) {
-		return <NoPermissionView entity="complexity router" />;
-	}
-	return <ComplexityRouterPage />;
-}
-
+// The Complexity Router became classifier model routers. Redirect the old path
+// so existing links and bookmarks land on the routers.
 export const Route = createFileRoute("/workspace/complexity-router")({
-	component: RouteComponent,
+	beforeLoad: () => {
+		throw redirect({ to: "/workspace/model-routers", replace: true });
+	},
 });

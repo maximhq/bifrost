@@ -1,17 +1,16 @@
 import { Badge } from "@/components/ui/badge";
 import { ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
 import { getProviderLabel } from "@/lib/constants/logs";
-import { RoutingRule } from "@/lib/types/routingRules";
 import { Position } from "@xyflow/react";
 import { Link2 } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { RULE_W, SCOPE_CONFIG, type ScopeKey } from "../constants";
+import { RULE_W, SCOPE_CONFIG, type ScopeKey, type TreeRoute } from "../constants";
 import { RFEdgeHandle } from "./rfEdgeHandle";
 
 export function RFRuleNode({ data }: { data: any }) {
 	const { t } = useTranslation("models");
-	const rule = data.rule as RoutingRule;
+	const rule = data.rule as TreeRoute;
 	const scopeColor = data.scopeColor as string;
 	const cfg = SCOPE_CONFIG[rule.scope as ScopeKey];
 	const multi = rule.targets.length > 1;
@@ -38,10 +37,10 @@ export function RFRuleNode({ data }: { data: any }) {
 			}}
 		>
 			<RFEdgeHandle type="target" position={Position.Left} accentColor={scopeColor} />
-			{rule.chain_rule && <RFEdgeHandle type="source" id="chain-out" position={Position.Right} accentColor={scopeColor} />}
+			{rule.chain && <RFEdgeHandle type="source" id="chain-out" position={Position.Right} accentColor={scopeColor} />}
 			<div
 				className="dark:bg-card relative z-10 cursor-grab rounded-lg border-2 bg-white shadow-sm active:cursor-grabbing"
-				style={{ borderColor: scopeColor, borderStyle: rule.chain_rule ? "dashed" : "solid" }}
+				style={{ borderColor: scopeColor, borderStyle: rule.chain ? "dashed" : "solid" }}
 				data-testid={`routing-tree-rule-node-${rule.id}`}
 			>
 				{/* scope header */}
@@ -51,7 +50,7 @@ export function RFRuleNode({ data }: { data: any }) {
 						{cfg ? t(cfg.labelKey) : rule.scope}
 					</span>
 					<div className="ml-auto flex items-center gap-1">
-						{rule.chain_rule && <Link2 className="h-3 w-3" style={{ color: scopeColor }} />}
+						{rule.chain && <Link2 className="h-3 w-3" style={{ color: scopeColor }} />}
 						{!rule.enabled && (
 							<Badge variant="secondary" className="px-1 py-0 text-[9px]">
 								{t("routing.off")}
@@ -104,14 +103,14 @@ export function RFRuleNode({ data }: { data: any }) {
 								</p>
 							</div>
 						)}
-						{rule.chain_rule && (
+						{rule.chain && (
 							<div className="mb-1 flex items-start gap-2 border-b px-3 pb-1.5">
 								<Link2 className="mt-0.5 h-3 w-3 shrink-0" style={{ color: scopeColor }} />
 								<p className="text-muted-foreground text-[10px] leading-snug">{t("routing.treeChainRuleHelp")}</p>
 							</div>
 						)}
 						<p className="mb-1 px-3 text-[10px] font-semibold tracking-wide uppercase" style={{ color: scopeColor }}>
-							{rule.chain_rule ? t("routing.treeResolvedTarget") : t("routing.targets")}
+							{rule.chain ? t("routing.treeResolvedTarget") : t("routing.targets")}
 						</p>
 						{rule.targets.map((target, i) => {
 							const isPassthrough = !target.provider && !target.model;
@@ -131,6 +130,15 @@ export function RFRuleNode({ data }: { data: any }) {
 										)}
 										{isPassthrough && <p className="text-muted-foreground/60 text-[10px] italic">{t("routing.passthroughOriginal")}</p>}
 									</div>
+									{target.tier && (
+										<Badge
+											variant="outline"
+											className="shrink-0 px-1 py-0 text-[9px]"
+											data-testid={`routing-tree-target-tier-${target.tier}`}
+										>
+											{target.tier}
+										</Badge>
+									)}
 									{multi && (
 										<span className="ml-1 shrink-0 text-[11px] font-semibold" style={{ color: scopeColor }}>
 											{Math.round(target.weight * 100)}%

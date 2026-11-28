@@ -1,5 +1,19 @@
 import { describe, expect, test } from "vitest";
-import { addTargetTo, removeTargetAt, TierTargetFormData, TierTargetsUpdate, updateTargetAt } from "./tierTargets";
+import { ModelRouterTarget } from "@/lib/types/complexityRouter";
+import {
+	addTargetTo,
+	distinctModelCount,
+	heaviestTarget,
+	removeTargetAt,
+	targetsByTier,
+	targetShare,
+	TierTargetFormData,
+	tierFallbacks,
+	TierTargetsUpdate,
+	updateTargetAt,
+	updateTierFallbacks,
+	withRouterTTFT,
+} from "./tierTargets";
 
 const target = (overrides: Partial<TierTargetFormData> = {}): TierTargetFormData => ({
 	tier: "SIMPLE",
@@ -96,10 +110,71 @@ describe("adding a target to a tier", () => {
 		expect(start, "the previous list is not changed").toHaveLength(2);
 	});
 
-	test("gives each new target its own fallbacks", () => {
+	test("gives each new target a fallback list of its own", () => {
 		const added = apply([], [addTargetTo("SIMPLE"), addTargetTo("COMPLEX")]);
 		expect(added[0].fallbacks).toEqual([]);
 		expect(added[0].fallbacks).not.toBe(added[1].fallbacks);
+	});
+
+	test("a new target joins its tier's fallbacks, so the tier keeps one list", () => {
+		const backup = { provider: "anthropic", model: "claude-haiku", key_id: "" };
+		const added = apply([target({ tier: "COMPLEX", fallbacks: [backup] })], [addTargetTo("COMPLEX"), addTargetTo("SIMPLE")]);
+		expect(added[1].fallbacks).toEqual([backup]);
+		expect(added[1].fallbacks, "a copy, not the first target's list").not.toBe(added[0].fallbacks);
+		expect(added[2].fallbacks, "another tier's list is its own").toEqual([]);
+	});
+});
+
+describe("a tier's fallbacks", () => {
+	const azure = { provider: "azure", model: "gpt-4o", key_id: "" };
+	const bedrock = { provider: "bedrock", model: "", key_id: "" };
+
+	test("show the first target's list, and none for a tier without targets", () => {
+		const targets = [target({ tier: "MEDIUM", fallbacks: [azure] }), target({ tier: "MEDIUM", fallbacks: [azure] })];
+		expect(tierFallbacks(targets, "MEDIUM")).toEqual({ fallbacks: [azure], mixed: false });
+		expect(tierFallbacks(targets, "SIMPLE")).toEqual({ fallbacks: [], mixed: false });
+	});
+
+	test("an edit sets the one list on every target of the tier and leaves the other tiers as they were", () => {
+		const start = [target({ tier: "MEDIUM" }), target({ tier: "SIMPLE" }), target({ tier: "MEDIUM" })];
+		const edited = apply(start, [updateTierFallbacks("MEDIUM", (current) => [...current, azure])]);
+		expect(edited.map((t) => t.fallbacks)).toEqual([[azure], [], [azure]]);
+		expect(edited[1], "another tier's target is the same object").toBe(start[1]);
+	});
+
+	test("edits queued in a row build on each other", () => {
+		const edited = apply(
+			[target({ tier: "COMPLEX" })],
+			[
+				updateTierFallbacks("COMPLEX", (current) => [...current, azure]),
+				updateTierFallbacks("COMPLEX", (current) => [...current, bedrock]),
+				updateTierFallbacks("COMPLEX", (current) => current.filter((_, i) => i !== 0)),
+			],
+		);
+		expect(edited[0].fallbacks).toEqual([bedrock]);
+	});
+
+	test("flags a tier whose targets carry different lists, and an edit makes them one list again", () => {
+		const start = [target({ tier: "COMPLEX", fallbacks: [azure] }), target({ tier: "COMPLEX", fallbacks: [bedrock] })];
+		expect(tierFallbacks(start, "COMPLEX")).toEqual({ fallbacks: [azure], mixed: true });
+		const edited = apply(start, [updateTierFallbacks("COMPLEX", (current) => current)]);
+		expect(tierFallbacks(edited, "COMPLEX")).toEqual({ fallbacks: [azure], mixed: false });
+	});
+});
+
+describe("the router's first-token cutoff", () => {
+	test("untouched, each target keeps its own cutoff and a new target takes the shared one", () => {
+		const targets = [target({ ttft_timeout_ms: 800 }), target({ ttft_timeout_ms: 1500 }), target()];
+		expect(withRouterTTFT(targets, "", "", false).map((t) => t.ttft_timeout_ms)).toEqual([800, 1500, undefined]);
+		expect(withRouterTTFT([target({ ttft_timeout_ms: 900 }), target()], "900", "900", false).map((t) => t.ttft_timeout_ms)).toEqual([
+			900, 900,
+		]);
+	});
+
+	test("edited, its value goes on every target, and emptied it turns the cutoff off", () => {
+		const targets = [target({ ttft_timeout_ms: 800 }), target({ tier: "COMPLEX" })];
+		expect(withRouterTTFT(targets, "1200", "", true).map((t) => t.ttft_timeout_ms)).toEqual([1200, 1200]);
+		expect(withRouterTTFT(targets, "", "800", true).map((t) => t.ttft_timeout_ms)).toEqual([undefined, undefined]);
 	});
 });
 
@@ -173,5 +248,55 @@ describe("editing a target", () => {
 		const start = [target({ model: "a" }), target({ model: "b" }), target({ model: "c" })];
 		const result = apply(start, [removeTargetAt(0), updateTargetAt(0, { weight: 0.4 })]);
 		expect(result).toEqual([target({ model: "b", weight: 0.4 }), target({ model: "c" })]);
+	});
+});
+
+describe("summarizing a router's targets for the routers list", () => {
+	const routed = (tier: ModelRouterTarget["tier"], provider: string, model: string, weight: number): ModelRouterTarget => ({
+		tier,
+		provider,
+		model,
+		weight,
+	});
+
+	test("the heaviest target is the one with the highest weight, the first of equal ones", () => {
+		const first = routed(undefined, "openai", "gpt-4o", 0.5);
+		const second = routed(undefined, "anthropic", "claude-sonnet-4", 0.5);
+		expect(heaviestTarget([first, second])).toBe(first);
+		expect(heaviestTarget([routed(undefined, "openai", "gpt-4o-mini", 0.2), second])).toBe(second);
+		expect(heaviestTarget([])).toBeUndefined();
+	});
+
+	test("targets are grouped by tier in tier order, heaviest first, leaving out targets without a tier", () => {
+		const byTier = targetsByTier([
+			routed("MEDIUM", "openai", "gpt-4o", 0.3),
+			routed("SIMPLE", "openai", "gpt-4o-mini", 1),
+			routed("MEDIUM", "anthropic", "claude-sonnet-4", 0.7),
+			routed(undefined, "openai", "gpt-4o", 1),
+		]);
+		expect(Object.keys(byTier)).toEqual(["SIMPLE", "MEDIUM", "COMPLEX"]);
+		expect(byTier.SIMPLE.map((target) => target.model)).toEqual(["gpt-4o-mini"]);
+		expect(byTier.MEDIUM.map((target) => target.model)).toEqual(["claude-sonnet-4", "gpt-4o"]);
+		expect(byTier.COMPLEX).toEqual([]);
+	});
+
+	test("a target's share is its part of the weight it is chosen among", () => {
+		const heavy = routed("MEDIUM", "anthropic", "claude-sonnet-4", 7);
+		const light = routed("MEDIUM", "openai", "gpt-4o", 3);
+		expect(targetShare(heavy, [heavy, light])).toBe(70);
+		expect(targetShare(light, [heavy, light])).toBe(30);
+		expect(targetShare({ weight: 0 }, [{ weight: 0 }])).toBeUndefined();
+	});
+
+	test("models are counted once per provider and model, the request's own model counting as one", () => {
+		expect(
+			distinctModelCount([
+				routed("SIMPLE", "openai", "gpt-4o-mini", 1),
+				routed("MEDIUM", "openai", "gpt-4o-mini", 1),
+				routed("COMPLEX", "anthropic", "claude-opus-4", 1),
+				{ tier: "COMPLEX", weight: 1 },
+			]),
+		).toBe(3);
+		expect(distinctModelCount([])).toBe(0);
 	});
 });
