@@ -8868,6 +8868,117 @@ const AUTH65 = folder("AUTH-65 A hosted client metadata document", `Setup: ${EXT
   putConfig("AUTH-65", "teardown: restore the original config with no hosted URL", hostedUrl(null), [A.status(200)]),
 ]);
 
+// tlsSetup reads the fleet's self-signed TLS listener URL, Host header and escaped PEM certificate into <p>_tls, <p>_host and <p>_ca.
+const tlsSetup = (id, p) => request(id, "setup: read the fleet's TLS listener and its certificate", "GET", "/control", {
+  base: CHAOS, noAuth: true,
+  asserts: [A.status(200), A.custom("the fleet has a TLS listener", ["pm.expect(String(pm.response.json().tls_url || '').indexOf('https://'), 'body: ' + pm.response.text()).to.equal(0);"])],
+  extraTests: [
+    "var b = pm.response.json();",
+    `pm.collectionVariables.set(${lit(p + "_tls")}, b.tls_url);`,
+    `pm.collectionVariables.set(${lit(p + "_host")}, String(b.tls_url).replace('https://', ''));`,
+    `pm.collectionVariables.set(${lit(p + "_ca")}, JSON.stringify(b.tls_cert_pem).slice(1, -1));`,
+  ],
+});
+// tlsConsent consents on the fleet's HTTP loopback socket with the TLS listener's Host header so Newman need not trust the self-signed cert while Bifrost speaks HTTPS end-to-end.
+const tlsConsent = (id, title, p, tlsVar, hostVar, identity) => request(id, title, "GET", "", {
+  base: `{{${p}_au_local}}${identity ? "&login_hint=" + identity : ""}`, noAuth: true, noRedirect: true, noCookies: true,
+  headers: [{ key: "Host", value: `{{${hostVar}}}` }],
+  pre: [`pm.collectionVariables.set(${lit(p + "_au_local")}, String(pm.collectionVariables.get(${lit(p + "_au")})).replace(pm.collectionVariables.get(${lit(tlsVar)}), pm.variables.get('chaos_url')));`],
+  asserts: [A.status(302)],
+  extraTests: [`pm.collectionVariables.set(${lit(p + "_cb")}, pm.response.headers.get('Location'));`],
+});
+
+const AUTH68 = folder("AUTH-68 Shared OAuth over TLS with a custom CA across HTTP and SSE", `Setup: ${ALLOWLIST_TEXT}; fleet servers auth68 and auth68s as OAuth protected resources with dynamic registration reached on the fleet's self-signed TLS listener; shared OAuth clients over HTTP and SSE with tls_config.ca_cert_pem. STDIO carries no OAuth URL.`, [
+  ...allowlistOn("AUTH-68"),
+  tlsSetup("AUTH-68", "auth68"),
+  ...asServer("AUTH-68", "auth68", { access_ttl: "5s" }),
+  ...asServer("AUTH-68", "auth68s"),
+  createExpect("AUTH-68", "HTTP OAuth discovery without the custom CA fails with unknown authority", oauthBody("auth68-noca", "auth68_noca", "auth68", { connection_string: "{{auth68_tls}}/s/auth68/mcp" }), [A.status(400), A.msgContains("certificate signed by unknown authority")]),
+  createExpect("AUTH-68", "SSE OAuth discovery without the custom CA fails with unknown authority", oauthBody("auth68s-noca", "auth68s_noca", "auth68s", { connection_type: "sse", needs_session_stickiness: true, connection_string: "{{auth68_tls}}/s/auth68s/sse" }), [A.status(400), A.msgContains("certificate signed by unknown authority")]),
+  createOAuth("AUTH-68", "create the HTTP OAuth client with ca_cert_pem", oauthBody("auth68-c", "auth68", "auth68", { connection_string: "{{auth68_tls}}/s/auth68/mcp", tls_config: { ca_cert_pem: "{{auth68_ca}}" } }), "auth68", [statusIs("pending_oauth")]),
+  tlsConsent("AUTH-68", "consent for the HTTP client as id1", "auth68", "auth68_tls", "auth68_host", "id1"),
+  followCallback("AUTH-68", "callback disables redirects and returns 302 with status=success", "auth68", callbackSuccess()),
+  completeOAuth("AUTH-68", "complete the HTTP OAuth client", "auth68", [A.status(200)]),
+  getClient("AUTH-68", "auth68-c", "the HTTP client is healthy and masks ca_cert_pem", [clientState("healthy"), credStatus("active")]),
+  execTool("AUTH-68", "execute on the HTTP OAuth client", "auth68-echo_tool", [A.status(200)]),
+  saveOAuthCounts("AUTH-68", "auth68", "auth68"),
+  mockPost("AUTH-68", "auth68", "oauth/expire", "setup: expire id1's HTTP access token", {}),
+  execTool("AUTH-68", "execute refreshes the HTTP OAuth token over TLS", "auth68-echo_tool", [A.status(200)]),
+  mockGet("AUTH-68", "auth68", "HTTP client refreshed once over TLS", [A.custom("token_refresh +1", [refreshPlus("auth68", 1)]), identityCallsAre({ id1: 2 })]),
+  execAfterWait("AUTH-68", "execute after stored HTTP token expiry, 6s later", "auth68-echo_tool", [A.status(200)], 6000),
+  mockGet("AUTH-68", "auth68", "HTTP client refreshed again over TLS after stored expiry", [A.custom("token_refresh +2", [refreshPlus("auth68", 2)]), identityCallsAre({ id1: 3 })]),
+  createOAuth("AUTH-68", "create the SSE OAuth client with ca_cert_pem", oauthBody("auth68s-c", "auth68s", "auth68s", { connection_type: "sse", needs_session_stickiness: true, connection_string: "{{auth68_tls}}/s/auth68s/sse", tls_config: { ca_cert_pem: "{{auth68_ca}}" } }), "auth68s", [statusIs("pending_oauth")]),
+  tlsConsent("AUTH-68", "consent for the SSE client as id2", "auth68s", "auth68_tls", "auth68_host", "id2"),
+  followCallback("AUTH-68", "SSE callback disables redirects and returns 302 with status=success", "auth68s", callbackSuccess()),
+  completeOAuth("AUTH-68", "complete the SSE OAuth client", "auth68s", [A.status(200)]),
+  getClient("AUTH-68", "auth68s-c", "the SSE client is healthy", [clientState("healthy"), credStatus("active")]),
+  execTool("AUTH-68", "execute on the SSE OAuth client", "auth68s-echo_tool", [A.status(200)]),
+  request("AUTH-68", "reauthorize the SSE OAuth client over TLS", "POST", "/api/mcp/client/auth68s-c/reauthorize", {
+    asserts: [A.status(200), statusIs("pending_oauth")],
+    extraTests: ["pm.collectionVariables.set('auth68s_au', pm.response.json().authorize_url);"],
+  }),
+  tlsConsent("AUTH-68", "consent for the reauthorized SSE client as id3", "auth68s", "auth68_tls", "auth68_host", "id3"),
+  followCallback("AUTH-68", "reauthorized SSE callback returns 302 with status=success", "auth68s", callbackSuccess()),
+  completeOAuth("AUTH-68", "complete the reauthorized SSE OAuth client", "auth68s", [A.status(200)]),
+  execTool("AUTH-68", "execute on the reauthorized SSE OAuth client", "auth68s-echo_tool", [A.status(200)]),
+  mockGet("AUTH-68", "auth68s", "SSE calls ran under id2 then id3 over TLS", [identityCallsAre({ id2: 1, id3: 1 })]),
+  deleteClient("AUTH-68", "auth68s-c"),
+  deleteClient("AUTH-68", "auth68-c"),
+  restoreConfig("AUTH-68"),
+]);
+
+const AUTH69 = folder("AUTH-69 Per-user OAuth over TLS with a custom CA, completion and refresh", `Setup: ${PU_TEXT(false)}; fleet server auth69 on the self-signed TLS listener; a per_user_oauth HTTP client with tls_config.ca_cert_pem verified as admin, completed by alice, and refreshed after token expiry. Per-user OAuth over SSE is unsupported.`, [
+  ...puConfig("AUTH-69", false),
+  tlsSetup("AUTH-69", "auth69"),
+  ...asServer("AUTH-69", "auth69", { access_ttl: "5s" }),
+  createExpect("AUTH-69", "per_user_oauth discovery without the custom CA fails with unknown authority", { ...puBody("auth69"), client_id: "auth69-noca", name: "auth69_noca", connection_string: "{{auth69_tls}}/s/auth69/mcp" }, [A.status(400), A.msgContains("certificate signed by unknown authority")]),
+  createOAuth("AUTH-69", "create the per_user_oauth client with ca_cert_pem", { ...puBody("auth69"), connection_string: "{{auth69_tls}}/s/auth69/mcp", tls_config: { ca_cert_pem: "{{auth69_ca}}" } }, "auth69", [statusIs("pending_oauth")]),
+  tlsConsent("AUTH-69", "consent as admin", "auth69", "auth69_tls", "auth69_host", "admin"),
+  followCallback("AUTH-69", "admin callback disables redirects and returns 302 with status=success", "auth69", callbackSuccess()),
+  completeOAuth("AUTH-69", "complete the per_user_oauth client", "auth69", [A.status(200)]),
+  execTool("AUTH-69", "setup: execute as auth69-sess1 opens a per-user flow", "auth69-echo_tool", [A.status(400), keepFlow("auth69_f1")], { session: "auth69-sess1" }),
+  flowStart("AUTH-69", "start auth69-sess1's per-user flow", "auth69_f1"),
+  tlsConsent("AUTH-69", "consent for auth69-sess1 as alice", "auth69_f1", "auth69_tls", "auth69_host", "alice"),
+  followCallback("AUTH-69", "per-user callback disables redirects and lands on auth-success", "auth69_f1", [A.status(302), locationEnds(PU_SUCCESS)]),
+  execTool("AUTH-69", "execute as auth69-sess1 runs as alice", "auth69-echo_tool", [A.status(200)], { session: "auth69-sess1" }),
+  saveOAuthCounts("AUTH-69", "auth69", "auth69"),
+  mockPost("AUTH-69", "auth69", "oauth/expire", "setup: expire alice's access token", { identity: "alice" }),
+  execTool("AUTH-69", "execute refreshes alice's token over TLS", "auth69-echo_tool", [A.status(200)], { session: "auth69-sess1" }),
+  mockGet("AUTH-69", "auth69", "alice's two calls ran and refreshed once over TLS", [A.custom("token_refresh +1", [refreshPlus("auth69", 1)]), identityCallsAre({ alice: 2 })]),
+  execAfterS("AUTH-69", "execute as auth69-sess1 after stored token expiry, 6s later", "auth69-echo_tool", "auth69-sess1", 6000, [A.status(200)]),
+  mockGet("AUTH-69", "auth69", "alice's token refreshed again over TLS after stored expiry", [A.custom("token_refresh +2", [refreshPlus("auth69", 2)]), identityCallsAre({ alice: 3 })]),
+  deleteClient("AUTH-69", "auth69-u"),
+  restoreConfig("AUTH-69"),
+]);
+
+const AUTH70 = folder("AUTH-70 config.json OAuth client over TLS with a custom CA", `Setup: ${ALLOWLIST_TEXT}; fleet server auth70 on the self-signed TLS listener; ${BOOT_TEXT("auth70-p", "an oauth", "auth70")} carrying tls_config.ca_cert_pem from config.json.`, [
+  ...allowlistOn("AUTH-70"),
+  tlsSetup("AUTH-70", "auth70"),
+  ...asServer("AUTH-70", "auth70", { access_ttl: "5s" }),
+  getClient("AUTH-70", "auth70-p", "auth70-p booted pending_verification with ca_cert_pem masked", [clientState("pending_verification"), A.custom("ca_cert_pem is masked", [
+    "var t = pm.response.json().clients[0].config.tls_config || {};",
+    "var v = (t.ca_cert_pem || {}).value || '';",
+    "pm.expect(v, 'tls_config: ' + JSON.stringify(t)).to.not.equal('');",
+    "pm.expect(v).to.not.include('BEGIN CERTIFICATE');",
+  ])]),
+  clientPost("AUTH-70", "initiate-verification on auth70-p discovers over TLS with the config.json CA", "auth70-p", "initiate-verification", [A.status(200), initiateSaves("auth70_oc")], {
+    extraTests: ["pm.collectionVariables.set('auth70_au', pm.response.json().authorize_url);"],
+  }),
+  tlsConsent("AUTH-70", "consent for auth70-p as id1", "auth70", "auth70_tls", "auth70_host", "id1"),
+  followCallback("AUTH-70", "callback disables redirects and returns 302 with status=success", "auth70", callbackSuccess()),
+  completeOAuth("AUTH-70", "complete auth70-p", "auth70", [A.status(200)]),
+  getClient("AUTH-70", "auth70-p", "auth70-p is healthy", [clientState("healthy"), credStatus("active")]),
+  execTool("AUTH-70", "execute on auth70_p-echo_tool", "auth70_p-echo_tool", [A.status(200)]),
+  saveOAuthCounts("AUTH-70", "auth70", "auth70"),
+  mockPost("AUTH-70", "auth70", "oauth/expire", "setup: expire id1's access token", {}),
+  execTool("AUTH-70", "execute refreshes auth70-p's token over TLS", "auth70_p-echo_tool", [A.status(200)]),
+  mockGet("AUTH-70", "auth70", "auth70-p refreshed once over TLS", [A.custom("token_refresh +1", [refreshPlus("auth70", 1)]), identityCallsAre({ id1: 2 })]),
+  execAfterWait("AUTH-70", "execute on auth70_p-echo_tool after stored token expiry, 6s later", "auth70_p-echo_tool", [A.status(200)], 6000),
+  mockGet("AUTH-70", "auth70", "auth70-p refreshed again over TLS after stored expiry", [A.custom("token_refresh +2", [refreshPlus("auth70", 2)]), identityCallsAre({ id1: 3 })]),
+  deleteClient("AUTH-70", "auth70-p"),
+  restoreConfig("AUTH-70"),
+]);
+
 // OAS-43: Bifrost fetches a client metadata document only from a public address, so the documents here are never fetched.
 const OAS43 = folder("OAS-43 Client metadata document client_ids on Bifrost's authorization server", "Setup: mcp_server_auth_mode oauth with issuer_url set to the base URL; no client is registered for these client_ids.", [
   readConfig("OAS-43"), setMode("OAS-43", "oauth"),
@@ -14016,7 +14127,7 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
