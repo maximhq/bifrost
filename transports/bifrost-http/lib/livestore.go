@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"sync"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -29,6 +30,12 @@ func SetLiveStore(store *livestore.Store) {
 	presetStoreMu.Lock()
 	presetStore = store
 	presetStoreMu.Unlock()
+}
+
+// RoleLabel is the live-store label of what a table holds for the callers of one role, so a change to
+// the role's permissions clears it with one Store.DeleteByLabel.
+func RoleLabel(roleID uint) string {
+	return livestore.EncodeKey("role", strconv.FormatUint(uint64(roleID), 10))
 }
 
 // LiveStoreLoadHook runs once LoadConfig has written everything it writes to the config store,
