@@ -9,20 +9,23 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 
-	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
 
-// stubConfigManager is a ConfigManager for exercising updateConfig's persistence
-// path without a live runtime behind it. With a config, its reloads re-read the
-// client and framework settings records, as the server's do, so memory follows a
-// save; without one they do nothing.
+// stubConfigManager is a ConfigManager for exercising the settings handlers' persistence path
+// without a live runtime behind it. With a config, its reloads re-read the settings records, as
+// the server's do, so memory follows a save; without one they do nothing.
 type stubConfigManager struct{ config *lib.Config }
 
-// UpdateAuthConfig does nothing.
-func (stubConfigManager) UpdateAuthConfig(context.Context, *configstore.AuthConfig) error { return nil }
+// ReloadAuthConfig re-reads the auth settings record when the stub has a config.
+func (m stubConfigManager) ReloadAuthConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
+	if m.config == nil {
+		return nil
+	}
+	return m.config.RefreshAuthSettings(ctx, opts...)
+}
 
 // ValidateSetupToken accepts every token.
 func (stubConfigManager) ValidateSetupToken(string) bool { return true }
@@ -31,40 +34,30 @@ func (stubConfigManager) ValidateSetupToken(string) bool { return true }
 func (stubConfigManager) ValidateConfiguredSetupToken(string) bool { return false }
 
 // ReloadClientConfigFromConfigStore re-reads the client settings record when the stub has a config.
-func (m stubConfigManager) ReloadClientConfigFromConfigStore(ctx context.Context) error {
+func (m stubConfigManager) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if m.config == nil {
 		return nil
 	}
-	return m.config.RefreshClientSettings(ctx)
+	return m.config.RefreshClientSettings(ctx, opts...)
 }
 
 // UpdateSyncConfig re-reads the framework settings record when the stub has a config.
-func (m stubConfigManager) UpdateSyncConfig(ctx context.Context) error {
+func (m stubConfigManager) UpdateSyncConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
 	if m.config == nil {
 		return nil
 	}
-	return m.config.RefreshFrameworkSettings(ctx)
+	return m.config.RefreshFrameworkSettings(ctx, opts...)
 }
 
 // ForceReloadPricing does nothing.
 func (stubConfigManager) ForceReloadPricing(context.Context) error { return nil }
 
-// UpdateDropExcessRequests does nothing.
-func (stubConfigManager) UpdateDropExcessRequests(context.Context, bool) {}
-
-// UpdateMCPToolManagerConfig does nothing.
-func (stubConfigManager) UpdateMCPToolManagerConfig(context.Context, int, int, string, bool, int, int, *schemas.MCPCodeModeLimits) error {
-	return nil
-}
-
-// ReloadProxyConfig does nothing.
-func (stubConfigManager) ReloadProxyConfig(context.Context, *configtables.GlobalProxyConfig) error {
-	return nil
-}
-
-// ReloadHeaderFilterConfig does nothing.
-func (stubConfigManager) ReloadHeaderFilterConfig(context.Context, *configtables.GlobalHeaderFilterConfig) error {
-	return nil
+// ReloadProxyConfig re-reads the global proxy settings record when the stub has a config.
+func (m stubConfigManager) ReloadProxyConfig(ctx context.Context, opts ...livestore.RefreshOption) error {
+	if m.config == nil {
+		return nil
+	}
+	return m.config.RefreshGlobalProxySettings(ctx, opts...)
 }
 
 // TestUpdateConfig_PersistsVKRotationCooldown pins the regression where PUT
@@ -75,7 +68,7 @@ func TestUpdateConfig_PersistsVKRotationCooldown(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
 
 	save := func(t *testing.T, cooldownJSON string) {
 		t.Helper()
@@ -122,7 +115,7 @@ func TestUpdateConfig_MCPMaxProtocolVersion(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
 	save := func(t *testing.T, body string) int {
 		t.Helper()
 		ctx := putConfigCtx(`{"client_config":{` + body + `"log_retention_days":7}}`)
@@ -165,7 +158,7 @@ func TestUpdateConfig_MCPMaxProtocolVersion(t *testing.T) {
 	assert.Equal(t, "auto", storedServer(t))
 
 	// A refused cap changes nothing live: drop_excess_requests in the same request is not applied.
-	recorder := &dropExcessRecorder{}
+	recorder := &dropExcessRecorder{stubConfigManager: stubConfigManager{config: cfg}}
 	h.manager = recorder
 	require.Equal(t, fasthttp.StatusBadRequest, save(t, `"drop_excess_requests":true,"mcp_server_max_protocol_version":"latest",`))
 	assert.Empty(t, recorder.applied, "drop_excess_requests was applied before the cap was refused")
@@ -174,14 +167,21 @@ func TestUpdateConfig_MCPMaxProtocolVersion(t *testing.T) {
 	assert.False(t, persisted.DropExcessRequests)
 }
 
-// dropExcessRecorder records the drop_excess_requests values a config save applies live.
+// dropExcessRecorder records the drop_excess_requests value each post-save reload applies, read
+// from the re-read client settings record as the server's reload reads it.
 type dropExcessRecorder struct {
 	stubConfigManager
 	applied []bool
 }
 
-func (r *dropExcessRecorder) UpdateDropExcessRequests(_ context.Context, value bool) {
-	r.applied = append(r.applied, value)
+// ReloadClientConfigFromConfigStore re-reads the client settings record, then records the
+// drop_excess_requests value it holds.
+func (r *dropExcessRecorder) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
+	if err := r.stubConfigManager.ReloadClientConfigFromConfigStore(ctx, opts...); err != nil {
+		return err
+	}
+	r.applied = append(r.applied, r.config.ClientSettings().DropExcessRequests)
+	return nil
 }
 
 // tokenizerRecorder records the tokenizer families each post-save reload hands to the
@@ -194,9 +194,9 @@ type tokenizerRecorder struct {
 
 // ReloadClientConfigFromConfigStore records the stored tokenizer families, then re-reads the client
 // settings record as the stub does.
-func (r *tokenizerRecorder) ReloadClientConfigFromConfigStore(ctx context.Context) error {
+func (r *tokenizerRecorder) ReloadClientConfigFromConfigStore(ctx context.Context, opts ...livestore.RefreshOption) error {
 	r.applied = append(r.applied, r.stored())
-	return r.stubConfigManager.ReloadClientConfigFromConfigStore(ctx)
+	return r.stubConfigManager.ReloadClientConfigFromConfigStore(ctx, opts...)
 }
 
 // PUT /api/config sets usage_estimation_tokenizers: names are normalized and persisted, and
@@ -207,7 +207,7 @@ func TestUpdateConfig_UsageEstimationTokenizers(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	recorder := &tokenizerRecorder{stubConfigManager: stubConfigManager{config: cfg}}
-	h := &ConfigHandler{store: cfg, manager: recorder, pluginManager: noopPluginManager{}}
+	h := &ConfigHandler{store: cfg, manager: recorder}
 	recorder.stored = func() []string {
 		persisted, err := store.GetClientConfig(bgCtx())
 		require.NoError(t, err)

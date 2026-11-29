@@ -71,7 +71,7 @@ func TestRelaysHandlerIsBuiltWhenTheRelaysLoad(t *testing.T) {
 	s.InitializeRelays(context.Background(), nil)
 	require.Equal(t, int32(1), store.lists.Load(), "the relays load once at startup")
 
-	require.NoError(t, s.ReloadProxyConfig(context.Background(), nil))
+	require.NoError(t, s.ReloadProxyConfig(context.Background()))
 	require.Equal(t, int32(2), store.lists.Load(), "a proxy change applied before the routes are registered rebuilds the relays")
 	require.NotNil(t, s.RelaysHandler, "the relays handler is built when the relays load")
 	require.Equal(t, fasthttp.StatusTeapot, routeStatus(s.Router, fasthttp.MethodGet, "/api/relays"), "the management routes are registered by RegisterAPIRoutes")

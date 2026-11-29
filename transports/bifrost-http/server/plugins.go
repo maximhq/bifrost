@@ -162,6 +162,11 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 		if routingConfig == nil {
 			routingConfig = &routing.Config{}
 		}
+		// The complexity analyzer starts from the complexity settings record unless the caller hands it
+		// settings of its own.
+		if routingConfig.ComplexityAnalyzerConfig == nil {
+			routingConfig.ComplexityAnalyzerConfig = bifrostConfig.ComplexitySettings()
+		}
 		// Session complexity state uses the same shared session table as
 		// core session routing, and warm coordination its own shared table.
 		// Both fields are runtime-only and never persisted in plugin
@@ -331,17 +336,7 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	s.Config.SetPluginOrderInfo(semanticcache.PluginName, builtinPlacement, schemas.Ptr(7))
 
 	// 8. Compat (if any compat feature is enabled in ClientConfig)
-	cc := s.Config.ClientSettings().Compat
-	compatCfg := &compat.Config{
-		ConvertTextToChat:                   cc.ConvertTextToChat,
-		ConvertChatToResponses:              cc.ConvertChatToResponses,
-		ShouldDropParams:                    cc.ShouldDropParams,
-		ShouldConvertParams:                 cc.ShouldConvertParams,
-		AzureDeepseek:                       cc.AzureDeepseek,
-		ForceReasoningOnlyModelsToResponses: cc.ForceReasoningOnlyModelsToResponses,
-		ConvertDecisionToResponses:          cc.ConvertDecisionToResponses,
-	}
-	s.registerPluginWithStatus(ctx, compat.PluginName, nil, compatCfg, false)
+	s.registerPluginWithStatus(ctx, compat.PluginName, nil, new(compat.Config(s.Config.ClientSettings().Compat)), false)
 	s.Config.SetPluginOrderInfo(compat.PluginName, builtinPlacement, schemas.Ptr(8))
 
 	// 9. Maxim (if configured in PluginConfigs)
