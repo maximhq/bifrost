@@ -2404,9 +2404,8 @@ type AnthropicMessageErrorDetails struct {
 type AnthropicError struct {
 	Type  string `json:"type"` // always "error"
 	Error *struct {
-		Type    string  `json:"type"`           // Error type
-		Message string  `json:"message"`        // Error message
-		Code    *string `json:"code,omitempty"` // Optional machine-readable code from compatible providers
+		Type    string `json:"type"`    // Error type
+		Message string `json:"message"` // Error message
 	} `json:"error,omitempty"` // Error details
 }
 

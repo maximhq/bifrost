@@ -312,13 +312,15 @@ The same gateway config also registers an Azure key; the fixture answers model `
 which is how the dropped-annotation defect was measured.
 The cases are skipped unless `providerErrorFixture=1`.
 
-Case 154.9 (`anthropic error code`) uses the same isolated profile's Anthropic key.
+Cases 154.9 and 154.10 (`anthropic error code`) use the same isolated profile's Anthropic key.
 The fixture answers `/v1/messages` for `upstream-anthropic-error-code` with an
 Anthropic-style HTTP 429 envelope containing `error.code: "quota_exceeded"`.
-The case sends `POST /v1/chat/completions` through Bifrost and asserts the outward
-429, code, type and message. It requires no live provider credentials.
+Case 154.9 sends `POST /v1/chat/completions` and case 154.10 sends `POST /v1/responses`
+through Bifrost; both assert the outward 429, code, type and message. They require no
+live provider credentials. `/anthropic/v1/messages` has no case: Anthropic's own error
+envelope has no `code` field, so that route drops the code by design.
 
-Validate and select just this case from the repository root:
+Validate and select just these cases from the repository root:
 
 ```bash
 mkdir -p tmp

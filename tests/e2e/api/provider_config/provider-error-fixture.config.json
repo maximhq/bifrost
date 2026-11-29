@@ -13,7 +13,7 @@
     "anthropic": {
       "keys": [
         {
-          "name": "local-error-fixture",
+          "name": "local-error-fixture-anthropic",
           "value": "test-key",
           "models": ["upstream-anthropic-error-code"],
           "weight": 1

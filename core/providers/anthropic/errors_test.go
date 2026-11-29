@@ -1,6 +1,7 @@
 package anthropic
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -303,8 +304,13 @@ func TestParseAnthropicErrorPreservesCode(t *testing.T) {
 		wantCode   *string
 	}{
 		{"code", `{"type":"error","error":{"type":"invalid_request_error","message":"unknown provider","code":"invalid_provider"}}`, schemas.Ptr("invalid_provider")},
+		{"spaced code", `{"type":"error","error":{"type":"invalid_request_error","message":"unknown provider","code" : "invalid_provider" }}`, schemas.Ptr("invalid_provider")},
+		{"escaped code", `{"type":"error","error":{"type":"invalid_request_error","message":"unknown provider","code":"invalid\u005fprovider"}}`, schemas.Ptr("invalid_provider")},
 		{"absent", `{"type":"error","error":{"type":"invalid_request_error","message":"unknown provider"}}`, nil},
 		{"null", `{"type":"error","error":{"type":"invalid_request_error","message":"unknown provider","code":null}}`, nil},
+		{"empty string", `{"type":"error","error":{"type":"invalid_request_error","message":"unknown provider","code":""}}`, nil},
+		{"number", `{"type":"error","error":{"type":"invalid_request_error","message":"unknown provider","code":429}}`, nil},
+		{"object", `{"type":"error","error":{"type":"invalid_request_error","message":"unknown provider","code":{"reason":"quota"}}}`, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var resp fasthttp.Response
@@ -320,7 +326,7 @@ func TestParseAnthropicErrorPreservesCode(t *testing.T) {
 				t.Fatalf("error details changed: %+v", got)
 			}
 			if (got.Error.Code == nil) != (tc.wantCode == nil) || (tc.wantCode != nil && *got.Error.Code != *tc.wantCode) {
-				t.Fatalf("code = %v, want %v", got.Error.Code, tc.wantCode)
+				t.Fatalf("code = %s, want %s", formatStringPtr(got.Error.Code), formatStringPtr(tc.wantCode))
 			}
 			if got.ExtraFields.RetryAfter != 2000 {
 				t.Fatalf("retry hint = %d, want 2000", got.ExtraFields.RetryAfter)
@@ -329,10 +335,19 @@ func TestParseAnthropicErrorPreservesCode(t *testing.T) {
 	}
 }
 
+// formatStringPtr renders an optional string for test failure messages: <nil> or the quoted value.
+func formatStringPtr(s *string) string {
+	if s == nil {
+		return "<nil>"
+	}
+	return strconv.Quote(*s)
+}
+
 func BenchmarkParseAnthropicError(b *testing.B) {
 	for _, tc := range []struct{ name, body string }{
 		{"without_code", `{"type":"error","error":{"type":"invalid_request_error","message":"unknown provider"}}`},
 		{"with_code", `{"type":"error","error":{"type":"invalid_request_error","message":"unknown provider","code":"invalid_provider"}}`},
+		{"numeric_code", `{"type":"error","error":{"type":"invalid_request_error","message":"unknown provider","code":429}}`},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			var resp fasthttp.Response
