@@ -140,7 +140,7 @@ The `use_anthropic_endpoints` boolean is part of the key payload used by [Provid
 </Tabs>
 
 <Warning>
-Dagon accepts client-executed function tools, but rejects Anthropic built-in tool types (`web_search`, `web_fetch`, `code_execution`, `computer`, `bash`, `memory`, `text_editor`, `tool_search`, `mcp_toolset`). Bifrost drops these unsupported tool definitions before forwarding a Messages request. Not all of these tools run on Anthropic infrastructure; the restriction is Dagon's API contract.
+Dagon accepts client-executed function tools, but rejects Anthropic built-in tool types (`web_search`, `web_fetch`, `code_execution`, `computer`, `bash`, `memory`, `text_editor`, `tool_search`, `mcp_toolset`). Bifrost drops these unsupported tool definitions before forwarding a Messages or count-tokens request. Not all of these tools run on Anthropic infrastructure; the restriction is Dagon's API contract.
 </Warning>
 
 Non-empty unsigned thinking blocks are preserved when replaying conversation history to Dagon's `/v1/messages`. Dagon forwards Anthropic-format messages to its upstreams; applying Anthropic's signature requirement here would discard reasoning from upstreams that do not sign it. Empty thinking blocks are still removed by the shared handler.
