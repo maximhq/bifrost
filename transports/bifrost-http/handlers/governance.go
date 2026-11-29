@@ -45,12 +45,13 @@ func dbForUpdate(db *gorm.DB) *gorm.DB {
 type GovernanceManager interface {
 	GetGovernanceData(ctx context.Context) *governance.GovernanceData
 	// ReloadVirtualKey, ReloadTeam, ReloadCustomer and ReloadModelConfig bring a written owner into
-	// memory and return its row as the database holds it; a response that shows the row's limits
-	// gives them live usage through OverlayLiveUsage. A write that switches calendar
-	// alignment on, for the owner or for one of a key's tiers, has the open windows of its limits
-	// moved onto the calendar grid before the refresh brings them in aligned. A failure means memory
-	// did not follow the saved write.
-	ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error)
+	// memory and return only an error; a handler that answers with the owner reads its row itself
+	// after the reload and its follow-ups, and a response that shows the row's limits gives them
+	// live usage through OverlayLiveUsage. A write that switches calendar alignment on,
+	// for the owner or for one of a key's tiers, has the open windows of its limits moved onto the
+	// calendar grid before the refresh brings them in aligned. A failure means memory did not follow
+	// the saved write.
+	ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	// ResetBudgetUsageInMemory clears usage for the given budgets in the store that
 	// enforces spend, leaving each reset boundary untouched. Enterprise also
 	// propagates the reset to cluster peers, which is what owner addresses.
@@ -72,11 +73,11 @@ type GovernanceManager interface {
 	// changing them in place, and reports whether a governance store was loaded to read it from;
 	// without one nothing changes.
 	OverlayLiveUsage(ctx context.Context, budgets [][]configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit) bool
-	ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error)
+	ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveTeam(ctx context.Context, id string) error
-	ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error)
+	ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveCustomer(ctx context.Context, id string) error
-	ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error)
+	ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveModelConfig(ctx context.Context, id string) error
 	// ModelConfigIndexKey is the spelling the governance store indexes a config for
 	// (model, provider) under; two configs with the same key shadow each other.
@@ -2458,11 +2459,14 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	var vk configstoreTables.TableVirtualKey
+	// The key's value as generated: saving encrypts vk.Value in place.
+	var value schemas.SecretVar
 	if err := h.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		value = *schemas.NewSecretVar(governance.GenerateVirtualKey())
 		vk = configstoreTables.TableVirtualKey{
 			ID:                uuid.NewString(),
 			Name:              req.Name,
-			Value:             *schemas.NewSecretVar(governance.GenerateVirtualKey()),
+			Value:             value,
 			Description:       req.Description,
 			TeamID:            req.TeamID,
 			CustomerID:        req.CustomerID,
@@ -2644,8 +2648,7 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	rec := lib.RecordAuditChange(ctx, "virtual_key.created", "virtual_key", vk.ID, vk.Name, nil, auditVirtualKey(&vk))
-	preloadedVk, err := h.manager.ReloadVirtualKey(ctx, vk.ID)
-	if err != nil {
+	if err := h.manager.ReloadVirtualKey(ctx, vk.ID); err != nil {
 		// The committed row lacks the rate limit and budgets saved beside it; record them when the database answers.
 		if saved, readErr := h.configStore.GetVirtualKey(ctx, vk.ID); readErr == nil && saved != nil {
 			h.hydrateVKGovernance(ctx, saved)
@@ -2654,6 +2657,13 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 		logger.Error("failed to reload virtual key after create: %v", err)
 		SendReloadFailure(ctx, "Virtual key created")
 		return
+	}
+	// Load relationships for response: the row as stored, else the row as written.
+	preloadedVk, err := h.configStore.GetVirtualKey(ctx, vk.ID)
+	if err != nil {
+		logger.Error("failed to load relationships for created VK: %v", err)
+		vk.Value = value
+		preloadedVk = &vk
 	}
 	// Reverse-map governance from the model configs just written, for display.
 	h.hydrateVKGovernance(ctx, preloadedVk)
@@ -2833,7 +2843,7 @@ func (h *GovernanceHandler) mutateVirtualKeyBudgetOverride(ctx *fasthttp.Request
 		event = "virtual_key.budget_override_removed"
 	}
 	lib.RecordAuditChange(ctx, event, "virtual_key", vkID, vkName, before, auditBudgetOverride(budget))
-	if _, err := h.manager.ReloadVirtualKey(ctx, vkID); err != nil {
+	if err := h.manager.ReloadVirtualKey(ctx, vkID); err != nil {
 		logger.Error("failed to reload virtual key after budget override: %v", err)
 		if clear {
 			SendReloadFailure(ctx, "Budget override removed")
@@ -3393,7 +3403,7 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	if _, err := h.manager.ReloadVirtualKey(ctx, vk.ID); err != nil {
+	if err := h.manager.ReloadVirtualKey(ctx, vk.ID); err != nil {
 		logger.Error("failed to reload virtual key after update: %v", err)
 		SendReloadFailure(ctx, "Virtual key updated")
 		return
@@ -3774,8 +3784,7 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 	}
 	// Reloading team from in-memory store
 	rec := lib.RecordAuditChange(ctx, "team.created", "team", team.ID, team.Name, nil, auditTeam(&team))
-	preloadedTeam, err := h.manager.ReloadTeam(ctx, team.ID)
-	if err != nil {
+	if err := h.manager.ReloadTeam(ctx, team.ID); err != nil {
 		// The committed row lacks the rate limit and budgets saved beside it; record them when the database answers.
 		if saved, readErr := h.configStore.GetTeam(ctx, team.ID); readErr == nil && saved != nil {
 			rec.SetAfter(auditTeam(saved))
@@ -3784,9 +3793,13 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 		SendReloadFailure(ctx, "Team created")
 		return
 	}
-	if preloadedTeam != nil {
-		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedTeam.Budgets}, []*configstoreTables.TableRateLimit{preloadedTeam.RateLimit})
+	// Load relationships for response: the row as stored, else the row as written.
+	preloadedTeam, err := h.configStore.GetTeam(ctx, team.ID)
+	if err != nil {
+		logger.Error("failed to load relationships for created team: %v", err)
+		preloadedTeam = &team
 	}
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedTeam.Budgets}, []*configstoreTables.TableRateLimit{preloadedTeam.RateLimit})
 	rec.SetAfter(auditTeam(preloadedTeam))
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Team created successfully",
@@ -3992,11 +4005,16 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 	// would clear usage against stale in-memory config while the database already
 	// holds the new one, and still answer 200 with the pre-update team.
 	rec := lib.RecordAuditChange(ctx, "team.updated", "team", team.ID, team.Name, before, auditTeam(team))
-	preloadedTeam, err := h.manager.ReloadTeam(ctx, team.ID)
-	if err != nil {
+	if err := h.manager.ReloadTeam(ctx, team.ID); err != nil {
 		logger.Error("failed to reload team: %v", err)
 		SendReloadFailure(ctx, "Team updated")
 		return
+	}
+	// Load relationships for response: the row as stored, else the row as written.
+	preloadedTeam, err := h.configStore.GetTeam(ctx, team.ID)
+	if err != nil {
+		logger.Error("failed to load relationships for updated team: %v", err)
+		preloadedTeam = team
 	}
 	// Clear usage in the store that enforces spend. This runs after the reload,
 	// which deliberately carries each budget's cached usage forward and would
@@ -4008,26 +4026,15 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	}
-	// Reload is allowed to return no entity; fall back to the row already held.
-	adoptBudgets, adoptRateLimitID := team.Budgets, team.RateLimitID
-	if preloadedTeam != nil {
-		adoptBudgets, adoptRateLimitID = preloadedTeam.Budgets, preloadedTeam.RateLimitID
-	}
 	if err := h.adoptCalendarAlignment(ctx, alignmentSwitchedOn,
-		BudgetUsageResetOwner{Kind: BudgetOwnerTeam, ID: team.ID}, adoptBudgets, adoptRateLimitID); err != nil {
+		BudgetUsageResetOwner{Kind: BudgetOwnerTeam, ID: team.ID}, preloadedTeam.Budgets, preloadedTeam.RateLimitID); err != nil {
 		logger.Error("failed to adopt calendar alignment for Team: %v", err)
 		SendReloadFailure(ctx, "Team updated")
 		return
 	}
 	// After the reload and its follow-ups, so the response shows the usage they left.
-	if preloadedTeam != nil {
-		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedTeam.Budgets}, []*configstoreTables.TableRateLimit{preloadedTeam.RateLimit})
-	}
-	after := auditTeam(preloadedTeam)
-	if after == nil {
-		after = auditTeam(team)
-	}
-	rec.SetAfter(after)
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedTeam.Budgets}, []*configstoreTables.TableRateLimit{preloadedTeam.RateLimit})
+	rec.SetAfter(auditTeam(preloadedTeam))
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Team updated successfully",
 		"team":    preloadedTeam,
@@ -4219,8 +4226,7 @@ func (h *GovernanceHandler) createCustomer(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	rec := lib.RecordAuditChange(ctx, "customer.created", "customer", customer.ID, customer.Name, nil, auditCustomer(&customer))
-	preloadedCustomer, err := h.manager.ReloadCustomer(ctx, customer.ID)
-	if err != nil {
+	if err := h.manager.ReloadCustomer(ctx, customer.ID); err != nil {
 		// The committed row lacks the rate limit and budgets saved beside it; record them when the database answers.
 		if saved, readErr := h.configStore.GetCustomer(ctx, customer.ID); readErr == nil && saved != nil {
 			rec.SetAfter(auditCustomer(saved))
@@ -4229,9 +4235,13 @@ func (h *GovernanceHandler) createCustomer(ctx *fasthttp.RequestCtx) {
 		SendReloadFailure(ctx, "Customer created")
 		return
 	}
-	if preloadedCustomer != nil {
-		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedCustomer.Budgets}, []*configstoreTables.TableRateLimit{preloadedCustomer.RateLimit})
+	// Load relationships for response: the row as stored, else the row as written.
+	preloadedCustomer, err := h.configStore.GetCustomer(ctx, customer.ID)
+	if err != nil {
+		logger.Error("failed to load relationships for created customer: %v", err)
+		preloadedCustomer = &customer
 	}
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedCustomer.Budgets}, []*configstoreTables.TableRateLimit{preloadedCustomer.RateLimit})
 	rec.SetAfter(auditCustomer(preloadedCustomer))
 	SendJSON(ctx, map[string]interface{}{
 		"message":  "Customer created successfully",
@@ -4408,11 +4418,16 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 	// and depends on it, so continuing would clear usage against stale in-memory
 	// config and still answer 200 with the pre-update customer.
 	rec := lib.RecordAuditChange(ctx, "customer.updated", "customer", customer.ID, customer.Name, before, auditCustomer(customer))
-	preloadedCustomer, err := h.manager.ReloadCustomer(ctx, customer.ID)
-	if err != nil {
+	if err := h.manager.ReloadCustomer(ctx, customer.ID); err != nil {
 		logger.Error("failed to reload customer: %v", err)
 		SendReloadFailure(ctx, "Customer updated")
 		return
+	}
+	// Load relationships for response: the row as stored, else the row as written.
+	preloadedCustomer, err := h.configStore.GetCustomer(ctx, customer.ID)
+	if err != nil {
+		logger.Error("failed to load relationships for updated customer: %v", err)
+		preloadedCustomer = customer
 	}
 	// Clear usage in the store that enforces spend. This runs after the reload,
 	// which deliberately carries each budget's cached usage forward and would
@@ -4424,27 +4439,15 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	}
-	// Read the windows off the reload when it produced one, else off the row this
-	// handler already holds: ReloadCustomer is allowed to return no entity.
-	adoptBudgets, adoptRateLimitID := customer.Budgets, customer.RateLimitID
-	if preloadedCustomer != nil {
-		adoptBudgets, adoptRateLimitID = preloadedCustomer.Budgets, preloadedCustomer.RateLimitID
-	}
 	if err := h.adoptCalendarAlignment(ctx, alignmentSwitchedOn,
-		BudgetUsageResetOwner{Kind: BudgetOwnerCustomer, ID: customer.ID}, adoptBudgets, adoptRateLimitID); err != nil {
+		BudgetUsageResetOwner{Kind: BudgetOwnerCustomer, ID: customer.ID}, preloadedCustomer.Budgets, preloadedCustomer.RateLimitID); err != nil {
 		logger.Error("failed to adopt calendar alignment for Customer: %v", err)
 		SendReloadFailure(ctx, "Customer updated")
 		return
 	}
 	// After the reload and its follow-ups, so the response shows the usage they left.
-	if preloadedCustomer != nil {
-		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedCustomer.Budgets}, []*configstoreTables.TableRateLimit{preloadedCustomer.RateLimit})
-	}
-	after := auditCustomer(preloadedCustomer)
-	if after == nil {
-		after = auditCustomer(customer)
-	}
-	rec.SetAfter(after)
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedCustomer.Budgets}, []*configstoreTables.TableRateLimit{preloadedCustomer.RateLimit})
+	rec.SetAfter(auditCustomer(preloadedCustomer))
 	SendJSON(ctx, map[string]interface{}{
 		"message":  "Customer updated successfully",
 		"customer": preloadedCustomer,
@@ -5073,15 +5076,18 @@ func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 	}
 	// Reload model config in memory
 	rec := lib.RecordAuditChange(ctx, "model_config.created", "model_config", mc.ID, mc.ModelName, nil, &mc)
-	preloadedMC, err := h.manager.ReloadModelConfig(ctx, mc.ID)
-	if err != nil {
+	if err := h.manager.ReloadModelConfig(ctx, mc.ID); err != nil {
 		logger.Error("failed to reload model config after create: %v", err)
 		SendReloadFailure(ctx, "Model config created")
 		return
 	}
-	if preloadedMC != nil {
-		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedMC.Budgets}, []*configstoreTables.TableRateLimit{preloadedMC.RateLimit})
+	// Load relationships for response: the row as stored, else the row as written.
+	preloadedMC, err := h.configStore.GetModelConfigByID(ctx, mc.ID)
+	if err != nil {
+		logger.Error("failed to load relationships for created model config: %v", err)
+		preloadedMC = &mc
 	}
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{preloadedMC.Budgets}, []*configstoreTables.TableRateLimit{preloadedMC.RateLimit})
 	h.resolveModelConfigScopeName(ctx, preloadedMC, map[string]string{})
 	h.resolveModelConfigManagedBy(ctx, preloadedMC, map[string]configstoreTables.SourceRef{})
 	rec.SetAfter(preloadedMC)
@@ -5213,17 +5219,22 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, fmt.Sprintf("Failed to update model config: %v", err))
 		return
 	}
-	// Reload model config in memory (also reloads from DB to get full relationships).
+	// Reload model config in memory.
 	//
 	// Not swallowed on this path: the usage reset below is ordered after the reload
 	// and depends on it, so continuing would clear usage against stale in-memory
 	// config and still answer 200 with the pre-update model config.
 	rec := lib.RecordAuditChange(ctx, "model_config.updated", "model_config", mc.ID, mc.ModelName, before, mc)
-	updatedMC, err := h.manager.ReloadModelConfig(ctx, mc.ID)
-	if err != nil {
+	if err := h.manager.ReloadModelConfig(ctx, mc.ID); err != nil {
 		logger.Error("failed to reload model config in memory: %v", err)
 		SendReloadFailure(ctx, "Model config updated")
 		return
+	}
+	// Load relationships for response: the row as stored, else the row as written.
+	updatedMC, err := h.configStore.GetModelConfigByID(ctx, mc.ID)
+	if err != nil {
+		logger.Error("failed to load relationships for updated model config: %v", err)
+		updatedMC = mc
 	}
 	// Clear usage in the store that enforces spend. This runs after the reload,
 	// which deliberately carries each budget's cached usage forward and would
@@ -5236,9 +5247,7 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	// After the reload and its follow-ups, so the response shows the usage they left.
-	if updatedMC != nil {
-		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{updatedMC.Budgets}, []*configstoreTables.TableRateLimit{updatedMC.RateLimit})
-	}
+	h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{updatedMC.Budgets}, []*configstoreTables.TableRateLimit{updatedMC.RateLimit})
 	h.resolveModelConfigScopeName(ctx, updatedMC, map[string]string{})
 	h.resolveModelConfigManagedBy(ctx, updatedMC, map[string]configstoreTables.SourceRef{})
 	rec.SetAfter(updatedMC)
@@ -5557,7 +5566,8 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	rec := lib.RecordAuditChange(ctx, "provider_governance.updated", "provider_governance", providerName, providerName, before, resp)
-	var reloaded *configstoreTables.TableModelConfig
+	// The row the response shows once memory followed: the row as stored, else the row as written.
+	var stored *configstoreTables.TableModelConfig
 	if deleted {
 		if err := h.manager.RemoveModelConfig(ctx, mc.ID); err != nil {
 			logger.Error("failed to remove provider governance from memory: %v", err)
@@ -5565,12 +5575,15 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 			return
 		}
 	} else if len(mc.Budgets) > 0 || mc.RateLimitID != nil {
-		var err error
-		reloaded, err = h.manager.ReloadModelConfig(ctx, mc.ID)
-		if err != nil {
+		if err := h.manager.ReloadModelConfig(ctx, mc.ID); err != nil {
 			logger.Error("failed to reload provider governance in memory: %v", err)
 			SendReloadFailure(ctx, "Provider governance updated")
 			return
+		}
+		var err error
+		if stored, err = h.configStore.GetModelConfigByID(ctx, mc.ID); err != nil {
+			logger.Error("failed to load provider governance after update: %v", err)
+			stored = &mc
 		}
 	}
 	// Clear usage in the store that enforces spend. This runs after the reload,
@@ -5596,9 +5609,9 @@ func (h *GovernanceHandler) updateProviderGovernance(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	// After the reload and its follow-ups, so the response shows the usage they left.
-	if reloaded != nil {
-		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{reloaded.Budgets}, []*configstoreTables.TableRateLimit{reloaded.RateLimit})
-		if r, ok := modelConfigToProviderGovernance(reloaded); ok {
+	if stored != nil {
+		h.manager.OverlayLiveUsage(ctx, [][]configstoreTables.TableBudget{stored.Budgets}, []*configstoreTables.TableRateLimit{stored.RateLimit})
+		if r, ok := modelConfigToProviderGovernance(stored); ok {
 			resp = r
 			rec.SetAfter(resp)
 		}

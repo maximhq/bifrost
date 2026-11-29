@@ -8,16 +8,13 @@
 # table and its cache), telemetry (request-path telemetry), queued (a crossing to move: the database
 # work goes to the handler and the memory work to the manager).
 
-handlerrefresh	handlers	MCPHandler.refreshMCPClientRow	queued: the client row refresh moves to the MCP manager
-managerwrite	server	BifrostHTTPServer.DisableMCPClient via Config.DisableMCPClient	queued: has no caller; to be removed
-managerwrite	server	BifrostHTTPServer.EnableMCPClient via Config.EnableMCPClient	queued: has no caller; to be removed
+handlerrefresh	handlers	ProviderHandler.addProvider via Config.RemoveProvider	queued: the rollback of a create whose reload failed, which goes once a failed runtime is kept and marked
 managerwrite	server	BifrostHTTPServer.OnKeyAdded via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.OnKeyUpdated via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.RefreshLiveModelsForAllKeys via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.RefreshLiveModelsForKey via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.ReloadProvider via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.UpdateSyncConfig via ConfigStore.UpdateStatus	state: the key status a model listing records
-managerwrite	server	BifrostHTTPServer.UpsertModelPricingAttributes via ConfigStore.UpsertModelPricingAttributes	queued: the handler runs the transaction; the manager reloads pricing
 corestore	core	SessionAffinityStore	state: the routes and keys session affinity keeps between requests
 corestore	core/schemas	AgentPushStore	state: the push configs and deliveries the agent runtime owns
 corestore	core/schemas	MCPCredentialStore	state: the per-call MCP credentials the runtime resolves

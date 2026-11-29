@@ -1,0 +1,222 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+
+	"github.com/fasthttp/router"
+	"github.com/maximhq/bifrost/core/schemas"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
+)
+
+// reloadTestProvider is the custom provider the reload tests write, with list_models disallowed so
+// no reload reaches the network.
+const reloadTestProvider schemas.ModelProvider = "custom-provider"
+
+// reloadTestKey returns an enabled key of the reload test provider.
+func reloadTestKey(id string, weight float64) schemas.Key {
+	return schemas.Key{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-" + id), Models: schemas.WhiteList{"*"}, Weight: weight}
+}
+
+// heldKeyWeight returns the weight of the key memory holds, and whether it holds it.
+func heldKeyWeight(server *BifrostHTTPServer, id string) (float64, bool) {
+	rec, ok := server.Config.LiveStore.Collections.ProviderKeys.Get(id)
+	if !ok {
+		return 0, false
+	}
+	return rec.Key.Weight, true
+}
+
+// TestProviderKeyReloadsBringTheirWriteIntoMemory checks the key manager calls the key routes make
+// after their write: each re-reads the key the write committed, so memory holds the row as written,
+// and a delete drops the key.
+func TestProviderKeyReloadsBringTheirWriteIntoMemory(t *testing.T) {
+	ctx := context.Background()
+	server := newReloadProviderServer(t, catalogForTest(t, nil), reloadTestProvider, []schemas.Key{reloadTestKey("k1", 1)}, false)
+	store := server.Config.ConfigStore
+
+	added := reloadTestKey("k2", 1)
+	require.NoError(t, store.CreateProviderKey(ctx, reloadTestProvider, added))
+	require.NoError(t, server.OnKeyAdded(ctx, reloadTestProvider, added))
+	rec, ok := server.Config.LiveStore.Collections.ProviderKeys.Get("k2")
+	require.True(t, ok, "the added key is in memory")
+	require.Equal(t, "sk-k2", rec.Key.Value.GetValue())
+
+	updated := reloadTestKey("k2", 3)
+	require.NoError(t, store.UpdateProviderKey(ctx, reloadTestProvider, "k2", updated))
+	require.NoError(t, server.OnKeyUpdated(ctx, reloadTestProvider, updated))
+	weight, _ := heldKeyWeight(server, "k2")
+	require.Equal(t, 3.0, weight, "memory holds the update as written")
+
+	require.NoError(t, store.DeleteProviderKey(ctx, reloadTestProvider, "k2"))
+	require.NoError(t, server.OnKeyDeleted(ctx, reloadTestProvider, "k2"))
+	_, ok = heldKeyWeight(server, "k2")
+	require.False(t, ok, "the deleted key is gone from memory")
+	keys, err := lib.NewBaseAccount(server.Config).GetKeysForProvider(ctx, reloadTestProvider)
+	require.NoError(t, err)
+	require.Len(t, keys, 1, "only the remaining key is served")
+}
+
+// TestProviderKeyReloadsRetryAFailedReread checks a key reload re-reads its row with RefreshRetry: a
+// read that fails once is retried and the reload succeeds, and when the deadline leaves no time for
+// a retry the reload reports the saved write as not applied and memory keeps the previous record.
+func TestProviderKeyReloadsRetryAFailedReread(t *testing.T) {
+	ctx := context.Background()
+	server := newReloadProviderServer(t, catalogForTest(t, nil), reloadTestProvider, []schemas.Key{reloadTestKey("k1", 1)}, false)
+	store := server.Config.ConfigStore
+	reads := &readFailures{}
+	reads.install(t, store.DB())
+
+	added := reloadTestKey("k2", 1)
+	require.NoError(t, store.CreateProviderKey(ctx, reloadTestProvider, added))
+	reads.left.Store(1)
+	require.NoError(t, server.OnKeyAdded(ctx, reloadTestProvider, added), "the retry reads the key")
+	_, ok := heldKeyWeight(server, "k2")
+	require.True(t, ok, "the retried read is published")
+
+	updated := reloadTestKey("k2", 5)
+	require.NoError(t, store.UpdateProviderKey(ctx, reloadTestProvider, "k2", updated))
+	reads.left.Store(-1)
+	err := server.OnKeyUpdated(shortDeadline(t), reloadTestProvider, updated)
+	reads.left.Store(0)
+	require.Error(t, err)
+	require.True(t, lib.IsSavedNotApplied(err), "the update is saved but not loaded: %v", err)
+	weight, _ := heldKeyWeight(server, "k2")
+	require.Equal(t, 1.0, weight, "the previous record stays")
+}
+
+// TestProviderKeyDeleteDropsTheKeyWithoutReadingTheDatabase checks a key delete's manager call drops
+// the key from memory without a read: when the database becomes unreadable right after the delete
+// commits, the deleted key still stops being served.
+func TestProviderKeyDeleteDropsTheKeyWithoutReadingTheDatabase(t *testing.T) {
+	ctx := context.Background()
+	server := newReloadProviderServer(t, catalogForTest(t, nil), reloadTestProvider, []schemas.Key{reloadTestKey("k1", 1), reloadTestKey("k2", 1)}, false)
+	store := server.Config.ConfigStore
+	require.NoError(t, store.DeleteProviderKey(ctx, reloadTestProvider, "k2"))
+	var failed atomic.Int32
+	require.NoError(t, store.DB().Callback().Query().Before("gorm:query").Register("test:unreadable", func(tx *gorm.DB) {
+		failed.Add(1)
+		_ = tx.AddError(errors.New("database unreachable"))
+	}))
+
+	require.NoError(t, server.OnKeyDeleted(ctx, reloadTestProvider, "k2"))
+	require.Zero(t, failed.Load(), "the removal read nothing")
+	keys, err := lib.NewBaseAccount(server.Config).GetKeysForProvider(ctx, reloadTestProvider)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	require.Equal(t, "k1", keys[0].ID, "the deleted key is no longer served")
+}
+
+// rearmRecorder is a base plugin that records each provider the complexity classifier is re-armed
+// for.
+type rearmRecorder struct {
+	rearmed []schemas.ModelProvider
+}
+
+// GetName names the recorder.
+func (r *rearmRecorder) GetName() string { return "rearm-recorder" }
+
+// Cleanup does nothing.
+func (r *rearmRecorder) Cleanup() error { return nil }
+
+// RearmComplexitySemanticClassifier records provider.
+func (r *rearmRecorder) RearmComplexitySemanticClassifier(provider schemas.ModelProvider) {
+	r.rearmed = append(r.rearmed, provider)
+}
+
+// TestProviderAndKeyReloadsRearmTheComplexityClassifier checks every provider and key reload
+// re-arms the complexity router's semantic classifier for the provider once memory followed the
+// write, so the node that took the request and any node applying the same reload re-arm alike.
+func TestProviderAndKeyReloadsRearmTheComplexityClassifier(t *testing.T) {
+	ctx := context.Background()
+	server := newReloadProviderServer(t, catalogForTest(t, nil), reloadTestProvider, []schemas.Key{reloadTestKey("k1", 1)}, false)
+	recorder := &rearmRecorder{}
+	server.Config.BasePlugins.Store(&[]schemas.BasePlugin{recorder})
+	store := server.Config.ConfigStore
+
+	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider, true))
+	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider, false))
+	added := reloadTestKey("k2", 1)
+	require.NoError(t, store.CreateProviderKey(ctx, reloadTestProvider, added))
+	require.NoError(t, server.OnKeyAdded(ctx, reloadTestProvider, added))
+	require.NoError(t, server.OnKeyUpdated(ctx, reloadTestProvider, added))
+	require.NoError(t, store.DeleteProviderKey(ctx, reloadTestProvider, "k2"))
+	require.NoError(t, server.OnKeyDeleted(ctx, reloadTestProvider, "k2"))
+
+	require.Equal(t, []schemas.ModelProvider{reloadTestProvider, reloadTestProvider, reloadTestProvider, reloadTestProvider, reloadTestProvider}, recorder.rearmed)
+}
+
+// TestReloadProviderRebuildsAnEditedProvider checks the provider reload rebuilds an edited
+// provider's instance, so a rebuild the runtime refuses is reported as saved but not applied,
+// while an added provider is left to be prepared on its first request.
+func TestReloadProviderRebuildsAnEditedProvider(t *testing.T) {
+	ctx := context.Background()
+	server := newReloadProviderServer(t, catalogForTest(t, nil), reloadTestProvider, nil, true)
+	// A client that is shutting down refuses every rebuild.
+	server.Client.Shutdown()
+
+	require.NoError(t, server.ReloadProvider(ctx, reloadTestProvider, true), "an added provider is not rebuilt")
+	err := server.ReloadProvider(ctx, reloadTestProvider, false)
+	require.Error(t, err)
+	require.True(t, lib.IsSavedNotApplied(err), "a refused rebuild is saved but not applied: %v", err)
+}
+
+// TestReloadProviderStopsAProviderWhoseRowIsGone checks that a reload whose refresh finds the
+// provider's row gone drops the record and stops the provider's instance with it, so the runtime
+// never serves a provider memory no longer holds, and answers not found.
+func TestReloadProviderStopsAProviderWhoseRowIsGone(t *testing.T) {
+	ctx := context.Background()
+	server := newReloadProviderServer(t, catalogForTest(t, nil), reloadTestProvider, nil, true)
+	configured, err := server.Client.GetConfiguredProviders()
+	require.NoError(t, err)
+	require.Contains(t, configured, reloadTestProvider, "fixture check: the client runs the provider")
+
+	require.NoError(t, server.Config.ConfigStore.DeleteProvider(ctx, reloadTestProvider))
+	require.ErrorIs(t, server.ReloadProvider(ctx, reloadTestProvider, false), lib.ErrNotFound)
+	require.False(t, server.Config.IsProviderConfigured(reloadTestProvider), "the record leaves memory")
+	configured, err = server.Client.GetConfiguredProviders()
+	require.NoError(t, err)
+	require.NotContains(t, configured, reloadTestProvider, "and the instance is stopped")
+}
+
+// TestProviderUpdateReadsTheProviderOnceAfterItsWrite checks the provider update route reads the
+// provider's row once after its write: the manager's re-read, which memory and the rebuilt
+// instance both take the row from.
+func TestProviderUpdateReadsTheProviderOnceAfterItsWrite(t *testing.T) {
+	server := newReloadProviderServer(t, catalogForTest(t, nil), reloadTestProvider, nil, true)
+	providerHandler, err := handlers.NewProviderHandler(server, server.Config, server.Client)
+	require.NoError(t, err)
+	r := router.New()
+	providerHandler.RegisterRoutes(r)
+	table := configstoreTables.TableProvider{}.TableName()
+	var written atomic.Bool
+	var reads atomic.Int32
+	db := server.Config.ConfigStore.DB()
+	require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:provider_written", func(tx *gorm.DB) {
+		if tx.Statement.Table == table {
+			written.Store(true)
+		}
+	}))
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:provider_reads", func(tx *gorm.DB) {
+		if written.Load() && tx.Statement.Table == table {
+			reads.Add(1)
+		}
+	}))
+
+	status, body := callGovernanceRoute(r, fasthttp.MethodPut, "/api/providers/"+string(reloadTestProvider),
+		`{"concurrency_and_buffer_size":{"concurrency":2,"buffer_size":4},"custom_provider_config":{"base_provider_type":"openai","is_key_less":true,"allowed_requests":{"list_models":false}}}`)
+
+	require.Equal(t, fasthttp.StatusOK, status, body)
+	require.True(t, written.Load(), "fixture check: the update wrote the provider")
+	require.Equal(t, int32(1), reads.Load(), "reads of the provider's row after its write")
+	rec, ok := server.Config.LiveStore.Collections.Providers.Get(string(reloadTestProvider))
+	require.True(t, ok)
+	require.Equal(t, 2, rec.Config.ConcurrencyAndBufferSize.Concurrency, "memory holds the update")
+}

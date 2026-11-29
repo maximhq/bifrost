@@ -164,10 +164,9 @@ func (p deleteContractProviders) RemoveProvider(ctx context.Context, provider sc
 	return p.e.refresh(ctx, removeRef(livestore.KindProvider, string(provider)))
 }
 
-// OnKeyDeleted counts the call; the key's memory work is the config's.
-func (p deleteContractProviders) OnKeyDeleted(context.Context, schemas.ModelProvider, string) error {
-	p.e.calls++
-	return nil
+// OnKeyDeleted drops the key; the live store re-reads the keys that granted it.
+func (p deleteContractProviders) OnKeyDeleted(ctx context.Context, _ schemas.ModelProvider, keyID string) error {
+	return p.e.refresh(ctx, removeRef(livestore.KindProviderKey, keyID))
 }
 
 // deleteContractRouting is the routing manager of the routing rule and model router delete routes.
@@ -280,9 +279,6 @@ type deleteContractRoute struct {
 	// part marks a row that is part of another record, which its delete updates: when the re-read of
 	// that record fails, memory keeps it as it was.
 	part bool
-	// armAfterCommit, when set, arms e.reads once the route's delete has committed, for a route
-	// whose removal runs outside its manager call; the manager then does not fail.
-	armAfterCommit func(t *testing.T, e *deleteContractEnv)
 }
 
 // deleteContractRoutes lists every delete route the rule covers that a handler test can drive
@@ -616,13 +612,6 @@ func deleteContractRoutes() []deleteContractRoute {
 			drop: func(t *testing.T, e *deleteContractEnv) {
 				require.NoError(t, e.store.DeleteProviderKey(context.Background(), schemas.OpenAI, "k-del"))
 			},
-			armAfterCommit: func(t *testing.T, e *deleteContractEnv) {
-				require.NoError(t, e.store.DB().Callback().Delete().After("gorm:delete").Register("test:arm_after_key_delete", func(tx *gorm.DB) {
-					if tx.Statement.Table == (configstoreTables.TableKey{}).TableName() {
-						e.reads.left.Store(-1)
-					}
-				}))
-			},
 		},
 		{
 			name: "prompt folder", noun: "Folder deleted", event: "prompt_folder.deleted",
@@ -734,11 +723,7 @@ func TestDeleteRoutesFollowTheDeleteRule(t *testing.T) {
 		t.Run(route.name+"/a failed re-read after the commit", func(t *testing.T) {
 			e := newDeleteContractEnv(t, route.seed)
 			require.True(t, route.held(e), "memory holds the record before the delete")
-			if route.armAfterCommit != nil {
-				route.armAfterCommit(t, e)
-			} else {
-				e.fail = true
-			}
+			e.fail = true
 			ctx := newTestRequestCtx("")
 			route.call(t, e, ctx)
 			e.reads.left.Store(0)

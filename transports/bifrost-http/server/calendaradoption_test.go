@@ -45,7 +45,7 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 				return store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: id, Name: id, RateLimitID: rateLimitID})
 			},
 			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				_, err := server.ReloadTeam(ctx, id)
+				err := server.ReloadTeam(ctx, id)
 				return err
 			},
 			holds: func(budget *configstoreTables.TableBudget, id string) { budget.TeamID = &id },
@@ -56,7 +56,7 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 				return store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: id, Name: id, RateLimitID: rateLimitID})
 			},
 			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				_, err := server.ReloadCustomer(ctx, id)
+				err := server.ReloadCustomer(ctx, id)
 				return err
 			},
 			holds: func(budget *configstoreTables.TableBudget, id string) { budget.CustomerID = &id },
@@ -67,7 +67,7 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 				return store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: schemas.Ptr(true), RateLimitID: rateLimitID})
 			},
 			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				_, err := server.ReloadVirtualKey(ctx, id)
+				err := server.ReloadVirtualKey(ctx, id)
 				return err
 			},
 			holds: func(budget *configstoreTables.TableBudget, id string) { budget.VirtualKeyID = &id },
@@ -78,7 +78,7 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 				return store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: id, ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal, RateLimitID: rateLimitID})
 			},
 			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				_, err := server.ReloadModelConfig(ctx, id)
+				err := server.ReloadModelConfig(ctx, id)
 				return err
 			},
 			holds: func(budget *configstoreTables.TableBudget, id string) { budget.ModelConfigID = &id },
@@ -94,7 +94,7 @@ func TestOwnerReloadAdoptsCalendarBeforeItsLimitsArrive(t *testing.T) {
 				return store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: id, ModelName: configstoreTables.ModelConfigAllModels, Scope: configstoreTables.ModelConfigScopeVirtualKey, ScopeID: &id, RateLimitID: rateLimitID})
 			},
 			reload: func(ctx context.Context, server *BifrostHTTPServer, id string) error {
-				_, err := server.ReloadVirtualKey(ctx, id)
+				err := server.ReloadVirtualKey(ctx, id)
 				return err
 			},
 			holds: func(budget *configstoreTables.TableBudget, id string) { budget.ModelConfigID = &id },

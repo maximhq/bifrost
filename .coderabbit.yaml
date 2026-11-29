@@ -220,12 +220,13 @@ reviews:
           the owner's limits before the refresh (adoptCalendarBeforeRefresh, a key's tiers included), and the governance
           store adopts the rest for any holder registry.SameBudgetHolder / SameRateLimitHolder calls unchanged. A switch
           writes the flag on every tier the owner holds, both directions, as one column in the write's transaction, never
-          through the budget reconcile, so the write itself resets no usage. Reload* return the row as stored;
-          a write's response that shows a limit overlays it with the governance store's OverlayLiveUsage (the store's usage,
-          last resets, reset epochs) after the reload and its usage reset and calendar adoption. Flag an owner or tier a
-          switch does not reach, a flag written through a path that can reset usage, a response computing a limit's usage
-          another way, showing the stored figure or overlaid before a usage reset the same write makes, and a new
-          owner or write route with no row or stated skip in limitownercontract_test.go.
+          through the budget reconcile, so the write itself resets no usage. Reload* return only an error: a
+          handler that answers with the owner reads its row itself after the reload, and a write's response that shows a limit
+          overlays it with the governance store's OverlayLiveUsage (the store's usage, last resets, reset epochs)
+          after the reload and its usage reset and calendar adoption. Flag a Reload* that returns more than an error, an
+          owner or tier a switch does not reach, a flag written through a path that can reset usage, a response
+          computing a limit's usage another way, showing the stored figure or overlaid before a usage reset the same
+          write makes, and a new owner or write route with no row or stated skip in limitownercontract_test.go.
         - Only an explicit delete removes a record without reading it. A reload or reconcile that lists rows itself and
           finds a held record missing from that list must re-read that record (a plain ref), not remove it. RefreshKind
           lists and publishes under every record lock, so its listing is never older than a held record and its
@@ -256,8 +257,10 @@ reviews:
         managers make memory follow", skill .claude/skills/live-store/SKILL.md section "Who does what").
 
         Review only code the PR adds or changes. Flag:
-        - a handler that refreshes or removes live-store records itself (LiveStore.Refresh, RefreshKind) instead of
-          calling its manager with the IDs it wrote;
+        - a handler that refreshes or removes live-store records itself (LiveStore.Refresh, RefreshKind), or through a
+          lib.Config method that does, instead of calling its manager with the IDs it wrote (a provider or key write
+          is the handler's row write, then ReloadProvider or OnKeyAdded/OnKeyUpdated/OnKeyDeleted, which re-read once
+          and rebuild the instance; pricing attributes then ReloadPricing; an MCP client row then ReloadMCPClient);
         - a manager method (a server method named in a handlers <Domain>Manager interface) that writes the config store,
           directly or through a lib.Config method that does, instead of the handler writing and passing the IDs;
         - a new interface a handler receives from the server not named <Domain>Manager, a handler field holding its own
