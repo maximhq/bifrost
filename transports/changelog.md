@@ -1,3 +1,4 @@
+- [fix]: Drain STDIO MCP children when the HTTP listener fails [@jagaliano](https://github.com/jagaliano)
 - [fix]: Report committed MCP edits when a STDIO child exit is unconfirmed [@jagaliano](https://github.com/jagaliano)
 ## 🔒 Security
 

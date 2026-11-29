@@ -3671,7 +3671,7 @@ func (s *BifrostHTTPServer) ApplyBasePath() error {
 // DialBootMCPClients dials the configured MCP clients, resyncing the served MCP
 // server as each one finishes, then wires and starts the OAuth token refresh
 // worker, which hands each proactively refreshed shared token's client to
-// reconnect so its connection stops using the old bearer. Bootstrap runs it in
+// reconnect so its connection stops using the old bearer. Start runs it in
 // the background with ReconnectMCPClient: the dial waits out each unreachable
 // client's connect retries, about 30s, and the HTTP listener used to wait with
 // it. Each client's tools reach the served server as soon as it is ready, and
@@ -4118,10 +4118,6 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	s.Client.SetMCPDiscoveryChangeCallback(func(clientID, name string, discovery *schemas.MCPDiscovery) {
 		go s.SyncMCPServersAfterToolsChange(s.Ctx, clientID)
 	})
-	// Dial configured MCP clients now that every plugin is registered in the core,
-	// in the background so an unreachable client cannot hold the HTTP listener for
-	// its connect retries.
-	go s.DialBootMCPClients(s.ReconnectMCPClient)
 	// Serve a minimal robots.txt so crawlers/CLI tools (e.g. Claude Code) don't
 	// trigger 404 warnings when probing the host before marketplace fetches.
 	s.Router.GET("/robots.txt", func(ctx *fasthttp.RequestCtx) {
@@ -4260,11 +4256,17 @@ func (s *BifrostHTTPServer) Start() error {
 	errChan := make(chan error, 1)
 	// Watching for signals
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigChan)
 	// Start server in a goroutine
 	serverAddr := net.JoinHostPort(s.Host, s.Port)
 	ln, err := net.Listen("tcp", serverAddr)
 	if err != nil {
 		return fmt.Errorf("failed to create listener on %s: %v", serverAddr, err)
+	}
+	// No configured child may start until the listener is bound and signals
+	// are handled. Keep dialing off the serving goroutine.
+	if s.Client != nil {
+		go s.DialBootMCPClients(s.ReconnectMCPClient)
 	}
 	go func() {
 		logger.Info("successfully started bifrost, serving UI on http://%s%s/", serverAddr, s.BasePath)
@@ -4388,10 +4390,32 @@ func (s *BifrostHTTPServer) Start() error {
 		}
 
 	case err := <-errChan:
-		s.cleanupAfterServeError()
+		s.shutdownAfterServeError()
 		return err
 	}
 	return nil
+}
+
+// shutdownAfterServeError gives boot and admin STDIO children their normal
+// core cleanup before the command returns an error and exits. Only the core
+// wait is bounded here; the existing HTTP-side cleanup runs as before.
+func (s *BifrostHTTPServer) shutdownAfterServeError() {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.cleanupAfterServeError()
+	if s.Client == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); s.Client.Shutdown() }()
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		logger.Warn("core cleanup after Serve failure timed out after 30 seconds")
+	}
 }
 
 // cleanupAfterServeError releases what Start had set up when Serve itself
