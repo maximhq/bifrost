@@ -21,14 +21,14 @@ func governedToolsFixture(t *testing.T) (*GovernancePlugin, GovernanceStore) {
 	vk := buildVirtualKeyWithRateLimit("vk-tools", "sk-bf-tools", "Tools VK", rl)
 	vk.ProviderConfigs = append(vk.ProviderConfigs, buildProviderConfig("deepseek", []string{"*"}))
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		RateLimits:  []configstoreTables.TableRateLimit{*rl},
 	}, nil, nil)
 	require.NoError(t, err)
 
 	plugin, err := InitFromStore(context.Background(), &Config{IsVkMandatory: boolPtr(false)},
-		logger, store, nil, nil, nil, nil)
+		logger, store, nil, nil, nil, store.live)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	return plugin, store

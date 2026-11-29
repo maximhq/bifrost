@@ -83,6 +83,8 @@ func TestBillingProjectionCarriesSearchResultCount(t *testing.T) {
 	if containsColumn(billingScalarSelectColumns(), "NULL AS search_result_count") {
 		t.Fatal("the scalar projection NULLs search_result_count; it is a pricing input, not a payload")
 	}
+}
+
 // listDetailOnlyColumns are the columns only the log detail sheet reads. The sheet
 // renders from GET /api/logs/{id}, so /api/logs leaves them out.
 var listDetailOnlyColumns = []string{

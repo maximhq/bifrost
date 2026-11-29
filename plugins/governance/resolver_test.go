@@ -648,12 +648,12 @@ func TestBudgetResolver_EvaluateRequest_ToolsModelFiltering(t *testing.T) {
 			}
 			vk := buildVirtualKeyWithProviders("vk1", "sk-bf-test", "Test VK", providerConfigs)
 
-			store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+			h := newLiveHarness(t, &configstore.GovernanceConfig{
 				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-			}, nil, nil)
+			}, nil)
+			store := h.mustGovernanceStore(logger, nil)
+			resolver, err := NewBudgetResolver(store, nil, h.live, logger)
 			require.NoError(t, err)
-
-			resolver := NewBudgetResolver(store, nil, logger, nil)
 			ctx := resolverCtx(store, "sk-bf-test")
 
 			result := evaluateVirtualKey(resolver, ctx, "sk-bf-test", schemas.OpenAI, tt.model, tt.requestType, false, false)
