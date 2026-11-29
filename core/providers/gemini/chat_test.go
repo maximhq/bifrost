@@ -601,12 +601,9 @@ func TestToGeminiChatCompletionRequest_ToolResultRefKeyStaysOpaque(t *testing.T)
 	})
 }
 
-// Gemini omits `args` for a function call to a tool without parameters. The
-// chat completion's tool call arguments must still be a JSON object, because
-// OpenAI-shaped clients parse the string as is.
-func noArgsResponse(args json.RawMessage) *gemini.GenerateContentResponse {
+func functionCallResponse(args json.RawMessage) *gemini.GenerateContentResponse {
 	return &gemini.GenerateContentResponse{
-		ResponseID: "noargs-test",
+		ResponseID: "tool-args-test",
 		Candidates: []*gemini.Candidate{{
 			Content: &gemini.Content{
 				Role:  "model",
@@ -617,18 +614,26 @@ func noArgsResponse(args json.RawMessage) *gemini.GenerateContentResponse {
 	}
 }
 
-func TestFunctionCallWithoutArgsGetsEmptyObject(t *testing.T) {
-	for name, args := range map[string]json.RawMessage{"omitted": nil, "empty object": json.RawMessage(`{}`)} {
-		t.Run("non-stream/"+name, func(t *testing.T) {
-			resp := noArgsResponse(args).ToBifrostChatResponse()
+func TestFunctionCallChatArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args json.RawMessage
+		want string
+	}{
+		{name: "omitted", want: "{}"},
+		{name: "empty object", args: json.RawMessage(`{}`), want: "{}"},
+		{name: "non-empty object", args: json.RawMessage(`{"city":"NYC"}`), want: `{"city":"NYC"}`},
+	} {
+		t.Run("non-stream/"+tc.name, func(t *testing.T) {
+			resp := functionCallResponse(tc.args).ToBifrostChatResponse()
 			require.NotNil(t, resp)
 			require.Len(t, resp.Choices, 1)
 			calls := resp.Choices[0].ChatNonStreamResponseChoice.Message.ChatAssistantMessage.ToolCalls
 			require.Len(t, calls, 1)
-			assert.Equal(t, "{}", calls[0].Function.Arguments)
+			assert.Equal(t, tc.want, calls[0].Function.Arguments)
 		})
-		t.Run("stream/"+name, func(t *testing.T) {
-			chunks, bifrostErr, _ := noArgsResponse(args).ToBifrostChatCompletionStream(gemini.NewGeminiStreamState())
+		t.Run("stream/"+tc.name, func(t *testing.T) {
+			chunks, bifrostErr, _ := functionCallResponse(tc.args).ToBifrostChatCompletionStream(gemini.NewGeminiStreamState())
 			require.Nil(t, bifrostErr)
 			var arguments string
 			for _, chunk := range chunks {
@@ -641,13 +646,13 @@ func TestFunctionCallWithoutArgsGetsEmptyObject(t *testing.T) {
 					}
 				}
 			}
-			assert.Equal(t, "{}", arguments)
+			assert.Equal(t, tc.want, arguments)
 		})
 	}
 }
 
 func BenchmarkFunctionCallChatConversion(b *testing.B) {
-	response := noArgsResponse(json.RawMessage(`{"city":"NYC"}`))
+	response := functionCallResponse(json.RawMessage(`{"city":"NYC"}`))
 	b.Run("non-stream", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
