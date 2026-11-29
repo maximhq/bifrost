@@ -1197,3 +1197,139 @@ func TestVisibleModelRouterFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+// readBackFailingRouterStore commits router writes, then fails the first failReadBacks reads of a
+// router with readBackErr, counting every read made after a write.
+type readBackFailingRouterStore struct {
+	configstore.ConfigStore
+	readBackErr   error
+	failReadBacks int
+	written       bool
+	readBacks     int
+}
+
+// CreateModelRouter commits the router and arms the failing read-back.
+func (s *readBackFailingRouterStore) CreateModelRouter(ctx context.Context, router *configstore.ModelRouter, tx ...*gorm.DB) error {
+	err := s.ConfigStore.CreateModelRouter(ctx, router, tx...)
+	s.written = err == nil
+	return err
+}
+
+// UpdateModelRouter commits the router and arms the failing read-back.
+func (s *readBackFailingRouterStore) UpdateModelRouter(ctx context.Context, router *configstore.ModelRouter, tx ...*gorm.DB) error {
+	err := s.ConfigStore.UpdateModelRouter(ctx, router, tx...)
+	s.written = err == nil
+	return err
+}
+
+// EditModelRouter commits the edit and arms the failing read-back.
+func (s *readBackFailingRouterStore) EditModelRouter(ctx context.Context, id string, edit func(*configstore.ModelRouter) (bool, error)) (*configstore.ModelRouter, error) {
+	router, err := s.ConfigStore.EditModelRouter(ctx, id, edit)
+	s.written = err == nil
+	return router, err
+}
+
+// ResetModelRouter commits the reset and arms the failing read-back.
+func (s *readBackFailingRouterStore) ResetModelRouter(ctx context.Context, id string, defaults *configstore.ComplexityAnalyzerConfig) (*configstore.ModelRouter, error) {
+	router, err := s.ConfigStore.ResetModelRouter(ctx, id, defaults)
+	s.written = err == nil
+	return router, err
+}
+
+// SetModelRouterTargets commits the targets and arms the failing read-back.
+func (s *readBackFailingRouterStore) SetModelRouterTargets(ctx context.Context, routerID string, targets []tables.TableModelRouterTarget, tx ...*gorm.DB) error {
+	err := s.ConfigStore.SetModelRouterTargets(ctx, routerID, targets, tx...)
+	s.written = err == nil
+	return err
+}
+
+// SetModelRouterRouting commits the routing and arms the failing read-back.
+func (s *readBackFailingRouterStore) SetModelRouterRouting(ctx context.Context, routerID string, routing configstore.ModelRouterRouting, tx ...*gorm.DB) error {
+	err := s.ConfigStore.SetModelRouterRouting(ctx, routerID, routing, tx...)
+	s.written = err == nil
+	return err
+}
+
+// GetModelRouter fails the first failReadBacks reads made after a write and serves every other.
+func (s *readBackFailingRouterStore) GetModelRouter(ctx context.Context, id string) (*configstore.ModelRouter, error) {
+	if s.written {
+		s.readBacks++
+		if s.readBacks <= s.failReadBacks {
+			return nil, s.readBackErr
+		}
+	}
+	return s.ConfigStore.GetModelRouter(ctx, id)
+}
+
+// modelRouterWriteRoute is a router write that reads the router back to answer, with the change it
+// records.
+type modelRouterWriteRoute struct {
+	event   string
+	handler func(*RoutingHandler) fasthttp.RequestHandler
+	body    string
+	params  map[string]string
+}
+
+// modelRouterWriteRoutes lists every router write that reads the router back to answer.
+var modelRouterWriteRoutes = []modelRouterWriteRoute{
+	{"model_router.created", func(h *RoutingHandler) fasthttp.RequestHandler { return h.createModelRouter }, routerBody("late", "Late"), nil},
+	{"model_router.updated", func(h *RoutingHandler) fasthttp.RequestHandler { return h.updateModelRouter }, `{"name":"Renamed"}`, modelRouterPath("support")},
+	{"model_router.targets_updated", func(h *RoutingHandler) fasthttp.RequestHandler { return h.setModelRouterTargets }, `{"targets":[{"tier":"SIMPLE","provider":"openai","model":"gpt-4o-mini","weight":1}]}`, modelRouterPath("support")},
+	{"model_router.routing_updated", func(h *RoutingHandler) fasthttp.RequestHandler { return h.setModelRouterRouting }, `{"enabled":true,"priority":5}`, modelRouterPath("support")},
+	{"model_router.reset", func(h *RoutingHandler) fasthttp.RequestHandler { return h.resetModelRouter }, "", modelRouterPath("support")},
+	{"model_router.phrases_added", func(h *RoutingHandler) fasthttp.RequestHandler { return h.addModelRouterPhrases }, `{"phrases":{"SIMPLE":["track my parcel"]}}`, modelRouterPath("support")},
+}
+
+// supportRouterWithFailingReadBack builds a routing handler holding the router "support" whose
+// read-backs after a write fail the first failReadBacks times with readBackErr.
+func supportRouterWithFailingReadBack(t *testing.T, readBackErr error, failReadBacks int) (*RoutingHandler, *readBackFailingRouterStore) {
+	t.Helper()
+	h, _, store := modelRouterHandler(t)
+	modelRouterOK(t, h.createModelRouter, routerBody("support", "Support"), nil)
+	failing := &readBackFailingRouterStore{ConfigStore: store, readBackErr: readBackErr, failReadBacks: failReadBacks}
+	h.configStore = failing
+	return h, failing
+}
+
+// TestModelRouterWritesAnswerARouterGoneOrUnreadableOnReadBackAsAReadDoes checks every router write
+// whose read-back finds the router gone or stored in a form this version cannot read: it answers
+// 404 or 409 after one read, as reading the router does, and records the write's change.
+func TestModelRouterWritesAnswerARouterGoneOrUnreadableOnReadBackAsAReadDoes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+	}{
+		{"gone", configstore.ErrNotFound, fasthttp.StatusNotFound},
+		{"unreadable", fmt.Errorf("%w: model router %q simple phrases", configstore.ErrConfigUnreadable, "support"), fasthttp.StatusConflict},
+	} {
+		for _, route := range modelRouterWriteRoutes {
+			t.Run(tc.name+"/"+route.event, func(t *testing.T) {
+				h, failing := supportRouterWithFailingReadBack(t, tc.err, 100)
+				ctx := runWithParams(route.handler(h), route.body, route.params)
+				requireStatus(t, ctx, tc.status)
+				if failing.readBacks != 1 {
+					t.Fatalf("read the router back %d times, want once", failing.readBacks)
+				}
+				if changes := liveAuditChanges(ctx); len(changes) != 1 || changes[0].EventName != route.event {
+					t.Fatalf("want one %s change, got %+v", route.event, changes)
+				}
+			})
+		}
+	}
+}
+
+// TestModelRouterWritesRetryAReadBackThatFails checks every router write whose read-back fails once:
+// the read is made again and the write answers the router as saved.
+func TestModelRouterWritesRetryAReadBackThatFails(t *testing.T) {
+	for _, route := range modelRouterWriteRoutes {
+		t.Run(route.event, func(t *testing.T) {
+			h, failing := supportRouterWithFailingReadBack(t, errors.New("connection reset"), 1)
+			ctx := runWithParams(route.handler(h), route.body, route.params)
+			requireStatus(t, ctx, fasthttp.StatusOK)
+			if failing.readBacks != 2 {
+				t.Fatalf("read the router back %d times, want twice", failing.readBacks)
+			}
+		})
+	}
+}

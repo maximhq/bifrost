@@ -4352,12 +4352,16 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 				h.manager.EvictOauthTokenCacheByMCPClient(ctx, id)
 				h.manager.EvictMCPHeaderCredentialCacheByMCPClient(ctx, id)
 			}
-			stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, id)
+			// Read back with the retries a reload gives its re-read, so one failed read does not
+			// leave the running client behind the committed flip.
+			stored, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*schemas.MCPClientConfig, error) {
+				return h.store.ConfigStore.GetMCPClientConfigByID(readCtx, id)
+			})
 			if err != nil {
 				// The flip committed with every resolved field of this request.
 				lib.RecordAuditChange(ctx, "mcp_client.updated", "mcp_client", id, name, before, auditMCPClient(h.store, mcpClientAfterUpdate(existingConfig, schemasConfig)))
 				logger.Error(fmt.Sprintf("per_user_discovery of MCP client %s was changed, but reading the client back failed, so the running client does not have the change yet; the same request sent again applies it: %v", id, err))
-				SendReloadFailure(ctx, "MCP client updated")
+				sendReadBackFailure(ctx, err, "MCP client updated", func(error) { SendError(ctx, fasthttp.StatusNotFound, "MCP client not found") })
 				return
 			}
 			pendingVerification = stored.PendingVerification

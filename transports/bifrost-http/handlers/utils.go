@@ -16,6 +16,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -569,6 +570,19 @@ func RequestWorkContext(ctx context.Context, timeout time.Duration) (context.Con
 // itself is logged where it happened.
 func SendReloadFailure(ctx *fasthttp.RequestCtx, saved string) {
 	SendError(ctx, fasthttp.StatusInternalServerError, saved+" in database but failed to reload in-memory state")
+}
+
+// sendReadBackFailure answers a write whose rows are saved but whose read-back of them, made with
+// lib.ReadDBRowWithRetries to answer the request, failed. A row no longer found
+// (configstore.ErrNotFound) or stored in a form this version cannot read
+// (configstore.ErrConfigUnreadable) gets sendLoadError, the answer the route gives that read, since
+// the read says what the row is now; any other failure gets SendReloadFailure for saved.
+func sendReadBackFailure(ctx *fasthttp.RequestCtx, err error, saved string, sendLoadError func(error)) {
+	if errors.Is(err, configstore.ErrNotFound) || errors.Is(err, configstore.ErrConfigUnreadable) {
+		sendLoadError(err)
+		return
+	}
+	SendReloadFailure(ctx, saved)
 }
 
 // ErrMissingDependency is wrapped by every error a handler constructor returns for a required

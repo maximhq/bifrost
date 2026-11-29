@@ -368,7 +368,10 @@ func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
 	}
 
 	rec := lib.RecordAuditChange(ctx, "plugin.created", "plugin", request.Name, request.Name, nil, h.auditPlugin(written))
-	plugin, err := h.configStore.GetPlugin(ctx, request.Name)
+	// The read-back is retried as a reload's re-read is, so one failed read does not fail the answer.
+	plugin, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TablePlugin, error) {
+		return h.configStore.GetPlugin(readCtx, request.Name)
+	})
 	if err != nil {
 		logger.Error("failed to get plugin: %v", err)
 		SendError(ctx, 500, "Failed to retrieve plugin")
@@ -537,7 +540,9 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 		auditEvent = "plugin.created"
 	}
 	rec := lib.RecordAuditChange(ctx, auditEvent, "plugin", name, name, before, h.auditPlugin(written))
-	plugin, err = h.configStore.GetPlugin(ctx, name)
+	plugin, err = lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstoreTables.TablePlugin, error) {
+		return h.configStore.GetPlugin(readCtx, name)
+	})
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "Plugin not found")
