@@ -1340,3 +1340,67 @@ func TestR2GetReadLimits(t *testing.T) {
 		})
 	}
 }
+
+// TestR2PutSizeLimits ensures Put rejects anything Get would refuse to read,
+// without sending a request that would replace the stored object.
+func TestR2PutSizeLimits(t *testing.T) {
+	const limit = 64
+	incompressible := make([]byte, limit)
+	for i := range incompressible {
+		incompressible[i] = byte(i*131 + 7)
+	}
+	for _, tc := range []struct {
+		name     string
+		compress bool
+		data     []byte
+		tooLarge bool
+	}{
+		{name: "payload at limit", data: bytes.Repeat([]byte("a"), limit)},
+		{name: "payload over limit", data: bytes.Repeat([]byte("a"), limit+1), tooLarge: true},
+		{name: "gzip payload over limit", compress: true, data: bytes.Repeat([]byte("a"), limit+1), tooLarge: true},
+		{name: "gzip body over limit", compress: true, data: incompressible, tooLarge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stored []byte
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				requests++
+				if req.Method == http.MethodPut {
+					stored, _ = io.ReadAll(req.Body)
+					return
+				}
+				_, _ = w.Write(stored)
+			}))
+			defer server.Close()
+			store := &R2ObjectStore{
+				client: s3.New(s3.Options{
+					Region:                     "auto",
+					BaseEndpoint:               aws.String(server.URL),
+					Credentials:                aws.AnonymousCredentials{},
+					UsePathStyle:               true,
+					RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+				}),
+				bucket:         "test-bucket",
+				compress:       tc.compress,
+				maxObjectBytes: limit,
+			}
+			err := store.Put(context.Background(), "object", tc.data, nil)
+			if tc.tooLarge {
+				if !errors.Is(err, errR2ObjectTooLarge) {
+					t.Fatalf("Put error: got %v, want %v", err, errR2ObjectTooLarge)
+				}
+				if requests != 0 {
+					t.Fatalf("Put sent %d requests, want 0", requests)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.Get(context.Background(), "object")
+			if err != nil || !bytes.Equal(got, tc.data) {
+				t.Fatalf("Get after Put at the limit: %d bytes, err %v", len(got), err)
+			}
+		})
+	}
+}

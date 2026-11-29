@@ -16,15 +16,16 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// r2MaxObjectBytes limits how many bytes Get reads for one object, applied
-// separately to the stored body and to the decompressed payload. It equals the
-// hybrid log store's upload queue budget (defaultMaxUploadQueueBytes in
-// framework/logstore), which is the largest payload that path can store, so
-// objects written by Bifrost stay readable.
+// r2MaxObjectBytes is the largest object the R2 backend writes or reads,
+// applied separately to the stored body and to the uncompressed payload. Put
+// rejects larger payloads so every object it stores stays readable by Get. It
+// equals the hybrid log store's upload queue budget
+// (defaultMaxUploadQueueBytes in framework/logstore), the largest single
+// payload that path enqueues.
 const r2MaxObjectBytes int64 = 1 << 30 // 1 GiB
 
-// errR2ObjectTooLarge reports an object that exceeds the Get read limit.
-var errR2ObjectTooLarge = errors.New("object exceeds the r2 read limit")
+// errR2ObjectTooLarge reports an object that exceeds r2MaxObjectBytes.
+var errR2ObjectTooLarge = errors.New("object exceeds the r2 size limit")
 
 // R2ObjectStore implements ObjectStore using Cloudflare R2's S3-compatible API.
 // It owns its client and operations independently of the S3 backend.
@@ -96,6 +97,12 @@ func (r *R2ObjectStore) PutWithOptions(ctx context.Context, key string, data []b
 	if contentType == "" {
 		contentType = ContentTypeJSON
 	}
+	// Reject anything Get would refuse to read back, before the stored object
+	// is replaced.
+	limit := r.readLimit()
+	if size := int64(len(data)); size > limit {
+		return fmt.Errorf("objectstore: r2 put object %s: payload size %d bytes: %w", key, size, errR2ObjectTooLarge)
+	}
 	body := data
 	if gzipBody {
 		compressed, err := gzipCompress(data)
@@ -103,6 +110,9 @@ func (r *R2ObjectStore) PutWithOptions(ctx context.Context, key string, data []b
 			return fmt.Errorf("objectstore: r2 gzip compress: %w", err)
 		}
 		body = compressed
+	}
+	if size := int64(len(body)); size > limit {
+		return fmt.Errorf("objectstore: r2 put object %s: stored size %d bytes: %w", key, size, errR2ObjectTooLarge)
 	}
 
 	input := &s3.PutObjectInput{
@@ -120,6 +130,14 @@ func (r *R2ObjectStore) PutWithOptions(ctx context.Context, key string, data []b
 		return fmt.Errorf("objectstore: r2 put object %s: %w", key, err)
 	}
 	return nil
+}
+
+// readLimit returns the per-object size limit shared by Put and Get.
+func (r *R2ObjectStore) readLimit() int64 {
+	if r.maxObjectBytes > 0 {
+		return r.maxObjectBytes
+	}
+	return r2MaxObjectBytes
 }
 
 // r2ReadAllLimited reads r fully and fails once it yields more than limit bytes.
@@ -169,10 +187,7 @@ func (r *R2ObjectStore) Get(ctx context.Context, key string) ([]byte, error) {
 	}
 	defer output.Body.Close()
 
-	limit := r.maxObjectBytes
-	if limit <= 0 {
-		limit = r2MaxObjectBytes
-	}
+	limit := r.readLimit()
 	if size := aws.ToInt64(output.ContentLength); size > limit {
 		return nil, fmt.Errorf("objectstore: r2 get object %s: stored size %d bytes: %w", key, size, errR2ObjectTooLarge)
 	}

@@ -583,7 +583,7 @@ R2 does not store object tags, including tags supplied by Skills uploads. Payloa
 
 With optional AWS SDK checksum trailers, R2 can reject gzip uploads with `SignatureDoesNotMatch`. The R2 backend selects `when_required` internally, retaining checksums for operations that require them, such as batch deletion. No tagging or checksum configuration flags are needed.
 
-When reading an object, the R2 backend accepts at most 1 GiB for the stored body and 1 GiB for the decompressed payload, and returns an error beyond that. This matches the largest payload the log upload queue accepts.
+The R2 backend limits each object to 1 GiB, applied separately to the stored body and to the uncompressed payload. Uploads above the limit are rejected before the stored object is replaced, and reads above it return an error.
 
 #### Google Cloud Storage
 
