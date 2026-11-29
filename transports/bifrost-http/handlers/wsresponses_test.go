@@ -506,6 +506,16 @@ func (a wsTwoKeyAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClient
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a wsTwoKeyAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a wsTwoKeyAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
 // fakeOpenAIResponses serves both Responses surfaces from one base URL: the WS mode socket and
 // the HTTP stream the bridge uses. With refuseEncrypted set, either surface refuses a turn that
 // replays encrypted_content, the way OpenAI refuses ciphertext another organization minted.

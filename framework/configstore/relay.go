@@ -160,7 +160,9 @@ func (s *RDBConfigStore) GetRelay(ctx context.Context, name string) (*schemas.Re
 }
 
 // CreateRelay persists a new endpoint and its routes, giving each route without an ID a new one
-// (written back into cfg). configHash is set by the config.json sync and empty for API writes.
+// (written back into cfg). configHash is set by the config.json sync and empty for API writes. A
+// name already taken is ErrRelayExists, also when another create takes it after the check, which
+// the database's unique name refuses.
 func (s *RDBConfigStore) CreateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error {
 	row, err := tables.NewTableRelay(cfg)
 	if err != nil {
@@ -176,6 +178,9 @@ func (s *RDBConfigStore) CreateRelay(ctx context.Context, cfg *schemas.RelayConf
 			return fmt.Errorf("%w: %s", ErrRelayExists, cfg.Name)
 		}
 		if err := tx.Omit(clause.Associations).Create(row).Error; err != nil {
+			if errors.Is(s.parseGormError(err), ErrAlreadyExists) {
+				return fmt.Errorf("%w: %s", ErrRelayExists, cfg.Name)
+			}
 			return err
 		}
 		return writeRelayRoutes(tx, cfg, nil, nil)

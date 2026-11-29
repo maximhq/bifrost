@@ -62,6 +62,16 @@ func (a elevenlabsAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClie
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a elevenlabsAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a elevenlabsAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
 // elevenlabsUpstreamRequest is what reached the fake ElevenLabs.
 type elevenlabsUpstreamRequest struct {
 	method, path, query, body string

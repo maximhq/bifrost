@@ -44,12 +44,9 @@ type endpoint struct {
 }
 
 // newEndpoint validates cfg and compiles it. proxy is the effective proxy (the endpoint's own, or
-// the inherited global one), resolved by the caller.
+// the inherited global one), resolved by the caller. The endpoint keeps cfg itself and never
+// changes it: an unset auth type reads as bearer through cfg.AuthType.
 func newEndpoint(cfg *schemas.RelayConfig, proxy *schemas.ProxyConfig) (*endpoint, error) {
-	cfg = cfg.Clone()
-	if cfg.Auth.Type == "" {
-		cfg.Auth.Type = schemas.RelayAuthBearer
-	}
 	if err := cfg.ValidateEndpoint(); err != nil {
 		return nil, err
 	}
@@ -81,7 +78,7 @@ func newEndpoint(cfg *schemas.RelayConfig, proxy *schemas.ProxyConfig) (*endpoin
 		e.streamIdle = cfg.Network.StreamIdleTimeoutInSeconds
 	}
 	e.indexRoutes()
-	if cfg.Auth.Type == schemas.RelayAuthAWSSigV4 && cfg.Credential != nil && cfg.Credential.AWS != nil {
+	if cfg.AuthType() == schemas.RelayAuthAWSSigV4 && cfg.Credential != nil && cfg.Credential.AWS != nil {
 		e.awsKey = bedrockKeyConfig(cfg.Credential.AWS)
 		e.awsRegion = cfg.Credential.AWS.Region.GetValue()
 	}
@@ -336,7 +333,7 @@ func (e *endpoint) dropsCallerHeader(name string, internal, extra bool) bool {
 	if _, override := relayMethodOverrideHeaders[lower]; override && !internal {
 		return true
 	}
-	return !internal && e.cfg.Auth.Type == schemas.RelayAuthAWSSigV4 && strings.HasPrefix(lower, "x-amz-") && lower != "x-amz-target"
+	return !internal && e.cfg.AuthType() == schemas.RelayAuthAWSSigV4 && strings.HasPrefix(lower, "x-amz-") && lower != "x-amz-target"
 }
 
 // relayMethodOverrideHeaders are the headers some APIs (Google's among them) read to run a call as

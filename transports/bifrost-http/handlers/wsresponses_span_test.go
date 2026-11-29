@@ -67,6 +67,16 @@ func (wsSpanTestAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClient
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (wsSpanTestAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (wsSpanTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
 // wsLLMSpanCapture is an ObservabilityPlugin that records whether the flushed
 // trace contains an llm.call span and, if so, the provider/model/usage
 // attributes carried on it. Attributes are read from the export snapshot, which

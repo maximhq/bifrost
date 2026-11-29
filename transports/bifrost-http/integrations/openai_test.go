@@ -551,6 +551,16 @@ func (a speechTestAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClie
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a speechTestAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a speechTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
 // TestOpenAISpeechRoutesReturnRawAudio pins that every OpenAI-integration speech route
 // answers with the audio bytes, as the OpenAI and Azure OpenAI SDKs expect. The Azure-style
 // /openai/deployments/{deployment}/audio/speech route used to serialize the whole
@@ -1309,6 +1319,16 @@ func (a openAISpeechTestAccount) GetConfigForMCPClient(string) (*schemas.MCPClie
 
 // GetConfigForMCPClientByName finds no MCP client: this account configures none.
 func (a openAISpeechTestAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a openAISpeechTestAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a openAISpeechTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
 	return nil, nil
 }
 

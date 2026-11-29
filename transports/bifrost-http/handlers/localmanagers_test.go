@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/maximhq/bifrost/core/agent"
-	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -26,26 +25,5 @@ func (m localAgentManager) UpdateAgentRegistration(ctx context.Context, name str
 
 // DeleteAgentRegistration deletes the registration through the runtime.
 func (m localAgentManager) DeleteAgentRegistration(ctx context.Context, name string) error {
-	return m.runtime.Delete(ctx, name)
-}
-
-// localRelayManager is the RelayManager the tests wire when the test is not about the manager: it
-// hands each write straight to the relay runtime.
-type localRelayManager struct {
-	runtime *relay.Manager
-}
-
-// CreateRelay creates the relay through the runtime.
-func (m localRelayManager) CreateRelay(ctx context.Context, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error) {
-	return m.runtime.Create(ctx, cfg)
-}
-
-// UpdateRelay updates the relay through the runtime.
-func (m localRelayManager) UpdateRelay(ctx context.Context, name string, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error) {
-	return m.runtime.Update(ctx, name, cfg)
-}
-
-// DeleteRelay deletes the relay through the runtime.
-func (m localRelayManager) DeleteRelay(ctx context.Context, name string) error {
 	return m.runtime.Delete(ctx, name)
 }

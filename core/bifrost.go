@@ -65,6 +65,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/vllm"
 	"github.com/maximhq/bifrost/core/providers/wafer"
 	"github.com/maximhq/bifrost/core/providers/xai"
+	"github.com/maximhq/bifrost/core/relay"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/core/streamusage"
 	"github.com/tidwall/gjson"
@@ -158,6 +159,7 @@ type Bifrost struct {
 	tracer                     atomic.Value                          // tracer for distributed tracing (stores schemas.Tracer, NoOpTracer if not configured)
 	modelCatalog               schemas.ModelInfoProvider             // model pricing/capability catalog exposed to plugins via ctx.GetModelInfo (nil if not configured); set once from BifrostConfig at Init
 	MCPManager                 mcp.MCPManagerInterface               // MCP integration manager (nil if MCP not configured)
+	relayManager               *relay.Manager                        // relay runtime over the account's relays (nil without BifrostConfig.RelayConfig); reached only through the Relay methods
 	mcpCredStore               schemas.MCPCredentialStore            // Per-call credential resolver for MCP tool execution (wraps oauth2Provider for OAuth-flavored auth types)
 	mcpInProcessServerFactory  schemas.InProcessServerFactory        // Carried from MCPConfig so a lazily created manager still synthesizes openapi servers
 	mcpSharedDiscoveryStore    schemas.MCPDiscoveryStore             // From BifrostConfig, so a lazily created manager still keeps shared discoveries there
@@ -450,6 +452,10 @@ func Init(ctx context.Context, config schemas.BifrostConfig) (*Bifrost, error) {
 			bifrost.MCPManager = mcp.NewMCPManager(bifrostCtx, mcpConfig, bifrost.account, bifrost.mcpCredStore, bifrost.logger, codeMode)
 			bifrost.logger.Info("MCP integration initialized successfully")
 		})
+	}
+
+	if config.RelayConfig != nil {
+		bifrost.relayManager = bifrost.newRelayManager(config.RelayConfig)
 	}
 
 	// Create buffered channels for each provider and start workers
@@ -11286,6 +11292,108 @@ func (bifrost *Bifrost) ReleasePluginPipeline(pipeline *PluginPipeline) {
 		return
 	}
 	bifrost.releasePluginPipeline(pipeline)
+}
+
+// RELAYS
+
+// errRelaysNotConfigured is returned by the relay methods of a client built without
+// BifrostConfig.RelayConfig.
+var errRelaysNotConfigured = errors.New("relays are not configured in this bifrost instance")
+
+// newRelayManager builds the relay runtime over the account's relays, wired to the plugin pipeline
+// (so the Relays hooks see every call), the inherited global proxy and the job lookup, and loads
+// every relay the account serves. A relay that does not compile is logged and left out; the rest
+// are served.
+func (bifrost *Bifrost) newRelayManager(config *schemas.RelaysConfig) *relay.Manager {
+	manager := relay.NewManager(bifrost.account, bifrost.logger)
+	manager.SetPluginPipeline(
+		func() relay.PluginPipeline { return bifrost.getPluginPipeline() },
+		func(pipeline relay.PluginPipeline) {
+			if p, ok := pipeline.(*PluginPipeline); ok {
+				bifrost.releasePluginPipeline(p)
+			}
+		},
+	)
+	manager.SetGlobalProxy(config.GlobalProxy)
+	if config.JobLookup != nil {
+		manager.SetJobLookup(relay.JobLookup(config.JobLookup))
+	}
+	if err := manager.Reload(); err != nil {
+		bifrost.logger.Warn("failed to load relays: %v", err)
+	}
+	if names := manager.Names(); len(names) > 0 {
+		bifrost.logger.Info("relays initialized: %d endpoint(s)", len(names))
+	}
+	return manager
+}
+
+// ValidateRelay compiles cfg as ReloadRelay would build it, with the proxy it would dial through,
+// without serving it, so a caller can refuse a relay that would not serve before storing it. It also
+// refuses a route that repeats an earlier one. A failure wraps relay.ErrInvalidConfig.
+func (bifrost *Bifrost) ValidateRelay(cfg *schemas.RelayConfig) error {
+	if bifrost.relayManager == nil {
+		return errRelaysNotConfigured
+	}
+	return bifrost.relayManager.Validate(cfg)
+}
+
+// ReloadRelay rebuilds the relay named from the account once its configuration there changed: the
+// account's relay is served, and with none it is no longer served. A relay that does not compile
+// wraps relay.ErrInvalidConfig and the relay built before stays served.
+func (bifrost *Bifrost) ReloadRelay(name string) error {
+	if bifrost.relayManager == nil {
+		return errRelaysNotConfigured
+	}
+	return bifrost.relayManager.ReloadRelay(name)
+}
+
+// RemoveRelay stops serving the relay named once the account no longer serves it. The runtime
+// follows the account, so a relay of the same name the account serves again (created since) is
+// built instead, and an error is that relay's failure to compile, which its own ReloadRelay reports.
+func (bifrost *Bifrost) RemoveRelay(name string) error {
+	if bifrost.relayManager == nil {
+		return errRelaysNotConfigured
+	}
+	return bifrost.relayManager.ReloadRelay(name)
+}
+
+// ReloadRelays rebuilds every relay from the account, replacing the whole set; a relay without a
+// proxy of its own resolves the inherited global proxy again, so it runs after that proxy changes. A
+// relay that does not compile is left out and reported; the rest are served.
+func (bifrost *Bifrost) ReloadRelays() error {
+	if bifrost.relayManager == nil {
+		return errRelaysNotConfigured
+	}
+	return bifrost.relayManager.Reload()
+}
+
+// RelayNames lists the relays served, sorted; none without relays configured.
+func (bifrost *Bifrost) RelayNames() []string {
+	if bifrost.relayManager == nil {
+		return nil
+	}
+	return bifrost.relayManager.Names()
+}
+
+// ServeRelay relays one caller request to the relay in.Endpoint names: it matches the route, runs
+// the Relays pre-hooks (which may refuse the call), sends the request, prices the reply and runs the
+// post-hooks. A refusal before the hooks (unknown relay, no route, unmeasurable body) is returned
+// with its status and reaches no hook.
+func (bifrost *Bifrost) ServeRelay(ctx *schemas.BifrostContext, in relay.Request) (*relay.Result, *schemas.BifrostError) {
+	if bifrost.relayManager == nil {
+		return nil, &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Message: errRelaysNotConfigured.Error(), Error: errRelaysNotConfigured}}
+	}
+	return bifrost.relayManager.Serve(ctx, in)
+}
+
+// PollRelayJob sends a job poll with the credential of the relay named, for the job sweeper and for
+// confirming a caller's finished status check. It skips the hooks and the route check: the poll is
+// the operator's own configured request, not a caller's, and is not billed by itself.
+func (bifrost *Bifrost) PollRelayJob(ctx *schemas.BifrostContext, relayName string, poll relay.JobPollRequest) (*relay.JobPollResponse, *schemas.BifrostError) {
+	if bifrost.relayManager == nil {
+		return nil, &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Message: errRelaysNotConfigured.Error(), Error: errRelaysNotConfigured}}
+	}
+	return bifrost.relayManager.PollJob(ctx, relayName, poll)
 }
 
 // POOL & RESOURCE MANAGEMENT

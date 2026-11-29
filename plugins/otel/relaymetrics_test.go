@@ -2,6 +2,7 @@ package otel
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -30,6 +31,25 @@ func (refusingRelayPipeline) RunRelayPostHooks(_ *schemas.BifrostContext, resp *
 	return resp, bifrostErr
 }
 
+// oneRelayAccount serves one relay, as an account serves the relays configured in it.
+type oneRelayAccount struct {
+	schemas.Account
+	relay *schemas.RelayConfig
+}
+
+// GetConfiguredRelays returns the name of the one relay.
+func (a oneRelayAccount) GetConfiguredRelays() ([]string, error) {
+	return []string{a.relay.Name}, nil
+}
+
+// GetConfigForRelay returns the one relay, or an error for any other name.
+func (a oneRelayAccount) GetConfigForRelay(name string) (*schemas.RelayConfig, error) {
+	if name != a.relay.Name {
+		return nil, fmt.Errorf("relay %q not found", name)
+	}
+	return a.relay, nil
+}
+
 // refusedRelayTrace relays one call through a real manager whose pre-hook refuses it, and returns
 // the trace that reaches the observability plugins, so the test covers the manager's refusal path
 // rather than a hand-built span.
@@ -38,11 +58,11 @@ func refusedRelayTrace(t *testing.T) *schemas.Trace {
 	log := bifrost.NewDefaultLogger(schemas.LogLevelError)
 	tracer := tracing.NewTracer(tracing.NewTraceStore(time.Minute, log), nil, log)
 	t.Cleanup(tracer.Stop)
-	manager := relay.NewManager(nil, log)
-	if err := manager.Upsert(&schemas.RelayConfig{
+	manager := relay.NewManager(oneRelayAccount{relay: &schemas.RelayConfig{
 		Name: "tavily", BaseURL: "https://search.example.com", SkipRouteCheck: true,
 		Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer}, Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("sk-endpoint")},
-	}); err != nil {
+	}}, log)
+	if err := manager.Reload(); err != nil {
 		t.Fatal(err)
 	}
 	manager.SetPluginPipeline(func() relay.PluginPipeline { return refusingRelayPipeline{} }, func(relay.PluginPipeline) {})

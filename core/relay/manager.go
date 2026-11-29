@@ -23,34 +23,20 @@ type PluginPipeline interface {
 	RunRelayPostHooks(ctx *schemas.BifrostContext, resp *schemas.BifrostRelayResponse, bifrostErr *schemas.BifrostError, runFrom int) (*schemas.BifrostRelayResponse, *schemas.BifrostError)
 }
 
-// Store is the persistence the manager reads relays from and writes them to, satisfied by the
-// config store. It is declared here so this package never imports the framework, as agent.Store is.
-type Store interface {
-	ListRelays(ctx context.Context) ([]*schemas.RelayConfig, error)
-	GetRelay(ctx context.Context, name string) (*schemas.RelayConfig, error)
-	CreateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error
-	UpdateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error
-	DeleteRelay(ctx context.Context, name string) error
-}
+// ErrInvalidConfig wraps a config that does not validate or compile, so a handler can answer 400
+// without parsing the message.
+var ErrInvalidConfig = errors.New("invalid relay")
 
-var (
-	// ErrStoreDisabled is returned by every store-backed method of a manager built without a store.
-	ErrStoreDisabled = errors.New("config store is disabled: relays cannot be managed")
-	// ErrInvalidConfig wraps a config that does not validate or compile, so a handler can answer
-	// 400 without parsing the message.
-	ErrInvalidConfig = errors.New("invalid relay")
-)
-
-// Manager holds the configured endpoints and relays calls to them. Reads take one atomic load;
-// writes build a new map and swap it in, so a request never sees a half-updated endpoint.
-// Mutations that touch the store (Create, Update, Delete, Reload, ReloadRelay) are serialized by
-// mutations, so the live endpoint, the stored row and a rollback after a failed save always come
-// from the same call, the way agent.Manager serializes registration changes.
+// Manager holds the endpoints compiled from the relays its account serves and relays calls to
+// them. Reads take one atomic load; writes build a new map and swap it in, so a request never sees
+// a half-updated endpoint. writeMu serializes every change, each account read with the change it
+// feeds, so a rebuild never installs a relay older than one a rebuild alongside it installed.
 type Manager struct {
 	endpoints atomic.Pointer[map[string]*endpoint]
 	writeMu   sync.Mutex
-	mutations sync.Mutex
-	store     Store
+	// account serves every relay's configuration. An endpoint keeps the value it returns, never a
+	// copy, so the manager never edits it.
+	account schemas.Account
 
 	pipelineMu      sync.RWMutex
 	acquirePipeline func() PluginPipeline
@@ -64,10 +50,10 @@ type Manager struct {
 	knownJob atomic.Pointer[JobLookup]
 }
 
-// NewManager returns an empty manager. store may be nil, in which case endpoints can only be made
-// live through Upsert and Replace and every store-backed method returns ErrStoreDisabled.
-func NewManager(store Store, logger schemas.Logger) *Manager {
-	m := &Manager{store: store, logger: logger}
+// NewManager returns an empty manager that builds its endpoints from the relays account serves
+// (Reload, ReloadRelay). A nil account serves none, so the manager serves none.
+func NewManager(account schemas.Account, logger schemas.Logger) *Manager {
+	m := &Manager{account: account, logger: logger}
 	empty := map[string]*endpoint{}
 	m.endpoints.Store(&empty)
 	return m
@@ -82,7 +68,7 @@ func (m *Manager) SetPluginPipeline(acquire func() PluginPipeline, release func(
 }
 
 // SetGlobalProxy sets the source of the proxy inherited by endpoints with no proxy of their own (see
-// effectiveProxy). It takes effect on the next Upsert of each endpoint. An error from it refuses
+// effectiveProxy). It takes effect on the next build of each endpoint. An error from it refuses
 // those endpoints rather than letting them go direct around a proxy that is on but cannot be read.
 func (m *Manager) SetGlobalProxy(fn func() (*schemas.ProxyConfig, error)) {
 	m.writeMu.Lock()
@@ -110,20 +96,45 @@ func hasOwnProxy(proxy *schemas.ProxyConfig) bool {
 	return proxy != nil && proxy.Type != "" && proxy.Type != schemas.NoProxy
 }
 
-// Upsert validates and compiles cfg and makes it live, replacing an endpoint of the same name.
-func (m *Manager) Upsert(cfg *schemas.RelayConfig) error {
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
+// compile validates cfg and builds its endpoint with the proxy it dials through. A config that does
+// not validate or compile, or a global proxy that cannot be read, wraps ErrInvalidConfig. Callers
+// hold writeMu.
+func (m *Manager) compile(cfg *schemas.RelayConfig) (*endpoint, error) {
 	if cfg == nil {
-		return fmt.Errorf("relay config is required")
+		return nil, fmt.Errorf("%w: config is required", ErrInvalidConfig)
 	}
 	proxy, err := m.effectiveProxy(cfg.ProxyConfig)
 	if err != nil {
-		return fmt.Errorf("%w: global proxy: %w", ErrInvalidConfig, err)
+		return nil, fmt.Errorf("%w: global proxy: %w", ErrInvalidConfig, err)
 	}
 	e, err := newEndpoint(cfg, proxy)
 	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	return e, nil
+}
+
+// Validate compiles cfg as a rebuild would, with the proxy it would dial through, without making it
+// live, so a caller can refuse a relay that would not serve before storing it. It also refuses a
+// route that repeats an earlier one, which a rebuild tolerates in a stored relay but a write never
+// stores. A failure wraps ErrInvalidConfig.
+func (m *Manager) Validate(cfg *schemas.RelayConfig) error {
+	if err := cfg.RepeatedRoute(); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	_, err := m.compile(cfg)
+	return err
+}
+
+// install compiles cfg and swaps its endpoint in under its name. The endpoint keeps cfg itself, so
+// cfg must not be changed afterwards. A failure wraps ErrInvalidConfig and leaves the live endpoint
+// as it was. Callers hold writeMu.
+func (m *Manager) install(cfg *schemas.RelayConfig) error {
+	e, err := m.compile(cfg)
+	if err != nil {
+		return err
 	}
 	old := *m.endpoints.Load()
 	next := make(map[string]*endpoint, len(old)+1)
@@ -135,11 +146,9 @@ func (m *Manager) Upsert(cfg *schemas.RelayConfig) error {
 	return nil
 }
 
-// RemoveRuntime takes an endpoint out of service without touching the store, after its row was
-// deleted here or on another node. Calls already in flight finish on the old instance.
-func (m *Manager) RemoveRuntime(name string) {
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
+// remove swaps in the endpoints without the one named; calls already in flight finish on the old
+// instance. Callers hold writeMu.
+func (m *Manager) remove(name string) {
 	old := *m.endpoints.Load()
 	if _, ok := old[name]; !ok {
 		return
@@ -153,220 +162,78 @@ func (m *Manager) RemoveRuntime(name string) {
 	m.endpoints.Store(&next)
 }
 
-// Replace swaps the whole set, for a resync from the config store. Endpoints that fail to compile
-// are skipped and reported; the rest go live.
-func (m *Manager) Replace(cfgs []*schemas.RelayConfig) error {
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
+// replace swaps the whole set for cfgs, skipping and reporting the ones that fail to compile.
+// Callers hold writeMu.
+func (m *Manager) replace(cfgs []*schemas.RelayConfig) error {
 	next := make(map[string]*endpoint, len(cfgs))
-	var errs []string
+	var skipped []string
 	for _, cfg := range cfgs {
 		if cfg == nil {
 			continue
 		}
-		proxy, err := m.effectiveProxy(cfg.ProxyConfig)
+		e, err := m.compile(cfg)
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: global proxy: %v", cfg.Name, err))
-			continue
-		}
-		e, err := newEndpoint(cfg, proxy)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", cfg.Name, err))
+			skipped = append(skipped, fmt.Sprintf("%s: %v", cfg.Name, err))
 			continue
 		}
 		next[cfg.Name] = e
 	}
 	m.endpoints.Store(&next)
-	if len(errs) > 0 {
-		return fmt.Errorf("relays skipped: %s", strings.Join(errs, "; "))
+	if len(skipped) > 0 {
+		return fmt.Errorf("relays skipped: %s", strings.Join(skipped, "; "))
 	}
 	return nil
 }
 
-// List returns every stored relay.
-func (m *Manager) List(ctx context.Context) ([]*schemas.RelayConfig, error) {
-	if m.store == nil {
-		return nil, ErrStoreDisabled
-	}
-	return m.store.ListRelays(ctx)
-}
-
-// Get returns one stored relay; the store's not-found error passes through.
-func (m *Manager) Get(ctx context.Context, name string) (*schemas.RelayConfig, error) {
-	if m.store == nil {
-		return nil, ErrStoreDisabled
-	}
-	return m.store.GetRelay(ctx, name)
-}
-
-// Create validates cfg, stores it (so the vault and encryption hooks see the credential) and makes
-// the stored row live. A row that cannot be read back or compiled is removed again, so a retry
-// never meets a conflict for a relay that never served. It returns the stored, resolved config.
-func (m *Manager) Create(ctx context.Context, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error) {
-	if m.store == nil {
-		return nil, ErrStoreDisabled
-	}
-	if cfg == nil {
-		return nil, fmt.Errorf("%w: config is required", ErrInvalidConfig)
-	}
-	cfg.Name = strings.TrimSpace(cfg.Name)
-	if err := cfg.ValidateEndpoint(); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
-	}
-	if err := cfg.RepeatedRoute(); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
-	}
-	schemas.FillRelayRouteIDs(cfg.Routes)
-	m.mutations.Lock()
-	defer m.mutations.Unlock()
-	if err := m.store.CreateRelay(ctx, cfg, ""); err != nil {
-		return nil, err
-	}
-	stored, err := m.store.GetRelay(ctx, cfg.Name)
-	if err != nil {
-		m.rollbackCreate(cfg.Name)
-		return nil, err
-	}
-	if err := m.Upsert(stored); err != nil {
-		// The row is valid by construction; a compile failure here (a bad CA, a proxy that does not
-		// parse) is reported, and the stored row is rolled back so the two never disagree.
-		m.rollbackCreate(cfg.Name)
-		return nil, err
-	}
-	return stored, nil
-}
-
-// rollbackCreate removes a just-created row that could not go live. It runs under its own bounded
-// context, since the caller's may be what timed out, and logs a failure rather than hide it: the
-// row would then stay stored but unserved until it is deleted.
-func (m *Manager) rollbackCreate(name string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := m.store.DeleteRelay(ctx, name); err != nil && m.logger != nil {
-		m.logger.Error("relay %s: create failed and removing the stored row also failed: %v", name, err)
-	}
-}
-
-// Update replaces the relay named with cfg. A secret sent back in its redacted form keeps the
-// stored value, so a client can save an edit without ever holding the credential. The new config
-// goes live before the row is written, so a config that does not compile is refused without a
-// write; a write that fails restores the previous config.
-func (m *Manager) Update(ctx context.Context, name string, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error) {
-	if m.store == nil {
-		return nil, ErrStoreDisabled
-	}
-	if cfg == nil {
-		return nil, fmt.Errorf("%w: config is required", ErrInvalidConfig)
-	}
-	if cfg.Name != "" && cfg.Name != name {
-		return nil, fmt.Errorf("%w: a relay's name cannot be changed", ErrInvalidConfig)
-	}
-	m.mutations.Lock()
-	defer m.mutations.Unlock()
-	previous, err := m.store.GetRelay(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	cfg.Name = name
-	cfg.MergeRedacted(previous)
-	// IDs are settled before the config goes live, so the live routes and the stored rows agree. A
-	// route sent without an ID takes the stored route's with the same method, path and headers, as on
-	// a config.json reload, so a client that predates route IDs does not drop every grant.
-	if err := schemas.ValidateRelayRouteIDs(cfg.Routes); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
-	}
-	if err := schemas.CheckRelayRouteIDsExist(previous.Routes, cfg.Routes); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
-	}
-	schemas.MatchRelayRouteIDs(previous.Routes, cfg.Routes)
-	sortRoutesAsStored(previous.Routes, cfg.Routes)
-	if err := cfg.ValidateEndpoint(); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
-	}
-	if err := cfg.RepeatedRoute(); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
-	}
-	if err := m.Upsert(cfg); err != nil {
-		return nil, err
-	}
-	if err := m.store.UpdateRelay(ctx, cfg, ""); err != nil {
-		if rbErr := m.Upsert(previous); rbErr != nil && m.logger != nil {
-			m.logger.Error("relay %s: save failed and restoring the previous live config also failed: %v", name, rbErr)
+// Reload rebuilds every endpoint from the relays the account serves, replacing the whole set. It
+// runs when the manager is built and after the global proxy changes, since an endpoint without its
+// own proxy resolved the inherited one when it was built. A relay that does not compile is skipped
+// and reported, and one the account lists but no longer serves is left out; the rest go live.
+func (m *Manager) Reload() error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	var names []string
+	if m.account != nil {
+		var err error
+		if names, err = m.account.GetConfiguredRelays(); err != nil {
+			return err
 		}
-		return nil, err
 	}
-	return cfg, nil
-}
-
-// sortRoutesAsStored puts routes in the order the store keeps them: routes that already existed in
-// their previous order, then new ones in the order sent. Equal-rank routes break ties on this
-// order, so the live relay matches what peers load from the database.
-func sortRoutesAsStored(prev, routes []schemas.RelayRouteConfig) {
-	pos := make(map[string]int, len(prev))
-	for i, route := range prev {
-		pos[route.ID] = i
-	}
-	rank := func(route schemas.RelayRouteConfig) int {
-		if i, ok := pos[route.ID]; ok {
-			return i
+	cfgs := make([]*schemas.RelayConfig, 0, len(names))
+	for _, name := range names {
+		if cfg := m.served(name); cfg != nil {
+			cfgs = append(cfgs, cfg)
 		}
-		return len(prev)
 	}
-	sort.SliceStable(routes, func(i, j int) bool { return rank(routes[i]) < rank(routes[j]) })
+	return m.replace(cfgs)
 }
 
-// Delete removes the stored row and takes the relay out of service; the store's not-found error
-// passes through when there is no such relay.
-func (m *Manager) Delete(ctx context.Context, name string) error {
-	if m.store == nil {
-		return ErrStoreDisabled
+// ReloadRelay rebuilds the endpoint of the relay named from the account, once the relay's
+// configuration there changed: the account's relay goes live, and with none the endpoint is
+// removed. A relay that does not compile wraps ErrInvalidConfig and leaves the live endpoint as it
+// was.
+func (m *Manager) ReloadRelay(name string) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	cfg := m.served(name)
+	if cfg == nil {
+		m.remove(name)
+		return nil
 	}
-	m.mutations.Lock()
-	defer m.mutations.Unlock()
-	if _, err := m.store.GetRelay(ctx, name); err != nil {
-		return err
-	}
-	if err := m.store.DeleteRelay(ctx, name); err != nil {
-		return err
-	}
-	m.RemoveRuntime(name)
-	return nil
+	return m.install(cfg)
 }
 
-// Reload recompiles every relay from the store, under the same lock as the other mutations so a
-// rebuild never installs a snapshot older than a save that ran alongside it. It runs at startup
-// and after the global proxy changes, since a relay without its own proxy resolved the inherited
-// one when built.
-func (m *Manager) Reload(ctx context.Context) error {
-	if m.store == nil {
-		return ErrStoreDisabled
+// served returns the relay named as the account serves it, nil when it serves none. Callers hold
+// writeMu.
+func (m *Manager) served(name string) *schemas.RelayConfig {
+	if m.account == nil {
+		return nil
 	}
-	m.mutations.Lock()
-	defer m.mutations.Unlock()
-	cfgs, err := m.store.ListRelays(ctx)
+	cfg, err := m.account.GetConfigForRelay(name)
 	if err != nil {
-		return err
+		return nil
 	}
-	return m.Replace(cfgs)
-}
-
-// ReloadRelay brings one live relay in line with its stored row, which is what another node
-// does when told the relay was created or updated here. A relay deleted elsewhere is removed
-// with RemoveRuntime.
-func (m *Manager) ReloadRelay(ctx context.Context, name string) (*schemas.RelayConfig, error) {
-	if m.store == nil {
-		return nil, ErrStoreDisabled
-	}
-	m.mutations.Lock()
-	defer m.mutations.Unlock()
-	stored, err := m.store.GetRelay(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	if err := m.Upsert(stored); err != nil {
-		return nil, err
-	}
-	return stored, nil
+	return cfg
 }
 
 // Names lists the live endpoints, sorted.
@@ -388,11 +255,6 @@ type JobLookup func(ctx context.Context, relayName, routeKey, jobID string) (boo
 
 // errJobLookupFailed is a status check whose job could not be confirmed because the lookup failed.
 var errJobLookupFailed = errors.New("could not confirm the job this status check names; try again")
-
-// HasJobLookup reports whether status checks can be confirmed, and so relayed free.
-func (m *Manager) HasJobLookup() bool {
-	return m.knownJob.Load() != nil
-}
 
 // SetJobLookup sets how the gateway confirms a status check names a job it started, so only such a
 // call is relayed free and can settle it.
