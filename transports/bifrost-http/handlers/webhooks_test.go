@@ -73,7 +73,9 @@ func newWebhookTestHandler(t *testing.T) (*WebhookHandler, *lib.Config) {
 	require.NoError(t, live.LoadAll(ctx, store.DB()))
 	dispatcher := webhooks.NewDispatcher(ctx, "", 30*24*time.Hour, store, logsStore, config, testLogger{})
 	t.Cleanup(dispatcher.Stop)
-	return NewWebhookHandler(configWebhookManager{config}, config, dispatcher), config
+	h, err := NewWebhookHandler(configWebhookManager{config}, config, dispatcher)
+	require.NoError(t, err)
+	return h, config
 }
 
 func newWebhookRequestCtx(body string, pathParams map[string]string) *fasthttp.RequestCtx {
@@ -588,7 +590,8 @@ func (failingReloadWebhookManager) ReloadWebhookEndpoint(context.Context, string
 func TestWebhookHandlerAuditsCommittedChangesWhenReloadFails(t *testing.T) {
 	handler, config := newWebhookTestHandler(t)
 	id, _ := createTestWebhookEndpoint(t, handler, "reload-fail")
-	failing := NewWebhookHandler(failingReloadWebhookManager{configWebhookManager{config}}, config, nil)
+	failing, err := NewWebhookHandler(failingReloadWebhookManager{configWebhookManager{config}}, config, nil)
+	require.NoError(t, err)
 	requireSecretNotLoaded := func(ctx *fasthttp.RequestCtx) {
 		t.Helper()
 		var body struct {

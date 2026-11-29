@@ -132,13 +132,22 @@ func (h *MCPServerHandler) GatewayAudience(ctx *fasthttp.RequestCtx) string {
 	return oauth2GatewayAudience(ctx, h.config)
 }
 
-// NewMCPServerHandler creates a new MCP server handler instance
+// NewMCPServerHandler creates a new MCP server handler instance. config, with its client config and
+// live store, and toolExecutor are required. admitter may be nil, in which case nothing governs the
+// gateway and a request reaches every enabled client; identityResolver may be nil, in which case
+// the user-mode checks on a token are skipped.
 func NewMCPServerHandler(ctx context.Context, config *lib.Config, toolExecutor MCPToolExecutor, admitter MCPGatewayAdmitter, identityResolver OAuth2IdentityResolver) (*MCPServerHandler, error) {
 	if config == nil {
-		return nil, fmt.Errorf("config is required")
+		return nil, MissingDependency("mcp server", "config")
 	}
 	if toolExecutor == nil {
-		return nil, fmt.Errorf("tool manager is required")
+		return nil, MissingDependency("mcp server", "toolExecutor")
+	}
+	if config.ClientConfig == nil {
+		return nil, MissingDependency("mcp server", "config.ClientConfig")
+	}
+	if config.LiveStore == nil {
+		return nil, MissingDependency("mcp server", "config.LiveStore")
 	}
 
 	handler := &MCPServerHandler{
@@ -712,9 +721,6 @@ func (h *MCPServerHandler) narrowListedTools(ctx context.Context, _ any, _ *mcp.
 // indexServerTypesOnSlug records the clients whose own /mcp/<slug> overrides code mode, and whether the
 // code-mode tools were installed only for such a slug.
 func (h *MCPServerHandler) indexServerTypesOnSlug(ctx context.Context, index *gatewayToolIndex, installed []schemas.ChatTool) *gatewayToolIndex {
-	if h.config == nil {
-		return index
-	}
 	modes := h.serverTypesOnSlug()
 	if len(modes) == 0 {
 		return index
@@ -737,9 +743,6 @@ type mcpClientCodeModes struct {
 // serverTypesOnSlug returns every enabled MCP client with a server_type_on_slug override, keyed by
 // client name; nil when none has one.
 func (h *MCPServerHandler) serverTypesOnSlug() map[string]mcpClientCodeModes {
-	if h.config == nil {
-		return nil
-	}
 	var result map[string]mcpClientCodeModes
 	h.config.LiveStore.Collections.MCPClients.Range(func(client *registry.MCPClient) bool {
 		if client.Config.Disabled {
@@ -761,7 +764,7 @@ func (h *MCPServerHandler) serverTypesOnSlug() map[string]mcpClientCodeModes {
 // enabledMCPClientBySlug returns the MCP client served at /mcp/<slug>. A disabled client is not
 // found, so its endpoint is not served (admit 403).
 func (h *MCPServerHandler) enabledMCPClientBySlug(slug string) (*registry.MCPClient, bool) {
-	if h.config == nil || slug == "" {
+	if slug == "" {
 		return nil, false
 	}
 	client, ok := h.config.LiveStore.Collections.MCPClients.GetBy(registry.MCPClientBySlug, slug)

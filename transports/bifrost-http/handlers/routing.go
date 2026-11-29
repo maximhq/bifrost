@@ -114,7 +114,7 @@ type RoutingHandler struct {
 // disabled; the routes then answer 503 from RequireConfigStoreMiddleware.
 func NewRoutingHandler(manager RoutingManager, configStore configstore.ConfigStore) (*RoutingHandler, error) {
 	if manager == nil {
-		return nil, fmt.Errorf("routing manager is required")
+		return nil, MissingDependency("routing", "manager")
 	}
 	return &RoutingHandler{
 		manager:     manager,

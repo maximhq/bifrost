@@ -30,23 +30,23 @@ type PromptManager interface {
 // PromptsHandler handles prompt repository endpoints
 type PromptsHandler struct {
 	store   configstore.ConfigStore
-	manager PromptManager // optional; nil when the prompts plugin is not loaded
+	manager PromptManager // refreshes the in-memory prompts after a write
 }
 
 // NewPromptsHandler creates a new PromptsHandler. store is nil when the config store is
-// disabled; the routes then answer 503 from RequireConfigStoreMiddleware.
-// manager may be nil; when set, the in-memory prompt cache is refreshed after mutations.
-func NewPromptsHandler(store configstore.ConfigStore, manager PromptManager) *PromptsHandler {
-	return &PromptsHandler{store: store, manager: manager}
+// disabled; the routes then answer 503 from RequireConfigStoreMiddleware. manager is required: it
+// refreshes the in-memory prompt cache after mutations.
+func NewPromptsHandler(store configstore.ConfigStore, manager PromptManager) (*PromptsHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("prompts", "manager")
+	}
+	return &PromptsHandler{store: store, manager: manager}, nil
 }
 
 // refreshPrompts brings the prompts a write changed into memory, or drops them when removed is set.
 // A failure is logged and answered 500, naming what was written, and false is returned so the
 // caller stops there: the write stands, but memory still holds the previous prompts.
 func (h *PromptsHandler) refreshPrompts(ctx *fasthttp.RequestCtx, subject, action string, promptIDs []string, removed bool) bool {
-	if h.manager == nil {
-		return true
-	}
 	if err := h.manager.RefreshPrompts(ctx, promptIDs, removed); err != nil {
 		logger.Error("failed to reload %s after it was %s: %v", strings.ToLower(subject), action, err)
 		SendReloadFailure(ctx, subject+" "+action)
@@ -323,16 +323,14 @@ func (h *PromptsHandler) deleteFolder(ctx *fasthttp.RequestCtx) {
 	existing, _ := h.store.GetFolderByID(ctx, id)
 	// The delete takes the folder's prompts with it, so they are listed first to be dropped after.
 	var promptIDs []string
-	if h.manager != nil {
-		prompts, err := h.store.GetPrompts(ctx, &id)
-		if err != nil {
-			logger.Error("failed to list the prompts of folder %s: %v", id, err)
-			SendError(ctx, fasthttp.StatusInternalServerError, "failed to list the folder's prompts")
-			return
-		}
-		for i := range prompts {
-			promptIDs = append(promptIDs, prompts[i].ID)
-		}
+	prompts, err := h.store.GetPrompts(ctx, &id)
+	if err != nil {
+		logger.Error("failed to list the prompts of folder %s: %v", id, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "failed to list the folder's prompts")
+		return
+	}
+	for i := range prompts {
+		promptIDs = append(promptIDs, prompts[i].ID)
 	}
 	if err := h.store.DeleteFolder(ctx, id); err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {

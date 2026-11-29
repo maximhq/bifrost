@@ -329,7 +329,7 @@ type GovernanceRouteOverrides struct {
 // builds without further wiring.
 func NewGovernanceHandler(manager GovernanceManager, configStore configstore.ConfigStore, logManager logging.LogManager, externalQuotaBudgetResolver ExternalQuotaBudgetResolver, virtualKeyAssigneeResolver VirtualKeyAssigneeResolver, virtualKeyBusinessUnitResolver VirtualKeyBusinessUnitResolver) (*GovernanceHandler, error) {
 	if manager == nil {
-		return nil, fmt.Errorf("governance manager is required")
+		return nil, MissingDependency("governance", "manager")
 	}
 	if configStore != nil {
 		RegisterScopeNameResolver(configstoreTables.ModelConfigScopeVirtualKey, func(ctx context.Context, scopeID string) (string, bool) {
@@ -4722,13 +4722,9 @@ func (h *GovernanceHandler) rejectModelConfigSpellingCollision(ctx *fasthttp.Req
 		}
 		return strings.EqualFold(strings.TrimSpace(*a), strings.TrimSpace(*b))
 	}
-	// Compare on the key the governance store indexes by: catalog-aware when the manager is
-	// available (a provider-less dated alias collapses onto its base model), the
-	// catalog-independent canonical spelling otherwise.
-	indexKey := governance.CanonicalModelConfigName
-	if h.manager != nil {
-		indexKey = h.manager.ModelConfigIndexKey
-	}
+	// Compare on the key the governance store indexes by, which is catalog-aware: a
+	// provider-less dated alias collapses onto its base model.
+	indexKey := h.manager.ModelConfigIndexKey
 	want := indexKey(modelName, provider)
 	for i := range all {
 		existing := &all[i]

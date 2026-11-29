@@ -66,9 +66,10 @@ type BumpAllSkillsVersionRequest struct {
 
 // NewSkillsHandler creates a new SkillsHandler. store is nil when the config store is disabled;
 // the routes then answer 503 from RequireConfigStoreMiddleware.
-// objectStore may be nil; when nil, file uploads fall back to DB blobs.
-func NewSkillsHandler(store configstore.ConfigStore, objectStore objectstore.ObjectStore) *SkillsHandler {
-	return &SkillsHandler{store: store, objectStore: objectStore}
+// objectStore may be nil; when nil, file uploads fall back to DB blobs. Nothing is required, so the
+// error is always nil.
+func NewSkillsHandler(store configstore.ConfigStore, objectStore objectstore.ObjectStore) (*SkillsHandler, error) {
+	return &SkillsHandler{store: store, objectStore: objectStore}, nil
 }
 
 // RegisterRoutes registers the routes for the SkillsHandler.

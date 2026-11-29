@@ -571,14 +571,24 @@ func SendReloadFailure(ctx *fasthttp.RequestCtx, saved string) {
 	SendError(ctx, fasthttp.StatusInternalServerError, saved+" in database but failed to reload in-memory state")
 }
 
-// reloadGrantingVirtualKeys refreshes, in one batched reload, the virtual keys holding a grant that a
-// change to what they grant (an MCP client, an agent, a relay, a Virtual MCP) just touched. Each id
-// is reloaded once and empty ids are skipped. The change itself is already saved, so the reload's
-// error is returned for the caller to answer: the keys keep their previous records until it succeeds.
+// ErrMissingDependency is wrapped by every error a handler constructor returns for a required
+// dependency passed as nil, so a caller can tell a wiring fault from any other construction failure
+// with errors.Is.
+var ErrMissingDependency = errors.New("missing required dependency")
+
+// MissingDependency is the error a handler constructor returns for a required dependency passed as
+// nil. It wraps ErrMissingDependency and names the handler and the parameter, so the boot log says
+// which wiring is missing.
+func MissingDependency(handler, param string) error {
+	return fmt.Errorf("%s handler: %w: %s", handler, ErrMissingDependency, param)
+}
+
+// reloadGrantingVirtualKeys refreshes, in one batched reload through governanceManager, which is
+// never nil, the virtual keys holding a grant that a change to what they grant (an MCP client, an
+// agent, a relay, a Virtual MCP) just touched. Each id is reloaded once and empty ids are skipped.
+// The change itself is already saved, so the reload's error is returned for the caller to answer:
+// the keys keep their previous records until it succeeds.
 func reloadGrantingVirtualKeys(ctx context.Context, governanceManager GovernanceManager, idSets ...[]string) error {
-	if governanceManager == nil {
-		return nil
-	}
 	seen := make(map[string]struct{})
 	var ids []string
 	for _, set := range idSets {

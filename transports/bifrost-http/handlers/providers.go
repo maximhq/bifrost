@@ -119,14 +119,27 @@ func (h *ProviderHandler) lockProvider(provider schemas.ModelProvider) func() {
 	return mu.Unlock
 }
 
-// NewProviderHandler creates a new provider handler instance
-func NewProviderHandler(manager ProviderManager, config *lib.Config, client *bifrost.Bifrost) *ProviderHandler {
+// NewProviderHandler creates a new provider handler instance. manager, config (with its live store)
+// and client are required.
+func NewProviderHandler(manager ProviderManager, config *lib.Config, client *bifrost.Bifrost) (*ProviderHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("provider", "manager")
+	}
+	if config == nil {
+		return nil, MissingDependency("provider", "config")
+	}
+	if config.LiveStore == nil {
+		return nil, MissingDependency("provider", "config.LiveStore")
+	}
+	if client == nil {
+		return nil, MissingDependency("provider", "client")
+	}
 	return &ProviderHandler{
 		configStore: config.ConfigStore,
 		config:      config,
 		client:      client,
 		manager:     manager,
-	}
+	}, nil
 }
 
 type ProviderStatus = string
@@ -1675,7 +1688,7 @@ func (h *ProviderHandler) getModelParameters(ctx *fasthttp.RequestCtx) {
 	// exact-match miss.
 	var params *tables.TableModelParameters
 	var err error
-	if h.config != nil && h.config.ModelCatalog != nil {
+	if h.config.ModelCatalog != nil {
 		params, err = h.config.ModelCatalog.ResolveModelParameters(ctx, modelParam)
 	} else {
 		params, err = h.configStore.GetModelParametersByModel(ctx, modelParam)
@@ -1874,9 +1887,6 @@ func (h *ProviderHandler) listBaseModels(ctx *fasthttp.RequestCtx) {
 // that window can start workers that removing the configuration alone would leave running. Call it
 // after the configuration is removed, so getProviderQueue cannot prepare the provider again.
 func (h *ProviderHandler) stopRuntimeProvider(provider schemas.ModelProvider) {
-	if h.client == nil {
-		return
-	}
 	if err := h.client.RemoveProvider(provider); err != nil && !strings.Contains(err.Error(), "not found") {
 		logger.Error("Failed to stop runtime provider %s during rollback: %v", provider, err)
 	}

@@ -86,6 +86,11 @@ func (m *mockUpdateConfigStore) UpdateMCPClientConfig(_ context.Context, _ strin
 	return nil
 }
 
+// GetVirtualKeyMCPConfigsByMCPClientID reports that no virtual key holds a grant of the client.
+func (m *mockUpdateConfigStore) GetVirtualKeyMCPConfigsByMCPClientID(context.Context, uint) ([]configstoreTables.TableVirtualKeyMCPConfig, error) {
+	return nil, nil
+}
+
 // TestUpdateMCPClient_DisabledToEnabled_WithInvalidReplacementHeaders_PreflightRejects: enabling a
 // disabled client with replacement headers the upstream rejects answers 422 and writes nothing,
 // so the live-store record stays disabled.
@@ -109,7 +114,7 @@ func TestUpdateMCPClient_DisabledToEnabled_WithInvalidReplacementHeaders_Preflig
 	cfgStore := &mockUpdateConfigStore{}
 	store.ConfigStore = cfgStore
 	mgr := &fakeMCPManagerVerifyOnly{}
-	h := &MCPHandler{store: store, manager: mgr}
+	h := &MCPHandler{store: store, manager: mgr, governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	// Build request body: enable the client and set replacement headers.
 	disabled := false

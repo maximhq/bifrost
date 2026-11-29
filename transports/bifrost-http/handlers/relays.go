@@ -29,7 +29,7 @@ type RelaysHandler struct {
 	manager RelayManager
 	config  *lib.Config
 	// governanceManager reloads every virtual key a relay delete took a grant from, as the Agent
-	// Gateway handler does for agent grants. Optional.
+	// Gateway handler does for agent grants.
 	governanceManager GovernanceManager
 	// redactedKeysResolver resolves the virtual keys the filter data names, so a deleted key is
 	// dropped or labelled as the LLM logs filter data does; nil leaves the stored names as they are.
@@ -56,36 +56,25 @@ type RelayManager interface {
 	DeleteRelay(ctx context.Context, name string) ([]string, error)
 }
 
-// localRelayManager is the RelayManager a handler uses when none is wired: it hands each write
-// straight to the relay runtime.
-type localRelayManager struct {
-	runtime *relay.Manager
-}
-
-// CreateRelay creates the relay through the runtime.
-func (m localRelayManager) CreateRelay(ctx context.Context, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error) {
-	return m.runtime.Create(ctx, cfg)
-}
-
-// UpdateRelay updates the relay through the runtime.
-func (m localRelayManager) UpdateRelay(ctx context.Context, name string, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error) {
-	return m.runtime.Update(ctx, name, cfg)
-}
-
-// DeleteRelay deletes the relay through the runtime.
-func (m localRelayManager) DeleteRelay(ctx context.Context, name string) ([]string, error) {
-	return m.runtime.Delete(ctx, name)
-}
-
-// NewRelaysHandler builds the handler. A nil manager applies writes to the runtime directly.
-func NewRelaysHandler(runtime *relay.Manager, manager RelayManager, config *lib.Config, governanceManager GovernanceManager) *RelaysHandler {
+// NewRelaysHandler builds the handler. runtime, manager, config (with its client config) and
+// governanceManager are required.
+func NewRelaysHandler(runtime *relay.Manager, manager RelayManager, config *lib.Config, governanceManager GovernanceManager) (*RelaysHandler, error) {
 	if runtime == nil {
-		return nil
+		return nil, MissingDependency("relays", "runtime")
+	}
+	if config == nil {
+		return nil, MissingDependency("relays", "config")
+	}
+	if config.ClientConfig == nil {
+		return nil, MissingDependency("relays", "config.ClientConfig")
+	}
+	if governanceManager == nil {
+		return nil, MissingDependency("relays", "governanceManager")
 	}
 	if manager == nil {
-		manager = localRelayManager{runtime: runtime}
+		return nil, MissingDependency("relays", "manager")
 	}
-	return &RelaysHandler{runtime: runtime, manager: manager, config: config, governanceManager: governanceManager}
+	return &RelaysHandler{runtime: runtime, manager: manager, config: config, governanceManager: governanceManager}, nil
 }
 
 // ReloadRelay brings the live relay named in line with its stored row. It is what another node
@@ -491,7 +480,7 @@ func (h *RelaysHandler) fetchOpenAPISpec(ctx *fasthttp.RequestCtx) {
 // --- Relay Logs ---
 
 func (h *RelaysHandler) logsStore(ctx *fasthttp.RequestCtx) logstore.LogStore {
-	if h.config == nil || h.config.LogsStore == nil {
+	if h.config.LogsStore == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "logs store is not available")
 		return nil
 	}
@@ -828,7 +817,7 @@ func (h *RelaysHandler) resolveRelayVirtualKeyOptions(ctx *fasthttp.RequestCtx, 
 	for _, key := range h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, ids) {
 		existing[key.ID] = struct{}{}
 	}
-	hideDeleted := h.config != nil && h.config.ClientConfig != nil && h.config.ClientConfig.HideDeletedVirtualKeysInFilters
+	hideDeleted := h.config.ClientConfig.HideDeletedVirtualKeysInFilters
 	resolved := make([]logstore.RelayFilterOption, 0, len(options))
 	for _, option := range options {
 		if _, ok := existing[option.ID]; ok {

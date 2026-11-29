@@ -44,13 +44,20 @@ type CompletionHandler struct {
 	config         *lib.Config
 }
 
-// NewInferenceHandler creates a new completion handler instance
-func NewInferenceHandler(accessResolver AccessResolver, client *bifrost.Bifrost, config *lib.Config) *CompletionHandler {
+// NewInferenceHandler creates a new completion handler instance. client and config are required;
+// accessResolver may be nil, which leaves a model listing's provider fan-out unnarrowed.
+func NewInferenceHandler(accessResolver AccessResolver, client *bifrost.Bifrost, config *lib.Config) (*CompletionHandler, error) {
+	if client == nil {
+		return nil, MissingDependency("inference", "client")
+	}
+	if config == nil {
+		return nil, MissingDependency("inference", "config")
+	}
 	return &CompletionHandler{
 		accessResolver: accessResolver,
 		client:         client,
 		config:         config,
-	}
+	}, nil
 }
 
 // resolveModelAndProvider parses the model string. An empty provider is allowed here —

@@ -210,7 +210,7 @@ func (h *LoggingHandler) shouldCacheFilterDimensions(dims []string) bool {
 // builds the filter matviews at all. Conservative: an unknown/absent config
 // reports false, so the cache stays on rather than silently dropping it.
 func (h *LoggingHandler) logStoreServesMatViews() bool {
-	if h == nil || h.config == nil || h.config.LogsStoreConfig == nil {
+	if h == nil || h.config.LogsStoreConfig == nil {
 		return false
 	}
 	return h.config.LogsStoreConfig.Type == logstore.LogStoreTypePostgres
@@ -454,10 +454,23 @@ type MCPLogRedactionMappingResolver interface {
 	ResolveMCPLogRedactionMapping(ctx *fasthttp.RequestCtx, log *logstore.MCPToolLog) (*schemas.RedactionMapsByPhase, error)
 }
 
-// NewLoggingHandler creates a new logging handler instance
+// NewLoggingHandler creates a new logging handler instance. logManager, redactedKeysResolver and
+// config, with its client config and live store, are required.
 func NewLoggingHandler(logManager logging.LogManager, redactedKeysResolver RedactedKeysResolver, config *lib.Config) (*LoggingHandler, error) {
-	if config == nil || config.LiveStore == nil {
-		return nil, fmt.Errorf("logging handler: %w", livestore.ErrNoLiveStore)
+	if logManager == nil {
+		return nil, MissingDependency("logging", "logManager")
+	}
+	if redactedKeysResolver == nil {
+		return nil, MissingDependency("logging", "redactedKeysResolver")
+	}
+	if config == nil {
+		return nil, MissingDependency("logging", "config")
+	}
+	if config.ClientConfig == nil {
+		return nil, MissingDependency("logging", "config.ClientConfig")
+	}
+	if config.LiveStore == nil {
+		return nil, MissingDependency("logging", "config.LiveStore")
 	}
 	filterData, err := newFilterDataCache(config.LiveStore, logsFilterDataTable)
 	if err != nil {
@@ -488,7 +501,7 @@ func (h *LoggingHandler) SetMCPLogRedactionMappingResolver(resolver MCPLogRedact
 
 // shouldHideDeletedVirtualKeysInFilters reads the configured deleted-key visibility policy.
 func (h *LoggingHandler) shouldHideDeletedVirtualKeysInFilters() bool {
-	if h == nil || h.config == nil {
+	if h == nil {
 		return false
 	}
 	return h.config.ClientConfig.HideDeletedVirtualKeysInFilters
@@ -498,11 +511,7 @@ func (h *LoggingHandler) shouldHideDeletedVirtualKeysInFilters() bool {
 // open with the config store disabled; cost recalculation runs as a background job kept in the
 // config store, so its routes answer 503 from RequireConfigStoreMiddleware.
 func (h *LoggingHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {
-	var configStore configstore.ConfigStore
-	if h.config != nil {
-		configStore = h.config.ConfigStore
-	}
-	configRoutes := append(slices.Clip(middlewares), RequireConfigStoreMiddleware(configStore))
+	configRoutes := append(slices.Clip(middlewares), RequireConfigStoreMiddleware(h.config.ConfigStore))
 	// LLM Log retrieval with filtering, search, and pagination
 	r.GET("/api/logs", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogs), middlewares...))
 	r.GET("/api/logs/sessions/{session_id}/summary", lib.ChainMiddlewares(h.withHiddenRequestTypes(h.getLogSessionSummaryByID), middlewares...))
@@ -2192,15 +2201,9 @@ func (h *LoggingHandler) rankingNameResolver(dim logstore.RankingDimension) Rank
 		return fn
 	}
 	rk := h.redactedKeysResolver
-	var cs configstore.ConfigStore
-	if h.config != nil {
-		cs = h.config.ConfigStore
-	}
+	cs := h.config.ConfigStore
 	switch dim {
 	case logstore.RankingDimensionVirtualKey:
-		if rk == nil {
-			return nil
-		}
 		return func(ctx context.Context, ids []string) (map[string]string, error) {
 			names := make(map[string]string, len(ids))
 			for _, vk := range rk.GetAllRedactedVirtualKeys(ctx, ids) {
@@ -2209,9 +2212,6 @@ func (h *LoggingHandler) rankingNameResolver(dim logstore.RankingDimension) Rank
 			return names, nil
 		}
 	case logstore.RankingDimensionRoutingRule:
-		if rk == nil {
-			return nil
-		}
 		return func(ctx context.Context, ids []string) (map[string]string, error) {
 			names := make(map[string]string, len(ids))
 			for _, rule := range rk.GetAllRedactedRoutingRules(ctx, ids) {
@@ -2220,9 +2220,6 @@ func (h *LoggingHandler) rankingNameResolver(dim logstore.RankingDimension) Rank
 			return names, nil
 		}
 	case logstore.RankingDimensionSelectedKey:
-		if rk == nil {
-			return nil
-		}
 		return func(ctx context.Context, ids []string) (map[string]string, error) {
 			names := make(map[string]string, len(ids))
 			for _, key := range rk.GetAllRedactedKeys(ctx, ids) {

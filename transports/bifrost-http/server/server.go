@@ -175,7 +175,7 @@ type BifrostHTTPServer struct {
 	TempTokens           *temptoken.Service
 	TempTokenSweepWorker *temptoken.SweepWorker
 	OAuth2SweepWorker    *oauth2SweepWorker
-	ClientGateways       *handlers.ClientGatewayHandler // set in RegisterInferenceRoutes
+	ClientGatewayHandler *handlers.ClientGatewayHandler // set in RegisterInferenceRoutes
 	InferenceAuthStart   int                            // index in the inference chain where auth starts; the gateway bearer check is inserted there
 	// OAuth2IdentityResolver scopes a user-mode /mcp request to the user's own
 	// tools. Optional; wired at server init when user-mode identity resolution
@@ -2864,12 +2864,16 @@ func (s *BifrostHTTPServer) DeleteAgentRegistration(ctx context.Context, name st
 	return s.agentGatewayManager.Delete(ctx, name)
 }
 
-// InitializeAgentGateway constructs the shared Agent Gateway handler before any
-// routes that depend on it are registered. managers is the same object RegisterAPIRoutes receives:
-// it owns registration mutations and reloads virtual keys after grant changes, as it does for the
-// other governance handlers. nil uses this server.
+// InitializeAgentGateway builds the Agent Gateway manager, which agent writes and the gRPC binding
+// use, and its handler, once and before any route is registered. The handler is built here, with
+// the manager, because a change applied from another node reaches the agents through it
+// as soon as they load; RegisterAgentGatewayRoutes registers its routes once both middleware chains
+// exist. A handler that cannot be built is logged and boot continues without it. managers is the
+// same object RegisterAPIRoutes receives: it owns registration mutations and reloads virtual keys
+// after grant changes, as it does for the other governance handlers; nil uses this server. Without
+// a config store there is nothing to serve.
 func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, managers Managers) error {
-	if s.AgentGatewayHandler != nil || s.Config == nil || s.Config.ConfigStore == nil {
+	if s.agentGatewayManager != nil || s.Config == nil || s.Config.ConfigStore == nil {
 		return nil
 	}
 	if managers == nil {
@@ -2912,8 +2916,10 @@ func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, managers
 	if err != nil {
 		return fmt.Errorf("failed to initialize agent gateway: %v", err)
 	}
-	s.AgentGatewayHandler = handlers.NewAgentGatewayHandler(manager, managers, s.Config, managers)
 	s.agentGatewayManager = manager
+	if h, ok := CreateHandler(handlers.NewAgentGatewayHandler(manager, managers, s.Config, managers)); ok {
+		s.AgentGatewayHandler = h
+	}
 	agentCount := 0
 	if registrations, err := manager.List(ctx); err == nil {
 		agentCount = len(registrations)
@@ -2926,65 +2932,21 @@ func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, managers
 	return nil
 }
 
-// virtualKeyValidator resolves presented virtual keys by value for the agent gateway, from the
-// governance store; nil without the governance plugin, or before Bootstrap runs.
-func (s *BifrostHTTPServer) virtualKeyValidator() handlers.AgentGatewayVirtualKeyValidator {
-	// s.Ctx is nil until Bootstrap runs; plugin lookup reads it.
-	if s.Ctx == nil {
-		return nil
-	}
-	if gp, gerr := s.getGovernancePlugin(); gerr == nil && gp != nil {
-		return gp.GetGovernanceStore()
-	}
-	return nil
-}
-
-// RegisterInferenceRoutes initializes the routes for the inference handler
-func (s *BifrostHTTPServer) RegisterInferenceRoutes(ctx context.Context, middlewares ...schemas.BifrostHTTPMiddleware) error {
-	// Initialize WebSocket pool and handler before integrations so it can be wired through
-	s.wsPool = bfws.NewPool(s.Config.WebSocketConfig.Pool)
-	wsResponsesHandler := handlers.NewWSResponsesHandler(s.Client, s.Config, s.wsPool)
-	wsRealtimeHandler := handlers.NewWSRealtimeHandler(s.Client, s.Config, s.wsPool)
-	s.wsLiveHandler = handlers.NewWSLiveHandler(s.Client, s.Config, s.wsPool)
-	s.wsSpeechHandler = handlers.NewWSSpeechSessionHandler(s.Client, s.Config, s.wsPool)
-	s.webrtcLiveHandler = handlers.NewWebRTCLiveHandler(s.Client, s.Config)
-	webrtcRealtimeHandler := handlers.NewWebRTCRealtimeHandler(s.Client, s.Config)
-	realtimeClientSecretsHandler := handlers.NewRealtimeClientSecretsHandler(s.Client, s.Config)
-
-	inferenceHandler := handlers.NewInferenceHandler(s, s.Client, s.Config)
-	s.IntegrationHandler = handlers.NewIntegrationHandler(s.Client, s.Config, s, wsResponsesHandler, wsRealtimeHandler, webrtcRealtimeHandler, realtimeClientSecretsHandler)
-	mcpInferenceHandler := handlers.NewMCPInferenceHandler(s.Client, s.Config)
-	// Serve by-ID virtual key lookups on the /mcp JWT auth path from the
-	// governance in-memory store (avoiding a per-request DB read). Best-effort:
-	// any store that exposes GetVirtualKeyByID qualifies; otherwise the handler
-	// falls back to the config store.
-	mcpServerHandler, err := handlers.NewMCPServerHandler(ctx, s.Config, s, s, s.OAuth2IdentityResolver)
-	if err != nil {
-		return fmt.Errorf("failed to initialize mcp server handler: %v", err)
-	}
-	s.MCPServerHandler = mcpServerHandler
-	asyncHandler := handlers.NewAsyncHandler(s.Client, s.Config)
-	s.IntegrationHandler.RegisterRoutes(s.Router, middlewares...)
-	s.wsLiveHandler.RegisterRoutes(s.Router, middlewares...)
-	s.wsSpeechHandler.RegisterRoutes(s.Router, middlewares...)
-	s.webrtcLiveHandler.RegisterRoutes(s.Router, middlewares...)
-	handlers.NewLiveControlHandler(s.Client, s.Config).RegisterRoutes(s.Router, middlewares...)
-	inferenceHandler.RegisterRoutes(s.Router, middlewares...)
-	asyncHandler.RegisterRoutes(s.Router, middlewares...)
-	mcpInferenceHandler.RegisterRoutes(s.Router, middlewares...)
-	s.MCPServerHandler.RegisterRoutes(s.Router, middlewares...)
-	if s.relays != nil {
-		handlers.NewRelayGatewayHandler(s.relays, s.Config, logger).RegisterRoutes(s.Router, middlewares...)
-	}
-	if s.AgentGatewayHandler != nil {
-		protocolMiddlewares := append([]schemas.BifrostHTTPMiddleware{}, middlewares...)
+// RegisterAgentGatewayRoutes registers every route of the Agent Gateway handler InitializeAgentGateway
+// built and starts the shared gRPC binding. Its management routes take the /api chain and its
+// protocol and push routes the inference chain, so it runs once both chains exist. Without the
+// handler (no config store, or a handler that could not be built) there is nothing to register.
+func (s *BifrostHTTPServer) RegisterAgentGatewayRoutes(apiMiddlewares, inferenceMiddlewares []schemas.BifrostHTTPMiddleware) error {
+	if h := s.AgentGatewayHandler; h != nil {
+		h.RegisterManagementRoutes(s.Router, apiMiddlewares...)
+		protocolMiddlewares := append([]schemas.BifrostHTTPMiddleware{}, inferenceMiddlewares...)
 		validator := s.virtualKeyValidator()
 		protocolMiddlewares = append(protocolMiddlewares, handlers.AgentGatewayAuthenticationMiddleware(s.Config, validator, s.AgentGatewayIdentityResolver))
-		s.AgentGatewayHandler.RegisterProtocolRoutes(s.Router, protocolMiddlewares...)
+		h.RegisterProtocolRoutes(s.Router, protocolMiddlewares...)
 		// The push ingress deliberately skips the Agent Gateway authentication
 		// middleware: the upstream agent authenticates with the per-config
 		// token Bifrost minted, not with a downstream virtual key.
-		s.AgentGatewayHandler.RegisterPushIngressRoute(s.Router, middlewares...)
+		h.RegisterPushIngressRoute(s.Router, inferenceMiddlewares...)
 		// The shared gRPC binding starts here, alongside the protocol routes,
 		// because it uses the same virtual-key validator. Routing is by dialed
 		// authority; see handlers.AgentGatewayGRPCServer.
@@ -3012,18 +2974,85 @@ func (s *BifrostHTTPServer) RegisterInferenceRoutes(ctx context.Context, middlew
 			}
 		}
 	}
+	return nil
+}
+
+// virtualKeyValidator resolves presented virtual keys by value for the agent gateway, from the
+// governance store; nil without the governance plugin, or before Bootstrap runs.
+func (s *BifrostHTTPServer) virtualKeyValidator() handlers.AgentGatewayVirtualKeyValidator {
+	// s.Ctx is nil until Bootstrap runs; plugin lookup reads it.
+	if s.Ctx == nil {
+		return nil
+	}
+	if gp, gerr := s.getGovernancePlugin(); gerr == nil && gp != nil {
+		return gp.GetGovernanceStore()
+	}
+	return nil
+}
+
+// RegisterInferenceRoutes initializes the routes for the inference handler
+func (s *BifrostHTTPServer) RegisterInferenceRoutes(ctx context.Context, middlewares ...schemas.BifrostHTTPMiddleware) error {
+	// Initialize WebSocket pool and handler before integrations so it can be wired through
+	s.wsPool = bfws.NewPool(s.Config.WebSocketConfig.Pool)
+	// Each handler is created and, when its constructor succeeds, registered in one place;
+	// CreateHandler logs a failed constructor and boot goes on without its routes. The WebSocket and
+	// realtime handlers below serve through the integration handler, which serves no route for one
+	// that failed.
+	wsResponsesHandler, _ := CreateHandler(handlers.NewWSResponsesHandler(s.Client, s.Config, s.wsPool))
+	wsRealtimeHandler, _ := CreateHandler(handlers.NewWSRealtimeHandler(s.Client, s.Config, s.wsPool))
+	webrtcRealtimeHandler, _ := CreateHandler(handlers.NewWebRTCRealtimeHandler(s.Client, s.Config))
+	realtimeClientSecretsHandler, _ := CreateHandler(handlers.NewRealtimeClientSecretsHandler(s.Client, s.Config))
+	if h, ok := CreateHandler(handlers.NewIntegrationHandler(s.Client, s.Config, s, wsResponsesHandler, wsRealtimeHandler, webrtcRealtimeHandler, realtimeClientSecretsHandler)); ok {
+		s.IntegrationHandler = h
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	if h, ok := CreateHandler(handlers.NewWSLiveHandler(s.Client, s.Config, s.wsPool)); ok {
+		s.wsLiveHandler = h
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	if h, ok := CreateHandler(handlers.NewWSSpeechSessionHandler(s.Client, s.Config, s.wsPool)); ok {
+		s.wsSpeechHandler = h
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	if h, ok := CreateHandler(handlers.NewWebRTCLiveHandler(s.Client, s.Config)); ok {
+		s.webrtcLiveHandler = h
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	if h, ok := CreateHandler(handlers.NewLiveControlHandler(s.Client, s.Config)); ok {
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	if h, ok := CreateHandler(handlers.NewInferenceHandler(s, s.Client, s.Config)); ok {
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	if h, ok := CreateHandler(handlers.NewAsyncHandler(s.Client, s.Config)); ok {
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	if h, ok := CreateHandler(handlers.NewMCPInferenceHandler(s.Client, s.Config)); ok {
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	// Serve by-ID virtual key lookups on the /mcp JWT auth path from the
+	// governance in-memory store (avoiding a per-request DB read). Best-effort:
+	// any store that exposes GetVirtualKeyByID qualifies; otherwise the handler
+	// falls back to the config store.
+	if h, ok := CreateHandler(handlers.NewMCPServerHandler(ctx, s.Config, s, s, s.OAuth2IdentityResolver)); ok {
+		s.MCPServerHandler = h
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	if s.relays != nil {
+		if h, ok := CreateHandler(handlers.NewRelayGatewayHandler(s.relays, s.Config, logger)); ok {
+			h.RegisterRoutes(s.Router, middlewares...)
+		}
+	}
 	// One client gateway handler serves every client gateway (Claude Code, ...),
 	// so the sign-in limiters, poll tracker and verified-token cache are shared,
 	// and every bearer check resolves its virtual key from the live store. The sign-in,
 	// settings and telemetry routes are public by protocol or bearer-authenticated
 	// by the handler itself, so they take no middleware.
-	clientGateways, err := handlers.NewClientGatewayHandler(s.Config, s.TempTokens, s.OAuth2IdentityResolver)
-	if err != nil {
-		return fmt.Errorf("failed to create the client gateway handler: %w", err)
+	if h, ok := CreateHandler(handlers.NewClientGatewayHandler(s.Config, s.TempTokens, s.OAuth2IdentityResolver)); ok {
+		s.ClientGatewayHandler = h
+		h.RegisterRoutes(s.Router)
+		h.RegisterInferenceRoutes(s.Router, s.Client, s, s.InferenceAuthStart, middlewares...)
 	}
-	clientGateways.RegisterRoutes(s.Router)
-	clientGateways.RegisterInferenceRoutes(s.Router, s.Client, s, s.InferenceAuthStart, middlewares...)
-	s.ClientGateways = clientGateways
 	return nil
 }
 
@@ -3064,70 +3093,87 @@ func dropStaleMCPOAuthState(manager staleMCPOAuthDropper) func(ctx context.Conte
 
 // RegisterAPIRoutes initializes the routes for the Bifrost HTTP server.
 func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Managers, middlewares ...schemas.BifrostHTTPMiddleware) error {
-	var err error
+	// Configuration handlers register with configRoutes: middlewares plus
+	// RequireConfigStoreMiddleware, so with the config store disabled their routes answer 503,
+	// reads included. Health, session, logs, cache, websocket, metrics and dev routes stay open
+	// and take middlewares alone. The config, logging and skill-serving handlers mix both kinds
+	// and guard their configuration routes themselves. The agent gateway and relays are built only
+	// with a config store, so their routes never exist without one.
+	configRoutes := append(slices.Clip(middlewares), handlers.RequireConfigStoreMiddleware(s.Config.ConfigStore))
+	// Each handler is created and, when its constructor succeeds, wired and registered in one
+	// place; CreateHandler logs a failed constructor and boot goes on without its routes.
 	// Initializing plugin specific handlers
 	var loggingHandler *handlers.LoggingHandler
 	loggerPlugin, _ := lib.FindPluginAs[*logging.LoggerPlugin](s.Config, logging.PluginName)
 	var govLogManager logging.LogManager
 	if loggerPlugin != nil {
-		loggingHandler, err = handlers.NewLoggingHandler(loggerPlugin.GetPluginLogManager(), s, s.Config)
-		if err != nil {
-			return fmt.Errorf("failed to create the logging handler: %w", err)
-		}
-		if resolverProvider, ok := managers.(LogRedactionMappingResolverProvider); ok {
-			loggingHandler.SetLogRedactionMappingResolver(resolverProvider.GetLogRedactionMappingResolver())
-		}
-		if resolverProvider, ok := managers.(MCPLogRedactionMappingResolverProvider); ok {
-			loggingHandler.SetMCPLogRedactionMappingResolver(resolverProvider.GetMCPLogRedactionMappingResolver())
-		}
-		// Wire the sidekiq runner so cost recalculation runs as a durable background
-		// job. Registering the handler here (before RecoverIncomplete) lets a job
-		// interrupted by a restart resume on boot.
-		if s.SidekiqRunner != nil && s.Config != nil && s.Config.ConfigStore != nil {
-			loggingHandler.SetSidekiqBackend(s.SidekiqRunner, s.Config.ConfigStore)
+		if h, ok := CreateHandler(handlers.NewLoggingHandler(loggerPlugin.GetPluginLogManager(), s, s.Config)); ok {
+			loggingHandler = h
+			if resolverProvider, ok := managers.(LogRedactionMappingResolverProvider); ok {
+				h.SetLogRedactionMappingResolver(resolverProvider.GetLogRedactionMappingResolver())
+			}
+			if resolverProvider, ok := managers.(MCPLogRedactionMappingResolverProvider); ok {
+				h.SetMCPLogRedactionMappingResolver(resolverProvider.GetMCPLogRedactionMappingResolver())
+			}
+			// Wire the sidekiq runner so cost recalculation runs as a durable background
+			// job. Registering the handler here (before RecoverIncomplete) lets a job
+			// interrupted by a restart resume on boot.
+			if s.SidekiqRunner != nil && s.Config != nil && s.Config.ConfigStore != nil {
+				h.SetSidekiqBackend(s.SidekiqRunner, s.Config.ConfigStore)
+			}
+			h.RegisterRoutes(s.Router, middlewares...)
 		}
 		govLogManager = loggerPlugin.GetPluginLogManager()
 	}
-	var governanceHandler *handlers.GovernanceHandler
 	governancePluginName := governance.PluginName
 	if name, ok := ctx.Value(schemas.BifrostContextKeyGovernancePluginName).(string); ok && name != "" {
 		governancePluginName = name
 	}
 	governancePlugin, _ := lib.FindPluginAs[schemas.LLMPlugin](s.Config, governancePluginName)
 	if governancePlugin != nil {
-		governanceHandler, err = handlers.NewGovernanceHandler(managers, s.Config.ConfigStore, govLogManager, s.ExternalQuotaBudgetResolver, s.VirtualKeyAssigneeResolver, s.VirtualKeyBusinessUnitResolver)
-		if err != nil {
-			return fmt.Errorf("failed to initialize governance handler: %v", err)
+		if h, ok := CreateHandler(handlers.NewGovernanceHandler(managers, s.Config.ConfigStore, govLogManager, s.ExternalQuotaBudgetResolver, s.VirtualKeyAssigneeResolver, s.VirtualKeyBusinessUnitResolver)); ok {
+			s.GovernanceHandler = h
+			// Register the expired-key cleanup job before the dispatcher starts, since
+			// any node may claim it.
+			if s.SidekiqRunner != nil && s.Config != nil && s.Config.ConfigStore != nil {
+				h.SetExpiryCleanupBackend(s.SidekiqRunner, s.notificationPublisher())
+			}
+			var overrides handlers.GovernanceRouteOverrides
+			if provider, ok := managers.(GovernanceRouteOverridesProvider); ok {
+				overrides = provider.GetGovernanceRouteOverrides(ctx)
+			}
+			h.RegisterRoutesWithOverrides(s.Router, overrides, configRoutes...)
 		}
-		// Register the expired-key cleanup job before the dispatcher starts, since
-		// any node may claim it.
-		if s.SidekiqRunner != nil && s.Config != nil && s.Config.ConfigStore != nil {
-			governanceHandler.SetExpiryCleanupBackend(s.SidekiqRunner, s.notificationPublisher())
-		}
-		s.GovernanceHandler = governanceHandler
 	}
 	// Routing rules and the complexity analyzer config live in the config store. With the store
 	// disabled the handler is still built, and its routes answer 503 like every configuration route.
-	routingHandler, err := handlers.NewRoutingHandler(managers, s.Config.ConfigStore)
-	if err != nil {
-		return fmt.Errorf("failed to initialize routing handler: %v", err)
+	if h, ok := CreateHandler(handlers.NewRoutingHandler(managers, s.Config.ConfigStore)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
 	}
 	// Resolve the semantic_cache plugin per request so plugin reloads via
 	// /api/plugins are honored — the previous boot-time capture left stale
 	// references and (worse) skipped route registration entirely when the
 	// plugin wasn't in config.json at startup, causing 405 on all cache-clear
 	// endpoints for the process lifetime.
-	cacheHandler := handlers.NewCacheHandler(func() handlers.CacheClearer {
+	if h, ok := CreateHandler(handlers.NewCacheHandler(func() handlers.CacheClearer {
 		p, err := lib.FindPluginAs[*semanticcache.Plugin](s.Config, semanticcache.PluginName)
 		if err != nil || p == nil {
 			return nil
 		}
 		return p
-	})
-	// Websocket handler needs to go below UI handler
+	})); ok {
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	// Websocket handler needs to go below UI handler. It is the hub every broadcaster writes to, so
+	// Bootstrap (or an embedding server) builds it before them; it is built here only when this runs
+	// without one.
 	logger.Debug("initializing websocket server")
 	if s.WebSocketHandler == nil {
-		s.WebSocketHandler = handlers.NewWebSocketHandler(s.Ctx, s.Config.ClientConfig.AllowedOrigins)
+		s.WebSocketHandler, _ = CreateHandler(handlers.NewWebSocketHandler(s.Ctx, s.Config.ClientConfig.AllowedOrigins))
+	}
+	if s.WebSocketHandler != nil {
+		s.WebSocketHandler.RegisterRoutes(s.Router, middlewares...)
+		s.WebSocketHandler.StartHeartbeat()
 	}
 	if s.NotificationService == nil {
 		s.NotificationService = handlers.NewNotificationService(s.Config.ConfigStore, s.WebSocketHandler)
@@ -3135,13 +3181,17 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 		s.Config.NotificationResolver = s.NotificationService.Resolve
 		s.NotificationService.Start(s.Ctx)
 	}
+	s.NotificationService.RegisterRoutes(s.Router, configRoutes...)
 	if s.RSSFeedsHandler == nil {
 		feeds, err := rssfeed.NewManager(s.Config.LiveStore)
 		if err != nil {
 			return fmt.Errorf("failed to create the rss feed manager: %w", err)
 		}
-		s.RSSFeedsHandler = handlers.NewRSSFeedsHandler(s.Config.ConfigStore, feeds)
-		s.RSSFeedsHandler.Start(s.Ctx)
+		if h, ok := CreateHandler(handlers.NewRSSFeedsHandler(s.Config.ConfigStore, feeds)); ok {
+			s.RSSFeedsHandler = h
+			h.Start(s.Ctx)
+			h.RegisterRoutes(s.Router, configRoutes...)
+		}
 	}
 	// This is the first point in Bootstrap where the logging plugin - and so
 	// the log manager Warp's chat route needs - is known, which is why Warp is
@@ -3156,51 +3206,65 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	// previous instance's subscriptions and worker pool.
 	if s.WarpHandler != nil {
 		s.WarpHandler.Shutdown()
+		s.WarpHandler = nil
 	}
-	warpHandler, err := handlers.NewWarpHandler(s.Config.ConfigStore, s.Config.LiveStore, loggerPlugin, s.Client, s.Config.LogsStore, s.Config.VectorStore, s.SidekiqRunner, s.Config.ModelCatalog, logger, func() bool {
+	// Deleted logs take their complexity captured vectors with them whether or not Warp is built:
+	// the subscription calls the routing plugin, not Warp.
+	s.subscribeCaptureDeletes(loggerPlugin)
+	if h, ok := CreateHandler(handlers.NewWarpHandler(s.Config.ConfigStore, s.Config.LiveStore, loggerPlugin, s.Client, s.Config.LogsStore, s.Config.VectorStore, s.SidekiqRunner, s.Config.ModelCatalog, logger, func() bool {
 		return s.Config.FeatureFlags != nil && s.Config.FeatureFlags.IsEnabled(lib.FeatureFlagWarp)
 	}, handlers.WarpResolvers{
 		ExternalQuotaBudgets: s.ExternalQuotaBudgetResolver,
 		VirtualKeyAssignees:  s.VirtualKeyAssigneeResolver,
 		UserGovernance:       s.WarpUserGovernanceReader,
 		CallerRestriction:    s.WarpCallerRestrictionResolver,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to create the warp handler: %w", err)
-	}
-	s.WarpHandler = warpHandler
-	if loggingHandler != nil {
-		loggingHandler.SetTopicLister(s.WarpHandler.Service())
-	}
-	s.subscribeCaptureDeletes(loggerPlugin)
-	// Read at each sweep rather than once: the cleaner is built in Bootstrap,
-	// after this, and its retention can change at runtime.
-	s.WarpHandler.Service().SetLogRetention(func() int {
-		if s.LogsCleaner == nil {
-			return 0
+	})); ok {
+		s.WarpHandler = h
+		if loggingHandler != nil {
+			loggingHandler.SetTopicLister(h.Service())
 		}
-		return s.LogsCleaner.RetentionDays()
-	})
-	// config.json's warp section saves through the service, so it is validated and provisions its
-	// vector namespace exactly like a save from the settings page.
-	s.Config.ApplyWarpFileConfig(s.Ctx, s.WarpHandler.Service())
-	if s.BifrostMCP != nil {
-		s.WarpHandler.Service().SetManagementTools(handlers.NewWarpManagementTools(s.BifrostMCP))
+		// Read at each sweep rather than once: the cleaner is built in Bootstrap,
+		// after this, and its retention can change at runtime.
+		h.Service().SetLogRetention(func() int {
+			if s.LogsCleaner == nil {
+				return 0
+			}
+			return s.LogsCleaner.RetentionDays()
+		})
+		// config.json's warp section saves through the service, so it is validated and provisions its
+		// vector namespace exactly like a save from the settings page.
+		s.Config.ApplyWarpFileConfig(s.Ctx, h.Service())
+		if s.BifrostMCP != nil {
+			h.Service().SetManagementTools(handlers.NewWarpManagementTools(s.BifrostMCP))
+		}
+		if loggingHandler != nil {
+			loggingHandler.SetLogSearch(h)
+		}
+		h.RegisterRoutes(s.Router, configRoutes...)
 	}
-	if loggingHandler != nil {
-		loggingHandler.SetLogSearch(s.WarpHandler)
-	}
-	// Start WebSocket heartbeat
-	s.WebSocketHandler.StartHeartbeat()
 	// Adding telemetry middleware
 	// Chaining all middlewares
 	// lib.ChainMiddlewares chains multiple middlewares together
-	healthHandler := handlers.NewHealthHandler(s.Config)
-	providerHandler := handlers.NewProviderHandler(managers, s.Config, s.Client)
-	oauthHandler := handlers.NewOAuthHandler(s.Config.OAuthProvider, s.Client, s.Config, managers)
-	mcpHandler := handlers.NewMCPHandler(managers, managers, s.Client, s.Config, oauthHandler)
-	virtualMCPHandler := handlers.NewVirtualMCPHandler(s.Config, s.Client, managers, logger)
-	mcpPerUserHeadersHandler := handlers.NewMCPPerUserHeadersHandler(managers, s.Config, s.TempTokens)
+	if h, ok := CreateHandler(handlers.NewHealthHandler(s.Config)); ok {
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	if h, ok := CreateHandler(handlers.NewProviderHandler(managers, s.Config, s.Client)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
+	}
+	// Without the OAuth handler the MCP handler refuses to be built, so its routes go too.
+	oauthHandler, ok := CreateHandler(handlers.NewOAuthHandler(s.Config.OAuthProvider, s.Config, managers))
+	if ok {
+		oauthHandler.RegisterRoutes(s.Router, configRoutes...)
+	}
+	if h, ok := CreateHandler(handlers.NewMCPHandler(managers, managers, s.Client, s.Config, oauthHandler)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
+	}
+	if h, ok := CreateHandler(handlers.NewVirtualMCPHandler(s.Config, s.Client, managers, logger)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
+	}
+	if h, ok := CreateHandler(handlers.NewMCPPerUserHeadersHandler(managers, s.Config, s.TempTokens)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
+	}
 	// The per-user discovery store evicts a discovery it writes only from this
 	// process's cache. Forward those evictions to the managers so a deployment
 	// that overrides EvictMCPPerUserDiscoveryCache reaches every process, off
@@ -3210,7 +3274,9 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 			go managers.EvictMCPPerUserDiscoveryCache(context.WithoutCancel(ctx), mode, identity, mcpClientID)
 		})
 	}
-	mcpSessionsHandler := handlers.NewMCPSessionsHandler(s.Config, managers)
+	if h, ok := CreateHandler(handlers.NewMCPSessionsHandler(s.Config, managers)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
+	}
 	// The headers provider evicts a credential it writes only from this
 	// process's cache. Forward those evictions to the managers so a deployment
 	// that overrides EvictMCPHeaderCredentialCacheByID reaches every process,
@@ -3230,114 +3296,96 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 		// A rotation the provider makes itself drops what the update API drops after its own, inline as there.
 		s.Config.OAuthProvider.SetCredentialsRotatedHook(dropStaleMCPOAuthState(managers))
 	}
-	configHandler := handlers.NewConfigHandler(managers, managers, s.Config)
-	pluginsHandler := handlers.NewPluginsHandler(managers, s.Config.ConfigStore)
-	sessionHandler := handlers.NewSessionHandler(s.Config.ConfigStore, s.WSTicketStore)
-	if s.setupLockInstalled && s.AuthMiddleware != nil {
-		sessionHandler.SetSetupLock(s.AuthMiddleware)
+	if h, ok := CreateHandler(handlers.NewConfigHandler(managers, managers, s.Config)); ok {
+		h.RegisterRoutes(s.Router, middlewares...)
 	}
-	promptsHandler := handlers.NewPromptsHandler(s.Config.ConfigStore, managers)
-	featureFlagsHandler := handlers.NewFeatureFlagsHandler(s.Config.FeatureFlags, s.Config.ConfigStore)
-	if s.AgentGatewayHandler != nil {
-		s.AgentGatewayHandler.RegisterManagementRoutes(s.Router, middlewares...)
+	if h, ok := CreateHandler(handlers.NewPluginsHandler(managers, s.Config.ConfigStore)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
 	}
+	if h, ok := CreateHandler(handlers.NewSessionHandler(s.Config.ConfigStore, s.WSTicketStore)); ok {
+		if s.setupLockInstalled && s.AuthMiddleware != nil {
+			h.SetSetupLock(s.AuthMiddleware)
+		}
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	if h, ok := CreateHandler(handlers.NewPromptsHandler(s.Config.ConfigStore, managers)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
+	}
+	if h, ok := CreateHandler(handlers.NewFeatureFlagsHandler(s.Config.FeatureFlags, s.Config.ConfigStore)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
+	}
+	// The relays handler is built with its manager (InitializeRelays), only with a config store, since
+	// a proxy rebuild reaches the relays through it before routes exist; its routes are registered here.
 	if s.RelaysHandler != nil {
 		s.RelaysHandler.RegisterRoutes(s.Router, middlewares...)
-	}
-	// Going ahead with API handlers
-	oauth2DiscoveryHandler := handlers.NewOAuth2DiscoveryHandler(s.Config)
-	oauth2IssuanceHandler := handlers.NewOAuth2IssuanceHandler(s.Config, s.TempTokens, s.OAuth2IdentityResolver)
-	if s.OAuth2Extensions != nil {
-		oauth2DiscoveryHandler.SetExtensions(s.OAuth2Extensions)
-		oauth2IssuanceHandler.SetExtensions(s.OAuth2Extensions)
-	}
-	oauth2SessionsHandler := handlers.NewOAuth2SessionsHandler(s.Config)
-	oauth2ConsentHandler := handlers.NewOAuth2ConsentHandler(s.Config, s.TempTokens, s.OAuth2IdentityResolver)
-
-	// Configuration handlers register with configRoutes: middlewares plus
-	// RequireConfigStoreMiddleware, so with the config store disabled their routes answer 503,
-	// reads included. Health, session, logs, cache, websocket, metrics and dev routes stay open
-	// and take middlewares alone. The config, logging and skill-serving handlers mix both kinds
-	// and guard their configuration routes themselves. The agent gateway and relays are built only
-	// with a config store, so their routes never exist without one.
-	configRoutes := append(slices.Clip(middlewares), handlers.RequireConfigStoreMiddleware(s.Config.ConfigStore))
-
-	oauth2DiscoveryHandler.RegisterRoutes(s.Router, middlewares...)
-	// No middleware needed for mcp issuance routes, they should be open
-	oauth2IssuanceHandler.RegisterRoutes(s.Router)
-	oauth2SessionsHandler.RegisterRoutes(s.Router, configRoutes...)
-	oauth2ConsentHandler.RegisterRoutes(s.Router, configRoutes...)
-	healthHandler.RegisterRoutes(s.Router, middlewares...)
-	providerHandler.RegisterRoutes(s.Router, configRoutes...)
-	handlers.NewGithubCopilotSignInHandler().RegisterRoutes(s.Router, configRoutes...)
-	mcpHandler.RegisterRoutes(s.Router, configRoutes...)
-	virtualMCPHandler.RegisterRoutes(s.Router, configRoutes...)
-	mcpPerUserHeadersHandler.RegisterRoutes(s.Router, configRoutes...)
-	mcpSessionsHandler.RegisterRoutes(s.Router, configRoutes...)
-	configHandler.RegisterRoutes(s.Router, middlewares...)
-	oauthHandler.RegisterRoutes(s.Router, configRoutes...)
-	pluginsHandler.RegisterRoutes(s.Router, configRoutes...)
-	sessionHandler.RegisterRoutes(s.Router, middlewares...)
-	promptsHandler.RegisterRoutes(s.Router, configRoutes...)
-	handlers.NewSkillsHandler(s.Config.ConfigStore, s.Config.ObjectStore).RegisterRoutes(s.Router, configRoutes...)
-	webhookHandler := handlers.NewWebhookHandler(managers, s.Config, s.WebhookDispatcher)
-	webhookHandler.RegisterRoutes(s.Router, configRoutes...)
-	skillsServingHandler := handlers.NewSkillsServingHandler(s.Config.ConfigStore, s.Config.ObjectStore, s.Config)
-	if skillsServingHandler != nil {
-		skillsServingHandler.RegisterRoutes(s.Router, middlewares...)
-	}
-	s.skillsServingHandler = skillsServingHandler
-	cacheHandler.RegisterRoutes(s.Router, middlewares...)
-	featureFlagsHandler.RegisterRoutes(s.Router, configRoutes...)
-	if governanceHandler != nil {
-		var overrides handlers.GovernanceRouteOverrides
-		if provider, ok := managers.(GovernanceRouteOverridesProvider); ok {
-			overrides = provider.GetGovernanceRouteOverrides(ctx)
-		}
-		governanceHandler.RegisterRoutesWithOverrides(s.Router, overrides, configRoutes...)
-	}
-	routingHandler.RegisterRoutes(s.Router, configRoutes...)
-	if loggingHandler != nil {
-		loggingHandler.RegisterRoutes(s.Router, middlewares...)
-		if s.RelaysHandler != nil {
+		if loggingHandler != nil {
 			s.RelaysHandler.RegisterLogRoutes(s.Router, middlewares...)
 		}
 	}
-	if s.WebSocketHandler != nil {
-		s.WebSocketHandler.RegisterRoutes(s.Router, middlewares...)
+	// Going ahead with API handlers
+	if h, ok := CreateHandler(handlers.NewOAuth2DiscoveryHandler(s.Config)); ok {
+		if s.OAuth2Extensions != nil {
+			h.SetExtensions(s.OAuth2Extensions)
+		}
+		h.RegisterRoutes(s.Router, middlewares...)
 	}
-	if s.NotificationService != nil {
-		s.NotificationService.RegisterRoutes(s.Router, configRoutes...)
+	// No middleware needed for mcp issuance routes, they should be open
+	if h, ok := CreateHandler(handlers.NewOAuth2IssuanceHandler(s.Config, s.TempTokens, s.OAuth2IdentityResolver)); ok {
+		if s.OAuth2Extensions != nil {
+			h.SetExtensions(s.OAuth2Extensions)
+		}
+		h.RegisterRoutes(s.Router)
 	}
-	if s.RSSFeedsHandler != nil {
-		s.RSSFeedsHandler.RegisterRoutes(s.Router, configRoutes...)
+	if h, ok := CreateHandler(handlers.NewOAuth2SessionsHandler(s.Config)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
 	}
-	if s.WarpHandler != nil {
-		s.WarpHandler.RegisterRoutes(s.Router, configRoutes...)
+	if h, ok := CreateHandler(handlers.NewOAuth2ConsentHandler(s.Config, s.TempTokens, s.OAuth2IdentityResolver)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
+	}
+	if h, ok := CreateHandler(handlers.NewGithubCopilotSignInHandler()); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
+	}
+	if h, ok := CreateHandler(handlers.NewSkillsHandler(s.Config.ConfigStore, s.Config.ObjectStore)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
+	}
+	if h, ok := CreateHandler(handlers.NewSkillsServingHandler(s.Config.ConfigStore, s.Config.ObjectStore, s.Config)); ok {
+		s.skillsServingHandler = h
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+	if h, ok := CreateHandler(handlers.NewWebhookHandler(managers, s.Config, s.WebhookDispatcher)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
 	}
 	s.registerUserLimitsRoutes(middlewares...)
-	handlers.NewCallerHandler(s.WarpCallerRestrictionResolver).RegisterRoutes(s.Router, middlewares...)
+	if h, ok := CreateHandler(handlers.NewCallerHandler(s.WarpCallerRestrictionResolver)); ok {
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
 	// Without a runner the handler answers 503 itself. The runner is passed only when set, so a
 	// nil *sidekiq.Runner never reaches the handler as a non-nil interface.
 	var sidekiqRunner handlers.SidekiqJobsRunner
 	if s.SidekiqRunner != nil {
 		sidekiqRunner = s.SidekiqRunner
 	}
-	handlers.NewSidekiqHandler(s.Config.ConfigStore, sidekiqRunner).RegisterRoutes(s.Router, configRoutes...)
+	if h, ok := CreateHandler(handlers.NewSidekiqHandler(s.Config.ConfigStore, sidekiqRunner)); ok {
+		h.RegisterRoutes(s.Router, configRoutes...)
+	}
+
 	// Register dev pprof handler only in dev mode
 	if handlers.IsDevMode() {
 		logger.Info("dev mode enabled, registering pprof endpoints")
-		s.devPprofHandler = handlers.NewDevPprofHandler()
-		s.devPprofHandler.RegisterRoutes(s.Router, middlewares...)
+		if h, ok := CreateHandler(handlers.NewDevPprofHandler()); ok {
+			s.devPprofHandler = h
+			h.RegisterRoutes(s.Router, middlewares...)
+		}
 	}
+
 	metricsGatherer := prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
 		plugin, err := lib.FindPluginAs[*telemetry.PrometheusPlugin](s.Config, telemetry.PluginName)
 		if err != nil || plugin == nil {
 			return nil, nil
 		}
 		gatherers := prometheus.Gatherers{plugin.GetMetricsGatherer()}
-		if s.ClientGateways != nil {
-			gatherers = append(gatherers, s.ClientGateways.MetricsGatherer())
+		if s.ClientGatewayHandler != nil {
+			gatherers = append(gatherers, s.ClientGatewayHandler.MetricsGatherer())
 		}
 		return gatherers.Gather()
 	})
@@ -3365,7 +3413,23 @@ func (s *BifrostHTTPServer) registerUserLimitsRoutes(middlewares ...schemas.Bifr
 	if s.WarpUserGovernanceReader == nil {
 		return
 	}
-	handlers.NewUserLimitsHandler(s.WarpUserGovernanceReader).RegisterRoutes(s.Router, middlewares...)
+	if h, ok := CreateHandler(handlers.NewUserLimitsHandler(s.WarpUserGovernanceReader)); ok {
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
+}
+
+// CreateHandler takes a handler constructor's results, as in
+// CreateHandler(handlers.NewXHandler(...)), and reports whether the handler can be used. A
+// constructor error is logged as it happens; the caller then wires and registers nothing for the
+// handler and boot goes on without its routes. Constructors return a nil handler with every error,
+// so ok alone tells the caller whether to wire it. A server embedding this one builds its own
+// handlers the same way.
+func CreateHandler[T any](h T, err error) (T, bool) {
+	if err != nil {
+		logger.Error("handler not created, its routes are not registered: %v", err)
+		return h, false
+	}
+	return h, true
 }
 
 // ObserveWarmupRoutingEmbedding forwards semantic-routing warmup embedding
@@ -3390,7 +3454,9 @@ func (s *BifrostHTTPServer) ObserveWarmupRoutingEmbedding(provider, model string
 // RegisterUIRoutes registers the UI handler with the specified router
 func (s *BifrostHTTPServer) RegisterUIRoutes(middlewares ...schemas.BifrostHTTPMiddleware) {
 	// WARNING: This UI handler needs to be registered after all the other handlers
-	handlers.NewUIHandler(s.UIContent, s.ShellRewriter, s.BasePath).RegisterRoutes(s.Router, middlewares...)
+	if h, ok := CreateHandler(handlers.NewUIHandler(s.UIContent, s.ShellRewriter, s.BasePath)); ok {
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
 }
 
 // GetAllRedactedKeys gets all redacted keys from the config store
@@ -3650,8 +3716,11 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	handlers.SetSkillFetchHTTPClientFactory(s.HTTPClientFactory)
 	// Initialize WebSocket handler early so plugins can wire event broadcasters during Init.
 	// Log callbacks are registered later in RegisterAPIRoutes when logging plugin is available.
-	s.WebSocketHandler = handlers.NewWebSocketHandler(s.Ctx, s.Config.ClientConfig.AllowedOrigins)
-	s.Config.EventBroadcaster = s.WebSocketHandler.BroadcastEvent
+	// Its routes are registered in RegisterAPIRoutes.
+	if h, ok := CreateHandler(handlers.NewWebSocketHandler(s.Ctx, s.Config.ClientConfig.AllowedOrigins)); ok {
+		s.WebSocketHandler = h
+		s.Config.EventBroadcaster = h.BroadcastEvent
+	}
 	s.NotificationService = handlers.NewNotificationService(s.Config.ConfigStore, s.WebSocketHandler)
 	s.Config.NotificationPublisher = s.NotificationService.Publish
 	s.Config.NotificationResolver = s.NotificationService.Resolve
@@ -3914,8 +3983,8 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	tracer.SetObservabilityPlugins(s.CollectObservabilityPlugins(), s.CollectObservabilityLimits())
 	s.TracingMiddleware = handlers.NewTracingMiddleware(tracer)
 
-	// Initialize the Agent Gateway once before either management or protocol
-	// routes are registered.
+	// Build the relays and Agent Gateway managers and their handlers before any route is registered;
+	// RegisterAPIRoutes and RegisterAgentGatewayRoutes register the handlers' routes.
 	s.InitializeRelays(s.Ctx, s)
 	if err = s.InitializeAgentGateway(s.Ctx, s); err != nil {
 		tracer.Stop()
@@ -3932,11 +4001,12 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	}
 
 	// Register routes
-	// /v1/mcp takes the /api chain. Copied now: apiMiddlewares and
+	// /v1/mcp and the Agent Gateway's management routes take the /api chain and are
+	// registered after the inference chain is built. Copied now: apiMiddlewares and
 	// inferenceMiddlewares grow from the same commonMiddlewares array, so an append
 	// to the inference chain below can overwrite an /api entry that fit in its
 	// spare capacity (AuthBypassedMiddleware, without a config store).
-	bifrostMCPMiddlewares := slices.Clone(apiMiddlewares)
+	apiChain := slices.Clone(apiMiddlewares)
 	err = s.RegisterAPIRoutes(s.Ctx, s, apiMiddlewares...)
 	if err != nil {
 		s.CloseAgentGateway()
@@ -3977,6 +4047,9 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	inferenceMiddlewares = append(outerMiddlewares, inferenceMiddlewares...)
 
 	err = s.RegisterInferenceRoutes(s.Ctx, inferenceMiddlewares...)
+	if err == nil {
+		err = s.RegisterAgentGatewayRoutes(apiChain, inferenceMiddlewares)
+	}
 	if err != nil {
 		s.CloseAgentGateway()
 		if s.WSTicketStore != nil {
@@ -4029,7 +4102,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	lib.ApplyBodyBufferPoolLimit(s.Config.ServerConfig, maxRequestBodySizeMB*1024*1024)
 	// Create fasthttp server instance
 	s.Server = newFastHTTPServer(handlers.ServerRootHandler(s.CORSMiddleware, s.Config, s.Router.Handler), maxRequestBodySizeMB, s.Config.ServerConfig.ReadBufferSize, logger.Warn)
-	s.StartBifrostMCP(s.Ctx, handlers.DefaultOpenAPIURL, s.Server.Handler, s.Server.MaxRequestBodySize, s.Server.ReadBufferSize, bifrostMCPMiddlewares...)
+	s.StartBifrostMCP(s.Ctx, handlers.DefaultOpenAPIURL, s.Server.Handler, s.Server.MaxRequestBodySize, s.Server.ReadBufferSize, apiChain...)
 	startSkillsOrphanCleanupWorker(s.Ctx, s.Config, nil)
 	// Keep the live model catalog current after boot. Without this, a model an
 	// upstream starts serving mid-uptime stays invisible until a restart or a
@@ -4072,7 +4145,9 @@ func (s *BifrostHTTPServer) StartBifrostMCP(ctx context.Context, defaultSpecURL 
 		ExecClient: s.bifrostMCPExec.Client,
 		ToolAccess: s.BifrostMCPToolAccess,
 	}))
-	handlers.NewBifrostMCPHandler(s.BifrostMCP).RegisterRoutes(s.Router, middlewares...)
+	if h, ok := CreateHandler(handlers.NewBifrostMCPHandler(s.BifrostMCP)); ok {
+		h.RegisterRoutes(s.Router, middlewares...)
+	}
 	// Warp's routes are registered before the Bifrost MCP exists, so its tools
 	// are bound here; a Warp handler built later binds them itself.
 	if s.WarpHandler != nil {
@@ -4121,8 +4196,8 @@ func (s *BifrostHTTPServer) CloseAgentGateway() {
 		// The gRPC listener drains first so no new operations reach the manager
 		// while it is closing its runtimes.
 		s.agentGatewayGRPCServer.Stop()
-		if s.AgentGatewayHandler != nil {
-			s.AgentGatewayHandler.Close()
+		if s.agentGatewayManager != nil {
+			s.agentGatewayManager.Close()
 		}
 	})
 }
@@ -4314,12 +4389,12 @@ func (s *BifrostHTTPServer) stopOAuth2Background() {
 // stopClientGateways drains queued client gateway telemetry, for at most five
 // seconds, on every shutdown path, including a failed Serve.
 func (s *BifrostHTTPServer) stopClientGateways() {
-	if s.ClientGateways == nil {
+	if s.ClientGatewayHandler == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	s.ClientGateways.Close(ctx)
+	s.ClientGatewayHandler.Close(ctx)
 }
 
 // newFastHTTPServer builds the gateway's fasthttp server around root, which must be wrapped by

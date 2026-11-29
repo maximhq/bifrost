@@ -47,7 +47,8 @@ func TestAgentDisabledWhileItsRecordIsStaleCannotBeCalled(t *testing.T) {
 
 	config := libtest.Config(t, nil, nil)
 	config.ClientConfig = &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), MCPServerAuthMode: tables.MCPServerAuthModeHeaders, EnforceAuthOnInference: true}
-	h := NewAgentGatewayHandler(manager, nil, config, nil)
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	require.NoError(t, config.ConfigStore.DB().Create(&tables.TableAgentRegistration{Name: "alpha", AgentCardURL: cardURL, Enabled: true}).Error)
 	require.NoError(t, h.refreshAgent(ctx, "alpha", false))
 

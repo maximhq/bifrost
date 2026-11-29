@@ -46,9 +46,25 @@ type MCPSessionsHandler struct {
 	manager MCPManager
 }
 
-// NewMCPSessionsHandler creates the handler.
-func NewMCPSessionsHandler(store *lib.Config, manager MCPManager) *MCPSessionsHandler {
-	return &MCPSessionsHandler{store: store, manager: manager}
+// NewMCPSessionsHandler creates the handler. store, with its OAuth and per-user headers providers
+// and its per-user discovery store, and manager are required.
+func NewMCPSessionsHandler(store *lib.Config, manager MCPManager) (*MCPSessionsHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("mcp sessions", "store")
+	}
+	if manager == nil {
+		return nil, MissingDependency("mcp sessions", "manager")
+	}
+	if store.OAuthProvider == nil {
+		return nil, MissingDependency("mcp sessions", "store.OAuthProvider")
+	}
+	if store.MCPHeadersProvider == nil {
+		return nil, MissingDependency("mcp sessions", "store.MCPHeadersProvider")
+	}
+	if store.MCPPerUserDiscoveryStore == nil {
+		return nil, MissingDependency("mcp sessions", "store.MCPPerUserDiscoveryStore")
+	}
+	return &MCPSessionsHandler{store: store, manager: manager}, nil
 }
 
 // RegisterRoutes registers the sessions tab routes.
@@ -355,7 +371,7 @@ func (h *MCPSessionsHandler) list(ctx *fasthttp.RequestCtx) {
 	})
 
 	caller := callerUserIDFromCtx(ctx)
-	refreshOthers := h.manager != nil && h.manager.IsMCPCredentialActionAllowedOnOthers(ctx, MCPCredentialActionRefresh)
+	refreshOthers := h.manager.IsMCPCredentialActionAllowedOnOthers(ctx, MCPCredentialActionRefresh)
 	for i := range rows {
 		rows[i].OwnedByCaller = ownedByCaller(rows[i].AuthMode, rows[i].UserID, caller)
 		// Flow rows are completed via /api/oauth/per-user/flows/{id}/start, not
@@ -640,10 +656,6 @@ func (h *MCPSessionsHandler) refresh(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "Invalid session id")
 		return
 	}
-	if h.manager == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "MCP session refresh is unavailable")
-		return
-	}
 	session, err := h.loadRefreshSession(ctx, rowID)
 	if err != nil {
 		logger.Error("[mcp/sessions] load session to refresh failed: id=%s err=%v", rowID, err)
@@ -714,7 +726,7 @@ func (h *MCPSessionsHandler) refresh(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	discovery.DiscoveredAt = time.Now()
-	if err := storeSignInDiscovery(ctx, perUserDiscoveryStore(h.store), config, session.mode, session.identity, discovery); err != nil {
+	if err := storeSignInDiscovery(ctx, h.store.MCPPerUserDiscoveryStore, config, session.mode, session.identity, discovery); err != nil {
 		logger.Error("[mcp/sessions] store refreshed discovery failed: id=%s err=%v", rowID, err)
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to store the refreshed tools")
 		return
@@ -740,17 +752,11 @@ type storedCredential struct {
 // refreshes it and stores the new one, which writes the session's row.
 func (h *MCPSessionsHandler) readStoredCredential(ctx context.Context, config *schemas.MCPClientConfig, session *refreshSession) (storedCredential, error) {
 	if session.kind == "header" {
-		if h.store.MCPHeadersProvider == nil {
-			return storedCredential{}, errors.New("per-user headers credential provider is not configured")
-		}
 		cred, err := h.store.MCPHeadersProvider.GetCredentialByMode(ctx, session.mode, session.identity, config.ID)
 		if err != nil {
 			return storedCredential{}, fmt.Errorf("failed to read the stored headers: %w", err)
 		}
 		return storedCredential{headers: cred.Headers}, nil
-	}
-	if h.store.OAuthProvider == nil {
-		return storedCredential{}, errors.New("OAuth provider is not configured")
 	}
 	accessToken, err := h.store.OAuthProvider.GetUserAccessTokenByMode(ctx, session.mode, session.identity, config.ID)
 	if err != nil {
@@ -855,10 +861,6 @@ func (h *MCPSessionsHandler) reauth(ctx *fasthttp.RequestCtx) {
 	}
 
 	provider := h.store.OAuthProvider
-	if provider == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
-		return
-	}
 	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
 	flow, sessionID, err := provider.InitiateUserOAuthFlow(bfCtx, tok.OauthConfigID, tok.MCPClientID, redirectURI, rowMode, "")
 	if err != nil {
@@ -893,10 +895,6 @@ func (h *MCPSessionsHandler) reauthHeaderCredential(ctx *fasthttp.RequestCtx, bf
 		return
 	}
 	provider := h.store.MCPHeadersProvider
-	if provider == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "Per-user headers provider not configured")
-		return
-	}
 
 	rowMode := schemas.MCPAuthMode(cred.AuthMode)
 	identity := ""
@@ -976,7 +974,7 @@ func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	config, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, req.MCPClientID)
-	if err != nil || config == nil || h.manager == nil || !h.manager.IsMCPAllowedForUser(ctx, config.Name, userID) {
+	if err != nil || config == nil || !h.manager.IsMCPAllowedForUser(ctx, config.Name, userID) {
 		SendError(ctx, fasthttp.StatusNotFound, "MCP server not found")
 		return
 	}
@@ -1363,10 +1361,6 @@ func (h *MCPSessionsHandler) flowStart(ctx *fasthttp.RequestCtx) {
 	}
 	if !canAccessUserFlow(flow.FlowMode, flow.UserID, callerUserIDFromCtx(ctx)) {
 		SendError(ctx, fasthttp.StatusForbidden, "This authentication link is bound to a different user.")
-		return
-	}
-	if h.store.OAuthProvider == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
 		return
 	}
 	upstreamURL, err := h.store.OAuthProvider.BuildUpstreamAuthorizeURL(ctx, flowID)

@@ -34,9 +34,16 @@ type RelayGatewayHandler struct {
 	logger       schemas.Logger
 }
 
-// NewRelayGatewayHandler builds the data-plane handler.
-func NewRelayGatewayHandler(runtime *relay.Manager, handlerStore lib.HandlerStore, logger schemas.Logger) *RelayGatewayHandler {
-	return &RelayGatewayHandler{runtime: runtime, handlerStore: handlerStore, logger: logger}
+// NewRelayGatewayHandler builds the data-plane handler. runtime and handlerStore are required;
+// logger may be nil, in which case a panic recovered from a relay stream is not logged.
+func NewRelayGatewayHandler(runtime *relay.Manager, handlerStore lib.HandlerStore, logger schemas.Logger) (*RelayGatewayHandler, error) {
+	if runtime == nil {
+		return nil, MissingDependency("relay gateway", "runtime")
+	}
+	if handlerStore == nil {
+		return nil, MissingDependency("relay gateway", "handlerStore")
+	}
+	return &RelayGatewayHandler{runtime: runtime, handlerStore: handlerStore, logger: logger}, nil
 }
 
 // RegisterRoutes mounts the relay for every method an endpoint route may use.

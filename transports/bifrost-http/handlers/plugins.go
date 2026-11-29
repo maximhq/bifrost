@@ -59,12 +59,16 @@ func (h *PluginsHandler) lockPlugin(name string) func() {
 	return mu.Unlock
 }
 
-// NewPluginsHandler creates a new PluginsHandler
-func NewPluginsHandler(manager PluginManager, configStore configstore.ConfigStore) *PluginsHandler {
+// NewPluginsHandler creates a new PluginsHandler. manager is required. configStore is nil when the
+// config store is disabled; the routes then answer 503 from RequireConfigStoreMiddleware.
+func NewPluginsHandler(manager PluginManager, configStore configstore.ConfigStore) (*PluginsHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("plugins", "manager")
+	}
 	return &PluginsHandler{
 		manager:     manager,
 		configStore: configStore,
-	}
+	}, nil
 }
 
 // CreatePluginRequest is the request body for creating a plugin
