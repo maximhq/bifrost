@@ -214,6 +214,73 @@ test.describe("Provider Key Management", () => {
     });
   });
 
+  test.describe("Dagon keys", () => {
+    // The Dagon key form offers the Anthropic-endpoints switch; the choice must be saved on the
+    // key and shown again when the editor is reopened after a reload, in both directions.
+    test("should save and reload the key's use_anthropic_endpoints setting", async ({ providersPage, page, request }) => {
+      const keyName = `Dagon-Key-${Date.now()}`;
+      const createdProvider = !(await providersPage.providerExists("dagon"));
+      const savedSetting = async () => {
+        const response = await request.get("/api/providers/dagon/keys");
+        expect(response.ok(), await response.text()).toBeTruthy();
+        const body = await response.json();
+        const saved = (body.keys as Array<{ name: string; use_anthropic_endpoints?: boolean }>).find((k) => k.name === keyName);
+        expect(saved, `key ${keyName} was not saved`).toBeTruthy();
+        return saved?.use_anthropic_endpoints ?? false;
+      };
+      const reopenAfterReload = async () => {
+        await page.reload();
+        await providersPage.selectProvider("dagon");
+        await providersPage.openKeyEditor(keyName);
+      };
+      const anthropicSwitch = page.getByTestId("key-switch-use-anthropic-endpoints");
+
+      try {
+        if (createdProvider) {
+          await providersPage.addKnownProviderFromDropdown("dagon");
+        }
+        await providersPage.selectProvider("dagon");
+
+        await providersPage.dismissToasts();
+        await providersPage.addKeyBtn.click();
+        await expect(providersPage.keyForm).toBeVisible();
+        await page.getByLabel("Name", { exact: true }).fill(keyName);
+        await page.getByLabel("API Key").fill("dagon-e2e-test-key");
+        await expect(anthropicSwitch).toHaveAttribute("data-state", "unchecked");
+        await anthropicSwitch.click();
+        await expect(anthropicSwitch).toHaveAttribute("data-state", "checked");
+        await providersPage.keySaveBtn.click();
+        await providersPage.waitForSuccessToast();
+        await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+        expect(await savedSetting()).toBe(true);
+
+        await reopenAfterReload();
+        await expect(anthropicSwitch).toHaveAttribute("data-state", "checked");
+
+        // Turning it off must persist too, not fall back to the stored "on".
+        await anthropicSwitch.click();
+        await expect(anthropicSwitch).toHaveAttribute("data-state", "unchecked");
+        await providersPage.keySaveBtn.click();
+        await providersPage.waitForSuccessToast();
+        await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+        expect(await savedSetting()).toBe(false);
+
+        await reopenAfterReload();
+        await expect(anthropicSwitch).toHaveAttribute("data-state", "unchecked");
+        await providersPage.keyCancelBtn.click();
+        await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      } finally {
+        if (await providersPage.keyExists(keyName, 2000)) {
+          await providersPage.deleteKey(keyName);
+        }
+        if (createdProvider && (await providersPage.providerExists("dagon"))) {
+          await providersPage.deleteProvider("dagon", { skipToastWait: true });
+          await expect(providersPage.getProviderItem("dagon")).toHaveCount(0, { timeout: 5000 });
+        }
+      }
+    });
+  });
+
   test.describe("GitHub Copilot sign in with GitHub", () => {
     let addedCopilotProvider = false;
 

@@ -1997,6 +1997,7 @@ export function ApiKeyFormFragment({ control, providerName, baseProviderType, fo
 								<FormControl>
 									<Switch
 										id="use-anthropic-endpoints-alias-override-switch"
+										data-testid="key-switch-use-anthropic-endpoints"
 										checked={field.value ?? false}
 										onCheckedChange={field.onChange}
 									/>
