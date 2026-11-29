@@ -80,7 +80,7 @@ func (h *ProviderHandler) listProviderKeys(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get provider keys: %v", err))
 		return
 	}
-	keys := append([]schemas.Key(nil), redactKeys(stored)...)
+	keys := append([]schemas.Key(nil), configstore.RedactedKeys(stored)...)
 
 	SendJSON(ctx, ListProviderKeysResponse{Keys: keys, Total: len(keys)})
 }
@@ -137,7 +137,7 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider not found: %v", lib.ErrNotFound))
 		return
 	}
-	providerConfig := stored.Settings
+	providerConfig := stored.Config
 
 	if providerConfig.CustomProviderConfig != nil && providerConfig.CustomProviderConfig.IsKeyLess {
 		SendError(ctx, fasthttp.StatusBadRequest, "Cannot add keys to a keyless provider")
@@ -201,6 +201,10 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 
 	if err := h.config.AddProviderKey(ctx, provider, key); err != nil {
 		logger.Warn("Failed to create key for provider %s: %v", provider, err)
+		if lib.IsSavedNotApplied(err) {
+			written := configstore.RedactedKey(key)
+			lib.RecordAuditChange(ctx, "provider_key.created", "provider_key", written.ID, written.Name, nil, written)
+		}
 		if errors.Is(err, lib.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider not found: %v", err))
 			return
@@ -220,13 +224,15 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 	}
 	h.rearmComplexitySemanticClassifier(provider)
 
+	written := configstore.RedactedKey(key)
+	rec := lib.RecordAuditChange(ctx, "provider_key.created", "provider_key", written.ID, written.Name, nil, written)
 	redactedKey, err := h.redactedKeyOf(ctx, provider, key.ID)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get created provider key: %v", err))
 		return
 	}
 
-	lib.RecordAuditChange(ctx, "provider_key.created", "provider_key", redactedKey.ID, redactedKey.Name, nil, redactedKey)
+	rec.SetAfter(redactedKey)
 	SendJSON(ctx, redactedKey)
 }
 
@@ -248,7 +254,7 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider not found: %v", lib.ErrNotFound))
 		return
 	}
-	providerConfig := stored.Settings
+	providerConfig := stored.Config
 
 	if providerConfig.CustomProviderConfig != nil && providerConfig.CustomProviderConfig.IsKeyLess {
 		SendError(ctx, fasthttp.StatusBadRequest, "Cannot update keys on a keyless provider")
@@ -273,7 +279,7 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 	}
 	storedSchemaKey := configstore.SchemaKeyFromTableKey(*storedKey)
 	oldRawKey := &storedSchemaKey
-	before := lib.AuditSnapshot(redactKeys([]schemas.Key{*oldRawKey})[0])
+	before := lib.AuditSnapshot(configstore.RedactedKey(*oldRawKey))
 
 	if err := rejectUnknownOAuthKeyConfigFields(ctx.PostBody()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
@@ -345,6 +351,10 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 
 	if err := h.config.UpdateProviderKey(ctx, provider, keyID, mergedKey); err != nil {
 		logger.Warn("Failed to update key %s for provider %s: %v", keyID, provider, err)
+		if lib.IsSavedNotApplied(err) {
+			written := configstore.RedactedKey(mergedKey)
+			lib.RecordAuditChange(ctx, "provider_key.updated", "provider_key", keyID, written.Name, before, written)
+		}
 		if errors.Is(err, lib.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider key not found: %v", err))
 			return
@@ -364,13 +374,15 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 	}
 	h.rearmComplexitySemanticClassifier(provider)
 
+	written := configstore.RedactedKey(mergedKey)
+	rec := lib.RecordAuditChange(ctx, "provider_key.updated", "provider_key", keyID, written.Name, before, written)
 	redactedKey, err := h.redactedKeyOf(ctx, provider, keyID)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get updated provider key: %v", err))
 		return
 	}
 
-	lib.RecordAuditChange(ctx, "provider_key.updated", "provider_key", redactedKey.ID, redactedKey.Name, before, redactedKey)
+	rec.SetAfter(redactedKey)
 	SendJSON(ctx, redactedKey)
 }
 
@@ -406,6 +418,9 @@ func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
 
 	if err := h.config.RemoveProviderKey(ctx, provider, keyID); err != nil {
 		logger.Warn("Failed to delete key %s for provider %s: %v", keyID, provider, err)
+		if lib.IsSavedNotApplied(err) {
+			lib.RecordAuditChange(ctx, "provider_key.deleted", "provider_key", redactedKey.ID, redactedKey.Name, redactedKey, nil)
+		}
 		if errors.Is(err, lib.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider key not found: %v", err))
 			return
@@ -454,7 +469,7 @@ func (h *ProviderHandler) refreshProviderModels(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get provider keys: %v", err))
 		return
 	}
-	keys := append([]schemas.Key(nil), redactKeys(stored)...)
+	keys := append([]schemas.Key(nil), configstore.RedactedKeys(stored)...)
 
 	lib.RecordAuditChange(ctx, "provider.models_refreshed", "provider", string(provider), string(provider), nil, map[string]any{"key_count": len(keys)})
 	SendJSON(ctx, ListProviderKeysResponse{Keys: keys, Total: len(keys)})
@@ -550,13 +565,7 @@ func (h *ProviderHandler) redactedKeyOf(ctx context.Context, provider schemas.Mo
 		}
 		key = rec.Key
 	}
-	return redactKeys([]schemas.Key{key})[0], nil
-}
-
-// redactKeys returns copies of keys as the keys API shows them: identifiers readable,
-// credentials masked. The keys themselves, which may be the live store's, are left untouched.
-func redactKeys(keys []schemas.Key) []schemas.Key {
-	return (&configstore.ProviderConfig{Keys: keys}).Redacted().Keys
+	return configstore.RedactedKey(key), nil
 }
 
 // decodeKeyUpdate decodes a key update body with patch semantics: a field the

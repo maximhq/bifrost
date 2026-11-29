@@ -47,9 +47,16 @@ const (
 	SetNull
 )
 
-// Option configures a collection at registration. An invalid option returns an error, and
-// Register stops there and returns it.
-type Option[T any] func(*Collection[T]) error
+// Option configures a collection at registration: UniqueIndex, MultiIndex, ChildOf, ChildIDsOf,
+// ReadInBatches, ShareIDs, WithNegativeTTL and Interns make one. An invalid option returns an
+// error, and Register stops there and returns it.
+type Option[T any] interface{ applyCollection(*Collection[T]) error }
+
+// optionFunc is an Option that sets up the collection itself.
+type optionFunc[T any] func(*Collection[T]) error
+
+// applyCollection applies the option to c.
+func (f optionFunc[T]) applyCollection(c *Collection[T]) error { return f(c) }
 
 // Collection holds every row of one config-database kind, keyed by primary key, with the
 // indexes declared at registration. It is loaded whole at boot and refreshed after every write,
@@ -63,7 +70,7 @@ type Collection[T any] struct {
 	loader   Loader[T]
 	records  *shardedMap[*T]
 	indexes  map[string]*keyIndex[T]
-	uses     []usesLink[T]
+	interns  []internLink[T]
 	parents  []parentLink[T]
 	negTTL   time.Duration
 	batch    int // the most IDs one Loader.ByID call is given, 0 for no limit (ReadInBatches)
@@ -92,12 +99,12 @@ func (s *Store) Register[T any](kind Kind, dependsOn []Kind, load Loader[T], opt
 		indexes: make(map[string]*keyIndex[T]),
 	}
 	for _, o := range opts {
-		if err := o(c); err != nil {
+		if err := o.applyCollection(c); err != nil {
 			return nil, err
 		}
 	}
 	if c.negTTL > 0 {
-		c.negative = newTable[string, struct{}](tableOptions{ttl: c.negTTL})
+		c.negative = newTable[string, struct{}](internalPrefix+"negative_"+string(kind), tableOptions{ttl: c.negTTL})
 	}
 	links := make([]childHandle, 0, len(c.parents))
 	for _, pl := range c.parents {
@@ -113,7 +120,7 @@ func (s *Store) Register[T any](kind Kind, dependsOn []Kind, load Loader[T], opt
 		return nil, err
 	}
 	if c.negative != nil {
-		if err := s.addTable(internalPrefix+"negative_"+string(kind), c.negative, ""); err != nil {
+		if err := s.addTable(c.negative.Name(), c.negative, ""); err != nil {
 			return nil, err
 		}
 	}
@@ -125,27 +132,18 @@ func (s *Store) Register[T any](kind Kind, dependsOn []Kind, load Loader[T], opt
 // Refresh), so use it only where the database keeps the key unique too. A key one publish moves
 // from one record to another passes in one step, so a reader never finds both under it.
 func UniqueIndex[T any](name string, key func(*T) string) Option[T] {
-	return func(c *Collection[T]) error {
+	return optionFunc[T](func(c *Collection[T]) error {
 		return c.addIndex(&keyIndex[T]{name: name, unique: true, keys: singleKey(key)})
-	}
+	})
 }
 
 // MultiIndex adds an index where a key can name several records and a record can have several
 // keys. Empty keys are not indexed. GetBy returns the record with the lowest ID, the one SQL's
 // First would; List returns all of them in ID order.
 func MultiIndex[T any](name string, keys func(*T) []string) Option[T] {
-	return func(c *Collection[T]) error {
+	return optionFunc[T](func(c *Collection[T]) error {
 		return c.addIndex(&keyIndex[T]{name: name, keys: nonEmptyKeys(keys)})
-	}
-}
-
-// Uses records that each record references a value in interned by its hash. Refresh counts the
-// records that use each value, and a value no record uses is dropped after a grace period.
-func Uses[T, V any](interned *Interned[V], ref func(*T) Hash) Option[T] {
-	return func(c *Collection[T]) error {
-		c.uses = append(c.uses, usesLink[T]{ref: ref, target: interned})
-		return nil
-	}
+	})
 }
 
 // ChildOf mirrors a foreign key from this kind to parent; a collection read in batches
@@ -156,16 +154,17 @@ func Uses[T, V any](interned *Interned[V], ref func(*T) Hash) Option[T] {
 // byParent no longer returns is read by ID: it is dropped when its row is gone, or names no
 // parent on a Cascade link, and kept otherwise, as when the
 // row moved to another parent. Removing a parent removes its children (Cascade) or re-reads them
-// (SetNull). ChildOf does not order kinds; dependsOn does.
+// (SetNull). ChildOf does not order kinds; dependsOn does. It indexes the children by parent
+// under ParentIndex(parent).
 func ChildOf[T any](parent Kind, parentID func(*T) string, byParent func(ctx context.Context, db *gorm.DB, parentIDs []string) ([]*T, error), onDelete OnDelete) Option[T] {
-	return func(c *Collection[T]) error {
-		name := "parent:" + string(parent)
+	return optionFunc[T](func(c *Collection[T]) error {
+		name := ParentIndex(parent)
 		if err := c.addIndex(&keyIndex[T]{name: name, keys: singleKey(parentID)}); err != nil {
 			return err
 		}
 		c.parents = append(c.parents, parentLink[T]{parent: parent, index: name, parentID: parentID, byParent: byParent, onDelete: onDelete})
 		return nil
-	}
+	})
 }
 
 // ChildIDsOf is ChildOf for a collection read with ReadInBatches: childIDs returns only the IDs of
@@ -177,16 +176,16 @@ func ChildOf[T any](parent Kind, parentID func(*T) string, byParent func(ctx con
 // the records are two reads, so a row that changes between them is read as it is at the second.
 func ChildIDsOf[T any](parent Kind, parentID func(*T) string, childIDs func(ctx context.Context, db *gorm.DB, parentIDs []string) ([]string, error), onDelete OnDelete) Option[T] {
 	link := ChildOf(parent, parentID, nil, onDelete)
-	return func(c *Collection[T]) error {
+	return optionFunc[T](func(c *Collection[T]) error {
 		if childIDs == nil {
 			return fmt.Errorf("livestore: link of %q to %q has no read", c.kind, parent)
 		}
-		if err := link(c); err != nil {
+		if err := link.applyCollection(c); err != nil {
 			return err
 		}
 		c.parents[len(c.parents)-1].childIDs = childIDs
 		return nil
-	}
+	})
 }
 
 // DefaultReadBatch is the batch size for ReadInBatches. A loader that binds one statement parameter
@@ -204,13 +203,13 @@ const DefaultReadBatch = 1000
 // are declared with ChildIDsOf, whose records come through the batched ByID; Register refuses a
 // ChildOf link, since its read returns records outside the batches. size must be positive.
 func ReadInBatches[T any](size int) Option[T] {
-	return func(c *Collection[T]) error {
+	return optionFunc[T](func(c *Collection[T]) error {
 		if size <= 0 {
 			return fmt.Errorf("livestore: ReadInBatches on %q needs a positive size, got %d", c.kind, size)
 		}
 		c.batch = size
 		return nil
-	}
+	})
 }
 
 // ShareIDs gives the records a loader reads the copies of the IDs they name that the named records
@@ -219,20 +218,24 @@ func ReadInBatches[T any](size int) Option[T] {
 // ID holds, or the ID itself when the store holds no such record. Kinds load in dependency order,
 // so a record finds the records it depends on.
 func ShareIDs[T any](share func(rec *T, shared func(kind Kind, id string) string)) Option[T] {
-	return func(c *Collection[T]) error {
+	return optionFunc[T](func(c *Collection[T]) error {
 		c.share = share
 		return nil
-	}
+	})
 }
+
+// ParentIndex names the index ChildOf adds on a child collection, under which List finds the
+// children of one parent.
+func ParentIndex(parent Kind) string { return "parent_" + string(parent) }
 
 // WithNegativeTTL makes Load remember a miss for ttl, so an ID with no row is read at most once
 // per ttl. The misses are kept in a table the store owns, named internal:negative_<kind>, which
 // the background sweep clears of expired misses and no public call can create or drop.
 func WithNegativeTTL[T any](ttl time.Duration) Option[T] {
-	return func(c *Collection[T]) error {
+	return optionFunc[T](func(c *Collection[T]) error {
 		c.negTTL = ttl
 		return nil
-	}
+	})
 }
 
 // addIndex registers ix on c. It fails on an empty or duplicate name.
@@ -382,8 +385,8 @@ func (c *Collection[T]) Load(ctx context.Context, id string) (*T, bool, error) {
 // replaced. A kind with both is called twice, its new and changed records first. Calls run before
 // Refresh returns, one call at a time. LoadAll gives subscribers registered before it every
 // record as created. Subscribers rebuild derived data only: they must be fast, cannot fail,
-// and do no slow I/O. Refresh, RefreshKind, Load, NewTable, RegisterState and DropTable called
-// with the context a subscriber was given return ErrInSubscriber, and registering a collection
+// and do no slow I/O. Refresh, RefreshKind, Load, NewTable and DropTable called with the
+// context a subscriber was given return ErrInSubscriber, and registering a collection
 // or interned set returns ErrLoaded. Table writes never notify.
 func (c *Collection[T]) Subscribe(fn func(ctx context.Context, changes []Change[T])) (cancel func()) {
 	sub := &subscriber[T]{fn: fn}
@@ -557,29 +560,50 @@ func (c *Collection[T]) heldID(id string) (string, bool) {
 // idOf returns the primary key of a record held as any.
 func (c *Collection[T]) idOf(v any) string { return c.loader.ID(v.(*T)) }
 
-// put publishes v as the record for id, keeping the stored pointer when the two are equal. It
-// updates indexes and use counts. The store lock is held.
-func (c *Collection[T]) put(id string, v any) (any, bool) {
-	next := v.(*T)
-	old, had := c.records.get(id)
-	if had && reflect.DeepEqual(old, next) {
-		return old, false
+// putAll publishes the records in ups in the order of ids, keeping the stored pointer of a record
+// that did not change, and returns what changed. It writes every record and adds its index keys
+// before it drops any record's old keys, so a key passing from one record to another in the same
+// publish is never missing to a reader: until the publish drops it, a reader finds the record that
+// held the key before the publish. Each record's interned parts take their shared copies, and a
+// replaced record gives its uses back. The store lock is held.
+func (c *Collection[T]) putAll(ids []string, ups map[string]any) []anyChange {
+	var changes []anyChange
+	for _, id := range ids {
+		next := ups[id].(*T)
+		// The record is the loader's, not yet shared, so its interned parts take their shared
+		// copies in place; a record equal to the one held then compares by pointer.
+		for _, l := range c.interns {
+			l.share(next)
+		}
+		old, had := c.records.get(id)
+		if had && reflect.DeepEqual(old, next) {
+			for _, l := range c.interns {
+				l.release(next)
+			}
+			continue
+		}
+		c.records.set(id, next)
+		for _, ix := range c.indexes {
+			ix.add(id, next)
+		}
+		ch := anyChange{id: id, new: next}
+		if had {
+			for _, l := range c.interns {
+				l.release(old)
+			}
+			ch.old = old
+		}
+		changes = append(changes, ch)
 	}
-	c.records.set(id, next)
-	var prev *T
-	if had {
-		prev = old
+	for _, ch := range changes {
+		if ch.old == nil {
+			continue
+		}
+		for _, ix := range c.indexes {
+			ix.drop(ch.id, ch.old.(*T), ch.new.(*T))
+		}
 	}
-	for _, ix := range c.indexes {
-		ix.move(id, prev, next)
-	}
-	for _, u := range c.uses {
-		u.swap(prev, next)
-	}
-	if !had {
-		return nil, true
-	}
-	return old, true
+	return changes
 }
 
 // uniqueConflicts reports every key of a unique index that writing ups and dropping removes would
@@ -641,10 +665,10 @@ func (c *Collection[T]) remove(id string) any {
 	}
 	c.records.delete(id)
 	for _, ix := range c.indexes {
-		ix.move(id, old, nil)
+		ix.drop(id, old, nil)
 	}
-	for _, u := range c.uses {
-		u.swap(old, nil)
+	for _, l := range c.interns {
+		l.release(old)
 	}
 	return old
 }
@@ -706,36 +730,6 @@ type parentLink[T any] struct {
 	onDelete OnDelete
 }
 
-// usesLink is one Uses declaration.
-type usesLink[T any] struct {
-	ref    func(*T) Hash
-	target interface {
-		acquire(Hash)
-		release(Hash)
-	}
-}
-
-// swap moves a use from the value old references to the one next references. Either may be
-// nil, and a zero hash references nothing.
-func (u usesLink[T]) swap(old, next *T) {
-	var from, to Hash
-	if old != nil {
-		from = u.ref(old)
-	}
-	if next != nil {
-		to = u.ref(next)
-	}
-	if from == to {
-		return
-	}
-	if to != (Hash{}) {
-		u.target.acquire(to)
-	}
-	if from != (Hash{}) {
-		u.target.release(from)
-	}
-}
-
 // keyIndex maps keys to the records under them. A key with one record holds just its pointer; in a
 // multi index, a second record turns the key's slot into a map of ID to record, and dropping back to one record
 // turns it into a pointer again, so a key costs a pointer, not a map, in the common case. A write changes a key's map
@@ -781,16 +775,14 @@ func (s keySlot[T]) each(idOf func(*T) string, fn func(id string, rec *T)) {
 	}
 }
 
-// move updates the index for a record changing from old to next; either may be nil.
-func (ix *keyIndex[T]) move(id string, old, next *T) {
-	var oldKeys, newKeys []string
-	if old != nil {
-		oldKeys = ix.keys(old)
-	}
+// drop takes the record id out from under each key old has and next does not; next is nil when the
+// record is removed. A unique key another record took in the same publish stays with that record.
+func (ix *keyIndex[T]) drop(id string, old, next *T) {
+	var newKeys []string
 	if next != nil {
 		newKeys = ix.keys(next)
 	}
-	for _, k := range oldKeys {
+	for _, k := range ix.keys(old) {
 		if slices.Contains(newKeys, k) {
 			continue
 		}
@@ -813,13 +805,18 @@ func (ix *keyIndex[T]) move(id string, old, next *T) {
 			return slot, len(slot.many) > 0
 		})
 	}
-	for _, k := range newKeys {
+}
+
+// add files next under each of its keys, replacing the record's previous version under a key it
+// keeps. The keys it no longer has are dropped separately (drop), after every record of the
+// publish is added.
+func (ix *keyIndex[T]) add(id string, next *T) {
+	for _, k := range ix.keys(next) {
 		ix.data.update(k, func(slot keySlot[T], ok bool) (keySlot[T], bool) {
 			if !ok || ix.unique {
 				// A unique key passes to its new record in one step. Every publish is refused when it
 				// would leave a unique key with two records, so a record still holding the key here
-				// gives it up later in the same publish, and its own move finds the key taken and
-				// leaves it.
+				// gives it up in the same publish, and its drop finds the key taken and leaves it.
 				return keySlot[T]{rec: next}, true
 			}
 			if slot.many == nil {
@@ -980,6 +977,9 @@ func (sm *shardedMap[V]) each(fn func(string, V) bool) {
 type readGroup struct {
 	mu    sync.Mutex
 	state map[string]*readState
+	// shareInFlight lets a caller that arrives while a run is in progress share that run's result,
+	// as one request in flight to an upstream does, instead of waiting for a run that starts after it.
+	shareInFlight bool
 	// runLockedHook, when set, runs in Do right after a caller takes the key's run lock. Tests use
 	// it to hold a caller there; it is nil in production.
 	runLockedHook func()
@@ -989,11 +989,14 @@ type readGroup struct {
 type readState struct {
 	// requested is the sequence number handed to the latest caller.
 	requested atomic.Uint64
-	// runMu serialises runs for the key and guards covered, lastErr and lastRunCanceled.
-	runMu sync.Mutex
+	// run holds one token while a caller checks or runs for the key: it serialises runs and guards
+	// covered, lastVal, lastErr and lastRunCanceled. A channel rather than a mutex, so a caller that
+	// may give up waits in a select on its context.
+	run chan struct{}
 	// covered is the highest request sequence a finished run started after.
 	covered uint64
-	// lastErr is the error of the run that set covered.
+	// lastVal and lastErr are the result of the run that set covered.
+	lastVal any
 	lastErr error
 	// lastRunCanceled is set when that run failed with a cancellation or deadline error, which
 	// comes from the runner's own context and says nothing about the store, so covered callers
@@ -1006,28 +1009,57 @@ type readState struct {
 // Do runs fn for key, or waits for and shares a run that started after this call. It returns the
 // error of the run that served this caller. ctx is the caller's context; fn uses it for its work.
 func (g *readGroup) Do(ctx context.Context, key string, fn func() error) error {
+	_, err := g.do(ctx, key, false, func() (any, error) { return nil, fn() })
+	return err
+}
+
+// DoValue is Do for a run that produces a value: every caller the run serves receives it. A
+// caller that finds another caller's run in progress and whose ctx ends while it waits returns
+// ctx.Err() without waiting further; a caller that finds the key idle runs whatever its ctx says.
+func (g *readGroup) DoValue(ctx context.Context, key string, fn func() (any, error)) (any, error) {
+	return g.do(ctx, key, true, fn)
+}
+
+// do is Do and DoValue: giveUp lets a waiting caller return when its ctx ends.
+func (g *readGroup) do(ctx context.Context, key string, giveUp bool, fn func() (any, error)) (any, error) {
 	st := g.acquire(key)
 	defer g.release(key, st)
 
 	seq := st.requested.Add(1)
-	st.runMu.Lock()
-	defer st.runMu.Unlock()
+	select {
+	case st.run <- struct{}{}:
+	default:
+		if !giveUp {
+			st.run <- struct{}{}
+			break
+		}
+		select {
+		case st.run <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	defer func() { <-st.run }()
 	if g.runLockedHook != nil {
 		g.runLockedHook()
 	}
 	if st.covered >= seq && (!st.lastRunCanceled || ctx.Err() != nil) {
-		return st.lastErr
+		return st.lastVal, st.lastErr
 	}
 	// Every request numbered up to start was registered before fn begins, so this run serves
 	// all of them.
 	start := st.requested.Load()
-	err := fn()
+	val, err := fn()
+	if g.shareInFlight {
+		// Every caller registered while fn ran shares its result too.
+		start = st.requested.Load()
+	}
 	st.covered = start
-	st.lastErr = err
+	st.lastVal, st.lastErr = val, err
 	// A deadline the run set for itself, while the runner's context is live, is an answer to share.
 	// The error is checked first, so a fill that succeeded never reads the runner's context.
 	st.lastRunCanceled = (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && ctx.Err() != nil
-	return err
+	return val, err
 }
 
 // acquire returns key's state, creating it when absent, and takes a reference to it.
@@ -1039,7 +1071,7 @@ func (g *readGroup) acquire(key string) *readState {
 	}
 	st := g.state[key]
 	if st == nil {
-		st = &readState{}
+		st = &readState{run: make(chan struct{}, 1)}
 		g.state[key] = st
 	}
 	st.refs++

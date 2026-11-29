@@ -298,12 +298,17 @@ type ConfigStore interface {
 	UpsertFeatureFlag(ctx context.Context, id string, enabled bool, updatedAt int64) error
 
 	// Provider config CRUD
-	UpdateProvidersConfig(ctx context.Context, providers map[schemas.ModelProvider]ProviderConfig, tx ...*gorm.DB) error
+	// UpdateProvidersConfig upserts providers and, for each provider with an entry in keys, its keys
+	// (the config.json sync).
+	UpdateProvidersConfig(ctx context.Context, providers map[schemas.ModelProvider]ProviderConfig, keys map[schemas.ModelProvider][]schemas.Key, tx ...*gorm.DB) error
+	// AddProvider creates a provider without keys; CreateProviderKey adds them.
 	AddProvider(ctx context.Context, provider schemas.ModelProvider, config ProviderConfig, tx ...*gorm.DB) error
-	// UpdateProvider writes a provider's settings only: config.Keys is ignored, and its key rows,
-	// config hash, status, description and limits are left as stored.
+	// UpdateProvider writes a provider's settings only: its key rows, config hash, status,
+	// description and limits are left as stored.
 	UpdateProvider(ctx context.Context, provider schemas.ModelProvider, config ProviderConfig, tx ...*gorm.DB) error
 	DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error
+	// GetProvidersConfig and GetProviderConfig read provider configurations, which hold no keys;
+	// GetProviderKeys reads a provider's keys.
 	GetProvidersConfig(ctx context.Context) (map[schemas.ModelProvider]ProviderConfig, error)
 	GetProviderConfig(ctx context.Context, provider schemas.ModelProvider) (*ProviderConfig, error)
 	GetProviderKeys(ctx context.Context, provider schemas.ModelProvider) ([]schemas.Key, error)
@@ -473,10 +478,8 @@ type ConfigStore interface {
 	DeleteVirtualKeyMCPConfig(ctx context.Context, id uint, tx ...*gorm.DB) error
 
 	// GetVirtualMCPs returns every Virtual MCP definition (enabled and disabled), tools decoded, for
-	// the governance cache. GetVirtualMCPAssignments returns each VK's assigned definition IDs, keyed
-	// by VK row ID. Neither is DAC-scoped: holder grant data, not an admin catalog view.
+	// the governance cache. It is not scoped to the caller: holder grant data, not an admin catalog view.
 	GetVirtualMCPs(ctx context.Context) ([]tables.TableVirtualMCP, error)
-	GetVirtualMCPAssignments(ctx context.Context) (map[string][]uint, error)
 
 	// Virtual MCP CRUD. CreateVirtualMCP fills endpoint_slug from the name when unset and enforces
 	// its uniqueness; UpdateVirtualMCP never changes the slug (immutable after creation).
@@ -551,7 +554,6 @@ type ConfigStore interface {
 	UpdateBudgets(ctx context.Context, budgets []*tables.TableBudget, tx ...*gorm.DB) error
 	DeleteBudget(ctx context.Context, id string, tx ...*gorm.DB) error
 	UpdateBudgetUsage(ctx context.Context, id string, currentUsage float64, tx ...*gorm.DB) error
-	UpdateRateLimitUsage(ctx context.Context, id string, tokenCurrentUsage int64, requestCurrentUsage int64, tx ...*gorm.DB) error
 
 	// Routing Rules CRUD
 	GetRoutingRules(ctx context.Context) ([]tables.TableRoutingRule, error)
@@ -1082,7 +1084,6 @@ type ConfigStore interface {
 	DeletePrompt(ctx context.Context, id string) error
 
 	// Prompt Repository - Versions
-	GetAllPromptVersions(ctx context.Context) ([]tables.TablePromptVersion, error)
 	GetPromptVersions(ctx context.Context, promptID string) ([]tables.TablePromptVersion, error)
 	GetPromptVersionByID(ctx context.Context, id uint) (*tables.TablePromptVersion, error)
 	GetLatestPromptVersion(ctx context.Context, promptID string) (*tables.TablePromptVersion, error)

@@ -22,7 +22,6 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
-	"github.com/maximhq/bifrost/framework/kvstore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -53,7 +52,7 @@ func (s testWSHandlerStore) GetAsyncJobResultTTL() int {
 	return 0
 }
 
-func (s testWSHandlerStore) GetKVStore() *kvstore.Store {
+func (s testWSHandlerStore) GetSharedTables() *lib.SharedTables {
 	return nil
 }
 
@@ -85,7 +84,7 @@ func TestResolveWSStreamIdleTimeoutUsesProviderOverride(t *testing.T) {
 		schemas.OpenAI: {
 			NetworkConfig: &schemas.NetworkConfig{StreamIdleTimeoutInSeconds: 7},
 		},
-	})
+	}, nil)
 
 	timeout := resolveWSStreamIdleTimeout(cfg, schemas.OpenAI)
 	assert.Equal(t, 7*time.Second, timeout)
@@ -502,6 +501,11 @@ func (a wsTwoKeyAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig
 	return nil, nil
 }
 
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (a wsTwoKeyAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
 // fakeOpenAIResponses serves both Responses surfaces from one base URL: the WS mode socket and
 // the HTTP stream the bridge uses. With refuseEncrypted set, either surface refuses a turn that
 // replays encrypted_content, the way OpenAI refuses ciphertext another organization minted.
@@ -595,7 +599,7 @@ func newTwoKeyWSResponsesHarness(t *testing.T, fake *fakeOpenAIResponses) (*WSRe
 
 	h := &WSResponsesHandler{
 		client:       client,
-		config:       libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}),
+		config:       libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
 		handlerStore: testWSHandlerStore{},
 		pool:         pool,
 		sessions:     bfws.NewSessionManager(10),

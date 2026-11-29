@@ -62,6 +62,11 @@ func (wsSpanTestAccount) GetConfigForMCPClient(string) (*schemas.MCPClientConfig
 	return nil, nil
 }
 
+// GetConfigForMCPClientByName finds no MCP client: this account configures none.
+func (wsSpanTestAccount) GetConfigForMCPClientByName(string) (*schemas.MCPClientConfig, error) {
+	return nil, nil
+}
+
 // wsLLMSpanCapture is an ObservabilityPlugin that records whether the flushed
 // trace contains an llm.call span and, if so, the provider/model/usage
 // attributes carried on it. Attributes are read from the export snapshot, which
@@ -171,7 +176,7 @@ func TestNativeWSUpstreamProducesLLMCallSpan(t *testing.T) {
 
 	h := &WSResponsesHandler{
 		client:       client,
-		config:       libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}),
+		config:       libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
 		handlerStore: testWSHandlerStore{},
 		pool:         pool,
 		sessions:     bfws.NewSessionManager(10),
@@ -279,7 +284,7 @@ func TestNativeWSUpstreamFailedResponseProducesErroredLLMCallSpan(t *testing.T) 
 
 	h := &WSResponsesHandler{
 		client:       client,
-		config:       libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}),
+		config:       libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil),
 		handlerStore: testWSHandlerStore{},
 		pool:         pool,
 		sessions:     bfws.NewSessionManager(10),
@@ -386,7 +391,7 @@ func TestNativeWSUpstreamTimeoutProducesErroredLLMCallSpan(t *testing.T) {
 		// 1s idle timeout so the stalled upstream trips the read deadline quickly.
 		config: libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
 			schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{StreamIdleTimeoutInSeconds: 1}},
-		}),
+		}, nil),
 		handlerStore: testWSHandlerStore{},
 		pool:         pool,
 		sessions:     bfws.NewSessionManager(10),

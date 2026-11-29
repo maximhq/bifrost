@@ -51,7 +51,7 @@ func (ownerRow) TableName() string { return "owners" }
 // group, item and owner are the compact records built from the rows; tagSet is interned.
 type group struct {
 	ID, Name, Tag string
-	Set           Hash
+	Set           *tagSet // interned: the loader fills its own copy, the collection shares it
 }
 
 type item struct {
@@ -81,10 +81,14 @@ type fixture struct {
 	childHook atomic.Pointer[func()]
 	// readErr runs before the groups ByID query; an error it returns fails the read.
 	readErr atomic.Pointer[func() error]
-	// pageHook runs inside the groups Page read, after the page's tag sets are interned.
+	// pageHook runs inside the groups Page read, after the page's records are built.
 	pageHook atomic.Pointer[func()]
 	// nameHook runs each time the groups name index reads a record's key, with that record.
 	nameHook atomic.Pointer[func(*group)]
+	// usesHook runs each time the groups collection reads a record's interned tag set, with that
+	// record. A publish reads it before a record's index keys are written and, for a record it
+	// replaces, again after, before it writes the next record.
+	usesHook atomic.Pointer[func(*group)]
 }
 
 // openDB opens an in-memory SQLite database with the test schema on one connection.
@@ -127,7 +131,12 @@ func newFixture(t *testing.T) *fixture {
 			return g.Name
 		}),
 		MultiIndex("tag", func(g *group) []string { return []string{g.Tag} }),
-		Uses(f.tags, func(g *group) Hash { return g.Set }),
+		Interns(f.tags, func(g *group) **tagSet {
+			if h := f.usesHook.Load(); h != nil {
+				(*h)(g)
+			}
+			return &g.Set
+		}),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -187,14 +196,14 @@ func (f *fixture) refresh(t *testing.T, refs ...Ref) {
 	}
 }
 
-// groupLoader reads groups and interns their tag sets.
+// groupLoader reads groups, each with its own copy of its tag set, which the collection interns.
 func (f *fixture) groupLoader() Loader[group] {
 	build := func(rows []groupRow) []*group {
 		out := make([]*group, 0, len(rows))
 		for _, r := range rows {
 			g := &group{ID: r.ID, Name: r.Name, Tag: r.Tag}
 			if r.Tag != "" {
-				g.Set = f.tags.Intern(&tagSet{Tag: r.Tag})
+				g.Set = &tagSet{Tag: r.Tag}
 			}
 			out = append(out, g)
 		}
@@ -327,6 +336,39 @@ func setClock(t *testing.T, at time.Time) *time.Time {
 	return &cur
 }
 
+// held reports whether the fixture's pool holds a shared copy of ts's value.
+func (f *fixture) held(ts *tagSet) bool {
+	_, ok := sharedCopy(f.tags, f.tags.hash(ts))
+	return ok
+}
+
+// sharedCopy returns the copy in holds under h.
+func sharedCopy[T any](in *Interned[T], h Hash) (*T, bool) {
+	in.mu.RLock()
+	defer in.mu.RUnlock()
+	e, ok := in.vals[h]
+	if !ok {
+		return nil, false
+	}
+	return e.v, true
+}
+
+// usesOf reports how many records use the copy under h in in, and whether in holds one.
+func usesOf[T any](in *Interned[T], h Hash) (int, bool) {
+	in.mu.RLock()
+	defer in.mu.RUnlock()
+	e, ok := in.vals[h]
+	if !ok {
+		return 0, false
+	}
+	return e.uses, true
+}
+
+// putRecord publishes one record into c, as a publish of that record alone would.
+func putRecord[T any](c *Collection[T], id string, v *T) {
+	c.putAll([]string{id}, map[string]any{id: v})
+}
+
 // ids returns the IDs of records, for comparison.
 func ids[T any](recs []*T, id func(*T) string) []string {
 	out := make([]string, 0, len(recs))
@@ -359,13 +401,13 @@ func TestLoadAllIndexesAndInterned(t *testing.T) {
 	}
 	g1, _ := f.groups.Get("g1")
 	g2, _ := f.groups.Get("g2")
-	if g1.Set != g2.Set {
-		t.Fatal("equal tags must intern to one hash")
+	if g1.Set == nil || g1.Set != g2.Set {
+		t.Fatal("equal tags must share one copy")
 	}
-	if ts, ok := f.tags.Get(g1.Set); !ok || ts.Tag != "a" {
-		t.Fatalf("interned tag = %+v, %v", ts, ok)
+	if g1.Set.Tag != "a" || !f.held(g1.Set) {
+		t.Fatalf("interned tag = %+v, held %v", g1.Set, f.held(g1.Set))
 	}
-	if got := ids(f.items.List("parent:group", "g1"), func(i *item) string { return i.ID }); !slices.Equal(got, []string{"i1", "i2"}) {
+	if got := ids(f.items.List(ParentIndex(Kind("group")), "g1"), func(i *item) string { return i.ID }); !slices.Equal(got, []string{"i1", "i2"}) {
 		t.Fatalf("children of g1 = %v", got)
 	}
 }
@@ -382,13 +424,13 @@ func TestListOfOneRecordSkipsIDAndSort(t *testing.T) {
 	}
 	f.idOf.Store(0)
 
-	if got := ids(f.items.List("parent:group", "g2"), func(i *item) string { return i.ID }); !slices.Equal(got, []string{"i3"}) {
+	if got := ids(f.items.List(ParentIndex(Kind("group")), "g2"), func(i *item) string { return i.ID }); !slices.Equal(got, []string{"i3"}) {
 		t.Fatalf("children of g2 = %v", got)
 	}
-	if allocs := testing.AllocsPerRun(100, func() { f.items.List("parent:group", "g2") }); !raceEnabled && allocs > 1 {
+	if allocs := testing.AllocsPerRun(100, func() { f.items.List(ParentIndex(Kind("group")), "g2") }); !raceEnabled && allocs > 1 {
 		t.Fatalf("listing one record allocated %v times, want 1", allocs)
 	}
-	if got := ids(f.items.List("parent:group", "g1"), func(i *item) string { return i.ID }); !slices.Equal(got, []string{"i1", "i2"}) {
+	if got := ids(f.items.List(ParentIndex(Kind("group")), "g1"), func(i *item) string { return i.ID }); !slices.Equal(got, []string{"i1", "i2"}) {
 		t.Fatalf("children of g1 = %v", got)
 	}
 	if n := f.idOf.Load(); n != 0 {
@@ -435,7 +477,7 @@ func TestRegistrationErrors(t *testing.T) {
 	if _, err := s.NewTable[string, int](context.Background(), "t"); err == nil {
 		t.Fatal("a duplicate table name must fail")
 	}
-	if _, err := s.RegisterState[int](context.Background(), "st", Kind("nope")); err == nil {
+	if _, err := s.NewTable[string, *int](context.Background(), "st", KeyedBy(Kind("nope"))); err == nil {
 		t.Fatal("state of an unknown kind must fail")
 	}
 	if err := s.Refresh(ctx, []Ref{{Kind: "a", ID: "x"}}); !errors.Is(err, ErrNotLoaded) {
@@ -777,7 +819,7 @@ func TestParentRefreshKeepsAChildThatMovedToAnotherParent(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t)
 	f.load(t)
-	usage, err := f.s.RegisterState[int](context.Background(), "usage", Kind("item"))
+	usage, err := f.s.NewTable[string, *int](context.Background(), "usage", KeyedBy(Kind("item")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -789,10 +831,10 @@ func TestParentRefreshKeepsAChildThatMovedToAnotherParent(t *testing.T) {
 	if it, ok := f.items.Get("i2"); !ok || it.GroupID != "g2" {
 		t.Fatalf("i2 = %+v, %v; want it kept under its new parent g2", it, ok)
 	}
-	if got := ids(f.items.List("parent:group", "g2"), func(i *item) string { return i.ID }); !slices.Equal(got, []string{"i2", "i3"}) {
+	if got := ids(f.items.List(ParentIndex("group"), "g2"), func(i *item) string { return i.ID }); !slices.Equal(got, []string{"i2", "i3"}) {
 		t.Fatalf("children of g2 = %v", got)
 	}
-	if got := ids(f.items.List("parent:group", "g1"), func(i *item) string { return i.ID }); !slices.Equal(got, []string{"i1"}) {
+	if got := ids(f.items.List(ParentIndex("group"), "g1"), func(i *item) string { return i.ID }); !slices.Equal(got, []string{"i1"}) {
 		t.Fatalf("children of g1 = %v", got)
 	}
 	if v, ok := usage.Get("i2"); !ok || *v != 7 {
@@ -915,6 +957,158 @@ func TestSubscribers(t *testing.T) {
 	}
 }
 
+// TestInternsGivesEveryRecordTheSharedCopy checks that records whose loader built equal values hold
+// one shared copy, counted once per record; that a refresh finding a record unchanged keeps its copy
+// and the count; that a record whose value changes moves its use to the new copy; and that a nil
+// field holds nothing.
+func TestInternsGivesEveryRecordTheSharedCopy(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t)
+	f.load(t)
+	g1, _ := f.groups.Get("g1")
+	g2, _ := f.groups.Get("g2")
+	g3, _ := f.groups.Get("g3")
+	a := g1.Set
+	if a == nil || a != g2.Set {
+		t.Fatal("g1 and g2 must share one copy of tag a")
+	}
+	if g3.Set != nil {
+		t.Fatal("a group with no tag holds no copy")
+	}
+	ha := f.tags.hash(a)
+	if uses, _ := usesOf(f.tags, ha); uses != 2 {
+		t.Fatalf("tag a has %d uses, want 2", uses)
+	}
+
+	f.refresh(t, Ref{Kind: "group", ID: "g1"})
+	if g, _ := f.groups.Get("g1"); g.Set != a {
+		t.Fatal("a record a refresh finds unchanged keeps the shared copy")
+	}
+	if uses, _ := usesOf(f.tags, ha); uses != 2 {
+		t.Fatalf("an unchanged refresh moved tag a to %d uses, want 2", uses)
+	}
+
+	f.mustExec(t, f.db.Model(&groupRow{}).Where("id = ?", "g1").Update("tag", "b"))
+	f.refresh(t, Ref{Kind: "group", ID: "g1"})
+	g1, _ = f.groups.Get("g1")
+	if g1.Set == nil || g1.Set.Tag != "b" {
+		t.Fatalf("g1 holds %+v, want tag b", g1.Set)
+	}
+	if uses, _ := usesOf(f.tags, ha); uses != 1 {
+		t.Fatalf("tag a has %d uses after g1 moved off it, want 1", uses)
+	}
+	if uses, _ := usesOf(f.tags, f.tags.hash(g1.Set)); uses != 1 {
+		t.Fatalf("tag b has %d uses, want 1", uses)
+	}
+	f.refresh(t, Ref{Kind: "group", ID: "g2", Remove: true})
+	if uses, held := usesOf(f.tags, ha); uses != 0 || !held {
+		t.Fatalf("tag a: %d uses, held %v; want none, kept for the grace period", uses, held)
+	}
+}
+
+// pairRec is a record with two interned parts.
+type pairRec struct {
+	ID   string
+	A, B *tagSet
+}
+
+// TestInternsSeveralPartsOfOneRecord checks that a record can intern more than one part, each in its
+// own pool and counted there, through LoadRecords as well as a load.
+func TestInternsSeveralPartsOfOneRecord(t *testing.T) {
+	s := newStore()
+	t.Cleanup(s.Close)
+	hash := func(ts *tagSet) Hash { return md5.Sum([]byte(ts.Tag)) }
+	left, err := s.RegisterInterned(Kind("left"), hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	right, err := s.RegisterInterned(Kind("right"), hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := emptyLoader[pairRec]()
+	load.ID = func(p *pairRec) string { return p.ID }
+	pairs, err := s.Register(Kind("pair"), nil, load,
+		Interns(left, func(p *pairRec) **tagSet { return &p.A }),
+		Interns(right, func(p *pairRec) **tagSet { return &p.B }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LoadRecords(context.Background(), []Record{
+		Rec(pairs, &pairRec{ID: "p1", A: &tagSet{Tag: "x"}, B: &tagSet{Tag: "y"}}),
+		Rec(pairs, &pairRec{ID: "p2", A: &tagSet{Tag: "x"}, B: &tagSet{Tag: "z"}}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p1, _ := pairs.Get("p1")
+	p2, _ := pairs.Get("p2")
+	if p1.A != p2.A {
+		t.Fatal("equal first parts must share one copy")
+	}
+	if p1.B == p2.B {
+		t.Fatal("different second parts must not")
+	}
+	for _, c := range []struct {
+		in   *Interned[tagSet]
+		tag  string
+		want int
+	}{{left, "x", 2}, {right, "y", 1}, {right, "z", 1}, {right, "x", 0}} {
+		if uses, _ := usesOf(c.in, hash(&tagSet{Tag: c.tag})); uses != c.want {
+			t.Fatalf("%s in %s: %d uses, want %d", c.tag, c.in.kind, uses, c.want)
+		}
+	}
+}
+
+// nestRec is a record whose interned value sits in a nested struct that may be absent.
+type nestRec struct {
+	ID string
+	D  *nestPart
+}
+
+// nestPart holds the interned field of a nestRec.
+type nestPart struct{ F *tagSet }
+
+// TestInternsReachesANestedFieldAndSkipsANilParent checks that a part can address a field of a
+// nested struct, and that a part returning nil, as one does for an absent parent, interns nothing.
+func TestInternsReachesANestedFieldAndSkipsANilParent(t *testing.T) {
+	s := newStore()
+	t.Cleanup(s.Close)
+	hash := func(ts *tagSet) Hash { return md5.Sum([]byte(ts.Tag)) }
+	pool, err := s.RegisterInterned(Kind("nested"), hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := emptyLoader[nestRec]()
+	load.ID = func(r *nestRec) string { return r.ID }
+	recs, err := s.Register(Kind("nest"), nil, load, Interns(pool, func(r *nestRec) **tagSet {
+		if r.D == nil {
+			return nil
+		}
+		return &r.D.F
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LoadRecords(context.Background(), []Record{
+		Rec(recs, &nestRec{ID: "a", D: &nestPart{F: &tagSet{Tag: "x"}}}),
+		Rec(recs, &nestRec{ID: "b", D: &nestPart{F: &tagSet{Tag: "x"}}}),
+		Rec(recs, &nestRec{ID: "c"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := recs.Get("a")
+	b, _ := recs.Get("b")
+	if a.D.F != b.D.F {
+		t.Fatal("equal nested values must share one copy")
+	}
+	if uses, _ := usesOf(pool, hash(&tagSet{Tag: "x"})); uses != 2 {
+		t.Fatalf("the nested value has %d uses, want 2", uses)
+	}
+	if c, _ := recs.Get("c"); c.D != nil {
+		t.Fatal("a record with no parent is published as loaded")
+	}
+}
+
 // TestInternedLifetime checks that a value is shared while used and dropped a grace period
 // after the last record stops using it.
 func TestInternedLifetime(t *testing.T) {
@@ -927,25 +1121,26 @@ func TestInternedLifetime(t *testing.T) {
 
 	f.mustExec(t, f.db.Model(&groupRow{}).Where("id = ?", "g1").Update("tag", "b"))
 	f.refresh(t, Ref{Kind: "group", ID: "g1"})
-	if _, ok := f.tags.Get(shared); !ok {
+	if !f.held(shared) {
 		t.Fatal("g2 still uses tag a")
 	}
 
 	f.refresh(t, Ref{Kind: "group", ID: "g2", Remove: true})
-	if _, ok := f.tags.Get(shared); !ok {
-		t.Fatal("an unused value must survive the grace period")
+	*clock = clock.Add(internedGrace - time.Second)
+	f.s.sweep()
+	if !f.held(shared) {
+		t.Fatal("an unused value must survive a sweep within the grace period")
 	}
 	*clock = clock.Add(internedGrace + time.Second)
 	f.s.sweep() // what the background sweeper runs every sweepInterval
-	if _, ok := f.tags.Get(shared); ok {
+	if f.held(shared) {
 		t.Fatal("an unused value must be dropped after the grace period")
 	}
 }
 
-// TestInternedValueOutlivesASlowRefresh: a refresh whose read outlasts the grace period publishes
-// a record whose value it interned before the sweep ran. No record uses the value until the
-// publish, and the sweep must keep it all the same: a record published without its value resolves
-// to nothing until some later read interns the value again.
+// TestInternedValueOutlivesASlowRefresh: a refresh whose read outlasts the grace period, with the
+// sweep running meanwhile, publishes its record holding the shared copy, and the pool keeps it:
+// values are shared as records publish, so no sweep during a read can lose one.
 func TestInternedValueOutlivesASlowRefresh(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t)
@@ -966,38 +1161,36 @@ func TestInternedValueOutlivesASlowRefresh(t *testing.T) {
 	if !ok || g.Tag != "c" {
 		t.Fatalf("g1 = %+v, %v, want it published with tag c", g, ok)
 	}
-	if _, ok := f.tags.Get(g.Set); !ok {
-		t.Fatal("the sweep dropped the value a refresh interned before it published the record that uses it")
+	if !f.held(g.Set) {
+		t.Fatal("the pool does not hold the value of a record a refresh published")
 	}
 	*clock = clock.Add(internedGrace + time.Minute)
 	f.s.sweep()
-	if _, ok := f.tags.Get(g.Set); !ok {
+	if !f.held(g.Set) {
 		t.Fatal("the sweep dropped a value g1 still uses")
 	}
 }
 
-// TestInternedValueOfAFailedSlowRefreshIsSwept: the sweep keeps what a refresh interned only while
-// that refresh runs. One that fails publishes nothing, so once it returns no record uses its value,
-// and the value is swept a grace period later like any other.
-func TestInternedValueOfAFailedSlowRefreshIsSwept(t *testing.T) {
+// TestAFailedRefreshInternsNothing: a refresh that fails publishes nothing, and since values are
+// shared only as records publish, the pool never holds a value only that refresh read.
+func TestAFailedRefreshInternsNothing(t *testing.T) {
 	f := newFixture(t)
 	f.seed(t)
 	clock := setClock(t, time.Unix(1_000_000, 0))
 	f.load(t)
 	f.mustExec(t, f.db.Model(&groupRow{}).Where("id = ?", "g1").Update("tag", "c"))
-	c := f.tags.hash(&tagSet{Tag: "c"})
+	c := &tagSet{Tag: "c"}
 	var reads atomic.Int32
 	var heldWhileReading atomic.Bool
-	// The first read finds g1 and interns its value. The retry for the missing row runs a grace
-	// period later, after a sweep, and fails the refresh.
+	// The first read finds g1 with tag c. The retry for the missing row runs a grace period later,
+	// after a sweep, and fails the refresh.
 	fail := func() error {
 		if reads.Add(1) == 1 {
 			return nil
 		}
 		*clock = clock.Add(internedGrace + time.Minute)
 		f.s.sweep()
-		_, ok := f.tags.Get(c)
-		heldWhileReading.Store(ok)
+		heldWhileReading.Store(f.held(c))
 		return errors.New("connection reset")
 	}
 	f.readErr.Store(&fail)
@@ -1006,16 +1199,14 @@ func TestInternedValueOfAFailedSlowRefreshIsSwept(t *testing.T) {
 	if err == nil {
 		t.Fatal("Refresh = nil, want the retry's error")
 	}
-	if !heldWhileReading.Load() {
-		t.Fatal("the sweep dropped a value a refresh still reading had interned")
+	if heldWhileReading.Load() {
+		t.Fatal("a value only a running read has seen must not be interned before its record publishes")
 	}
 	if g, _ := f.groups.Get("g1"); g.Tag != "a" {
 		t.Fatalf("g1 tag = %q, want a: a failed refresh publishes nothing", g.Tag)
 	}
-	*clock = clock.Add(internedGrace + time.Minute)
-	f.s.sweep()
-	if _, ok := f.tags.Get(c); ok {
-		t.Fatal("a value only a failed refresh interned must be swept once that refresh has returned")
+	if f.held(c) {
+		t.Fatal("a value only a failed refresh read must not be interned")
 	}
 }
 
@@ -1043,8 +1234,22 @@ func TestRefreshKindKeepsInternedValuesUntilItPublishes(t *testing.T) {
 	if !ok || g.Tag != "c" {
 		t.Fatalf("g1 = %+v, %v, want it published with tag c", g, ok)
 	}
-	if _, ok := f.tags.Get(g.Set); !ok {
-		t.Fatal("the sweep dropped the value RefreshKind interned before it published the record that uses it")
+	if !f.held(g.Set) {
+		t.Fatal("the pool does not hold the value of a record RefreshKind published")
+	}
+}
+
+// TestDBIsTheDatabaseLoadAllRead pins DB's load-state contract: nil before LoadAll, then the
+// database LoadAll read, so a caller that reads rows before a refresh reads them where it will.
+func TestDBIsTheDatabaseLoadAllRead(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t)
+	if db := f.s.DB(); db != nil {
+		t.Fatalf("DB before LoadAll = %p, want nil", db)
+	}
+	f.load(t)
+	if db := f.s.DB(); db != f.db {
+		t.Fatalf("DB after LoadAll = %p, want the database it loaded from, %p", db, f.db)
 	}
 }
 
@@ -1062,6 +1267,9 @@ func TestLoadRecords(t *testing.T) {
 	}
 	if err := s.LoadRecords(ctx, []Record{Rec(groups, &group{ID: "g1", Name: "n1"})}); err != nil {
 		t.Fatal(err)
+	}
+	if db := s.DB(); db != nil {
+		t.Fatalf("DB after LoadRecords = %p, want nil: a store loaded from records has no database", db)
 	}
 	if g, ok := groups.Get("g1"); !ok || g.Name != "n1" {
 		t.Fatalf("Get after LoadRecords = %+v, %v", g, ok)
@@ -1278,7 +1486,7 @@ func TestConcurrentReadsDuringRefresh(t *testing.T) {
 					f.groups.Get("g1")
 					f.groups.GetBy("name", "n1")
 					f.groups.List("tag", "a")
-					f.items.List("parent:group", "g1")
+					f.items.List(ParentIndex(Kind("group")), "g1")
 				}
 			}
 		}()
@@ -1306,19 +1514,19 @@ func TestIndexWriteDoesNotCopyTheKeysRecords(t *testing.T) {
 	f.load(t)
 	for i := range 20000 {
 		id := fmt.Sprintf("i%05d", i)
-		f.items.put(id, &item{ID: id, GroupID: "g"})
+		putRecord(f.items, id, &item{ID: id, GroupID: "g"})
 	}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	for i := range 100 {
 		id := fmt.Sprintf("n%03d", i)
-		f.items.put(id, &item{ID: id, GroupID: "g"})
+		putRecord(f.items, id, &item{ID: id, GroupID: "g"})
 	}
 	runtime.ReadMemStats(&after)
 	if grew := after.TotalAlloc - before.TotalAlloc; grew > 1<<20 {
 		t.Fatalf("adding 100 records under a key holding 20000 allocated %d bytes; an index write must not copy the key's records", grew)
 	}
-	if got := len(f.items.List("parent:group", "g")); got != 20100 {
+	if got := len(f.items.List(ParentIndex(Kind("group")), "g")); got != 20100 {
 		t.Fatalf("the key lists %d records, want 20100", got)
 	}
 }
@@ -1329,7 +1537,7 @@ func TestIndexWriteDoesNotCopyTheKeysRecords(t *testing.T) {
 func TestIndexReadsDuringWritesToTheSameKey(t *testing.T) {
 	f := newFixture(t)
 	f.load(t)
-	f.items.put("a-stays", &item{ID: "a-stays", GroupID: "g"})
+	putRecord(f.items, "a-stays", &item{ID: "a-stays", GroupID: "g"})
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 	wg.Add(1)
@@ -1342,7 +1550,7 @@ func TestIndexReadsDuringWritesToTheSameKey(t *testing.T) {
 			default:
 			}
 			id := fmt.Sprintf("b%04d", i%500)
-			f.items.put(id, &item{ID: id, GroupID: "g"})
+			putRecord(f.items, id, &item{ID: id, GroupID: "g"})
 			f.items.remove(id)
 		}
 	}()
@@ -1352,11 +1560,11 @@ func TestIndexReadsDuringWritesToTheSameKey(t *testing.T) {
 		wg.Wait()
 	})
 	for range 2000 {
-		list := f.items.List("parent:group", "g")
+		list := f.items.List(ParentIndex(Kind("group")), "g")
 		if len(list) == 0 || list[0].ID != "a-stays" {
 			t.Fatalf("List lost the record that never left: %d records", len(list))
 		}
-		if got, ok := f.items.GetBy("parent:group", "g"); !ok || got.ID != "a-stays" {
+		if got, ok := f.items.GetBy(ParentIndex(Kind("group")), "g"); !ok || got.ID != "a-stays" {
 			t.Fatalf("GetBy = %v, %v; want the lowest ID, a-stays", got, ok)
 		}
 	}
@@ -1409,7 +1617,7 @@ func TestSubscriberCannotChangeTheStore(t *testing.T) {
 	f.groups.Subscribe(func(ctx context.Context, _ []Change[group]) {
 		var r result
 		_, r.newTable = f.s.NewTable[string, int](ctx, "from-subscriber")
-		_, r.state = f.s.RegisterState[int](ctx, "state-from-subscriber", Kind("group"))
+		_, r.state = f.s.NewTable[string, *int](ctx, "state-from-subscriber", KeyedBy(Kind("group")))
 		r.drop = f.s.DropTable(ctx, "from-subscriber")
 		_, r.register = f.s.Register(Kind("late"), nil, emptyLoader[owner]())
 		_, r.interned = f.s.RegisterInterned(Kind("late_set"), func(ts *tagSet) Hash { return Hash{} })
@@ -1445,7 +1653,7 @@ func TestSubscriberCannotChangeTheStore(t *testing.T) {
 	case <-deadline:
 		t.Fatal("the subscriber never ran")
 	}
-	for name, err := range map[string]error{"NewTable": r.newTable, "RegisterState": r.state, "DropTable": r.drop, "Load": r.load, "RefreshKind": r.refreshKind} {
+	for name, err := range map[string]error{"NewTable": r.newTable, "NewTable KeyedBy": r.state, "DropTable": r.drop, "Load": r.load, "RefreshKind": r.refreshKind} {
 		if !errors.Is(err, ErrInSubscriber) {
 			t.Errorf("%s from a subscriber = %v, want ErrInSubscriber", name, err)
 		}
@@ -1473,6 +1681,11 @@ func TestUniqueIndexRefusesASecondRecord(t *testing.T) {
 	}
 	if conflict.Index != "name" || conflict.Key != "n1" || !slices.Equal(conflict.IDs, []string{"g1", "g4"}) {
 		t.Fatalf("conflict = %+v", conflict)
+	}
+	// A unique key can be a credential (a virtual key's value), and callers log this error, so its
+	// message names the kind, the index and the records but never the key.
+	if msg := err.Error(); strings.Contains(msg, conflict.Key) || !strings.Contains(msg, "g4") || !strings.Contains(msg, "name") {
+		t.Fatalf("error message %q must name the records and the index but not the key", msg)
 	}
 	if _, ok := f.groups.Get("g4"); ok {
 		t.Fatal("a refused refresh must publish nothing")
@@ -1518,10 +1731,10 @@ func TestUniqueIndexFollowsAChainOfRenames(t *testing.T) {
 }
 
 // TestUniqueIndexHandsAKeyOverInOneStep checks that while one publish moves a unique key from one
-// record to another, a reader finds one record under the key, never both. A publish writes the
-// record taking the key before the one giving it up when the taker's ID sorts first, and writes every
-// removal after the upserts and their subscribers, so a key that held both for that span would list
-// two records and GetBy would return whichever ID sorts first.
+// record to another, a reader finds exactly one record under the key: never both, and never none.
+// A publish adds every record's keys before it drops any, whichever of the two records sorts
+// first, and writes every removal after the upserts and their subscribers, so a key that held both
+// for that span would list two records, and one dropped before it was taken would list none.
 func TestUniqueIndexHandsAKeyOverInOneStep(t *testing.T) {
 	groupID := func(g *group) string { return g.ID }
 	t.Run("from a renamed record", func(t *testing.T) {
@@ -1554,6 +1767,31 @@ func TestUniqueIndexHandsAKeyOverInOneStep(t *testing.T) {
 			t.Fatalf("n9 = %+v, want the renamed g2", g)
 		}
 	})
+	t.Run("to a record that sorts after the giver", func(t *testing.T) {
+		f := newFixture(t)
+		f.seed(t)
+		f.load(t)
+		// g1 gives n1 up and g4 takes it. g4's refresh re-reads g1, the key's holder in memory, so one
+		// publish writes g1 and then g4; the hook reads the key each time the publish reads a name.
+		f.mustExec(t, f.db.Model(&groupRow{}).Where("id = ?", "g1").Update("name", "n9"))
+		f.mustExec(t, f.db.Create(&groupRow{ID: "g4", Name: "n1"}))
+		var seen [][]string
+		hook := func(*group) { seen = append(seen, ids(f.groups.List("name", "n1"), groupID)) }
+		f.nameHook.Store(&hook)
+		f.refresh(t, Ref{Kind: "group", ID: "g4"})
+		f.nameHook.Store(nil)
+		if len(seen) == 0 {
+			t.Fatal("the publish never read a name")
+		}
+		for _, got := range seen {
+			if len(got) != 1 {
+				t.Fatalf("n1 listed %v during the publish, want one holder: g1 before the handover, g4 after", got)
+			}
+		}
+		if g, ok := f.groups.GetBy("name", "n1"); !ok || g.ID != "g4" {
+			t.Fatalf("n1 = %+v, want g4", g)
+		}
+	})
 	t.Run("from a removed record", func(t *testing.T) {
 		f := newFixture(t)
 		f.seed(t)
@@ -1583,6 +1821,44 @@ func TestUniqueIndexHandsAKeyOverInOneStep(t *testing.T) {
 			t.Fatal("g3's row is gone, so its record must be removed")
 		}
 	})
+}
+
+// TestMultiIndexKeyPassedOnInOnePublishIsNeverMissing checks that a multi index key passing from
+// one record to another in one publish is never missing to a reader, whichever of the two sorts
+// first. A prompt's latest version works this way: the new version takes the prompt's key and the
+// old one gives it up in the same publish, and a reader between the two writes must still find a
+// version.
+func TestMultiIndexKeyPassedOnInOnePublishIsNeverMissing(t *testing.T) {
+	groupID := func(g *group) string { return g.ID }
+	for _, tc := range []struct{ name, giver, taker string }{
+		{"giver sorts first", "g1", "g3"},
+		{"taker sorts first", "g3", "g1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.seed(t)
+			f.mustExec(t, f.db.Model(&groupRow{}).Where("id = ?", tc.giver).Update("tag", "z"))
+			f.load(t)
+			f.mustExec(t, f.db.Model(&groupRow{}).Where("id = ?", tc.giver).Update("tag", "y"))
+			f.mustExec(t, f.db.Model(&groupRow{}).Where("id = ?", tc.taker).Update("tag", "z"))
+			var seen [][]string
+			hook := func(*group) { seen = append(seen, ids(f.groups.List("tag", "z"), groupID)) }
+			f.usesHook.Store(&hook)
+			f.refresh(t, Ref{Kind: "group", ID: tc.giver}, Ref{Kind: "group", ID: tc.taker})
+			f.usesHook.Store(nil)
+			if len(seen) == 0 {
+				t.Fatal("the publish never read a tag set")
+			}
+			for _, got := range seen {
+				if len(got) == 0 {
+					t.Fatalf("tag z listed no record during the publish (reads %v), want the giver or the taker", seen)
+				}
+			}
+			if got := ids(f.groups.List("tag", "z"), groupID); !slices.Equal(got, []string{tc.taker}) {
+				t.Fatalf("tag z = %v after the publish, want [%s]", got, tc.taker)
+			}
+		})
+	}
 }
 
 // TestLoadRefusesDuplicateUniqueKeys checks that boot fails, naming both records, when the rows
@@ -1640,8 +1916,8 @@ func TestInternalTablesAreReserved(t *testing.T) {
 	if _, err := f.s.NewTable[string, int](ctx, "internal:mine"); err == nil {
 		t.Fatal("NewTable must refuse an internal: name")
 	}
-	if _, err := f.s.RegisterState[int](ctx, "internal:mine", Kind("group")); err == nil {
-		t.Fatal("RegisterState must refuse an internal: name")
+	if _, err := f.s.NewTable[string, *int](ctx, "internal:mine", KeyedBy(Kind("group"))); err == nil {
+		t.Fatal("NewTable KeyedBy a kind must refuse an internal: name")
 	}
 	if err := f.s.DropTable(ctx, "internal:negative_item"); err == nil {
 		t.Fatal("DropTable must refuse an internal: name")
@@ -1672,7 +1948,7 @@ func TestIndexHoldsALoneRecordInline(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	for i := range recs {
-		ix.move(ids[i], nil, recs[i])
+		ix.add(ids[i], recs[i])
 	}
 	runtime.GC()
 	runtime.GC()
@@ -1685,13 +1961,13 @@ func TestIndexHoldsALoneRecordInline(t *testing.T) {
 
 	label := recs[0].Label
 	extra := &item{ID: "z", Label: label}
-	ix.move("z", nil, extra)
+	ix.add("z", extra)
 	ix.data.view(label, func(s keySlot[item], ok bool) {
 		if !ok || s.many == nil || len(s.many) != 2 {
 			t.Fatalf("a second record must turn the key into a map: %+v", s)
 		}
 	})
-	ix.move("z", extra, nil)
+	ix.drop("z", extra, nil)
 	ix.data.view(label, func(s keySlot[item], ok bool) {
 		if !ok || s.many != nil || s.rec != recs[0] {
 			t.Fatalf("dropping back to one record must hold it inline again: %+v", s)
@@ -2173,7 +2449,7 @@ func TestReadGroupDropsIdleState(t *testing.T) {
 // generation, moving between the two as it is written, and that every read and sweep sees both.
 func TestTableKeepsEntriesThatNeverExpireAsTheirValueAlone(t *testing.T) {
 	clock := setClock(t, time.Unix(1000, 0))
-	tb := newTable[string, int](tableOptions{})
+	tb := newTable[string, int]("t", tableOptions{})
 	plain := func(k string) bool {
 		sh := tb.shard(k)
 		_, inPlain := sh.plain[k]
@@ -2213,7 +2489,7 @@ func TestTableKeepsEntriesThatNeverExpireAsTheirValueAlone(t *testing.T) {
 	}
 
 	gen := uint64(0)
-	memo := newTable[string, int](tableOptions{gen: func() uint64 { return gen }})
+	memo := newTable[string, int]("m", tableOptions{gen: func() uint64 { return gen }})
 	memo.Put("k", 1)
 	if v, ok := memo.Get("k"); !ok || v != 1 {
 		t.Fatal("a memo entry under generation zero is not read")

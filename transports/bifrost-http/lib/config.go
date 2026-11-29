@@ -40,7 +40,6 @@ import (
 	"github.com/maximhq/bifrost/framework/encrypt"
 	"github.com/maximhq/bifrost/framework/envutils"
 	"github.com/maximhq/bifrost/framework/featureflags"
-	"github.com/maximhq/bifrost/framework/kvstore"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
@@ -57,6 +56,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
 	"github.com/maximhq/bifrost/plugins/maxim"
+	"github.com/maximhq/bifrost/plugins/modelcatalogresolver"
 	"github.com/maximhq/bifrost/plugins/otel"
 	"github.com/maximhq/bifrost/plugins/prompts"
 	"github.com/maximhq/bifrost/plugins/routing"
@@ -90,9 +90,8 @@ type HandlerStore interface {
 	GetAsyncJobExecutor() *logstore.AsyncJobExecutor
 	// GetAsyncJobResultTTL returns the default TTL for async job results in seconds.
 	GetAsyncJobResultTTL() int
-	// GetKVStore returns the shared in-memory kvstore instance.
-	// Returns nil if not initialized.
-	GetKVStore() *kvstore.Store
+	// GetSharedTables returns the tables that keep state between requests.
+	GetSharedTables() *SharedTables
 	// GetMCPHeaderCombinedAllowlist returns the combined allowlist for MCP headers
 	GetMCPHeaderCombinedAllowlist() schemas.WhiteList
 	// ShouldAllowPerRequestStorageOverride returns whether per-request overrides for content storage are permitted
@@ -164,6 +163,24 @@ func GetBuiltinPluginNames() []string {
 // IsBuiltinPlugin checks if a plugin is a built-in plugin
 func IsBuiltinPlugin(name string) bool {
 	return slices.Contains(builtinPluginNames, name)
+}
+
+// fixedBuiltinPluginNames are the built-in plugins Bifrost configures itself, from the client
+// config, the model catalog or their own APIs rather than a plugin config: the plugins API refuses
+// to create, change or delete them.
+var fixedBuiltinPluginNames = []string{
+	governance.PluginName,
+	routing.PluginName,
+	logging.PluginName,
+	prompts.PluginName,
+	compat.PluginName,
+	modelcatalogresolver.PluginName,
+}
+
+// IsFixedBuiltinPlugin reports whether name is a built-in plugin the plugins API may not create,
+// change or delete.
+func IsFixedBuiltinPlugin(name string) bool {
+	return slices.Contains(fixedBuiltinPluginNames, name)
 }
 
 // pluginOrderInfo stores ordering metadata for a plugin.
@@ -254,6 +271,7 @@ type ConfigData struct {
 	// per-process generated value.
 	SetupToken         *schemas.SecretVar                    `json:"setup_token,omitempty"`
 	Providers          map[string]configstore.ProviderConfig `json:"providers"`
+	ProviderKeys       map[string][]schemas.Key              `json:"-"` // each provider's "keys", split off its providers entry by UnmarshalJSON
 	FrameworkConfig    *framework.FrameworkConfig            `json:"framework,omitempty"`
 	MCP                *MCPFileConfig                        `json:"mcp,omitempty"`
 	Webhooks           []*WebhookEndpointConfig              `json:"webhooks,omitempty"`
@@ -580,6 +598,15 @@ func (cd *ConfigData) governanceSectionPresent(name string) bool {
 	}
 }
 
+// providerFileEntry is one entry of config.json's "providers": the provider's configuration with
+// its keys nested inside, the file's shape. It exists only to decode that shape: UnmarshalJSON
+// splits each entry into ConfigData.Providers and ConfigData.ProviderKeys as it reads it, so no
+// value past the parser holds a provider and its keys together.
+type providerFileEntry struct {
+	Keys []schemas.Key `json:"keys"`
+	configstore.ProviderConfig
+}
+
 // UnmarshalJSON unmarshals the ConfigData from JSON using internal unmarshallers
 // for VectorStoreConfig, ConfigStoreConfig, and LogsStoreConfig to ensure proper
 // type safety and configuration parsing.
@@ -595,33 +622,33 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 
 	// First, unmarshal into a temporary struct to get all fields except the complex configs
 	type TempConfigData struct {
-		Version            int                                   `json:"version,omitempty"`
-		EnvLabel           string                                `json:"env_label,omitempty"`
-		DisableOnboarding  *bool                                 `json:"disable_onboarding,omitempty"`
-		SourceOfTruth      string                                `json:"source_of_truth,omitempty"`
-		FrameworkConfig    json.RawMessage                       `json:"framework,omitempty"`
-		Server             *ServerConfig                         `json:"server,omitempty"`
-		Client             *configstore.ClientConfig             `json:"client"`
-		EncryptionKey      *schemas.SecretVar                    `json:"encryption_key"`
-		AuthConfig         *configstore.AuthConfig               `json:"auth_config,omitempty"`
-		SetupToken         *schemas.SecretVar                    `json:"setup_token,omitempty"`
-		Providers          map[string]configstore.ProviderConfig `json:"providers"`
-		MCP                *MCPFileConfig                        `json:"mcp,omitempty"`
-		Webhooks           []*WebhookEndpointConfig              `json:"webhooks,omitempty"`
-		Agents             []*AgentRegistrationFileConfig        `json:"agents,omitempty"`
-		Relays             []*schemas.RelayConfig                `json:"relays,omitempty"`
-		DatasheetOverrides []DatasheetOverrideFileConfig         `json:"datasheet_overrides,omitempty"`
-		ModelRouters       []configstore.ModelRouter             `json:"model_routers,omitempty"`
-		Governance         *configstore.GovernanceConfig         `json:"governance,omitempty"`
-		VectorStoreConfig  json.RawMessage                       `json:"vector_store,omitempty"`
-		ConfigStoreConfig  json.RawMessage                       `json:"config_store,omitempty"`
-		LogsStoreConfig    json.RawMessage                       `json:"logs_store,omitempty"`
-		Plugins            []*schemas.PluginConfig               `json:"plugins,omitempty"`
-		WebSocket          *schemas.WebSocketConfig              `json:"websocket,omitempty"`
-		FeatureFlags       *FeatureFlagsFileConfig               `json:"feature_flags,omitempty"`
-		ProxyConfig        *GlobalProxyFileConfig                `json:"proxy_config,omitempty"`
-		Warp               *WarpFileConfig                       `json:"warp,omitempty"`
-		SkillsRegistry     *SkillsRegistryConfig                 `json:"skills_registry,omitempty"`
+		Version            int                            `json:"version,omitempty"`
+		EnvLabel           string                         `json:"env_label,omitempty"`
+		DisableOnboarding  *bool                          `json:"disable_onboarding,omitempty"`
+		SourceOfTruth      string                         `json:"source_of_truth,omitempty"`
+		FrameworkConfig    json.RawMessage                `json:"framework,omitempty"`
+		Server             *ServerConfig                  `json:"server,omitempty"`
+		Client             *configstore.ClientConfig      `json:"client"`
+		EncryptionKey      *schemas.SecretVar             `json:"encryption_key"`
+		AuthConfig         *configstore.AuthConfig        `json:"auth_config,omitempty"`
+		SetupToken         *schemas.SecretVar             `json:"setup_token,omitempty"`
+		Providers          map[string]providerFileEntry   `json:"providers"`
+		MCP                *MCPFileConfig                 `json:"mcp,omitempty"`
+		Webhooks           []*WebhookEndpointConfig       `json:"webhooks,omitempty"`
+		Agents             []*AgentRegistrationFileConfig `json:"agents,omitempty"`
+		Relays             []*schemas.RelayConfig         `json:"relays,omitempty"`
+		DatasheetOverrides []DatasheetOverrideFileConfig  `json:"datasheet_overrides,omitempty"`
+		ModelRouters       []configstore.ModelRouter      `json:"model_routers,omitempty"`
+		Governance         *configstore.GovernanceConfig  `json:"governance,omitempty"`
+		VectorStoreConfig  json.RawMessage                `json:"vector_store,omitempty"`
+		ConfigStoreConfig  json.RawMessage                `json:"config_store,omitempty"`
+		LogsStoreConfig    json.RawMessage                `json:"logs_store,omitempty"`
+		Plugins            []*schemas.PluginConfig        `json:"plugins,omitempty"`
+		WebSocket          *schemas.WebSocketConfig       `json:"websocket,omitempty"`
+		FeatureFlags       *FeatureFlagsFileConfig        `json:"feature_flags,omitempty"`
+		ProxyConfig        *GlobalProxyFileConfig         `json:"proxy_config,omitempty"`
+		Warp               *WarpFileConfig                `json:"warp,omitempty"`
+		SkillsRegistry     *SkillsRegistryConfig          `json:"skills_registry,omitempty"`
 	}
 
 	var temp TempConfigData
@@ -639,7 +666,15 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 	cd.EncryptionKey = temp.EncryptionKey
 	cd.AuthConfig = temp.AuthConfig
 	cd.SetupToken = temp.SetupToken
-	cd.Providers = temp.Providers
+	cd.Providers, cd.ProviderKeys = nil, nil
+	if temp.Providers != nil {
+		cd.Providers = make(map[string]configstore.ProviderConfig, len(temp.Providers))
+		cd.ProviderKeys = make(map[string][]schemas.Key, len(temp.Providers))
+		for name, entry := range temp.Providers {
+			cd.Providers[name] = entry.ProviderConfig
+			cd.ProviderKeys[name] = entry.Keys
+		}
+	}
 	cd.MCP = temp.MCP
 	cd.Webhooks = temp.Webhooks
 	cd.Agents = temp.Agents
@@ -673,9 +708,12 @@ func (cd *ConfigData) UnmarshalJSON(data []byte) error {
 		}
 	}
 	cd.SkillsRegistry = temp.SkillsRegistry
-	// Initialize providers map if nil
+	// Initialize providers maps if nil
 	if cd.Providers == nil {
 		cd.Providers = make(map[string]configstore.ProviderConfig)
+	}
+	if cd.ProviderKeys == nil {
+		cd.ProviderKeys = make(map[string][]schemas.Key)
 	}
 
 	// Parse VectorStoreConfig using its internal unmarshaler
@@ -738,10 +776,8 @@ type GovernanceFileSync struct {
 //   - Support for provider-specific key configurations (Azure, Vertex, Bedrock)
 //   - Lock-free plugin reads via atomic.Pointer for minimal hot-path latency
 type Config struct {
-	Mu              sync.RWMutex // Exported for direct access from handlers (governance plugin)
-	muWebhooks      sync.RWMutex
-	muEnabledAgents sync.RWMutex
-	client          *bifrost.Bifrost
+	Mu     sync.RWMutex // Exported for direct access from handlers (governance plugin)
+	client *bifrost.Bifrost
 
 	// fileVirtualMCPs are the mcp.virtual_mcps declarations from the last config.json load, kept so a
 	// client registered later can be linked into the declarations that name it. Guarded by
@@ -776,17 +812,16 @@ type Config struct {
 	// insert and never rotated, so it is identical across nodes and immutable for
 	// the process lifetime. Caching it here lets the JWKS, token-issuance, and
 	// JWT-verify paths share a single load — sparing each a DB read + private-key
-	// decrypt per request — through one invalidation point. See
-	// GetOAuth2SigningKey.
-	oauth2SigningKey atomic.Pointer[configstoreTables.OAuth2SigningKey]
-
-	// enabledAgents mirrors MCP's config-owned allow-by-default lookup: membership
-	// means the registration is enabled and the value is AllowByDefault.
-	enabledAgents map[string]bool
+	// decrypt per request, through one invalidation point. It is a live-store
+	// cache with one entry, created by AttachLiveStore. See GetOAuth2SigningKey.
+	oauth2SigningKey *livestore.Cache[*configstoreTables.OAuth2SigningKey]
 
 	// boot holds the configuration LoadConfig assembles, until loadLiveStore has loaded the live
 	// store and drops it.
 	boot *bootConfig
+	// mcpHeaderAllowlist is the MCP header allowlist view: every MCP client's allowed extra headers
+	// combined, rebuilt when a client changes (see AttachLiveStore). Read-only.
+	mcpHeaderAllowlist atomic.Pointer[schemas.WhiteList]
 
 	// In-memory storage
 	ServerConfig     *ServerConfig
@@ -807,14 +842,6 @@ type Config struct {
 	// ConfigData.SetupToken / resolveSetupToken). Empty when the operator hasn't
 	// configured one. Never persisted — read fresh from config/env on every boot.
 	SetupToken string
-
-	// webhookEndpoints serves webhook endpoint config to the request path and
-	// the delivery worker without database reads. Guarded by muWebhooks;
-	// handlers mutate it in lockstep with every database write. Operational
-	// counters are deliberately not mirrored here — reads that need them go
-	// to the store.
-	webhookEndpoints       map[string]*configstoreTables.TableWebhookEndpoint // keyed by ID
-	webhookEndpointsByName map[string]string                                  // unique name -> ID
 
 	// Plugin Storage (SINGLE SOURCE OF TRUTH)
 	// All plugins are stored in BasePlugins. Interface-specific caches are
@@ -857,8 +884,10 @@ type Config struct {
 
 	// Async job executor (initialized during setup if LogsStore + governance are available)
 	AsyncJobExecutor *logstore.AsyncJobExecutor
-	// Shared in-memory kvstore for transport-level protocol coordination.
-	KVStore *kvstore.Store
+	// SharedTables holds the live-store tables that keep state between requests: session state,
+	// routing's warm coordination, poll leases and transport-level protocol state.
+	// AttachLiveStore creates them on the live store.
+	SharedTables *SharedTables
 
 	// Process-wide feature flag store. Flags are code-declared via
 	// featureflags.Register; this struct holds the effective state with
@@ -941,16 +970,11 @@ var DefaultClientConfig = configstore.ClientConfig{
 // tools_to_execute already meant "skip this client" in v1.4.x, so the behavior is unchanged.
 func applyV1Compat(configData *ConfigData) {
 	// 1. Provider key models
-	for providerName, providerCfg := range configData.Providers {
-		changed := false
-		for i := range providerCfg.Keys {
-			if len(providerCfg.Keys[i].Models) == 0 {
-				providerCfg.Keys[i].Models = schemas.WhiteList{"*"}
-				changed = true
+	for _, keys := range configData.ProviderKeys {
+		for i := range keys {
+			if len(keys[i].Models) == 0 {
+				keys[i].Models = schemas.WhiteList{"*"}
 			}
-		}
-		if changed {
-			configData.Providers[providerName] = providerCfg
 		}
 	}
 
@@ -1282,14 +1306,6 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	if err := initStores(ctx, config, &configData, configDBPath, logsDBPath); err != nil {
 		return nil, err
 	}
-	// 3. KV store
-	if err := initKVStore(config); err != nil {
-		return nil, err
-	}
-	// 3a. Feature flags (after ConfigStore from initStores, before handlers)
-	if err := initFeatureFlags(ctx, config, &configData); err != nil {
-		return nil, err
-	}
 	// 4. Client config (store → file → defaults)
 	if err := loadClientConfig(ctx, config, &configData); err != nil {
 		return nil, err
@@ -1349,7 +1365,8 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	loadPlugins(ctx, config, &configData)
 	// 11. Skills registry (after plugins, before framework)
 	loadSkillsRegistry(ctx, config, &configData)
-	// 12. Framework config and pricing manager
+	// 12. Framework config and pricing manager. The live store is created first, empty, since the
+	// per-user MCP providers keep their caches in it; it is filled in step 17.
 	// PUT /api/config refuses an openapi_url outside the app directory; config.json
 	// gets the same rule. An env reference is checked once resolved, in
 	// ResolveFrameworkPricingConfig.
@@ -1358,7 +1375,16 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 			return nil, fmt.Errorf("openapi_url %w", err)
 		}
 	}
-	initFrameworkConfig(ctx, config, &configData)
+	if err := attachLiveStore(config); err != nil {
+		return nil, err
+	}
+	// 12a. Feature flags, kept in the live store (nothing reads them before the server starts)
+	if err := initFeatureFlags(ctx, config, &configData); err != nil {
+		return nil, err
+	}
+	if err := initFrameworkConfig(ctx, config, &configData); err != nil {
+		return nil, err
+	}
 	// 13. Encryption sync
 	syncEncryption(ctx, config)
 	// 14. Env label (config.json takes precedence over BIFROST_ENV_LABEL env var)
@@ -1402,6 +1428,16 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	if err := loadLiveStore(ctx, config); err != nil {
 		return nil, err
 	}
+	// Shared clients' tools, written to their rows in the background: a state table of the live
+	// store, filled from the rows, since the clients' records carry no tools.
+	sharedDiscoveries, err := mcpdiscovery.NewSharedStore(config.ConfigStore, config.LiveStore, logger)
+	if err != nil {
+		return nil, err
+	}
+	if err := sharedDiscoveries.Load(ctx); err != nil {
+		return nil, err
+	}
+	config.MCPSharedDiscoveryStore = sharedDiscoveries
 	return config, nil
 }
 
@@ -2061,13 +2097,16 @@ func applyToolManagerToClientConfig(cc *configstore.ClientConfig, tm *schemas.MC
 	}
 }
 
-// loadProviders loads and merges providers from file with store using hash reconciliation
+// loadProviders loads and merges providers from file with store using hash reconciliation. A
+// provider's configuration and its keys are kept in two maps keyed by provider, read from the
+// store's provider and key rows and from config.json, where ConfigData has already split them.
 func loadProviders(ctx context.Context, config *Config, configData *ConfigData) error {
 	var providersInConfigStore map[schemas.ModelProvider]configstore.ProviderConfig
-	var err error
+	keysInConfigStore := make(map[schemas.ModelProvider][]schemas.Key)
 	if config.ConfigStore != nil {
 		logger.Debug("getting providers config from store")
-		providersInConfigStore, err = config.ConfigStore.GetProvidersConfig(ctx)
+		var err error
+		providersInConfigStore, keysInConfigStore, err = readStoredProviders(ctx, config.ConfigStore)
 		if err != nil {
 			logger.Warn("failed to get providers config from store: %v", err)
 		}
@@ -2076,69 +2115,111 @@ func loadProviders(ctx context.Context, config *Config, configData *ConfigData) 
 		logger.Debug("no providers config found in store, processing from config file")
 		providersInConfigStore = make(map[schemas.ModelProvider]configstore.ProviderConfig)
 	}
-	existingProvidersForPrune := providersInConfigStore
+	existingProvidersForPrune, existingKeysForPrune := providersInConfigStore, keysInConfigStore
 	providersSectionPresent := configData.sectionPresent("providers")
 	if configData.isConfigJSONSourceOfTruth() && providersSectionPresent {
 		logger.Debug("source_of_truth=config.json: syncing providers exactly from config file")
 		authoritativeProviders := make(map[schemas.ModelProvider]configstore.ProviderConfig, len(configData.Providers))
+		authoritativeKeys := make(map[schemas.ModelProvider][]schemas.Key, len(configData.Providers))
 		for providerName, providerCfgInFile := range configData.Providers {
 			provider := schemas.ModelProvider(strings.ToLower(providerName))
 			existingCfg, exists := providersInConfigStore[provider]
-			processAuthoritativeProvider(providerName, providerCfgInFile, existingCfg, exists, authoritativeProviders)
+			processAuthoritativeProvider(providerName, providerCfgInFile, configData.ProviderKeys[providerName], existingCfg, keysInConfigStore[provider], exists, authoritativeProviders, authoritativeKeys)
 		}
-		providersInConfigStore = authoritativeProviders
+		providersInConfigStore, keysInConfigStore = authoritativeProviders, authoritativeKeys
 	} else {
 		// Process provider configurations from file
 		if len(configData.Providers) > 0 {
 			for providerName, providerCfgInFile := range configData.Providers {
-				if err = processProvider(config, providerName, providerCfgInFile, providersInConfigStore); err != nil {
+				if err := processProvider(config, providerName, providerCfgInFile, configData.ProviderKeys[providerName], providersInConfigStore, keysInConfigStore); err != nil {
 					logger.Warn("failed to process provider %s: %v", providerName, err)
 				}
 			}
 		} else if len(providersInConfigStore) == 0 && (!configData.isConfigJSONSourceOfTruth() || providersSectionPresent) {
 			// No providers in file and none in DB — auto-detect from environment
-			autoDetectProviders(providersInConfigStore)
+			autoDetectProviders(providersInConfigStore, keysInConfigStore)
 		}
 	}
 	// Update store and config
 	if config.ConfigStore != nil {
 		logger.Debug("updating providers config in store")
+		var err error
 		if configData.isConfigJSONSourceOfTruth() && providersSectionPresent {
-			err = syncAuthoritativeProvidersInStore(ctx, config.ConfigStore, existingProvidersForPrune, providersInConfigStore)
+			err = syncAuthoritativeProvidersInStore(ctx, config.ConfigStore, existingProvidersForPrune, existingKeysForPrune, providersInConfigStore, keysInConfigStore)
 		} else {
-			err = config.ConfigStore.UpdateProvidersConfig(ctx, providersInConfigStore)
+			err = config.ConfigStore.UpdateProvidersConfig(ctx, providersInConfigStore, keysInConfigStore)
 		}
 		if err != nil {
 			logger.Fatal("failed to update providers config: %v", err)
 		}
 	}
 	config.boot.providers = providersInConfigStore
+	config.boot.providerKeys = keysInConfigStore
 	return nil
 }
 
-// syncAuthoritativeProvidersInStore persists providers and deletes DB-only providers and keys.
+// readStoredProviders reads every stored provider's configuration and, in one more query, the keys
+// of all of them in creation order, grouped by provider: the two reads the provider read with its
+// keys preloaded made. When either read fails it answers nil providers, an empty key map and the
+// error, so the caller handles it as a store with no providers.
+func readStoredProviders(ctx context.Context, store configstore.ConfigStore) (map[schemas.ModelProvider]configstore.ProviderConfig, map[schemas.ModelProvider][]schemas.Key, error) {
+	providers, err := store.GetProvidersConfig(ctx)
+	if err != nil {
+		return nil, make(map[schemas.ModelProvider][]schemas.Key), err
+	}
+	keys, err := StoredProviderKeys(ctx, store, providers)
+	if err != nil {
+		return nil, make(map[schemas.ModelProvider][]schemas.Key), err
+	}
+	return providers, keys, nil
+}
+
+// StoredProviderKeys reads the keys of every provider in providers from the config store in one
+// query, each provider's keys in creation order. A provider without keys has no entry.
+func StoredProviderKeys(ctx context.Context, store configstore.ConfigStore, providers map[schemas.ModelProvider]configstore.ProviderConfig) (map[schemas.ModelProvider][]schemas.Key, error) {
+	keys := make(map[schemas.ModelProvider][]schemas.Key, len(providers))
+	if len(providers) == 0 {
+		return keys, nil
+	}
+	names := make([]string, 0, len(providers))
+	for provider := range providers {
+		names = append(names, string(provider))
+	}
+	rows, err := registry.ProviderKeysByProviders(ctx, store.DB(), names)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		keys[row.Provider] = append(keys[row.Provider], row.Key)
+	}
+	return keys, nil
+}
+
+// syncAuthoritativeProvidersInStore persists providers and their keys and deletes DB-only
+// providers and keys.
 func syncAuthoritativeProvidersInStore(
 	ctx context.Context,
 	store configstore.ConfigStore,
 	existingProviders map[schemas.ModelProvider]configstore.ProviderConfig,
+	existingKeys map[schemas.ModelProvider][]schemas.Key,
 	authoritativeProviders map[schemas.ModelProvider]configstore.ProviderConfig,
+	authoritativeKeys map[schemas.ModelProvider][]schemas.Key,
 ) error {
 	return store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		for provider, existingConfig := range existingProviders {
-			newConfig, keepProvider := authoritativeProviders[provider]
-			if !keepProvider {
+		for provider := range existingProviders {
+			if _, keepProvider := authoritativeProviders[provider]; !keepProvider {
 				if err := store.DeleteProvider(ctx, provider, tx); err != nil {
 					return err
 				}
 				continue
 			}
-			keepKeys := make(map[string]bool, len(newConfig.Keys))
-			for _, key := range newConfig.Keys {
+			keepKeys := make(map[string]bool, len(authoritativeKeys[provider]))
+			for _, key := range authoritativeKeys[provider] {
 				if key.ID != "" {
 					keepKeys[key.ID] = true
 				}
 			}
-			for _, key := range existingConfig.Keys {
+			for _, key := range existingKeys[provider] {
 				if key.ID != "" && !keepKeys[key.ID] {
 					if err := store.DeleteProviderKey(ctx, provider, key.ID, tx); err != nil {
 						return err
@@ -2146,16 +2227,19 @@ func syncAuthoritativeProvidersInStore(
 				}
 			}
 		}
-		return store.UpdateProvidersConfig(ctx, authoritativeProviders, tx)
+		return store.UpdateProvidersConfig(ctx, authoritativeProviders, authoritativeKeys, tx)
 	})
 }
 
-// processProvider processes a single provider configuration from config file
+// processProvider processes a single provider configuration from config file, with keysInFile
+// the keys config.json declares for it.
 func processProvider(
 	_ *Config,
 	providerName string,
 	providerCfgInFile configstore.ProviderConfig,
+	keysInFile []schemas.Key,
 	providersInConfigStore map[schemas.ModelProvider]configstore.ProviderConfig,
+	keysInConfigStore map[schemas.ModelProvider][]schemas.Key,
 ) error {
 	provider := schemas.ModelProvider(strings.ToLower(providerName))
 
@@ -2172,9 +2256,9 @@ func processProvider(
 	}
 
 	// Process environment variables in keys (including key-level configs)
-	for i, providerKeyInFile := range providerCfgInFile.Keys {
+	for i, providerKeyInFile := range keysInFile {
 		if providerKeyInFile.ID == "" {
-			providerCfgInFile.Keys[i].ID = uuid.NewString()
+			keysInFile[i].ID = uuid.NewString()
 		}
 		if err := providerKeyInFile.Aliases.Validate(baseProvider); err != nil {
 			return fmt.Errorf("invalid aliases for key %q in provider %s: %w", providerKeyInFile.Name, provider, err)
@@ -2187,17 +2271,22 @@ func processProvider(
 	}
 	providerCfgInFile.ConfigHash = fileProviderConfigHash
 	// Merge with existing config using hash-based reconciliation
-	mergeProviderWithHash(provider, providerCfgInFile, providersInConfigStore)
+	mergeProviderWithHash(provider, providerCfgInFile, keysInFile, providersInConfigStore, keysInConfigStore)
 	return nil
 }
 
-// processAuthoritativeProvider adds one config.json provider to the authoritative provider set.
+// processAuthoritativeProvider adds one config.json provider, with keysInFile its keys, to the
+// authoritative provider and key sets. existingCfg and existingKeys are the stored provider's,
+// when exists.
 func processAuthoritativeProvider(
 	providerName string,
 	providerCfgInFile configstore.ProviderConfig,
+	keysInFile []schemas.Key,
 	existingCfg configstore.ProviderConfig,
+	existingKeys []schemas.Key,
 	exists bool,
 	providers map[schemas.ModelProvider]configstore.ProviderConfig,
+	keys map[schemas.ModelProvider][]schemas.Key,
 ) {
 	provider := schemas.ModelProvider(strings.ToLower(providerName))
 	if err := ValidateCustomProvider(providerCfgInFile, provider); err != nil {
@@ -2210,9 +2299,9 @@ func processAuthoritativeProvider(
 	if providerCfgInFile.CustomProviderConfig != nil && providerCfgInFile.CustomProviderConfig.BaseProviderType != "" {
 		baseProvider = providerCfgInFile.CustomProviderConfig.BaseProviderType
 	}
-	for i, providerKeyInFile := range providerCfgInFile.Keys {
+	for i, providerKeyInFile := range keysInFile {
 		if providerKeyInFile.ID == "" {
-			providerCfgInFile.Keys[i].ID = uuid.NewString()
+			keysInFile[i].ID = uuid.NewString()
 		}
 		if err := providerKeyInFile.Aliases.Validate(baseProvider); err != nil {
 			logger.Warn("invalid aliases for key %q in provider %s (writing through): %v", providerKeyInFile.Name, provider, err)
@@ -2224,26 +2313,32 @@ func processAuthoritativeProvider(
 	}
 	providerCfgInFile.ConfigHash = fileProviderConfigHash
 	if exists {
-		providerCfgInFile.Keys = mergeProviderKeys(provider, providerCfgInFile.Keys, existingCfg.Keys)
+		keysInFile = mergeProviderKeys(provider, keysInFile, existingKeys)
 		providerCfgInFile.Status = existingCfg.Status
 		providerCfgInFile.Description = existingCfg.Description
 	}
 	providers[provider] = providerCfgInFile
+	keys[provider] = keysInFile
 }
 
-// mergeProviderWithHash merges provider config using hash-based reconciliation
+// mergeProviderWithHash merges provider config, with keysInFile its config.json keys, into the
+// stored providers and their keys using hash-based reconciliation.
 func mergeProviderWithHash(
 	provider schemas.ModelProvider,
 	providerCfgInFile configstore.ProviderConfig,
+	keysInFile []schemas.Key,
 	providersInConfigStore map[schemas.ModelProvider]configstore.ProviderConfig,
+	keysInConfigStore map[schemas.ModelProvider][]schemas.Key,
 ) {
 	existingCfg, exists := providersInConfigStore[provider]
 	if !exists {
 		// New provider - add from config.json
 		providersInConfigStore[provider] = providerCfgInFile
+		keysInConfigStore[provider] = keysInFile
 		noteConfigFileApplied("provider", string(provider))
 		return
 	}
+	existingKeys := keysInConfigStore[provider]
 	// Provider exists in DB - compare hashes
 	hashMatches := existingCfg.ConfigHash == providerCfgInFile.ConfigHash
 	if !hashMatches {
@@ -2263,20 +2358,18 @@ func mergeProviderWithHash(
 		// only and later edits take the normal mismatch path below.
 		logger.Warn("provider %s has too many request_path_overrides to verify its stored config hash, syncing settings from config file and keeping API-added keys", provider)
 		noteConfigFileApplied("provider", string(provider))
-		providerCfgInFile.Keys = reconcileProviderKeys(provider, providerCfgInFile.Keys, existingCfg.Keys)
+		keysInConfigStore[provider] = reconcileProviderKeys(provider, keysInFile, existingKeys)
 		providersInConfigStore[provider] = providerCfgInFile
 	} else if !hashMatches {
 		// Hash mismatch - config.json was changed, sync from file
 		logger.Debug("config hash mismatch for provider %s, syncing from config file", provider)
 		noteConfigFileApplied("provider", string(provider))
-		mergedKeys := mergeProviderKeys(provider, providerCfgInFile.Keys, existingCfg.Keys)
-		providerCfgInFile.Keys = mergedKeys
+		keysInConfigStore[provider] = mergeProviderKeys(provider, keysInFile, existingKeys)
 		providersInConfigStore[provider] = providerCfgInFile
 	} else {
 		// Provider hash matches - but still check individual keys
 		logger.Debug("config hash matches for provider %s, checking individual keys", provider)
-		mergedKeys := reconcileProviderKeys(provider, providerCfgInFile.Keys, existingCfg.Keys)
-		existingCfg.Keys = mergedKeys
+		keysInConfigStore[provider] = reconcileProviderKeys(provider, keysInFile, existingKeys)
 		providersInConfigStore[provider] = existingCfg
 	}
 }
@@ -3148,7 +3241,7 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 	clientConfigsToAdd := make([]*schemas.MCPClientConfig, 0)
 	clientConfigsToUpdate := make([]configstoreTables.TableMCPClient, 0)
 	perUserDiscoveryChanged := make(map[string]*schemas.MCPClientConfig)
-	clientHashUpgrades := make(map[string][2]string) // client ID -> stored pre-code-mode hash and its current form
+	clientHashUpgrades := make(map[string][2]string) // client ID -> stored older-form hash and its current form
 	for _, newClientConfig := range tempMCPConfig.ClientConfigs {
 		if newClientConfig == nil {
 			continue
@@ -3177,11 +3270,17 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 			if newClientConfig.Name != "" && existingClientConfig.Name == newClientConfig.Name {
 				found = true
 				if existingClientConfig.ConfigHash != fileHash {
-					if legacy, err := configstore.MCPClientHashMatchesLegacyCodeMode(fileClientRow, existingClientConfig.ConfigHash, existingClientConfig.IsCodeModeClient); err == nil && legacy {
-						// Same file client, hashed before is_code_mode_client was: keep the stored edits and move the
-						// stored hash to the current form so this runs once.
-						logger.Debug("MCP client %q carries a pre-code-mode hash, keeping DB config", newClientConfig.Name)
-						clientHashUpgrades[existingClientConfig.ID] = [2]string{existingClientConfig.ConfigHash, fileHash}
+					if legacy, err := configstore.MCPClientHashMatchesLegacy(fileClientRow, existingClientConfig.ConfigHash, existingClientConfig.IsCodeModeClient); err == nil && legacy {
+						// Same file client, hashed by an older build: keep the stored edits and move the stored
+						// hash to the current form so this runs once. That build never stored the file's prices,
+						// so when the file prices a tool the stored row does not, the stored row with those
+						// prices added (a stored price wins) and the new hash is one update, like a file edit.
+						logger.Debug("MCP client %q carries a hash from an older build, keeping DB config", newClientConfig.Name)
+						if row, filled := mcpClientRowWithFilePrices(existingClientConfig, newClientConfig.ToolPricing, fileHash); filled {
+							clientConfigsToUpdate = append(clientConfigsToUpdate, row)
+						} else {
+							clientHashUpgrades[existingClientConfig.ID] = [2]string{existingClientConfig.ConfigHash, fileHash}
+						}
 						existingClientConfig.ConfigHash = fileHash
 						break
 					}
@@ -3266,6 +3365,35 @@ func upgradeMCPClientConfigHashes(ctx context.Context, store configstore.ConfigS
 			logger.Warn("failed to upgrade config hash of MCP client %s: %v", id, err)
 		}
 	}
+}
+
+// mcpClientRowWithFilePrices returns the row to write when filePrices prices a tool stored does not: stored's
+// own fields with those prices added, a stored price winning, under hash. It reports false, changing nothing,
+// when there is no price to add or stored does not convert to a row. On true, stored carries the merged
+// prices too, so the client the boot keeps matches the row written.
+func mcpClientRowWithFilePrices(stored *schemas.MCPClientConfig, filePrices map[string]float64, hash string) (configstoreTables.TableMCPClient, bool) {
+	if len(filePrices) == 0 {
+		return configstoreTables.TableMCPClient{}, false
+	}
+	merged := maps.Clone(filePrices)
+	maps.Copy(merged, stored.ToolPricing)
+	if len(merged) == len(stored.ToolPricing) {
+		return configstoreTables.TableMCPClient{}, false
+	}
+	priced := *stored
+	priced.ToolPricing = merged
+	row, err := mcpClientConfigToTable(&priced)
+	if err != nil {
+		logger.Warn("cannot add config.json tool prices to MCP client %q: %v", stored.Name, err)
+		return configstoreTables.TableMCPClient{}, false
+	}
+	// UpdateMCPClientConfig writes these columns too, and the conversion leaves them out, so they would be
+	// cleared without the stored values.
+	row.TLSConfig = priced.TLSConfig
+	row.MaxInstructionsLength = priced.MaxInstructionsLength
+	row.ConfigHash = hash
+	stored.ToolPricing = merged
+	return row, true
 }
 
 // createFileMCPClient stores a config.json MCP client. When a node booting at the same time stored it
@@ -3709,14 +3837,8 @@ func loadWebhooksConfig(ctx context.Context, config *Config, configData *ConfigD
 	} else {
 		mergeWebhookEndpoints(ctx, config, fileEndpoints, existing)
 	}
-
-	// Memory serves the final database state, whichever path produced it.
-	final, err := config.ConfigStore.GetWebhookEndpoints(ctx)
-	if err != nil {
-		logger.Warn("failed to reload webhook endpoints: %v", err)
-		return
-	}
-	config.replaceWebhookEndpoints(final)
+	// The live store loads the final database state, whichever path produced it, once LoadConfig
+	// has written everything.
 }
 
 // mergeWebhookEndpoints reconciles file declarations additively: new names
@@ -4005,8 +4127,8 @@ func loadGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 			AuthConfig: configData.Governance.AuthConfig,
 		}
 		config.GovernanceConfig = governanceConfig
-		// Pricing overrides are loaded into ModelCatalog after initFrameworkConfig,
-		// once ModelCatalog is initialized.
+		// Pricing overrides reach the model catalog through the live store, which
+		// loads them after initFrameworkConfig.
 	} else {
 		logger.Debug("no governance config in store or config file")
 	}
@@ -4014,6 +4136,7 @@ func loadGovernanceConfig(ctx context.Context, config *Config, configData *Confi
 	if governanceConfig != nil && configData.Governance != nil {
 		mergeGovernanceConfig(ctx, config, configData, governanceConfig)
 	}
+	config.moveGovernanceContentToBoot()
 }
 
 func resolveGovernanceKeyReferences(ctx context.Context, config *Config, governanceConfig *configstore.GovernanceConfig) error {
@@ -4885,22 +5008,6 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 		config.GovernanceFileSync = fileSync
 	}
 
-	// Sync pricing overrides into the model catalog in one batch to avoid
-	// rebuilding the lookup map on every iteration.
-	if config.ModelCatalog != nil {
-		rows := make([]*configstoreTables.TablePricingOverride, 0, len(pricingOverridesToAdd)+len(pricingOverridesToUpdate))
-		for i := range pricingOverridesToAdd {
-			rows = append(rows, &pricingOverridesToAdd[i])
-		}
-		for i := range pricingOverridesToUpdate {
-			rows = append(rows, &pricingOverridesToUpdate[i])
-		}
-		if len(rows) > 0 {
-			if err := config.ModelCatalog.UpsertPricingOverrides(rows...); err != nil {
-				logger.Error("failed to upsert pricing overrides into model catalog: %v", err)
-			}
-		}
-	}
 	if configData.isConfigJSONSourceOfTruth() {
 		pruneGovernanceConfigToFile(ctx, config, configData)
 	}
@@ -7176,46 +7283,6 @@ func syncPluginsFromFile(ctx context.Context, config *Config, configData *Config
 	config.PluginConfigs = configData.Plugins
 }
 
-// buildMCPPricingDataFromStore builds MCP pricing data from the config store
-func buildMCPPricingDataFromStore(ctx context.Context, configStore configstore.ConfigStore) mcpcatalog.MCPPricingData {
-	mcpPricingData := mcpcatalog.MCPPricingData{}
-	clientConfigs, err := configStore.GetMCPClientConfigs(ctx)
-	if err != nil {
-		logger.Warn("failed to get MCP clients from store: %v", err)
-		return mcpPricingData
-	}
-	for _, dbClientConfig := range clientConfigs {
-		for toolName, costPerExecution := range dbClientConfig.ToolPricing {
-			// Tool names in the DB are stored without the client/server prefix.
-			// Build the key using fmt.Sprintf("%s/%s", clientName, toolName) to match
-			// buildMCPPricingDataFromConfig and EditMCPClient patterns.
-			mcpPricingData[fmt.Sprintf("%s/%s", dbClientConfig.Name, toolName)] = mcpcatalog.PricingEntry{
-				Server:           dbClientConfig.Name,
-				ToolName:         toolName,
-				CostPerExecution: costPerExecution,
-			}
-		}
-	}
-	return mcpPricingData
-}
-
-func buildMCPPricingDataFromConfig(ctx context.Context, configData *ConfigData) mcpcatalog.MCPPricingData {
-	mcpPricingData := mcpcatalog.MCPPricingData{}
-	if configData == nil || configData.MCP == nil {
-		return mcpPricingData
-	}
-	for _, clientConfig := range configData.MCP.ClientConfigs {
-		for toolName, costPerExecution := range clientConfig.ToolPricing {
-			mcpPricingData[fmt.Sprintf("%s/%s", clientConfig.Name, toolName)] = mcpcatalog.PricingEntry{
-				Server:           clientConfig.Name,
-				ToolName:         toolName,
-				CostPerExecution: costPerExecution,
-			}
-		}
-	}
-	return mcpPricingData
-}
-
 // ResolveFrameworkPricingConfig resolves framework pricing configuration.
 //
 // Precedence order (highest → lowest): DB > config.json > built-in defaults.
@@ -7678,8 +7745,7 @@ func nonEmptyOpenAPIURL(value *string) *string {
 }
 
 // initFrameworkConfig initializes framework config and pricing manager from file
-func initFrameworkConfig(ctx context.Context, config *Config, configData *ConfigData) {
-	mcpPricingConfig := &mcpcatalog.Config{}
+func initFrameworkConfig(ctx context.Context, config *Config, configData *ConfigData) error {
 	var frameworkConfigFromDB *configstoreTables.TableFrameworkConfig
 	if config.ConfigStore != nil {
 		frameworkConfig, err := config.ConfigStore.GetFrameworkConfig(ctx)
@@ -7687,7 +7753,6 @@ func initFrameworkConfig(ctx context.Context, config *Config, configData *Config
 			logger.Warn("failed to get framework config from store: %v", err)
 		}
 		frameworkConfigFromDB = frameworkConfig
-		mcpPricingConfig.PricingData = buildMCPPricingDataFromStore(ctx, config.ConfigStore)
 	}
 	var fileFrameworkConfig *framework.FrameworkConfig
 	if configData != nil {
@@ -7700,16 +7765,24 @@ func initFrameworkConfig(ctx context.Context, config *Config, configData *Config
 		}
 	}
 
-	// Initialize OAuth provider
-	config.OAuthProvider = oauth2.NewOAuth2Provider(config.ConfigStore, logger)
+	// Initialize OAuth provider, its token and ID-JAG caches in the live store
+	var err error
+	if config.OAuthProvider, err = oauth2.NewOAuth2Provider(config.ConfigStore, config.LiveStore, logger); err != nil {
+		return fmt.Errorf("failed to create OAuth provider: %w", err)
+	}
 	// Initialize per-user-headers credential provider. Storage parallel of
 	// OAuthProvider for MCPAuthTypePerUserHeaders clients.
-	config.MCPHeadersProvider = mcp_headers.NewProvider(config.ConfigStore, logger)
-	// Discovery stores: shared clients' tools, written to their rows in the
-	// background, and per_user_discovery clients' tools, one set per caller
-	// read through a bounded cache.
-	config.MCPSharedDiscoveryStore = mcpdiscovery.NewSharedStore(config.ConfigStore, logger)
-	config.MCPPerUserDiscoveryStore = mcpdiscovery.NewPerUserStore(config.ConfigStore, logger)
+	if config.MCPHeadersProvider, err = mcp_headers.NewProvider(config.ConfigStore, config.LiveStore, logger); err != nil {
+		return fmt.Errorf("failed to create MCP headers provider: %w", err)
+	}
+	// Discovery store for per_user_discovery clients' tools, one per caller,
+	// held in the live store's per-user discovery collection, which loads with
+	// the rest of the store. The shared clients' store keeps its tools in the
+	// live store too, filled from the rows, so it is built once that has
+	// loaded (see LoadConfig).
+	if config.MCPPerUserDiscoveryStore, err = mcpdiscovery.NewPerUserStore(config.ConfigStore, config.LiveStore, logger); err != nil {
+		return fmt.Errorf("failed to create per-user discovery store: %w", err)
+	}
 
 	// Construct the OAuth token refresh worker, but don't start it here: Start
 	// runs an immediate refresh sweep synchronously with launching its
@@ -7742,39 +7815,22 @@ func initFrameworkConfig(ctx context.Context, config *Config, configData *Config
 	}
 
 	// Use default modelcatalog initialization when no enterprise overrides are provided
-	pricingManager, err := modelcatalog.Init(ctx, pricingConfig, config.ConfigStore, logger)
+	pricingManager, err := modelcatalog.Init(ctx, pricingConfig, config.ConfigStore, config.LiveStore, logger)
 	if err != nil {
 		logger.Fatal("failed to initialize pricing manager: %v", err)
 	}
 	config.ModelCatalog = pricingManager
 
-	// Initialize MCP catalog
-	// Merge file-based pricing into mcpPricingConfig (DB data already loaded above).
-	// File config is used as fallback; DB values take precedence via the merge order.
-	if mcpPricingConfig.PricingData == nil {
-		mcpPricingConfig.PricingData = mcpcatalog.MCPPricingData{}
-	}
-	for k, v := range buildMCPPricingDataFromConfig(ctx, configData) {
-		if _, exists := mcpPricingConfig.PricingData[k]; !exists {
-			mcpPricingConfig.PricingData[k] = v
-		}
-	}
-	mcpCatalog, err := mcpcatalog.Init(ctx, mcpPricingConfig, logger)
+	// Initialize the MCP catalog, which prices tool calls from the MCP client
+	// records the live store holds (each client's tool_pricing as stored).
+	mcpCatalog, err := mcpcatalog.Init(ctx, config.LiveStore, logger)
 	if err != nil {
 		logger.Warn("failed to initialize MCP catalog: %v", err)
 	}
 	config.MCPCatalog = mcpCatalog
 
-	// ModelCatalog is now initialized; replay pricing overrides for the no-store path.
-	// loadGovernanceConfig ran before ModelCatalog existed, so the in-memory
-	// load was skipped. Do it here now that ModelCatalog is available.
-	if config.ModelCatalog != nil && config.GovernanceConfig != nil && len(config.GovernanceConfig.PricingOverrides) > 0 {
-		if err := config.ModelCatalog.SetPricingOverrides(config.GovernanceConfig.PricingOverrides); err != nil {
-			logger.Warn("failed to set pricing overrides from config file: %v", err)
-		}
-	}
-
 	loadDatasheetOverridesFromFile(ctx, config, configData)
+	return nil
 }
 
 // initEncryption initializes encryption from config data or environment variables.
@@ -8606,7 +8662,7 @@ func (c *Config) SetGlobalProxyConfig(proxyConfig *configstoreTables.GlobalProxy
 	c.Mu.Unlock()
 	var inheriting []schemas.ModelProvider
 	c.LiveStore.Collections.Providers.Range(func(p *registry.Provider) bool {
-		if !hasOwnProxy(p.Settings.ProxyConfig) {
+		if !hasOwnProxy(p.Config.ProxyConfig) {
 			inheriting = append(inheriting, p.Name)
 		}
 		return true
@@ -8672,23 +8728,23 @@ func (c *Config) liveMCPClient(id string) (*registry.MCPClient, bool) {
 
 // refreshMCPClient re-reads an MCP client's row into the live store; a row that is gone removes it.
 func (c *Config) refreshMCPClient(ctx context.Context, id string) error {
-	return c.refreshMCPClientRef(ctx, livestore.Ref{Kind: livestore.KindMCPClient, ID: id})
+	return c.refreshRef(ctx, "MCP client", livestore.Ref{Kind: livestore.KindMCPClient, ID: id})
 }
 
-// forgetMCPClient drops a deleted MCP client from the live store without reading the database.
-func (c *Config) forgetMCPClient(ctx context.Context, id string) error {
-	return c.refreshMCPClientRef(ctx, livestore.Ref{Kind: livestore.KindMCPClient, ID: id, Remove: true})
+// removeMCPClient drops a deleted MCP client from the live store without reading the database.
+func (c *Config) removeMCPClient(ctx context.Context, id string) error {
+	return c.refreshRef(ctx, "MCP client", livestore.Ref{Kind: livestore.KindMCPClient, ID: id, Remove: true})
 }
 
-// refreshMCPClientRef runs one MCP client refresh on the live store.
-func (c *Config) refreshMCPClientRef(ctx context.Context, ref livestore.Ref) error {
-	if c.LiveStore == nil {
-		return fmt.Errorf("MCP client %s: %w", ref.ID, livestore.ErrNoLiveStore)
+// restoreMCPDiscovery gives the discovery store the discovery an MCP client's row holds, when the
+// store holds none for the client, before the runtime connects the client: its record carries no
+// tools, so this is how a client verified when it was written, or written by another process over
+// the same database, serves the tools its row holds instead of discovering them again. A failed
+// read is only logged: the runtime then discovers the tools itself.
+func (c *Config) restoreMCPDiscovery(ctx context.Context, id string) {
+	if err := c.MCPSharedDiscoveryStore.LoadClient(ctx, id); err != nil {
+		logger.Warn("MCP client %s is discovered again: its stored discovery could not be read: %v", id, err)
 	}
-	if err := c.LiveStore.Refresh(ctx, []livestore.Ref{ref}); err != nil {
-		return fmt.Errorf("failed to refresh MCP client %s: %w", ref.ID, err)
-	}
-	return nil
 }
 
 // mcpClientRegistered reports whether the runtime holds the MCP client.
@@ -8780,10 +8836,10 @@ func (c *Config) IsProviderConfigured(provider schemas.ModelProvider) bool {
 // set a passthrough policy, which is how a custom provider opts in to HTTP passthrough.
 func (c *Config) GetCustomProviderPassthrough(provider schemas.ModelProvider) (schemas.ModelProvider, bool, bool) {
 	p, exists := c.liveProvider(provider)
-	if !exists || p.Settings.CustomProviderConfig == nil {
+	if !exists || p.Config.CustomProviderConfig == nil {
 		return "", false, false
 	}
-	return p.Settings.CustomProviderConfig.BaseProviderType, p.Settings.Passthrough != nil, true
+	return p.Config.CustomProviderConfig.BaseProviderType, p.Config.Passthrough != nil, true
 }
 
 // GetMCPExternalClientURL returns the configured external base URL Bifrost uses as the
@@ -8955,12 +9011,19 @@ func (c *Config) SetHeaderMatcher(m *HeaderMatcher) {
 }
 
 // GetMCPHeaderCombinedAllowlist returns the combined allowlist for MCP headers across all MCP
-// clients. It reads the live store, so it is safe for concurrent access from hot paths.
+// clients: the view rebuilt whenever a client changes, so a request reads one pointer. The list is
+// shared; callers must not change it.
 func (c *Config) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
-	allowlist := schemas.WhiteList{}
-	if c.LiveStore == nil {
-		return allowlist
+	if allowlist := c.mcpHeaderAllowlist.Load(); allowlist != nil {
+		return *allowlist
 	}
+	return schemas.WhiteList{}
+}
+
+// rebuildMCPHeaderAllowlist recomputes the MCP header allowlist view from the live store's MCP
+// clients: a client allowing every header allows every header, otherwise the clients' lists join.
+func (c *Config) rebuildMCPHeaderAllowlist() {
+	allowlist := schemas.WhiteList{}
 	unrestricted := false
 	c.LiveStore.Collections.MCPClients.Range(func(client *registry.MCPClient) bool {
 		if client.Config.AllowedExtraHeaders.IsUnrestricted() {
@@ -8971,47 +9034,9 @@ func (c *Config) GetMCPHeaderCombinedAllowlist() schemas.WhiteList {
 		return true
 	})
 	if unrestricted {
-		return schemas.WhiteList{"*"}
+		allowlist = schemas.WhiteList{"*"}
 	}
-	return allowlist
-}
-
-// ReplaceEnabledAgents atomically replaces enabled registration policy state.
-func (c *Config) ReplaceEnabledAgents(agents map[string]bool) {
-	c.muEnabledAgents.Lock()
-	defer c.muEnabledAgents.Unlock()
-	c.enabledAgents = make(map[string]bool, len(agents))
-	maps.Copy(c.enabledAgents, agents)
-}
-
-// SetEnabledAgent publishes or removes one registration after a successful write.
-func (c *Config) SetEnabledAgent(name string, enabled, allowOnAll bool) {
-	c.muEnabledAgents.Lock()
-	defer c.muEnabledAgents.Unlock()
-	if !enabled {
-		delete(c.enabledAgents, name)
-		return
-	}
-	if c.enabledAgents == nil {
-		c.enabledAgents = make(map[string]bool)
-	}
-	c.enabledAgents[name] = allowOnAll
-}
-
-// DeleteEnabledAgent removes a successfully deleted registration.
-func (c *Config) DeleteEnabledAgent(name string) {
-	c.muEnabledAgents.Lock()
-	defer c.muEnabledAgents.Unlock()
-	delete(c.enabledAgents, name)
-}
-
-// GetEnabledAgents returns a copy for governance hot-path decisions.
-func (c *Config) GetEnabledAgents() map[string]bool {
-	c.muEnabledAgents.RLock()
-	defer c.muEnabledAgents.RUnlock()
-	result := make(map[string]bool, len(c.enabledAgents))
-	maps.Copy(result, c.enabledAgents)
-	return result
+	c.mcpHeaderAllowlist.Store(&allowlist)
 }
 
 // GetPluginOrder returns the names of all base plugins in their sorted placement order.
@@ -9115,13 +9140,13 @@ func (c *Config) GetAsyncJobResultTTL() int {
 	return logstore.DefaultAsyncJobResultTTL
 }
 
-// GetKVStore returns the shared in-memory kvstore instance.
-func (c *Config) GetKVStore() *kvstore.Store {
-	return c.KVStore
+// GetSharedTables returns the tables that keep state between requests.
+func (c *Config) GetSharedTables() *SharedTables {
+	return c.SharedTables
 }
 
 // Close gracefully shuts down all background components associated with the Config.
-// This includes ModelCatalog sync worker, OAuthTokenRefreshWorker, KVStore cleanup loop,
+// This includes ModelCatalog sync worker, OAuthTokenRefreshWorker, the live store sweep,
 // ConfigStore, LogsStore, and VectorStore. It should be called when the Config is
 // no longer needed to prevent goroutine leaks.
 func (c *Config) Close(ctx context.Context) {
@@ -9136,9 +9161,6 @@ func (c *Config) Close(ctx context.Context) {
 	}
 	if c.MCPHeadersSweepWorker != nil {
 		c.MCPHeadersSweepWorker.Stop()
-	}
-	if c.KVStore != nil {
-		c.KVStore.Close()
 	}
 	if c.LiveStore != nil {
 		c.LiveStore.Close()
@@ -9194,7 +9216,7 @@ func initFeatureFlags(ctx context.Context, config *Config, configData *ConfigDat
 	// context key declares it as bool, so the assertion is the documented
 	// shape; the comma-ok zero-value handles the unset path cleanly.
 	isEnterprise, _ := ctx.Value(schemas.BifrostContextKeyIsEnterprise).(bool)
-	store, err := featureflags.New(featureflags.Config{IsEnterprise: isEnterprise})
+	store, err := featureflags.New(config.LiveStore, featureflags.Config{IsEnterprise: isEnterprise})
 	if err != nil {
 		return fmt.Errorf("failed to initialize feature flags: %w", err)
 	}
@@ -9221,19 +9243,6 @@ func initFeatureFlags(ctx context.Context, config *Config, configData *ConfigDat
 		for id, val := range configData.FeatureFlags.Flags {
 			store.ApplyFile(id, val.Enabled)
 		}
-	}
-	return nil
-}
-
-// initKVStore initializes the kvstore for the config
-func initKVStore(config *Config) error {
-	var err error
-	config.KVStore, err = kvstore.New(kvstore.Config{
-		DefaultTTL:      30 * time.Minute,
-		CleanupInterval: 1 * time.Minute,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to initialize kvstore: %w", err)
 	}
 	return nil
 }
@@ -9691,8 +9700,9 @@ func (c *Config) FindPluginByName(name string) (schemas.BasePlugin, error) {
 	return FindPluginAs[schemas.BasePlugin](c, name)
 }
 
-// AddProvider writes a new provider and its keys to the config store, then refreshes the live
-// store from the rows written. Building the provider's instance is left to the caller's reload.
+// AddProvider writes a new provider's configuration to the config store, then refreshes the live
+// store from the row written. It writes no keys: a provider starts with none, and AddProviderKey
+// adds them. Building the provider's instance is left to the caller's reload.
 func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig) error {
 	if c.IsProviderConfigured(provider) {
 		return fmt.Errorf("provider %s: %w", provider, ErrAlreadyExists)
@@ -9700,11 +9710,6 @@ func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider
 	// Validate CustomProviderConfig if present
 	if err := ValidateCustomProvider(config, provider); err != nil {
 		return err
-	}
-	for i, key := range config.Keys {
-		if key.ID == "" {
-			config.Keys[i].ID = uuid.NewString()
-		}
 	}
 	if c.ConfigStore == nil {
 		return ErrNoConfigStore
@@ -9725,7 +9730,7 @@ func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider
 		return fmt.Errorf("failed to update provider config in store: %w", err)
 	}
 	if err := c.refreshProvider(ctx, provider); err != nil {
-		return err
+		return &SavedNotAppliedError{Err: err}
 	}
 	logger.Info("added provider: %s", provider)
 	return nil
@@ -9736,9 +9741,9 @@ func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider
 // returned and the record still matches the database: the old instance serves until the next
 // successful rebuild.
 //
-// Only settings are written: config.Keys is ignored, and the key rows, the config hash (the
-// config.json hash a restart compares, which keeps an operator's edits from being overwritten by
-// the file) and the status stay as stored. Keys are managed by their own writes, so a settings save
+// Only settings are written: the key rows, the config hash (the config.json hash a restart
+// compares, which keeps an operator's edits from being overwritten by the file) and the status
+// stay as stored. Keys are managed by their own writes, so a settings save
 // never brings back a deleted key or drops an added one, wherever that key write ran.
 func (c *Config) UpdateProviderConfig(ctx context.Context, provider schemas.ModelProvider, config configstore.ProviderConfig) error {
 	existing, exists := c.liveProvider(provider)
@@ -9746,7 +9751,7 @@ func (c *Config) UpdateProviderConfig(ctx context.Context, provider schemas.Mode
 		return ErrNotFound
 	}
 	// Validate CustomProviderConfig if present, ensuring immutable fields are not changed
-	if err := ValidateCustomProviderUpdate(config, existing.Settings.Config(), provider); err != nil {
+	if err := ValidateCustomProviderUpdate(config, existing.Config, provider); err != nil {
 		return err
 	}
 	if c.ConfigStore == nil {
@@ -9759,10 +9764,10 @@ func (c *Config) UpdateProviderConfig(ctx context.Context, provider schemas.Mode
 		return fmt.Errorf("failed to update provider config in store: %w", err)
 	}
 	if err := c.refreshProvider(ctx, provider); err != nil {
-		return err
+		return &SavedNotAppliedError{Err: err}
 	}
 	if err := c.client.UpdateProvider(provider); err != nil {
-		return fmt.Errorf("failed to update provider: %w", err)
+		return &SavedNotAppliedError{Err: fmt.Errorf("failed to update provider: %w", err)}
 	}
 	logger.Info("Updated configuration for provider: %s", provider)
 	return nil
@@ -9805,10 +9810,10 @@ func (c *Config) AddProviderKey(ctx context.Context, provider schemas.ModelProvi
 		return fmt.Errorf("failed to create provider key in store: %w", err)
 	}
 	if err := c.refreshRef(ctx, "provider key", livestore.Ref{Kind: livestore.KindProviderKey, ID: key.ID}); err != nil {
-		return err
+		return &SavedNotAppliedError{Err: err}
 	}
 	if err := c.client.UpdateProvider(provider); err != nil {
-		return fmt.Errorf("failed to update provider: %w", err)
+		return &SavedNotAppliedError{Err: fmt.Errorf("failed to update provider: %w", err)}
 	}
 	logger.Info("Added key %s to provider: %s", key.ID, provider)
 	return nil
@@ -9838,10 +9843,10 @@ func (c *Config) UpdateProviderKey(ctx context.Context, provider schemas.ModelPr
 		return fmt.Errorf("failed to update provider key in store: %w", err)
 	}
 	if err := c.refreshRef(ctx, "provider key", livestore.Ref{Kind: livestore.KindProviderKey, ID: keyID}); err != nil {
-		return err
+		return &SavedNotAppliedError{Err: err}
 	}
 	if err := c.client.UpdateProvider(provider); err != nil {
-		return fmt.Errorf("failed to update provider: %w", err)
+		return &SavedNotAppliedError{Err: fmt.Errorf("failed to update provider: %w", err)}
 	}
 	logger.Info("Updated key %s for provider: %s", keyID, provider)
 	return nil
@@ -9865,10 +9870,17 @@ func (c *Config) RemoveProviderKey(ctx context.Context, provider schemas.ModelPr
 		return fmt.Errorf("failed to delete provider key from store: %w", err)
 	}
 	if err := c.refreshRef(ctx, "provider key", livestore.Ref{Kind: livestore.KindProviderKey, ID: keyID, Remove: true}); err != nil {
-		return err
+		if gone {
+			return err
+		}
+		return &SavedNotAppliedError{Err: err}
 	}
 	if err := c.client.UpdateProvider(provider); err != nil {
-		return fmt.Errorf("failed to update provider: %w", err)
+		err = fmt.Errorf("failed to update provider: %w", err)
+		if gone {
+			return err
+		}
+		return &SavedNotAppliedError{Err: err}
 	}
 	if gone {
 		return ErrNotFound
@@ -9878,27 +9890,34 @@ func (c *Config) RemoveProviderKey(ctx context.Context, provider schemas.ModelPr
 }
 
 // RemoveProvider deletes a provider and its keys from the config store and drops it from the live
-// store. With BifrostContextKeySkipDBUpdate set, the rows are already gone from the config store,
+// store. When the store holds no such provider the live store still drops it, and ErrNotFound is
+// returned. With BifrostContextKeySkipDBUpdate set, the rows are already gone from the config store,
 // so only the live store changes.
 func (c *Config) RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error {
 	skipDBUpdate, _ := ctx.Value(schemas.BifrostContextKeySkipDBUpdate).(bool)
+	var notFound error
 	if !skipDBUpdate {
 		if c.ConfigStore == nil {
 			return ErrNoConfigStore
 		}
-		// A provider with no row is already deleted: memory only has to catch up.
-		if err := c.ConfigStore.DeleteProvider(ctx, provider); err != nil && !errors.Is(err, configstore.ErrNotFound) {
-			return fmt.Errorf("failed to delete provider config from store: %w", err)
+		if err := c.ConfigStore.DeleteProvider(ctx, provider); err != nil {
+			if !errors.Is(err, configstore.ErrNotFound) {
+				return fmt.Errorf("failed to delete provider config from store: %w", err)
+			}
+			notFound = ErrNotFound // already deleted: memory only has to catch up
 		}
 	}
 	if !c.IsProviderConfigured(provider) {
-		return nil
+		return notFound
 	}
 	if err := c.removeProvider(ctx, provider); err != nil {
-		return err
+		if skipDBUpdate || notFound != nil {
+			return err
+		}
+		return &SavedNotAppliedError{Err: err}
 	}
 	logger.Info("Removed provider: %s", provider)
-	return nil
+	return notFound
 }
 
 // SetBifrostClient sets the Bifrost client in the store.
@@ -9908,124 +9927,83 @@ func (c *Config) SetBifrostClient(client *bifrost.Bifrost) {
 	c.client = client
 }
 
-// AddMCPClient connects a new MCP client whose row the caller has written, then loads the row
-// into the live store and its tool prices into the MCP catalog. When connecting fails nothing
-// changes in memory and the error is returned as is, so the caller can report a failed connect
-// and delete the row; when loading the row fails, the client is disconnected again for the same
-// reason.
-func (c *Config) AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig) error {
+// AddMCPClient connects the MCP client whose row the caller has written: it loads the row into the
+// live store and the discovery the row holds into the discovery store, then the runtime connects
+// the client from them; the MCP catalog prices its tools from that record. When connecting fails
+// the client is dropped from the live store again and the error is returned as is, so the caller
+// can report a failed connect and delete the row.
+//
+// A client the live store held before the call is never dropped: the runtime refuses an ID it
+// already has and keeps serving that client, so the live store keeps it too.
+func (c *Config) AddMCPClient(ctx context.Context, id string) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
 	}
 	if c.ConfigStore == nil {
 		return ErrNoConfigStore
 	}
-	if err := c.client.AddMCPClient(ctx, clientConfig); err != nil {
+	_, held := c.liveMCPClient(id)
+	if err := c.refreshMCPClient(ctx, id); err != nil {
+		return err
+	}
+	c.restoreMCPDiscovery(ctx, id)
+	if err := c.client.AddMCPClient(ctx, id); err != nil {
+		if !held {
+			if removeErr := c.removeMCPClient(ctx, id); removeErr != nil {
+				logger.Warn("failed to drop MCP client %s from memory after its connect failed: %v", id, removeErr)
+			}
+		}
 		// Returned as is: the caller reports it as a failed connect.
 		return err
-	}
-	if err := c.refreshMCPClient(ctx, clientConfig.ID); err != nil {
-		if removeErr := c.client.RemoveMCPClient(clientConfig.ID); removeErr != nil {
-			logger.Warn("failed to disconnect MCP client %s after loading its row failed: %v", clientConfig.ID, removeErr)
-		}
-		return err
-	}
-	if stored, ok := c.liveMCPClient(clientConfig.ID); ok && c.MCPCatalog != nil {
-		for toolName, costPerExecution := range stored.Config.ToolPricing {
-			c.MCPCatalog.UpdatePricingData(stored.Config.Name, toolName, costPerExecution)
-		}
-		logger.Debug("updated MCP catalog pricing for client: %s (%d tools)", stored.Config.Name, len(stored.Config.ToolPricing))
 	}
 	return nil
 }
 
-// UpdateMCPClient applies an MCP client edit whose row the caller has written: to the runtime
-// client, then to the MCP catalog prices, then to the runtime's disabled state when it changed,
-// and finally the live store re-reads the row. An error from an edit that still stands (only
-// reconnecting failed: mcp.ErrMCPSharedConnectFailedAfterUpdate or mcp.ErrMCPEnableConnectFailed)
-// is returned after the live store has the row; any other error returns before it, so the caller
-// can roll the row back.
-func (c *Config) UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig) error {
+// UpdateMCPClient applies an MCP client edit whose row the caller has written: the live store
+// re-reads the row, then the runtime client takes it (disabling or enabling the client when the
+// edit did); the MCP catalog prices follow the record. An error from an edit that still stands (only reconnecting
+// failed: mcp.ErrMCPSharedConnectFailedAfterUpdate or mcp.ErrMCPEnableConnectFailed) is returned
+// once everything has applied. On any other error the caller rolls the row back and refreshes
+// its live-store record again.
+func (c *Config) UpdateMCPClient(ctx context.Context, id string) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
 	}
 	if c.ConfigStore == nil {
 		return ErrNoConfigStore
 	}
-	stored, ok := c.liveMCPClient(id)
-	if !ok {
+	if _, ok := c.liveMCPClient(id); !ok {
 		return fmt.Errorf("MCP client '%s' not found", id)
 	}
-	oldConfig := &stored.Config
+	if err := c.refreshMCPClient(ctx, id); err != nil {
+		return err
+	}
+	if _, ok := c.liveMCPClient(id); !ok {
+		return fmt.Errorf("MCP client '%s' not found", id)
+	}
 	var committedErr error
 	// A client is configured but not registered at runtime when its initialization failed.
 	clientRegistered := c.mcpClientRegistered(id)
 	if clientRegistered {
-		if err := c.client.UpdateMCPClient(id, updatedConfig); err != nil {
-			// The runtime saved the update but could not reconnect with it; the caller has
-			// stored it too, so the live store takes it as well and the error is returned
-			// once it has.
-			if !errors.Is(err, mcp.ErrMCPSharedConnectFailedAfterUpdate) {
+		if err := c.client.UpdateMCPClient(id); err != nil {
+			// The runtime took the update, enabling the client when the edit did, but could
+			// not connect with it; the row and the live store have it too, so the error is
+			// returned once the rest has applied.
+			if !errors.Is(err, mcp.ErrMCPSharedConnectFailedAfterUpdate) && !errors.Is(err, mcp.ErrMCPEnableConnectFailed) {
 				return fmt.Errorf("failed to edit MCP client: %w", err)
 			}
 			// Not "failed to edit": the edit stands, only the dial failed.
 			committedErr = err
 		}
 	}
-	// Update MCP catalog pricing data for the edited client
-	if c.MCPCatalog != nil {
-		// If the client name has changed, delete all old pricing entries under the old name
-		if updatedConfig.Name != oldConfig.Name {
-			for toolName := range oldConfig.ToolPricing {
-				c.MCPCatalog.DeletePricingData(oldConfig.Name, toolName)
-			}
-			logger.Debug("deleted old MCP catalog pricing for renamed client: %s -> %s (%d tools)", oldConfig.Name, updatedConfig.Name, len(oldConfig.ToolPricing))
-		} else {
-			// If name hasn't changed, remove pricing entries that were deleted
-			for toolName := range oldConfig.ToolPricing {
-				if _, exists := updatedConfig.ToolPricing[toolName]; !exists {
-					c.MCPCatalog.DeletePricingData(updatedConfig.Name, toolName)
-				}
-			}
-		}
-		// Then, add or update pricing entries from the new config (with new name if changed)
-		for toolName, costPerExecution := range updatedConfig.ToolPricing {
-			c.MCPCatalog.UpdatePricingData(updatedConfig.Name, toolName, costPerExecution)
-		}
-		logger.Debug("updated MCP catalog pricing for client: %s (%d tools)", updatedConfig.Name, len(updatedConfig.ToolPricing))
-	}
 
-	// Handle disable/enable lifecycle when the Disabled flag toggles and the client
-	// is registered at runtime. We call the core bifrost methods directly (not the
-	// Config wrappers) to avoid a redundant DB write — the caller is responsible for
-	// persisting the disabled flag to the DB before calling UpdateMCPClient.
-	if oldConfig.Disabled != updatedConfig.Disabled && clientRegistered {
-		if updatedConfig.Disabled {
-			if err := c.client.DisableMCPClient(id); err != nil {
-				return fmt.Errorf("failed to disable MCP client: %w", err)
-			}
-		} else if err := c.client.EnableMCPClient(id); err != nil {
-			// A dial failure is not a failed enable: the runtime has the client
-			// un-disabled with a checker retrying, so the live store takes the row
-			// like the runtime did (see ErrMCPEnableConnectFailed). Any other error
-			// means the enable itself did not happen.
-			if !errors.Is(err, mcp.ErrMCPEnableConnectFailed) {
-				return fmt.Errorf("failed to enable MCP client: %w", err)
-			}
-			// Not "failed to enable": the enable stands, only the dial failed.
-			committedErr = err
-		}
-	}
-	if err := c.refreshMCPClient(ctx, id); err != nil {
-		return err
-	}
 	return committedErr
 }
 
 // UpdateMCPClientCredentials reconnects an existing MCP client with the credentials the caller
-// has written to its row, then the live store re-reads the row. When reconnecting fails nothing
-// changes in memory.
-func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string, newConfig *schemas.MCPClientConfig) error {
+// has written to its row: the live store re-reads the row, the discovery store takes the discovery
+// the row holds when it has none for the client, then the runtime reconnects from them.
+func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
 	}
@@ -10035,10 +10013,14 @@ func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string, newC
 	if _, ok := c.liveMCPClient(id); !ok {
 		return fmt.Errorf("MCP client %s not found in in-memory MCP config", id)
 	}
-	if err := c.client.UpdateMCPClientCredentials(id, newConfig); err != nil {
+	if err := c.refreshMCPClient(ctx, id); err != nil {
+		return err
+	}
+	c.restoreMCPDiscovery(ctx, id)
+	if err := c.client.UpdateMCPClientCredentials(id); err != nil {
 		return fmt.Errorf("failed to update MCP client credentials: %w", err)
 	}
-	return c.refreshMCPClient(ctx, id)
+	return nil
 }
 
 // RemoveMCPClient removes an MCP client whose row the caller has deleted: from the runtime, from
@@ -10058,21 +10040,15 @@ func (c *Config) RemoveMCPClient(ctx context.Context, id string) error {
 			return fmt.Errorf("failed to remove MCP client: %w", err)
 		}
 	}
-	stored, ok := c.liveMCPClient(id)
-	if !ok {
+	if _, ok := c.liveMCPClient(id); !ok {
 		return nil
 	}
-	if c.MCPCatalog != nil {
-		for toolName := range stored.Config.ToolPricing {
-			c.MCPCatalog.DeletePricingData(stored.Config.Name, toolName)
-		}
-	}
-	return c.forgetMCPClient(ctx, id)
+	return c.removeMCPClient(ctx, id)
 }
 
-// DisableMCPClient persists disabled=true to the DB, shuts down the client's
-// connection, health monitor, and tool syncer at runtime, and re-reads the row
-// into the live store.
+// DisableMCPClient persists disabled=true to the DB, re-reads the row into the
+// live store, and shuts down the client's connection, health monitor, and tool
+// syncer at runtime.
 func (c *Config) DisableMCPClient(ctx context.Context, id string) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
@@ -10086,16 +10062,26 @@ func (c *Config) DisableMCPClient(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("MCP client '%s' not found: %w", id, err)
 	}
-	if err := c.client.DisableMCPClient(id); err != nil {
-		return fmt.Errorf("failed to disable MCP client: %w", err)
-	}
-
+	wasDisabled := dbClient.Disabled
 	dbClient.Disabled = true
 	if err := c.ConfigStore.UpdateMCPClientConfig(ctx, id, dbClient); err != nil {
-		_ = c.client.EnableMCPClient(id) // rollback
 		return fmt.Errorf("failed to persist disabled state: %w", err)
 	}
-	return c.refreshMCPClient(ctx, id)
+	if err := c.refreshMCPClient(ctx, id); err != nil {
+		return err
+	}
+	if err := c.client.UpdateMCPClient(id); err != nil {
+		// The runtime keeps the client as it was, so the row and the live store go back to the flag
+		// the row held before: a client that was already disabled stays disabled.
+		dbClient.Disabled = wasDisabled
+		if rollbackErr := c.ConfigStore.UpdateMCPClientConfig(ctx, id, dbClient); rollbackErr != nil {
+			logger.Error("failed to restore MCP client %s to disabled=%t after disabling it failed: %v", id, wasDisabled, rollbackErr)
+		} else if refreshErr := c.refreshMCPClient(ctx, id); refreshErr != nil {
+			logger.Error("failed to load MCP client %s after restoring it to disabled=%t: %v", id, wasDisabled, refreshErr)
+		}
+		return fmt.Errorf("failed to disable MCP client: %w", err)
+	}
+	return nil
 }
 
 // EnableMCPClient persists disabled=false to the DB, re-reads the row into the
@@ -10120,7 +10106,7 @@ func (c *Config) EnableMCPClient(ctx context.Context, id string) error {
 	if err := c.refreshMCPClient(ctx, id); err != nil {
 		return err
 	}
-	return c.client.EnableMCPClient(id)
+	return c.client.UpdateMCPClient(id)
 }
 
 // RedactMCPClientConfig creates a redacted copy of a MCPClientConfig configuration.
@@ -10227,95 +10213,40 @@ func (c *Config) RedactMCPClientConfig(config *schemas.MCPClientConfig) *schemas
 // single load — skipping a DB read + private-key decrypt per request. Returns an
 // error when no config store is wired.
 func (c *Config) GetOAuth2SigningKey(ctx context.Context) (*configstoreTables.OAuth2SigningKey, error) {
-	if k := c.oauth2SigningKey.Load(); k != nil {
+	if k, ok := c.oauth2SigningKey.Get(oauth2SigningKeyCacheKey); ok {
 		return k, nil
 	}
 	if c.ConfigStore == nil {
 		return nil, fmt.Errorf("config store unavailable")
 	}
-	k, err := c.ConfigStore.GetOAuth2SigningKey(ctx)
-	if err != nil {
-		return nil, err
-	}
-	c.oauth2SigningKey.Store(k)
-	return k, nil
+	return c.oauth2SigningKey.Fill(ctx, oauth2SigningKeyCacheKey, func() (*configstoreTables.OAuth2SigningKey, string, error) {
+		k, err := c.ConfigStore.GetOAuth2SigningKey(ctx)
+		return k, "", err
+	})
 }
 
-// Webhook endpoint config is served from memory on the submit path and by the
-// delivery worker, so neither performs a database read. Handlers keep it in
-// lockstep with every database write.
+// Webhook endpoint config is served from the live store on the submit path and by the delivery
+// worker, so neither performs a database read. Every write refreshes the endpoint's record.
+// Operational counters are read from the store, not from the record.
 
-// WebhookEndpointByID returns the endpoint for id, or false when it does not
-// exist. Callers must treat the returned endpoint as read-only.
+// WebhookEndpointByID returns the endpoint for id, or false when it does not exist. Callers must
+// treat the returned endpoint as read-only.
 func (c *Config) WebhookEndpointByID(id string) (*configstoreTables.TableWebhookEndpoint, bool) {
-	c.muWebhooks.RLock()
-	defer c.muWebhooks.RUnlock()
-	endpoint, ok := c.webhookEndpoints[id]
-	return endpoint, ok
-}
-
-// WebhookEndpointByName returns the endpoint with the given unique name, or
-// false when it does not exist. Callers must treat the returned endpoint as
-// read-only.
-func (c *Config) WebhookEndpointByName(name string) (*configstoreTables.TableWebhookEndpoint, bool) {
-	c.muWebhooks.RLock()
-	defer c.muWebhooks.RUnlock()
-	id, ok := c.webhookEndpointsByName[name]
+	endpoint, ok := c.LiveStore.Collections.WebhookEndpoints.Get(id)
 	if !ok {
 		return nil, false
 	}
-	endpoint, ok := c.webhookEndpoints[id]
-	return endpoint, ok
+	return &endpoint.TableWebhookEndpoint, true
 }
 
-// SetWebhookEndpoint upserts an endpoint in the in-memory store, replacing
-// any previous entry with the same ID (including a stale name-index entry
-// after a rename). Called by handlers right after a successful database
-// write, and by the config load.
-func (c *Config) SetWebhookEndpoint(endpoint *configstoreTables.TableWebhookEndpoint) {
-	if endpoint == nil || endpoint.ID == "" {
-		return
-	}
-	copied := *endpoint
-	c.muWebhooks.Lock()
-	defer c.muWebhooks.Unlock()
-	if c.webhookEndpoints == nil {
-		c.webhookEndpoints = make(map[string]*configstoreTables.TableWebhookEndpoint)
-		c.webhookEndpointsByName = make(map[string]string)
-	}
-	if previous, ok := c.webhookEndpoints[copied.ID]; ok && previous.Name != copied.Name {
-		delete(c.webhookEndpointsByName, previous.Name)
-	}
-	c.webhookEndpoints[copied.ID] = &copied
-	c.webhookEndpointsByName[copied.Name] = copied.ID
-}
-
-// RemoveWebhookEndpoint deletes an endpoint from the in-memory store. Called
-// by handlers right after a successful database delete.
-func (c *Config) RemoveWebhookEndpoint(id string) {
-	c.muWebhooks.Lock()
-	defer c.muWebhooks.Unlock()
-	endpoint, ok := c.webhookEndpoints[id]
+// WebhookEndpointByName returns the endpoint with the given unique name, or false when it does
+// not exist. Callers must treat the returned endpoint as read-only.
+func (c *Config) WebhookEndpointByName(name string) (*configstoreTables.TableWebhookEndpoint, bool) {
+	endpoint, ok := c.LiveStore.Collections.WebhookEndpoints.GetBy(registry.WebhookEndpointByName, name)
 	if !ok {
-		return
+		return nil, false
 	}
-	delete(c.webhookEndpointsByName, endpoint.Name)
-	delete(c.webhookEndpoints, id)
-}
-
-// replaceWebhookEndpoints swaps the whole in-memory store for the given rows.
-func (c *Config) replaceWebhookEndpoints(endpoints []configstoreTables.TableWebhookEndpoint) {
-	byID := make(map[string]*configstoreTables.TableWebhookEndpoint, len(endpoints))
-	byName := make(map[string]string, len(endpoints))
-	for i := range endpoints {
-		endpoint := endpoints[i]
-		byID[endpoint.ID] = &endpoint
-		byName[endpoint.Name] = endpoint.ID
-	}
-	c.muWebhooks.Lock()
-	defer c.muWebhooks.Unlock()
-	c.webhookEndpoints = byID
-	c.webhookEndpointsByName = byName
+	return &endpoint.TableWebhookEndpoint, true
 }
 
 // autoDetectProviders automatically detects common environment variables and sets up providers
@@ -10332,9 +10263,9 @@ func (c *Config) replaceWebhookEndpoints(endpoints []configstoreTables.TableWebh
 //   - Empty models list (provider will use default models)
 //   - Default concurrency and buffer size settings
 //
-// Detected providers are added to providers; loadProviders writes them to the config store with
-// the rest of the merged providers.
-func autoDetectProviders(providers map[schemas.ModelProvider]configstore.ProviderConfig) {
+// Detected providers are added to providers, and their keys to keys; loadProviders writes them to
+// the config store with the rest of the merged providers.
+func autoDetectProviders(providers map[schemas.ModelProvider]configstore.ProviderConfig, keys map[schemas.ModelProvider][]schemas.Key) {
 	// Define common environment variable patterns for each provider
 	providerEnvVars := map[schemas.ModelProvider][]string{
 		schemas.OpenAI:    {"OPENAI_API_KEY", "OPENAI_KEY"},
@@ -10349,21 +10280,19 @@ func autoDetectProviders(providers map[schemas.ModelProvider]configstore.Provide
 			if os.Getenv(envVar) != "" {
 				// Generate a unique ID for the auto-detected key
 				keyID := uuid.NewString()
-				// Create default provider configuration
-				providerConfig := configstore.ProviderConfig{
-					Keys: []schemas.Key{
-						{
-							ID:     keyID,
-							Name:   fmt.Sprintf("%s_auto_detected", envVar),
-							Value:  *schemas.NewSecretVar("env." + envVar),
-							Models: schemas.WhiteList{"*"},
-							Weight: 1.0,
-						},
-					},
+				// Create default provider configuration and its key
+				providers[provider] = configstore.ProviderConfig{
 					ConcurrencyAndBufferSize: &schemas.DefaultConcurrencyAndBufferSize,
 				}
-				// Add to providers map
-				providers[provider] = providerConfig
+				keys[provider] = []schemas.Key{
+					{
+						ID:     keyID,
+						Name:   fmt.Sprintf("%s_auto_detected", envVar),
+						Value:  *schemas.NewSecretVar("env." + envVar),
+						Models: schemas.WhiteList{"*"},
+						Weight: 1.0,
+					},
+				}
 				logger.Info("auto-detected %s provider from environment variable %s", provider, envVar)
 				detectedCount++
 				break // Only use the first found env var for each provider
