@@ -344,6 +344,25 @@ func TestToAnthropicInvokeStreamBytes_MessageStartHasNullStopFields(t *testing.T
 	}
 }
 
+// BenchmarkToAnthropicInvokeStreamBytes_MessageStart measures conversion and
+// serialization of the created event, once per streamed turn.
+func BenchmarkToAnthropicInvokeStreamBytes_MessageStart(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp := &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeCreated,
+		Response: &schemas.BifrostResponsesResponse{
+			ID:    schemas.Ptr("msg_bedrock_1"),
+			Model: "anthropic.claude-haiku-4-5-20251001-v1:0",
+		},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := toAnthropicInvokeStreamBytes(ctx, resp); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // TestToAnthropicInvokeStreamBytes_MessageStartCarriesUsage is the /invoke-with-response-stream
 // half of #5885. The sibling test above pins the authoritative figures on message_delta, which
 // is correct — but message_start was being built with no usage key at all, and Anthropic-dialect
