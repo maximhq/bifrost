@@ -355985,11 +355985,11 @@
       ]
     },
     {
-      "name": "386. Deleting an already deleted provider still succeeds (provider-repeat-delete)",
-      "description": "Pins DELETE /api/providers/{provider} for a provider that is already gone. The store reports ErrNotFound for the second delete, which the server and the handler must treat as done and answer 200, as the first delete does; only a delete that fails answers 500. The unit test mocks ErrNotFound at the handler, so this case covers the mapping from the store through the server.\n\nThe case creates a run-scoped keyless custom provider, deletes it twice and checks the provider list no longer names it. No inference request is sent. The case name carries openai only so the openai provider filter selects it. Run with FEATURE=\"provider-repeat-delete\".",
+      "name": "386. Deleting an already deleted provider answers 404 (provider-repeat-delete)",
+      "description": "Pins DELETE /api/providers/{provider} for a provider that is already gone. The store reports ErrNotFound for the second delete, which the handler answers 404 \"Provider not found\", changing nothing, as every delete of a row already gone does. The unit test mocks ErrNotFound at the handler, so this case covers the mapping from the store through the handler.\n\nThe case creates a run-scoped keyless custom provider, deletes it twice and checks the provider list no longer names it. No inference request is sent. The case name carries openai only so the openai provider filter selects it. Run with FEATURE=\"provider-repeat-delete\".",
       "item": [
         {
-          "name": "openai custom provider deleted twice answers 200 both times and is gone from the list - provider-repeat-delete",
+          "name": "openai custom provider deleted twice answers 200, then 404, and is gone from the list - provider-repeat-delete",
           "event": [
             {
               "listen": "prerequest",
@@ -356034,10 +356034,10 @@
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
                   "mgmt('DELETE', '/api/providers/' + encodeURIComponent(provider), null, function (err, res) {",
-                  "  pm.test('the second delete answers 200 and names the provider', function () {",
+                  "  pm.test('the second delete answers 404 Provider not found', function () {",
                   "    pm.expect(err).to.equal(null);",
-                  "    pm.expect(res.code, res.text()).to.equal(200);",
-                  "    pm.expect((res.json() || {}).name, res.text()).to.equal(provider);",
+                  "    pm.expect(res.code, res.text()).to.equal(404);",
+                  "    pm.expect(((res.json() || {}).error || {}).message, res.text()).to.equal('Provider not found');",
                   "  });",
                   "  mgmt('GET', '/api/providers', null, function (err2, res2) {",
                   "    pm.test('the provider is gone from the list', function () {",
