@@ -699,6 +699,13 @@ func (m *ConnectionCheckerManager) updateInterval(clientID string, interval time
 // concurrent StartChecking/StopChecking for the same client from racing the
 // registry itself; only the (already lock-free) Start() call moves outside.
 func (m *ConnectionCheckerManager) StartChecking(checker *ClientConnectionChecker) {
+	m.register(checker)
+	checker.Start()
+}
+
+// register never takes MCPManager.mu; a STDIO handoff can register under its
+// ownership check, then call Start outside that lock.
+func (m *ConnectionCheckerManager) register(checker *ClientConnectionChecker) {
 	m.mu.Lock()
 	if existing, ok := m.checkers[checker.clientID]; ok {
 		existing.Stop()
@@ -706,7 +713,6 @@ func (m *ConnectionCheckerManager) StartChecking(checker *ClientConnectionChecke
 	m.checkers[checker.clientID] = checker
 	m.mu.Unlock()
 
-	checker.Start()
 }
 
 // Hasten moves clientID's running checker onto the unstable cadence (see

@@ -31,6 +31,7 @@ import (
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/agent"
+	coremcp "github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/network"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -3980,5 +3981,61 @@ func TestRemoveProviderStoreErrors(t *testing.T) {
 			require.Equal(t, tc.notFound, errors.Is(err, lib.ErrNotFound))
 			require.False(t, lib.IsSavedNotApplied(err))
 		})
+	}
+}
+
+type bootMCPRecorder struct {
+	coremcp.MCPManagerInterface
+	booted, cleaned chan struct{}
+	cleanupContext  context.Context
+}
+
+func (m *bootMCPRecorder) ConnectConfiguredClients(context.Context, func(string)) { close(m.booted) }
+func (m *bootMCPRecorder) Cleanup() error {
+	if m.cleanupContext != nil && m.cleanupContext.Err() == nil {
+		return errors.New("cleanup ran before server cancellation")
+	}
+	close(m.cleaned)
+	return nil
+}
+
+func TestSTDIOStartDoesNotDialOnBindFailure(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, err)
+	cfg := libtest.MCPClients(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, &schemas.MCPClientConfig{ID: "boot-stdio", Name: "boot_stdio", ConnectionType: schemas.MCPConnectionTypeSTDIO})
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: noopTestLogger{}})
+	require.NoError(t, err)
+	mgr := &bootMCPRecorder{booted: make(chan struct{}), cleaned: make(chan struct{})}
+	client.SetMCPManager(mgr)
+	defer client.Shutdown()
+	s := &BifrostHTTPServer{Host: host, Port: port, Config: cfg, Client: client, Ctx: ctx, cancel: cancel}
+	require.ErrorContains(t, s.Start(), "failed to create listener")
+	select {
+	case <-mgr.booted:
+		t.Fatal("boot dial reached an unavailable listener")
+	case <-time.After(25 * time.Millisecond):
+	}
+}
+
+func TestSTDIOServeErrorJoinsCoreCleanup(t *testing.T) {
+	cfg := libtest.Config(t, nil, nil)
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	client, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: noopTestLogger{}})
+	require.NoError(t, err)
+	mgr := &bootMCPRecorder{cleaned: make(chan struct{}), cleanupContext: ctx}
+	client.SetMCPManager(mgr)
+	s := &BifrostHTTPServer{Config: cfg, Client: client, Ctx: ctx, cancel: cancel}
+	s.shutdownAfterServeError()
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	select {
+	case <-mgr.cleaned:
+	default:
+		t.Fatal("Serve failure returned before core Cleanup")
 	}
 }

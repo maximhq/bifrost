@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -616,7 +617,14 @@ func (m *MCPManager) CloseAndMarkNeedsReauth(id string) (retErr error) {
 	defer func() { finish(retErr) }()
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var owner *stdioOwner
+	var name string
+	defer func() {
+		m.mu.Unlock()
+		if err := m.finishSTDIORetirement(id, name, owner); err != nil {
+			retErr = err
+		}
+	}()
 
 	clientState, ok := m.clientMap[id]
 	if !ok {
@@ -635,6 +643,8 @@ func (m *MCPManager) CloseAndMarkNeedsReauth(id string) (retErr error) {
 		return nil
 	}
 
+	name = clientState.Name
+	owner = m.retireSTDIO(id, clientState)
 	if clientState.CancelFunc != nil {
 		clientState.CancelFunc()
 		clientState.CancelFunc = nil
@@ -665,6 +675,9 @@ func (m *MCPManager) ReconnectClient(id string) (retErr error) {
 	// Acquire per-client reconnect/update guard before reading config snapshot.
 	finish, ok := m.beginExclusiveClientOp(id)
 	if !ok {
+		if config := m.config(id); config != nil && config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
+			return ErrSTDIOBusy
+		}
 		return errReconnectInProgress
 	}
 	defer func() { finish(retErr) }()
@@ -718,7 +731,7 @@ func (m *MCPManager) reconnect(id string, dialCtx context.Context) error {
 	// Retry logic is handled internally by connectToMCPClient
 	// Returned as is: every caller says what failed and names the client. The
 	// connect plugin hooks run within dialCtx too, so a cancel reaches them.
-	return m.connectToMCPClientWithin(dialCtx, dialCtx, config)
+	return m.connectToMCPClientForEntry(dialCtx, dialCtx, config, client)
 }
 
 // writeBackDiscovery installs a discovery found over an existing connection (the checker,
@@ -1053,6 +1066,28 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 
 	m.mu.Lock()
 
+	if config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
+		if m.stdioClosing {
+			m.mu.Unlock()
+			return false, context.Canceled
+		}
+		latest := m.config(config.ID)
+		if latest == nil {
+			m.mu.Unlock()
+			return false, schemas.ErrMCPClientNotFound
+		}
+		if latest.Disabled != config.Disabled || latest.ConnectionType != config.ConnectionType {
+			m.mu.Unlock()
+			return false, ErrSTDIOBusy
+		}
+	}
+	if m.clientMap[config.ID] == nil {
+		if err := m.readySTDIOSlotLocked(config.ID, config.Name); err != nil {
+			m.mu.Unlock()
+			return false, err
+		}
+	}
+
 	if _, ok := m.clientMap[config.ID]; ok {
 		m.mu.Unlock()
 		return false, fmt.Errorf("client %s already exists", config.Name)
@@ -1120,6 +1155,9 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 	if !ok {
 		delete(m.clientMap, config.ID)
 		m.mu.Unlock()
+		if config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
+			return false, ErrSTDIOBusy
+		}
 		return false, fmt.Errorf("client %s: conflicting operation already in progress", config.Name)
 	}
 	defer func() { finish(retErr) }()
@@ -1236,7 +1274,7 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 	}
 
 	// Connect using the copied config
-	if err := m.connectToMCPClient(requestCtx, configCopy); err != nil {
+	if err := m.connectToMCPClientForEntry(m.ctx, requestCtx, configCopy, placeholder); err != nil {
 		if keepOnDialFailure {
 			m.keepAfterFailedBootDial(configCopy, placeholder)
 			return true, err
@@ -1244,7 +1282,11 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 		// Clean up the failed entry — this is a user-initiated action (UI/API),
 		// so surface the error cleanly rather than retaining a ghost entry.
 		m.mu.Lock()
-		delete(m.clientMap, config.ID)
+		if m.clientMap[config.ID] == placeholder {
+			delete(m.clientMap, config.ID)
+		} else if config.ConnectionType == schemas.MCPConnectionTypeSTDIO && m.config(config.ID) == nil {
+			err = errors.Join(err, schemas.ErrMCPClientNotFound)
+		}
 		m.mu.Unlock()
 		// Returned as is: the caller says the connect failed, and repeating it
 		// here is how create errors came to read "failed to connect" three times.
@@ -1791,10 +1833,20 @@ func (m *MCPManager) SetClientDiscovery(clientID string, discovery *schemas.MCPD
 //   - id: ID of the client to remove
 func (m *MCPManager) RemoveClient(id string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.pendingRenegotiation.Delete(id)
-
-	return m.removeClientUnsafe(id)
+	entry := m.clientMap[id]
+	var owner *stdioOwner
+	var name string
+	if entry != nil {
+		name = entry.Name
+		owner = m.retireSTDIO(id, entry)
+	}
+	err := m.removeClientUnsafe(id)
+	m.mu.Unlock()
+	if closeErr := m.finishSTDIORetirement(id, name, owner); closeErr != nil {
+		return errors.Join(ErrSTDIOChangeCommitted, closeErr)
+	}
+	return err
 }
 
 // removeClientUnsafe removes an MCP client from the manager without acquiring locks.
@@ -1810,7 +1862,7 @@ func (m *MCPManager) RemoveClient(id string) error {
 func (m *MCPManager) removeClientUnsafe(id string) error {
 	client, ok := m.clientMap[id]
 	if !ok {
-		return fmt.Errorf("client %s not found", id)
+		return fmt.Errorf("client %s: %w", id, schemas.ErrMCPClientNotFound)
 	}
 	m.logger.Info("%s Disconnecting MCP server '%s'", MCPLogPrefix, client.Name)
 	// Stop the connection checker for this client
@@ -1843,13 +1895,20 @@ func (m *MCPManager) removeClientUnsafe(id string) error {
 // without removing it from the manager: the entry stays, Disabled, so a later
 // update that enables the client again can dial it. The caller holds the
 // client's exclusive operation.
-func (m *MCPManager) disableClient(id string) error {
+func (m *MCPManager) disableClient(id string) (retErr error) {
 	// The internal in-process client must never be disabled:
 	if id == BifrostMCPClientKey {
 		return fmt.Errorf("cannot disable internal bifrost client")
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var owner *stdioOwner
+	var name string
+	defer func() {
+		m.mu.Unlock()
+		if err := m.finishSTDIORetirement(id, name, owner); err != nil {
+			retErr = errors.Join(ErrSTDIOChangeCommitted, err)
+		}
+	}()
 
 	clientState, ok := m.clientMap[id]
 	if !ok {
@@ -1861,6 +1920,8 @@ func (m *MCPManager) disableClient(id string) error {
 
 	m.logger.Debug("%s Disabling MCP client '%s'", MCPLogPrefix, clientState.Name)
 
+	name = clientState.Name
+	owner = m.retireSTDIO(id, clientState)
 	m.checkerManager.StopChecking(id)
 
 	if clientState.CancelFunc != nil {
@@ -1988,6 +2049,10 @@ func (m *MCPManager) enableClient(id string) (retErr error) {
 		m.mu.Unlock()
 		return fmt.Errorf("client %s is not disabled (current state: %s)", clientState.Name, clientState.State)
 	}
+	if err := m.readySTDIOSlotLocked(id, clientState.Name); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	pendingVerification := m.awaitingVerification(id, clientState)
 	m.mu.Unlock()
 
@@ -2051,7 +2116,7 @@ func (m *MCPManager) enableClient(id string) (retErr error) {
 		failureBefore = cs.LastFailure
 	}
 	m.mu.Unlock()
-	if err := m.connectToMCPClient(m.ctx, configCopy); err != nil {
+	if err := m.connectToMCPClientForEntry(m.ctx, m.ctx, configCopy, clientState); err != nil {
 		// The connection failed, but the enable itself stands: the caller keeps
 		// its persisted disabled=false (see ErrMCPEnableConnectFailed).
 		//
@@ -2196,6 +2261,9 @@ func rebindName(name, clientName string) string {
 func (m *MCPManager) UpdateClient(id string) (retErr error) {
 	finish, ok := m.beginExclusiveClientOp(id)
 	if !ok {
+		if config := m.config(id); config != nil && config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
+			return ErrSTDIOOperationInProgress
+		}
 		return fmt.Errorf("reconnect or connection credential update already in progress for MCP client %s", id)
 	}
 	defer func() { finish(retErr) }()
@@ -2290,6 +2358,12 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 			}
 		}
 		wasDisabled = client.State == schemas.MCPConnectionStateDisabled
+
+		if wasDisabled && !newConfig.Disabled {
+			if err := m.readySTDIOSlotLocked(id, client.Name); err != nil {
+				return err
+			}
+		}
 
 		// A changed protocol cap renegotiates: per-call clients forget their cached version, a
 		// shared connection the change affects is redialed below.
@@ -2981,6 +3055,10 @@ func (m *MCPManager) connectToMCPClient(requestCtx context.Context, config *sche
 // as the connection's. A dial stopped that way is not recorded as the client's
 // failure, which keeps the last real one.
 func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Context, config *schemas.MCPClientConfig) error {
+	return m.connectToMCPClientForEntry(dialCtx, requestCtx, config, nil)
+}
+
+func (m *MCPManager) connectToMCPClientForEntry(dialCtx, requestCtx context.Context, config *schemas.MCPClientConfig, expected *clientConn) (retErr error) {
 	if requestCtx == nil {
 		requestCtx = m.ctx
 	}
@@ -3020,7 +3098,38 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 	// clobber the freshly re-added client's connection and tools.
 	var entry *clientConn
 
+	handedOff := false
+	var owner *stdioOwner
+	var predecessor stdioProcess
+	var stopRequest func() bool
 	m.mu.Lock()
+	if config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
+		existing := m.clientMap[config.ID]
+		if m.stdioClosing || dialCtx.Err() != nil || requestCtx.Err() != nil {
+			m.mu.Unlock()
+			return context.Canceled
+		}
+		if existing == nil || (expected != nil && expected != existing) {
+			m.mu.Unlock()
+			return schemas.ErrMCPClientNotFound
+		}
+		if existing.State != schemas.MCPConnectionStateDisabled {
+			if slot := m.stdioOwners[config.ID]; slot != nil && slot.installed {
+				predecessor = slot.child
+			} else if err := m.readySTDIOSlotLocked(config.ID, config.Name); err != nil {
+				m.mu.Unlock()
+				return err
+			}
+			pendingCtx, pendingCancel := context.WithCancel(dialCtx)
+			stopRequest = context.AfterFunc(requestCtx, pendingCancel)
+			dialCtx = pendingCtx
+			owner = &stdioOwner{child: predecessor, dialCancel: pendingCancel}
+			if m.stdioOwners == nil {
+				m.stdioOwners = make(map[string]*stdioOwner)
+			}
+			m.stdioOwners[config.ID] = owner
+		}
+	}
 	if existingClient, exists := m.clientMap[config.ID]; exists {
 		// A disabled client is dialed only by an enable, which moves the entry off
 		// Disabled first while it holds the client's exclusive operation. Every
@@ -3086,6 +3195,33 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 	}
 	m.mu.Unlock()
 
+	if owner != nil {
+		pendingCancel := owner.dialCancel // handoff clears the field, not this function
+		defer func() {
+			stopRequest()
+			pendingCancel()
+			if !handedOff {
+				if err := m.abortSTDIODial(config.ID, config.Name, owner); err != nil {
+					retErr = errors.Join(retErr, err)
+				}
+			}
+		}()
+		if oldCancel != nil {
+			oldCancel()
+		}
+		oldCancel, oldConn = nil, nil // child shutdown is owned by the slot
+		if err := m.closeSTDIOChild(predecessor, config.Name); err != nil {
+			return err
+		}
+		m.mu.Lock()
+		if m.stdioOwners[config.ID] != owner || dialCtx.Err() != nil {
+			m.mu.Unlock()
+			return context.Canceled
+		}
+		owner.child = nil
+		m.mu.Unlock()
+	}
+
 	// Close-first path: tear down the captured handles now, outside the manager
 	// lock (a STDIO Close blocks on the subprocess exiting), before the new
 	// dial begins.
@@ -3105,6 +3241,8 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 	var ctx context.Context
 	var cancel context.CancelFunc
 	var longLivedCtx context.Context
+	var stopDialCancel func() bool
+	var stopChild func() bool
 	var longLivedCancel context.CancelFunc
 
 	if config.ConnectionType == schemas.MCPConnectionTypeSSE || config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
@@ -3113,7 +3251,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		// This prevents STDIO/SSE from being limited by HTTP request timeouts
 		longLivedCtx, longLivedCancel = context.WithCancel(context.Background())
 		// dialCtx may stop the dial, never the connection it produced.
-		stopDialCancel := context.AfterFunc(dialCtx, longLivedCancel)
+		stopDialCancel = context.AfterFunc(dialCtx, longLivedCancel)
 		defer stopDialCancel()
 
 		// Use long-lived context for starting the transport (spawns subprocess)
@@ -3124,6 +3262,26 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		// Other connection types (HTTP) can use timeout context
 		ctx, cancel = context.WithTimeout(dialCtx, MCPClientConnectionEstablishTimeout)
 		defer cancel()
+	}
+
+	defer func() {
+		if stopChild != nil {
+			stopChild()
+		}
+	}()
+	fail := func(cancel context.CancelFunc, next *client.Client, needsReauth bool, failure error) {
+		// STDIO retirement belongs to the slot, including failed attempts. Cancel
+		// the protocol here but leave reaping and its result to the dial defer.
+		if owner != nil {
+			// Trigger the explicit Close even if a user state-change callback
+			// in failConnectAttempt never returns.
+			if stopChild != nil && next != nil {
+				longLivedCancel()
+				_ = next.Close()
+			}
+			next = nil
+		}
+		m.failConnectAttempt(entry, config, cancel, next, oldCancel, oldConn, needsReauth, failure)
 	}
 
 	// Build the plugin gate request with prepared inputs. PreHooks may mutate
@@ -3206,7 +3364,14 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 			dialCtx,
 			func() error {
 				// Close previous client if this is a retry attempt
-				if externalClient != nil {
+				if externalClient != nil && owner != nil {
+					if stopChild != nil {
+						stopChild()
+					}
+					if err := m.closeSTDIOChild(externalClient.GetTransport().(*stdioChild), config.Name); err != nil {
+						return err
+					}
+				} else if externalClient != nil {
 					if closeErr := externalClient.Close(); closeErr != nil {
 						m.logger.Warn("%s Failed to close external client during retry: %v", MCPLogPrefix, closeErr)
 					}
@@ -3229,6 +3394,17 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 				}
 				if createErr != nil {
 					return createErr
+				}
+				if owner != nil {
+					child := externalClient.GetTransport().(*stdioChild)
+					m.mu.Lock()
+					if m.stdioOwners[config.ID] != owner || dialCtx.Err() != nil {
+						m.mu.Unlock()
+						return context.Canceled // this child has not been started
+					}
+					owner.child = child // publish before Start, even if a close has not yet been scheduled
+					m.mu.Unlock()
+					stopChild = context.AfterFunc(dialCtx, func() { _ = child.Close() })
 				}
 				// Create per-attempt timeout context for Start operation
 				// Each attempt has a deadline to prevent indefinite hangs
@@ -3265,6 +3441,11 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 			},
 		}
 		initRetryConfig := ConnectRetryConfig
+		if owner != nil {
+			// A timeout closes this transport to interrupt a blocked write. It
+			// cannot be reused for an initialize retry; redial a fresh transport.
+			initRetryConfig.IsRetryable = func(error) bool { return false }
+		}
 		if initErr := ExecuteWithRetry(
 			dialCtx,
 			func() error {
@@ -3276,6 +3457,11 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 					m.logger.Debug("%s [%s] Initializing client with %v timeout...", MCPLogPrefix, config.Name, MCPClientConnectionEstablishTimeout)
 				} else {
 					initCtx = ctx
+				}
+				if owner != nil {
+					child := externalClient.GetTransport().(*stdioChild)
+					stop := context.AfterFunc(initCtx, func() { _ = child.Close() })
+					defer stop()
 				}
 				var initErr error
 				offeredMax = m.maxProtocolVersionFor(config)
@@ -3326,7 +3512,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		// authoritative, same invariant the health monitor's updateClientState
 		// guard preserves).
 		needsReauth := gateErr.Error != nil && errors.Is(gateErr.Error.Error, schemas.ErrOAuth2TokenExpired)
-		m.failConnectAttempt(entry, config, cancel, externalClient, oldCancel, oldConn, needsReauth, recordable(errors.New(gateErr.GetErrorString())))
+		fail(cancel, externalClient, needsReauth, recordable(errors.New(gateErr.GetErrorString())))
 		// The reason alone: each caller says what failed and for which client.
 		return errors.New(gateErr.GetErrorString())
 	}
@@ -3355,6 +3541,12 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		m.logger.Debug("%s [%s] Retrieving tools...", MCPLogPrefix, config.Name)
 		toolRetrievalCtx, toolRetrievalCancel := context.WithTimeout(dialCtx, MCPClientConnectionEstablishTimeout)
 		defer toolRetrievalCancel()
+		var stopDiscovery func() bool
+		if owner != nil {
+			child := externalClient.GetTransport().(*stdioChild)
+			stopDiscovery = context.AfterFunc(toolRetrievalCtx, func() { _ = child.Close() })
+			defer stopDiscovery()
+		}
 		t, err := m.runListToolsWithHooks(toolRetrievalCtx, externalClient, config.Name)
 		if err != nil {
 			listToolsErr = err
@@ -3379,6 +3571,12 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 				listToolsErr = err
 			}
 		}
+		if stopDiscovery != nil {
+			stopDiscovery()
+			if err := toolRetrievalCtx.Err(); err != nil {
+				listToolsErr = errors.Join(listToolsErr, err)
+			}
+		}
 		m.logger.Debug("%s [%s] Retrieved %d tools", MCPLogPrefix, config.Name, len(tools))
 	}
 
@@ -3391,7 +3589,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 	// connect+list. A server that legitimately exposes zero tools returns success with
 	// an empty list (listToolsErr == nil) and is still marked Connected.
 	if listToolsErr != nil {
-		m.failConnectAttempt(entry, config, cancel, externalClient, oldCancel, oldConn, false, recordable(listToolsErr))
+		fail(cancel, externalClient, false, recordable(listToolsErr))
 		return fmt.Errorf("failed to retrieve tools from MCP client %s: %w", config.Name, listToolsErr)
 	}
 
@@ -3410,7 +3608,7 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		// setup: release both the new handles and any captured old ones to
 		// prevent transport/goroutine leaks, without touching the
 		// replacement entry.
-		m.failConnectAttempt(entry, config, cancel, externalClient, oldCancel, oldConn, false, nil)
+		fail(cancel, externalClient, false, nil)
 		return fmt.Errorf("client %s was removed during connection setup", config.Name)
 	}
 
@@ -3419,9 +3617,23 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 	// the Disabled state. This is a rare edge case.
 	if client.State == schemas.MCPConnectionStateDisabled {
 		m.mu.Unlock()
-		m.failConnectAttempt(entry, config, cancel, externalClient, oldCancel, oldConn, false, nil)
+		fail(cancel, externalClient, false, nil)
 		m.logger.Debug("%s [%s] Client was disabled during connection setup; rolling back", MCPLogPrefix, config.Name)
 		return fmt.Errorf("client %s was disabled during connection setup", config.Name)
+	}
+
+	if owner != nil {
+		// Neither a pending cancellation nor a detached dial may be installed.
+		// Stop both callbacks before canceling the short-lived pending context.
+		if m.stdioOwners[config.ID] != owner || m.stdioClosing || !stopRequest() || !stopDialCancel() ||
+			(stopChild != nil && !stopChild()) || dialCtx.Err() != nil || requestCtx.Err() != nil {
+			m.mu.Unlock()
+			fail(cancel, externalClient, false, nil)
+			return context.Canceled
+		}
+		owner.dialCancel = nil
+		owner.installed = true
+		handedOff = true
 	}
 
 	// Store the external client connection and details
@@ -3509,7 +3721,19 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		}
 		syncInterval := ResolveToolSyncInterval(config, m.checkerManager.GetGlobalInterval())
 		checker := NewClientConnectionChecker(m, config.ID, syncInterval, isPingAvailable, m.logger)
-		m.checkerManager.StartChecking(checker)
+		if owner == nil {
+			m.checkerManager.StartChecking(checker)
+		} else {
+			m.mu.RLock()
+			current := m.stdioOwners[config.ID] == owner && !m.stdioClosing
+			if current {
+				m.checkerManager.register(checker)
+			}
+			m.mu.RUnlock()
+			if current {
+				checker.Start()
+			}
+		}
 	}
 
 	// After StartChecking: the first refresh (a held change or the 2026-07-28 listen ack) kicks this checker, not none.
@@ -3974,7 +4198,17 @@ func (m *MCPManager) createSTDIOConnection(_ context.Context, config *schemas.MC
 	}
 
 	// Create STDIO transport
-	stdioTransport := transport.NewStdio(cmd, config.StdioConfig.Envs, args...)
+	stdioTransport := transport.NewStdioWithOptions(cmd, config.StdioConfig.Envs, args,
+		transport.WithCommandFunc(func(ctx context.Context, command string, env, args []string) (*exec.Cmd, error) {
+			cmd := exec.CommandContext(ctx, command, args...)
+			cmd.Env = append(os.Environ(), env...)
+			// Keep CommandContext's pre-Start cancellation check. After Start the
+			// SDK Close owns EOF, escalation and Wait. Keep WaitDelay zero:
+			// a managed cancellation must revoke/close the published owner;
+			// a context cancellation alone intentionally cannot kill the child.
+			cmd.Cancel = nil
+			return cmd, nil
+		}))
 
 	// Prepare connection info
 	connectionInfo := &schemas.MCPClientConnectionInfo{
@@ -3983,7 +4217,7 @@ func (m *MCPManager) createSTDIOConnection(_ context.Context, config *schemas.MC
 	}
 
 	// Return nil for cmd since mark3labs/mcp-go manages the process internally
-	return client.NewClient(stdioTransport, manualInputRoundTrips), connectionInfo, nil
+	return client.NewClient(&stdioChild{Stdio: stdioTransport}, manualInputRoundTrips), connectionInfo, nil
 }
 
 // createSSEConnection creates a SSE-based MCP client connection without holding locks.

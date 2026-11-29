@@ -66,7 +66,7 @@ func TestUpstreamToolsListChanged_RefreshesTools(t *testing.T) {
 			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
 			t.Cleanup(func() { _ = m.Cleanup() })
 			accountOf(m).set(config)
-			require.NoError(t, m.connectToMCPClient(context.Background(), config))
+			require.NoError(t, m.AddClient(context.Background(), config.ID))
 			state, ok := snapshotClientState(m, config.ID)
 			require.True(t, ok)
 			require.NotContains(t, state.ToolMap, "matrix-added")

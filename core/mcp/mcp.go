@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,6 +47,8 @@ type MCPManager struct {
 	server                 *server.MCPServer              // Local MCP server instance for hosting tools (STDIO-based)
 	account                schemas.Account                // Serves every client's configuration; nil serves none
 	clientMap              map[string]*clientConn         // Each client's connection and connection state, by client ID
+	stdioOwners            map[string]*stdioOwner         // guarded by mu; may outlive a clientMap entry
+	stdioClosing           bool                           // no new STDIO dials after Cleanup begins
 	discoveryStore         schemas.MCPDiscoveryStore      // Discoveries (tools, instructions, resources, prompts); the single owner of that data, which client state never carries
 	mu                     sync.RWMutex                   // Read-write mutex for thread-safe operations
 	serverRunning          bool                           // Track whether local MCP server is running
@@ -290,6 +293,7 @@ func NewMCPManager(ctx context.Context, config schemas.MCPConfig, account schema
 		logger:                 logger,
 		account:                account,
 		clientMap:              make(map[string]*clientConn),
+		stdioOwners:            make(map[string]*stdioOwner),
 		discoveryStore:         discoveryStore,
 		checkerManager:         NewConnectionCheckerManager(config.ToolSyncInterval),
 		credStore:              credStore,
@@ -429,6 +433,11 @@ func (m *MCPManager) connectConfiguredClients(ctx context.Context, configs []*sc
 				// (e.g. autoscaling cold start); the client was previously configured
 				// and should be recovered without user intervention.
 				m.mu.Lock()
+				if clientConfig.ConnectionType == schemas.MCPConnectionTypeSTDIO &&
+					(m.stdioClosing || m.config(clientConfig.ID) == nil || errors.Is(err, ErrSTDIOBusy)) {
+					m.mu.Unlock()
+					return
+				}
 				if _, exists := m.clientMap[clientConfig.ID]; !exists {
 					m.clientMap[clientConfig.ID] = &clientConn{
 						Name:  clientConfig.Name,
@@ -638,10 +647,24 @@ func (m *MCPManager) CheckAndExecuteAgentForResponsesRequest(
 // and closes all transport connections.
 //
 // Returns:
-//   - error: Always returns nil, but maintains error interface for consistency
+//   - error: A STDIO child could not be confirmed reaped.
 func (m *MCPManager) Cleanup() error {
-	// Stop all connection checkers first
+	m.mu.Lock()
+	m.stdioClosing = true
 	m.checkerManager.StopAll()
+	// Snapshot installed, pending, and previously unconfirmed children. Do not
+	// wait on a pending hook or serialize one child's grace behind another.
+	drains := make(chan error, len(m.stdioOwners))
+	for id := range m.stdioOwners {
+		owner := m.retireSTDIO(id, m.clientMap[id])
+		go func() { drains <- m.finishSTDIORetirement(id, id, owner) }()
+	}
+	count := len(m.stdioOwners)
+	m.mu.Unlock()
+	var drainErr error
+	for range count {
+		drainErr = errors.Join(drainErr, <-drains)
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -665,5 +688,5 @@ func (m *MCPManager) Cleanup() error {
 	}
 
 	m.logger.Info(MCPLogPrefix + " MCP cleanup completed")
-	return nil
+	return drainErr
 }

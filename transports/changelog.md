@@ -1,3 +1,5 @@
+- [fix]: Drain STDIO MCP children when serving fails. Configured MCP boot dials now start after listener bind and signal registration for all transports; Bootstrap-only embedders must start those dials themselves [@jagaliano](https://github.com/jagaliano)
+- [fix]: Report committed MCP edits when a STDIO child exit is unconfirmed, and return a retryable conflict for overlapping same-ID local admin writes [@jagaliano](https://github.com/jagaliano)
 ## 🔒 Security
 
 - **Go 1.27.4** - Security release with fixes to `net/http` (a possible HTTP server crash, CVE-2026-97054), cgo, the go command, the compiler and the linker. Bifrost now builds with Go 1.27.4, and the Docker images (`Dockerfile`, `Dockerfile.local`, `Dockerfile.redhat`) move to `golang:1.27.4-alpine3.24`. Custom Go plugins must be rebuilt with Go 1.27.4 to load.
