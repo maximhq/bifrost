@@ -46,6 +46,6 @@ func (m localRelayManager) UpdateRelay(ctx context.Context, name string, cfg *sc
 }
 
 // DeleteRelay deletes the relay through the runtime.
-func (m localRelayManager) DeleteRelay(ctx context.Context, name string) ([]string, error) {
+func (m localRelayManager) DeleteRelay(ctx context.Context, name string) error {
 	return m.runtime.Delete(ctx, name)
 }

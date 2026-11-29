@@ -28,9 +28,6 @@ type RelaysHandler struct {
 	runtime *relay.Manager
 	manager RelayManager
 	config  *lib.Config
-	// governanceManager reloads every virtual key a relay delete took a grant from, as the Agent
-	// Gateway handler does for agent grants.
-	governanceManager GovernanceManager
 	// redactedKeysResolver resolves the virtual keys the filter data names, so a deleted key is
 	// dropped or labelled as the LLM logs filter data does; nil leaves the stored names as they are.
 	redactedKeysResolver RedactedKeysResolver
@@ -44,34 +41,38 @@ func (h *RelaysHandler) SetRedactedKeysResolver(resolver RedactedKeysResolver) {
 	}
 }
 
-// RelayManager owns relay mutations and the local runtime updates they require. Deployments may
-// wrap these with additional coordination (a cluster broadcast) without exposing that concern to
-// the HTTP handler, as AgentManager does for agents.
+// RelayManager owns relay mutations and the runtime and memory updates they require. Deployments
+// may wrap these with additional coordination (a cluster broadcast) without exposing that concern
+// to the HTTP handler, as AgentManager does for agents.
 type RelayManager interface {
+	// CreateRelay creates a relay, brings it into memory and returns the stored config. When the
+	// relay is saved but memory cannot follow, it returns an error wrapping a
+	// *lib.SavedNotAppliedError, with the stored config or nil, which the handler answers as a saved
+	// create whose memory is stale.
 	CreateRelay(ctx context.Context, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error)
+	// UpdateRelay replaces a relay, brings it into memory and returns the written config. When the
+	// relay is saved but memory cannot follow, it returns an error wrapping a
+	// *lib.SavedNotAppliedError, with the written config or nil, which the handler answers as a
+	// saved update whose memory is stale.
 	UpdateRelay(ctx context.Context, name string, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error)
-	// DeleteRelay returns the ids of the virtual keys whose grants the delete took away. When the
-	// delete is saved but an in-memory follow-up fails, it returns those ids with an error wrapping
-	// a *lib.SavedNotAppliedError, which the handler answers as a saved delete whose memory is stale.
-	DeleteRelay(ctx context.Context, name string) ([]string, error)
+	// DeleteRelay deletes a relay and drops its record, and the keys that held a grant of it are
+	// re-read. When the delete is saved but memory cannot follow, it returns an error wrapping a
+	// *lib.SavedNotAppliedError, which the handler answers as a saved delete whose memory is stale.
+	DeleteRelay(ctx context.Context, name string) error
 }
 
-// NewRelaysHandler builds the handler. runtime, manager, config and governanceManager are
-// required.
-func NewRelaysHandler(runtime *relay.Manager, manager RelayManager, config *lib.Config, governanceManager GovernanceManager) (*RelaysHandler, error) {
+// NewRelaysHandler builds the handler. runtime, manager and config are required.
+func NewRelaysHandler(runtime *relay.Manager, manager RelayManager, config *lib.Config) (*RelaysHandler, error) {
 	if runtime == nil {
 		return nil, MissingDependency("relays", "runtime")
 	}
 	if config == nil {
 		return nil, MissingDependency("relays", "config")
 	}
-	if governanceManager == nil {
-		return nil, MissingDependency("relays", "governanceManager")
-	}
 	if manager == nil {
 		return nil, MissingDependency("relays", "manager")
 	}
-	return &RelaysHandler{runtime: runtime, manager: manager, config: config, governanceManager: governanceManager}, nil
+	return &RelaysHandler{runtime: runtime, manager: manager, config: config}, nil
 }
 
 // ReloadRelay brings the live relay named in line with its stored row. It is what another node
@@ -205,6 +206,8 @@ func (h *RelaysHandler) get(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, h.view(cfg))
 }
 
+// create handles POST /api/relays: the manager stores the relay and brings it into memory. A relay
+// saved whose re-read into memory failed is recorded and answered with SendReloadFailure.
 func (h *RelaysHandler) create(ctx *fasthttp.RequestCtx) {
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()
@@ -218,14 +221,26 @@ func (h *RelaysHandler) create(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	stored, err := h.manager.CreateRelay(workCtx, &cfg)
-	if err != nil {
+	if err != nil && !lib.IsSavedNotApplied(err) {
 		h.storeError(ctx, err)
 		return
 	}
+	if stored == nil {
+		// Saved but not loaded, with no config returned: the event records the relay as written.
+		stored = &cfg
+	}
 	lib.RecordAuditChange(ctx, "relay.created", "relay", cfg.Name, cfg.Name, nil, endpointView(stored))
+	if err != nil {
+		logger.Error("failed to reload in-memory state after creating relay %s: %v", cfg.Name, err)
+		SendReloadFailure(ctx, "Relay created")
+		return
+	}
 	SendJSONWithStatus(ctx, h.view(stored), fasthttp.StatusCreated)
 }
 
+// update handles PUT /api/relays/{name}: a redacted secret sent back keeps the stored value, and the
+// manager stores the relay and brings it into memory. A relay saved whose re-read into memory
+// failed is recorded and answered with SendReloadFailure.
 func (h *RelaysHandler) update(ctx *fasthttp.RequestCtx) {
 	workCtx, cancel := RequestWorkContext(ctx, RequestWorkTimeout)
 	defer cancel()
@@ -246,27 +261,20 @@ func (h *RelaysHandler) update(ctx *fasthttp.RequestCtx) {
 	if requireGenuineAuthForRelayChange(ctx, previous, &cfg) {
 		return
 	}
-	// Removing a route prunes its ID from stored grants, so the keys granted the relay are read
-	// first and reloaded after, as a delete does. A route sent back with its ID is kept.
-	var granted []string
-	if removesRoutes(previous, &cfg) {
-		if granted, err = h.runtime.GrantedVirtualKeyIDs(workCtx, name); err != nil {
-			h.storeError(ctx, err)
-			return
-		}
-	}
 	updated, err := h.manager.UpdateRelay(workCtx, name, &cfg)
-	if err != nil {
+	if err != nil && !lib.IsSavedNotApplied(err) {
 		h.storeError(ctx, err)
 		return
 	}
+	if updated == nil {
+		// Saved but not loaded, with no config returned: the event records the relay as written.
+		updated = &cfg
+	}
 	lib.RecordAuditChange(ctx, "relay.updated", "relay", name, name, endpointView(previous), endpointView(updated))
-	if removesRoutes(previous, updated) {
-		if err := reloadGrantingVirtualKeys(workCtx, h.governanceManager, granted); err != nil {
-			logger.Error("failed to reload in-memory state after updating relay %s: %v", name, err)
-			SendReloadFailure(ctx, "Relay updated")
-			return
-		}
+	if err != nil {
+		logger.Error("failed to reload in-memory state after updating relay %s: %v", name, err)
+		SendReloadFailure(ctx, "Relay updated")
+		return
 	}
 	SendJSON(ctx, h.view(updated))
 }
@@ -280,33 +288,18 @@ func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
 		h.storeError(ctx, err)
 		return
 	}
-	// The keys whose cascade-deleted grants just disappeared stop carrying them in memory.
-	granted, err := h.manager.DeleteRelay(workCtx, name)
-	followUpErr := err
+	err = h.manager.DeleteRelay(workCtx, name)
 	if err != nil && !lib.IsSavedNotApplied(err) {
 		h.storeError(ctx, err)
 		return
 	}
 	lib.RecordAuditChange(ctx, "relay.deleted", "relay", name, name, endpointView(previous), nil)
-	if err := reloadGrantingVirtualKeys(workCtx, h.governanceManager, granted); err != nil {
-		followUpErr = errors.Join(followUpErr, err)
-	}
-	if followUpErr != nil {
-		logger.Error("failed to reload in-memory state after deleting relay %s: %v", name, followUpErr)
+	if err != nil {
+		logger.Error("failed to reload in-memory state after deleting relay %s: %v", name, err)
 		SendReloadFailure(ctx, "Relay deleted")
 		return
 	}
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
-}
-
-// removesRoutes reports whether next leaves out a route ID previous has.
-func removesRoutes(previous, next *schemas.RelayConfig) bool {
-	for _, route := range previous.Routes {
-		if !slices.ContainsFunc(next.Routes, func(r schemas.RelayRouteConfig) bool { return r.ID == route.ID }) {
-			return true
-		}
-	}
-	return false
 }
 
 func (h *RelaysHandler) storeError(ctx *fasthttp.RequestCtx, err error) {

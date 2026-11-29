@@ -19,9 +19,10 @@ import (
 // ErrRelayExists is returned when creating an endpoint whose name is taken.
 var ErrRelayExists = errors.New("relay already exists")
 
-// loadRelayRoutes reads the route rows of the named relays, or of every relay when names is nil,
-// grouped by relay in stored order.
-func loadRelayRoutes(db *gorm.DB, names []string) (map[string][]tables.TableRelayRoute, error) {
+// LoadRelayRoutes reads the route rows of the named relays, or of every relay when names is nil,
+// grouped by relay in stored order. A row of the config_relays table carries no routes; every read
+// of a relay sets its Routes from this before TableRelay.ToConfig.
+func LoadRelayRoutes(db *gorm.DB, names []string) (map[string][]tables.TableRelayRoute, error) {
 	var routes []tables.TableRelayRoute
 	query := db.Order("created_at ASC, id ASC")
 	if names != nil {
@@ -124,7 +125,7 @@ func (s *RDBConfigStore) ListRelays(ctx context.Context) ([]*schemas.RelayConfig
 	if err := db.Order("created_at ASC, name ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	routes, err := loadRelayRoutes(db, nil)
+	routes, err := LoadRelayRoutes(db, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +151,7 @@ func (s *RDBConfigStore) GetRelay(ctx context.Context, name string) (*schemas.Re
 		}
 		return nil, err
 	}
-	routes, err := loadRelayRoutes(db, []string{name})
+	routes, err := LoadRelayRoutes(db, []string{name})
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +209,7 @@ func (s *RDBConfigStore) UpdateRelay(ctx context.Context, cfg *schemas.RelayConf
 		if err := tx.Model(row).Select(fields).Updates(row).Error; err != nil {
 			return err
 		}
-		prev, err := loadRelayRoutes(tx, []string{cfg.Name})
+		prev, err := LoadRelayRoutes(tx, []string{cfg.Name})
 		if err != nil {
 			return err
 		}
@@ -250,14 +251,6 @@ func (s *RDBConfigStore) GetRelayConfigHashes(ctx context.Context) (map[string]s
 		out[row.Name] = row.ConfigHash
 	}
 	return out, nil
-}
-
-// GetRelayGrantedVirtualKeyIDs lists the virtual keys holding an explicit grant on an
-// endpoint, so an endpoint delete can reload exactly those keys.
-func (s *RDBConfigStore) GetRelayGrantedVirtualKeyIDs(ctx context.Context, name string) ([]string, error) {
-	var ids []string
-	err := s.DB().WithContext(ctx).Model(&tables.TableVirtualKeyRelayGrant{}).Where("relay_name = ?", name).Order("virtual_key_id ASC").Pluck("virtual_key_id", &ids).Error
-	return ids, err
 }
 
 // ReplaceVirtualKeyRelayGrants sets the exact list of relays a virtual key may call, each with

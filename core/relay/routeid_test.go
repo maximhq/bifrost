@@ -75,11 +75,6 @@ func (s *memRelayStore) DeleteRelay(_ context.Context, name string) error {
 	return nil
 }
 
-// GetRelayGrantedVirtualKeyIDs reports no grants; this store keeps none.
-func (s *memRelayStore) GetRelayGrantedVirtualKeyIDs(context.Context, string) ([]string, error) {
-	return nil, nil
-}
-
 // TestServeCarriesMatchedRouteID checks the hooks see the matched route's stable ID, which is what
 // a grant names, and none for a call no route matched.
 func TestServeCarriesMatchedRouteID(t *testing.T) {
