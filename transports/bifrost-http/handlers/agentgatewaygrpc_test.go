@@ -12,6 +12,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -212,7 +213,7 @@ func TestAgentGatewayGRPCAuthenticate(t *testing.T) {
 	}
 	newServer := func(enforce bool) *AgentGatewayGRPCServer {
 		return &AgentGatewayGRPCServer{
-			config:     &lib.Config{ClientConfig: &configstore.ClientConfig{EnforceAuthOnInference: enforce}},
+			config:     libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: &configstore.ClientConfig{EnforceAuthOnInference: enforce}}),
 			validator:  &agentAuthCache{store: store},
 			baseDomain: "a2a.example",
 		}

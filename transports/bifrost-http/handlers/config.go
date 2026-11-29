@@ -19,7 +19,6 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
@@ -116,7 +115,7 @@ type ConfigHandler struct {
 }
 
 // NewConfigHandler creates a new handler for configuration management. manager, pluginManager
-// and store (with its client config and live store) are required.
+// and store (with its live store) are required.
 func NewConfigHandler(manager ConfigManager, pluginManager PluginManager, store *lib.Config) (*ConfigHandler, error) {
 	if manager == nil {
 		return nil, MissingDependency("config", "manager")
@@ -126,9 +125,6 @@ func NewConfigHandler(manager ConfigManager, pluginManager PluginManager, store 
 	}
 	if store == nil {
 		return nil, MissingDependency("config", "store")
-	}
-	if store.ClientConfig == nil {
-		return nil, MissingDependency("config", "store.ClientConfig")
 	}
 	if store.LiveStore == nil {
 		return nil, MissingDependency("config", "store.LiveStore")
@@ -186,13 +182,8 @@ func (h *ConfigHandler) getConfig(ctx *fasthttp.RequestCtx) {
 		normalizedFrameworkConfig, _, _ := lib.ResolveFrameworkPricingConfig(fc, nil)
 		mapConfig["framework_config"] = *normalizedFrameworkConfig
 	} else {
-		mapConfig["client_config"] = h.store.ClientConfig.Redacted()
-		// Snapshot under the read lock; updateConfig swaps this pointer from
-		// another request goroutine.
-		h.store.Mu.RLock()
-		storedFrameworkConfig := h.store.FrameworkConfig
-		h.store.Mu.RUnlock()
-		normalizedFrameworkConfig, _, _ := lib.ResolveFrameworkPricingConfig(nil, storedFrameworkConfig)
+		mapConfig["client_config"] = h.store.ClientSettings().Redacted()
+		normalizedFrameworkConfig, _, _ := lib.ResolveFrameworkPricingConfig(nil, h.store.FrameworkSettings())
 		mapConfig["framework_config"] = *normalizedFrameworkConfig
 	}
 	if h.store.ConfigStore != nil {
@@ -545,9 +536,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 	// What the compat plugin and the header matcher run decides whether a save reloads them, not
 	// the stored config, which can be ahead of them.
-	h.store.Mu.RLock()
-	runningCompat, runningHeaderFilter := h.store.ClientConfig.Compat, h.store.ClientConfig.HeaderFilterConfig
-	h.store.Mu.RUnlock()
+	running := h.store.ClientSettings()
 	// Build the update on an independent copy: the live config must not
 	// change until persistence succeeds, or a failed store write would leave
 	// memory ahead of the database. A shallow copy is enough because every
@@ -1007,7 +996,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 
 	// Compat plugin reload is applied after the save below
 	newCompat := payload.ClientConfig.Compat
-	shouldReloadCompat := newCompat != runningCompat
+	shouldReloadCompat := newCompat != running.Compat
 	updatedConfig.Compat = newCompat
 	// Only update MCP fields if explicitly provided (non-zero) to avoid clearing stored values
 	if payload.ClientConfig.MCPAgentDepth > 0 {
@@ -1138,7 +1127,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 
 	// Handle HeaderFilterConfig changes
 	if !headerFilterConfigEqual(payload.ClientConfig.HeaderFilterConfig, currentConfig.HeaderFilterConfig) ||
-		!headerFilterConfigEqual(payload.ClientConfig.HeaderFilterConfig, runningHeaderFilter) {
+		!headerFilterConfigEqual(payload.ClientConfig.HeaderFilterConfig, running.HeaderFilterConfig) {
 		// Validate that no security headers are in the allowlist or denylist
 		if err := validateHeaderFilterConfig(payload.ClientConfig.HeaderFilterConfig); err != nil {
 			logger.Warn("invalid header filter config: %v", err)
@@ -1184,13 +1173,8 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Apply the in-memory change only after persistence succeeds, copying
-	// into the live struct (the same way ReloadClientConfigFromConfigStore
-	// publishes) so every holder of the pointer observes it. Mu orders the
-	// copy with readers such as the OAuth redirect policy check.
-	h.store.Mu.Lock()
-	*h.store.ClientConfig = *updatedConfig
-	h.store.Mu.Unlock()
+	// Memory follows the saved row through ReloadClientConfigFromConfigStore below,
+	// which re-reads the client settings record and applies it.
 	// Recorded at the commit point: the reload, framework and auth steps below
 	// can fail without undoing this write.
 	lib.RecordAuditChange(ctx, "config.updated", "config", "client_config", "client_config", before, updatedConfig.Redacted())
@@ -1323,23 +1307,6 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 	// Reload config if required
 	if shouldReloadFrameworkConfig {
-		var syncSeconds int64
-		if frameworkConfig.PricingSyncInterval != nil {
-			syncSeconds = *frameworkConfig.PricingSyncInterval
-		} else {
-			syncSeconds = int64(modelcatalog.DefaultSyncInterval.Seconds())
-		}
-		updatedFrameworkConfig := &framework.FrameworkConfig{
-			Pricing: &modelcatalog.Config{
-				PricingURL:             frameworkConfig.PricingURL,
-				PricingSyncInterval:    &syncSeconds,
-				ModelParametersURL:     frameworkConfig.ModelParametersURL,
-				MCPLibraryURL:          frameworkConfig.MCPLibraryURL,
-				MCPLibrarySyncInterval: frameworkConfig.MCPLibrarySyncInterval,
-				LiveModelsSyncInterval: frameworkConfig.LiveModelsSyncInterval,
-				OpenAPIURL:             frameworkConfig.OpenAPIURL,
-			},
-		}
 		// Persist first so a failed store write leaves the runtime config
 		// untouched and in step with the database.
 		if err := h.store.ConfigStore.UpdateFrameworkConfig(ctx, frameworkConfig); err != nil {
@@ -1348,17 +1315,10 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		lib.RecordAuditChange(ctx, "framework_config.updated", "framework_config", "framework_config", "Framework config", frameworkBefore, auditFrameworkConfig(frameworkConfig))
-		// Publish the new config under the write lock: other request goroutines
-		// read this pointer through LiveModelsSyncInterval and UpdateSyncConfig.
-		// A whole new struct is swapped in rather than mutated in place, which is
-		// what lets readers use the pointer after releasing the lock. Scoped to
-		// the assignment alone — the reload below takes the read lock itself,
-		// and sync.RWMutex is not reentrant.
-		h.store.Mu.Lock()
-		h.store.FrameworkConfig = updatedFrameworkConfig
-		h.store.Mu.Unlock()
-		// Reloading pricing manager
-		h.manager.UpdateSyncConfig(ctx)
+		// Re-reads the framework settings record, then restarts the refreshers from it.
+		if err := h.manager.UpdateSyncConfig(ctx); err != nil {
+			logger.Warn("failed to apply framework configuration: %v", err)
+		}
 	}
 	// Checking auth config and trying to update if required
 	if payload.AuthConfig != nil {

@@ -16,6 +16,7 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -74,7 +75,7 @@ func newDeleteContractEnv(t *testing.T, seed func(t *testing.T, ctx context.Cont
 	if seed != nil {
 		seed(t, ctx, store)
 	}
-	config := &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	config := libtest.WithSettings(t, &lib.Config{ConfigStore: store}, libtest.Settings{Client: &configstore.ClientConfig{}})
 	live := liveStoreForTest(t)
 	require.NoError(t, config.AttachLiveStore(live))
 	require.NoError(t, live.LoadAll(ctx, store.DB()))
