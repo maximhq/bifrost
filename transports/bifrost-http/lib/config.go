@@ -2945,11 +2945,12 @@ func pinnedPerUserDiscoveryError(fileClient, existing *schemas.MCPClientConfig) 
 // runtime):
 //   - OauthConfigID links the oauth_configs row (token / provider config)
 //     created by the admin's browser flow.
-//   - DiscoveredTools is populated by the
-//     one-time admin verification for per-user auth types.
 //   - PendingOAuthConfig stays whatever the store holds: the stash declared
 //     at creation while verification is pending, nil once the OAuth callback
 //     has cleared it.
+//
+// What the client discovered needs no carrying: the row update leaves the
+// discovery columns alone when the row it is given carries none.
 //
 // The returned list names the immutable fields whose file values differ from
 // the stored ones, for the caller's advisory log. authorizedOauth is the
@@ -3031,15 +3032,6 @@ func pinMCPClientImmutableFields(fileClient, existing *schemas.MCPClientConfig) 
 	}
 
 	fileClient.OauthConfigID = existing.OauthConfigID
-	if len(fileClient.DiscoveredTools) == 0 {
-		fileClient.DiscoveredTools = existing.DiscoveredTools
-		fileClient.DiscoveredInstructions = existing.DiscoveredInstructions
-	}
-	if fileClient.DiscoveredResources == nil && fileClient.DiscoveredResourceTemplates == nil && fileClient.DiscoveredPrompts == nil {
-		fileClient.DiscoveredResources = existing.DiscoveredResources
-		fileClient.DiscoveredResourceTemplates = existing.DiscoveredResourceTemplates
-		fileClient.DiscoveredPrompts = existing.DiscoveredPrompts
-	}
 
 	// Not immutable, and an explicit file declaration (true or false) is
 	// honored same as the update API — but an undeclared (nil) file value
@@ -3326,11 +3318,6 @@ func applyMCPClientPinnedStateToRow(row *configstoreTables.TableMCPClient, clien
 	row.ClientCredentials = clientConfig.ClientCredentials
 	row.AWSSigV4 = clientConfig.AWSSigV4
 	row.OauthConfigID = clientConfig.OauthConfigID
-	row.DiscoveredTools = clientConfig.DiscoveredTools
-	row.DiscoveredInstructions = clientConfig.DiscoveredInstructions
-	row.DiscoveredResources = clientConfig.DiscoveredResources
-	row.DiscoveredResourceTemplates = clientConfig.DiscoveredResourceTemplates
-	row.DiscoveredPrompts = clientConfig.DiscoveredPrompts
 	row.PendingOAuthConfig = clientConfig.PendingOAuthConfig
 	row.NeedsSessionStickiness = clientConfig.NeedsSessionStickiness
 	row.RequirePublicTarget = clientConfig.RequirePublicTarget
@@ -3347,8 +3334,8 @@ func mcpClientPerUserDiscoveryOn(c *schemas.MCPClientConfig) bool {
 
 // readBackPerUserDiscoveryChange copies onto client what turning
 // per_user_discovery on or off reset in its stored row (see the store's
-// UpdateMCPClientConfig): the record of its admin step, and the stored tools it
-// no longer has.
+// UpdateMCPClientConfig): the record of its admin step. The runtime drops the
+// discovery the row no longer has when it takes the change.
 func readBackPerUserDiscoveryChange(ctx context.Context, store configstore.ConfigStore, client *schemas.MCPClientConfig) {
 	stored, err := store.GetMCPClientConfigByID(ctx, client.ID)
 	if err != nil {
@@ -3356,8 +3343,6 @@ func readBackPerUserDiscoveryChange(ctx context.Context, store configstore.Confi
 		return
 	}
 	client.PendingVerification = stored.PendingVerification
-	client.DiscoveredTools = stored.DiscoveredTools
-	client.DiscoveredInstructions = stored.DiscoveredInstructions
 }
 
 // mcpClientStartsPendingVerification reports whether a client declared in
@@ -3437,9 +3422,9 @@ func mergeMCPConfig(ctx context.Context, config *Config, configData *ConfigData,
 					noteConfigFileApplied("mcp_client", newClientConfig.Name)
 					newClientConfig.ID = existingClientConfig.ID
 					// Pin immutable fields to their stored values and carry
-					// server-side verification state (authorized OAuth link,
-					// discovered tools) the file cannot express, so a config
-					// edit does not reset a verified client.
+					// server-side verification state (authorized OAuth link)
+					// the file cannot express, so a config edit does not reset
+					// a verified client.
 					authorizedOauth := authorizedOauthRowForComparison(ctx, config.ConfigStore, newClientConfig, existingClientConfig)
 					incompleteRotation := rotateMCPOauthConfigFromFile(ctx, config.ConfigStore, existingClientConfig.Name, newClientConfig.PendingOAuthConfig, authorizedOauth)
 					rotateMCPTokenExchangeConfigFromFile(ctx, config.ConfigStore, existingClientConfig.ID, existingClientConfig.Name, newClientConfig.TokenExchange, existingClientConfig.TokenExchange)
@@ -3544,7 +3529,7 @@ func mcpClientRowWithFilePrices(stored *schemas.MCPClientConfig, filePrices map[
 // createFileMCPClient stores a config.json MCP client. When a node booting at the same time stored it
 // first, the client takes that row's ID and slug, so every node serves it under the same identity.
 func createFileMCPClient(ctx context.Context, store configstore.ConfigStore, client *schemas.MCPClientConfig) {
-	err := store.CreateMCPClientConfig(ctx, client)
+	err := store.CreateMCPClientConfig(ctx, client, nil) // a config.json client carries no discovery
 	if err == nil {
 		return
 	}
@@ -3686,6 +3671,9 @@ func reconcileMCPProtocolCap(field, declared string, stored *string) bool {
 	return true
 }
 
+// mcpClientConfigToTable converts a config.json MCP client into the row the store writes, refusing
+// settings the store cannot hold. The row carries no discovery, so an update written with it keeps
+// the discovery the stored row holds.
 func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreTables.TableMCPClient, error) {
 	if clientConfig == nil {
 		return configstoreTables.TableMCPClient{}, nil
@@ -3748,8 +3736,6 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 		ToolPricing:            clientConfig.ToolPricing,
 		AllowByDefault:         clientConfig.AllowByDefault,
 		Disabled:               clientConfig.Disabled,
-		DiscoveredTools:        clientConfig.DiscoveredTools,
-		DiscoveredInstructions: clientConfig.DiscoveredInstructions,
 		PerUserHeaderKeys:      mcputils.CanonicalizeHeaderKeys(clientConfig.PerUserHeaderKeys),
 		TokenExchange:          clientConfig.TokenExchange,
 		ClientCredentials:      clientConfig.ClientCredentials,
@@ -3757,10 +3743,6 @@ func mcpClientConfigToTable(clientConfig *schemas.MCPClientConfig) (configstoreT
 		PendingOAuthConfig:     clientConfig.PendingOAuthConfig,
 		OpenAPIConfig:          clientConfig.OpenAPIConfig,
 		ConfigHash:             clientConfig.ConfigHash,
-
-		DiscoveredResources:         clientConfig.DiscoveredResources,
-		DiscoveredResourceTemplates: clientConfig.DiscoveredResourceTemplates,
-		DiscoveredPrompts:           clientConfig.DiscoveredPrompts,
 	}, nil
 }
 
@@ -3876,9 +3858,9 @@ func syncMCPConfigFromFile(ctx context.Context, config *Config, configData *Conf
 			adds = append(adds, fileClient)
 		} else {
 			// Pin immutable fields to their stored values and carry
-			// server-side verification state (authorized OAuth link,
-			// discovered tools) the file cannot express, so the every-boot
-			// overwrite does not reset a verified client. The advisory log
+			// server-side verification state (authorized OAuth link) the
+			// file cannot express, so the every-boot overwrite does not
+			// reset a verified client. The advisory log
 			// is gated on the stored hash so it fires once per file edit,
 			// not on every boot.
 			fileEdited := existing.ConfigHash != fileHash

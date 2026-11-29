@@ -140,6 +140,11 @@ reviews:
           settings save starts is not a step of the save: its failure is logged and the next sync retries it.
         - Records hold only what their loader fills: flag a record type reused with fields its loader never sets, and
           settings and provider keys merged back into one value (functions that need keys take them as a parameter).
+        - Discovered MCP data travels as schemas.MCPDiscovery: flag a field added to schemas.MCPClientConfig or to a
+          live-store record for what discovering a client found (tools, instructions, resources, resource templates,
+          prompts), and code that copies a discovery onto a config to carry it. A create passes it to
+          CreateMCPClientConfig, a row becomes one through configstore.MCPDiscoveryFromTable, and the runtime gets it
+          from the discovery store.
         - UniqueIndex only where the database also keeps the key unique.
         - A store holding something for a caller (a user, a virtual key, or a token issued to one)
           carries a "// caller-keyed: <store>" comment above its NewTable or NewCache call and a row in a

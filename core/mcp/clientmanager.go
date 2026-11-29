@@ -1067,27 +1067,11 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 			dialed:              config,
 			pendingVerification: config.PendingVerification,
 		}
-		// Persisted tools for per-user auth types survive restarts in the client's record.
-		if m.credStore.RequiresPerCallConnection(config) && len(config.DiscoveredTools) > 0 {
-			restored := make(map[string]schemas.ChatTool, len(config.DiscoveredTools))
-			for toolName, tool := range config.DiscoveredTools {
-				_ = tool.EnsureSerialized() // cache serialized JSON at the source (see precomputeToolSerialization)
-				restored[toolName] = tool
-			}
-			// Zero DiscoveredAt: restored from persisted config, not a fresh
-			// upstream answer. What was persisted with the tools comes back
-			// with them.
-			m.discoveryStore.SetDiscovery(m.ctx, config, &schemas.MCPDiscovery{
-				Tools:             restored,
-				Instructions:      config.DiscoveredInstructions,
-				Resources:         config.DiscoveredResources,
-				ResourceTemplates: config.DiscoveredResourceTemplates,
-				Prompts:           config.DiscoveredPrompts,
-			})
-			if config.ConnectionString != nil {
-				url := config.ConnectionString.GetValue()
-				clientState.ConnectionInfo.ConnectionURL = &url
-			}
+		// A per-call client whose tools the discovery store holds shows its URL while disabled,
+		// still with no connection and no workers.
+		if m.credStore.RequiresPerCallConnection(config) && len(m.installedDiscovery(config).GetTools()) > 0 && config.ConnectionString != nil {
+			url := config.ConnectionString.GetValue()
+			clientState.ConnectionInfo.ConnectionURL = &url
 		}
 		m.clientMap[config.ID] = clientState
 		m.mu.Unlock()
@@ -1159,46 +1143,18 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 				url := config.ConnectionString.GetValue()
 				client.ConnectionInfo.ConnectionURL = &url
 			}
-			// Restore discovered tools from config (persisted in DB across restarts).
-			// Applies to every per-call-connection auth type — currently per-user
-			// OAuth and per-user headers — since both populate DiscoveredTools at
-			// admin-test time and never hold a persistent client.Conn.
-			var restored map[string]schemas.ChatTool
-			if len(config.DiscoveredTools) > 0 {
-				restored = make(map[string]schemas.ChatTool, len(config.DiscoveredTools))
-				for toolName, tool := range config.DiscoveredTools {
-					_ = tool.EnsureSerialized() // cache serialized JSON at the source (see precomputeToolSerialization)
-					restored[toolName] = tool
-				}
-				markClientHealthy(client)
-				m.logger.Debug("%s Per-user (%s) MCP client '%s' restored with %d tools", MCPLogPrefix, config.AuthType, config.Name, len(config.DiscoveredTools))
-			} else {
-				// No dedicated "pending tools" state: Healthy + an empty
-				// discovery already says "no tools discovered yet" on its own —
-				// nothing downstream (execution gating, GetToolPerClient)
-				// ever treated the two differently.
-				markClientHealthy(client)
-				m.logger.Debug("%s Per-user (%s) MCP client '%s' registered (connection deferred to runtime)", MCPLogPrefix, config.AuthType, config.Name)
-			}
-			// The instructions, resources and prompts are restored for the same reason the tools
-			// are, even when there are no tools: a per-call client holds no connection to re-run
-			// initialize against. Zero DiscoveredAt: restored, not freshly discovered. The change
-			// hash is seeded from what was restored (restoring is not a change), so an identical
-			// rediscovery no-ops; nothing saved leaves it empty, so the first discovery persists.
-			if len(restored) > 0 || config.DiscoveredInstructions != "" || len(config.DiscoveredResources) > 0 ||
-				len(config.DiscoveredResourceTemplates) > 0 || len(config.DiscoveredPrompts) > 0 {
-				m.discoveryStore.SetDiscovery(m.ctx, config, &schemas.MCPDiscovery{
-					Tools:             restored,
-					Instructions:      config.DiscoveredInstructions,
-					Resources:         config.DiscoveredResources,
-					ResourceTemplates: config.DiscoveredResourceTemplates,
-					Prompts:           config.DiscoveredPrompts,
-				})
-				client.LastDiscoveryHash = computeDiscoveryHash(m.installedDiscovery(config))
-			} else if installed := m.installedDiscovery(config); len(installed.GetTools()) > 0 || installed.GetInstructions() != "" {
-				// The discovery store already holds what the row saved (a store can fill itself from
-				// the rows when the client's configuration carries no tools): seeded from it, as from
-				// a restore.
+			// No dedicated "pending tools" state: Healthy + an empty
+			// discovery already says "no tools discovered yet" on its own;
+			// nothing downstream (execution gating, GetToolPerClient)
+			// ever treated the two differently. What a per-call client
+			// discovered before a restart reaches it through the discovery
+			// store, which is filled before the client is added.
+			markClientHealthy(client)
+			m.logger.Debug("%s Per-user (%s) MCP client '%s' registered (connection deferred to runtime)", MCPLogPrefix, config.AuthType, config.Name)
+			// The change hash is seeded from what the store already holds (installing a saved
+			// discovery is not a change), so an identical rediscovery no-ops; a store holding
+			// nothing for the client leaves it empty, so the first discovery is stored.
+			if installed := m.installedDiscovery(config); !installed.IsEmpty() {
 				client.LastDiscoveryHash = computeDiscoveryHash(installed)
 			}
 		}
@@ -1220,7 +1176,7 @@ func (m *MCPManager) addClient(requestCtx context.Context, config *schemas.MCPCl
 		// A failure does not fail the add: it is recorded as the client's
 		// state, and the checker started below retries it. Tools the
 		// discovery store already holds count as restored.
-		if len(config.DiscoveredTools) == 0 && len(m.installedDiscovery(config).GetTools()) == 0 {
+		if len(m.installedDiscovery(config).GetTools()) == 0 {
 			if discovery, discErr := m.performAdminToolDiscovery(requestCtx, config, 0); discErr != nil {
 				m.recordFailedFirstDiscovery(config.ID, config.Name, discErr)
 			} else {
@@ -2714,27 +2670,6 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 			if cs, exists := m.clientMap[id]; exists && cs.State == schemas.MCPConnectionStatePendingVerification {
 				cs.dialed = newConfig
 				cs.pendingVerification = newConfig.PendingVerification
-				if len(newConfig.DiscoveredTools) > 0 {
-					// Replace, not merge, mirroring AddClient's own restore:
-					// the persisted DiscoveredTools are the complete set, and
-					// a pending_verification entry holds no tools of its own
-					// worth keeping anyway. Copied into a fresh map so the
-					// store never aliases the config's own map.
-					restored := make(map[string]schemas.ChatTool, len(newConfig.DiscoveredTools))
-					for toolName, tool := range newConfig.DiscoveredTools {
-						_ = tool.EnsureSerialized() // cache serialized JSON at the source (see precomputeToolSerialization)
-						restored[toolName] = tool
-					}
-					// Zero DiscoveredAt: restored, not freshly discovered. What was
-					// persisted with the tools comes back with them.
-					m.discoveryStore.SetDiscovery(m.ctx, newConfig, &schemas.MCPDiscovery{
-						Tools:             restored,
-						Instructions:      newConfig.DiscoveredInstructions,
-						Resources:         newConfig.DiscoveredResources,
-						ResourceTemplates: newConfig.DiscoveredResourceTemplates,
-						Prompts:           newConfig.DiscoveredPrompts,
-					})
-				}
 				markClientHealthy(cs)
 			}
 			m.mu.Unlock()
@@ -2747,7 +2682,7 @@ func (m *MCPManager) UpdateClientCredentials(id string) (retErr error) {
 			// healthyInterval, not the fast Unstable one, for an
 			// already-Healthy client). A failure is recorded as the client's
 			// state, and the checker started below retries it.
-			if len(newConfig.DiscoveredTools) == 0 && len(m.installedDiscovery(newConfig).GetTools()) == 0 && !perUserDiscoveryOn(newConfig) {
+			if len(m.installedDiscovery(newConfig).GetTools()) == 0 && !perUserDiscoveryOn(newConfig) {
 				if discovery, discErr := m.performAdminToolDiscovery(m.ctx, newConfig, 0); discErr != nil {
 					m.recordFailedFirstDiscovery(id, newConfig.Name, discErr)
 				} else {
@@ -3365,13 +3300,9 @@ func (m *MCPManager) connectToMCPClientWithin(dialCtx, requestCtx context.Contex
 		} else {
 			tools = t
 			m.mu.RLock()
-			previous := *m.installedDiscovery(config) // a copy: the lists below must not land on the stored one
-			if entry.LastDiscoveryHash == "" && (len(config.DiscoveredResources) > 0 || len(config.DiscoveredResourceTemplates) > 0 || len(config.DiscoveredPrompts) > 0) {
-				// Nothing installed since restart: the lists the configuration saved are what a failed
-				// list call keeps. A configuration carrying none leaves the store's, restored from the
-				// client's row.
-				previous.Resources, previous.ResourceTemplates, previous.Prompts = config.DiscoveredResources, config.DiscoveredResourceTemplates, config.DiscoveredPrompts
-			}
+			// A copy: the lists below must not land on the stored one. After a restart the store
+			// holds what the client's row saved, so a failed list call keeps those lists.
+			previous := *m.installedDiscovery(config)
 			m.mu.RUnlock()
 			// Without tools, tools/list never reached the server; its resources and prompts lists did.
 			caps := externalClient.GetServerCapabilities()
