@@ -603,37 +603,18 @@ func (s *BifrostHTTPServer) removeGoverned(ctx context.Context, kind livestore.K
 	return err
 }
 
-// overlayBudgetUsage gives budget, a row just read from the database, the usage, last reset and
-// reset evidence memory counts it from, then re-derives its override cycles from the result: the
-// fields a reload's response carries from memory. It writes nothing.
-func overlayBudgetUsage(ctx context.Context, store governance.GovernanceStore, budget *tables.TableBudget) {
-	if budget == nil {
-		return
+// liveUsageReader is the governance store a write response reads live usage from (see
+// governance.OverlayLiveUsage), nil without the governance plugin.
+func (s *BifrostHTTPServer) liveUsageReader() governance.LiveUsageReader {
+	governancePlugin, err := s.getGovernancePlugin()
+	if err != nil {
+		return nil
 	}
-	if live := store.LoadBudget(ctx, budget.ID); live != nil {
-		budget.CurrentUsage = live.CurrentUsage
-		budget.LastReset = live.LastReset
-		budget.UsageResetEpoch = live.UsageResetEpoch
+	store := governancePlugin.GetGovernanceStore()
+	if store == nil {
+		return nil
 	}
-	budget.RefreshOverrideCyclesRemaining()
-}
-
-// overlayRateLimitUsage gives rateLimit, a row just read from the database, the token and request
-// usage, last resets and reset evidence memory counts it from. It writes nothing.
-func overlayRateLimitUsage(ctx context.Context, store governance.GovernanceStore, rateLimit *tables.TableRateLimit) {
-	if rateLimit == nil {
-		return
-	}
-	live := store.LoadRateLimit(ctx, rateLimit.ID)
-	if live == nil {
-		return
-	}
-	rateLimit.TokenCurrentUsage = live.TokenCurrentUsage
-	rateLimit.RequestCurrentUsage = live.RequestCurrentUsage
-	rateLimit.TokenLastReset = live.TokenLastReset
-	rateLimit.RequestLastReset = live.RequestLastReset
-	rateLimit.TokenUsageResetEpoch = live.TokenUsageResetEpoch
-	rateLimit.RequestUsageResetEpoch = live.RequestUsageResetEpoch
+	return store
 }
 
 // heldUnaligned reports whether the live store holds the owner of this kind and ID with calendar
@@ -698,18 +679,18 @@ func (s *BifrostHTTPServer) refreshRows(ctx context.Context, refs []livestore.Re
 	return lib.RefreshLiveStore(ctx, live, refs, opts...)
 }
 
-// ReloadVirtualKey brings a written virtual key into memory and returns its row. The row is read
+// ReloadVirtualKey brings a written virtual key into memory and returns its row as the database
+// holds it; a response shows live usage on it through governance.OverlayLiveUsage. The row is read
 // first through lib.ReadDBRowWithRetries, each read waiting while the row is not visible yet
-// (lib.DBLookupMaxRetries reads, 2*lib.DBLookupDelay apart); the key is then refreshed in the
-// live store, which re-reads its budgets, rate limit and key-scoped model configs with it, so a
-// model config the write removed stops enforcing too. The caches bound to the key are dropped on
-// every exit, a failed read or refresh included, since the write it follows committed (see
-// dropCallerCaches), and its per-user discoveries, which are records, are read again once the key
-// was. The row returned carries the usage and last resets counted
-// in memory for its limits and its provider configs' limits. The live store is refreshed even
-// without the governance plugin, whose absence is still the error returned.
-// A write switching calendar alignment on has its limits' open windows moved first; see
-// adoptCalendarBeforeRefresh.
+// (lib.DBLookupMaxRetries reads, 2*lib.DBLookupDelay apart), and with the governance plugin so are
+// the key's tiers, its key-scoped model configs; the key is then refreshed in the live store, which
+// re-reads its budgets, rate limit and key-scoped model configs with it, so a model config the
+// write removed stops enforcing too. The caches bound to the key are dropped on every exit, a
+// failed read or refresh included, since the write it follows committed (see dropCallerCaches), and
+// its per-user discoveries, which are records, are read again once the key was. The live store is
+// refreshed even without the governance plugin, whose absence is still the error returned.
+// A write switching calendar alignment on, for the key or for any of its tiers, has their limits'
+// open windows moved first; see adoptCalendarBeforeRefresh.
 func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableVirtualKey, error) {
 	defer s.dropCallerCaches(schemas.MCPAuthModeVK, id)
 	if s.Config == nil || s.Config.ConfigStore == nil {
@@ -728,12 +709,24 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opt
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
 	if pluginErr == nil {
+		tiers, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) ([]tables.TableModelConfig, error) {
+			return s.Config.ConfigStore.GetModelConfigsByScopeAndScopeIDs(ctx, tables.ModelConfigScopeVirtualKey, []string{id})
+		})
+		if err != nil {
+			logger.Error("failed to load the model configs of virtual key %s: %v", id, err)
+			return nil, err
+		}
 		store := governancePlugin.GetGovernanceStore()
 		switchedOn := virtualKey.CalendarAligned && s.heldUnaligned(livestore.KindVirtualKey, id)
 		adoptCalendarBeforeRefresh(ctx, store, switchedOn, virtualKey.Budgets, virtualKey.RateLimitID)
 		for i := range virtualKey.ProviderConfigs {
 			pc := &virtualKey.ProviderConfigs[i]
 			adoptCalendarBeforeRefresh(ctx, store, switchedOn, pc.Budgets, pc.RateLimitID)
+		}
+		// Each tier holds its limits with its own flag.
+		for i := range tiers {
+			tier := &tiers[i]
+			adoptCalendarBeforeRefresh(ctx, store, tier.CalendarAligned && s.heldUnaligned(livestore.KindModelConfig, tier.ID), tier.Budgets, tier.RateLimitID)
 		}
 	}
 	refreshErr := s.refreshRow(ctx, livestore.KindVirtualKey, id, opts...)
@@ -745,18 +738,6 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opt
 	}
 	if refreshErr != nil {
 		return virtualKey, fmt.Errorf("failed to reload VK-scoped model configs for VK %s: %w", id, refreshErr)
-	}
-	store := governancePlugin.GetGovernanceStore()
-	for i := range virtualKey.Budgets {
-		overlayBudgetUsage(ctx, store, &virtualKey.Budgets[i])
-	}
-	overlayRateLimitUsage(ctx, store, virtualKey.RateLimit)
-	for i := range virtualKey.ProviderConfigs {
-		pc := &virtualKey.ProviderConfigs[i]
-		for j := range pc.Budgets {
-			overlayBudgetUsage(ctx, store, &pc.Budgets[j])
-		}
-		overlayRateLimitUsage(ctx, store, pc.RateLimit)
 	}
 	return virtualKey, nil
 }
@@ -893,10 +874,10 @@ func (s *BifrostHTTPServer) RemoveVirtualKey(ctx context.Context, id string) err
 	return s.removeGoverned(ctx, livestore.KindVirtualKey, id)
 }
 
-// ReloadTeam brings a written team into memory and returns its row. The team is refreshed in the
-// live store, which re-reads its budgets, rate limit and the keys under it with it. The row
-// returned carries the usage and last resets counted in memory for its limits. The live store is
-// refreshed even without the governance plugin, whose absence is still the error returned.
+// ReloadTeam brings a written team into memory and returns its row as the database holds it, as
+// ReloadVirtualKey returns a key's. The team is refreshed in the live store, which re-reads its
+// budgets, rate limit and the keys under it with it. The live store is refreshed even without the
+// governance plugin, whose absence is still the error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
 // adoptCalendarBeforeRefresh.
 func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableTeam, error) {
@@ -922,13 +903,6 @@ func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...l
 		logger.Error("failed to reload team %s: %v", id, refreshErr)
 		return nil, refreshErr
 	}
-	if preloadedTeam != nil {
-		store := governancePlugin.GetGovernanceStore()
-		for i := range preloadedTeam.Budgets {
-			overlayBudgetUsage(ctx, store, &preloadedTeam.Budgets[i])
-		}
-		overlayRateLimitUsage(ctx, store, preloadedTeam.RateLimit)
-	}
 	return preloadedTeam, nil
 }
 
@@ -938,10 +912,10 @@ func (s *BifrostHTTPServer) RemoveTeam(ctx context.Context, id string) error {
 	return s.removeGoverned(ctx, livestore.KindTeam, id)
 }
 
-// ReloadCustomer brings a written customer into memory and returns its row. The customer is
-// refreshed in the live store, which re-reads its budgets and rate limit with it. The row returned
-// carries the usage and last resets counted in memory for its limits. The live store is refreshed
-// even without the governance plugin, whose absence is still the error returned.
+// ReloadCustomer brings a written customer into memory and returns its row as the database holds
+// it, as ReloadVirtualKey returns a key's. The customer is refreshed in the live store, which
+// re-reads its budgets and rate limit with it. The live store is refreshed even without the
+// governance plugin, whose absence is still the error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
 // adoptCalendarBeforeRefresh.
 func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableCustomer, error) {
@@ -965,13 +939,6 @@ func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts 
 	if refreshErr != nil {
 		logger.Error("failed to reload customer %s: %v", id, refreshErr)
 		return nil, refreshErr
-	}
-	if preloadedCustomer != nil {
-		store := governancePlugin.GetGovernanceStore()
-		for i := range preloadedCustomer.Budgets {
-			overlayBudgetUsage(ctx, store, &preloadedCustomer.Budgets[i])
-		}
-		overlayRateLimitUsage(ctx, store, preloadedCustomer.RateLimit)
 	}
 	return preloadedCustomer, nil
 }
@@ -998,7 +965,7 @@ func (s *BifrostHTTPServer) ModelConfigIndexKey(model string, provider *string) 
 const modelConfigReloadReadTimeout = 30 * time.Second
 
 // ReloadModelConfig brings a written model config into memory, with its budgets and rate limit,
-// and returns its row carrying the usage and last resets counted in memory for them.
+// and returns its row as the database holds it, as ReloadVirtualKey returns a key's.
 // The live store is refreshed even without the governance plugin, whose absence is still the
 // error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
@@ -1039,13 +1006,6 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 		logger.Error("failed to reload model config %s: %v", id, refreshErr)
 		return nil, refreshErr
 	}
-	if preloadedMC != nil {
-		store := governancePlugin.GetGovernanceStore()
-		for i := range preloadedMC.Budgets {
-			overlayBudgetUsage(ctx, store, &preloadedMC.Budgets[i])
-		}
-		overlayRateLimitUsage(ctx, store, preloadedMC.RateLimit)
-	}
 	return preloadedMC, nil
 }
 
@@ -1080,25 +1040,11 @@ func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas
 	}
 
 	// Refresh the provider, which re-reads its budget and rate limit with it while keeping the
-	// usage and last resets counted in memory; with governance enabled, answer with them. A failed
-	// refresh fails the reload with or without governance, as every reload does: memory did not
-	// follow the write.
+	// usage and last resets counted in memory. A failed refresh fails the reload with or without
+	// governance, as every reload does: memory did not follow the write.
 	if err := s.refreshRow(ctx, livestore.KindProvider, string(provider), opts...); err != nil {
 		logger.Error("failed to reload provider %s: %v", provider, err)
 		return nil, err
-	}
-	var governanceStore governance.GovernanceStore
-	if s.Config.IsPluginLoaded(s.getGovernancePluginName()) {
-		governancePlugin, err := s.getGovernancePlugin()
-		if err != nil {
-			logger.Warn("governance plugin found but failed to get: %v", err)
-		} else {
-			governanceStore = governancePlugin.GetGovernanceStore()
-		}
-	}
-	if governanceStore != nil {
-		overlayBudgetUsage(ctx, governanceStore, providerInfo.Budget)
-		overlayRateLimitUsage(ctx, governanceStore, providerInfo.RateLimit)
 	}
 	updatedProvider := providerInfo
 
@@ -3046,7 +2992,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	}
 	governancePlugin, _ := lib.FindPluginAs[schemas.LLMPlugin](s.Config, governancePluginName)
 	if governancePlugin != nil {
-		if h, ok := CreateHandler(handlers.NewGovernanceHandler(managers, s.Config.ConfigStore, s.Config.LiveStore, govLogManager, s.ExternalQuotaBudgetResolver, s.VirtualKeyAssigneeResolver, s.VirtualKeyBusinessUnitResolver)); ok {
+		if h, ok := CreateHandler(handlers.NewGovernanceHandler(managers, s.Config.ConfigStore, s.Config.LiveStore, govLogManager, s.ExternalQuotaBudgetResolver, s.VirtualKeyAssigneeResolver, s.VirtualKeyBusinessUnitResolver, s.liveUsageReader)); ok {
 			s.GovernanceHandler = h
 			// Register the expired-key cleanup job before the dispatcher starts, since
 			// any node may claim it.
