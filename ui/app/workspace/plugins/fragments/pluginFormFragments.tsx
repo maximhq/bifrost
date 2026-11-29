@@ -2,14 +2,17 @@ import { Button } from "@/components/ui/button";
 import { CodeEditor } from "@/components/ui/codeEditor";
 import { FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import type { CustomPluginType } from "@/lib/types/plugins";
 import { Info, PlusIcon } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { UseFormReturn } from "react-hook-form";
+import { StarlarkSourceFragment, type StarlarkSourceFormFields } from "./starlarkSourceFragment";
 
-interface PluginFormData {
+export interface PluginFormData extends StarlarkSourceFormFields {
 	name: string;
-	path: string;
+	type: CustomPluginType;
 	config?: string;
 	hasConfig: boolean;
 }
@@ -22,13 +25,18 @@ interface PluginFormFragmentProps {
 export function PluginFormFragment({ form, isEditMode = false }: PluginFormFragmentProps) {
 	const { t } = useTranslation("governance");
 	const [showConfig, setShowConfig] = useState(form.getValues("hasConfig") || false);
+	const pluginType = form.watch("type");
 
 	return (
 		<div className="space-y-4">
 			<div className="bg-muted/50 flex items-start gap-2 rounded-md border p-3">
 				<Info className="text-muted-foreground mt-0.5 h-4 w-4 shrink-0" />
 				<p className="text-muted-foreground text-sm">
-					{isEditMode ? t("plugins.formInfoEdit") : t("plugins.formInfoInstall")}{" "}
+					{isEditMode
+						? t("plugins.formInfoEdit")
+						: pluginType === "starlark"
+							? t("plugins.formInfoInstallStarlark")
+							: t("plugins.formInfoInstall")}{" "}
 					<a
 						href="https://docs.getbifrost.ai/plugins"
 						target="_blank"
@@ -57,17 +65,53 @@ export function PluginFormFragment({ form, isEditMode = false }: PluginFormFragm
 
 			<FormField
 				control={form.control}
-				name="path"
+				name="type"
 				render={({ field }) => (
 					<FormItem>
-						<FormLabel>{t("plugins.pathStar")}</FormLabel>
-						<FormControl>
-							<Input placeholder={t("plugins.pathPlaceholder")} {...field} disabled={isEditMode} />
-						</FormControl>
-						<FormMessage />
+						<FormLabel>{t("plugins.type")}</FormLabel>
+						<Select
+							value={field.value}
+							onValueChange={(value) => {
+								field.onChange(value as CustomPluginType);
+								void form.trigger();
+							}}
+							disabled={isEditMode}
+						>
+							<FormControl>
+								<SelectTrigger className="w-full" data-testid="plugin-type-select">
+									<SelectValue />
+								</SelectTrigger>
+							</FormControl>
+							<SelectContent>
+								<SelectItem value="go" data-testid="plugin-type-option-go">
+									{t("plugins.typeGo")}
+								</SelectItem>
+								<SelectItem value="starlark" data-testid="plugin-type-option-starlark">
+									{t("plugins.typeStarlark")}
+								</SelectItem>
+							</SelectContent>
+						</Select>
 					</FormItem>
 				)}
 			/>
+
+			{pluginType === "starlark" ? (
+				<StarlarkSourceFragment disabled={isEditMode} />
+			) : (
+				<FormField
+					control={form.control}
+					name="path"
+					render={({ field }) => (
+						<FormItem>
+							<FormLabel>{t("plugins.pathStar")}</FormLabel>
+							<FormControl>
+								<Input placeholder={t("plugins.pathPlaceholder")} {...field} disabled={isEditMode} />
+							</FormControl>
+							<FormMessage />
+						</FormItem>
+					)}
+				/>
+			)}
 
 			{!showConfig ? (
 				<Button

@@ -2,7 +2,7 @@ import { Button } from "@/components/ui/button";
 import { Form } from "@/components/ui/form";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { getErrorMessage, useCreatePluginMutation, useUpdatePluginMutation } from "@/lib/store";
-import { Plugin } from "@/lib/types/plugins";
+import type { Plugin, StarlarkPluginLimits } from "@/lib/types/plugins";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useEffect, useMemo } from "react";
@@ -10,13 +10,27 @@ import { useForm } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { z } from "zod";
-import { PluginFormFragment } from "../fragments/pluginFormFragments";
+import { PluginFormFragment, type PluginFormData } from "../fragments/pluginFormFragments";
+import {
+	buildCreateSourceFields,
+	isScriptRejection,
+	MAX_STARLARK_SOURCE_BYTES,
+	pluginKind,
+	STARLARK_STARTER_SCRIPT,
+	validatePluginSource,
+	validateStarlarkLimits,
+} from "../fragments/starlarkSourceFragment.utils";
 
-type PluginFormData = {
-	name: string;
-	path: string;
-	hasConfig: boolean;
-	config?: string;
+const emptyFormValues: PluginFormData = {
+	name: "",
+	type: "go",
+	sourceMode: "inline",
+	path: "",
+	source: STARLARK_STARTER_SCRIPT,
+	sha256: "",
+	starlarkLimits: undefined,
+	hasConfig: false,
+	config: undefined,
 };
 
 interface AddNewPluginSheetProps {
@@ -39,54 +53,59 @@ export default function AddNewPluginSheet({ open, onClose, onCreate, plugin }: A
 
 	const pluginFormSchema = useMemo(
 		() =>
-			z.object({
-				name: z
-					.string()
-					.min(1, t("plugins.nameRequiredFull"))
-					.regex(/^[A-Za-z0-9-_]+$/, t("plugins.namePattern")),
-				path: z
-					.string()
-					.min(1, t("plugins.pathRequired"))
-					.refine(
-						(val) => {
-							// Accept either absolute file paths or HTTP/HTTPS URLs
-							return val.startsWith("/") || val.startsWith("http://") || val.startsWith("https://");
-						},
-						{
-							message: t("plugins.pathInvalid"),
-						},
-					),
-				hasConfig: z.boolean(),
-				config: z
-					.string()
-					.optional()
-					.refine(
-						(val) => {
-							if (!val) return true;
-							try {
-								JSON.parse(val);
-								return true;
-							} catch {
-								return false;
-							}
-						},
-						{
-							message: t("plugins.configMustBeValidJson"),
-						},
-					),
-			}),
+			z
+				.object({
+					name: z
+						.string()
+						.min(1, t("plugins.nameRequiredFull"))
+						.regex(/^[A-Za-z0-9-_]+$/, t("plugins.namePattern")),
+					type: z.enum(["go", "starlark"]),
+					sourceMode: z.enum(["inline", "path"]),
+					path: z.string(),
+					source: z.string(),
+					sha256: z.string(),
+					starlarkLimits: z.custom<StarlarkPluginLimits>().optional(),
+					sourceUploading: z.boolean().optional(),
+					hasConfig: z.boolean(),
+					config: z
+						.string()
+						.optional()
+						.refine(
+							(val) => {
+								if (!val) return true;
+								try {
+									JSON.parse(val);
+									return true;
+								} catch {
+									return false;
+								}
+							},
+							{
+								message: t("plugins.configMustBeValidJson"),
+							},
+						),
+				})
+				.superRefine((values, ctx) => {
+					const problem = validatePluginSource(values);
+					if (problem) {
+						ctx.addIssue({
+							code: "custom",
+							path: [problem.field],
+							message: t(`plugins.${problem.error}`, { max: MAX_STARLARK_SOURCE_BYTES / 1024 }),
+						});
+					}
+					if (values.type === "starlark") {
+						const limitsError = validateStarlarkLimits(values.starlarkLimits);
+						if (limitsError) ctx.addIssue({ code: "custom", path: ["starlarkLimits"], message: limitsError });
+					}
+				}),
 		[t],
 	);
 
 	const form = useForm<PluginFormData>({
 		resolver: zodResolver(pluginFormSchema),
 		mode: "onChange",
-		defaultValues: {
-			name: "",
-			path: "",
-			hasConfig: false,
-			config: undefined,
-		},
+		defaultValues: emptyFormValues,
 	});
 
 	// Load plugin data when editing
@@ -94,18 +113,19 @@ export default function AddNewPluginSheet({ open, onClose, onCreate, plugin }: A
 		if (plugin) {
 			const hasConfig = plugin.config && Object.keys(plugin.config).length > 0;
 			form.reset({
+				...emptyFormValues,
 				name: plugin.name,
+				type: pluginKind(plugin),
+				sourceMode: plugin.source !== undefined && plugin.source !== null ? "inline" : "path",
 				path: plugin.path || "",
+				source: plugin.source ?? "",
+				sha256: plugin.sha256 ?? "",
+				starlarkLimits: plugin.starlark_limits,
 				hasConfig,
 				config: hasConfig ? JSON.stringify(plugin.config, null, 2) : undefined,
 			});
 		} else {
-			form.reset({
-				name: "",
-				path: "",
-				hasConfig: false,
-				config: undefined,
-			});
+			form.reset(emptyFormValues);
 		}
 	}, [plugin, form]);
 
@@ -136,7 +156,7 @@ export default function AddNewPluginSheet({ open, onClose, onCreate, plugin }: A
 				// Create new plugin
 				await createPlugin({
 					name: data.name,
-					path: data.path,
+					...buildCreateSourceFields(data),
 					enabled: true,
 					config: parsedConfig,
 				}).unwrap();
@@ -148,7 +168,13 @@ export default function AddNewPluginSheet({ open, onClose, onCreate, plugin }: A
 			form.reset();
 			onClose();
 		} catch (error) {
-			toast.error(getErrorMessage(error));
+			const message = getErrorMessage(error);
+			// A script the gateway could not compile is shown under the editor, where it can be fixed.
+			if (data.type === "starlark" && data.sourceMode === "inline" && isScriptRejection(error, message)) {
+				form.setError("source", { message });
+				return;
+			}
+			toast.error(message);
 		}
 	};
 
@@ -177,7 +203,11 @@ export default function AddNewPluginSheet({ open, onClose, onCreate, plugin }: A
 							<Button type="button" variant="outline" onClick={handleClose} disabled={isLoading}>
 								{tCommon("cancel")}
 							</Button>
-							<Button type="submit" disabled={isLoading || !form.formState.isValid || disableAction} isLoading={isLoading}>
+							<Button
+								type="submit"
+								disabled={isLoading || !form.formState.isValid || disableAction || form.watch("sourceUploading") === true}
+								isLoading={isLoading}
+							>
 								{isEditMode ? t("plugins.updatePlugin") : t("plugins.installPlugin")}
 							</Button>
 						</div>
