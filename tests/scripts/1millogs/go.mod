@@ -144,4 +144,4 @@ replace github.com/maximhq/bifrost/core => ../../../core
 
 replace github.com/maximhq/bifrost/framework => ../../../framework
 
-replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261102181017-b7da3bc145a1
+replace github.com/mark3labs/mcp-go => github.com/jagaliano/mcp-go v0.0.0-20261129041535-b4d9c4158bf0

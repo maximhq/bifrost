@@ -209,6 +209,8 @@ github.com/jackc/pgx/v5 v5.9.2 h1:3ZhOzMWnR4yJ+RW1XImIPsD1aNSz4T4fyP7zlQb56hw=
 github.com/jackc/pgx/v5 v5.9.2/go.mod h1:mal1tBGAFfLHvZzaYh77YS/eC6IX9OWbRV1QIIM0Jn4=
 github.com/jackc/puddle/v2 v2.2.2 h1:PR8nw+E/1w0GLuRFSmiioY6UooMp6KJv0/61nB7icHo=
 github.com/jackc/puddle/v2 v2.2.2/go.mod h1:vriiEXHvEE654aYKXXjOvZM39qJ0q+azkZFrfEOc3H4=
+github.com/jagaliano/mcp-go v0.0.0-20261129041535-b4d9c4158bf0 h1:RG9zZdQdcrKvSCZIJjJsoigK4vaEhk64Pv+XN+vq2Cg=
+github.com/jagaliano/mcp-go v0.0.0-20261129041535-b4d9c4158bf0/go.mod h1:6L8eBboqlAMnYrvl8rpbUeV2qE/SJh52aVGrXIomVb0=
 github.com/jaswdr/faker/v2 v2.8.0 h1:3AxdXW9U7dJmWckh/P0YgRbNlCcVsTyrUNUnLVP9b3Q=
 github.com/jaswdr/faker/v2 v2.8.0/go.mod h1:jZq+qzNQr8/P+5fHd9t3txe2GNPnthrTfohtnJ7B+68=
 github.com/jinzhu/inflection v1.0.0 h1:K317FqzuhWc8YvSVlFMCCUb36O/S9MCKRDI7QkRKD/E=
@@ -243,8 +245,6 @@ github.com/maximhq/bifrost/framework v1.12.2 h1:y2nHNGpSjd8VKHq7DMaFYyItmvYmwYOa
 github.com/maximhq/bifrost/framework v1.12.2/go.mod h1:9GgQmVfwAZ29Mn8k2XIs7pSzubHH6azxfZKpY0/5Qp0=
 github.com/maximhq/bifrost/plugins/mocker v1.6.17 h1:HrB0Z6J01EBgc618zCRmqyFzcNB1KKt3U4s+evumZrg=
 github.com/maximhq/bifrost/plugins/mocker v1.6.17/go.mod h1:ofihd1goZuccuyH9eME8mbGcDVGlXY0ZB+wyiZalp48=
-github.com/maximhq/mcp-go v0.0.0-20261102181017-b7da3bc145a1 h1:vn9eGk7ghkI0Z+YQir35oMFVfqNXZ1KLRuHtDAC30zk=
-github.com/maximhq/mcp-go v0.0.0-20261102181017-b7da3bc145a1/go.mod h1:6L8eBboqlAMnYrvl8rpbUeV2qE/SJh52aVGrXIomVb0=
 github.com/molecule-man/go-brrr v1.0.1 h1:cEjgx8hgNw6UGdhQ94SPDbPkKuRbkUcxBO3IzbGpA/o=
 github.com/molecule-man/go-brrr v1.0.1/go.mod h1:7ybW6/7gA3oKY45jOfVNjSJDtrr6ea4tzbsTkjmQDC4=
 github.com/oapi-codegen/nullable v1.1.0 h1:eAh8JVc5430VtYVnq00Hrbpag9PFRGWLjxR1/3KntMs=
