@@ -2096,6 +2096,10 @@ func (h *MCPHandler) reconnectMCPClient(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 			return
 		}
+		if stdioSlotRefused(err) {
+			SendError(ctx, fasthttp.StatusConflict, err.Error())
+			return
+		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to reconnect MCP client: %v", err))
 		return
 	}
@@ -3290,6 +3294,10 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	if err := h.mcpManager.AddMCPClient(bifrostCtx, schemasConfig); err != nil {
+		if schemasConfig.ConnectionType == schemas.MCPConnectionTypeSTDIO && errors.Is(err, schemas.ErrMCPClientNotFound) {
+			SendError(ctx, fasthttp.StatusConflict, "MCP client was removed during registration")
+			return
+		}
 		// Delete the created config from config store
 		if h.store.ConfigStore != nil {
 			if err := h.store.ConfigStore.DeleteMCPClientConfig(ctx, schemasConfig.ID); err != nil {
@@ -3298,6 +3306,10 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to delete MCP client config from database: %v. please restart bifrost to keep core and database in sync", err))
 				return
 			}
+		}
+		if stdioSlotRefused(err) {
+			SendError(ctx, fasthttp.StatusConflict, err.Error())
+			return
 		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to connect MCP client: %v", err))
 		return
@@ -4072,7 +4084,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// silently drop all of them for any request that combined
 	// needs_session_stickiness with one of those other changes. The dial failure is
 	// folded into the final response instead of an early one.
-	var sharedConnectErr error
+	var sharedConnectErr, stdioRetirementErr error
 	if err := h.mcpManager.UpdateMCPClient(ctx, id, schemasConfig); err != nil {
 		// ErrMCPEnableConnectFailed joins ErrMCPSharedConnectFailedAfterUpdate
 		// here for the same reason: the runtime already committed the change
@@ -4081,7 +4093,9 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		// credential), so rolling the row back would leave the DB claiming
 		// disabled while the runtime reconnects — and a restart would then
 		// silently undo an enable the admin asked for.
-		if errors.Is(err, mcp.ErrMCPSharedConnectFailedAfterUpdate) || errors.Is(err, mcp.ErrMCPEnableConnectFailed) {
+		if errors.Is(err, mcp.ErrSTDIOChangeCommitted) {
+			stdioRetirementErr = err
+		} else if errors.Is(err, mcp.ErrMCPSharedConnectFailedAfterUpdate) || errors.Is(err, mcp.ErrMCPEnableConnectFailed) {
 			// Rolling the DB back to oldDBConfig here would diverge it from
 			// the runtime, which already has the new config and a connection
 			// checker retrying the dial. Keep the persisted row.
@@ -4090,7 +4104,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		} else {
 			// Rollback DB update to keep DB and memory in sync, unless it flipped
 			// per_user_discovery (see the read-back above).
-			rolledBack := false
+			rolledBack, refreshed := false, false
 			if h.store.ConfigStore != nil && oldDBConfig != nil && !perUserDiscoveryChanged {
 				if rollbackErr := h.store.ConfigStore.UpdateMCPClientConfig(ctx, id, oldDBConfig); rollbackErr != nil {
 					logger.Error(fmt.Sprintf("Failed to rollback MCP client DB update: %v. please restart bifrost to keep core and database in sync", rollbackErr))
@@ -4099,6 +4113,8 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 				}
 				if refreshErr := h.refreshMCPClientRow(ctx, id); refreshErr != nil {
 					logger.Error(fmt.Sprintf("failed to reload MCP client %s after rolling back its update: %v", id, refreshErr))
+				} else {
+					refreshed = true
 				}
 			}
 			if h.store.ConfigStore != nil && !rolledBack {
@@ -4107,6 +4123,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			logger.Error(fmt.Sprintf("Failed to update MCP client: %v", err))
 			if perUserDiscoveryChanged {
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("per_user_discovery was changed, but the running client could not be updated; send the request again to apply it: %v", err))
+				return
+			}
+			if rolledBack && refreshed && stdioSlotRefused(err) {
+				SendError(ctx, fasthttp.StatusConflict, err.Error())
 				return
 			}
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to update mcp client: %v", err))
@@ -4378,6 +4398,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// The partial-success sentences follow message as sentences of their own,
 	// whether or not message already ends with one.
 	partial := strings.TrimSuffix(message, ".") + "."
+	if stdioRetirementErr != nil {
+		SendJSON(ctx, map[string]any{"status": "partial_success", "message": partial + " The STDIO child has not been confirmed reaped."})
+		return
+	}
 	if sharedConnectErr != nil {
 		SendJSON(ctx, map[string]any{
 			"status":  "partial_success",
@@ -4396,6 +4420,11 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		"status":  "success",
 		"message": message,
 	})
+}
+
+// stdioSlotRefused is a retryable conflict, not a committed disable/remove.
+func stdioSlotRefused(err error) bool {
+	return errors.Is(err, mcp.ErrSTDIOBusy) || errors.Is(err, mcp.ErrSTDIOUnreaped)
 }
 
 // deleteMCPClient handles DELETE /api/mcp/client/{id} - Remove an MCP client
@@ -4445,13 +4474,18 @@ func (h *MCPHandler) deleteMCPClient(ctx *fasthttp.RequestCtx) {
 	// and header credentials internally, covering the rows the database
 	// delete above cascaded over. It runs whether or not the keys reloaded, so
 	// the deleted client is never left connected.
-	if err := h.mcpManager.RemoveMCPClient(ctx, id); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to remove MCP client: %v", err))
+	removeErr := h.mcpManager.RemoveMCPClient(ctx, id)
+	if removeErr != nil && !errors.Is(removeErr, mcp.ErrSTDIOChangeCommitted) {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to remove MCP client: %v", removeErr))
 		return
 	}
 	if keysReloadErr != nil {
 		logger.Error(fmt.Sprintf("failed to reload the virtual keys granting MCP client %s after delete: %v", id, keysReloadErr))
 		SendError(ctx, fasthttp.StatusInternalServerError, "MCP client deleted in database but failed to reload in-memory state")
+		return
+	}
+	if removeErr != nil {
+		SendJSON(ctx, map[string]any{"status": "partial_success", "message": "MCP client removed, but the STDIO child has not been confirmed reaped."})
 		return
 	}
 	SendJSON(ctx, map[string]any{

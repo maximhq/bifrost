@@ -24,6 +24,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/agent"
+	coremcp "github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/relay"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -478,13 +479,14 @@ func (s *BifrostHTTPServer) RefreshMCPClientTools(ctx context.Context, id string
 
 // UpdateMCPClient updates an MCP client in the in-memory store
 func (s *BifrostHTTPServer) UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig) error {
-	if err := s.Config.UpdateMCPClient(ctx, id); err != nil {
+	err := s.Config.UpdateMCPClient(ctx, id)
+	if err != nil && !errors.Is(err, coremcp.ErrSTDIOChangeCommitted) {
 		return err
 	}
 	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
 		logger.Warn("failed to sync MCP servers after editing client: %v", err)
 	}
-	return nil
+	return err
 }
 
 // SyncMCPServersAfterToolsChange re-syncs the hosted /mcp server after a discovery change, so
@@ -513,7 +515,8 @@ func (s *BifrostHTTPServer) UpdateMCPClientCredentials(ctx context.Context, id s
 
 // RemoveMCPClient removes an MCP client from the in-memory store
 func (s *BifrostHTTPServer) RemoveMCPClient(ctx context.Context, id string) error {
-	if err := s.Config.RemoveMCPClient(ctx, id); err != nil {
+	err := s.Config.RemoveMCPClient(ctx, id)
+	if err != nil && !errors.Is(err, coremcp.ErrSTDIOChangeCommitted) {
 		return err
 	}
 	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
@@ -522,7 +525,7 @@ func (s *BifrostHTTPServer) RemoveMCPClient(ctx context.Context, id string) erro
 	s.Config.OAuthProvider.EvictUserTokensByMCPClient(id)
 	s.Config.MCPHeadersProvider.EvictCredentialsByMCPClient(id)
 	s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByMCPClient(id)
-	return nil
+	return err
 }
 
 // CloseAndMarkNeedsReauth closes a shared MCP client's live upstream
@@ -534,13 +537,14 @@ func (s *BifrostHTTPServer) CloseAndMarkNeedsReauth(_ context.Context, id string
 
 // DisableMCPClient shuts down an MCP client's connection and workers without removing it.
 func (s *BifrostHTTPServer) DisableMCPClient(ctx context.Context, id string) error {
-	if err := s.Config.DisableMCPClient(ctx, id); err != nil {
+	err := s.Config.DisableMCPClient(ctx, id)
+	if err != nil && !errors.Is(err, coremcp.ErrSTDIOChangeCommitted) {
 		return err
 	}
 	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
 		logger.Warn("failed to sync MCP servers after disabling client: %v", err)
 	}
-	return nil
+	return err
 }
 
 // EnableMCPClient reconnects a disabled MCP client and restarts its health monitor and tool syncer.

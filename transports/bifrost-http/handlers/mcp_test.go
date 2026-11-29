@@ -3854,3 +3854,62 @@ func TestCompleteMCPClientOAuth_BootstrapRollbackFailureIsNotRecordedAsBootstrap
 		})
 	}
 }
+
+type stdioResultManager struct {
+	*openAPIRecordingManager
+	removeErr, reconnectErr error
+}
+
+func (m *stdioResultManager) RemoveMCPClient(context.Context, string) error    { return m.removeErr }
+func (m *stdioResultManager) ReconnectMCPClient(context.Context, string) error { return m.reconnectErr }
+
+func TestSTDIOAdminCommittedOrRefused(t *testing.T) {
+	const id = "stdio-admin"
+	ctx := context.Background()
+	for _, op := range []string{"disable", "enable", "reconnect", "delete", "delete-db-error"} {
+		t.Run(op, func(t *testing.T) {
+			h, recording := newOpenAPITestHandler(t)
+			record := &schemas.MCPClientConfig{ID: id, Name: "stdio_admin", ConnectionType: schemas.MCPConnectionTypeSTDIO, AuthType: schemas.MCPAuthTypeNone,
+				StdioConfig: &schemas.MCPStdioConfig{Command: "not-spawned"}, Disabled: op == "enable"}
+			storeMCPClient(t, h, record)
+			committed := errors.Join(coremcp.ErrSTDIOChangeCommitted, coremcp.ErrSTDIOUnreaped)
+			mgr := &stdioResultManager{openAPIRecordingManager: recording, removeErr: committed, reconnectErr: coremcp.ErrSTDIOUnreaped}
+			h.mcpManager = mgr
+			var status int
+			var body string
+			switch op {
+			case "disable":
+				recording.updateErr = committed
+				status, body = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"disabled":true}`, id, false)
+				require.Equal(t, fasthttp.StatusOK, status, body)
+				require.Contains(t, body, "partial_success")
+			case "enable":
+				recording.updateErr = coremcp.ErrSTDIOBusy
+				status, body = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"disabled":false}`, id, false)
+				require.Equal(t, fasthttp.StatusConflict, status, body)
+			case "reconnect":
+				status, body = doMCPRequest(t, h.reconnectMCPClient, fasthttp.MethodPost, "", id, false)
+				require.Equal(t, fasthttp.StatusConflict, status, body)
+			case "delete", "delete-db-error":
+				if op == "delete-db-error" {
+					require.NoError(t, h.store.ConfigStore.DB().Exec(`CREATE TRIGGER refuse_stdio_delete BEFORE DELETE ON config_mcp_clients BEGIN SELECT RAISE(FAIL,'test: blocked delete'); END`).Error)
+				}
+				status, body = doMCPRequest(t, h.deleteMCPClient, fasthttp.MethodDelete, "", id, false)
+				if op == "delete" {
+					require.Equal(t, fasthttp.StatusOK, status, body)
+					require.Contains(t, body, "partial_success")
+				} else {
+					require.Equal(t, fasthttp.StatusInternalServerError, status, body)
+					require.NotContains(t, body, "partial_success")
+				}
+			}
+			row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
+			if op == "delete" {
+				require.ErrorIs(t, err, configstore.ErrNotFound)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, op == "enable" || op == "disable", row.Disabled)
+		})
+	}
+}

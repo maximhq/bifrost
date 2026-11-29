@@ -9989,7 +9989,7 @@ func (c *Config) UpdateMCPClient(ctx context.Context, id string) error {
 			// The runtime took the update, enabling the client when the edit did, but could
 			// not connect with it; the row and the live store have it too, so the error is
 			// returned once the rest has applied.
-			if !errors.Is(err, mcp.ErrMCPSharedConnectFailedAfterUpdate) && !errors.Is(err, mcp.ErrMCPEnableConnectFailed) {
+			if !errors.Is(err, mcp.ErrMCPSharedConnectFailedAfterUpdate) && !errors.Is(err, mcp.ErrMCPEnableConnectFailed) && !errors.Is(err, mcp.ErrSTDIOChangeCommitted) {
 				return fmt.Errorf("failed to edit MCP client: %w", err)
 			}
 			// Not "failed to edit": the edit stands, only the dial failed.
@@ -10034,6 +10034,20 @@ func (c *Config) RemoveMCPClient(ctx context.Context, id string) error {
 	if c.ConfigStore == nil {
 		return ErrNoConfigStore
 	}
+	// Withdraw a deleted STDIO record before detaching the child. AddClient
+	// rechecks the Account under its manager lock, so an add that read the
+	// record earlier cannot publish behind this removal's runtime check.
+	if record, ok := c.liveMCPClient(id); ok && record.Config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
+		if err := c.removeMCPClient(ctx, id); err != nil {
+			return err
+		}
+		err := c.client.RemoveMCPClient(id)
+		if errors.Is(err, schemas.ErrMCPClientNotFound) {
+			return nil
+		}
+		return err
+	}
+
 	// A client is configured but not registered at runtime when its initialization failed.
 	if c.mcpClientRegistered(id) {
 		if err := c.client.RemoveMCPClient(id); err != nil {
@@ -10071,6 +10085,9 @@ func (c *Config) DisableMCPClient(ctx context.Context, id string) error {
 		return err
 	}
 	if err := c.client.UpdateMCPClient(id); err != nil {
+		if errors.Is(err, mcp.ErrSTDIOChangeCommitted) {
+			return err
+		}
 		// The runtime keeps the client as it was, so the row and the live store go back to the flag
 		// the row held before: a client that was already disabled stays disabled.
 		dbClient.Disabled = wasDisabled
@@ -10099,6 +10116,7 @@ func (c *Config) EnableMCPClient(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("MCP client '%s' not found: %w", id, err)
 	}
+	wasDisabled := dbClient.Disabled
 	dbClient.Disabled = false
 	if err := c.ConfigStore.UpdateMCPClientConfig(ctx, id, dbClient); err != nil {
 		return fmt.Errorf("failed to persist enabled state: %w", err)
@@ -10106,7 +10124,20 @@ func (c *Config) EnableMCPClient(ctx context.Context, id string) error {
 	if err := c.refreshMCPClient(ctx, id); err != nil {
 		return err
 	}
-	return c.client.UpdateMCPClient(id)
+	err = c.client.UpdateMCPClient(id)
+	// A blocked enable never changed the runtime state; an enabled client
+	// whose new dial fails on its own child is still enabled by contract.
+	if wasDisabled && !errors.Is(err, mcp.ErrMCPEnableConnectFailed) &&
+		(errors.Is(err, mcp.ErrSTDIOBusy) || errors.Is(err, mcp.ErrSTDIOUnreaped)) {
+		dbClient.Disabled = true
+		if rollbackErr := c.ConfigStore.UpdateMCPClientConfig(ctx, id, dbClient); rollbackErr != nil {
+			return errors.Join(err, fmt.Errorf("restore MCP client disabled state: %w", rollbackErr))
+		}
+		if refreshErr := c.refreshMCPClient(ctx, id); refreshErr != nil {
+			return errors.Join(err, refreshErr)
+		}
+	}
+	return err
 }
 
 // RedactMCPClientConfig creates a redacted copy of a MCPClientConfig configuration.

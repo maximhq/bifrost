@@ -28690,3 +28690,67 @@ func BenchmarkGetOAuth2SigningKey(b *testing.B) {
 		})
 	})
 }
+
+// Fault the runtime boundary but use real SQLite and Account/live-store reloads
+// for the contract between a persisted edit and failed child retirement.
+type stdioPersistenceManager struct {
+	mcp.MCPManagerInterface
+	client               *schemas.MCPClientConfig
+	updateErr, removeErr error
+	updates, removes     int
+}
+
+func (m *stdioPersistenceManager) GetClients() []schemas.MCPClientState {
+	return []schemas.MCPClientState{{ExecutionConfig: m.client}}
+}
+
+func (m *stdioPersistenceManager) UpdateClient(string) error { m.updates++; return m.updateErr }
+func (m *stdioPersistenceManager) RemoveClient(string) error { m.removes++; return m.removeErr }
+
+func TestSTDIOPersistenceAgainstAccount(t *testing.T) {
+	ctx := context.Background()
+	for _, op := range []string{"disable-committed", "enable-refused", "delete-committed", "disable-db-failure"} {
+		t.Run(op, func(t *testing.T) {
+			cfg := providerStore(t, nil, nil)
+			command := &schemas.MCPClientConfig{ID: "local-stdio", Name: "local_stdio", ConnectionType: schemas.MCPConnectionTypeSTDIO,
+				AuthType: schemas.MCPAuthTypeNone, StdioConfig: &schemas.MCPStdioConfig{Command: "not-spawned"}, Disabled: op == "enable-refused"}
+			require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(ctx, command))
+			require.NoError(t, cfg.refreshMCPClient(ctx, command.ID))
+			mgr := &stdioPersistenceManager{client: command}
+			cfg.SetBifrostClient(&bifrost.Bifrost{MCPManager: mgr})
+			committed := errors.Join(mcp.ErrSTDIOChangeCommitted, mcp.ErrSTDIOUnreaped)
+			switch op {
+			case "disable-committed":
+				mgr.updateErr = committed
+				require.ErrorIs(t, cfg.DisableMCPClient(ctx, command.ID), mcp.ErrSTDIOChangeCommitted)
+			case "enable-refused":
+				mgr.updateErr = mcp.ErrSTDIOUnreaped
+				require.ErrorIs(t, cfg.EnableMCPClient(ctx, command.ID), mcp.ErrSTDIOUnreaped)
+			case "delete-committed":
+				mgr.removeErr = committed
+				require.NoError(t, cfg.ConfigStore.DeleteMCPClientConfig(ctx, command.ID))
+				require.ErrorIs(t, cfg.RemoveMCPClient(ctx, command.ID), mcp.ErrSTDIOChangeCommitted)
+			case "disable-db-failure":
+				require.NoError(t, cfg.ConfigStore.DB().Exec(`CREATE TRIGGER refuse_stdio_update BEFORE UPDATE ON config_mcp_clients BEGIN SELECT RAISE(FAIL,'test: blocked write'); END`).Error)
+				require.ErrorContains(t, cfg.DisableMCPClient(ctx, command.ID), "failed to persist disabled state")
+			}
+			account := NewBaseAccount(cfg)
+			// Re-read SQLite through the live-store loader, not a substitute Account.
+			require.NoError(t, cfg.refreshMCPClient(ctx, command.ID))
+			reloaded, err := account.GetConfigForMCPClient(command.ID)
+			switch op {
+			case "delete-committed":
+				require.ErrorIs(t, err, ErrNotFound)
+				require.Equal(t, 1, mgr.removes)
+			case "disable-db-failure":
+				require.NoError(t, err)
+				require.False(t, reloaded.Disabled)
+				require.Zero(t, mgr.updates)
+			default:
+				require.NoError(t, err)
+				require.True(t, reloaded.Disabled)
+				require.Equal(t, 1, mgr.updates)
+			}
+		})
+	}
+}
