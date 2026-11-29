@@ -15,7 +15,7 @@ import (
 // newTestPlugin builds a drop-params-enabled plugin backed by an in-memory
 // catalog seeded with supported, so tests can exercise the full
 // PreLLMHook/PostLLMHook pair without a datasheet sync.
-func newTestPlugin(t *testing.T, supported map[string][]string) *CompatPlugin {
+func newTestPlugin(t testing.TB, supported map[string][]string) *CompatPlugin {
 	t.Helper()
 	ds := datasheet.NewTestStore(nil)
 	ds.SetSupportedParamsForTest(supported)
@@ -423,6 +423,86 @@ func TestDropParamsPrefersProviderQualifiedRow(t *testing.T) {
 	}
 	if len(out2.ChatRequest.Params.Tools) != 0 {
 		t.Fatalf("bare row fallback should still drop unsupported tools")
+	}
+}
+
+func TestDropParamsPlainModelIgnoresNarrowQualifiedRow(t *testing.T) {
+	// The bare gpt-4.1 row is chat. The live openai/gpt-4.1 row
+	// describes LiteLLM image generation, with a narrower allowlist.
+	p := newTestPlugin(t, map[string][]string{
+		"gpt-4.1":        {"seed", "top_p", "temperature", "tools"},
+		"openai/gpt-4.1": {"temperature"},
+	})
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-4.1",
+			Params:   &schemas.ChatParameters{Seed: schemas.Ptr(42)},
+		},
+	}
+	out, _, err := p.PreLLMHook(newTestContext(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.ChatRequest.Params.Seed; got == nil || *got != 42 {
+		t.Fatalf("expected seed 42 after compat, got %v", got)
+	}
+}
+
+func TestDropParamsResponsesResolvesAliasBeforeQualifiedLookup(t *testing.T) {
+	p := newTestPlugin(t, map[string][]string{
+		"openai/gpt-6-luna":            {"temperature"},
+		"openrouter/openai/gpt-6-luna": {"temperature", "top_p"},
+	})
+	p.modelCatalog.SetKeyConfigForProvider(schemas.OpenRouter, []schemas.Key{{
+		ID:      "router-key",
+		Aliases: schemas.KeyAliases{"luna": {ModelID: "openai/gpt-6-luna"}},
+	}})
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenRouter,
+			Model:    "luna",
+			Params:   &schemas.ResponsesParameters{TopP: schemas.Ptr(0.7)},
+		},
+	}
+	out, _, err := p.PreLLMHook(newTestContext(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.ResponsesRequest.Params.TopP; got == nil || *got != 0.7 {
+		t.Fatalf("expected top_p 0.7 after compat, got %v", got)
+	}
+}
+
+func BenchmarkCompatSupportedParameters(b *testing.B) {
+	p := newTestPlugin(b, map[string][]string{
+		"gpt-4.1":                      {"seed", "temperature", "top_p", "tools"},
+		"openai/gpt-4.1":               {"temperature"},
+		"openrouter/openai/gpt-6-luna": {"temperature", "tools", "tool_choice"},
+	})
+	p.modelCatalog.SetKeyConfigForProvider(schemas.OpenRouter, []schemas.Key{{
+		ID:      "router-key",
+		Aliases: schemas.KeyAliases{"luna": {ModelID: "openai/gpt-6-luna"}},
+	}})
+	cases := []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+	}{
+		{"plain", schemas.OpenAI, "gpt-4.1"},
+		{"qualified", schemas.OpenRouter, "openai/gpt-6-luna"},
+		{"alias", schemas.OpenRouter, "luna"},
+		{"miss", schemas.OpenAI, "unknown"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				p.supportedParametersFor(tc.provider, tc.model)
+			}
+		})
 	}
 }
 
