@@ -141,6 +141,11 @@ reviews:
         - Records hold only what their loader fills: flag a record type reused with fields its loader never sets, and
           settings and provider keys merged back into one value (functions that need keys take them as a parameter).
         - UniqueIndex only where the database also keeps the key unique.
+        - A store holding something for a caller (a user, a virtual key, or a token issued to one)
+          carries a "// caller-keyed: <store>" comment above its NewTable or NewCache call and a row in a
+          callerkeyedcaches_test.go, and labels its entries registry.CallerLabel (livestore.WithLabels on a table,
+          livestore.WithCacheLabels on a cache) (AGENTS.md
+          "Caller-keyed caches follow their caller"). Flag a new one without them.
         Request path:
         - Reads go through typed handles (Get, GetBy, List, a view's Get); flag a collection looked up by name.
         - Values read from the store are shared and read-only: flag code that modifies a slice or record it got from the store.
@@ -196,6 +201,17 @@ reviews:
           lists and publishes under every record lock, so its listing is never older than a held record and its
           removals stand; do not flag them.
         - A change another process made is applied with lib.DBLookupRetry().
+        - Caller-keyed caches: a cache or table holding something for a caller (a user, a virtual key, or a token
+          issued to one) is cleared on every path that removes the owner or changes its own record (an update, a rotation, a delete),
+          whatever its TTL, with the eviction deferred so it runs on every exit. An entry that only names the credential
+          an issued token or ticket stands for (a realtime client secret, a WebSocket ticket) is not one: the credential
+          is checked on every use. An owner a link re-reads (a key whose
+          team or provider was deleted) keeps them: they hold what was read or verified for the caller, and each request
+          checks access against its record. Flag a caller-keyed cache that an owner
+          removal or access change (delete, update, rotation, expiry, a grant or membership change) does not
+          evict, an eviction placed after a step that can fail (a read, a refresh, a plugin lookup) instead of deferred,
+          a store holding something for a caller not labeled registry.CallerLabel, and a new caller-keyed store without a
+          "// caller-keyed: <store>" comment and a row in a callerkeyedcaches_test.go.
         - The audit change is recorded right after the write commits, before the reload that can still fail.
         Tests: each new or changed write path that re-reads needs a test where that re-read fails, showing the retry and the
         exhausted case (previous record kept, 500); a delete needs a test that it removes without reading. A new config.json

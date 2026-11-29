@@ -723,25 +723,20 @@ func (s *BifrostHTTPServer) refreshRows(ctx context.Context, refs []livestore.Re
 	return lib.RefreshLiveStore(ctx, live, refs, opts...)
 }
 
-// evictVirtualKeyCaches drops the OAuth tokens, header credentials and per-user discoveries bound
-// to a key, after the key changed or was deleted.
-func (s *BifrostHTTPServer) evictVirtualKeyCaches(id string) {
-	s.Config.OAuthProvider.EvictUserTokensByVirtualKey(id)
-	s.Config.MCPHeadersProvider.EvictCredentialsByVirtualKey(id)
-	s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByVirtualKey(id)
-}
-
 // ReloadVirtualKey brings a written virtual key into memory and returns its row. The row is read
 // first through lib.ReadDBRowWithRetries, each read waiting while the row is not visible yet
 // (lib.DBLookupMaxRetries reads, 2*lib.DBLookupDelay apart); the key is then refreshed in the
 // live store, which re-reads its budgets, rate limit and key-scoped model configs with it, so a
-// model config the write removed stops enforcing too, and the token, credential and discovery
-// caches bound to the key are dropped. The row returned carries the usage and last resets counted
+// model config the write removed stops enforcing too. The caches bound to the key are dropped on
+// every exit, a failed read or refresh included, since the write it follows committed (see
+// dropCallerCaches), and its per-user discoveries, which are records, are read again once the key
+// was. The row returned carries the usage and last resets counted
 // in memory for its limits and its provider configs' limits. The live store is refreshed even
 // without the governance plugin, whose absence is still the error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
 // adoptCalendarBeforeRefresh.
 func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableVirtualKey, error) {
+	defer s.dropCallerCaches(schemas.MCPAuthModeVK, id)
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
@@ -767,6 +762,9 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opt
 		}
 	}
 	refreshErr := s.refreshRow(ctx, livestore.KindVirtualKey, id, opts...)
+	if refreshErr == nil {
+		s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByVirtualKey(id)
+	}
 	if pluginErr != nil {
 		return nil, pluginErr
 	}
@@ -785,7 +783,6 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opt
 		}
 		overlayRateLimitUsage(ctx, store, pc.RateLimit)
 	}
-	s.evictVirtualKeyCaches(id)
 	return virtualKey, nil
 }
 
@@ -794,7 +791,8 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opt
 // list keys whose rows they have just read, so a key with no row is not waited for: its row was
 // deleted meanwhile, and its record is dropped. It returns an error, having changed nothing, only
 // when a read fails, so the caller can fall back to ReloadVirtualKey per key, and, after
-// refreshing, the governance plugin's error when it is not loaded.
+// refreshing, the governance plugin's error when it is not loaded. The caches bound to every key
+// are dropped, and their discoveries read again, as ReloadVirtualKey does.
 func (s *BifrostHTTPServer) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	seen := make(map[string]struct{}, len(ids))
 	refs := make([]livestore.Ref, 0, len(ids))
@@ -808,16 +806,23 @@ func (s *BifrostHTTPServer) ReloadVirtualKeys(ctx context.Context, ids []string,
 	if len(refs) == 0 {
 		return nil
 	}
+	defer func() {
+		for _, ref := range refs {
+			s.dropCallerCaches(schemas.MCPAuthModeVK, ref.ID)
+		}
+	}()
 	_, pluginErr := s.getGovernancePlugin()
 	err := s.refreshRows(ctx, refs, opts...)
+	if err == nil {
+		for _, ref := range refs {
+			s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByVirtualKey(ref.ID)
+		}
+	}
 	if pluginErr != nil {
 		return pluginErr
 	}
 	if err != nil {
 		return fmt.Errorf("failed to reload virtual keys: %w", err)
-	}
-	for id := range seen {
-		s.evictVirtualKeyCaches(id)
 	}
 	return nil
 }
@@ -835,10 +840,17 @@ func (s *BifrostHTTPServer) RemoveVirtualMCP(ctx context.Context, id uint) error
 }
 
 // ReloadVirtualMCPAssignment brings a VK -> Virtual MCP assignment the caller wrote (attached) or
-// removed into memory. Assignments live on the key's record, so the key is refreshed either way;
-// id and attached let an implementation that propagates the change tell which one it was.
+// removed into memory. Assignments live on the key's record, so the key is refreshed either way,
+// and, as for any change to what the key may reach, its caller-keyed caches are dropped on every
+// exit and its per-user discoveries once the refresh succeeded. id and attached let an
+// implementation that propagates the change tell which one it was.
 func (s *BifrostHTTPServer) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
-	return s.refreshRow(ctx, livestore.KindVirtualKey, vkID, opts...)
+	defer s.dropCallerCaches(schemas.MCPAuthModeVK, vkID)
+	if err := s.refreshRow(ctx, livestore.KindVirtualKey, vkID, opts...); err != nil {
+		return err
+	}
+	s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByVirtualKey(vkID)
+	return nil
 }
 
 // ResetBudgetUsageInMemory clears usage for the given budgets in the governance
@@ -906,13 +918,10 @@ func (s *BifrostHTTPServer) AdoptCalendarAlignmentInMemory(ctx context.Context, 
 
 // RemoveVirtualKey drops a deleted virtual key from memory without reading its row, with its
 // budgets, rate limit, key-scoped model configs and vk-mode per-user discoveries, which the live
-// store removes with it, and evicts the OAuth tokens and header credentials bound to the key on
-// every exit; see removeGoverned.
+// store removes with it, and evicts the caches bound to the key on every exit; see
+// dropCallerCaches and removeGoverned.
 func (s *BifrostHTTPServer) RemoveVirtualKey(ctx context.Context, id string) error {
-	defer func() {
-		s.Config.OAuthProvider.EvictUserTokensByVirtualKey(id)
-		s.Config.MCPHeadersProvider.EvictCredentialsByVirtualKey(id)
-	}()
+	defer s.dropCallerCaches(schemas.MCPAuthModeVK, id)
 	return s.removeGoverned(ctx, livestore.KindVirtualKey, id)
 }
 
@@ -1557,27 +1566,6 @@ func (s *BifrostHTTPServer) EvictOauthTokenCacheByMCPClient(ctx context.Context,
 	s.Config.OAuthProvider.EvictUserTokensByMCPClient(mcpClientID)
 }
 
-// EvictOauthTokenCacheByVirtualKey drops every cached vk-mode MCP OAuth
-// access token bound to the given virtual key from the in-memory cache. A
-// clustered deployment overrides this to also notify peers.
-func (s *BifrostHTTPServer) EvictOauthTokenCacheByVirtualKey(ctx context.Context, virtualKeyID string) {
-	if s.Config == nil || s.Config.OAuthProvider == nil {
-		return
-	}
-	s.Config.OAuthProvider.EvictUserTokensByVirtualKey(virtualKeyID)
-}
-
-// FlushOauthTokenCache drops every cached per-user MCP OAuth access token
-// from the in-memory cache. The coarse fallback for mutations whose blast
-// radius cannot be scoped to one client or virtual key. A clustered
-// deployment overrides this to also notify peers.
-func (s *BifrostHTTPServer) FlushOauthTokenCache(ctx context.Context) {
-	if s.Config == nil || s.Config.OAuthProvider == nil {
-		return
-	}
-	s.Config.OAuthProvider.FlushUserTokenCache()
-}
-
 // EvictMCPHeaderCredentialCacheByID drops the cached per-user MCP header
 // credential backed by the given credential row ID from the in-memory cache
 // after a database write. A clustered deployment overrides this to also
@@ -1597,16 +1585,6 @@ func (s *BifrostHTTPServer) EvictMCPHeaderCredentialCacheByMCPClient(ctx context
 		return
 	}
 	s.Config.MCPHeadersProvider.EvictCredentialsByMCPClient(mcpClientID)
-}
-
-// EvictMCPHeaderCredentialCacheByVirtualKey drops every cached vk-mode MCP
-// header credential bound to the given virtual key from the in-memory cache.
-// A clustered deployment overrides this to also notify peers.
-func (s *BifrostHTTPServer) EvictMCPHeaderCredentialCacheByVirtualKey(ctx context.Context, virtualKeyID string) {
-	if s.Config == nil || s.Config.MCPHeadersProvider == nil {
-		return
-	}
-	s.Config.MCPHeadersProvider.EvictCredentialsByVirtualKey(virtualKeyID)
 }
 
 // EvictMCPPerUserDiscoveryCache drops one caller's cached per-user discovery
@@ -1633,6 +1611,37 @@ func (s *BifrostHTTPServer) EvictMCPPerUserDiscoveryCacheByMCPClient(ctx context
 	s.resyncMCPGatewayPerCallerEntries()
 }
 
+// EvictCallerCaches drops everything held in memory for one caller, a user or a virtual key, after a
+// write removed it or changed what it may reach: what dropCallerCaches drops, and its per-user
+// discoveries, which are read again. Other modes hold nothing per caller.
+func (s *BifrostHTTPServer) EvictCallerCaches(ctx context.Context, mode schemas.MCPAuthMode, identity string) {
+	s.dropCallerCaches(mode, identity)
+	if s.Config == nil {
+		return
+	}
+	switch mode {
+	case schemas.MCPAuthModeVK:
+		s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByVirtualKey(identity)
+	case schemas.MCPAuthModeUser:
+		s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByUser(identity)
+	}
+}
+
+// dropCallerCaches drops what memory holds for one caller without reading anything: every table and
+// cache labeled with the caller (registry.CallerLabel: its MCP OAuth tokens and, for a user, its Cross
+// App Access grants, its header credentials, the gateway tokens verified for it, the logs filter data
+// built for it). A caller whose record a link re-reads keeps them: they hold what was read or verified
+// for it, which a change to another record leaves as it was, and each request checks access against
+// the record. Other modes hold nothing per caller.
+func (s *BifrostHTTPServer) dropCallerCaches(mode schemas.MCPAuthMode, identity string) {
+	if identity == "" || (mode != schemas.MCPAuthModeVK && mode != schemas.MCPAuthModeUser) {
+		return
+	}
+	if live, err := s.liveStore(); err == nil {
+		live.DeleteByLabel(registry.CallerLabel(mode, identity))
+	}
+}
+
 // resyncMCPGatewayPerCallerEntries registers on the MCP gateway the names a
 // changed per-user discovery added, and drops those no discovery holds any
 // more, off the caller's path: it reads the config store.
@@ -1645,17 +1654,6 @@ func (s *BifrostHTTPServer) resyncMCPGatewayPerCallerEntries() {
 			logger.Warn("failed to update the MCP gateway after a per-user discovery changed: %v", err)
 		}
 	}()
-}
-
-// FlushMCPHeaderCredentialCache drops every cached per-user MCP header
-// credential from the in-memory cache. The coarse fallback for mutations
-// whose blast radius cannot be scoped to one client or virtual key. A
-// clustered deployment overrides this to also notify peers.
-func (s *BifrostHTTPServer) FlushMCPHeaderCredentialCache(ctx context.Context) {
-	if s.Config == nil || s.Config.MCPHeadersProvider == nil {
-		return
-	}
-	s.Config.MCPHeadersProvider.FlushCredentialCache()
 }
 
 // ReloadClientConfigFromConfigStore re-reads the client settings record after its row was written,
