@@ -2669,6 +2669,15 @@ func TestSTDIOLifecycleChild(t *testing.T) {
 			switch mode {
 			case "pending":
 				continue
+			case "reject-once":
+				marker := filepath.Join(dir, "first-failure")
+				if _, err := os.Stat(marker); errors.Is(err, os.ErrNotExist) {
+					if os.WriteFile(marker, []byte(pid), 0600) != nil {
+						os.Exit(7)
+					}
+					fmt.Printf(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"temporary unavailable"}}`+"\n", r.ID)
+					continue
+				}
 			case "reject":
 				fmt.Printf(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"invalid config: test rejection"}}`+"\n", r.ID)
 				continue
@@ -3005,4 +3014,72 @@ func TestSTDIOGracefulParallelShutdown(t *testing.T) {
 	requireSTDIOReaped(t, slowPID)
 	requireSTDIOReaped(t, fastPID)
 	require.DirExists(t, filepath.Join(slowDir, "lock"), "reap cannot prove application cleanup")
+}
+
+// Boot keeps a failed client Unstable. Its checker must retry with a new
+// process, not send initialize again to the process that just failed.
+func TestSTDIOGracefulInitializeRecoversWithChecker(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix process semantics")
+	}
+	cfg, dir := stdioLifecycleConfig(t, "checker_recovery", "reject-once")
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(cfg), nil, &MockLogger{}, nil)
+	defer m.Cleanup()
+	m.ConnectConfiguredClients(context.Background(), nil)
+	old := stdioMarker(dir, "first-failure")
+	require.NotEmpty(t, old)
+	require.Equal(t, old, stdioMarker(dir, "eof"))
+	requireSTDIOReaped(t, old)
+	m.checkerManager.Kick(cfg.ID)
+	require.Eventually(t, func() bool {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		entry := m.clientMap[cfg.ID]
+		return entry != nil && entry.State == schemas.MCPConnectionStateHealthy
+	}, 5*time.Second, 10*time.Millisecond)
+	require.NotEqual(t, old, stdioMarker(dir, "pid"))
+}
+
+func TestSTDIOGracefulSameIDRetryAfterRemovalDuringHook(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix process semantics")
+	}
+	cfg, dir := stdioLifecycleConfig(t, "takeover", "fast")
+	next, nextDir := stdioLifecycleConfig(t, cfg.ID, "fast")
+	account := newTestAccount(cfg)
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(proceed) })
+	var calls atomic.Int32
+	hook := &stdioLifecycleHook{post: func() {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-proceed
+		}
+	}}
+	manager := NewMCPManager(context.Background(), schemas.MCPConfig{PluginPipelineProvider: func() interface{} { return hook }, ReleasePluginPipeline: func(interface{}) {}}, account, nil, &MockLogger{}, nil)
+	defer func() { release(); _ = manager.Cleanup() }()
+	first := make(chan error, 1)
+	go func() { first <- manager.AddClient(context.Background(), cfg.ID) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first child never reached hook")
+	}
+	old := stdioMarker(dir, "pid")
+	require.NoError(t, manager.RemoveClient(cfg.ID))
+	requireSTDIOReaped(t, old)
+	account.set(next)
+	require.ErrorIs(t, manager.AddClient(context.Background(), cfg.ID), ErrSTDIOBusy)
+	require.Empty(t, stdioMarker(nextDir, "pid"))
+	release()
+	require.Error(t, waitSTDIOResult(t, first))
+	require.NoError(t, manager.AddClient(context.Background(), cfg.ID))
+	manager.mu.RLock()
+	entry, owner := manager.clientMap[cfg.ID], manager.stdioOwners[cfg.ID]
+	manager.mu.RUnlock()
+	require.NotNil(t, entry)
+	require.NotNil(t, owner)
+	require.True(t, owner.installed)
+	require.NotEmpty(t, stdioMarker(nextDir, "pid"))
+	require.Empty(t, stdioMarker(nextDir, "eof"))
 }
