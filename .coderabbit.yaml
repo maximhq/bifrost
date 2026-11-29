@@ -160,7 +160,7 @@ reviews:
         Review only write paths the PR adds or changes. For every database write that changes configuration, check:
         - Delete: the route deletes the row, records the audit event, then makes one manager call with the deleted ID,
           which removes the record with one Remove ref (no database read); the live store follows the record's links in
-          that refresh, dropping what it owns and re-reading the records naming it with lib.AdminRetry(). Bound caches are
+          that refresh, dropping what it owns and re-reading the records naming it with lib.RefreshRetry(). Bound caches are
           evicted on every exit (deferred). A failed re-read answers handlers.SendReloadFailure and the delete stays; a row
           already gone answers 404 with no manager call and no audit event. Flag a read of the deleted row before its
           Remove ref, a delete or handler that lists the records a delete affects (holder lists, a pre-read of the
@@ -180,7 +180,7 @@ reviews:
           a once-shown value (rotated key, webhook secret) answers 2xx with the value and loaded: false, and a bulk
           rotation answers loaded as a map from each rotated key's ID to whether memory followed it. Flag a rollback
           after a failed re-read, an unretried pre-read or read-back and a withheld secret.
-        - Create or update: the written rows are re-read through lib.RefreshLiveStore (AdminRetry by default; refreshRef and
+        - Create or update: the written rows are re-read through lib.RefreshLiveStore (RefreshRetry by default; refreshRef and
           refreshRows wrap it). On failure memory keeps the previous record, the error is a lib.SavedNotAppliedError (the
           only saved-but-not-loaded marker), and the handler answers handlers.SendReloadFailure (code saved_not_applied). Flag a re-read without
           retries, a new marker error, a failure answered 200 or with error text, or memory updated from the request body
@@ -212,7 +212,11 @@ reviews:
           finds a held record missing from that list must re-read that record (a plain ref), not remove it. RefreshKind
           lists and publishes under every record lock, so its listing is never older than a held record and its
           removals stand; do not flag them.
-        - A change another process made is applied with lib.DBLookupRetry().
+        - Every re-read and pre-read uses the one lib.RefreshRetry(), on the node that took the write and on a peer:
+          a failed read is retried, and a missing row memory holds no record for is read again then removed. Flag a
+          per-path variant of it; only the client and framework settings keep a missing row (livestore.KeepMissing, added to the preset). A
+          collection's load on a miss (Collection.Load) is not a re-read of a write: it passes KeepMissing alone, with no
+          retries, so do not ask it for the preset.
         - Caller-keyed caches: a cache or table holding something for a caller (a user, a virtual key, or a token
           issued to one) is cleared on every path that removes the owner or changes its own record (an update, a rotation, a delete),
           whatever its TTL, with the eviction deferred so it runs on every exit. An entry that only names the credential

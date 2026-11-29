@@ -261,8 +261,8 @@ func TestGetVirtualKeyAnswersAsyncJobKeyLookups(t *testing.T) {
 
 // TestReloadVirtualKeysMatchesPerKeyReload checks that a batched reload leaves every key as
 // ReloadVirtualKey would: each key's row replaces its record, with its key-scoped model configs,
-// duplicates are read once, and an id with no row is skipped without an error and without waiting
-// for the row to appear.
+// duplicates are read once, and an id with no row is read again as the options say, then skipped
+// without an error.
 func TestReloadVirtualKeysMatchesPerKeyReload(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
@@ -277,9 +277,7 @@ func TestReloadVirtualKeysMatchesPerKeyReload(t *testing.T) {
 	scopeB := "vk-b"
 	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: "mc-b", ModelName: "gpt-4o", Scope: vkScope, ScopeID: &scopeB}))
 
-	started := time.Now()
-	require.NoError(t, server.ReloadVirtualKeys(ctx, []string{"vk-a", "vk-b", "vk-missing", "vk-a"}))
-	require.Less(t, time.Since(started), lib.DBLookupDelay, "a key with no row is not waited for")
+	require.NoError(t, server.ReloadVirtualKeys(ctx, []string{"vk-a", "vk-b", "vk-missing", "vk-a"}, livestore.RetryMissing(1, time.Millisecond)))
 
 	vk, ok := gs.GetVirtualKeyByID(ctx, "vk-a")
 	require.True(t, ok)
@@ -3706,14 +3704,13 @@ func TestReloadTeamReturnsTheStoredRowAndWritesNothing(t *testing.T) {
 	require.True(t, rateLimitRow.RequestLastReset.Equal(movedAt))
 }
 
-// TestReloadTeamOfMissingRowFailsFast checks that reloading a team with no row returns not found
-// at once, without waiting for the row as a key reload does.
-func TestReloadTeamOfMissingRowFailsFast(t *testing.T) {
+// TestReloadTeamOfMissingRowReportsNotFound checks that reloading a team with no row reads it again
+// as its options say, as a key reload does, then returns not found as a saved but not applied error.
+func TestReloadTeamOfMissingRowReportsNotFound(t *testing.T) {
 	server, _ := governedServer(t)
-	started := time.Now()
-	_, err := server.ReloadTeam(context.Background(), "no-such-team")
+	_, err := server.ReloadTeam(context.Background(), "no-such-team", livestore.RetryMissing(1, time.Millisecond))
 	require.ErrorIs(t, err, configstore.ErrNotFound)
-	require.Less(t, time.Since(started), lib.DBLookupDelay, "no retry")
+	require.True(t, lib.IsSavedNotApplied(err), "the error says the write is saved: %v", err)
 }
 
 // TestGovernanceWritesWithoutPluginReportItAndKeepLiveStore checks that without the governance
