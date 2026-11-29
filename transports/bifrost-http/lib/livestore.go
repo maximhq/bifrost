@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"sync"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -29,6 +30,19 @@ func SetLiveStore(store *livestore.Store) {
 	presetStoreMu.Lock()
 	presetStore = store
 	presetStoreMu.Unlock()
+}
+
+// CallerOwner is the live-store owner of what a table holds for one caller, a user or a virtual key
+// (see livestore.OwnedBy): a gateway token verified for it, a response cached for it. Removing the
+// caller or changing its access clears every such table with one Store.DeleteOwner.
+func CallerOwner(mode schemas.MCPAuthMode, identity string) string {
+	return livestore.EncodeKey("caller", string(mode), identity)
+}
+
+// RoleOwner is the live-store owner of what a table holds for the callers of one role, so a change to
+// the role's permissions clears it with one Store.DeleteOwner.
+func RoleOwner(roleID uint) string {
+	return livestore.EncodeKey("role", strconv.FormatUint(uint64(roleID), 10))
 }
 
 // LiveStoreLoadHook runs once LoadConfig has written everything it writes to the config store,

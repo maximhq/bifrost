@@ -173,21 +173,6 @@ func TestHeaderCredentialCache_EvictByUser(t *testing.T) {
 	assert.Equal(t, 2, c.Len())
 }
 
-func TestHeaderCredentialCache_Flush(t *testing.T) {
-	c := newTestCredentialCache(t)
-	for i := 1; i <= 3; i++ {
-		_, err := c.Fill(context.Background(), fmt.Sprintf("k%d", i), fillWithCredential(testCredential(fmt.Sprintf("c%d", i), nil)))
-		require.NoError(t, err)
-	}
-
-	c.Flush()
-	assert.Equal(t, 0, c.Len())
-	for i := 1; i <= 3; i++ {
-		_, ok := c.Get(fmt.Sprintf("k%d", i))
-		assert.False(t, ok)
-	}
-}
-
 func TestHeaderCredentialCache_InflightDedup(t *testing.T) {
 	c := newTestCredentialCache(t)
 

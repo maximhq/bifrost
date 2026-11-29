@@ -118,6 +118,14 @@ type MCPManager interface {
 	// credential rotation, required header keys added, connection settings
 	// edited).
 	EvictMCPPerUserDiscoveryCacheByMCPClient(ctx context.Context, mcpClientID string)
+	// EvictCallerCaches drops everything held in memory for one caller, a
+	// user or a virtual key, after a write removed it or changed what it may
+	// reach: its MCP OAuth tokens and Cross App Access grants, its header
+	// credentials, the gateway tokens verified for it and every other table
+	// indexed by the caller (lib.CallerOwner), and its per-user discoveries,
+	// which are read again. Other modes hold nothing per caller. The caller
+	// defers it, so it runs on every exit of the write.
+	EvictCallerCaches(ctx context.Context, mode schemas.MCPAuthMode, identity string)
 }
 
 // MCPHandler manages HTTP requests for MCP tool operations

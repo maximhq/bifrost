@@ -176,21 +176,6 @@ func TestUserTokenCache_EvictByUser(t *testing.T) {
 	assert.Equal(t, 2, c.Len())
 }
 
-func TestUserTokenCache_Flush(t *testing.T) {
-	c := newTestTokenCache(t)
-	for i := 1; i <= 3; i++ {
-		_, err := c.Fill(context.Background(), fmt.Sprintf("k%d", i), fillWith(testToken(fmt.Sprintf("t%d", i), "access", nil)))
-		require.NoError(t, err)
-	}
-
-	c.Flush()
-	assert.Equal(t, 0, c.Len())
-	for i := 1; i <= 3; i++ {
-		_, ok := c.Get(fmt.Sprintf("k%d", i))
-		assert.False(t, ok)
-	}
-}
-
 func TestUserTokenCache_InflightDedup(t *testing.T) {
 	c := newTestTokenCache(t)
 
@@ -475,7 +460,7 @@ func TestGetUserAccessTokenByMode_EvictByIDAfterDelete(t *testing.T) {
 	assert.ErrorIs(t, err, schemas.ErrOAuth2TokenNotFound, "post-eviction lookup must see the delete, not the cached token")
 }
 
-func TestGetUserAccessTokenByMode_FlushAfterNeedsReauth(t *testing.T) {
+func TestGetUserAccessTokenByMode_ClientEvictionAfterNeedsReauth(t *testing.T) {
 	store := newCountingConfigStore()
 	seedUserToken(store.testConfigStore, "tok-1", "cfg-1", "mcp-1", "sess-1", "cached-access", bifrost.Ptr(time.Now().Add(1*time.Hour)))
 
@@ -486,9 +471,9 @@ func TestGetUserAccessTokenByMode_FlushAfterNeedsReauth(t *testing.T) {
 	require.NoError(t, err)
 
 	// Credential rotation marks every token row for the config
-	// needs_reauth, then the handler-level callback flushes the cache.
+	// needs_reauth, then the handler evicts the client's cached tokens.
 	require.NoError(t, store.MarkTokensNeedsReauthByConfigID(ctx, "cfg-1", "rotated"))
-	provider.FlushUserTokenCache()
+	provider.EvictUserTokensByMCPClient("mcp-1")
 
 	// The active-only lookup no longer matches the row, so the caller sees
 	// the re-auth requirement instead of the cached token.

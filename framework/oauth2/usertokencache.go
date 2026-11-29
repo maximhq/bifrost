@@ -79,6 +79,7 @@ func splitUserTokenCacheKey(key string) (mode, identity, clientID, subjectDiscri
 // exchange the identity provider refuses, is an error, and errors are not cached. So the cache
 // holds at most the live tokens, whatever identities callers present.
 func newUserTokenCache(live *livestore.Store) (*userTokenCache, error) {
+	// caller-keyed: OAuth tokens
 	cache, err := live.NewCache[cachedUserToken](context.Background(), userTokensCache,
 		// Concurrent requests for one identity cause one exchange and share its result or error.
 		livestore.WithSharedFills[cachedUserToken](),
@@ -184,11 +185,6 @@ func (c *userTokenCache) EvictByUser(userID string) {
 		mode, identity, _, _, ok := splitUserTokenCacheKey(key)
 		return ok && mode == string(schemas.MCPAuthModeUser) && identity == userID
 	})
-}
-
-// Flush drops every cached entry.
-func (c *userTokenCache) Flush() {
-	c.cache.Flush()
 }
 
 // Len reports the number of cached entries.
