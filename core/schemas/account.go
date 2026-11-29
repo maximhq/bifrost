@@ -1638,4 +1638,17 @@ type Account interface {
 	// as a new value, then tell the runtime to rebuild it. An account with no such relay returns an
 	// error or nil, and the runtime serves none under that name.
 	GetConfigForRelay(name string) (*RelayConfig, error)
+
+	// GetConfiguredAgents returns the names of the agent registrations configured in the account,
+	// disabled ones included. An Agent Gateway builds its agents from them; an account that serves
+	// no agents returns none.
+	GetConfiguredAgents() ([]string, error)
+
+	// GetConfigForAgent returns the agent registration with this name, with its credentials. Its
+	// grants (VirtualKeyIDs) may be left out: the gateway does not read them. The gateway keeps the
+	// returned value without copying it, so it must never be edited in place: to change a
+	// registration, serve the changed registration as a new value. An implementation may return the
+	// value it stores, as long as it replaces that value rather than editing it. An account with no
+	// such agent returns an error or nil.
+	GetConfigForAgent(name string) (*AgentRegistration, error)
 }

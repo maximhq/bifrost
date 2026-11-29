@@ -464,29 +464,17 @@ type AgentRegistrationFileConfig struct {
 	VirtualKeyIDs                          []string              `json:"virtual_key_ids,omitempty"`
 }
 
-// agentFileNamePattern matches the agent manager's name rule: a lowercase
-// URL-safe slug, because the name appears in gateway URLs and grant rows.
-var agentFileNamePattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
-
-// validate applies the minimal subset of the agent manager's create-time
-// validation that a file declaration must pass before touching the store.
-// The manager re-validates everything else when the gateway is initialized.
+// validate checks a file declaration with the one registration validator an API write and the
+// agent runtime's build run too (agent.ValidateRegistration), before it touches the store.
 func (a *AgentRegistrationFileConfig) validate() error {
-	name := strings.TrimSpace(a.Name)
-	if name == "" || len(name) > 255 || !agentFileNamePattern.MatchString(name) {
-		return errors.New("name must be 1-255 lowercase ASCII letters, numbers, or single hyphens, and must start and end with a letter or number")
-	}
-	parsed, err := url.ParseRequestURI(a.AgentCardURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
-		return errors.New("agent_card_url must be an absolute HTTP(S) URL without user info")
-	}
-	_, err = agent.ValidateCredentialOrigins(a.CredentialOrigins)
-	return err
+	return agent.ValidateRegistration(a.toRegistration())
 }
 
 // toRegistration converts a file declaration into the domain model the
 // configstore CRUD accepts. Slices are sorted to match the API create path so
-// hashing and grant writes stay deterministic.
+// hashing and grant writes stay deterministic; credential origins are put in
+// canonical form when they are valid and kept as declared otherwise, for
+// validate to refuse.
 func (a *AgentRegistrationFileConfig) toRegistration() *schemas.AgentRegistration {
 	enabled := true
 	if a.Enabled != nil {
@@ -494,7 +482,10 @@ func (a *AgentRegistrationFileConfig) toRegistration() *schemas.AgentRegistratio
 	}
 	ids := slices.Clone(a.VirtualKeyIDs)
 	sort.Strings(ids)
-	origins, _ := agent.ValidateCredentialOrigins(a.CredentialOrigins)
+	origins := a.CredentialOrigins
+	if canonical, err := agent.ValidateCredentialOrigins(a.CredentialOrigins); err == nil {
+		origins = canonical
+	}
 	now := time.Now().UTC()
 	return &schemas.AgentRegistration{
 		Name:                                   strings.TrimSpace(a.Name),
@@ -4114,8 +4105,8 @@ func syncWebhookEndpointsFromFile(ctx context.Context, config *Config, fileEndpo
 // against stored rows by name (the registration's primary key) using the
 // config hash for change detection, and pruned only when config.json is the
 // source of truth and the section is physically present. Only the store is
-// written here: the agent manager does not exist yet at LoadConfig time and is
-// built later (InitializeAgentGateway) from the reconciled rows. Writes go
+// written here: the agent runtime does not exist yet at LoadConfig time and is
+// built later (bifrost.Init, BifrostConfig.AgentConfig) from the reconciled rows. Writes go
 // through the configstore CRUD so GORM hooks encrypt secrets and grant rows
 // are kept transactional with their registration.
 func loadAgentsConfig(ctx context.Context, config *Config, configData *ConfigData) {

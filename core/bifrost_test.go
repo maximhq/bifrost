@@ -1156,6 +1156,16 @@ func (ma *MockAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (ma *MockAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (ma *MockAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 func (ma *MockAccount) GetKeysForProvider(ctx context.Context, provider schemas.ModelProvider) ([]schemas.Key, error) {
 	counter, _ := ma.keyLookups.LoadOrStore(provider, &atomic.Int64{})
 	counter.(*atomic.Int64).Add(1)

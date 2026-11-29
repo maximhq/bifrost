@@ -67,6 +67,16 @@ func (baseAccount *BaseAccount) GetConfigForRelay(string) (*schemas.RelayConfig,
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (baseAccount *BaseAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (baseAccount *BaseAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // TestJsonParserPluginEndToEnd tests the integration of the JSON parser plugin with Bifrost.
 // It performs the following steps:
 // 1. Initializes the JSON parser plugin with AllRequests usage

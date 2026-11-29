@@ -283,8 +283,8 @@ func TestPushRelayStopsAfterFullBatchMakesNoClaimProgress(t *testing.T) {
 	require.Equal(t, int64(pushDeliveryBatchSize), store.claimCalls.Load())
 }
 
-// memoryPushStore adds in-memory push persistence to the registration store so
-// push tests exercise the manager's real store contract.
+// memoryPushStore adds in-memory push persistence to the test account so push
+// tests exercise the manager's real push store contract.
 type memoryPushClaim struct {
 	runnerID   string
 	leaseUntil time.Time
@@ -608,18 +608,18 @@ func (c *pushUpstreamClient) lastCreated(t *testing.T) *a2a.PushConfig {
 func pushGateway(t *testing.T) (*Manager, *proxyRequestHandler, *memoryPushStore, *pushUpstreamClient) {
 	t.Helper()
 	store := newMemoryPushStore()
-	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil)
+	m, err := NewManager(store, nil, "http://gateway", nil, ManagerConfig{PushStore: store})
 	require.NoError(t, err)
 	// End-to-end relay tests use local callback servers. Individual security
 	// tests retain the production client created by NewManager.
 	m.pushDeliveryClient = http.DefaultClient
 	t.Cleanup(m.Close)
 	require.True(t, m.pushEnabled())
-	runtime := m.buildRuntime(schemas.AgentRegistration{Name: "fixture", Enabled: true})
+	runtime := m.buildRuntime(&schemas.AgentRegistration{Name: "fixture", Enabled: true})
 	client := &pushUpstreamClient{}
 	require.NoError(t, runtime.replaceGeneration(newClientGeneration(&a2a.AgentCard{}, client, string(a2a.TransportProtocolJSONRPC))))
 	m.runtimes.store("fixture", runtime)
-	return m, &proxyRequestHandler{runtime: runtime, manager: m, config: runtime.config}, store, client
+	return m, &proxyRequestHandler{runtime: runtime, manager: m, reg: runtime.reg}, store, client
 }
 
 func pushEventPayload(t *testing.T, taskID string) []byte {
@@ -917,10 +917,10 @@ func (s *settlementFailingPushStore) DeletePendingAgentPushConfig(context.Contex
 
 func TestEmbeddedPushSettlementErrorsDoNotRequireLogger(t *testing.T) {
 	store := &settlementFailingPushStore{memoryPushStore: newMemoryPushStore()}
-	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil)
+	m, err := NewManager(store, nil, "http://gateway", nil, ManagerConfig{PushStore: store})
 	require.NoError(t, err)
 	t.Cleanup(m.Close)
-	handler := &proxyRequestHandler{manager: m, config: runtimeConfig{name: "fixture"}}
+	handler := &proxyRequestHandler{manager: m, reg: &schemas.AgentRegistration{Name: "fixture"}}
 
 	finish, err := handler.rewriteEmbeddedPushConfig(context.Background(), &a2a.SendMessageRequest{
 		Config: &a2a.SendMessageConfig{PushConfig: &a2a.PushConfig{URL: "http://client.example/failed-delete"}},
@@ -1012,7 +1012,7 @@ func TestConcurrentSendMessagesKeepEmbeddedPushConfigsIndependent(t *testing.T) 
 
 func TestSendMessageRetryKeepsEmbeddedPushConfigUntilFinalOutcome(t *testing.T) {
 	store := newMemoryPushStore()
-	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil)
+	m, err := NewManager(store, nil, "http://gateway", nil, ManagerConfig{PushStore: store})
 	require.NoError(t, err)
 	t.Cleanup(m.Close)
 
@@ -1027,13 +1027,13 @@ func TestSendMessageRetryKeepsEmbeddedPushConfigUntilFinalOutcome(t *testing.T) 
 		attempts = append(attempts, &copied)
 		return &a2a.Task{ID: "task-retry", Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}, nil
 	}}
-	runtime := m.buildRuntime(schemas.AgentRegistration{Name: "fixture", Enabled: true})
+	runtime := m.buildRuntime(&schemas.AgentRegistration{Name: "fixture", Enabled: true})
 	require.NoError(t, runtime.replaceGeneration(newCandidateGeneration(&a2a.AgentCard{}, []upstreamCandidate{
 		{client: first, transport: string(a2a.TransportProtocolJSONRPC)},
 		{client: second, transport: string(a2a.TransportProtocolJSONRPC)},
 	})))
 	m.runtimes.store("fixture", runtime)
-	handler := &proxyRequestHandler{runtime: runtime, manager: m, config: runtime.config}
+	handler := &proxyRequestHandler{runtime: runtime, manager: m, reg: runtime.reg}
 
 	result, err := handler.SendMessage(context.Background(), &a2a.SendMessageRequest{
 		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
@@ -1073,14 +1073,14 @@ func TestDeleteTaskPushConfigRemovesBothHops(t *testing.T) {
 
 func TestPushDeliveryIDsAreScopedToAgent(t *testing.T) {
 	store := newMemoryPushStore()
-	m, err := NewManager(context.Background(), store, nil, "http://gateway", nil)
+	m, err := NewManager(store, nil, "http://gateway", nil, ManagerConfig{PushStore: store})
 	require.NoError(t, err)
 	t.Cleanup(m.Close)
 
 	payload := pushEventPayload(t, "task-1")
 	for _, agentName := range []string{"agent-a", "agent-b"} {
 		token := "token-" + agentName
-		m.runtimes.store(agentName, m.buildRuntime(schemas.AgentRegistration{Name: agentName, Enabled: true}))
+		m.runtimes.store(agentName, m.buildRuntime(&schemas.AgentRegistration{Name: agentName, Enabled: true}))
 		require.NoError(t, store.SaveAgentPushConfig(context.Background(), &schemas.AgentPushConfig{
 			AgentName:        agentName,
 			TaskID:           "task-1",
@@ -1143,7 +1143,8 @@ func TestPushDeliveryBlocksPrivateDestination(t *testing.T) {
 	}))
 	defer downstream.Close()
 
-	m, err := NewManager(context.Background(), newMemoryPushStore(), nil, "http://gateway", nil)
+	store := newMemoryPushStore()
+	m, err := NewManager(store, nil, "http://gateway", nil, ManagerConfig{PushStore: store})
 	require.NoError(t, err)
 	t.Cleanup(m.Close)
 
