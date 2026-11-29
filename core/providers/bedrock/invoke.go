@@ -171,16 +171,15 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 		} `json:"source,omitempty"`
 		Title     *string                 `json:"title,omitempty"`
 		Citations *BedrockCitationsConfig `json:"citations,omitempty"`
-
-		ID        *string         `json:"id,omitempty"`
-		Name      *string         `json:"name,omitempty"`
-		Input     json.RawMessage `json:"input,omitempty"`
-		ToolUseID *string         `json:"tool_use_id,omitempty"`
-		Content   json.RawMessage `json:"content,omitempty"`
-		IsError   *bool           `json:"is_error,omitempty"`
-		Thinking  *string         `json:"thinking,omitempty"`
-		Signature *string         `json:"signature,omitempty"`
-		ToolName  *string         `json:"tool_name,omitempty"`
+		ID        *string                 `json:"id,omitempty"`
+		Name      *string                 `json:"name,omitempty"`
+		Input     json.RawMessage         `json:"input,omitempty"`
+		ToolUseID *string                 `json:"tool_use_id,omitempty"`
+		Content   json.RawMessage         `json:"content,omitempty"`
+		IsError   *bool                   `json:"is_error,omitempty"`
+		Thinking  *string                 `json:"thinking,omitempty"`
+		Signature *string                 `json:"signature,omitempty"`
+		ToolName  *string                 `json:"tool_name,omitempty"`
 		*Alias
 	}{
 		Alias: (*Alias)(b),
