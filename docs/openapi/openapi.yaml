@@ -1781,6 +1781,18 @@ components:
         application/json:
           schema:
             $ref: "./schemas/inference/common.yaml#/BifrostError"
+    SavedNotApplied:
+      description: |
+        Internal server error. When `error.code` is `saved_not_applied`, the change was saved
+        but the gateway could not apply it yet, and `error.message` names the change, for
+        example `Team updated in database but failed to reload in-memory state`. The saved
+        change is kept, not rolled back. Until it is applied, the gateway can keep serving the
+        previous state of what the change touched; saving the affected record again, or
+        restarting Bifrost, applies it.
+      content:
+        application/json:
+          schema:
+            $ref: "./schemas/inference/common.yaml#/BifrostError"
     ConfigStoreUnavailable:
       description: Config store not available
       content:

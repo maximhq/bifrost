@@ -298,7 +298,7 @@ client:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -317,7 +317,8 @@ client-by-id:
     summary: Edit MCP client
     description: |
       Updates an existing MCP client's configuration. All fields are optional
-      (PATCH semantics); connection_type, auth_type, connection_string,
+      (PATCH semantics): a field the request omits keeps its saved value.
+      connection_type, auth_type, connection_string,
       stdio_config, and oauth_config_id are immutable after creation.
       Unlike client creation, tool_pricing can be included to set per-tool execution costs since tools are already fetched.
       For OAuth-based clients, providing oauth_config rotates the stored OAuth
@@ -360,6 +361,8 @@ client-by-id:
           existing aws_sigv4 client, changes the TLS settings or the spec,
           spec_url or base_url of an OpenAPI client, whether or not aws_sigv4 is
           sent. That needs an admin session.
+      '404':
+        $ref: '../../openapi.yaml#/components/responses/NotFound'
       '409':
         description: >
           Nothing is applied. Either another MCP client already has the requested name, or the
@@ -369,7 +372,7 @@ client-by-id:
             schema:
               $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -408,8 +411,10 @@ client-by-id:
               $ref: '../../schemas/management/common.yaml#/SuccessResponse'
       '400':
         $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '404':
+        $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -617,7 +622,7 @@ client-complete-oauth:
           never actually resolved via a callback).
         $ref: '../../openapi.yaml#/components/responses/Conflict'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -681,7 +686,7 @@ client-initiate-verification:
       '404':
         $ref: '../../openapi.yaml#/components/responses/NotFound'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -752,12 +757,6 @@ client-reauthorize:
       '404':
         description: MCP client not found
         $ref: '../../openapi.yaml#/components/responses/NotFound'
-      '503':
-        description: OAuth provider not configured
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
         $ref: '../../openapi.yaml#/components/responses/InternalError'
 
@@ -830,12 +829,6 @@ client-reregister:
       '404':
         description: MCP client not found
         $ref: '../../openapi.yaml#/components/responses/NotFound'
-      '503':
-        description: OAuth provider not configured
-        content:
-          application/json:
-            schema:
-              $ref: '../../schemas/inference/common.yaml#/BifrostError'
       '500':
         description: |
           Internal failure. The message tells two cases apart, and they call
@@ -959,7 +952,7 @@ client-verify-headers:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 
@@ -1053,7 +1046,7 @@ client-verify-exchange:
             schema:
               $ref: '../../schemas/management/common.yaml#/ErrorResponse'
       '500':
-        $ref: '../../openapi.yaml#/components/responses/InternalError'
+        $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
 

@@ -941,6 +941,11 @@ Systematically address unresolved PR review comments. Uses GraphQL to get unreso
 5. Update `transports/config.schema.json` if configurable
 6. Add/extend unit tests and a provider-harness regression case (see Testing section)
 
+### Document a write route in the OpenAPI spec
+1. Edit the YAML sources under `docs/openapi/`, never the bundles
+2. Document every answer the handler can send: the 500 of a write saved but not applied (`$ref: "#/components/responses/SavedNotApplied"`), except a write that returns a value shown once (a rotated key, a webhook secret), which answers 2xx with the value and `loaded: false` instead (a bulk rotation answers `loaded` as a map from each rotated key's ID to whether memory followed it); the `loaded` field on an answer that carries one; and the 404 the route answers when the row it names is missing
+3. Rebuild `openapi.json` and `openapi-oss.json` with `cd docs/openapi && python3 bundle.py`, then run `python3 spec_invariants_test.py` there
+
 ### Add a new plugin
 1. Create `plugins/<name>/` with its own `go.mod`
 2. Implement `LLMPlugin`, `MCPPlugin`, or `HTTPTransportPlugin` interface
