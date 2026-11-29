@@ -294,12 +294,12 @@ Unlike the earlier per-flush implementation, archival is **no longer best-effort
 | `bucket` | string | Yes | Bucket name. Supports `env.` references. |
 | `prefix` | string | No | Configurable base key path; `audit-logs/` is appended under it. Default: `bifrost`. |
 | `compress` | boolean | No | Gzip stored objects (objects use a `.jsonl.gz` extension). Default: `false`. |
-| `region` | string | No | AWS region (S3). Supports `env.` references. |
-| `endpoint` | string | No | Custom S3-compatible endpoint for MinIO/R2. R2 requires HTTPS. Supports `env.` references. |
-| `access_key_id` | string | No | AWS access key ID. Omit to use the default credential chain (instance role, env vars). Requires `secret_access_key`. |
-| `secret_access_key` | string | No | AWS secret access key. Supports `env.` references. |
+| `region` | string | No | AWS region (S3). Defaults to `auto` for `r2`. Supports `env.` references. |
+| `endpoint` | string | No | Custom S3-compatible endpoint for MinIO/R2. Required for `r2`, which needs the account-level HTTPS URL without the bucket name in the path. Supports `env.` references. |
+| `access_key_id` | string | No | AWS access key ID. For `s3`, omit to use the default credential chain (instance role, env vars). Required for `r2`. Requires `secret_access_key`. |
+| `secret_access_key` | string | No | AWS secret access key. Required for `r2`. Supports `env.` references. |
 | `session_token` | string | No | STS temporary session token. |
-| `role_arn` | string | No | IAM role ARN for STS AssumeRole. |
+| `role_arn` | string | No | IAM role ARN for STS AssumeRole. Not supported for `r2`. |
 | `force_path_style` | boolean | No | Path-style URLs (required for MinIO). Default: `false`. |
 | `credentials_json` | string | No | GCS service account JSON or file path. Omit to use Application Default Credentials. |
 | `project_id` | string | No | GCP project ID override (GCS). |
