@@ -241,3 +241,20 @@ func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *modelcatalo
 
 // datasheetForTest returns a datasheet over a new live store closed when the test ends.
 var datasheetForTest = datasheettest.New
+
+func BenchmarkInteractionJobOf(b *testing.B) {
+	run := &schemas.BifrostPassthroughJob{ID: "v1_run"}
+	for name, result := range map[string]*schemas.BifrostResponse{
+		"no_run":    {ResponsesResponse: &schemas.BifrostResponsesResponse{Model: testInteractionAgent}},
+		"unary_run": {ResponsesResponse: &schemas.BifrostResponsesResponse{Model: testInteractionAgent, ProviderJob: run}},
+		"stream_run": {ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+			Response: &schemas.BifrostResponsesResponse{Model: testInteractionAgent, ProviderJob: run}}},
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				interactionJobOf(result)
+			}
+		})
+	}
+}
