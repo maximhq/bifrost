@@ -144,6 +144,10 @@ reviews:
           the records, as GovernanceSnapshot does, or the one value the reader needs, as VirtualKeyID does), a
           hand-copied row converter beside the loader's (use configstore.MCPClientConfigFromTable and its peers), and
           a new record type whose godoc does not say what its loader fills.
+        - A row this version cannot read fails the read: flag a collection loader that leaves out or skips a row
+          whose secret does not decrypt or whose value does not decode. It fails every read that reaches the row
+          with configstore.ErrConfigUnreadable naming it, so the boot load fails and a refresh keeps the record.
+          Settings singletons follow their own rule.
         - Discovered MCP data travels as schemas.MCPDiscovery: flag a field added to schemas.MCPClientConfig or to a
           live-store record for what discovering a client found (tools, instructions, resources, resource templates,
           prompts), and code that copies a discovery onto a config to carry it. A create passes it to
@@ -455,7 +459,7 @@ reviews:
         For logstore/configstore changes, check migration behavior, duration serialization, and map-copy race prevention.
         When migrations are added or changed, verify they avoid deadlocks on large tables and create indexes concurrently.
         If a migration cannot be rolled back, explicitly flag it as non-rollbackable.
-        Live-store links: a record type that names another kind's record links to it where the kind registers (`ChildOf`/`ChildIDsOf` for owned children a parent's refresh re-reads, `References`/`ReferencesByIndex` for records a parent's removal must follow). Flag a new record field naming another kind's record with no link, a new held table or reference column missing from `heldTables` or `unkeyedReferences` in TestEveryReferenceIsALink (framework/livestore/registry/linkcontract_test.go), an `unlinkedReferences` entry whose reason the code does not bear out, and engine code in framework/livestore (outside registry.go and the registry package) that names a specific kind.
+        Live-store links: a record type that names another kind's record links to it where the kind registers (`ChildOf`/`ChildIDsOf` for owned children a parent's refresh re-reads, `References`/`ReferencesByIndex` for records a parent's removal must follow). Flag a new record field naming another kind's record with no link, a new held table or reference column missing from `heldTables` or `unkeyedReferences` in TestEveryReferenceIsALink (framework/livestore/registry/linkcontract_test.go), an `unlinkedReferences` entry whose reason the code does not bear out, a write that reads which records name a part of a record it drops (the keys granted a relay route) to reload them, where the part should be a child kind the records link to (`KindRelayRoute`), and engine code in framework/livestore (outside registry.go and the registry package) that names a specific kind.
     - path: "transports/**"
       instructions: |
         Treat transports/config.schema.json as the source of truth for config fields.

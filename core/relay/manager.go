@@ -31,7 +31,6 @@ type Store interface {
 	CreateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error
 	UpdateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error
 	DeleteRelay(ctx context.Context, name string) error
-	GetRelayGrantedVirtualKeyIDs(ctx context.Context, name string) ([]string, error)
 }
 
 var (
@@ -316,37 +315,22 @@ func sortRoutesAsStored(prev, routes []schemas.RelayRouteConfig) {
 	sort.SliceStable(routes, func(i, j int) bool { return rank(routes[i]) < rank(routes[j]) })
 }
 
-// Delete removes the stored row and takes the relay out of service. It returns the ids of the
-// virtual keys whose grants the delete cascaded away, so the caller can refresh their in-memory
-// copies; the store's not-found error passes through when there is no such relay.
-func (m *Manager) Delete(ctx context.Context, name string) ([]string, error) {
+// Delete removes the stored row and takes the relay out of service; the store's not-found error
+// passes through when there is no such relay.
+func (m *Manager) Delete(ctx context.Context, name string) error {
 	if m.store == nil {
-		return nil, ErrStoreDisabled
+		return ErrStoreDisabled
 	}
 	m.mutations.Lock()
 	defer m.mutations.Unlock()
 	if _, err := m.store.GetRelay(ctx, name); err != nil {
-		return nil, err
-	}
-	// Read the grants before deleting, since the cascade removes them.
-	granted, err := m.store.GetRelayGrantedVirtualKeyIDs(ctx, name)
-	if err != nil {
-		return nil, fmt.Errorf("read relay grants: %w", err)
+		return err
 	}
 	if err := m.store.DeleteRelay(ctx, name); err != nil {
-		return nil, err
+		return err
 	}
 	m.RemoveRuntime(name)
-	return granted, nil
-}
-
-// GrantedVirtualKeyIDs returns the ids of the virtual keys granted the relay named, so a caller can
-// refresh them after an edit that takes routes away.
-func (m *Manager) GrantedVirtualKeyIDs(ctx context.Context, name string) ([]string, error) {
-	if m.store == nil {
-		return nil, ErrStoreDisabled
-	}
-	return m.store.GetRelayGrantedVirtualKeyIDs(ctx, name)
+	return nil
 }
 
 // Reload recompiles every relay from the store, under the same lock as the other mutations so a

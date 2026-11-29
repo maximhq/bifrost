@@ -19,6 +19,7 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/complexity/suggest"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"gorm.io/gorm"
 )
 
@@ -1288,23 +1289,26 @@ func supportRouterWithFailingReadBack(t *testing.T, readBackErr error, failReadB
 
 // TestModelRouterWritesAnswerARouterGoneOrUnreadableOnReadBackAsAReadDoes checks every router write
 // whose read-back finds the router gone or stored in a form this version cannot read: it answers
-// 404 or 409 after one read, as reading the router does, and records the write's change.
+// 404 or 409, as reading the router does, and records the write's change. A router gone is read
+// again lib.DBLookupMaxRetries times first, as a read-back waits for a row it does not find; one
+// this version cannot read is answered after one read, since reading it again cannot change it.
 func TestModelRouterWritesAnswerARouterGoneOrUnreadableOnReadBackAsAReadDoes(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		err    error
 		status int
+		reads  int
 	}{
-		{"gone", configstore.ErrNotFound, fasthttp.StatusNotFound},
-		{"unreadable", fmt.Errorf("%w: model router %q simple phrases", configstore.ErrConfigUnreadable, "support"), fasthttp.StatusConflict},
+		{"gone", configstore.ErrNotFound, fasthttp.StatusNotFound, lib.DBLookupMaxRetries + 1},
+		{"unreadable", fmt.Errorf("%w: model router %q simple phrases", configstore.ErrConfigUnreadable, "support"), fasthttp.StatusConflict, 1},
 	} {
 		for _, route := range modelRouterWriteRoutes {
 			t.Run(tc.name+"/"+route.event, func(t *testing.T) {
 				h, failing := supportRouterWithFailingReadBack(t, tc.err, 100)
 				ctx := runWithParams(route.handler(h), route.body, route.params)
 				requireStatus(t, ctx, tc.status)
-				if failing.readBacks != 1 {
-					t.Fatalf("read the router back %d times, want once", failing.readBacks)
+				if failing.readBacks != tc.reads {
+					t.Fatalf("read the router back %d times, want %d", failing.readBacks, tc.reads)
 				}
 				if changes := liveAuditChanges(ctx); len(changes) != 1 || changes[0].EventName != route.event {
 					t.Fatalf("want one %s change, got %+v", route.event, changes)
