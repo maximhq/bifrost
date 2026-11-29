@@ -3024,7 +3024,7 @@ func TestSTDIOGracefulInitializeRecoversWithChecker(t *testing.T) {
 	}
 	cfg, dir := stdioLifecycleConfig(t, "checker_recovery", "reject-once")
 	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(cfg), nil, &MockLogger{}, nil)
-	defer m.Cleanup()
+	defer func() { require.NoError(t, m.Cleanup()) }()
 	m.ConnectConfiguredClients(context.Background(), nil)
 	old := stdioMarker(dir, "first-failure")
 	require.NotEmpty(t, old)

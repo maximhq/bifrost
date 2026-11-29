@@ -93,7 +93,7 @@ func TestSTDIORetirementOverHTTP(t *testing.T) {
 				return libtest.FromStore(t, &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, MCPConfig: &schemas.MCPConfig{}})
 			}
 			store := openDB()
-			defer store.Close(context.Background())
+			defer func() { require.NoError(t, store.Close(context.Background())) }()
 			cfg := config(store)
 			var err error
 			cfg.OAuthProvider, err = oauth2.NewOAuth2Provider(store, cfg.LiveStore, log)
@@ -117,10 +117,17 @@ func TestSTDIORetirementOverHTTP(t *testing.T) {
 			gateway.MCPServerHandler.RegisterRoutes(routes)
 			socket, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
-			httpServer := &fasthttp.Server{Handler: routes.Handler}
+			httpServer := &fasthttp.Server{Handler: routes.Handler, DisableKeepalive: true, ReadTimeout: 10 * time.Second}
 			done := make(chan error, 1)
 			go func() { done <- httpServer.Serve(socket) }()
-			defer func() { _ = socket.Close(); _ = httpServer.Shutdown(); <-done }()
+			defer func() {
+				// Do not call fasthttp Shutdown concurrently with database/sql's last
+				// RequestCtx.Done reads: v1.74.0 writes the Server.done pointer in it.
+				// No keep-alives; join Serve and wait for its short-lived connections.
+				require.NoError(t, socket.Close())
+				<-done
+				require.Eventually(t, func() bool { return httpServer.GetOpenConnectionsCount() == 0 }, 2*time.Second, 10*time.Millisecond)
+			}()
 			base := "http://" + socket.Addr().String()
 			httpClient := &http.Client{Timeout: 10 * time.Second}
 			defer httpClient.CloseIdleConnections()
@@ -131,7 +138,7 @@ func TestSTDIORetirementOverHTTP(t *testing.T) {
 				req.Header.Set("Content-Type", "application/json")
 				res, err := httpClient.Do(req)
 				require.NoError(t, err)
-				defer res.Body.Close()
+				defer func() { _ = res.Body.Close() }()
 				data, err := io.ReadAll(res.Body)
 				require.NoError(t, err)
 				require.Equal(t, status, res.StatusCode, string(data))
@@ -142,7 +149,7 @@ func TestSTDIORetirementOverHTTP(t *testing.T) {
 				tr, err := transport.NewStreamableHTTP(base + "/mcp")
 				require.NoError(t, err)
 				peer := sdk.NewClient(tr)
-				defer peer.Close()
+				defer func() { _ = peer.Close() }()
 				require.NoError(t, peer.Start(ctx))
 				_, err = peer.Initialize(ctx, sdkmcp.InitializeRequest{})
 				require.NoError(t, err)
@@ -178,6 +185,7 @@ func TestSTDIORetirementOverHTTP(t *testing.T) {
 				require.NoError(t, store.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "fixture-token", AuthMode: string(mode), UserID: &user, MCPClientID: id, AccessToken: "fixture-value"}))
 				require.NoError(t, store.UpsertMCPPerUserHeaderCredential(ctx, &tables.TableMCPPerUserHeaderCredential{ID: "fixture-header", AuthMode: string(mode), UserID: &user, MCPClientID: id, HeadersJSON: `{"X-Fixture":"test"}`}))
 				caller := schemas.NewBifrostContext(context.WithoutCancel(ctx), schemas.NoDeadline)
+				//nolint:staticcheck // MCPAuthMode and per-user discovery still resolve identity from this key.
 				caller.SetValue(schemas.BifrostContextKeyUserID, user)
 				record, err := account.GetConfigForMCPClient(id)
 				require.NoError(t, err)
@@ -212,7 +220,7 @@ func TestSTDIORetirementOverHTTP(t *testing.T) {
 			// core. The disabled/absent client must not spawn on boot. The first
 			// runtime stays up so we can then test the retry of its reserved ID.
 			reopened := openDB()
-			defer reopened.Close(context.Background())
+			defer func() { require.NoError(t, reopened.Close(context.Background())) }()
 			fresh := config(reopened)
 			freshAccount := lib.NewBaseAccount(fresh)
 			restarted, err := bifrost.Init(ctx, schemas.BifrostConfig{Account: freshAccount, Logger: log, MCPConfig: fresh.MCPConfig})
