@@ -81,16 +81,31 @@ type LocalGovernanceStore struct {
 	logger schemas.Logger
 }
 
-// GovernanceData is the governance configuration served to admin reads and internal consumers.
+// GovernanceData is the governance configuration as the config store holds it, which the
+// from_memory admin reads serve: every key, team and customer row under its ID, every model config
+// row in creation order, and every budget and rate limit by ID with its live usage.
+// GovernanceDataFromRows builds it.
 type GovernanceData struct {
-	// VirtualKeys lists each key once, under its ID.
 	VirtualKeys  map[string]*configstoreTables.TableVirtualKey `json:"virtual_keys"`
 	Teams        map[string]*configstoreTables.TableTeam       `json:"teams"`
 	Customers    map[string]*configstoreTables.TableCustomer   `json:"customers"`
-	Users        map[string]*UserGovernance                    `json:"users"` // User-level governance (enterprise-only)
 	Budgets      map[string]*configstoreTables.TableBudget     `json:"budgets"`
 	RateLimits   map[string]*configstoreTables.TableRateLimit  `json:"rate_limits"`
 	ModelConfigs []*configstoreTables.TableModelConfig         `json:"model_configs"`
+}
+
+// GovernanceSnapshot is what a governance store holds in memory: the live-store records of every
+// virtual key, team, customer and model config, each list in ID order, and every budget and rate
+// limit by ID, each a copy of its settings with its live usage. The records are the collections'
+// own, shared and read-only, and include a key whose value could not be resolved. It carries no
+// row column the records leave out; GovernanceDataFromRows serves the rows.
+type GovernanceSnapshot struct {
+	VirtualKeys  []*registry.VirtualKey
+	Teams        []*registry.Team
+	Customers    []*registry.Customer
+	ModelConfigs []*registry.ModelConfig
+	Budgets      map[string]*configstoreTables.TableBudget
+	RateLimits   map[string]*configstoreTables.TableRateLimit
 }
 
 // BusinessUnitGovernance names the budgets and rate limit a business unit holds itself, as the
@@ -131,7 +146,9 @@ type GovernanceStore interface {
 	// ModelConfigIndexKey is the model spelling a config for (model, provider) is indexed under:
 	// the catalog base name for a provider-less config, the canonical spelling otherwise.
 	ModelConfigIndexKey(model string, provider *string) string
-	GetGovernanceData(ctx context.Context) *GovernanceData
+	// GetGovernanceData returns the records this store holds and every budget and rate limit with
+	// its live usage (see GovernanceSnapshot).
+	GetGovernanceData(ctx context.Context) *GovernanceSnapshot
 	GetVirtualKey(ctx context.Context, vkValue string) (*registry.VirtualKey, bool)
 	GetVirtualKeyByID(ctx context.Context, vkID string) (*registry.VirtualKey, bool)
 	// ResolvePermits reports the permits a request carries: the ones its caller holds, the permit
@@ -985,10 +1002,9 @@ func raiseLastReset(s *LimitState, slot int, target *time.Time) {
 	}
 }
 
-// GetGovernanceUsageData returns a snapshot containing only budgets and rate limits, each a copy
-// assembled from its settings and live usage. Use this when callers do not require the complete
-// governance state.
-func (gs *LocalGovernanceStore) GetGovernanceUsageData(_ context.Context) *GovernanceData {
+// GetGovernanceUsageData returns every budget and rate limit this store holds, by ID, each a copy of
+// its settings with its live usage. Use this when callers need usage and nothing else.
+func (gs *LocalGovernanceStore) GetGovernanceUsageData(_ context.Context) (map[string]*configstoreTables.TableBudget, map[string]*configstoreTables.TableRateLimit) {
 	budgets := make(map[string]*configstoreTables.TableBudget)
 	gs.budgetUsage.Range(func(id string, st *LimitState) bool {
 		if settings, ok := gs.budgetSettings(id); ok {
@@ -1007,92 +1023,43 @@ func (gs *LocalGovernanceStore) GetGovernanceUsageData(_ context.Context) *Gover
 		return true
 	})
 
-	return &GovernanceData{
-		Budgets:    budgets,
-		RateLimits: rateLimits,
-	}
+	return budgets, rateLimits
 }
 
-// GetGovernanceData returns a snapshot of what this store holds, as table structs: each key,
-// team, customer and model config with its live budgets and rate limit, keys nested under their
-// team and customer, and teams under their customer. Only the fields the records carry are set;
-// the full rows are the config store's. Every key is listed under its ID. Lists are in ID order.
-func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *GovernanceData {
-	virtualKeys := make(map[string]*configstoreTables.TableVirtualKey)
+// GetGovernanceData returns a snapshot of what this store holds: the records of every key, team,
+// customer and model config, in ID order, and every budget and rate limit with its live usage.
+// The records are the collections' own, so a reader needing a row column reads the row.
+func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *GovernanceSnapshot {
+	snapshot := &GovernanceSnapshot{}
 	gs.live.Collections.VirtualKeys.Range(func(k *registry.VirtualKey) bool {
-		virtualKeys[k.ID] = gs.virtualKeyView(ctx, k)
+		snapshot.VirtualKeys = append(snapshot.VirtualKeys, k)
 		return true
 	})
-	teams := make(map[string]*configstoreTables.TableTeam)
 	gs.live.Collections.Teams.Range(func(t *registry.Team) bool {
-		teams[t.ID] = &configstoreTables.TableTeam{
-			ID: t.ID, Name: t.Name, CustomerID: optionalID(t.CustomerID), RateLimitID: optionalID(t.RateLimitID),
-			CalendarAligned: t.CalendarAligned, Budgets: gs.liveBudgets(ctx, t.BudgetIDs), RateLimit: gs.LoadRateLimit(ctx, t.RateLimitID),
-		}
+		snapshot.Teams = append(snapshot.Teams, t)
 		return true
 	})
-	customers := make(map[string]*configstoreTables.TableCustomer)
 	gs.live.Collections.Customers.Range(func(c *registry.Customer) bool {
-		customers[c.ID] = &configstoreTables.TableCustomer{
-			ID: c.ID, Name: c.Name, RateLimitID: optionalID(c.RateLimitID), CalendarAligned: c.CalendarAligned,
-			Budgets: gs.liveBudgets(ctx, c.BudgetIDs), RateLimit: gs.LoadRateLimit(ctx, c.RateLimitID),
-			Teams: make([]configstoreTables.TableTeam, 0), VirtualKeys: make([]configstoreTables.TableVirtualKey, 0),
-		}
+		snapshot.Customers = append(snapshot.Customers, c)
 		return true
 	})
-	for _, vk := range virtualKeys {
-		if vk.TeamID != nil {
-			if team, exists := teams[*vk.TeamID]; exists {
-				vk.Team = team
-				team.VirtualKeyCount++
-			}
-		}
-		if vk.CustomerID != nil {
-			if customer, exists := customers[*vk.CustomerID]; exists {
-				vk.Customer = customer
-				nested := *vk
-				nested.Customer = nil
-				customer.VirtualKeys = append(customer.VirtualKeys, nested)
-			}
-		}
-	}
-	for _, team := range teams {
-		if team.CustomerID != nil {
-			if customer, exists := customers[*team.CustomerID]; exists {
-				team.Customer = customer
-				nested := *team
-				nested.Customer = nil
-				customer.Teams = append(customer.Teams, nested)
-			}
-		}
-	}
-	for _, customer := range customers {
-		sort.Slice(customer.Teams, func(i, j int) bool { return customer.Teams[i].ID < customer.Teams[j].ID })
-		sort.Slice(customer.VirtualKeys, func(i, j int) bool { return customer.VirtualKeys[i].ID < customer.VirtualKeys[j].ID })
-	}
-	usage := gs.GetGovernanceUsageData(ctx)
-	var modelConfigs []*configstoreTables.TableModelConfig
 	gs.live.Collections.ModelConfigs.Range(func(m *registry.ModelConfig) bool {
-		modelConfigs = append(modelConfigs, gs.modelConfigView(ctx, m))
+		snapshot.ModelConfigs = append(snapshot.ModelConfigs, m)
 		return true
 	})
-	sort.Slice(modelConfigs, func(i, j int) bool { return modelConfigs[i].ID < modelConfigs[j].ID })
-	return &GovernanceData{
-		VirtualKeys:  virtualKeys,
-		Teams:        teams,
-		Customers:    customers,
-		Budgets:      usage.Budgets,
-		RateLimits:   usage.RateLimits,
-		ModelConfigs: modelConfigs,
-	}
+	sort.Slice(snapshot.VirtualKeys, func(i, j int) bool { return snapshot.VirtualKeys[i].ID < snapshot.VirtualKeys[j].ID })
+	sort.Slice(snapshot.Teams, func(i, j int) bool { return snapshot.Teams[i].ID < snapshot.Teams[j].ID })
+	sort.Slice(snapshot.Customers, func(i, j int) bool { return snapshot.Customers[i].ID < snapshot.Customers[j].ID })
+	sort.Slice(snapshot.ModelConfigs, func(i, j int) bool { return snapshot.ModelConfigs[i].ID < snapshot.ModelConfigs[j].ID })
+	snapshot.Budgets, snapshot.RateLimits = gs.GetGovernanceUsageData(ctx)
+	return snapshot
 }
 
-// GovernanceDataFromRows assembles the snapshot GetGovernanceData used to build from in-memory
-// copies of the configuration rows, from the rows themselves: every key, team, customer and model
-// config as the config store loads them, with their budgets and rate limits replaced by the live
-// ones in liveBudgets and liveRateLimits. Admin reads that serve the store's view of the
-// configuration use it, so their responses carry every column of the rows and list each key once,
-// under its ID, as the database listing does, a key whose value no longer resolves included.
+// GovernanceDataFromRows assembles GovernanceData from the configuration rows: every key, team,
+// customer and model config as the config store loads them, with their budgets and rate limits
+// replaced by the live ones in liveBudgets and liveRateLimits. The from_memory admin reads serve it,
+// so their responses carry every column of the rows and list each key once, under its ID, as the
+// database listing does, a key whose value no longer resolves included.
 func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigStore, liveBudgets map[string]*configstoreTables.TableBudget, liveRateLimits map[string]*configstoreTables.TableRateLimit) (*GovernanceData, error) {
 	src, err := loadSnapshotSources(ctx, configStore, liveBudgets, liveRateLimits)
 	if err != nil {
@@ -1415,124 +1382,6 @@ func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStor
 		src.rateLimits[id] = rl
 	}
 	return src, nil
-}
-
-// grantKeys is the keys a provider grant names, as a key's view shows them: each key's row ID,
-// name, key_id, models and provider, read from the provider key records. A grant names its keys
-// by key_id only, so the view shows a key as the provider holds it now; a key the provider no
-// longer holds, or one now held by another provider, is left out. A grant of every key lists none.
-func (gs *LocalGovernanceStore) grantKeys(p *registry.ProviderGrant) []configstoreTables.TableKey {
-	keys := make([]configstoreTables.TableKey, 0, len(p.KeyIDs))
-	if p.KeyIDs.IsUnrestricted() || len(p.KeyIDs) == 0 {
-		return keys
-	}
-	for _, id := range p.KeyIDs {
-		rec, ok := gs.live.Collections.ProviderKeys.Get(id)
-		if !ok || string(rec.Provider) != p.Provider {
-			continue
-		}
-		k := configstoreTables.TableKey{ID: rec.RowID, Name: rec.Key.Name, KeyID: rec.Key.ID, Provider: string(rec.Provider), Models: rec.Key.Models,
-			Value: *schemas.NewSecretVar("")}
-		// A config's read of its keys scanned these columns and an empty value, and ran the row's
-		// read hook, which fills the defaults of the columns it left out; build and run it the same
-		// way so the key shows as that read showed it.
-		if err := k.AfterFind(nil); err != nil {
-			continue
-		}
-		keys = append(keys, k)
-	}
-	return keys
-}
-
-// virtualKeyView is a key's record as a table struct, with its live budgets and rate limit and
-// its provider configs' live ones. Its grants come from its grant set, which keeps no row identity
-// of their own: MCP configs carry no row ID, and agent and relay grants no creation time.
-func (gs *LocalGovernanceStore) virtualKeyView(ctx context.Context, k *registry.VirtualKey) *configstoreTables.TableVirtualKey {
-	active := k.Active
-	set := k.Grants
-	if set == nil {
-		set = &registry.GrantSet{}
-	}
-	vk := &configstoreTables.TableVirtualKey{
-		ID: k.ID, Name: k.Name, Value: *schemas.NewSecretVar(k.Value), IsActive: &active,
-		CalendarAligned: k.CalendarAligned, AllowAllProviders: set.AllowAllProviders,
-		DisableContentLogging: k.DisableContentLogging, Metadata: k.Metadata,
-		TeamID: optionalID(k.TeamID), CustomerID: optionalID(k.CustomerID), BusinessUnitID: optionalID(k.BusinessUnitID),
-		CreatedByUserID: optionalID(k.CreatedByUserID), RateLimitID: optionalID(k.RateLimitID),
-		Budgets: gs.liveBudgets(ctx, k.BudgetIDs), RateLimit: gs.LoadRateLimit(ctx, k.RateLimitID),
-	}
-	if k.ExpiresAt != 0 {
-		expires := time.Unix(0, k.ExpiresAt).UTC()
-		vk.ExpiresAt = &expires
-	}
-	vk.ProviderConfigs = make([]configstoreTables.TableVirtualKeyProviderConfig, len(set.Providers))
-	for i := range set.Providers {
-		p := &set.Providers[i]
-		pc := configstoreTables.TableVirtualKeyProviderConfig{
-			VirtualKeyID: k.ID, Provider: p.Provider, Weight: p.Weight, AllowedModels: p.AllowedModels,
-			BlacklistedModels: p.BlacklistedModels, AllowAllKeys: p.KeyIDs.IsUnrestricted(), Keys: gs.grantKeys(p),
-		}
-		if i < len(k.ProviderLimits) {
-			limit := &k.ProviderLimits[i]
-			pc.ID, pc.RateLimitID = limit.ConfigID, optionalID(limit.RateLimitID)
-			pc.Budgets = gs.liveBudgets(ctx, limit.BudgetIDs)
-			if limit.RateLimitID != "" {
-				pc.RateLimit = gs.LoadRateLimit(ctx, limit.RateLimitID)
-			}
-		}
-		vk.ProviderConfigs[i] = pc
-	}
-	if set.MCP != nil {
-		vk.MCPConfigs = make([]configstoreTables.TableVirtualKeyMCPConfig, len(set.MCP))
-	}
-	for i := range set.MCP {
-		m := &set.MCP[i]
-		vk.MCPConfigs[i] = configstoreTables.TableVirtualKeyMCPConfig{
-			VirtualKeyID: k.ID, MCPClientID: m.ClientRowID, ToolsToExecute: m.Tools,
-			MCPClient: configstoreTables.TableMCPClient{ID: m.ClientRowID, ClientID: m.ClientID, Name: m.ClientName},
-		}
-	}
-	if set.Agents != nil {
-		vk.AgentGrants = make([]configstoreTables.TableVirtualKeyAgentGrant, len(set.Agents))
-	}
-	for i, name := range set.Agents {
-		vk.AgentGrants[i] = configstoreTables.TableVirtualKeyAgentGrant{VirtualKeyID: k.ID, AgentName: name}
-	}
-	if set.Relays != nil {
-		vk.RelayGrants = make([]configstoreTables.TableVirtualKeyRelayGrant, len(set.Relays))
-	}
-	for i, name := range set.Relays {
-		vk.RelayGrants[i] = configstoreTables.TableVirtualKeyRelayGrant{VirtualKeyID: k.ID, RelayName: name}
-	}
-	return vk
-}
-
-// modelConfigView is a model config's record as a table struct, with its live budgets and rate
-// limit.
-func (gs *LocalGovernanceStore) modelConfigView(ctx context.Context, m *registry.ModelConfig) *configstoreTables.TableModelConfig {
-	return &configstoreTables.TableModelConfig{
-		ID: m.ID, ModelName: m.ModelName, Provider: m.Provider, Scope: m.Scope, ScopeID: optionalID(m.ScopeID),
-		RateLimitID: optionalID(m.RateLimitID), CalendarAligned: m.CalendarAligned, BudgetID: optionalID(m.BudgetID),
-		Budgets: gs.liveBudgets(ctx, m.BudgetIDs), RateLimit: gs.LoadRateLimit(ctx, m.RateLimitID),
-	}
-}
-
-// liveBudgets copies the live budgets with these IDs, leaving out any this store does not hold.
-func (gs *LocalGovernanceStore) liveBudgets(ctx context.Context, ids []string) []configstoreTables.TableBudget {
-	held := gs.loadBudgets(ctx, ids)
-	out := make([]configstoreTables.TableBudget, 0, len(held))
-	for _, b := range held {
-		out = append(out, *b)
-	}
-	return out
-}
-
-// optionalID is id as the optional reference a table struct holds, nil for "".
-func optionalID(id string) *string {
-	if id == "" {
-		return nil
-	}
-	return &id
 }
 
 // GetVirtualKey returns the key presented with this value: the key whose current value it is,

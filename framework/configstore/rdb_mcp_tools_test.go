@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -519,4 +520,45 @@ func TestMCPClientExposeLists_RoundTrip(t *testing.T) {
 
 	row.PromptsToExpose = schemas.WhiteList{"*", "review"}
 	assert.Error(t, s.UpdateMCPClientConfig(ctx, "expose-client", row), "an invalid list is refused")
+}
+
+// TestGetMCPClientConfigByIDMatchesTheRecordLoader pins that reading one MCP client's configuration
+// by ID gives exactly what the live-store loader builds from the same row, so neither read leaves
+// out a field the row holds, the config hash and the per-slug server type included.
+func TestGetMCPClientConfigByIDMatchesTheRecordLoader(t *testing.T) {
+	s := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, s.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+		ID:                    "full-client",
+		Name:                  "full_client",
+		EndpointSlug:          "full-client",
+		IsCodeModeClient:      true,
+		ServerTypeOnSlug:      schemas.MCPServerTypeOnSlugDisabled,
+		ConnectionType:        schemas.MCPConnectionTypeHTTP,
+		ConnectionString:      schemas.NewSecretVar("https://example.invalid/mcp"),
+		AuthType:              schemas.MCPAuthTypeHeaders,
+		Headers:               map[string]schemas.SecretVar{"X-Api-Key": *schemas.NewSecretVar("secret")},
+		AllowedExtraHeaders:   schemas.WhiteList{"x-trace-id"},
+		ToolsToExecute:        schemas.WhiteList{"search"},
+		ToolsToAutoExecute:    schemas.WhiteList{"search"},
+		PromptsToExpose:       schemas.WhiteList{"review"},
+		ResourcesToExpose:     schemas.WhiteList{"repo://{owner}/{name}"},
+		IsPingAvailable:       schemas.Ptr(false),
+		ToolSyncInterval:      10 * time.Minute,
+		MaxProtocolVersion:    "auto",
+		ToolExecutionTimeout:  30 * time.Second,
+		MaxInstructionsLength: 2048,
+		AllowByDefault:        true,
+		ToolPricing:           map[string]float64{"search": 0.5},
+		ConfigHash:            "stored-config-hash",
+	}, nil))
+
+	row, err := s.GetMCPClientByID(ctx, "full-client")
+	require.NoError(t, err)
+	got, err := s.GetMCPClientConfigByID(ctx, "full-client")
+	require.NoError(t, err)
+	assert.Equal(t, MCPClientConfigFromTable(row), *got, "the read by ID is the record loader's configuration")
+	assert.Equal(t, "stored-config-hash", got.ConfigHash)
+	assert.Equal(t, schemas.MCPServerTypeOnSlugDisabled, got.ServerTypeOnSlug)
 }
