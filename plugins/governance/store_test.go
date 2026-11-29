@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,7 +22,8 @@ import (
 	"gorm.io/gorm"
 )
 
-// TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState checks that the usage snapshot holds budgets and rate limits and nothing else.
+// TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState checks that the usage data is
+// the budgets and the rate limits the store holds, by ID.
 func TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState(t *testing.T) {
 	logger := NewMockLogger()
 	// The live store loads only the limits something holds, so the key holds both.
@@ -33,15 +35,9 @@ func TestLocalGovernanceStore_GetGovernanceUsageDataExcludesUnrelatedState(t *te
 	}, nil, nil)
 	require.NoError(t, err)
 
-	data := store.GetGovernanceUsageData(context.Background())
-	require.NotNil(t, data)
-	assert.Contains(t, data.Budgets, "budget1")
-	assert.Contains(t, data.RateLimits, "rate-limit1")
-	assert.Nil(t, data.VirtualKeys)
-	assert.Nil(t, data.Teams)
-	assert.Nil(t, data.Customers)
-	assert.Nil(t, data.Users)
-	assert.Nil(t, data.ModelConfigs)
+	budgets, rateLimits := store.GetGovernanceUsageData(context.Background())
+	assert.Equal(t, []string{"budget1"}, slices.Collect(maps.Keys(budgets)))
+	assert.Equal(t, []string{"rate-limit1"}, slices.Collect(maps.Keys(rateLimits)))
 }
 
 // TestGovernanceStore_GetVirtualKey tests lock-free VK retrieval

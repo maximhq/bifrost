@@ -17,10 +17,14 @@ import (
 // team, a customer, a model config or a provider holds it, the record names that holder and its
 // IsCalendarAligned is the holder's flag, since a budget's reset window follows its holder's flag.
 // A budget no holder here names is loaded too, with no holder, as every budget row always has been;
-// its flag is on when an owner a build adds (LimitReads) holds it with its own flag on. Its usage columns are what
-// the row held when it was read: the governance store keeps live usage and takes them only for a
-// budget it has not seen. When an owner a build adds with a Parent holds it, the record also names
-// that holder (LimitLink), whatever other holder it has.
+// its flag is on when an owner a build adds (LimitReads) holds it with its own flag on. Its usage
+// columns (CurrentUsage, LastReset, UsageResetEpoch) are what the row held when it was read and
+// never change after: the governance store seeds a budget it has not seen from them and keeps the
+// live values itself. Its override columns (OverrideAmount, OverrideMode, OverrideCyclesRemaining,
+// OverrideCyclesTotal, OverrideAnchorReset) are applied to the governance state on every install of
+// the record, which then owns them. Read a budget's usage and override through the governance
+// store, never off the record. When an owner a build adds with a Parent holds it, the record also
+// names that holder (LimitLink), whatever other holder it has.
 type Budget struct {
 	tables.TableBudget
 	KeyID    string // the virtual key holding it, directly or through one of its provider configs
@@ -33,7 +37,11 @@ type Budget struct {
 // looking for that ID: a virtual key (directly or through one of its provider configs), a team, a
 // customer, a model config or a provider, whose flag becomes its IsCalendarAligned. A rate limit
 // no holder here names is loaded too, with no holder, and its flag set as Budget's is. Its usage
-// columns are treated as Budget's are, and so is a holder an owner a build adds with a Parent.
+// columns (TokenCurrentUsage, TokenLastReset, RequestCurrentUsage, RequestLastReset,
+// TokenUsageResetEpoch, RequestUsageResetEpoch) are what the row held when it was read: the
+// governance store seeds a rate limit it has not seen from them and keeps the live values itself,
+// so read usage through the governance store, never off the record. A holder an owner a build adds
+// with a Parent is named as Budget's is.
 type RateLimit struct {
 	tables.TableRateLimit
 	KeyID, TeamID, CustomerID, ModelConfigID, Provider string
