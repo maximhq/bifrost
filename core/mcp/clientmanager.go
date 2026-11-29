@@ -2262,7 +2262,7 @@ func (m *MCPManager) UpdateClient(id string) (retErr error) {
 	finish, ok := m.beginExclusiveClientOp(id)
 	if !ok {
 		if config := m.config(id); config != nil && config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
-			return ErrSTDIOBusy
+			return ErrSTDIOOperationInProgress
 		}
 		return fmt.Errorf("reconnect or connection credential update already in progress for MCP client %s", id)
 	}
@@ -4203,7 +4203,9 @@ func (m *MCPManager) createSTDIOConnection(_ context.Context, config *schemas.MC
 			cmd := exec.CommandContext(ctx, command, args...)
 			cmd.Env = append(os.Environ(), env...)
 			// Keep CommandContext's pre-Start cancellation check. After Start the
-			// SDK Close owns EOF, escalation and Wait; cancellation must not kill.
+			// SDK Close owns EOF, escalation and Wait. Keep WaitDelay zero:
+			// a managed cancellation must revoke/close the published owner;
+			// a context cancellation alone intentionally cannot kill the child.
 			cmd.Cancel = nil
 			return cmd, nil
 		}))

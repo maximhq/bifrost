@@ -369,6 +369,7 @@ import (
 	"testing"
 	"time"
 
+	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -28751,6 +28752,102 @@ func TestSTDIOPersistenceAgainstAccount(t *testing.T) {
 				require.True(t, reloaded.Disabled)
 				require.Equal(t, 1, mgr.updates)
 			}
+		})
+	}
+}
+
+type stdioToggleReadBarrier struct {
+	configstore.ConfigStore
+	entered, proceed chan struct{}
+	calls            atomic.Int32
+}
+
+func (s *stdioToggleReadBarrier) GetMCPClientByID(ctx context.Context, id string) (*configstoreTables.TableMCPClient, error) {
+	row, err := s.ConfigStore.GetMCPClientByID(ctx, id)
+	if s.calls.Add(1) == 1 {
+		close(s.entered)
+		<-s.proceed
+	}
+	return row, err
+}
+
+type stdioToggleRuntimeBarrier struct {
+	mcp.MCPManagerInterface
+	entered, proceed chan struct{}
+	calls            atomic.Int32
+}
+
+func (m *stdioToggleRuntimeBarrier) UpdateClient(string) error {
+	if m.calls.Add(1) != 1 {
+		return mcp.ErrSTDIOBusy
+	}
+	close(m.entered)
+	<-m.proceed
+	return nil
+}
+
+func TestSTDIOConcurrentTogglesCannotRollbackWinner(t *testing.T) {
+	for _, disabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("initially-disabled=%t", disabled), func(t *testing.T) {
+			ctx := context.Background()
+			cfg := providerStore(t, nil, nil)
+			record := &schemas.MCPClientConfig{ID: "toggle", Name: "toggle", ConnectionType: schemas.MCPConnectionTypeSTDIO, StdioConfig: &schemas.MCPStdioConfig{Command: "not-spawned"}, Disabled: disabled}
+			db := cfg.ConfigStore
+			require.NoError(t, db.CreateMCPClientConfig(ctx, record))
+			require.NoError(t, cfg.refreshMCPClient(ctx, record.ID))
+			store := &stdioToggleReadBarrier{ConfigStore: db, entered: make(chan struct{}), proceed: make(chan struct{})}
+			mgr := &stdioToggleRuntimeBarrier{entered: make(chan struct{}), proceed: make(chan struct{})}
+			cfg.ConfigStore = store
+			cfg.SetBifrostClient(&bifrost.Bifrost{MCPManager: mgr})
+			releaseRead := sync.OnceFunc(func() { close(store.proceed) })
+			defer releaseRead()
+			releaseRuntime := sync.OnceFunc(func() { close(mgr.proceed) })
+			defer releaseRuntime()
+			toggle := cfg.EnableMCPClient
+			if !disabled {
+				toggle = cfg.DisableMCPClient
+			}
+			a, b := make(chan error, 1), make(chan error, 1)
+			go func() { a <- toggle(ctx, record.ID) }()
+			select {
+			case <-store.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("first toggle did not read DB")
+			}
+			go func() { b <- toggle(ctx, record.ID) }()
+			wait := func(ch <-chan error) error {
+				t.Helper()
+				select {
+				case e := <-ch:
+					return e
+				case <-time.After(5 * time.Second):
+					t.Fatal("toggle did not finish")
+					return nil
+				}
+			}
+			select {
+			case <-mgr.entered:
+				// Unfixed path: B owns the dial, A resumes with a stale copy of the old flag.
+				releaseRead()
+				require.Error(t, wait(a))
+				releaseRuntime()
+				require.NoError(t, wait(b))
+			case err := <-b:
+				// Fixed path: B is refused before reading or updating the DB.
+				require.Error(t, err)
+				require.Equal(t, int32(1), store.calls.Load())
+				releaseRead()
+				releaseRuntime()
+				require.NoError(t, wait(a))
+			case <-time.After(5 * time.Second):
+				t.Fatal("second toggle did not reach barrier or return")
+			}
+			row, err := db.GetMCPClientByID(ctx, record.ID)
+			require.NoError(t, err)
+			require.Equal(t, !disabled, row.Disabled, "a losing toggle must not roll the winner back")
+			live, err := NewBaseAccount(cfg).GetConfigForMCPClient(record.ID)
+			require.NoError(t, err)
+			require.Equal(t, row.Disabled, live.Disabled)
 		})
 	}
 }

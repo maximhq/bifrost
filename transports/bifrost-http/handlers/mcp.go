@@ -2641,6 +2641,12 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	release := h.beginMCPClientMutation(ctx, req.ClientID)
+	if release == nil {
+		return
+	}
+	defer release()
+
 	// openapi: the synthesized server has no remote MCP handshake, so only the
 	// header-shaped auth types apply; the spec is validated, inlined and
 	// synthesized now so a bad document or an unknown tool name fails here with
@@ -3358,6 +3364,12 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			}
 		}
 	}
+
+	release := h.beginMCPClientMutation(ctx, id)
+	if release == nil {
+		return
+	}
+	defer release()
 
 	// Fetch existing config first — needed to resolve optional fields before validation.
 	// It keeps its pre-update values throughout: UpdateMCPClient below replaces the live
@@ -4422,9 +4434,18 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	})
 }
 
+func (h *MCPHandler) beginMCPClientMutation(ctx *fasthttp.RequestCtx, id string) func() {
+	release, err := h.store.BeginMCPClientMutation(id)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusConflict, err.Error())
+		return nil
+	}
+	return release
+}
+
 // stdioSlotRefused is a retryable conflict, not a committed disable/remove.
 func stdioSlotRefused(err error) bool {
-	return errors.Is(err, mcp.ErrSTDIOBusy) || errors.Is(err, mcp.ErrSTDIOUnreaped)
+	return errors.Is(err, mcp.ErrSTDIOBusy) || errors.Is(err, mcp.ErrSTDIOUnreaped) || errors.Is(err, mcp.ErrSTDIOOperationInProgress)
 }
 
 // deleteMCPClient handles DELETE /api/mcp/client/{id} - Remove an MCP client
@@ -4434,6 +4455,12 @@ func (h *MCPHandler) deleteMCPClient(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("invalid id: %v", err))
 		return
 	}
+	release := h.beginMCPClientMutation(ctx, id)
+	if release == nil {
+		return
+	}
+	defer release()
+
 	targetName := id
 	existing := findMCPClientConfig(h.store, id)
 	if existing != nil {
@@ -4475,6 +4502,9 @@ func (h *MCPHandler) deleteMCPClient(ctx *fasthttp.RequestCtx) {
 	// delete above cascaded over. It runs whether or not the keys reloaded, so
 	// the deleted client is never left connected.
 	removeErr := h.mcpManager.RemoveMCPClient(ctx, id)
+	if errors.Is(removeErr, schemas.ErrMCPClientNotFound) && !errors.Is(removeErr, mcp.ErrSTDIOChangeCommitted) {
+		removeErr = nil
+	}
 	if removeErr != nil && !errors.Is(removeErr, mcp.ErrSTDIOChangeCommitted) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to remove MCP client: %v", removeErr))
 		return
@@ -4929,6 +4959,21 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusNotFound, "MCP client not found for this OAuth flow. The flow may have expired or already been completed.")
 			return
 		}
+		release := h.beginMCPClientMutation(ctx, dbClient.ClientID)
+		if release == nil {
+			return
+		}
+		defer release()
+		current, lookupErr := h.store.ConfigStore.GetMCPClientByOauthConfigID(ctx, oauthConfigID)
+		if lookupErr != nil && !errors.Is(lookupErr, configstore.ErrNotFound) {
+			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to reload MCP client by oauth_config_id: %v", lookupErr))
+			return
+		}
+		if current == nil || current.ID != dbClient.ID {
+			SendError(ctx, fasthttp.StatusConflict, "MCP client changed during OAuth completion")
+			return
+		}
+		dbClient = current
 		// Gate the fallback to genuine bootstrap completions:
 		// 1. AuthType must be one of the OAuth-based types. The downstream
 		//    handler branches on AuthType to take the per-user verification
@@ -5045,6 +5090,13 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		mcpClientConfig.PendingOAuthConfig = nil
 		mcpClientConfig.PendingVerification = false
 		configBootstrap = true
+	} else {
+		release := h.beginMCPClientMutation(ctx, mcpClientConfig.ID)
+		if release == nil {
+			return
+		}
+		defer release()
+
 	}
 
 	// If pending config points to an existing client, this is an OAuth credential update.

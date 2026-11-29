@@ -17,6 +17,10 @@ var ErrSTDIOUnreaped = errors.New("STDIO child termination is unconfirmed")
 // ErrSTDIOBusy means a same-ID dial or retirement is still in progress.
 var ErrSTDIOBusy = errors.New("STDIO child dial or retirement in progress")
 
+// ErrSTDIOOperationInProgress means an exclusive runtime operation owns the ID.
+// Unlike ErrSTDIOBusy, no STDIO slot check was made by this operation.
+var ErrSTDIOOperationInProgress = errors.New("MCP client runtime operation in progress")
+
 // ErrSTDIOChangeCommitted marks a disable or removal that took effect even
 // though the child's termination is still unconfirmed. Refused operations
 // (enable, add, reconnect) must not be mistaken for a committed change.

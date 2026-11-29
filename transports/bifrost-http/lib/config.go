@@ -779,6 +779,11 @@ type Config struct {
 	Mu     sync.RWMutex // Exported for direct access from handlers (governance plugin)
 	client *bifrost.Bifrost
 
+	// Admin mutations spanning DB write, live-store refresh, runtime and rollback
+	// own their ID until completion. Contenders fail without waiting (including
+	// a hook re-entering the API); operations on other IDs do not wait here.
+	mcpClientMutations sync.Map
+
 	// fileVirtualMCPs are the mcp.virtual_mcps declarations from the last config.json load, kept so a
 	// client registered later can be linked into the declarations that name it. Guarded by
 	// muFileVirtualMCPs, which also serializes those late reconciles.
@@ -10060,6 +10065,19 @@ func (c *Config) RemoveMCPClient(ctx context.Context, id string) error {
 	return c.removeMCPClient(ctx, id)
 }
 
+// ErrMCPClientMutationInProgress means another local admin mutation owns this
+// ID. The caller did not read or change the row and can retry.
+var ErrMCPClientMutationInProgress = errors.New("MCP client configuration change in progress")
+
+// BeginMCPClientMutation owns a client ID for a local DB-first admin mutation.
+// It does not serialize writes from another replica or direct database writers.
+func (c *Config) BeginMCPClientMutation(id string) (release func(), err error) {
+	if _, exists := c.mcpClientMutations.LoadOrStore(id, struct{}{}); exists {
+		return nil, ErrMCPClientMutationInProgress
+	}
+	return func() { c.mcpClientMutations.Delete(id) }, nil
+}
+
 // DisableMCPClient persists disabled=true to the DB, re-reads the row into the
 // live store, and shuts down the client's connection, health monitor, and tool
 // syncer at runtime.
@@ -10071,6 +10089,12 @@ func (c *Config) DisableMCPClient(ctx context.Context, id string) error {
 	if c.ConfigStore == nil {
 		return fmt.Errorf("config store not set")
 	}
+
+	release, err := c.BeginMCPClientMutation(id)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	dbClient, err := c.ConfigStore.GetMCPClientByID(ctx, id)
 	if err != nil {
@@ -10092,9 +10116,9 @@ func (c *Config) DisableMCPClient(ctx context.Context, id string) error {
 		// the row held before: a client that was already disabled stays disabled.
 		dbClient.Disabled = wasDisabled
 		if rollbackErr := c.ConfigStore.UpdateMCPClientConfig(ctx, id, dbClient); rollbackErr != nil {
-			logger.Error("failed to restore MCP client %s to disabled=%t after disabling it failed: %v", id, wasDisabled, rollbackErr)
+			return errors.Join(err, fmt.Errorf("restore MCP client %s to disabled=%t: %w", id, wasDisabled, rollbackErr))
 		} else if refreshErr := c.refreshMCPClient(ctx, id); refreshErr != nil {
-			logger.Error("failed to load MCP client %s after restoring it to disabled=%t: %v", id, wasDisabled, refreshErr)
+			return errors.Join(err, fmt.Errorf("reload MCP client %s after restoring it to disabled=%t: %w", id, wasDisabled, refreshErr))
 		}
 		return fmt.Errorf("failed to disable MCP client: %w", err)
 	}
@@ -10112,6 +10136,12 @@ func (c *Config) EnableMCPClient(ctx context.Context, id string) error {
 		return fmt.Errorf("config store not set")
 	}
 
+	release, err := c.BeginMCPClientMutation(id)
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	dbClient, err := c.ConfigStore.GetMCPClientByID(ctx, id)
 	if err != nil {
 		return fmt.Errorf("MCP client '%s' not found: %w", id, err)
@@ -10128,7 +10158,7 @@ func (c *Config) EnableMCPClient(ctx context.Context, id string) error {
 	// A blocked enable never changed the runtime state; an enabled client
 	// whose new dial fails on its own child is still enabled by contract.
 	if wasDisabled && !errors.Is(err, mcp.ErrMCPEnableConnectFailed) &&
-		(errors.Is(err, mcp.ErrSTDIOBusy) || errors.Is(err, mcp.ErrSTDIOUnreaped)) {
+		(errors.Is(err, mcp.ErrSTDIOOperationInProgress) || errors.Is(err, mcp.ErrSTDIOBusy) || errors.Is(err, mcp.ErrSTDIOUnreaped)) {
 		dbClient.Disabled = true
 		if rollbackErr := c.ConfigStore.UpdateMCPClientConfig(ctx, id, dbClient); rollbackErr != nil {
 			return errors.Join(err, fmt.Errorf("restore MCP client disabled state: %w", rollbackErr))

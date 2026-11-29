@@ -3913,3 +3913,78 @@ func TestSTDIOAdminCommittedOrRefused(t *testing.T) {
 		})
 	}
 }
+
+type stdioRegistrationBarrier struct {
+	*openAPIRecordingManager
+	entered, proceed chan struct{}
+}
+
+func (m *stdioRegistrationBarrier) AddMCPClient(ctx context.Context, c *schemas.MCPClientConfig) error {
+	if c.Name == "first_stdio" {
+		close(m.entered)
+		<-m.proceed
+		return context.Canceled
+	}
+	return m.openAPIRecordingManager.AddMCPClient(ctx, c)
+}
+
+func (m *stdioRegistrationBarrier) RemoveMCPClient(ctx context.Context, id string) error {
+	return m.loadRow(ctx, id)
+}
+
+func TestSTDIORegistrationRollbackDoesNotDeleteReplacement(t *testing.T) {
+	h, rec := newOpenAPITestHandler(t)
+	manager := &stdioRegistrationBarrier{rec, make(chan struct{}), make(chan struct{})}
+	h.mcpManager = manager
+	const id = "reused-id"
+	post := func(name string) (int, string) {
+		return doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, fmt.Sprintf(`{"client_id":%q,"name":%q,"connection_type":"stdio","auth_type":"none","stdio_config":{"command":"not-spawned"}}`, id, name), "", false)
+	}
+	first := make(chan int, 1)
+	go func() { status, _ := post("first_stdio"); first <- status }()
+	released := false
+	defer func() {
+		if !released {
+			close(manager.proceed)
+		}
+	}()
+	select {
+	case <-manager.entered:
+	case status := <-first:
+		t.Fatalf("registration ended before barrier: %d", status)
+	case <-time.After(5 * time.Second):
+		t.Fatal("registration did not reach barrier")
+	}
+	// Before the fix DELETE succeeded during the first Add, allowing a second
+	// POST to commit the replacement immediately before the first POST rolled back.
+	status, body := doMCPRequest(t, h.deleteMCPClient, fasthttp.MethodDelete, "", id, false)
+	if status == fasthttp.StatusOK {
+		code, msg := post("replacement_stdio")
+		require.Equal(t, fasthttp.StatusOK, code, msg)
+	} else {
+		require.Equal(t, fasthttp.StatusConflict, status, body)
+		code, msg := post("replacement_stdio")
+		require.Equal(t, fasthttp.StatusConflict, code, msg)
+		row, err := h.store.ConfigStore.GetMCPClientByID(context.Background(), id)
+		require.NoError(t, err)
+		require.Equal(t, "first_stdio", row.Name)
+	}
+	close(manager.proceed)
+	released = true
+	select {
+	case code := <-first:
+		require.Equal(t, fasthttp.StatusInternalServerError, code)
+	case <-time.After(5 * time.Second):
+		t.Fatal("rollback did not finish")
+	}
+	if status == fasthttp.StatusConflict {
+		code, msg := post("replacement_stdio")
+		require.Equal(t, fasthttp.StatusOK, code, msg)
+	}
+	row, err := h.store.ConfigStore.GetMCPClientByID(context.Background(), id)
+	require.NoError(t, err, "the failed POST must not delete the replacement")
+	require.Equal(t, "replacement_stdio", row.Name)
+	live := findMCPClientConfig(h.store, id)
+	require.NotNil(t, live)
+	require.Equal(t, row.Name, live.Name)
+}
