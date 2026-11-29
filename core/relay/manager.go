@@ -30,8 +30,9 @@ type Store interface {
 	GetRelay(ctx context.Context, name string) (*schemas.RelayConfig, error)
 	CreateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error
 	UpdateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error
-	DeleteRelay(ctx context.Context, name string) error
-	GetRelayGrantedVirtualKeyIDs(ctx context.Context, name string) ([]string, error)
+	// DeleteRelay deletes a relay and its grants, and returns what else the delete changed: the
+	// records that held a grant of the relay among its holders.
+	DeleteRelay(ctx context.Context, name string) (schemas.DeleteResult, error)
 }
 
 var (
@@ -242,7 +243,7 @@ func (m *Manager) Create(ctx context.Context, cfg *schemas.RelayConfig) (*schema
 func (m *Manager) rollbackCreate(name string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := m.store.DeleteRelay(ctx, name); err != nil && m.logger != nil {
+	if _, err := m.store.DeleteRelay(ctx, name); err != nil && m.logger != nil {
 		m.logger.Error("relay %s: create failed and removing the stored row also failed: %v", name, err)
 	}
 }
@@ -287,28 +288,25 @@ func (m *Manager) Update(ctx context.Context, name string, cfg *schemas.RelayCon
 	return cfg, nil
 }
 
-// Delete removes the stored row and takes the relay out of service. It returns the ids of the
-// virtual keys whose grants the delete cascaded away, so the caller can refresh their in-memory
-// copies; the store's not-found error passes through when there is no such relay.
-func (m *Manager) Delete(ctx context.Context, name string) ([]string, error) {
+// Delete removes the stored row and takes the relay out of service. It returns the store's delete
+// result, whose holders name the records whose grants the delete cascaded away, so the caller can
+// refresh their in-memory copies; the store's not-found error passes through when there is no such
+// relay.
+func (m *Manager) Delete(ctx context.Context, name string) (schemas.DeleteResult, error) {
 	if m.store == nil {
-		return nil, ErrStoreDisabled
+		return schemas.DeleteResult{}, ErrStoreDisabled
 	}
 	m.mutations.Lock()
 	defer m.mutations.Unlock()
 	if _, err := m.store.GetRelay(ctx, name); err != nil {
-		return nil, err
+		return schemas.DeleteResult{}, err
 	}
-	// Read the grants before deleting, since the cascade removes them.
-	granted, err := m.store.GetRelayGrantedVirtualKeyIDs(ctx, name)
+	result, err := m.store.DeleteRelay(ctx, name)
 	if err != nil {
-		return nil, fmt.Errorf("read relay grants: %w", err)
-	}
-	if err := m.store.DeleteRelay(ctx, name); err != nil {
-		return nil, err
+		return schemas.DeleteResult{}, err
 	}
 	m.RemoveRuntime(name)
-	return granted, nil
+	return result, nil
 }
 
 // Reload recompiles every relay from the store, under the same lock as the other mutations so a

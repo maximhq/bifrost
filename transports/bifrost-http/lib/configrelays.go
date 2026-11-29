@@ -95,7 +95,7 @@ func loadRelaysConfig(ctx context.Context, config *Config, configData *ConfigDat
 		if keep[name] || declared[name] {
 			continue
 		}
-		if err := config.ConfigStore.DeleteRelay(ctx, name); err != nil {
+		if _, err := config.ConfigStore.DeleteRelay(ctx, name); err != nil {
 			logger.Warn("failed to delete relay %q: %v", name, err)
 		}
 	}

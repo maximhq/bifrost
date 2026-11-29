@@ -104,12 +104,16 @@ func TestDeleteVirtualKeyRemovesRelayGrants(t *testing.T) {
 	store := setupRDBTestStore(t)
 	require.NoError(t, store.CreateRelay(ctx, testRelay("tavily"), ""))
 	require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: "vk-granted", Name: "granted", Value: *schemas.NewSecretVar("v-granted"), IsActive: schemas.Ptr(true), RelayGrants: []tables.TableVirtualKeyRelayGrant{{VirtualKeyID: "vk-granted", RelayName: "tavily"}}}))
-	ids, err := store.GetRelayGrantedVirtualKeyIDs(ctx, "tavily")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"vk-granted"}, ids)
+	assert.Equal(t, []string{"vk-granted"}, relayGrantHolders(t, store, "tavily"))
 
 	require.NoError(t, store.DeleteVirtualKey(ctx, "vk-granted"))
-	ids, err = store.GetRelayGrantedVirtualKeyIDs(ctx, "tavily")
-	require.NoError(t, err)
-	assert.Empty(t, ids, "the deleted key's grant rows are gone")
+	assert.Empty(t, relayGrantHolders(t, store, "tavily"), "the deleted key's grant rows are gone")
+}
+
+// relayGrantHolders lists the virtual keys holding a grant row on the relay named.
+func relayGrantHolders(t *testing.T, store *RDBConfigStore, name string) []string {
+	t.Helper()
+	var ids []string
+	require.NoError(t, store.DB().Model(&tables.TableVirtualKeyRelayGrant{}).Where("relay_name = ?", name).Order("virtual_key_id ASC").Pluck("virtual_key_id", &ids).Error)
+	return ids
 }

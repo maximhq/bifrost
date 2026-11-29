@@ -2827,12 +2827,31 @@ func (s *BifrostHTTPServer) UpdateAgentRegistration(ctx context.Context, name st
 	return s.agentGatewayManager.Update(ctx, name, req)
 }
 
-// DeleteAgentRegistration deletes a registration and retires its local runtime.
-func (s *BifrostHTTPServer) DeleteAgentRegistration(ctx context.Context, name string) error {
+// DeleteAgentRegistration deletes a registration and retires its local runtime. It returns the
+// store's delete result, whose holders name the records that held a grant of the agent.
+func (s *BifrostHTTPServer) DeleteAgentRegistration(ctx context.Context, name string) (schemas.DeleteResult, error) {
 	if s.agentGatewayManager == nil {
-		return errAgentGatewayNotInitialized
+		return schemas.DeleteResult{}, errAgentGatewayNotInitialized
 	}
 	return s.agentGatewayManager.Delete(ctx, name)
+}
+
+// coreManagerStore hands the config store to the core agent and relay managers. Their store
+// interfaces declare the deletes without the transaction parameter the config store's deletes
+// take, so this type runs each in a transaction of its own; every other method is the config
+// store's. It goes once those managers hold no store of their own.
+type coreManagerStore struct {
+	configstore.ConfigStore
+}
+
+// DeleteAgentRegistration deletes a registration in a transaction of its own.
+func (s coreManagerStore) DeleteAgentRegistration(ctx context.Context, name string) (schemas.DeleteResult, error) {
+	return s.ConfigStore.DeleteAgentRegistration(ctx, name)
+}
+
+// DeleteRelay deletes a relay in a transaction of its own.
+func (s coreManagerStore) DeleteRelay(ctx context.Context, name string) (schemas.DeleteResult, error) {
+	return s.ConfigStore.DeleteRelay(ctx, name)
 }
 
 // InitializeAgentGateway builds the Agent Gateway manager, which agent writes and the gRPC binding
@@ -2850,10 +2869,7 @@ func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, managers
 	if managers == nil {
 		managers = s
 	}
-	gatewayStore, ok := s.Config.ConfigStore.(agent.Store)
-	if !ok {
-		return errors.New("config store does not support agent gateway persistence")
-	}
+	gatewayStore := coreManagerStore{ConfigStore: s.Config.ConfigStore}
 	managerConfig := agent.ManagerConfig{
 		AuthPolicy: handlers.AgentGatewayAuthPolicy(s.Config),
 		// Read the external URL live so admin config changes (and their cluster

@@ -65,8 +65,10 @@ func (s *agentAuthStore) GetAgentRegistration(_ context.Context, name string) (*
 	return nil, agent.ErrNotFound
 }
 
-// DeleteAgentRegistration accepts every delete.
-func (*agentAuthStore) DeleteAgentRegistration(context.Context, string) error { return nil }
+// DeleteAgentRegistration accepts every delete, naming no holders.
+func (*agentAuthStore) DeleteAgentRegistration(context.Context, string) (schemas.DeleteResult, error) {
+	return schemas.DeleteResult{}, nil
+}
 func (s *agentAuthStore) GetVirtualKey(_ context.Context, id string) (*tables.TableVirtualKey, error) {
 	vk := s.byID[id]
 	if vk == nil {
@@ -94,9 +96,9 @@ func (m *recordingAgentRegistrationManager) UpdateAgentRegistration(_ context.Co
 }
 
 // DeleteAgentRegistration records an attempted deletion.
-func (m *recordingAgentRegistrationManager) DeleteAgentRegistration(context.Context, string) error {
+func (m *recordingAgentRegistrationManager) DeleteAgentRegistration(context.Context, string) (schemas.DeleteResult, error) {
 	m.deleteCalls++
-	return nil
+	return schemas.DeleteResult{}, nil
 }
 
 // TestAgentGatewayRegistrationMutationErrorClassifiesClientAndInternalFailures verifies registration errors do not leak internal details.
@@ -1095,7 +1097,8 @@ func TestAgentGatewayAnonymousProtocolFollowsLiveEnforcement(t *testing.T) {
 	config.Mu.Lock()
 	config.ClientConfig.EnforceAuthOnInference = false
 	config.Mu.Unlock()
-	require.NoError(t, manager.Delete(context.Background(), view.Name))
+	_, err = manager.Delete(context.Background(), view.Name)
+	require.NoError(t, err)
 	_, err = client.SendMessage(context.Background(), &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("deleted"))})
 	require.Error(t, err, "the generic route remains registered but the deleted runtime is immediately absent")
 	require.Equal(t, int64(1), executor.calls.Load())

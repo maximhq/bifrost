@@ -25,7 +25,7 @@ func (m localAgentManager) UpdateAgentRegistration(ctx context.Context, name str
 }
 
 // DeleteAgentRegistration deletes the registration through the runtime.
-func (m localAgentManager) DeleteAgentRegistration(ctx context.Context, name string) error {
+func (m localAgentManager) DeleteAgentRegistration(ctx context.Context, name string) (schemas.DeleteResult, error) {
 	return m.runtime.Delete(ctx, name)
 }
 
@@ -46,6 +46,6 @@ func (m localRelayManager) UpdateRelay(ctx context.Context, name string, cfg *sc
 }
 
 // DeleteRelay deletes the relay through the runtime.
-func (m localRelayManager) DeleteRelay(ctx context.Context, name string) ([]string, error) {
+func (m localRelayManager) DeleteRelay(ctx context.Context, name string) (schemas.DeleteResult, error) {
 	return m.runtime.Delete(ctx, name)
 }

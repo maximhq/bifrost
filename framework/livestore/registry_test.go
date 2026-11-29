@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 )
 
@@ -111,5 +112,21 @@ func TestProviderKeyListsFollowRemovals(t *testing.T) {
 	}
 	if _, ok := s.Collections.ProviderKeys.Get("k-2"); ok {
 		t.Fatal("a provider's keys are removed with it")
+	}
+}
+
+// TestEveryKindADeleteNamesIsRegistered checks that each kind a config-store delete can name in
+// its result is a collection New registers, so memory can remove or re-read every record a delete
+// names.
+func TestEveryKindADeleteNamesIsRegistered(t *testing.T) {
+	s, err := New()
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(s.Close)
+	for _, kind := range configstore.RecordKinds() {
+		if _, ok := s.kinds[Kind(kind)]; !ok {
+			t.Errorf("a delete names kind %q, which the live store does not register", kind)
+		}
 	}
 }

@@ -77,10 +77,10 @@ type AgentGatewayVirtualKeyValidator interface {
 type AgentManager interface {
 	CreateAgentRegistration(ctx context.Context, req agent.CreateRequest) (schemas.AgentRegistrationView, error)
 	UpdateAgentRegistration(ctx context.Context, name string, req agent.UpdateRequest) (schemas.AgentRegistrationView, error)
-	// DeleteAgentRegistration deletes a registration. When the delete is saved but an in-memory
-	// follow-up fails, it returns a *lib.SavedNotAppliedError, which the handler answers
-	// as a saved delete whose memory is stale.
-	DeleteAgentRegistration(ctx context.Context, name string) error
+	// DeleteAgentRegistration deletes a registration and returns the store's delete result. When
+	// the delete is saved but an in-memory follow-up fails, it returns that result with a
+	// *lib.SavedNotAppliedError, which the handler answers as a saved delete whose memory is stale.
+	DeleteAgentRegistration(ctx context.Context, name string) (schemas.DeleteResult, error)
 }
 
 // AgentGatewayHandler exposes the Agent Gateway over HTTP in two deliberately
@@ -476,7 +476,7 @@ func (h *AgentGatewayHandler) delete(ctx *fasthttp.RequestCtx) {
 		h.managementError(ctx, err)
 		return
 	}
-	saveErr := h.manager.DeleteAgentRegistration(workCtx, name)
+	_, saveErr := h.manager.DeleteAgentRegistration(workCtx, name)
 	if saveErr != nil && !lib.IsSavedNotApplied(saveErr) {
 		h.managementError(ctx, saveErr)
 		return

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
@@ -23,7 +24,11 @@ type promptReloadStore struct {
 func (s *promptReloadStore) GetFolderByID(context.Context, string) (*tables.TableFolder, error) {
 	return &tables.TableFolder{ID: "folder-1", Name: "folder"}, nil
 }
-func (s *promptReloadStore) DeleteFolder(context.Context, string) error { return s.writeErr }
+
+// DeleteFolder answers writeErr, naming nothing removed.
+func (s *promptReloadStore) DeleteFolder(context.Context, string, ...*gorm.DB) (schemas.DeleteResult, error) {
+	return schemas.DeleteResult{}, s.writeErr
+}
 func (s *promptReloadStore) GetPrompts(context.Context, *string) ([]tables.TablePrompt, error) {
 	return []tables.TablePrompt{{ID: "prompt-1", Name: "prompt"}}, nil
 }
@@ -40,7 +45,11 @@ func (s *promptReloadStore) DeletePrompt(context.Context, string) error { return
 func (s *promptReloadStore) CreatePromptVersion(context.Context, *tables.TablePromptVersion) error {
 	return s.writeErr
 }
-func (s *promptReloadStore) DeletePromptVersion(context.Context, uint) error { return s.writeErr }
+
+// DeletePromptVersion answers writeErr, naming no holders.
+func (s *promptReloadStore) DeletePromptVersion(context.Context, uint, ...*gorm.DB) (schemas.DeleteResult, error) {
+	return schemas.DeleteResult{}, s.writeErr
+}
 func (s *promptReloadStore) GetPromptVersionByID(context.Context, uint) (*tables.TablePromptVersion, error) {
 	return &tables.TablePromptVersion{ID: 1, PromptID: "prompt-1", VersionNumber: 1}, nil
 }

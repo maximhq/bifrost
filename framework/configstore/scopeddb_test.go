@@ -238,7 +238,7 @@ func TestPromptWrites_HonorQueryScope(t *testing.T) {
 		"DeletePrompt must refuse a scoped-out prompt")
 	assert.ErrorIs(t, store.UpdatePrompt(scoped, promptFixture("prompt-hidden", "Renamed")), ErrNotFound,
 		"UpdatePrompt must refuse a scoped-out prompt")
-	assert.ErrorIs(t, store.DeletePromptVersion(scoped, hiddenVersions[0].ID), ErrNotFound,
+	assert.ErrorIs(t, deleteErr(store.DeletePromptVersion(scoped, hiddenVersions[0].ID)), ErrNotFound,
 		"DeletePromptVersion must refuse a version whose prompt is scoped out")
 	assert.ErrorIs(t, store.DeletePromptSession(scoped, hiddenSessions[0].ID), ErrNotFound,
 		"DeletePromptSession must refuse a session whose prompt is scoped out")
@@ -305,11 +305,11 @@ func TestPromptFolders_HonorQueryScope(t *testing.T) {
 	require.Len(t, folders, 1)
 	require.Equal(t, 1, folders[0].PromptsCount, "the hidden prompt is not counted")
 
-	require.ErrorIs(t, store.DeleteFolder(scoped, folder.ID), ErrFolderHasHiddenPrompts)
+	require.ErrorIs(t, deleteErr(store.DeleteFolder(scoped, folder.ID)), ErrFolderHasHiddenPrompts)
 	_, err = store.GetPromptByID(ctx, "p-hidden")
 	require.NoError(t, err, "the refused delete removed nothing")
 
-	require.NoError(t, store.DeleteFolder(ctx, folder.ID))
+	require.NoError(t, deleteErr(store.DeleteFolder(ctx, folder.ID)))
 	_, err = store.GetFolderByID(ctx, folder.ID)
 	require.ErrorIs(t, err, ErrNotFound)
 }

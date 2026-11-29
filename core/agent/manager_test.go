@@ -208,14 +208,16 @@ func (s *memoryStore) GetAgentRegistration(_ context.Context, id string) (*schem
 	}
 	return &r, nil
 }
-func (s *memoryStore) DeleteAgentRegistration(_ context.Context, id string) error {
+
+// DeleteAgentRegistration drops the registration, naming no holders, or fails when failDelete is set.
+func (s *memoryStore) DeleteAgentRegistration(_ context.Context, id string) (schemas.DeleteResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failDelete {
-		return context.Canceled
+		return schemas.DeleteResult{}, context.Canceled
 	}
 	delete(s.regs, id)
-	return nil
+	return schemas.DeleteResult{}, nil
 }
 
 type fixtureExecutor struct {
@@ -1163,7 +1165,8 @@ func TestFailedDeleteKeepsRuntimePublished(t *testing.T) {
 	view, err := m.Create(context.Background(), CreateRequest{Name: "fixture", AgentCardURL: upstream.URL + agentCardPath, AllowByDefault: true})
 	require.NoError(t, err)
 	store.failDelete = true
-	require.Error(t, m.Delete(context.Background(), view.Name))
+	_, err = m.Delete(context.Background(), view.Name)
+	require.Error(t, err)
 	_, found := m.ProtocolHandler(view.Name)
 	require.True(t, found)
 }
@@ -1184,7 +1187,8 @@ func TestConcurrentProxyAndTargetedMutation(t *testing.T) {
 		wg.Add(1)
 		go func() { defer wg.Done(); sendThrough(t, m, first.Name, context.Background(), nil) }()
 	}
-	require.NoError(t, m.Delete(context.Background(), second.Name))
+	_, err = m.Delete(context.Background(), second.Name)
+	require.NoError(t, err)
 	_, found := m.runtimes.load(second.Name)
 	require.False(t, found)
 	_, found = m.runtimes.load(first.Name)
@@ -1967,7 +1971,8 @@ func TestCapturedCardHandlerStopsAfterDelete(t *testing.T) {
 	require.NoError(t, err)
 	handler, ok := m.CardHandler("fixture", "")
 	require.True(t, ok)
-	require.NoError(t, m.Delete(context.Background(), "fixture"))
+	_, err = m.Delete(context.Background(), "fixture")
+	require.NoError(t, err)
 
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))

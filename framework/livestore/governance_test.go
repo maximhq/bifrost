@@ -166,7 +166,8 @@ func TestDeleteOfTeamRereadsItsKeys(t *testing.T) {
 	k, _ := cols.VirtualKeys.Get("vk-1")
 	require.Equal(t, "team-1", k.TeamID, "fixture check")
 
-	require.NoError(t, store.DeleteTeam(ctx, "team-1"))
+	_, err := store.DeleteTeam(ctx, "team-1")
+	require.NoError(t, err)
 	require.NoError(t, s.Refresh(ctx, []Ref{{Kind: KindTeam, ID: "team-1", Remove: true}}))
 
 	_, ok := cols.Teams.Get("team-1")

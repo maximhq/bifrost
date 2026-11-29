@@ -2232,7 +2232,7 @@ func syncAuthoritativeProvidersInStore(
 	return store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
 		for provider := range existingProviders {
 			if _, keepProvider := authoritativeProviders[provider]; !keepProvider {
-				if err := store.DeleteProvider(ctx, provider, tx); err != nil {
+				if _, err := store.DeleteProvider(ctx, provider, tx); err != nil {
 					return err
 				}
 				continue
@@ -2245,7 +2245,7 @@ func syncAuthoritativeProvidersInStore(
 			}
 			for _, key := range existingKeys[provider] {
 				if key.ID != "" && !keepKeys[key.ID] {
-					if err := store.DeleteProviderKey(ctx, provider, key.ID, tx); err != nil {
+					if _, err := store.DeleteProviderKey(ctx, provider, key.ID, tx); err != nil {
 						return err
 					}
 				}
@@ -3889,7 +3889,7 @@ func syncMCPConfigFromFile(ctx context.Context, config *Config, configData *Conf
 			if existing == nil || existing.ID == "" || keepIDs[existing.ID] {
 				continue
 			}
-			if err := config.ConfigStore.DeleteMCPClientConfig(ctx, existing.ID); err != nil {
+			if _, err := config.ConfigStore.DeleteMCPClientConfig(ctx, existing.ID); err != nil {
 				// Memory loads from the config store, so a client whose row survives stays loaded
 				// and connected until a later boot deletes it.
 				logger.Error("failed to delete MCP client %q (%s), which config.json no longer declares: it stays loaded and connected until a later boot deletes it: %v", existing.Name, existing.ID, err)
@@ -4215,7 +4215,7 @@ func syncAgentRegistrationsFromFile(ctx context.Context, config *Config, fileAge
 		if keepNames[existing[i].Name] || declaredNames[existing[i].Name] {
 			continue
 		}
-		if err := config.ConfigStore.DeleteAgentRegistration(ctx, existing[i].Name); err != nil {
+		if _, err := config.ConfigStore.DeleteAgentRegistration(ctx, existing[i].Name); err != nil {
 			logger.Warn("failed to delete agent registration %q: %v", existing[i].Name, err)
 		}
 	}
@@ -6031,7 +6031,7 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 			}
 			for _, existing := range config.GovernanceConfig.Teams {
 				if existing.ID != "" && !keep[existing.ID] {
-					if err := config.ConfigStore.DeleteTeam(ctx, existing.ID, tx); err != nil {
+					if _, err := config.ConfigStore.DeleteTeam(ctx, existing.ID, tx); err != nil {
 						return fmt.Errorf("failed to delete team %s: %w", existing.ID, err)
 					}
 				}
@@ -6045,7 +6045,7 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 			}
 			for _, existing := range config.GovernanceConfig.Customers {
 				if existing.ID != "" && !keep[existing.ID] {
-					if err := config.ConfigStore.DeleteCustomer(ctx, existing.ID, tx); err != nil {
+					if _, err := config.ConfigStore.DeleteCustomer(ctx, existing.ID, tx); err != nil {
 						return fmt.Errorf("failed to delete customer %s: %w", existing.ID, err)
 					}
 				}
@@ -9990,7 +9990,7 @@ func (c *Config) RemoveProviderKey(ctx context.Context, provider schemas.ModelPr
 	if c.ConfigStore == nil {
 		return ErrNoConfigStore
 	}
-	err := c.ConfigStore.DeleteProviderKey(ctx, provider, keyID)
+	_, err := c.ConfigStore.DeleteProviderKey(ctx, provider, keyID)
 	gone := errors.Is(err, configstore.ErrNotFound)
 	if err != nil && !gone {
 		return fmt.Errorf("failed to delete provider key from store: %w", err)
@@ -10026,7 +10026,7 @@ func (c *Config) RemoveProvider(ctx context.Context, provider schemas.ModelProvi
 		if c.ConfigStore == nil {
 			return ErrNoConfigStore
 		}
-		if err := c.ConfigStore.DeleteProvider(ctx, provider); err != nil {
+		if _, err := c.ConfigStore.DeleteProvider(ctx, provider); err != nil {
 			if !errors.Is(err, configstore.ErrNotFound) {
 				return fmt.Errorf("failed to delete provider config from store: %w", err)
 			}

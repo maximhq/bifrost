@@ -955,7 +955,7 @@ func TestProviderKeyCRUD(t *testing.T) {
 		assert.Equal(t, decision, keys[0].DisableContentLogging, "the list path converts keys separately")
 	}
 
-	err = store.DeleteProviderKey(ctx, "openai", key.ID)
+	_, err = store.DeleteProviderKey(ctx, "openai", key.ID)
 	require.NoError(t, err)
 
 	keys, err = store.GetProviderKeys(ctx, "openai")
@@ -1069,7 +1069,7 @@ func TestProviderKeyCRUD_ProviderMustExist(t *testing.T) {
 	err = store.UpdateProviderKey(ctx, "openai", key.ID, key)
 	require.ErrorIs(t, err, ErrNotFound)
 
-	err = store.DeleteProviderKey(ctx, "openai", key.ID)
+	_, err = store.DeleteProviderKey(ctx, "openai", key.ID)
 	require.ErrorIs(t, err, ErrNotFound)
 }
 
@@ -2528,7 +2528,7 @@ func TestDeleteProvider_CleansUpProviderModelConfigs(t *testing.T) {
 	}
 	require.NoError(t, store.CreateModelConfig(ctx, mc))
 
-	require.NoError(t, store.DeleteProvider(ctx, schemas.ModelProvider("openai")))
+	require.NoError(t, deleteErr(store.DeleteProvider(ctx, schemas.ModelProvider("openai"))))
 
 	// The provider's wildcard model config and its owned budget/rate-limit are cleaned up.
 	_, err := store.GetModelConfigByID(ctx, "mc-wildcard")
@@ -2861,7 +2861,7 @@ func TestDeleteProviderKey_RemovesVirtualKeyProviderConfigKeyAssociations(t *tes
 	require.Len(t, result.ProviderConfigs, 1)
 	require.Len(t, result.ProviderConfigs[0].Keys, 1, "a settings save leaves the key and its assignment")
 
-	require.NoError(t, store.DeleteProviderKey(ctx, "openai", "key-b"))
+	require.NoError(t, deleteErr(store.DeleteProviderKey(ctx, "openai", "key-b")))
 	result, err = store.GetVirtualKey(ctx, "vk-update-provider-cleanup")
 	require.NoError(t, err)
 	require.Len(t, result.ProviderConfigs, 1)
@@ -2899,7 +2899,7 @@ func TestDeleteProvider_RemovesVirtualKeyProviderConfigs(t *testing.T) {
 	err = store.CreateVirtualKeyProviderConfig(ctx, pc)
 	require.NoError(t, err)
 
-	err = store.DeleteProvider(ctx, "openai")
+	_, err = store.DeleteProvider(ctx, "openai")
 	require.NoError(t, err)
 
 	result, err := store.GetVirtualKey(ctx, "vk-delete-provider-cleanup")
@@ -4210,7 +4210,7 @@ func TestDeleteFolder(t *testing.T) {
 	t.Run("NotFound", func(t *testing.T) {
 		store := setupRDBTestStore(t)
 		ctx := context.Background()
-		err := store.DeleteFolder(ctx, "nonexistent")
+		_, err := store.DeleteFolder(ctx, "nonexistent")
 		assert.ErrorIs(t, err, ErrNotFound)
 	})
 
@@ -4220,7 +4220,7 @@ func TestDeleteFolder(t *testing.T) {
 		folder := &tables.TableFolder{ID: "folder-empty", Name: "Empty"}
 		require.NoError(t, store.CreateFolder(ctx, folder))
 
-		require.NoError(t, store.DeleteFolder(ctx, "folder-empty"))
+		require.NoError(t, deleteErr(store.DeleteFolder(ctx, "folder-empty")))
 
 		_, err := store.GetFolderByID(ctx, "folder-empty")
 		assert.ErrorIs(t, err, ErrNotFound)
@@ -4238,7 +4238,7 @@ func TestDeleteFolder(t *testing.T) {
 		assert.Greater(t, countRows(t, store, &tables.TablePromptSession{}), int64(0))
 		assert.Greater(t, countRows(t, store, &tables.TablePromptSessionMessage{}), int64(0))
 
-		require.NoError(t, store.DeleteFolder(ctx, tree.FolderID))
+		require.NoError(t, deleteErr(store.DeleteFolder(ctx, tree.FolderID)))
 
 		// All child entities should be deleted
 		assert.Equal(t, int64(0), countRows(t, store, &tables.TableFolder{}))
@@ -4310,7 +4310,7 @@ func TestDeletePromptVersion(t *testing.T) {
 	t.Run("NotFound", func(t *testing.T) {
 		store := setupRDBTestStore(t)
 		ctx := context.Background()
-		err := store.DeletePromptVersion(ctx, 99999)
+		_, err := store.DeletePromptVersion(ctx, 99999)
 		assert.ErrorIs(t, err, ErrNotFound)
 	})
 
@@ -4323,7 +4323,7 @@ func TestDeletePromptVersion(t *testing.T) {
 		nonLatestID := tree.VersionIDs[0]
 		latestID := tree.VersionIDs[1]
 
-		require.NoError(t, store.DeletePromptVersion(ctx, nonLatestID))
+		require.NoError(t, deleteErr(store.DeletePromptVersion(ctx, nonLatestID)))
 
 		// Non-latest version should be gone
 		_, err := store.GetPromptVersionByID(ctx, nonLatestID)
@@ -4344,7 +4344,7 @@ func TestDeletePromptVersion(t *testing.T) {
 		latestID := tree.VersionIDs[1]
 		prevID := tree.VersionIDs[0]
 
-		require.NoError(t, store.DeletePromptVersion(ctx, latestID))
+		require.NoError(t, deleteErr(store.DeletePromptVersion(ctx, latestID)))
 
 		// Previous version should now be latest
 		prev, err := store.GetPromptVersionByID(ctx, prevID)
@@ -4357,7 +4357,7 @@ func TestDeletePromptVersion(t *testing.T) {
 		ctx := context.Background()
 		tree := createTestPromptTree(t, store, ctx)
 
-		require.NoError(t, store.DeletePromptVersion(ctx, tree.VersionIDs[0]))
+		require.NoError(t, deleteErr(store.DeletePromptVersion(ctx, tree.VersionIDs[0])))
 
 		// Prompt should still exist
 		prompt, err := store.GetPromptByID(ctx, tree.PromptIDs[0])
@@ -6952,7 +6952,7 @@ func TestPerUserDiscovery_CascadesWithClientAndVirtualKey(t *testing.T) {
 	require.NotNil(t, got)
 
 	// Deleting the client removes the rest.
-	require.NoError(t, store.DeleteMCPClientConfig(ctx, "github-prod"))
+	require.NoError(t, deleteErr(store.DeleteMCPClientConfig(ctx, "github-prod")))
 	got, err = store.GetMCPPerUserDiscoveryByMode(ctx, schemas.MCPAuthModeUser, "user-42", "github-prod")
 	require.NoError(t, err)
 	assert.Nil(t, got)

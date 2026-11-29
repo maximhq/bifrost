@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 )
 
@@ -32,14 +33,15 @@ const (
 )
 
 // Governance kinds: virtual keys, the teams and customers they sit under, the budgets and rate
-// limits those hold, model configs, and virtual MCPs.
+// limits those hold, model configs, and virtual MCPs. A kind a config-store delete names in its
+// result takes the config store's spelling, so the result's refs need no translation.
 const (
-	KindVirtualKey  Kind = "virtual_key"
-	KindTeam        Kind = "team"
+	KindVirtualKey  Kind = configstore.RecordKindVirtualKey
+	KindTeam        Kind = configstore.RecordKindTeam
 	KindCustomer    Kind = "customer"
 	KindBudget      Kind = "budget"
 	KindRateLimit   Kind = "rate_limit"
-	KindModelConfig Kind = "model_config"
+	KindModelConfig Kind = configstore.RecordKindModelConfig
 	KindVirtualMCP  Kind = "virtual_mcp"
 )
 
@@ -59,9 +61,9 @@ const KindPricingOverride Kind = "pricing_override"
 const KindWebhookEndpoint Kind = "webhook_endpoint"
 
 // KindPrompt and KindPromptVersion name the prompt collections: prompts, and their versions with
-// their messages.
+// their messages. KindPrompt takes the config store's spelling, as the governance kinds do.
 const (
-	KindPrompt        Kind = "prompt"
+	KindPrompt        Kind = configstore.RecordKindPrompt
 	KindPromptVersion Kind = "prompt_version"
 )
 

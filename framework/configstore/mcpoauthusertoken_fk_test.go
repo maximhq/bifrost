@@ -81,7 +81,7 @@ func TestDeleteMCPClientConfig_LegacyOauthUserTokenRow(t *testing.T) {
 	require.NoError(t, db.Create(&client).Error)
 	seedLegacyOauthUserToken(t, db, "tok-legacy-1", client.ClientID, "cfg-legacy-1")
 
-	err := store.DeleteMCPClientConfig(ctx, client.ClientID)
+	_, err := store.DeleteMCPClientConfig(ctx, client.ClientID)
 	require.NoError(t, err, "a client with only a legacy oauth_user_tokens row must still be deletable")
 
 	var clientCount int64
@@ -201,7 +201,7 @@ func TestPostgresDeleteMCPClientConfig_LegacyOauthUserTokenRow(t *testing.T) {
 	// With the legacy constraint back in place, deletion must fail with the exact
 	// SQLSTATE 23503 the reported bug hit — proving this test can actually reproduce
 	// the original failure, not just assert the migration's after-state.
-	delErr := store.DeleteMCPClientConfig(ctx, client.ClientID)
+	_, delErr := store.DeleteMCPClientConfig(ctx, client.ClientID)
 	require.Error(t, delErr, "deletion must fail while the legacy FK constraint is in place")
 	assert.Contains(t, delErr.Error(), "23503", "failure must be the FK violation the reported bug hit")
 
@@ -219,7 +219,7 @@ func TestPostgresDeleteMCPClientConfig_LegacyOauthUserTokenRow(t *testing.T) {
 	// SQLSTATE 23503 reproduction, not a second proof of that function's internals.
 	require.NoError(t, db.Migrator().DropConstraint(&tables.TableOauthUserToken{}, "MCPClient"))
 
-	require.NoError(t, store.DeleteMCPClientConfig(ctx, client.ClientID),
+	require.NoError(t, deleteErr(store.DeleteMCPClientConfig(ctx, client.ClientID)),
 		"a client with only a legacy oauth_user_tokens row must be deletable once the constraint is dropped")
 
 	var clientCount int64

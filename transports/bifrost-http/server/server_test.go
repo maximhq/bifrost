@@ -97,7 +97,7 @@ func TestAgentRegistrationCallbacksRejectUninitializedGateway(t *testing.T) {
 		t.Fatalf("UpdateAgentRegistration error = %v, want %v", err, errAgentGatewayNotInitialized)
 	}
 
-	err = server.DeleteAgentRegistration(ctx, "fixture")
+	_, err = server.DeleteAgentRegistration(ctx, "fixture")
 	if !errors.Is(err, errAgentGatewayNotInitialized) {
 		t.Fatalf("DeleteAgentRegistration error = %v, want %v", err, errAgentGatewayNotInitialized)
 	}
@@ -384,7 +384,8 @@ func TestVirtualMCPAssignmentsFollowTheKey(t *testing.T) {
 	require.NoError(t, server.ReloadVirtualMCPAssignment(ctx, "vk-1", def.ID, false))
 	require.Empty(t, assignedVirtualMCPs(t, server, gs, "vk-1"))
 
-	require.NoError(t, store.DeleteVirtualMCP(ctx, def.ID))
+	_, err = store.DeleteVirtualMCP(ctx, def.ID)
+	require.NoError(t, err)
 	require.NoError(t, server.RemoveVirtualMCP(ctx, def.ID))
 	_, held = server.Config.LiveStore.Collections.VirtualMCPs.Get(registry.VirtualMCPKey(def.ID))
 	require.False(t, held, "the removed definition is gone")
@@ -446,7 +447,11 @@ func (*agentGatewayRouteStore) ListAgentRegistrations(context.Context) ([]schema
 func (*agentGatewayRouteStore) GetAgentRegistration(context.Context, string) (*schemas.AgentRegistration, error) {
 	return nil, agent.ErrNotFound
 }
-func (*agentGatewayRouteStore) DeleteAgentRegistration(context.Context, string) error { return nil }
+
+// DeleteAgentRegistration accepts every delete, naming no holders.
+func (*agentGatewayRouteStore) DeleteAgentRegistration(context.Context, string, ...*gorm.DB) (schemas.DeleteResult, error) {
+	return schemas.DeleteResult{}, nil
+}
 func (*agentGatewayRouteStore) ListDueAgentPushDeliveries(context.Context, time.Time, int) ([]schemas.AgentPushDelivery, error) {
 	return nil, nil
 }
@@ -1585,7 +1590,8 @@ type deleteObserver struct {
 	onDelete func(schemas.ModelProvider)
 }
 
-func (d *deleteObserver) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error {
+// DeleteProvider reports the provider to onDelete, then deletes it through the store.
+func (d *deleteObserver) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) (schemas.DeleteResult, error) {
 	d.onDelete(provider)
 	return d.ConfigStore.DeleteProvider(ctx, provider, tx...)
 }
@@ -3758,7 +3764,8 @@ func TestGovernanceWritesWithoutPluginReportItAndKeepLiveStore(t *testing.T) {
 	_, ok := config.LiveStore.Collections.Teams.Get("team-1")
 	require.True(t, ok, "the live store still follows the write")
 
-	require.NoError(t, config.ConfigStore.DeleteTeam(ctx, "team-1"))
+	_, err = config.ConfigStore.DeleteTeam(ctx, "team-1")
+	require.NoError(t, err)
 	require.EqualError(t, server.RemoveTeam(ctx, "team-1"), pluginErr.Error(), "the plugin's absence is reported")
 	_, ok = config.LiveStore.Collections.Teams.Get("team-1")
 	require.False(t, ok, "the live store still follows the delete")
@@ -3801,7 +3808,8 @@ func TestRemovingADeletedTeamOrCustomerClearsItsReferences(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "team-1", vk.TeamID)
 
-	require.NoError(t, cs.DeleteTeam(ctx, "team-1"))
+	_, err = cs.DeleteTeam(ctx, "team-1")
+	require.NoError(t, err)
 	require.NoError(t, server.RemoveTeam(ctx, "team-1"))
 	vk, ok = gs.GetVirtualKeyByID(ctx, "vk-team")
 	require.True(t, ok)
@@ -3810,7 +3818,8 @@ func TestRemovingADeletedTeamOrCustomerClearsItsReferences(t *testing.T) {
 	require.NoError(t, cs.CreateTeam(ctx, &configstoreTables.TableTeam{ID: "team-2", Name: "Data", CustomerID: schemas.Ptr("cust-1")}))
 	_, err = server.ReloadTeam(ctx, "team-2")
 	require.NoError(t, err)
-	require.NoError(t, cs.DeleteCustomer(ctx, "cust-1"))
+	_, err = cs.DeleteCustomer(ctx, "cust-1")
+	require.NoError(t, err)
 	require.NoError(t, server.RemoveCustomer(ctx, "cust-1"))
 	vk, ok = gs.GetVirtualKeyByID(ctx, "vk-cust")
 	require.True(t, ok)
@@ -3961,8 +3970,9 @@ type deleteProviderErrStore struct {
 	err error
 }
 
-func (s deleteProviderErrStore) DeleteProvider(context.Context, schemas.ModelProvider, ...*gorm.DB) error {
-	return s.err
+// DeleteProvider fails with err.
+func (s deleteProviderErrStore) DeleteProvider(context.Context, schemas.ModelProvider, ...*gorm.DB) (schemas.DeleteResult, error) {
+	return schemas.DeleteResult{}, s.err
 }
 
 // TestRemoveProviderStoreErrors pins that an already deleted provider is lib.ErrNotFound and any other store error is not.

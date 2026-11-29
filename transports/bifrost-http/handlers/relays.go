@@ -50,10 +50,11 @@ func (h *RelaysHandler) SetRedactedKeysResolver(resolver RedactedKeysResolver) {
 type RelayManager interface {
 	CreateRelay(ctx context.Context, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error)
 	UpdateRelay(ctx context.Context, name string, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error)
-	// DeleteRelay returns the ids of the virtual keys whose grants the delete took away. When the
-	// delete is saved but an in-memory follow-up fails, it returns those ids with an error wrapping
-	// a *lib.SavedNotAppliedError, which the handler answers as a saved delete whose memory is stale.
-	DeleteRelay(ctx context.Context, name string) ([]string, error)
+	// DeleteRelay returns the store's delete result, whose holders name the virtual keys whose
+	// grants the delete took away. When the delete is saved but an in-memory follow-up fails, it
+	// returns that result with an error wrapping a *lib.SavedNotAppliedError, which the handler
+	// answers as a saved delete whose memory is stale.
+	DeleteRelay(ctx context.Context, name string) (schemas.DeleteResult, error)
 }
 
 // NewRelaysHandler builds the handler. runtime, manager, config (with its client config) and
@@ -268,14 +269,14 @@ func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	// The keys whose cascade-deleted grants just disappeared stop carrying them in memory.
-	granted, err := h.manager.DeleteRelay(workCtx, name)
+	deleted, err := h.manager.DeleteRelay(workCtx, name)
 	followUpErr := err
 	if err != nil && !lib.IsSavedNotApplied(err) {
 		h.storeError(ctx, err)
 		return
 	}
 	lib.RecordAuditChange(ctx, "relay.deleted", "relay", name, name, endpointView(previous), nil)
-	if err := reloadGrantingVirtualKeys(workCtx, h.governanceManager, granted); err != nil {
+	if err := reloadGrantingVirtualKeys(workCtx, h.governanceManager, recordIDsOfKind(deleted.Holders, configstore.RecordKindVirtualKey)); err != nil {
 		followUpErr = errors.Join(followUpErr, err)
 	}
 	if followUpErr != nil {

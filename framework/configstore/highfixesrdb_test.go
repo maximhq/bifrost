@@ -145,7 +145,7 @@ func TestHighFixDeleteMCPClientConfigSetBased(t *testing.T) {
 			deletes := countStatements(t, db, func(sql string) bool {
 				return deleteTarget(sql) == "GOVERNANCE_VIRTUAL_KEY_MCP_CONFIGS"
 			})
-			require.NoError(t, ns.store.DeleteMCPClientConfig(ctx, target.ClientID))
+			require.NoError(t, deleteErr(ns.store.DeleteMCPClientConfig(ctx, target.ClientID)))
 			require.EqualValues(t, 1, deletes.count(), "VK assignments must be removed with one statement, not one per row")
 
 			var remainingTarget, remainingOther int64
@@ -244,7 +244,7 @@ func TestHighFixDeleteProviderCleansProviderConfigsSetBased(t *testing.T) {
 			vkpcDeletes := countStatements(t, db, func(sql string) bool {
 				return deleteTarget(sql) == "GOVERNANCE_VIRTUAL_KEY_PROVIDER_CONFIGS"
 			})
-			require.NoError(t, ns.store.DeleteProvider(ctx, "openai"))
+			require.NoError(t, deleteErr(ns.store.DeleteProvider(ctx, "openai")))
 			require.LessOrEqual(t, vkpcDeletes.count(), int64(1), "provider configs must be deleted set-based, not one statement per row")
 
 			require.Zero(t, countTableRows(t, db, "governance_virtual_key_provider_configs", "provider = ?", "openai"))
@@ -282,7 +282,7 @@ func TestHighFixUpdateProviderRemovedKeysSetBased(t *testing.T) {
 			require.EqualValues(t, 10, countTableRows(t, db, "governance_virtual_key_provider_config_keys", "table_key_id = ?", fx.keyIDs["k2"]))
 			require.EqualValues(t, 1, countTableRows(t, db, "config_keys", "key_id = ?", "k2"))
 
-			require.NoError(t, ns.store.DeleteProviderKey(ctx, "openai", "k2"))
+			require.NoError(t, deleteErr(ns.store.DeleteProviderKey(ctx, "openai", "k2")))
 			require.LessOrEqual(t, joinDeletes.count(), int64(1), "join rows must be deleted set-based, not one statement per provider config")
 			require.Zero(t, countTableRows(t, db, "governance_virtual_key_provider_config_keys", "table_key_id = ?", fx.keyIDs["k2"]))
 			require.EqualValues(t, 10, countTableRows(t, db, "governance_virtual_key_provider_config_keys", "table_key_id = ?", fx.keyIDs["k1"]))
@@ -290,7 +290,7 @@ func TestHighFixUpdateProviderRemovedKeysSetBased(t *testing.T) {
 			require.EqualValues(t, 20, countTableRows(t, db, "governance_virtual_key_provider_configs", ""))
 			require.Zero(t, countTableRows(t, db, "config_keys", "key_id = ?", "k2"))
 
-			require.NoError(t, ns.store.DeleteProviderKey(ctx, "openai", "k1"))
+			require.NoError(t, deleteErr(ns.store.DeleteProviderKey(ctx, "openai", "k1")))
 			require.Zero(t, countTableRows(t, db, "governance_virtual_key_provider_config_keys", "table_key_id = ?", fx.keyIDs["k1"]))
 			require.EqualValues(t, 10, countTableRows(t, db, "governance_virtual_key_provider_config_keys", "table_key_id = ?", fx.keyIDs["a1"]))
 		})

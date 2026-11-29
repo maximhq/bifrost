@@ -619,7 +619,8 @@ func TestRuntimeLifecycleTerminatesInFlightStreams(t *testing.T) {
 
 	t.Run("delete", func(t *testing.T) {
 		_, m, upstream, _ := inFlight(t)
-		require.NoError(t, m.Delete(context.Background(), "tasks"))
+		_, err := m.Delete(context.Background(), "tasks")
+		require.NoError(t, err)
 		waitClosed(t, "upstream stream", upstream.done)
 	})
 

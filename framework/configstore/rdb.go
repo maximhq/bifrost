@@ -1012,28 +1012,36 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 // budgets owned by the config, the config row, then the config's rate limit.
 // The rows are first locked FOR UPDATE in id order (same lock order as before),
 // then each child table is cleared with one set-based statement, so the cost no
-// longer grows by several round trips per VK.
-func (s *RDBConfigStore) cleanupVirtualKeyProviderConfigsForDeletedProvider(ctx context.Context, txDB *gorm.DB, provider string) error {
+// longer grows by several round trips per VK. It returns the IDs of the virtual
+// keys whose configs it removed, each once, read from the locked rows.
+func (s *RDBConfigStore) cleanupVirtualKeyProviderConfigsForDeletedProvider(ctx context.Context, txDB *gorm.DB, provider string) ([]string, error) {
 	type lockedConfig struct {
-		ID          uint
-		RateLimitID *string
+		ID           uint
+		VirtualKeyID string
+		RateLimitID  *string
 	}
 	var locked []lockedConfig
 	if err := dbForUpdate(txDB.WithContext(ctx)).
 		Model(&tables.TableVirtualKeyProviderConfig{}).
-		Select("id", "rate_limit_id").
+		Select("id", "virtual_key_id", "rate_limit_id").
 		Where("provider = ?", provider).
 		Order("id ASC").
 		Find(&locked).Error; err != nil {
-		return err
+		return nil, err
 	}
 	if len(locked) == 0 {
-		return nil
+		return nil, nil
 	}
 	rateLimitIDs := make([]string, 0, len(locked))
+	virtualKeyIDs := make([]string, 0, len(locked))
+	seen := make(map[string]struct{}, len(locked))
 	for _, c := range locked {
 		if c.RateLimitID != nil {
 			rateLimitIDs = append(rateLimitIDs, *c.RateLimitID)
+		}
+		if _, ok := seen[c.VirtualKeyID]; !ok {
+			seen[c.VirtualKeyID] = struct{}{}
+			virtualKeyIDs = append(virtualKeyIDs, c.VirtualKeyID)
 		}
 	}
 
@@ -1042,23 +1050,23 @@ func (s *RDBConfigStore) cleanupVirtualKeyProviderConfigsForDeletedProvider(ctx 
 	// Children before parents: join rows and budgets reference the config row.
 	if err := db.Where("table_virtual_key_provider_config_id IN (?)", providerConfigIDs).
 		Delete(&tables.TableVirtualKeyProviderConfigKey{}).Error; err != nil {
-		return err
+		return nil, err
 	}
 	if err := db.Where("provider_config_id IN (?)", providerConfigIDs).Delete(&tables.TableBudget{}).Error; err != nil {
-		return err
+		return nil, err
 	}
 	if err := db.Where("provider = ?", provider).Delete(&tables.TableVirtualKeyProviderConfig{}).Error; err != nil {
-		return err
+		return nil, err
 	}
 	// Rate limits last: the config rows held the FK to them. The ids travel as one
 	// bound parameter, so 100k configs never hit the bind-parameter limit.
 	if len(rateLimitIDs) > 0 {
 		inClause, arg := queryscope.InStrings(db, "id", rateLimitIDs)
 		if err := db.Where(inClause, arg).Delete(&tables.TableRateLimit{}).Error; err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return virtualKeyIDs, nil
 }
 
 // UpdateProvider writes a provider's settings and nothing else. It never creates, updates or
@@ -1144,12 +1152,21 @@ func (s *RDBConfigStore) AddProvider(ctx context.Context, provider schemas.Model
 	return nil
 }
 
-// DeleteProvider deletes a single provider and all its associated keys from the database.
-func (s *RDBConfigStore) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error {
+// DeleteProvider deletes a single provider and all its associated keys from the database. Its
+// result names the virtual keys whose provider configs went with it, as holders, and the model
+// configs scoped to the provider, as removed: no live-store link leads from a provider to them.
+func (s *RDBConfigStore) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) (schemas.DeleteResult, error) {
 	if len(tx) == 0 {
-		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
-			return s.DeleteProvider(ctx, provider, transaction)
+		var result schemas.DeleteResult
+		err := s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+			var err error
+			result, err = s.DeleteProvider(ctx, provider, transaction)
+			return err
 		})
+		if err != nil {
+			return schemas.DeleteResult{}, err
+		}
+		return result, nil
 	}
 
 	var txDB *gorm.DB
@@ -1158,13 +1175,14 @@ func (s *RDBConfigStore) DeleteProvider(ctx context.Context, provider schemas.Mo
 	var dbProvider tables.TableProvider
 	if err := dbForUpdate(txDB.WithContext(ctx)).Where("name = ?", string(provider)).First(&dbProvider).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
+			return schemas.DeleteResult{}, ErrNotFound
 		}
-		return err
+		return schemas.DeleteResult{}, err
 	}
 
-	if err := s.cleanupVirtualKeyProviderConfigsForDeletedProvider(ctx, txDB, dbProvider.Name); err != nil {
-		return err
+	virtualKeyIDs, err := s.cleanupVirtualKeyProviderConfigsForDeletedProvider(ctx, txDB, dbProvider.Name)
+	if err != nil {
+		return schemas.DeleteResult{}, err
 	}
 
 	// Store the budget and rate limit IDs before deleting
@@ -1174,30 +1192,55 @@ func (s *RDBConfigStore) DeleteProvider(ctx context.Context, provider schemas.Mo
 	// Delete the provider first (keys will be deleted due to CASCADE constraint)
 	if err := txDB.WithContext(ctx).Delete(&dbProvider).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
+			return schemas.DeleteResult{}, ErrNotFound
 		}
-		return err
+		return schemas.DeleteResult{}, err
 	}
 
 	// Delete the budget if it exists
 	if budgetID != nil {
 		if err := txDB.WithContext(ctx).Delete(&tables.TableBudget{}, "id = ?", *budgetID).Error; err != nil {
-			return err
+			return schemas.DeleteResult{}, err
 		}
 	}
 	// Delete the rate limit if it exists
 	if rateLimitID != nil {
 		if err := txDB.WithContext(ctx).Delete(&tables.TableRateLimit{}, "id = ?", *rateLimitID).Error; err != nil {
-			return err
+			return schemas.DeleteResult{}, err
 		}
 	}
 
 	// Clean up model configs scoped to this provider (and their owned budgets/rate-limits).
-	if err := s.deleteModelConfigsWhere(ctx, txDB, "provider = ?", string(provider)); err != nil {
-		return err
+	modelConfigIDs, err := s.deleteModelConfigsWhere(ctx, txDB, "provider = ?", string(provider))
+	if err != nil {
+		return schemas.DeleteResult{}, err
 	}
 
-	return nil
+	return schemas.DeleteResult{
+		Holders: recordRefsOf(RecordKindVirtualKey, virtualKeyIDs),
+		Removed: recordRefsOf(RecordKindModelConfig, modelConfigIDs),
+	}, nil
+}
+
+// recordRefsOf names the records of one kind with these IDs, nil when there are none.
+func recordRefsOf(kind string, ids []string) []schemas.RecordRef {
+	if len(ids) == 0 {
+		return nil
+	}
+	refs := make([]schemas.RecordRef, 0, len(ids))
+	for _, id := range ids {
+		refs = append(refs, schemas.RecordRef{Kind: kind, ID: id})
+	}
+	return refs
+}
+
+// runDelete runs fn in the caller's transaction when callerTx holds one, and otherwise in a
+// transaction of its own on db, bound to ctx.
+func runDelete(ctx context.Context, db *gorm.DB, callerTx []*gorm.DB, fn func(tx *gorm.DB) error) error {
+	if len(callerTx) > 0 && callerTx[0] != nil {
+		return fn(callerTx[0].WithContext(ctx))
+	}
+	return db.WithContext(ctx).Transaction(fn)
 }
 
 // GetProvidersConfig retrieves every provider's configuration from the database, without keys:
@@ -1383,12 +1426,20 @@ func (s *RDBConfigStore) UpdateProviderKey(ctx context.Context, provider schemas
 	return nil
 }
 
-// DeleteProviderKey deletes a single key for an existing provider.
-func (s *RDBConfigStore) DeleteProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, tx ...*gorm.DB) error {
+// DeleteProviderKey deletes a single key for an existing provider. Its result names, as holders, the
+// virtual keys whose provider configs listed the key: the delete takes the key out of those lists.
+func (s *RDBConfigStore) DeleteProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, tx ...*gorm.DB) (schemas.DeleteResult, error) {
 	if len(tx) == 0 {
-		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
-			return s.DeleteProviderKey(ctx, provider, keyID, transaction)
+		var result schemas.DeleteResult
+		err := s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+			var err error
+			result, err = s.DeleteProviderKey(ctx, provider, keyID, transaction)
+			return err
 		})
+		if err != nil {
+			return schemas.DeleteResult{}, err
+		}
+		return result, nil
 	}
 
 	var txDB *gorm.DB
@@ -1397,35 +1448,43 @@ func (s *RDBConfigStore) DeleteProviderKey(ctx context.Context, provider schemas
 	var dbProvider tables.TableProvider
 	if err := dbForUpdate(txDB.WithContext(ctx)).Where("name = ?", string(provider)).First(&dbProvider).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
+			return schemas.DeleteResult{}, ErrNotFound
 		}
-		return err
+		return schemas.DeleteResult{}, err
 	}
 	var dbKey tables.TableKey
 	if err := dbForUpdate(txDB.WithContext(ctx)).
 		Where("provider_id = ? AND key_id = ?", dbProvider.ID, keyID).
 		First(&dbKey).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
+			return schemas.DeleteResult{}, ErrNotFound
 		}
-		return err
+		return schemas.DeleteResult{}, err
+	}
+	var virtualKeyIDs []string
+	if err := txDB.WithContext(ctx).
+		Model(&tables.TableVirtualKeyProviderConfig{}).
+		Distinct().
+		Where("id IN (?)", txDB.Table("governance_virtual_key_provider_config_keys").Select("table_virtual_key_provider_config_id").Where("table_key_id = ?", dbKey.ID)).
+		Pluck("virtual_key_id", &virtualKeyIDs).Error; err != nil {
+		return schemas.DeleteResult{}, err
 	}
 	if err := txDB.WithContext(ctx).
 		Table("governance_virtual_key_provider_config_keys").
 		Where("table_key_id = ?", dbKey.ID).
 		Delete(nil).Error; err != nil {
-		return err
+		return schemas.DeleteResult{}, err
 	}
 
 	result := txDB.WithContext(ctx).Delete(&dbKey)
 	if result.Error != nil {
-		return result.Error
+		return schemas.DeleteResult{}, result.Error
 	}
 	if result.RowsAffected == 0 {
-		return ErrNotFound
+		return schemas.DeleteResult{}, ErrNotFound
 	}
 
-	return nil
+	return schemas.DeleteResult{Holders: recordRefsOf(RecordKindVirtualKey, virtualKeyIDs)}, nil
 }
 
 // GetProviders retrieves all providers from the database with their governance relationships.
@@ -2643,15 +2702,24 @@ func (s *RDBConfigStore) UpdateMCPClientConfig(ctx context.Context, id string, c
 	})
 }
 
-// DeleteMCPClientConfig deletes an MCP client configuration from the database.
-func (s *RDBConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) error {
-	return s.DB().Transaction(func(tx *gorm.DB) error {
+// DeleteMCPClientConfig deletes an MCP client configuration from the database. Its result names, as
+// holders, the virtual keys whose MCP configs granted the client: the delete removes those grants.
+func (s *RDBConfigStore) DeleteMCPClientConfig(ctx context.Context, id string, callerTx ...*gorm.DB) (schemas.DeleteResult, error) {
+	var virtualKeyIDs []string
+	runInTx := func(tx *gorm.DB) error {
 		// Find existing client
 		var existingClient tables.TableMCPClient
 		if err := dbForUpdate(tx.WithContext(ctx)).Where("client_id = ?", id).First(&existingClient).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return fmt.Errorf("MCP client with id '%s' %w", id, ErrNotFound)
 			}
+			return err
+		}
+
+		if err := tx.WithContext(ctx).Model(&tables.TableVirtualKeyMCPConfig{}).
+			Distinct().
+			Where("mcp_client_id = ?", existingClient.ID).
+			Pluck("virtual_key_id", &virtualKeyIDs).Error; err != nil {
 			return err
 		}
 
@@ -2718,7 +2786,11 @@ func (s *RDBConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) e
 		// which is why each needed its own explicit delete rather than
 		// relying on cascades.
 		return tx.WithContext(ctx).Delete(&existingClient).Error
-	})
+	}
+	if err := runDelete(ctx, s.DB(), callerTx, runInTx); err != nil {
+		return schemas.DeleteResult{}, err
+	}
+	return schemas.DeleteResult{Holders: recordRefsOf(RecordKindVirtualKey, virtualKeyIDs)}, nil
 }
 
 // GetVectorStoreConfig retrieves the vector store configuration from the database.
@@ -5180,14 +5252,30 @@ func (s *RDBConfigStore) SetVirtualMCPConfigIssues(ctx context.Context, id uint,
 }
 
 // DeleteVirtualMCP removes a Virtual MCP and its VK assignments (explicit, so it holds on any DB
-// regardless of FK cascade support).
-func (s *RDBConfigStore) DeleteVirtualMCP(ctx context.Context, id uint) error {
-	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+// regardless of FK cascade support), ErrNotFound when it does not exist. Its result names, as
+// holders, the virtual keys whose assignments it removed.
+func (s *RDBConfigStore) DeleteVirtualMCP(ctx context.Context, id uint, callerTx ...*gorm.DB) (schemas.DeleteResult, error) {
+	var virtualKeyIDs []string
+	runInTx := func(tx *gorm.DB) error {
+		if err := tx.Model(&tables.TableVirtualKeyVirtualMCP{}).Where("tool_group_id = ?", id).Pluck("virtual_key_id", &virtualKeyIDs).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("tool_group_id = ?", id).Delete(&tables.TableVirtualKeyVirtualMCP{}).Error; err != nil {
 			return err
 		}
-		return tx.Delete(&tables.TableVirtualMCP{}, id).Error
-	})
+		result := tx.Delete(&tables.TableVirtualMCP{}, id)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		return nil
+	}
+	if err := runDelete(ctx, s.DB(), callerTx, runInTx); err != nil {
+		return schemas.DeleteResult{}, err
+	}
+	return schemas.DeleteResult{Holders: recordRefsOf(RecordKindVirtualKey, virtualKeyIDs)}, nil
 }
 
 // AttachVirtualMCPToVirtualKey links a Virtual MCP to a VK, idempotently.
@@ -5495,40 +5583,52 @@ func (s *RDBConfigStore) UpdateTeam(ctx context.Context, team *tables.TableTeam,
 // DeleteTeam deletes a team from the database.
 // Owned budgets cascade via the governance_budgets.team_id FK.
 // Rate limit is a sibling row (team holds a FK to it) — deleted explicitly.
-func (s *RDBConfigStore) DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) error {
+// Its result names, as holders, the virtual keys the team held, whose team_id it clears.
+func (s *RDBConfigStore) DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) (schemas.DeleteResult, error) {
 	if len(tx) == 0 || tx[0] == nil {
-		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
-			return s.DeleteTeam(ctx, id, transaction)
+		var result schemas.DeleteResult
+		err := s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+			var err error
+			result, err = s.DeleteTeam(ctx, id, transaction)
+			return err
 		})
+		if err != nil {
+			return schemas.DeleteResult{}, err
+		}
+		return result, nil
 	}
 
 	txDB := tx[0]
 	var team tables.TableTeam
 	if err := dbForUpdate(txDB.WithContext(ctx)).Preload("RateLimit").First(&team, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
+			return schemas.DeleteResult{}, ErrNotFound
 		}
-		return err
+		return schemas.DeleteResult{}, err
+	}
+	var virtualKeyIDs []string
+	if err := txDB.WithContext(ctx).Model(&tables.TableVirtualKey{}).Where("team_id = ?", id).Pluck("id", &virtualKeyIDs).Error; err != nil {
+		return schemas.DeleteResult{}, err
 	}
 	// Set team_id to null for all virtual keys associated with the team
 	if err := txDB.WithContext(ctx).Model(&tables.TableVirtualKey{}).Where("team_id = ?", id).Update("team_id", nil).Error; err != nil {
-		return err
+		return schemas.DeleteResult{}, err
 	}
 	rateLimitID := team.RateLimitID
 	// Delete the team - owned budgets cascade via FK on governance_budgets.team_id
 	if err := txDB.WithContext(ctx).Delete(&tables.TableTeam{}, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
+			return schemas.DeleteResult{}, ErrNotFound
 		}
-		return err
+		return schemas.DeleteResult{}, err
 	}
 	// Delete the team's rate limit if it exists
 	if rateLimitID != nil {
 		if err := txDB.WithContext(ctx).Delete(&tables.TableRateLimit{}, "id = ?", *rateLimitID).Error; err != nil {
-			return err
+			return schemas.DeleteResult{}, err
 		}
 	}
-	return nil
+	return schemas.DeleteResult{Holders: recordRefsOf(RecordKindVirtualKey, virtualKeyIDs)}, nil
 }
 
 // GetCustomers retrieves all customers from the database.
@@ -5654,48 +5754,63 @@ func (s *RDBConfigStore) UpdateCustomer(ctx context.Context, customer *tables.Ta
 	return nil
 }
 
-// DeleteCustomer deletes a customer from the database.
-func (s *RDBConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) error {
+// DeleteCustomer deletes a customer from the database. Its result names, as holders, the teams and
+// virtual keys the customer held, whose customer_id it clears.
+func (s *RDBConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) (schemas.DeleteResult, error) {
 	if len(tx) == 0 || tx[0] == nil {
-		return s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
-			return s.DeleteCustomer(ctx, id, transaction)
+		var result schemas.DeleteResult
+		err := s.DB().WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+			var err error
+			result, err = s.DeleteCustomer(ctx, id, transaction)
+			return err
 		})
+		if err != nil {
+			return schemas.DeleteResult{}, err
+		}
+		return result, nil
 	}
 
 	txDB := tx[0]
 	var customer tables.TableCustomer
 	if err := dbForUpdate(txDB.WithContext(ctx)).Preload("RateLimit").First(&customer, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
+			return schemas.DeleteResult{}, ErrNotFound
 		}
-		return err
+		return schemas.DeleteResult{}, err
+	}
+	var teamIDs, virtualKeyIDs []string
+	if err := txDB.WithContext(ctx).Model(&tables.TableTeam{}).Where("customer_id = ?", id).Pluck("id", &teamIDs).Error; err != nil {
+		return schemas.DeleteResult{}, err
+	}
+	if err := txDB.WithContext(ctx).Model(&tables.TableVirtualKey{}).Where("customer_id = ?", id).Pluck("id", &virtualKeyIDs).Error; err != nil {
+		return schemas.DeleteResult{}, err
 	}
 	// Null out customer_id on associated VKs and teams before deleting the customer row.
 	if err := txDB.WithContext(ctx).Model(&tables.TableVirtualKey{}).Where("customer_id = ?", id).Update("customer_id", nil).Error; err != nil {
-		return err
+		return schemas.DeleteResult{}, err
 	}
 	// Set customer_id to null for all teams associated with the customer
 	if err := txDB.WithContext(ctx).Model(&tables.TableTeam{}).Where("customer_id = ?", id).Update("customer_id", nil).Error; err != nil {
-		return err
+		return schemas.DeleteResult{}, err
 	}
 	rateLimitID := customer.RateLimitID
 	// Explicitly delete owned budgets before the customer row. FK cascades cannot
 	// be relied on across all dialects for constraints added to pre-existing tables.
 	if err := txDB.WithContext(ctx).Where("customer_id = ?", id).Delete(&tables.TableBudget{}).Error; err != nil {
-		return err
+		return schemas.DeleteResult{}, err
 	}
 	if err := txDB.WithContext(ctx).Delete(&tables.TableCustomer{}, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
+			return schemas.DeleteResult{}, ErrNotFound
 		}
-		return err
+		return schemas.DeleteResult{}, err
 	}
 	if rateLimitID != nil {
 		if err := txDB.WithContext(ctx).Delete(&tables.TableRateLimit{}, "id = ?", *rateLimitID).Error; err != nil {
-			return err
+			return schemas.DeleteResult{}, err
 		}
 	}
-	return nil
+	return schemas.DeleteResult{Holders: append(recordRefsOf(RecordKindTeam, teamIDs), recordRefsOf(RecordKindVirtualKey, virtualKeyIDs)...)}, nil
 }
 
 // GetRateLimits retrieves all rate limits from the database.
@@ -6781,14 +6896,15 @@ func (s *RDBConfigStore) GetModelConfigByID(ctx context.Context, id string) (*ta
 // so every id list below travels as one bound parameter (queryscope.InStrings).
 // That is also why the owned budgets are loaded by an explicit query instead of
 // Preload("Budgets"), which would bind one parameter per config. The query runs
-// unlocked, exactly like the preload it replaces.
-func (s *RDBConfigStore) deleteModelConfigsWhere(ctx context.Context, txDB *gorm.DB, query string, args ...any) error {
+// unlocked, exactly like the preload it replaces. It returns the IDs of the model
+// configs it deleted.
+func (s *RDBConfigStore) deleteModelConfigsWhere(ctx context.Context, txDB *gorm.DB, query string, args ...any) ([]string, error) {
 	var modelConfigs []tables.TableModelConfig
 	if err := dbForUpdate(txDB.WithContext(ctx)).Order("id").Where(query, args...).Find(&modelConfigs).Error; err != nil {
-		return err
+		return nil, err
 	}
 	if len(modelConfigs) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	mcIDs := make([]string, 0, len(modelConfigs))
@@ -6801,7 +6917,7 @@ func (s *RDBConfigStore) deleteModelConfigsWhere(ctx context.Context, txDB *gorm
 	if err := txDB.WithContext(ctx).Model(&tables.TableBudget{}).
 		Where(queryscope.InStrings(txDB, "model_config_id", mcIDs)).
 		Pluck("id", &ownedBudgetIDs).Error; err != nil {
-		return err
+		return nil, err
 	}
 	budgetIDs = append(budgetIDs, ownedBudgetIDs...)
 	for i := range modelConfigs {
@@ -6814,19 +6930,19 @@ func (s *RDBConfigStore) deleteModelConfigsWhere(ctx context.Context, txDB *gorm
 	}
 
 	if err := txDB.WithContext(ctx).Where(queryscope.InStrings(txDB, "id", mcIDs)).Delete(&tables.TableModelConfig{}).Error; err != nil {
-		return err
+		return nil, err
 	}
 	if len(budgetIDs) > 0 {
 		if err := txDB.WithContext(ctx).Where(queryscope.InStrings(txDB, "id", budgetIDs)).Delete(&tables.TableBudget{}).Error; err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if len(rateLimitIDs) > 0 {
 		if err := txDB.WithContext(ctx).Where(queryscope.InStrings(txDB, "id", rateLimitIDs)).Delete(&tables.TableRateLimit{}).Error; err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return mcIDs, nil
 }
 
 // DeleteModelConfigsForScope removes all model configs targeting a given scope owner
@@ -6841,7 +6957,8 @@ func (s *RDBConfigStore) DeleteModelConfigsForScope(ctx context.Context, txDB *g
 	if txDB == nil {
 		return fmt.Errorf("DeleteModelConfigsForScope requires the owner-delete transaction, got nil tx")
 	}
-	return s.deleteModelConfigsWhere(ctx, txDB, "scope = ? AND scope_id = ?", scope, scopeID)
+	_, err := s.deleteModelConfigsWhere(ctx, txDB, "scope = ? AND scope_id = ?", scope, scopeID)
+	return err
 }
 
 // GetModelConfigsForScope loads all model configs (and their Budgets/RateLimit) targeting a given

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"gorm.io/gorm"
@@ -85,9 +86,12 @@ func (s *RDBConfigStore) UpdateFolder(ctx context.Context, folder *tables.TableF
 // The cascade removes every prompt in the folder, so when ctx carries a row-visibility scope the
 // delete is refused with ErrFolderHasHiddenPrompts if the folder holds a prompt that scope hides.
 // The check runs inside the transaction after the folder row is locked, so a prompt moved into the
-// folder concurrently either lands before the check (and refuses the delete) or waits for it.
-func (s *RDBConfigStore) DeleteFolder(ctx context.Context, id string) error {
-	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+// folder concurrently either lands before the check (and refuses the delete) or waits for it. The
+// delete runs in the caller's transaction when one is given. Its result names, as removed, the
+// prompts the cascade took with the folder.
+func (s *RDBConfigStore) DeleteFolder(ctx context.Context, id string, callerTx ...*gorm.DB) (schemas.DeleteResult, error) {
+	var promptIDs []string
+	runInTx := func(tx *gorm.DB) error {
 		// Check folder exists, locking its row on Postgres: moving a prompt into it takes a key
 		// share lock on this row through the folder_id foreign key, so the move waits. SQLite
 		// already runs one writer at a time.
@@ -105,6 +109,9 @@ func (s *RDBConfigStore) DeleteFolder(ctx context.Context, id string) error {
 		if err := s.assertFolderPromptsInScope(ctx, tx, id); err != nil {
 			return err
 		}
+		if err := tx.Model(&tables.TablePrompt{}).Where("folder_id = ?", id).Pluck("id", &promptIDs).Error; err != nil {
+			return err
+		}
 
 		// PostgreSQL: ON DELETE CASCADE handles all child deletions
 		if s.DB().Dialector.Name() == "postgres" {
@@ -112,11 +119,6 @@ func (s *RDBConfigStore) DeleteFolder(ctx context.Context, id string) error {
 		}
 
 		// SQLite: manual cascade deletion
-		var promptIDs []string
-		if err := tx.Model(&tables.TablePrompt{}).Where("folder_id = ?", id).Pluck("id", &promptIDs).Error; err != nil {
-			return err
-		}
-
 		if len(promptIDs) > 0 {
 			// Delete version messages
 			if err := tx.Where("prompt_id IN ?", promptIDs).Delete(&tables.TablePromptVersionMessage{}).Error; err != nil {
@@ -142,7 +144,11 @@ func (s *RDBConfigStore) DeleteFolder(ctx context.Context, id string) error {
 
 		// Delete the folder
 		return tx.Delete(&folder).Error
-	})
+	}
+	if err := runDelete(ctx, s.DB(), callerTx, runInTx); err != nil {
+		return schemas.DeleteResult{}, err
+	}
+	return schemas.DeleteResult{Removed: recordRefsOf(RecordKindPrompt, promptIDs)}, nil
 }
 
 // assertFolderPromptsInScope returns ErrFolderHasHiddenPrompts when the folder holds a prompt the
@@ -329,7 +335,10 @@ func (s *RDBConfigStore) DeletePrompt(ctx context.Context, id string) error {
 // Note this deliberately re-reads the parent per call rather than trusting a scope filter to
 // have been applied upstream: attaching a scope to a context does not retroactively restrict a
 // query built from the unscoped handle, which is exactly how these reads came to leak.
-func (s *RDBConfigStore) assertPromptInScope(ctx context.Context, promptID string) error {
+//
+// It reads through tx when one is given, so a check inside a transaction sees that transaction's
+// rows, and through s.DB() otherwise.
+func (s *RDBConfigStore) assertPromptInScope(ctx context.Context, promptID string, tx ...*gorm.DB) error {
 	if promptID == "" {
 		return ErrNotFound
 	}
@@ -337,7 +346,7 @@ func (s *RDBConfigStore) assertPromptInScope(ctx context.Context, promptID strin
 	// which SQL evaluates independently of the SELECT list, so the projection can be narrowed
 	// to the key without affecting what any scope can filter on.
 	var prompt tables.TablePrompt
-	if err := s.ScopedDB(ctx).Select("prompts.id").First(&prompt, "prompts.id = ?", promptID).Error; err != nil {
+	if err := s.ScopedDB(ctx, tx...).Select("prompts.id").First(&prompt, "prompts.id = ?", promptID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrNotFound
 		}
@@ -467,23 +476,31 @@ func (s *RDBConfigStore) CreatePromptVersion(ctx context.Context, version *table
 }
 
 // DeletePromptVersion deletes a version and promotes the previous version to latest if needed.
-// PostgreSQL uses native ON DELETE CASCADE for messages; SQLite requires manual cascade.
-func (s *RDBConfigStore) DeletePromptVersion(ctx context.Context, id uint) error {
-	// Resolved and checked before the transaction opens, not inside it: assertPromptInScope
-	// queries through s.DB(), a different handle from tx, so asking inside the transaction
-	// reads outside its snapshot - and on SQLite does not see the transaction's database at
-	// all. The parent is only knowable once the child is read, hence the extra lookup.
+// PostgreSQL uses native ON DELETE CASCADE for messages; SQLite requires manual cascade. The
+// delete runs in the caller's transaction when one is given. Its result names, as a holder, the
+// version's prompt, whose latest version can change.
+func (s *RDBConfigStore) DeletePromptVersion(ctx context.Context, id uint, callerTx ...*gorm.DB) (schemas.DeleteResult, error) {
+	// Without a caller's transaction the version is resolved and checked through s.DB() before this
+	// delete's own transaction opens: asking through s.DB() inside it would read outside its
+	// snapshot - and on SQLite would not see the transaction's database at all. With a caller's
+	// transaction the check reads through that handle, so it sees what the caller wrote. The parent
+	// is only knowable once the child is read, hence the extra lookup.
+	check := s.DB()
+	if len(callerTx) > 0 && callerTx[0] != nil {
+		check = callerTx[0]
+	}
 	var version tables.TablePromptVersion
-	if err := s.DB().WithContext(ctx).Select("prompt_id").First(&version, "id = ?", id).Error; err != nil {
+	if err := check.WithContext(ctx).Select("prompt_id").First(&version, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrNotFound
+			return schemas.DeleteResult{}, ErrNotFound
 		}
-		return err
+		return schemas.DeleteResult{}, err
 	}
-	if err := s.assertPromptInScope(ctx, version.PromptID); err != nil {
-		return err
+	if err := s.assertPromptInScope(ctx, version.PromptID, check); err != nil {
+		return schemas.DeleteResult{}, err
 	}
-	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	var promptID string
+	runInTx := func(tx *gorm.DB) error {
 		// Get the version to check if it's latest
 		var version tables.TablePromptVersion
 		if err := tx.First(&version, "id = ?", id).Error; err != nil {
@@ -492,6 +509,7 @@ func (s *RDBConfigStore) DeletePromptVersion(ctx context.Context, id uint) error
 			}
 			return err
 		}
+		promptID = version.PromptID
 
 		// SQLite: manually delete version messages (PostgreSQL CASCADE handles this)
 		if s.DB().Dialector.Name() != "postgres" {
@@ -522,7 +540,11 @@ func (s *RDBConfigStore) DeletePromptVersion(ctx context.Context, id uint) error
 		}
 
 		return nil
-	})
+	}
+	if err := runDelete(ctx, s.DB(), callerTx, runInTx); err != nil {
+		return schemas.DeleteResult{}, err
+	}
+	return schemas.DeleteResult{Holders: recordRefsOf(RecordKindPrompt, []string{promptID})}, nil
 }
 
 // ============================================================================

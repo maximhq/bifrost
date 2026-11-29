@@ -234,7 +234,7 @@ func TestVaultCallbacks_RelaySecrets(t *testing.T) {
 	require.Equal(t, schemas.SecretTypeVault, raw.CredentialValue.SecretType, "the column holds the vault ref, not plaintext or ciphertext")
 	require.True(t, strings.Contains(raw.ExtraHeadersJSON, "vault."+base+"/extra_headers/X-Tenant"))
 
-	require.NoError(t, store.DeleteRelay(context.Background(), "tavily"))
+	require.NoError(t, deleteErr(store.DeleteRelay(context.Background(), "tavily")))
 	require.Contains(t, *removed, base+"/credential_value", "a delete removes the endpoint's vault secrets")
 	require.Contains(t, *removed, base+"/extra_headers/X-Tenant")
 }

@@ -887,10 +887,10 @@ func (m *MockConfigStore) UpdateProvider(ctx context.Context, provider schemas.M
 }
 
 // DeleteProvider removes a provider and its keys.
-func (m *MockConfigStore) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error {
+func (m *MockConfigStore) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) (schemas.DeleteResult, error) {
 	delete(m.providers, provider)
 	delete(m.providerKeys, provider)
-	return nil
+	return schemas.DeleteResult{}, nil
 }
 
 // setProviderKeys stores a provider's keys, making the key map on first use so a mock built as a
@@ -935,18 +935,18 @@ func (m *MockConfigStore) UpdateProviderKey(ctx context.Context, provider schema
 }
 
 // DeleteProviderKey removes the key with keyID from a stored provider's keys.
-func (m *MockConfigStore) DeleteProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, tx ...*gorm.DB) error {
+func (m *MockConfigStore) DeleteProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, tx ...*gorm.DB) (schemas.DeleteResult, error) {
 	if _, ok := m.providers[provider]; !ok {
-		return configstore.ErrNotFound
+		return schemas.DeleteResult{}, configstore.ErrNotFound
 	}
 	keys := m.providerKeys[provider]
 	for i := range keys {
 		if keys[i].ID == keyID {
 			m.setProviderKeys(provider, append(keys[:i:i], keys[i+1:]...))
-			return nil
+			return schemas.DeleteResult{}, nil
 		}
 	}
-	return configstore.ErrNotFound
+	return schemas.DeleteResult{}, configstore.ErrNotFound
 }
 
 // MCP config
@@ -1086,7 +1086,8 @@ func (m *MockConfigStore) GetProtectedMCPLibrarySlugs(ctx context.Context) ([]st
 	return []string{}, nil
 }
 
-func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) error {
+// DeleteMCPClientConfig drops the client with this ID, naming no holders.
+func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string, tx ...*gorm.DB) (schemas.DeleteResult, error) {
 	filtered := make([]*schemas.MCPClientConfig, 0, len(m.mcpClients))
 	for _, client := range m.mcpClients {
 		if client == nil || client.ID != id {
@@ -1094,7 +1095,7 @@ func (m *MockConfigStore) DeleteMCPClientConfig(ctx context.Context, id string) 
 		}
 	}
 	m.mcpClients = filtered
-	return nil
+	return schemas.DeleteResult{}, nil
 }
 
 // Governance config
@@ -1240,8 +1241,9 @@ func (m *MockConfigStore) UpdateCustomer(ctx context.Context, customer *tables.T
 	return nil
 }
 
-func (m *MockConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) error {
-	return nil
+// DeleteCustomer accepts every delete, naming no holders.
+func (m *MockConfigStore) DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) (schemas.DeleteResult, error) {
+	return schemas.DeleteResult{}, nil
 }
 
 func (m *MockConfigStore) GetCustomer(ctx context.Context, id string, tx ...*gorm.DB) (*tables.TableCustomer, error) {
@@ -1269,8 +1271,9 @@ func (m *MockConfigStore) UpdateTeam(ctx context.Context, team *tables.TableTeam
 	return nil
 }
 
-func (m *MockConfigStore) DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) error {
-	return nil
+// DeleteTeam accepts every delete, naming no holders.
+func (m *MockConfigStore) DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) (schemas.DeleteResult, error) {
+	return schemas.DeleteResult{}, nil
 }
 
 func (m *MockConfigStore) GetTeam(ctx context.Context, id string, tx ...*gorm.DB) (*tables.TableTeam, error) {
@@ -1334,8 +1337,9 @@ func (m *MockConfigStore) GetAgentRegistration(ctx context.Context, name string)
 	return nil, nil
 }
 
-func (m *MockConfigStore) DeleteAgentRegistration(ctx context.Context, name string) error {
-	return nil
+// DeleteAgentRegistration accepts every delete, naming no holders.
+func (m *MockConfigStore) DeleteAgentRegistration(ctx context.Context, name string, tx ...*gorm.DB) (schemas.DeleteResult, error) {
+	return schemas.DeleteResult{}, nil
 }
 
 func (m *MockConfigStore) SaveAgentPushConfig(ctx context.Context, config *schemas.AgentPushConfig) error {
@@ -2720,7 +2724,11 @@ func (m *MockConfigStore) CreateFolder(ctx context.Context, folder *tables.Table
 func (m *MockConfigStore) UpdateFolder(ctx context.Context, folder *tables.TableFolder) error {
 	return nil
 }
-func (m *MockConfigStore) DeleteFolder(ctx context.Context, id string) error { return nil }
+
+// DeleteFolder accepts every delete, naming nothing removed.
+func (m *MockConfigStore) DeleteFolder(ctx context.Context, id string, tx ...*gorm.DB) (schemas.DeleteResult, error) {
+	return schemas.DeleteResult{}, nil
+}
 
 // Prompt Repository - Prompts
 func (m *MockConfigStore) GetPrompts(ctx context.Context, folderID *string) ([]tables.TablePrompt, error) {
@@ -2756,7 +2764,11 @@ func (m *MockConfigStore) GetLatestPromptVersion(ctx context.Context, promptID s
 func (m *MockConfigStore) CreatePromptVersion(ctx context.Context, version *tables.TablePromptVersion) error {
 	return nil
 }
-func (m *MockConfigStore) DeletePromptVersion(ctx context.Context, id uint) error { return nil }
+
+// DeletePromptVersion accepts every delete, naming no holders.
+func (m *MockConfigStore) DeletePromptVersion(ctx context.Context, id uint, tx ...*gorm.DB) (schemas.DeleteResult, error) {
+	return schemas.DeleteResult{}, nil
+}
 
 // Skills Repository
 func (m *MockConfigStore) CreateSkill(ctx context.Context, skill *tables.TableSkill, version string, objectStore objectstore.ObjectStore) error {
@@ -22540,7 +22552,7 @@ func TestProviderPrefixRegistration_ConfigLifecycle(t *testing.T) {
 	if !schemas.IsKnownProvider(string(provider)) {
 		t.Fatal("refreshed configuration did not register its prefix")
 	}
-	if err := store.DeleteProvider(ctx, provider); err != nil {
+	if _, err := store.DeleteProvider(ctx, provider); err != nil {
 		t.Fatal(err)
 	}
 	if err := cfg.RemoveProvider(context.WithValue(ctx, schemas.BifrostContextKeySkipDBUpdate, true), provider); err != nil {
@@ -22690,9 +22702,9 @@ type mockConfigStoreDeleteProvider struct {
 }
 
 // DeleteProvider fails with deleteProviderErr when it is set, and deletes through otherwise.
-func (m *mockConfigStoreDeleteProvider) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error {
+func (m *mockConfigStoreDeleteProvider) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) (schemas.DeleteResult, error) {
 	if m.deleteProviderErr != nil {
-		return m.deleteProviderErr
+		return schemas.DeleteResult{}, m.deleteProviderErr
 	}
 	return m.ConfigStore.DeleteProvider(ctx, provider, tx...)
 }
@@ -25864,7 +25876,8 @@ func TestReconcileFileVirtualMCPsForClient_ReRegisteredClient(t *testing.T) {
 	cfg.rememberFileVirtualMCPs(fileVMCPs)
 	require.NoError(t, reconcileVirtualMCPsConfig(ctx, store, fileVMCPs, false))
 
-	require.NoError(t, store.DeleteMCPClientConfig(ctx, "client-old"))
+	_, err := store.DeleteMCPClientConfig(ctx, "client-old")
+	require.NoError(t, err)
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-new", Name: "jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}))
@@ -28229,7 +28242,8 @@ func TestRemoveMCPClient_DropsItsCatalogPricing(t *testing.T) {
 	assert.Equal(t, 0.25, price.CostPerExecution)
 
 	// The caller deletes the row before it removes the client.
-	require.NoError(t, cfg.ConfigStore.DeleteMCPClientConfig(context.Background(), stored.ID))
+	_, err = cfg.ConfigStore.DeleteMCPClientConfig(context.Background(), stored.ID)
+	require.NoError(t, err)
 	require.NoError(t, cfg.RemoveMCPClient(context.Background(), stored.ID))
 	_, priced = catalog.GetPricingData("petstore", "listPets")
 	assert.False(t, priced, "the deleted client's price is gone")

@@ -634,3 +634,15 @@ func reloadGrantingVirtualKeys(ctx context.Context, governanceManager Governance
 	}
 	return governanceManager.ReloadVirtualKeys(ctx, ids)
 }
+
+// recordIDsOfKind lists the IDs of the records of one kind among refs, such as the virtual keys
+// among a delete's holders.
+func recordIDsOfKind(refs []schemas.RecordRef, kind string) []string {
+	var ids []string
+	for _, ref := range refs {
+		if ref.Kind == kind {
+			ids = append(ids, ref.ID)
+		}
+	}
+	return ids
+}

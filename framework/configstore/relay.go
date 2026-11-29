@@ -95,9 +95,14 @@ func (s *RDBConfigStore) UpdateRelay(ctx context.Context, cfg *schemas.RelayConf
 }
 
 // DeleteRelay removes an endpoint, its grants and its vault-owned secrets, ErrNotFound
-// when it does not exist.
-func (s *RDBConfigStore) DeleteRelay(ctx context.Context, name string) error {
-	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+// when it does not exist. Its result names, as holders, the virtual keys whose grants it
+// removed.
+func (s *RDBConfigStore) DeleteRelay(ctx context.Context, name string, callerTx ...*gorm.DB) (schemas.DeleteResult, error) {
+	var virtualKeyIDs []string
+	runInTx := func(tx *gorm.DB) error {
+		if err := tx.Model(&tables.TableVirtualKeyRelayGrant{}).Where("relay_name = ?", name).Order("virtual_key_id ASC").Pluck("virtual_key_id", &virtualKeyIDs).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("relay_name = ?", name).Delete(&tables.TableVirtualKeyRelayGrant{}).Error; err != nil {
 			return err
 		}
@@ -111,7 +116,11 @@ func (s *RDBConfigStore) DeleteRelay(ctx context.Context, name string) error {
 			return err
 		}
 		return tx.Delete(&row).Error
-	})
+	}
+	if err := runDelete(ctx, s.DB(), callerTx, runInTx); err != nil {
+		return schemas.DeleteResult{}, err
+	}
+	return schemas.DeleteResult{Holders: recordRefsOf(RecordKindVirtualKey, virtualKeyIDs)}, nil
 }
 
 // GetRelayConfigHashes returns the stored config.json hash of every endpoint by name.
@@ -125,14 +134,6 @@ func (s *RDBConfigStore) GetRelayConfigHashes(ctx context.Context) (map[string]s
 		out[row.Name] = row.ConfigHash
 	}
 	return out, nil
-}
-
-// GetRelayGrantedVirtualKeyIDs lists the virtual keys holding an explicit grant on an
-// endpoint, so an endpoint delete can reload exactly those keys.
-func (s *RDBConfigStore) GetRelayGrantedVirtualKeyIDs(ctx context.Context, name string) ([]string, error) {
-	var ids []string
-	err := s.DB().WithContext(ctx).Model(&tables.TableVirtualKeyRelayGrant{}).Where("relay_name = ?", name).Order("virtual_key_id ASC").Pluck("virtual_key_id", &ids).Error
-	return ids, err
 }
 
 // ReplaceVirtualKeyRelayGrants sets the exact list of endpoints a virtual key may call

@@ -329,7 +329,12 @@ func (h *VirtualMCPHandler) deleteVirtualMCP(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, "failed to read the virtual keys assigned this Virtual MCP, so nothing was deleted")
 		return
 	}
-	if err := h.store.ConfigStore.DeleteVirtualMCP(ctx, id); err != nil {
+	if _, err := h.store.ConfigStore.DeleteVirtualMCP(ctx, id); err != nil {
+		// A definition gone since the read above was deleted elsewhere: 404, memory untouched.
+		if errors.Is(err, configstore.ErrNotFound) {
+			h.sendLookupError(ctx, err)
+			return
+		}
 		h.logger.Error("failed to delete virtual MCP: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
 		return

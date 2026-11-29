@@ -114,7 +114,7 @@ func TestMCPClientConfigUnknownIDReturnsNotFound(t *testing.T) {
 	s := setupRDBTestStore(t)
 	ctx := context.Background()
 
-	err := s.DeleteMCPClientConfig(ctx, "does-not-exist")
+	_, err := s.DeleteMCPClientConfig(ctx, "does-not-exist")
 	assert.ErrorIs(t, err, ErrNotFound)
 	assert.ErrorContains(t, err, "does-not-exist")
 

@@ -97,7 +97,7 @@ func TestAgentRegistrationPersistenceAndReload(t *testing.T) {
 	require.EqualError(t, store.CreateAgentRegistration(ctx, &duplicate), "duplicate virtual key ID: vk-1")
 	_, err = store.GetAgentRegistration(ctx, duplicate.Name)
 	require.ErrorIs(t, err, ErrNotFound)
-	require.NoError(t, store.DeleteAgentRegistration(ctx, reg.Name))
+	require.NoError(t, deleteErr(store.DeleteAgentRegistration(ctx, reg.Name)))
 	_, err = store.GetAgentRegistration(ctx, reg.Name)
 	require.ErrorIs(t, err, ErrNotFound)
 }

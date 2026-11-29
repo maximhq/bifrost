@@ -143,7 +143,8 @@ func TestInListLimitDeleteModelConfigsWhere(t *testing.T) {
 			}).Error)
 
 			err := db.Transaction(func(tx *gorm.DB) error {
-				return ns.store.deleteModelConfigsWhere(ctx, tx, "provider = ?", "openai")
+				_, err := ns.store.deleteModelConfigsWhere(ctx, tx, "provider = ?", "openai")
+				return err
 			})
 			require.NoError(t, err)
 

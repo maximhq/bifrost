@@ -396,7 +396,8 @@ func TestRemoveProviderKeyCatchesUpWhenTheRowIsAlreadyGone(t *testing.T) {
 	cfg.client = newNoopProviderClient(t, cfg)
 
 	// The row is deleted but memory was never refreshed, so it still holds the key.
-	require.NoError(t, cfg.ConfigStore.DeleteProviderKey(ctx, schemas.OpenAI, "k2"))
+	_, err := cfg.ConfigStore.DeleteProviderKey(ctx, schemas.OpenAI, "k2")
+	require.NoError(t, err)
 	_, ok := storedKey(cfg, schemas.OpenAI, "k2")
 	require.True(t, ok)
 
@@ -413,7 +414,8 @@ func TestRemoveProviderKeyCatchesUpWhenTheRowIsAlreadyGone(t *testing.T) {
 
 	// With the provider's row gone too the answer stays not found and the key is dropped. A key
 	// delete never reads its provider, so the provider record stays until its own delete arrives.
-	require.NoError(t, cfg.ConfigStore.DeleteProvider(ctx, schemas.OpenAI))
+	_, err = cfg.ConfigStore.DeleteProvider(ctx, schemas.OpenAI)
+	require.NoError(t, err)
 	require.ErrorIs(t, cfg.RemoveProviderKey(ctx, schemas.OpenAI, "k1"), ErrNotFound)
 	_, ok = storedKey(cfg, schemas.OpenAI, "k1")
 	require.False(t, ok)
@@ -457,10 +459,10 @@ func (s writeThenFailReads) UpdateProviderKey(ctx context.Context, provider sche
 }
 
 // DeleteProviderKey deletes the key, then makes reads fail.
-func (s writeThenFailReads) DeleteProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, tx ...*gorm.DB) error {
-	err := s.ConfigStore.DeleteProviderKey(ctx, provider, keyID, tx...)
+func (s writeThenFailReads) DeleteProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, tx ...*gorm.DB) (schemas.DeleteResult, error) {
+	result, err := s.ConfigStore.DeleteProviderKey(ctx, provider, keyID, tx...)
 	s.reads.on.Store(true)
-	return err
+	return result, err
 }
 
 // TestRemoveProviderKeyDropsTheKeyWithoutReadingTheDatabase checks that a key delete drops the key
@@ -490,6 +492,47 @@ func TestRemoveProviderKeyDropsTheKeyWithoutReadingTheDatabase(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"k1"}, []string{keys[0].ID}, "the deleted key is no longer served")
 	require.Len(t, keys, 1)
+}
+
+// TestRemoveAfterDeleteStandsWhenTheHolderRereadFails checks that a committed delete's removal
+// reaches memory without a read, while its holder re-read fails: the removed record is gone, the
+// holder keeps its previous record, and the error says the delete was saved but not loaded.
+func TestRemoveAfterDeleteStandsWhenTheHolderRereadFails(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {
+			{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1},
+			{ID: "k2", Name: "second", Value: *schemas.NewSecretVar("sk-2"), Models: schemas.WhiteList{"*"}, Weight: 1},
+		},
+	})
+	_, err := cfg.ConfigStore.DeleteProviderKey(ctx, schemas.OpenAI, "k2")
+	require.NoError(t, err)
+	reads := &failingReads{}
+	for _, table := range []string{"config_keys", "config_providers"} {
+		reads.install(t, cfg.ConfigStore.DB(), table)
+	}
+	reads.on.Store(true)
+
+	removed, holders := DeleteResultRefs(schemas.DeleteResult{
+		Removed: []schemas.RecordRef{{Kind: string(livestore.KindProviderKey), ID: "k2"}},
+		Holders: []schemas.RecordRef{{Kind: string(livestore.KindProvider), ID: string(schemas.OpenAI)}},
+	})
+	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	err = RemoveAfterDelete(short, cfg.LiveStore, removed, holders)
+	require.Error(t, err)
+	require.True(t, IsSavedNotApplied(err), "the delete is saved but not loaded: %v", err)
+	require.NotZero(t, reads.failed.Load(), "the holder was re-read")
+
+	_, ok := storedKey(cfg, schemas.OpenAI, "k2")
+	require.False(t, ok, "the removal stands although the holder read failed")
+	_, ok = storedKey(cfg, schemas.OpenAI, "k1")
+	require.True(t, ok, "the holder's other children stay")
+	_, ok = cfg.LiveStore.Collections.Providers.Get(string(schemas.OpenAI))
+	require.True(t, ok, "the holder keeps its previous record")
 }
 
 // TestProviderKeyWritesRetryAFailedReread checks that a key write re-reads its row with AdminRetry:
@@ -570,7 +613,8 @@ func TestProviderSettingsUpdateKeepsKeyRowsAsStored(t *testing.T) {
 	}
 
 	// k2's row is deleted but memory was never refreshed, so it still holds the key.
-	require.NoError(t, cfg.ConfigStore.DeleteProviderKey(ctx, schemas.OpenAI, "k2"))
+	_, err := cfg.ConfigStore.DeleteProviderKey(ctx, schemas.OpenAI, "k2")
+	require.NoError(t, err)
 	_, ok := storedKey(cfg, schemas.OpenAI, "k2")
 	require.True(t, ok)
 	saveSettings([]string{"k1"}, "a settings save must not bring the deleted key back")
@@ -782,7 +826,8 @@ func TestMCPClientWritesReachMemoryThroughTheDatabase(t *testing.T) {
 	_, ok = c.LiveStore.Collections.MCPClients.GetBy(registry.MCPClientByName, "docs")
 	require.False(t, ok, "and the old name is gone from the index")
 
-	require.NoError(t, c.ConfigStore.DeleteMCPClientConfig(ctx, client.ID))
+	_, err = c.ConfigStore.DeleteMCPClientConfig(ctx, client.ID)
+	require.NoError(t, err)
 	require.NoError(t, c.RemoveMCPClient(ctx, client.ID))
 	_, err = account.GetConfigForMCPClient(client.ID)
 	require.ErrorIs(t, err, ErrNotFound, "a removed client leaves memory")
@@ -812,7 +857,8 @@ func TestMCPHeaderAllowlistFollowsTheClients(t *testing.T) {
 	require.NoError(t, c.refreshMCPClient(ctx, "docs"))
 	require.Equal(t, schemas.WhiteList{"*"}, c.GetMCPHeaderCombinedAllowlist(), "one client allowing every header allows every header")
 
-	require.NoError(t, c.ConfigStore.DeleteMCPClientConfig(ctx, "docs"))
+	_, err := c.ConfigStore.DeleteMCPClientConfig(ctx, "docs")
+	require.NoError(t, err)
 	require.NoError(t, c.refreshMCPClient(ctx, "docs"))
 	require.Equal(t, schemas.WhiteList{"x-search"}, c.GetMCPHeaderCombinedAllowlist(), "a deleted client's headers go with it")
 }

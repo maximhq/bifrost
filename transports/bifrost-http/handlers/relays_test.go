@@ -32,6 +32,17 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+// relayStore hands a config store to a relay manager, whose store declares its delete without the
+// transaction parameter the config store's delete takes.
+type relayStore struct {
+	configstore.ConfigStore
+}
+
+// DeleteRelay deletes the relay in a transaction of its own.
+func (s relayStore) DeleteRelay(ctx context.Context, name string) (schemas.DeleteResult, error) {
+	return s.ConfigStore.DeleteRelay(ctx, name)
+}
+
 func newRelaysTestHandler(t *testing.T) (*RelaysHandler, configstore.ConfigStore, *relay.Manager) {
 	t.Helper()
 	store, err := configstore.NewConfigStore(context.Background(), &configstore.Config{
@@ -40,7 +51,7 @@ func newRelaysTestHandler(t *testing.T) (*RelaysHandler, configstore.ConfigStore
 		Config:  &configstore.SQLiteConfig{Path: filepath.Join(t.TempDir(), "pte.db")},
 	}, &mockLogger{})
 	require.NoError(t, err)
-	manager := relay.NewManager(store, nil)
+	manager := relay.NewManager(relayStore{store}, nil)
 	h, err := NewRelaysHandler(manager, localRelayManager{runtime: manager}, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
 	return h, store, manager
@@ -165,7 +176,7 @@ func (r *relayChangeRecorder) ReloadVirtualKeys(_ context.Context, ids []string,
 func TestRelaysHandlerReloadsGrantedKeysOnDelete(t *testing.T) {
 	_, store, _ := newRelaysTestHandler(t)
 	recorder := &relayChangeRecorder{}
-	runtime := relay.NewManager(store, nil)
+	runtime := relay.NewManager(relayStore{store}, nil)
 	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, recorder)
 	require.NoError(t, err)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
@@ -185,7 +196,7 @@ func TestRelaysHandlerReloadsGrantedKeysOnDelete(t *testing.T) {
 func TestRelaysHandlerDeleteAnswers500WhenGrantedKeysCannotReload(t *testing.T) {
 	_, store, _ := newRelaysTestHandler(t)
 	recorder := &relayChangeRecorder{failReloads: true}
-	runtime := relay.NewManager(store, nil)
+	runtime := relay.NewManager(relayStore{store}, nil)
 	h, err := NewRelaysHandler(runtime, localRelayManager{runtime: runtime}, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, recorder)
 	require.NoError(t, err)
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
@@ -264,12 +275,13 @@ func (r *relayMutationRecorder) UpdateRelay(ctx context.Context, name string, cf
 	return updated, err
 }
 
-func (r *relayMutationRecorder) DeleteRelay(ctx context.Context, name string) ([]string, error) {
-	ids, err := r.localRelayManager.DeleteRelay(ctx, name)
+// DeleteRelay deletes locally and records the delete with the keys it names as holders.
+func (r *relayMutationRecorder) DeleteRelay(ctx context.Context, name string) (schemas.DeleteResult, error) {
+	deleted, err := r.localRelayManager.DeleteRelay(ctx, name)
 	if err == nil {
-		r.changes = append(r.changes, "delete:"+name+":"+strings.Join(ids, ","))
+		r.changes = append(r.changes, "delete:"+name+":"+strings.Join(recordIDsOfKind(deleted.Holders, configstore.RecordKindVirtualKey), ","))
 	}
-	return ids, err
+	return deleted, err
 }
 
 // Every relay mutation goes through the RelayManager, so a clustered deployment can wrap it with a
@@ -277,7 +289,7 @@ func (r *relayMutationRecorder) DeleteRelay(ctx context.Context, name string) ([
 // row exists, removed once it is gone.
 func TestRelaysHandlerDelegatesMutationsAndReloads(t *testing.T) {
 	_, store, _ := newRelaysTestHandler(t)
-	manager := relay.NewManager(store, nil)
+	manager := relay.NewManager(relayStore{store}, nil)
 	recorder := &relayMutationRecorder{localRelayManager: localRelayManager{runtime: manager}}
 	h, err := NewRelaysHandler(manager, recorder, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
@@ -290,13 +302,14 @@ func TestRelaysHandlerDelegatesMutationsAndReloads(t *testing.T) {
 	assert.Empty(t, manager.Names(), "the local runtime followed the delete")
 
 	// A peer replays the change from the store.
-	peer := relay.NewManager(store, nil)
+	peer := relay.NewManager(relayStore{store}, nil)
 	peerHandler, err := NewRelaysHandler(peer, localRelayManager{runtime: peer}, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
 	require.NoError(t, store.CreateRelay(context.Background(), &schemas.RelayConfig{Name: "docs", BaseURL: "https://docs.example.com", Auth: schemas.RelayAuthConfig{Type: schemas.RelayAuthBearer}, Credential: &schemas.RelayCredential{Value: schemas.NewSecretVar("k")}}, ""))
 	require.NoError(t, peerHandler.ReloadRelay(context.Background(), "docs"))
 	assert.Contains(t, peer.Names(), "docs", "a created relay is served on the peer")
-	require.NoError(t, store.DeleteRelay(context.Background(), "docs"))
+	_, err = store.DeleteRelay(context.Background(), "docs")
+	require.NoError(t, err)
 	assert.ErrorIs(t, peerHandler.ReloadRelay(context.Background(), "docs"), configstore.ErrNotFound, "a reload of a deleted relay reports the missing row")
 	peerHandler.RemoveRelay("docs")
 	assert.NotContains(t, peer.Names(), "docs", "a deleted relay stops being served on the peer")

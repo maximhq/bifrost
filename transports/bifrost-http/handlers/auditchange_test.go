@@ -1383,14 +1383,17 @@ type providerDeleteFailStore struct {
 	deleteErr  error
 }
 
-func (s *providerDeleteFailStore) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error {
+// DeleteProvider fails before the delete when failDelete is set, and otherwise deletes through the
+// store and then reports deleteErr.
+func (s *providerDeleteFailStore) DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) (schemas.DeleteResult, error) {
 	if s.failDelete {
-		return errCommitPointInjected
+		return schemas.DeleteResult{}, errCommitPointInjected
 	}
-	if err := s.ConfigStore.DeleteProvider(ctx, provider, tx...); err != nil {
-		return err
+	result, err := s.ConfigStore.DeleteProvider(ctx, provider, tx...)
+	if err != nil {
+		return schemas.DeleteResult{}, err
 	}
-	return s.deleteErr
+	return result, s.deleteErr
 }
 
 const commitPointProxySecret = "proxy-secret-commit-point"

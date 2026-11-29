@@ -1039,7 +1039,7 @@ func TestModelRouterScopeEntityRemoved(t *testing.T) {
 	}{
 		{"team", "team-1", "team 'team-1' not found",
 			func() error { return store.CreateTeam(ctx, &tables.TableTeam{ID: "team-1", Name: "Team 1"}) },
-			func() error { return store.DeleteTeam(ctx, "team-1") }},
+			func() error { _, err := store.DeleteTeam(ctx, "team-1"); return err }},
 		{"virtual_key", "vk-1", "virtual key 'vk-1' not found",
 			func() error {
 				return store.CreateVirtualKey(ctx, &tables.TableVirtualKey{ID: "vk-1", Name: "Key 1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: &active})
@@ -1049,7 +1049,7 @@ func TestModelRouterScopeEntityRemoved(t *testing.T) {
 			func() error {
 				return store.CreateCustomer(ctx, &tables.TableCustomer{ID: "customer-1", Name: "Customer 1"})
 			},
-			func() error { return store.DeleteCustomer(ctx, "customer-1") }},
+			func() error { _, err := store.DeleteCustomer(ctx, "customer-1"); return err }},
 	}
 	for priority, entity := range entities {
 		t.Run(entity.scope, func(t *testing.T) {

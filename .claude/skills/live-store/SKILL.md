@@ -59,12 +59,12 @@ Copy the Prompts and PromptVersions registration in `registerCollections`: it sh
 - The exceptions and the lint are in AGENTS.md ("Handlers do the database work, managers make memory follow"): `cd tests/managersplit && GOWORK=off go test -count=1 ./...`.
 
 ### Delete
-1. Read the holders (records that refer to the entity) **inside the delete's transaction**, and refuse the delete if that read fails.
+1. Read the holders (records that refer to the entity) **inside the delete's transaction**, and refuse the delete if that read fails. The config-store delete method does this read: it takes `tx ...*gorm.DB` (its own transaction when none is given) and returns `schemas.DeleteResult{Holders, Removed}`, where `Holders` are the records to re-read and `Removed` the rows it deleted with the entity that no registry link reaches (a provider's model configs, a folder's prompts). Each is named by a `configstore.RecordKind*` constant, the same string as the live-store kind; a new kind goes in `configstore.RecordKinds`, and `TestEveryKindADeleteNamesIsRegistered` checks the live store registers it. A missing row is `configstore.ErrNotFound`. A new store delete adds a row to `TestDeletesReturnTheirHoldersAndRemovedRows`.
 2. After the commit, remove the record with a `Remove` ref (`livestore.Ref{Kind, ID, Remove: true}`), which reads nothing for the record itself; its `Cascade` children go in the same publish. Its `SetNull` children are re-read after the removal publishes, so the `Refresh` can still return that read's error, with the removal already published.
 3. Evict the caches bound to it.
 4. Re-read the holders with `lib.AdminRetry()`; if that still fails, answer 500: "<thing> deleted in database but failed to reload in-memory state".
 
-The read-free removal is `Config.RemoveProviderKey` (`lib/config.go`); the retried holder re-read is `refreshRows` (`server/server.go`), reached through `reloadGrantingVirtualKeys` (`handlers/utils.go`). Record the audit event right after the commit, before the holder re-read that can still answer 500.
+The read-free removal is `Config.RemoveProviderKey` (`lib/config.go`); the retried holder re-read is `refreshRows` (`server/server.go`), reached through `reloadGrantingVirtualKeys` (`handlers/utils.go`). `lib.RemoveAfterDelete(ctx, live, removed, holders, opts...)` does steps 2 and 4 in one refresh from the refs `lib.DeleteResultRefs` makes of a delete's result (add the entity's own ref to `removed`); a peer passes `lib.DBLookupRetry()`. Record the audit event right after the commit, before the holder re-read that can still answer 500.
 
 ### Create or update
 Write, then re-read the written rows with `lib.AdminRetry()` (bounded by the request deadline, or a fixed budget when there is none). On failure memory keeps the previous record and the handler answers 500 ("saved but not reloaded").
@@ -185,7 +185,8 @@ Memory: the shared value once, one pointer per record, and one pool entry per di
 ## 8. Tests every change needs
 
 - **Failed re-read** on each write path that re-reads, showing its outcome (retry then success; exhausted retry keeps the previous record and answers 500). Inject with `failingReads` (a gorm `Before("gorm:query")` callback) or `writeThenFailReads` (fails reads right after the write commits), both in `lib/livestore_test.go`: `TestProviderKeyWritesRetryAFailedReread`.
-- **Delete without a read:** `TestRemoveProviderKeyDropsTheKeyWithoutReadingTheDatabase`.
+- **Delete without a read:** `TestRemoveProviderKeyDropsTheKeyWithoutReadingTheDatabase`; the removal stands when the holder re-read fails: `TestRemoveAfterDeleteStandsWhenTheHolderRereadFails`.
+- **Store delete result:** a row in `TestDeletesReturnTheirHoldersAndRemovedRows` (`framework/configstore/deleteresult_test.go`) for each store delete, naming its holders and removed rows in its own transaction and in the caller's, and `ErrNotFound` for a missing row.
 - **Holder read fails, nothing is deleted**, and **holder re-read fails, 500:** `TestDeleteVirtualMCPRefusesWhenAssignedKeysCannotBeListed`, `TestDeleteVirtualMCPAnswers500WhenAssignedKeysCannotReload`.
 - **Another process's change:** `TestDBLookupRetryRereadsAFailedRead`.
 - **Boot:** extend `TestConfigJSONContentPerMode` for a new config.json kind.

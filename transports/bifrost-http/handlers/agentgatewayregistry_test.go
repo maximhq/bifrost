@@ -111,8 +111,8 @@ func (m fixedAgentRegistrationManager) UpdateAgentRegistration(context.Context, 
 }
 
 // DeleteAgentRegistration accepts every delete.
-func (fixedAgentRegistrationManager) DeleteAgentRegistration(context.Context, string) error {
-	return nil
+func (fixedAgentRegistrationManager) DeleteAgentRegistration(context.Context, string) (schemas.DeleteResult, error) {
+	return schemas.DeleteResult{}, nil
 }
 
 // TestAgentRefreshFailureStillReloadsGrantedKeys checks that an agent create, update or delete whose
@@ -184,8 +184,8 @@ func (deleteResultRegistrations) UpdateAgentRegistration(context.Context, string
 }
 
 // DeleteAgentRegistration answers with the configured result.
-func (m deleteResultRegistrations) DeleteAgentRegistration(context.Context, string) error {
-	return m.err
+func (m deleteResultRegistrations) DeleteAgentRegistration(context.Context, string) (schemas.DeleteResult, error) {
+	return schemas.DeleteResult{}, m.err
 }
 
 // TestAgentDeleteAnswersASavedButStaleDelete checks the delete route against a registration manager

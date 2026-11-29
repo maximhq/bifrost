@@ -285,7 +285,8 @@ func (h *liveHarness) putTeam(team *configstoreTables.TableTeam) {
 // deleteTeam deletes a team, clearing its keys' reference to it, and removes its record.
 func (h *liveHarness) deleteTeam(id string) {
 	h.t.Helper()
-	h.must(h.configStore.DeleteTeam(h.ctx, id), "delete team "+id)
+	_, err := h.configStore.DeleteTeam(h.ctx, id)
+	h.must(err, "delete team "+id)
 	h.refresh(livestore.Ref{Kind: livestore.KindTeam, ID: id, Remove: true})
 }
 
@@ -334,7 +335,8 @@ func (h *liveHarness) setProviders(providers map[schemas.ModelProvider]configsto
 // deleteProvider deletes a provider with its keys and removes its record.
 func (h *liveHarness) deleteProvider(name schemas.ModelProvider) {
 	h.t.Helper()
-	h.must(h.configStore.DeleteProvider(h.ctx, name), "delete provider "+string(name))
+	_, err := h.configStore.DeleteProvider(h.ctx, name)
+	h.must(err, "delete provider "+string(name))
 	h.refresh(livestore.Ref{Kind: livestore.KindProvider, ID: string(name), Remove: true})
 }
 
@@ -394,7 +396,8 @@ func (h *liveHarness) deleteVirtualMCP(id uint) {
 	h.t.Helper()
 	keyIDs, err := h.configStore.GetVirtualKeyIDsForVirtualMCP(h.ctx, id)
 	h.must(err, "read virtual MCP assignments")
-	h.must(h.configStore.DeleteVirtualMCP(h.ctx, id), "delete virtual MCP")
+	_, err = h.configStore.DeleteVirtualMCP(h.ctx, id)
+	h.must(err, "delete virtual MCP")
 	refs := []livestore.Ref{{Kind: livestore.KindVirtualMCP, ID: registry.VirtualMCPKey(id), Remove: true}}
 	for _, keyID := range keyIDs {
 		refs = append(refs, livestore.Ref{Kind: livestore.KindVirtualKey, ID: keyID})

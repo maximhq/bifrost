@@ -128,7 +128,7 @@ func TestVirtualMCP_DeleteRemovesAssignments(t *testing.T) {
 	require.NoError(t, store.CreateVirtualMCP(ctx, def))
 	require.NoError(t, store.AttachVirtualMCPToVirtualKey(ctx, def.ID, "vk-1"))
 
-	require.NoError(t, store.DeleteVirtualMCP(ctx, def.ID))
+	require.NoError(t, deleteErr(store.DeleteVirtualMCP(ctx, def.ID)))
 
 	_, err := store.GetVirtualMCPByID(ctx, def.ID)
 	assert.True(t, errors.Is(err, ErrNotFound))

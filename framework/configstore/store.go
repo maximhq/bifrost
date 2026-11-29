@@ -271,6 +271,20 @@ type PricingOverridesQueryParams struct {
 	ProviderKeyID *string
 }
 
+// Kinds of the records a delete names in its schemas.DeleteResult. Each is the kind the live store
+// keys that record's collection under, so memory can remove or re-read the record by kind and ID.
+const (
+	RecordKindVirtualKey  = "virtual_key"
+	RecordKindTeam        = "team"
+	RecordKindModelConfig = "model_config"
+	RecordKindPrompt      = "prompt"
+)
+
+// RecordKinds lists every kind a delete in this package names in its schemas.DeleteResult.
+func RecordKinds() []string {
+	return []string{RecordKindVirtualKey, RecordKindTeam, RecordKindModelConfig, RecordKindPrompt}
+}
+
 // ConfigStore is the interface for the config store.
 type ConfigStore interface {
 	// Health check
@@ -306,7 +320,11 @@ type ConfigStore interface {
 	// UpdateProvider writes a provider's settings only: its key rows, config hash, status,
 	// description and limits are left as stored.
 	UpdateProvider(ctx context.Context, provider schemas.ModelProvider, config ProviderConfig, tx ...*gorm.DB) error
-	DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) error
+	// A delete that returns a schemas.DeleteResult runs in tx when one is given and in a transaction
+	// of its own otherwise. It reads, inside that transaction, the records that referred to the
+	// deleted row and stay (Holders) and the rows it removes with it that memory cannot find through
+	// a link (Removed), named by the RecordKind constants; a row that does not exist is ErrNotFound.
+	DeleteProvider(ctx context.Context, provider schemas.ModelProvider, tx ...*gorm.DB) (schemas.DeleteResult, error)
 	// GetProvidersConfig and GetProviderConfig read provider configurations, which hold no keys;
 	// GetProviderKeys reads a provider's keys.
 	GetProvidersConfig(ctx context.Context) (map[schemas.ModelProvider]ProviderConfig, error)
@@ -316,7 +334,7 @@ type ConfigStore interface {
 	GetProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string) (*tables.TableKey, error)
 	CreateProviderKey(ctx context.Context, provider schemas.ModelProvider, key schemas.Key, tx ...*gorm.DB) error
 	UpdateProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, key schemas.Key, tx ...*gorm.DB) error
-	DeleteProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, tx ...*gorm.DB) error
+	DeleteProviderKey(ctx context.Context, provider schemas.ModelProvider, keyID string, tx ...*gorm.DB) (schemas.DeleteResult, error)
 	GetProviders(ctx context.Context) ([]tables.TableProvider, error)
 	GetProvider(ctx context.Context, provider schemas.ModelProvider) (*tables.TableProvider, error)
 	UpdateStatus(ctx context.Context, provider schemas.ModelProvider, keyID string, status, errorMsg string) error
@@ -340,7 +358,7 @@ type ConfigStore interface {
 	UpdateMCPClientConfigHash(ctx context.Context, clientID, oldHash, newHash string) (bool, error)
 	// UpdateMCPClientDiscovery writes only the discovery columns; safe from a background refresh.
 	UpdateMCPClientDiscovery(ctx context.Context, clientID string, discovery *schemas.MCPDiscovery) error
-	DeleteMCPClientConfig(ctx context.Context, id string) error
+	DeleteMCPClientConfig(ctx context.Context, id string, tx ...*gorm.DB) (schemas.DeleteResult, error)
 
 	// MCP library catalog (synced + org-custom)
 	GetMCPLibraryPaginated(ctx context.Context, params MCPLibraryQueryParams) ([]tables.TableMCPLibrary, int64, error)
@@ -431,18 +449,18 @@ type ConfigStore interface {
 	GetRelay(ctx context.Context, name string) (*schemas.RelayConfig, error)
 	CreateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error
 	UpdateRelay(ctx context.Context, cfg *schemas.RelayConfig, configHash string) error
-	DeleteRelay(ctx context.Context, name string) error
+	DeleteRelay(ctx context.Context, name string, tx ...*gorm.DB) (schemas.DeleteResult, error)
 	GetRelayConfigHashes(ctx context.Context) (map[string]string, error)
-	GetRelayGrantedVirtualKeyIDs(ctx context.Context, name string) ([]string, error)
 
 	// Agent Gateway registration CRUD. Declared on the interface (not just the
-	// RDB implementation) so wrappers that embed ConfigStore — like the
-	// enterprise config store — forward them and still satisfy agent.Store.
+	// RDB implementation) so wrappers that embed ConfigStore forward them; the
+	// server hands any ConfigStore to the agent manager as its agent.Store,
+	// adapting the delete, which takes a transaction here and none there.
 	CreateAgentRegistration(ctx context.Context, registration *schemas.AgentRegistration) error
 	UpdateAgentRegistration(ctx context.Context, registration *schemas.AgentRegistration) error
 	ListAgentRegistrations(ctx context.Context) ([]schemas.AgentRegistration, error)
 	GetAgentRegistration(ctx context.Context, name string) (*schemas.AgentRegistration, error)
-	DeleteAgentRegistration(ctx context.Context, name string) error
+	DeleteAgentRegistration(ctx context.Context, name string, tx ...*gorm.DB) (schemas.DeleteResult, error)
 
 	// Agent Gateway push relay persistence, mirroring agent.PushStore for the
 	// same wrapper-forwarding reason as the registration CRUD above.
@@ -494,7 +512,7 @@ type ConfigStore interface {
 	// not be applied, or clears them with nil. It writes nothing else, and UpdateVirtualMCP never
 	// writes this column.
 	SetVirtualMCPConfigIssues(ctx context.Context, id uint, issues *string) error
-	DeleteVirtualMCP(ctx context.Context, id uint) error
+	DeleteVirtualMCP(ctx context.Context, id uint, tx ...*gorm.DB) (schemas.DeleteResult, error)
 	AttachVirtualMCPToVirtualKey(ctx context.Context, vmcpID uint, virtualKeyID string) error
 	DetachVirtualMCPFromVirtualKey(ctx context.Context, vmcpID uint, virtualKeyID string) error
 	GetVirtualKeyIDsForVirtualMCP(ctx context.Context, vmcpID uint) ([]string, error)
@@ -513,7 +531,7 @@ type ConfigStore interface {
 	GetTeamBySourceID(ctx context.Context, sourceID string) (*tables.TableTeam, error)
 	CreateTeam(ctx context.Context, team *tables.TableTeam, tx ...*gorm.DB) error
 	UpdateTeam(ctx context.Context, team *tables.TableTeam, tx ...*gorm.DB) error
-	DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) error
+	DeleteTeam(ctx context.Context, id string, tx ...*gorm.DB) (schemas.DeleteResult, error)
 
 	// Customer CRUD
 	GetCustomers(ctx context.Context) ([]tables.TableCustomer, error)
@@ -521,7 +539,7 @@ type ConfigStore interface {
 	GetCustomer(ctx context.Context, id string, tx ...*gorm.DB) (*tables.TableCustomer, error)
 	CreateCustomer(ctx context.Context, customer *tables.TableCustomer, tx ...*gorm.DB) error
 	UpdateCustomer(ctx context.Context, customer *tables.TableCustomer, tx ...*gorm.DB) error
-	DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) error
+	DeleteCustomer(ctx context.Context, id string, tx ...*gorm.DB) (schemas.DeleteResult, error)
 
 	// Rate limit CRUD
 	GetRateLimits(ctx context.Context) ([]tables.TableRateLimit, error)
@@ -1079,7 +1097,7 @@ type ConfigStore interface {
 	GetFolderByID(ctx context.Context, id string) (*tables.TableFolder, error)
 	CreateFolder(ctx context.Context, folder *tables.TableFolder) error
 	UpdateFolder(ctx context.Context, folder *tables.TableFolder) error
-	DeleteFolder(ctx context.Context, id string) error
+	DeleteFolder(ctx context.Context, id string, tx ...*gorm.DB) (schemas.DeleteResult, error)
 
 	// Prompt Repository - Prompts
 	GetPrompts(ctx context.Context, folderID *string) ([]tables.TablePrompt, error)
@@ -1093,7 +1111,7 @@ type ConfigStore interface {
 	GetPromptVersionByID(ctx context.Context, id uint) (*tables.TablePromptVersion, error)
 	GetLatestPromptVersion(ctx context.Context, promptID string) (*tables.TablePromptVersion, error)
 	CreatePromptVersion(ctx context.Context, version *tables.TablePromptVersion) error
-	DeletePromptVersion(ctx context.Context, id uint) error
+	DeletePromptVersion(ctx context.Context, id uint, tx ...*gorm.DB) (schemas.DeleteResult, error)
 
 	// Skills Repository
 	CreateSkill(ctx context.Context, skill *tables.TableSkill, version string, objectStore objectstore.ObjectStore) error

@@ -106,7 +106,9 @@ type Store interface {
 	UpdateAgentRegistration(context.Context, *schemas.AgentRegistration) error
 	ListAgentRegistrations(context.Context) ([]schemas.AgentRegistration, error)
 	GetAgentRegistration(context.Context, string) (*schemas.AgentRegistration, error)
-	DeleteAgentRegistration(context.Context, string) error
+	// DeleteAgentRegistration deletes a registration and its grants, and returns what else the
+	// delete changed: the records that held a grant of the agent among its holders.
+	DeleteAgentRegistration(context.Context, string) (schemas.DeleteResult, error)
 }
 
 // sdkClient is the subset of the A2A SDK client the gateway actually uses,
@@ -998,18 +1000,20 @@ func (m *Manager) Get(ctx context.Context, name string) (schemas.AgentRegistrati
 // after that succeeds, so a failed delete cannot leave a reachable agent without
 // a row. Closing happens in a tracked background goroutine because it waits for
 // in-flight upstream calls to finish, which must not delay the caller; shutdown
-// still waits for that drain.
-func (m *Manager) Delete(ctx context.Context, name string) error {
+// still waits for that drain. It returns the store's delete result, so the caller
+// can bring the records that held a grant of the agent in line.
+func (m *Manager) Delete(ctx context.Context, name string) (schemas.DeleteResult, error) {
 	m.mutations.Lock()
 	runtime, _ := m.runtimes.load(name)
-	if err := m.store.DeleteAgentRegistration(ctx, name); err != nil {
+	result, err := m.store.DeleteAgentRegistration(ctx, name)
+	if err != nil {
 		m.mutations.Unlock()
-		return err
+		return schemas.DeleteResult{}, err
 	}
 	m.runtimes.delete(name)
 	m.mutations.Unlock()
 	m.closeInBackground(runtime)
-	return nil
+	return result, nil
 }
 
 // CardHandler serves the gateway-facing public Agent Card as its own typed A2A

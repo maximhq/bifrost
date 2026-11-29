@@ -306,6 +306,41 @@ func RefreshLiveStore(ctx context.Context, live *livestore.Store, refs []livesto
 	return &SavedNotAppliedError{Err: err}
 }
 
+// DeleteResultRefs turns what a config-store delete names into live-store refs: the rows it removed
+// with the deleted one, for RemoveAfterDelete to drop, and the records that referred to it, for
+// RemoveAfterDelete to re-read. Both come back as plain refs.
+func DeleteResultRefs(result schemas.DeleteResult) (removed, holders []livestore.Ref) {
+	return recordRefsToLive(result.Removed), recordRefsToLive(result.Holders)
+}
+
+// recordRefsToLive turns stored-record refs into plain live-store refs, nil when there are none.
+func recordRefsToLive(records []schemas.RecordRef) []livestore.Ref {
+	if len(records) == 0 {
+		return nil
+	}
+	refs := make([]livestore.Ref, 0, len(records))
+	for _, r := range records {
+		refs = append(refs, livestore.Ref{Kind: livestore.Kind(r.Kind), ID: r.ID})
+	}
+	return refs
+}
+
+// RemoveAfterDelete brings memory in line with a committed delete in one Refresh: removed are
+// dropped with Remove refs, which read nothing, with their Cascade children, and holders are
+// re-read, with AdminRetry unless opts are given (a peer passes DBLookupRetry). The removal is
+// published before any read, so it stands whatever the read returns; a failed holder read keeps
+// the holders' previous records and returns a *SavedNotAppliedError, as RefreshLiveStore does.
+// Caches bound to the removed records are the caller's to evict.
+func RemoveAfterDelete(ctx context.Context, live *livestore.Store, removed, holders []livestore.Ref, opts ...livestore.RefreshOption) error {
+	refs := make([]livestore.Ref, 0, len(removed)+len(holders))
+	for _, ref := range removed {
+		ref.Remove = true
+		refs = append(refs, ref)
+	}
+	refs = append(refs, holders...)
+	return RefreshLiveStore(ctx, live, refs, opts...)
+}
+
 // DBLookupRetry is the refresh options for applying a change made elsewhere, whose row may not be
 // readable yet and whose failed read has no caller to report to: a row not found, or a read that
 // fails with an error, is retried DBLookupMaxRetries times, 2*DBLookupDelay apart, the same wait

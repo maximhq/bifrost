@@ -272,9 +272,14 @@ func (s *RDBConfigStore) ReplaceVirtualKeyAgentGrants(ctx context.Context, virtu
 
 // DeleteAgentRegistration removes the agent's grants and then the registration in one
 // transaction, so no grant row can outlive the agent it references. A missing
-// registration is reported as ErrNotFound rather than silently succeeding.
-func (s *RDBConfigStore) DeleteAgentRegistration(ctx context.Context, name string) error {
-	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+// registration is reported as ErrNotFound rather than silently succeeding. Its result
+// names, as holders, the virtual keys whose grants it removed.
+func (s *RDBConfigStore) DeleteAgentRegistration(ctx context.Context, name string, callerTx ...*gorm.DB) (schemas.DeleteResult, error) {
+	var virtualKeyIDs []string
+	runInTx := func(tx *gorm.DB) error {
+		if err := tx.Model(&tables.TableVirtualKeyAgentGrant{}).Where("agent_name = ?", name).Pluck("virtual_key_id", &virtualKeyIDs).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("agent_name = ?", name).Delete(&tables.TableVirtualKeyAgentGrant{}).Error; err != nil {
 			return err
 		}
@@ -286,5 +291,9 @@ func (s *RDBConfigStore) DeleteAgentRegistration(ctx context.Context, name strin
 			return ErrNotFound
 		}
 		return nil
-	})
+	}
+	if err := runDelete(ctx, s.DB(), callerTx, runInTx); err != nil {
+		return schemas.DeleteResult{}, err
+	}
+	return schemas.DeleteResult{Holders: recordRefsOf(RecordKindVirtualKey, virtualKeyIDs)}, nil
 }

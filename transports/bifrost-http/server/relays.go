@@ -32,7 +32,7 @@ func (s *BifrostHTTPServer) InitializeRelays(ctx context.Context, managers Manag
 	if managers == nil {
 		managers = s
 	}
-	manager := relay.NewManager(s.Config.ConfigStore, logger)
+	manager := relay.NewManager(coreManagerStore{ConfigStore: s.Config.ConfigStore}, logger)
 	if s.Client != nil {
 		manager.SetPluginPipeline(
 			func() relay.PluginPipeline { return s.Client.AcquirePluginPipeline() },
@@ -164,10 +164,11 @@ func (s *BifrostHTTPServer) UpdateRelay(ctx context.Context, name string, cfg *s
 	return s.relays.Update(ctx, name, cfg)
 }
 
-// DeleteRelay deletes one relay locally and returns the keys whose grants it took away.
-func (s *BifrostHTTPServer) DeleteRelay(ctx context.Context, name string) ([]string, error) {
+// DeleteRelay deletes one relay locally and returns the store's delete result, whose holders name
+// the keys whose grants it took away.
+func (s *BifrostHTTPServer) DeleteRelay(ctx context.Context, name string) (schemas.DeleteResult, error) {
 	if s.relays == nil {
-		return nil, errRelaysNotInitialized
+		return schemas.DeleteResult{}, errRelaysNotInitialized
 	}
 	return s.relays.Delete(ctx, name)
 }

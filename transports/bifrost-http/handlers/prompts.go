@@ -332,7 +332,7 @@ func (h *PromptsHandler) deleteFolder(ctx *fasthttp.RequestCtx) {
 	for i := range prompts {
 		promptIDs = append(promptIDs, prompts[i].ID)
 	}
-	if err := h.store.DeleteFolder(ctx, id); err != nil {
+	if _, err := h.store.DeleteFolder(ctx, id); err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "folder not found")
 			return
@@ -746,7 +746,7 @@ func (h *PromptsHandler) deleteVersion(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := h.store.DeletePromptVersion(ctx, uint(id)); err != nil {
+	if _, err := h.store.DeletePromptVersion(ctx, uint(id)); err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, "version not found")
 			return

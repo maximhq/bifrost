@@ -166,6 +166,18 @@ reviews:
         Tests: each new or changed write path that re-reads needs a test where that re-read fails, showing the retry and the
         exhausted case (previous record kept, 500); a delete needs a test that it removes without reading. A new config.json
         kind extends TestConfigJSONContentPerMode. Ask for them when missing.
+    - path: "framework/configstore/**/*.go"
+      instructions: |
+        Rule: Config-store deletes return what they changed (AGENTS.md "Writes reach memory the same way for every entity",
+        rule 1; skill .claude/skills/live-store/SKILL.md section "Delete").
+
+        A config-store delete method takes tx ...*gorm.DB (opening its own transaction when none is given) and returns
+        schemas.DeleteResult, read inside that transaction: Holders, the records that referred to the deleted row and stay,
+        and Removed, the rows it deleted with it that no registry link reaches. Each is named by a configstore.RecordKind*
+        constant listed in configstore.RecordKinds. A missing row is ErrNotFound. Flag a new or changed store delete that
+        reads its holders outside its transaction (a pre-read before it opens, or s.DB() used inside it), returns no
+        result, or names a kind not in configstore.RecordKinds. Tests: each such delete has a row in
+        TestDeletesReturnTheirHoldersAndRemovedRows; ask for it when missing.
     - path: "{transports/bifrost-http/handlers,transports/bifrost-http/server,transports/bifrost-http/lib}/**/*.go"
       instructions: |
         Rule: Handlers do the database work, managers make memory follow (AGENTS.md "Handlers do the database work,
