@@ -56,7 +56,8 @@ type baselineStore struct {
 // GetBudgetBaselines reports contractBudgetBaseline for every budget the store holds.
 func (s baselineStore) GetBudgetBaselines(ctx context.Context) map[string]float64 {
 	out := map[string]float64{}
-	for id := range s.GetGovernanceUsageData(ctx).Budgets {
+	budgets, _ := s.GetGovernanceUsageData(ctx)
+	for id := range budgets {
 		out[id] = contractBudgetBaseline
 	}
 	return out
@@ -66,7 +67,8 @@ func (s baselineStore) GetBudgetBaselines(ctx context.Context) map[string]float6
 // limit the store holds.
 func (s baselineStore) GetRateLimitBaselines(ctx context.Context) (map[string]int64, map[string]int64) {
 	tokens, requests := map[string]int64{}, map[string]int64{}
-	for id := range s.GetGovernanceUsageData(ctx).RateLimits {
+	_, rateLimits := s.GetGovernanceUsageData(ctx)
+	for id := range rateLimits {
 		tokens[id] = contractTokenBaseline
 		requests[id] = contractRequestBaseline
 	}

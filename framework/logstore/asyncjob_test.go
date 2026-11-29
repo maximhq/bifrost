@@ -31,13 +31,15 @@ func (asyncTestLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEvent
 	return schemas.NoopLogEvent
 }
 
+// testGovernanceStore resolves key values to key IDs from a fixed table.
 type testGovernanceStore struct {
-	virtualKeys map[string]*configstoreTables.TableVirtualKey
+	virtualKeyIDs map[string]string
 }
 
-func (t *testGovernanceStore) GetVirtualKey(_ context.Context, vkValue string) (*configstoreTables.TableVirtualKey, bool) {
-	vk, ok := t.virtualKeys[vkValue]
-	return vk, ok
+// VirtualKeyID returns the ID the table holds for value.
+func (t *testGovernanceStore) VirtualKeyID(_ context.Context, value string) (string, bool) {
+	id, ok := t.virtualKeyIDs[value]
+	return id, ok
 }
 
 func newTestAsyncExecutor(t *testing.T) *AsyncJobExecutor {
@@ -54,9 +56,7 @@ func newTestAsyncExecutor(t *testing.T) *AsyncJobExecutor {
 	t.Cleanup(func() { store.Close(ctx) })
 
 	govStore := &testGovernanceStore{
-		virtualKeys: map[string]*configstoreTables.TableVirtualKey{
-			"sk-bf-test": {ID: "vk-123", Value: *schemas.NewSecretVar("sk-bf-test")},
-		},
+		virtualKeyIDs: map[string]string{"sk-bf-test": "vk-123", "sk-bf-other": "vk-456"},
 	}
 
 	return NewAsyncJobExecutor(store, govStore, nil, nil, asyncTestLogger{})
@@ -118,6 +118,37 @@ func TestSubmitJob_PropagatesContextValues(t *testing.T) {
 	assert.Equal(t, "production", capturedCtx.Value(schemas.BifrostContextKey("x-bf-prom-env")))
 	assert.Equal(t, "custom-value", capturedCtx.Value(schemas.BifrostContextKey("x-bf-eh-custom")))
 	assert.Equal(t, true, capturedCtx.Value(schemas.BifrostIsAsyncRequest))
+}
+
+// TestJobIsTiedToTheKeyThatSubmittedIt checks that a job records the ID of the key whose value
+// submitted it, and that retrieving it needs a value of that same key: another key's value is a
+// mismatch and a value no key has is not found.
+func TestJobIsTiedToTheKeyThatSubmittedIt(t *testing.T) {
+	executor := newTestAsyncExecutor(t)
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(1*time.Minute))
+	ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-test")
+	var done atomic.Bool
+	operation := func(*schemas.BifrostContext) (interface{}, *schemas.BifrostError) {
+		done.Store(true)
+		return map[string]string{"status": "ok"}, nil
+	}
+
+	job, err := executor.SubmitJob(ctx, 3600, operation, schemas.ChatCompletionRequest)
+	require.NoError(t, err)
+	require.NotNil(t, job.VirtualKeyID)
+	assert.Equal(t, "vk-123", *job.VirtualKeyID, "the job records the submitting key's ID")
+	waitForJobCompletion(t, &done)
+
+	value := "sk-bf-test"
+	got, err := executor.RetrieveJob(context.Background(), job.ID, &value, schemas.ChatCompletionRequest)
+	require.NoError(t, err, "the submitting key retrieves its job")
+	assert.Equal(t, job.ID, got.ID)
+	other := "sk-bf-other"
+	_, err = executor.RetrieveJob(context.Background(), job.ID, &other, schemas.ChatCompletionRequest)
+	require.EqualError(t, err, "virtual key mismatch", "another key's value does not retrieve it")
+	unknown := "sk-bf-unknown"
+	_, err = executor.RetrieveJob(context.Background(), job.ID, &unknown, schemas.ChatCompletionRequest)
+	require.EqualError(t, err, "virtual key not found")
 }
 
 // TestSubmitJob_PropagatesGrant covers the same gap realtime turn contexts already guard against

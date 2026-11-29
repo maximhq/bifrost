@@ -32,9 +32,12 @@ const (
 // It returns the response and an optional BifrostError.
 type AsyncOperation func(ctx *schemas.BifrostContext) (any, *schemas.BifrostError)
 
-// GovernanceStore is an interface that provides access to the governance store.
+// GovernanceStore resolves the virtual key a request presented, so a job is tied to the key that
+// submitted it.
 type GovernanceStore interface {
-	GetVirtualKey(ctx context.Context, vkValue string) (*configstoreTables.TableVirtualKey, bool)
+	// VirtualKeyID returns the ID of the loaded key whose value, or previous value during a
+	// rotation's grace period, is value; false when no loaded key has it.
+	VirtualKeyID(ctx context.Context, value string) (string, bool)
 }
 
 // WebhookDispatcher queues a webhook notification for a job that reached a
@@ -84,11 +87,11 @@ func (e *AsyncJobExecutor) RetrieveJob(ctx context.Context, jobID string, vkValu
 		if vkValue == nil {
 			return nil, fmt.Errorf("virtual key is required")
 		}
-		vk, ok := e.governanceStore.GetVirtualKey(ctx, *vkValue)
+		vkID, ok := e.governanceStore.VirtualKeyID(ctx, *vkValue)
 		if !ok {
 			return nil, fmt.Errorf("virtual key not found")
 		}
-		if *job.VirtualKeyID != vk.ID {
+		if *job.VirtualKeyID != vkID {
 			return nil, fmt.Errorf("virtual key mismatch")
 		}
 	}
@@ -108,11 +111,11 @@ func (e *AsyncJobExecutor) SubmitJob(bifrostCtx *schemas.BifrostContext, resultT
 
 	var virtualKeyID *string
 	if virtualKeyValue != nil {
-		vk, ok := e.governanceStore.GetVirtualKey(bifrostCtx, *virtualKeyValue)
+		vkID, ok := e.governanceStore.VirtualKeyID(bifrostCtx, *virtualKeyValue)
 		if !ok {
 			return nil, fmt.Errorf("virtual key not found")
 		}
-		virtualKeyID = &vk.ID
+		virtualKeyID = &vkID
 	}
 
 	endpoint, err := e.getWebhookEndpointIfPresent(bifrostCtx)
