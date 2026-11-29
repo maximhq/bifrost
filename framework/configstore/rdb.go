@@ -5180,13 +5180,20 @@ func (s *RDBConfigStore) SetVirtualMCPConfigIssues(ctx context.Context, id uint,
 }
 
 // DeleteVirtualMCP removes a Virtual MCP and its VK assignments (explicit, so it holds on any DB
-// regardless of FK cascade support).
+// regardless of FK cascade support), ErrNotFound when it does not exist.
 func (s *RDBConfigStore) DeleteVirtualMCP(ctx context.Context, id uint) error {
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("tool_group_id = ?", id).Delete(&tables.TableVirtualKeyVirtualMCP{}).Error; err != nil {
 			return err
 		}
-		return tx.Delete(&tables.TableVirtualMCP{}, id).Error
+		result := tx.Delete(&tables.TableVirtualMCP{}, id)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		return nil
 	})
 }
 

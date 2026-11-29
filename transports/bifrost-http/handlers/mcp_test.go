@@ -648,6 +648,7 @@ type removeRecordingMCPManager struct {
 	removed []string
 }
 
+// RemoveMCPClient records the removal.
 func (m *removeRecordingMCPManager) RemoveMCPClient(_ context.Context, id string) error {
 	m.removed = append(m.removed, id)
 	return nil
@@ -688,10 +689,12 @@ func TestDeleteMCPClient_UnknownIDIsNotFound(t *testing.T) {
 	assert.ErrorIs(t, err, configstore.ErrNotFound)
 }
 
-// TestDeleteMCPClient_ReloadsTheKeysThatGrantedIt pins that deleting a client reloads every virtual key
-// that granted it. The delete cascades over those grants in the store, but the keys cached in memory
-// kept them, so a client created again under the same client_id was granted to them once more.
-func TestDeleteMCPClient_ReloadsTheKeysThatGrantedIt(t *testing.T) {
+// TestDeleteMCPClient_MakesOneRemovalAndNoKeyReloadOfItsOwn pins that deleting a client cascades over
+// the virtual keys' grants of it in the store and makes one removal call and no key reload of its
+// own: the removal re-reads the keys that granted the client through the live store's links
+// (TestDeleteRoutesFollowTheDeleteRule checks the re-read), so no key keeps a grant that would apply
+// again to a client created later under the same client_id.
+func TestDeleteMCPClient_MakesOneRemovalAndNoKeyReloadOfItsOwn(t *testing.T) {
 	SetLogger(&mockLogger{})
 	ctx := context.Background()
 	store := newRealOAuth2Store(t)
@@ -712,7 +715,8 @@ func TestDeleteMCPClient_ReloadsTheKeysThatGrantedIt(t *testing.T) {
 	}
 
 	governance := &reloadCountingGovernanceManager{}
-	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}, manager: &removeRecordingMCPManager{}, governanceManager: governance}
+	manager := &removeRecordingMCPManager{}
+	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}, manager: manager, governanceManager: governance}
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodDelete)
 	reqCtx := initCtx(&req)
@@ -720,52 +724,12 @@ func TestDeleteMCPClient_ReloadsTheKeysThatGrantedIt(t *testing.T) {
 	h.deleteMCPClient(reqCtx)
 	require.Equal(t, fasthttp.StatusOK, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
 
-	var reloaded []string
-	for _, batch := range governance.reloadedBatches {
-		reloaded = append(reloaded, batch...)
-	}
-	reloaded = append(reloaded, governance.reloaded...)
-	sort.Strings(reloaded)
-	assert.Equal(t, []string{"vk-grant-a", "vk-grant-b"}, reloaded, "exactly the keys that granted the client are reloaded")
+	assert.Equal(t, []string{"mcp-delete-granted"}, manager.removed, "one removal call")
+	assert.Empty(t, governance.reloadedBatches, "no separate key reload")
+	assert.Empty(t, governance.reloaded, "no separate key reload")
 	remaining, err := store.GetVirtualKeyMCPConfigsByMCPClientID(ctx, row.ID)
 	require.NoError(t, err)
-	assert.Empty(t, remaining, "the grants are gone from the store, so the reload drops them from memory")
-}
-
-// grantReadFailingStore is a config store whose read of a client's virtual key grants fails.
-type grantReadFailingStore struct{ configstore.ConfigStore }
-
-// GetVirtualKeyMCPConfigsByMCPClientID always fails.
-func (grantReadFailingStore) GetVirtualKeyMCPConfigsByMCPClientID(context.Context, uint) ([]configtables.TableVirtualKeyMCPConfig, error) {
-	return nil, errors.New("database unavailable")
-}
-
-// TestDeleteMCPClient_RefusesWhenItsGrantsCannotBeRead pins that a delete whose granting keys cannot
-// be read deletes nothing. It used to go ahead with no keys to reload: the grants left the store but
-// stayed cached on the keys, where they applied again to a client created later under the same id.
-func TestDeleteMCPClient_RefusesWhenItsGrantsCannotBeRead(t *testing.T) {
-	SetLogger(&mockLogger{})
-	ctx := context.Background()
-	store := newRealOAuth2Store(t)
-	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
-		ID:               "mcp-delete-unread",
-		Name:             "delete_unread",
-		ConnectionType:   schemas.MCPConnectionTypeHTTP,
-		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}))
-	mgr := &removeRecordingMCPManager{}
-	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: grantReadFailingStore{store}, ClientConfig: &configstore.ClientConfig{}}, manager: mgr, governanceManager: &reloadCountingGovernanceManager{}}
-	var req fasthttp.Request
-	req.Header.SetMethod(fasthttp.MethodDelete)
-	reqCtx := initCtx(&req)
-	reqCtx.SetUserValue("id", "mcp-delete-unread")
-	h.deleteMCPClient(reqCtx)
-
-	assert.Equal(t, fasthttp.StatusInternalServerError, reqCtx.Response.StatusCode(), string(reqCtx.Response.Body()))
-	assert.Contains(t, string(reqCtx.Response.Body()), "nothing was deleted")
-	_, err := store.GetMCPClientByID(ctx, "mcp-delete-unread")
-	assert.NoError(t, err, "the client is still stored")
-	assert.Empty(t, mgr.removed, "the runtime client is untouched")
+	assert.Empty(t, remaining, "the grants are gone from the store, so the re-read drops them from memory")
 }
 
 // TestUpdateMCPClient_VKConfigsReloadTheAffectedKeysOnce pins that an update with vk_configs reloads

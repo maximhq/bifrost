@@ -370,7 +370,8 @@ func (h *RoutingHandler) deleteModelRouter(ctx *fasthttp.RequestCtx) {
 		case errors.Is(err, configstore.ErrNotFound):
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("model router %q not found", id))
 		default:
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to delete model router: %v", err))
+			logger.Error("failed to delete model router %s: %v", id, err)
+			SendError(ctx, fasthttp.StatusInternalServerError, "failed to delete model router")
 		}
 		return
 	}
@@ -380,7 +381,8 @@ func (h *RoutingHandler) deleteModelRouter(ctx *fasthttp.RequestCtx) {
 	}
 	lib.RecordAuditChange(ctx, "model_router.deleted", "model_router", id, name, before, nil)
 	if err := h.manager.RemoveModelRouter(ctx, id); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("model router deleted but not removed from memory: %v, please restart bifrost to sync with the database", err))
+		logger.Error("failed to remove model router %s from memory after its delete: %v", id, err)
+		SendReloadFailure(ctx, "Model router deleted")
 		return
 	}
 	SendJSON(ctx, map[string]any{"message": "Model router deleted successfully"})

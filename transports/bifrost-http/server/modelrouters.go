@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -92,10 +93,7 @@ func (s *BifrostHTTPServer) RemoveModelRouter(ctx context.Context, id string) er
 	if pluginErr != nil {
 		return fmt.Errorf("routing plugin not found: %w", pluginErr)
 	}
-	if err != nil {
-		return err
-	}
-	return routingPlugin.RemoveModelRouter(id)
+	return errors.Join(err, routingPlugin.RemoveModelRouter(id))
 }
 
 // GetModelRouterStatus reports one router's classifier readiness.

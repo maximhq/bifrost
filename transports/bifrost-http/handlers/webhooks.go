@@ -382,14 +382,16 @@ func (h *WebhookHandler) deleteWebhookEndpoint(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusNotFound, "Webhook endpoint not found")
 			return
 		}
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to delete webhook endpoint: %v", err))
+		logger.Error("failed to delete webhook endpoint %s: %v", id, err)
+		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete webhook endpoint")
 		return
 	}
-	// Remove from in-memory store via manager callback (non-fatal: DB already updated).
-	if err := h.manager.RemoveWebhookEndpoint(ctx, id); err != nil {
-		logger.Error("failed to remove webhook endpoint from memory: %v", err)
-	}
 	lib.RecordAuditChange(ctx, "webhook.deleted", "webhook", id, targetName, before, nil)
+	if err := h.manager.RemoveWebhookEndpoint(ctx, id); err != nil {
+		logger.Error("failed to remove webhook endpoint %s from memory after its delete: %v", id, err)
+		SendReloadFailure(ctx, "Webhook deleted")
+		return
+	}
 	SendJSON(ctx, map[string]any{"status": "success"})
 }
 
