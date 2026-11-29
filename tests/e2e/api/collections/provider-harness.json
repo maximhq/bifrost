@@ -317432,7 +317432,12 @@
                   "pm.test('first turn succeeded: ' + pm.response.text(), function () { pm.expect(pm.response.code).to.be.below(400); });",
                   "var blocks = res.content || [];",
                   "var uses = blocks.filter(function (b) { return b.type === 'tool_use'; });",
-                  "pm.test('Claude called a tool so the turn can be replayed', function () { pm.expect(uses.length).to.be.above(0); });",
+                  "pm.test('thinking separates two tool_use blocks in the same turn', function () {",
+                  "  var first = blocks.findIndex(function (b) { return b.type === 'tool_use'; });",
+                  "  var last = blocks.lastIndexOf(uses[uses.length - 1]);",
+                  "  pm.expect(uses.length).to.be.at.least(2);",
+                  "  pm.expect(blocks.slice(first + 1, last).some(function (b) { return b.type === 'thinking' || b.type === 'redacted_thinking'; }), JSON.stringify(blocks.map(function (b) { return b.type; }))).to.equal(true);",
+                  "});",
                   "// Replay the assistant turn verbatim with its tool results: Anthropic rejects the request ('thinking blocks ... cannot be modified') if a thinking block moved.",
                   "var first = JSON.parse(pm.request.body.raw);",
                   "var replay = {",
@@ -317462,7 +317467,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"anthropic/claude-opus-4-7\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"tools\": [\n    {\n      \"name\": \"get_weather\",\n      \"description\": \"Get the weather for a city\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call get_weather once for each of Paris and Tokyo, one call per turn, then compare them.\"\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"anthropic/claude-opus-4-7\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"tools\": [\n    {\n      \"name\": \"get_weather\",\n      \"description\": \"Get the weather for a city\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"In this single assistant turn, emit a separate get_weather call for Paris and for Tokyo before waiting for any tool results. Think briefly between the two calls.\"\n    }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/anthropic/v1/messages",
@@ -317489,16 +317494,11 @@
                   "pm.test('succeeded', function () { pm.expect(pm.response.code, pm.response.text()).to.be.below(400); });",
                   "var out = res.output || [];",
                   "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
-                  "pm.test('output has reasoning and a function_call', function () {",
-                  "  pm.expect(out.some(function (o) { return o.type === 'reasoning'; })).to.equal(true);",
-                  "  pm.expect(calls.length).to.be.above(0);",
-                  "});",
-                  "// With interleaved thinking, reasoning items stay between the function_call items they sit between instead of all being hoisted to the front.",
-                  "pm.test('reasoning items keep their wire positions', function () {",
-                  "  if (calls.length < 2) { return; }",
-                  "  var firstCall = out.findIndex(function (o) { return o.type === 'function_call'; });",
-                  "  var late = out.slice(firstCall + 1).some(function (o) { return o.type === 'reasoning'; });",
-                  "  pm.expect(late, 'reasoning was hoisted ahead of the first function_call: ' + JSON.stringify(out.map(function (o) { return o.type; }))).to.equal(true);",
+                  "pm.test('reasoning separates two function_call items in the same turn', function () {",
+                  "  var first = out.findIndex(function (o) { return o.type === 'function_call'; });",
+                  "  var last = out.lastIndexOf(calls[calls.length - 1]);",
+                  "  pm.expect(calls.length).to.be.at.least(2);",
+                  "  pm.expect(out.slice(first + 1, last).some(function (o) { return o.type === 'reasoning'; }), JSON.stringify(out.map(function (o) { return o.type; }))).to.equal(true);",
                   "});"
                 ]
               }
@@ -317514,7 +317514,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"anthropic/claude-opus-4-7\",\n  \"max_output_tokens\": 2048,\n  \"reasoning\": {\n    \"effort\": \"medium\"\n  },\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Get the weather for a city\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ],\n  \"input\": \"Call get_weather once for each of Paris and Tokyo, one call per turn, then compare them.\"\n}"
+              "raw": "{\n  \"model\": \"anthropic/claude-opus-4-7\",\n  \"max_output_tokens\": 2048,\n  \"reasoning\": {\n    \"effort\": \"medium\"\n  },\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Get the weather for a city\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ],\n  \"input\": \"In this single assistant turn, emit a separate get_weather call for Paris and for Tokyo before waiting for any tool results. Think briefly between the two calls.\"\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",

@@ -753,3 +753,34 @@ func TestInterleavedThinkingOutputToChatMessagesKeepsClosingRun(t *testing.T) {
 		t.Fatalf("closing thinking run was dropped: %+v", details)
 	}
 }
+
+func TestResponsesRoundTripKeepsTrailingThinking(t *testing.T) {
+	ctx := &schemas.BifrostContext{}
+	trailing := AnthropicContentBlock{Type: AnthropicContentBlockTypeThinking, Thinking: schemas.Ptr("closing"), Signature: schemas.Ptr("sig-closing")}
+	for _, tc := range []struct {
+		name    string
+		content []AnthropicContentBlock
+	}{
+		{"after tool calls", append(interleavedThinkingTurn(), trailing)},
+		{"thinking only", []AnthropicContentBlock{trailing}},
+		{"redacted thinking only", []AnthropicContentBlock{{Type: AnthropicContentBlockTypeRedactedThinking, Data: schemas.Ptr("closing-redacted")}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &AnthropicMessageResponse{Model: "claude-opus-5-5", Content: tc.content}
+			back := ToAnthropicResponsesResponse(ctx, resp.ToBifrostResponsesResponse(ctx))
+			if got, want := blockLabels(back.Content), blockLabels(resp.Content); !reflect.DeepEqual(got, want) {
+				t.Fatalf("content blocks = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func BenchmarkToAnthropicResponsesResponseTrailingThinking(b *testing.B) {
+	ctx := &schemas.BifrostContext{}
+	resp := &AnthropicMessageResponse{Model: "claude-opus-5-5", Content: append(interleavedThinkingTurn(),
+		AnthropicContentBlock{Type: AnthropicContentBlockTypeThinking, Thinking: schemas.Ptr("closing"), Signature: schemas.Ptr("sig-closing")})}
+	converted := resp.ToBifrostResponsesResponse(ctx)
+	for b.Loop() {
+		ToAnthropicResponsesResponse(ctx, converted)
+	}
+}

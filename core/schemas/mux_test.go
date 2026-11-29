@@ -2803,3 +2803,45 @@ func BenchmarkToChatMessages(b *testing.B) {
 		_ = ToChatMessages(input)
 	}
 }
+
+func reasoningOnlyResponse() []ResponsesMessage {
+	return []ResponsesMessage{{
+		Type: Ptr(ResponsesMessageTypeReasoning),
+		Role: Ptr(ResponsesInputMessageRoleAssistant),
+		Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{
+			{Type: ResponsesOutputMessageContentTypeReasoning, Text: Ptr("thinking"), Signature: Ptr("sig-only")},
+		}},
+	}}
+}
+
+func TestToChatMessages_KeepsReasoningOnlyTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		history []ResponsesMessage
+	}{
+		{"only output", nil},
+		{"after user message", []ResponsesMessage{{Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr("hi")}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ToChatMessages(append(tc.history, reasoningOnlyResponse()...))
+			if len(got) != len(tc.history)+1 {
+				t.Fatalf("got %d messages, want %d", len(got), len(tc.history)+1)
+			}
+			msg := got[len(got)-1]
+			assistant := msg.ChatAssistantMessage
+			if msg.Role != ChatMessageRoleAssistant || assistant == nil || assistant.Reasoning == nil || *assistant.Reasoning != "thinking" {
+				t.Fatalf("reasoning-only assistant message missing: %#v", msg)
+			}
+			if len(assistant.ReasoningDetails) != 1 || assistant.ReasoningDetails[0].Signature == nil || *assistant.ReasoningDetails[0].Signature != "sig-only" {
+				t.Fatalf("reasoning signature missing: %#v", assistant.ReasoningDetails)
+			}
+		})
+	}
+}
+
+func BenchmarkToChatMessagesReasoningOnly(b *testing.B) {
+	input := reasoningOnlyResponse()
+	for b.Loop() {
+		ToChatMessages(input)
+	}
+}

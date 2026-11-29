@@ -1166,19 +1166,21 @@ func ToChatMessages(rms []ResponsesMessage) []ChatMessage {
 	// Handle any remaining tool calls at the end
 	flushToolCalls()
 
-	// Reasoning that closes the turn (a thinking run with no block after it) has no later
-	// assistant message to ride on; keep it on the last one instead of dropping it.
-	if (pendingReasoning.Len() > 0 || len(pendingReasoningDetails) > 0) && len(chatMessages) > 0 {
-		if last := &chatMessages[len(chatMessages)-1]; last.Role == ChatMessageRoleAssistant {
-			if last.ChatAssistantMessage == nil {
-				last.ChatAssistantMessage = &ChatAssistantMessage{}
-			}
-			if last.ChatAssistantMessage.Reasoning != nil && pendingReasoning.Len() > 0 {
-				merged := *last.ChatAssistantMessage.Reasoning + "\n" + pendingReasoning.String()
-				last.ChatAssistantMessage.Reasoning = &merged
-			}
-			attachPendingReasoning(last.ChatAssistantMessage)
+	// Chat represents reasoning on the assistant message, including a turn
+	// that contains reasoning only.
+	if pendingReasoning.Len() > 0 || len(pendingReasoningDetails) > 0 {
+		if len(chatMessages) == 0 || chatMessages[len(chatMessages)-1].Role != ChatMessageRoleAssistant {
+			chatMessages = append(chatMessages, ChatMessage{Role: ChatMessageRoleAssistant})
 		}
+		last := &chatMessages[len(chatMessages)-1]
+		if last.ChatAssistantMessage == nil {
+			last.ChatAssistantMessage = &ChatAssistantMessage{}
+		}
+		if last.ChatAssistantMessage.Reasoning != nil && pendingReasoning.Len() > 0 {
+			merged := *last.ChatAssistantMessage.Reasoning + "\n" + pendingReasoning.String()
+			last.ChatAssistantMessage.Reasoning = &merged
+		}
+		attachPendingReasoning(last.ChatAssistantMessage)
 	}
 
 	return chatMessages
