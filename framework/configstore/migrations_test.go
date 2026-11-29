@@ -1450,6 +1450,8 @@ func TestFullMigration_VirtualKeyCRUD(t *testing.T) {
 	assert.NotEmpty(t, rawHash, "value_hash should be populated")
 }
 
+// TestFullMigration_MCPClientCRUD creates an MCP client on a fully migrated database, reads it back
+// through the store, and checks its connection string is encrypted at rest.
 func TestFullMigration_MCPClientCRUD(t *testing.T) {
 	if !encrypt.IsEnabled() {
 		t.Skip("encryption not enabled")
@@ -1466,7 +1468,7 @@ func TestFullMigration_MCPClientCRUD(t *testing.T) {
 		ToolsToExecute:   schemas.WhiteList{"*"},
 	}
 
-	err := store.CreateMCPClientConfig(ctx, clientConfig)
+	err := store.CreateMCPClientConfig(ctx, clientConfig, nil)
 	require.NoError(t, err)
 
 	// Read back through store
@@ -1563,6 +1565,8 @@ func TestFullMigration_EncryptPlaintextRows(t *testing.T) {
 	assert.Equal(t, "vk-plain-secret", vk.Value.Val)
 }
 
+// TestFullMigration_EndToEnd stores providers with keys, virtual keys and an MCP client on a fully
+// migrated database, reads each back through the store, and checks their secrets are encrypted at rest.
 func TestFullMigration_EndToEnd(t *testing.T) {
 	if !encrypt.IsEnabled() {
 		t.Skip("encryption not enabled")
@@ -1613,7 +1617,7 @@ func TestFullMigration_EndToEnd(t *testing.T) {
 		ConnectionType:   schemas.MCPConnectionTypeSSE,
 		ConnectionString: schemas.NewSecretVar("https://mcp.e2e.test/sse"),
 		ToolsToExecute:   schemas.WhiteList{"*"},
-	})
+	}, nil)
 	require.NoError(t, err)
 
 	// Verify providers

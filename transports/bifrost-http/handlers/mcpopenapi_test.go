@@ -130,7 +130,7 @@ func loadMCPClient(t *testing.T, h *MCPHandler, id string) {
 // storeMCPClient writes client as a new row and loads it into the handler's live store.
 func storeMCPClient(t *testing.T, h *MCPHandler, client *schemas.MCPClientConfig) {
 	t.Helper()
-	require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(context.Background(), client))
+	require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(context.Background(), client, nil))
 	loadMCPClient(t, h, client.ID)
 }
 

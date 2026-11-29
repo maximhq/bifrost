@@ -956,6 +956,20 @@ func (m *MockConfigStore) GetMCPClientConfigs(ctx context.Context) ([]*schemas.M
 	return m.mcpClients, nil
 }
 
+// GetMCPClients returns the stored MCP clients as rows, in creation order like the real store. The
+// fake keeps no discovery, so no row holds one.
+func (m *MockConfigStore) GetMCPClients(ctx context.Context) ([]tables.TableMCPClient, error) {
+	rows := make([]tables.TableMCPClient, 0, len(m.mcpClients))
+	for _, client := range m.mcpClients {
+		row, err := mcpClientConfigToTable(client)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
 func (m *MockConfigStore) GetMCPClientByID(ctx context.Context, id string) (*tables.TableMCPClient, error) {
 	return nil, nil
 }
@@ -968,7 +982,8 @@ func (m *MockConfigStore) GetMCPClientByName(ctx context.Context, name string) (
 	return nil, nil
 }
 
-func (m *MockConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig) error {
+// CreateMCPClientConfig records the created client; the fake keeps no discovery, so discovery is dropped.
+func (m *MockConfigStore) CreateMCPClientConfig(ctx context.Context, clientConfig *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) error {
 	m.mcpClients = append(m.mcpClients, clientConfig)
 	m.mcpConfigsCreated = append(m.mcpConfigsCreated, clientConfig)
 	return nil
@@ -1032,14 +1047,11 @@ func (m *MockConfigStore) UpdateMCPClientConfigHash(ctx context.Context, clientI
 	return true, nil
 }
 
+// UpdateMCPClientDiscovery accepts a discovery for a stored client and keeps none of it, as the
+// fake keeps no discovery; an unknown client is ErrNotFound, as in the real store.
 func (m *MockConfigStore) UpdateMCPClientDiscovery(ctx context.Context, clientID string, discovery *schemas.MCPDiscovery) error {
 	for _, cfg := range m.mcpClients {
 		if cfg.ID == clientID {
-			cfg.DiscoveredTools = discovery.Tools
-			cfg.DiscoveredInstructions = discovery.Instructions
-			cfg.DiscoveredResources = discovery.Resources
-			cfg.DiscoveredResourceTemplates = discovery.ResourceTemplates
-			cfg.DiscoveredPrompts = discovery.Prompts
 			return nil
 		}
 	}
@@ -11999,7 +12011,7 @@ func TestSQLite_VirtualKey_WithMCPConfigs(t *testing.T) {
 		Name:           "test-mcp-client",
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
-	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClientConfig)
+	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClientConfig, nil)
 	if err != nil {
 		t.Fatalf("Failed to create MCP client: %v", err)
 	}
@@ -12088,7 +12100,7 @@ func TestSQLite_VKMCPConfig_Reconciliation(t *testing.T) {
 		Name:           "mcp-client-1",
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
-	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClientConfig1)
+	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClientConfig1, nil)
 	if err != nil {
 		t.Fatalf("Failed to create MCP client 1: %v", err)
 	}
@@ -12098,7 +12110,7 @@ func TestSQLite_VKMCPConfig_Reconciliation(t *testing.T) {
 		Name:           "mcp-client-2",
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
-	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClientConfig2)
+	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClientConfig2, nil)
 	if err != nil {
 		t.Fatalf("Failed to create MCP client 2: %v", err)
 	}
@@ -12410,7 +12422,7 @@ func TestSQLite_VirtualKey_DashboardMCPConfig_DeletedOnFileChange(t *testing.T) 
 		Name:           "mcp-client-1",
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
-	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClient1Config)
+	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClient1Config, nil)
 	if err != nil {
 		t.Fatalf("Failed to create MCP client 1: %v", err)
 	}
@@ -12420,7 +12432,7 @@ func TestSQLite_VirtualKey_DashboardMCPConfig_DeletedOnFileChange(t *testing.T) 
 		Name:           "mcp-client-2",
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
 	}
-	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClient2Config)
+	err = config1.ConfigStore.CreateMCPClientConfig(ctx, &mcpClient2Config, nil)
 	if err != nil {
 		t.Fatalf("Failed to create MCP client 2: %v", err)
 	}
@@ -12575,8 +12587,8 @@ func TestSQLite_VKMCPConfig_AddRemove(t *testing.T) {
 	}
 
 	// Create MCP clients
-	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-1", Name: "mcp-1", ConnectionType: schemas.MCPConnectionTypeHTTP})
-	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-2", Name: "mcp-2", ConnectionType: schemas.MCPConnectionTypeHTTP})
+	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-1", Name: "mcp-1", ConnectionType: schemas.MCPConnectionTypeHTTP}, nil)
+	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-2", Name: "mcp-2", ConnectionType: schemas.MCPConnectionTypeHTTP}, nil)
 
 	mcpClient1, _ := config1.ConfigStore.GetMCPClientByName(ctx, "mcp-1")
 	mcpClient2, _ := config1.ConfigStore.GetMCPClientByName(ctx, "mcp-2")
@@ -12697,7 +12709,7 @@ func TestSQLite_VKMCPConfig_UpdateTools(t *testing.T) {
 	}
 
 	// Create MCP client
-	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-client", Name: "mcp-client", ConnectionType: schemas.MCPConnectionTypeHTTP})
+	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-client", Name: "mcp-client", ConnectionType: schemas.MCPConnectionTypeHTTP}, nil)
 	mcpClient, _ := config1.ConfigStore.GetMCPClientByName(ctx, "mcp-client")
 
 	// Create VK with MCP config
@@ -12791,7 +12803,7 @@ func TestSQLite_VK_ProviderAndMCPConfigs_Combined(t *testing.T) {
 	}
 
 	// Create MCP client
-	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-client", Name: "mcp-client", ConnectionType: schemas.MCPConnectionTypeHTTP})
+	config1.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{ID: "mcp-client", Name: "mcp-client", ConnectionType: schemas.MCPConnectionTypeHTTP}, nil)
 	mcpClient, _ := config1.ConfigStore.GetMCPClientByName(ctx, "mcp-client")
 
 	config1.Close(ctx)
@@ -17667,7 +17679,7 @@ func TestSQLite_SourceOfTruthConfigJSON_BulkEntityPruning(t *testing.T) {
 		ID:             "mcp-dashboard",
 		Name:           "dashboard_mcp",
 		ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	require.NoError(t, config1.ConfigStore.UpsertPlugin(ctx, &tables.TablePlugin{
 		Name:    "dashboard-plugin",
 		Enabled: true,
@@ -24865,7 +24877,7 @@ func TestUpdateMCPClientConfig_RejectsNegativeToolSyncInterval(t *testing.T) {
 		Name:             "neg-update",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:1/mcp"),
-	}))
+	}, nil))
 	err := store.UpdateMCPClientConfig(ctx, "neg-update", &configstoreTables.TableMCPClient{
 		ClientID:         "neg-update",
 		Name:             "neg-update",
@@ -25565,7 +25577,9 @@ func TestLoadMCPConfig_TurningPerUserDiscoveryOnOrOffInTheFile(t *testing.T) {
 	notes := runtimeClient(t, second, "notes")
 	assert.Equal(t, schemas.Ptr(true), notes.PerUserDiscovery)
 	assert.False(t, notes.PendingVerification, "still verified")
-	assert.Nil(t, notes.DiscoveredTools, "the admin's tools are not kept")
+	storedNotes, err := store.GetMCPClientByID(ctx, notesID)
+	require.NoError(t, err)
+	assert.Nil(t, storedNotes.DiscoveredTools, "the admin's tools are not kept")
 	admin, err := store.GetAdminMCPPerUserHeaderCredentialsByClientIDs(ctx, []string{notesID})
 	require.NoError(t, err)
 	assert.Empty(t, admin, "nor is the admin's credential")
@@ -25622,7 +25636,9 @@ func TestLoadMCPConfig_RefusesPerUserDiscoveryOnTheStoredAuthType(t *testing.T) 
 			stored, err := store.GetMCPClientConfigByID(ctx, wikiID)
 			require.NoError(t, err)
 			assert.NotEqual(t, schemas.Ptr(true), stored.PerUserDiscovery, "the flag is not stored on a shared client")
-			assert.Contains(t, stored.DiscoveredTools, "wiki-search", "and nothing turning it on deletes is deleted")
+			storedRow, err := store.GetMCPClientByID(ctx, wikiID)
+			require.NoError(t, err)
+			assert.Contains(t, storedRow.DiscoveredTools, "wiki-search", "and nothing turning it on deletes is deleted")
 		})
 	}
 }
@@ -25638,7 +25654,7 @@ func TestReconcileVirtualMCPsConfig(t *testing.T) {
 	// Source MCP client (resolved by name) and a VK to attach to.
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-1", Name: "github", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	require.NoError(t, store.CreateVirtualKey(ctx, &tables.TableVirtualKey{
 		ID: "vk-1", Name: "test-vk", Value: *schemas.NewSecretVar("vk_test123"), IsActive: schemas.Ptr(true),
 	}))
@@ -25708,7 +25724,7 @@ func TestReconcileVirtualMCPsConfig_DerivesSlugFromName(t *testing.T) {
 
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-1", Name: "github", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 
 	require.NoError(t, reconcileVirtualMCPsConfig(ctx, store, []schemas.VirtualMCPConfig{
 		{
@@ -25753,7 +25769,7 @@ func TestReconcileVirtualMCPsConfig_DedupeNameAndID(t *testing.T) {
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-1", Name: "github", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 
 	tool := []schemas.MCPToolSpecConfig{{MCPClientID: "client-1", ToolNames: []string{"*"}}}
 	// Same name, different ID-ness: the second must be skipped by name, not slip through on the ID key.
@@ -25778,7 +25794,7 @@ func TestReconcileVirtualMCPsConfig_PartialApplyAndRelink(t *testing.T) {
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-github", Name: "github", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 
 	fileVMCPs := []schemas.VirtualMCPConfig{{
 		Name: "Team Tools",
@@ -25813,7 +25829,7 @@ func TestReconcileVirtualMCPsConfig_PartialApplyAndRelink(t *testing.T) {
 
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-jira", Name: "jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	ids, err = cfg.ReconcileFileVirtualMCPsForClient(ctx, "jira")
 	require.NoError(t, err)
 	assert.Equal(t, []uint{created.ID}, ids)
@@ -25840,7 +25856,7 @@ func TestReconcileFileVirtualMCPsForClient_ReRegisteredClient(t *testing.T) {
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-old", Name: "jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	fileVMCPs := []schemas.VirtualMCPConfig{{
 		Name:  "Jira Tools",
 		Tools: []schemas.MCPToolSpecConfig{{MCPClientName: "jira", ToolNames: []string{"*"}}},
@@ -25852,7 +25868,7 @@ func TestReconcileFileVirtualMCPsForClient_ReRegisteredClient(t *testing.T) {
 	require.NoError(t, store.DeleteMCPClientConfig(ctx, "client-old"))
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-new", Name: "jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	ids, err := cfg.ReconcileFileVirtualMCPsForClient(ctx, "jira")
 	require.NoError(t, err)
 	require.Len(t, ids, 1)
@@ -25871,7 +25887,7 @@ func TestReconcileVirtualMCPsConfig_HashMatchClearsStaleIssues(t *testing.T) {
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-1", Name: "github", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	fileVMCPs := []schemas.VirtualMCPConfig{{
 		Name:  "Tools",
 		Tools: []schemas.MCPToolSpecConfig{{MCPClientName: "github", ToolNames: []string{"*"}}},
@@ -28139,7 +28155,7 @@ func newOpenAPIUpdateTestConfig(t *testing.T, failRebuilds bool) (*Config, *sche
 		ID: "openapi-1", Name: "petstore", ConnectionType: schemas.MCPConnectionTypeOpenAPI, AuthType: schemas.MCPAuthTypeNone,
 		ToolsToExecute: schemas.WhiteList{"*"}, OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: "spec-a"},
 	}
-	require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(ctx, stored))
+	require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(ctx, stored, nil))
 	require.NoError(t, cfg.refreshMCPClient(ctx, stored.ID))
 	require.NoError(t, client.AddMCPClient(ctx, stored.ID))
 	cfg.client = client
@@ -28204,7 +28220,7 @@ func TestRemoveMCPClient_DropsItsCatalogPricing(t *testing.T) {
 	other := *stored
 	other.ID, other.Name, other.EndpointSlug = stored.ID+"-other", "other", ""
 	other.ToolPricing = map[string]float64{"listPets": 0.5}
-	require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(context.Background(), &other))
+	require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(context.Background(), &other, nil))
 	require.NoError(t, cfg.refreshMCPClient(context.Background(), other.ID))
 	catalog, err := mcpcatalog.Init(context.Background(), cfg.LiveStore, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	require.NoError(t, err)
@@ -28340,7 +28356,7 @@ func TestLoadMCPConfig_UpgradeFillsFileToolPricing(t *testing.T) {
 			old := billingToolsFileClient(tc.storedCodeMode, nil)
 			old.ID = "billing-1"
 			old.ConfigHash = hashOf(billingToolsFileClient(tc.hashedCodeMode, nil))
-			require.NoError(t, store.CreateMCPClientConfig(ctx, old))
+			require.NoError(t, store.CreateMCPClientConfig(ctx, old, nil))
 			editStoredMCPClient(t, store, "billing_tools", func(row *tables.TableMCPClient) {
 				row.Headers = map[string]schemas.SecretVar{"X-Team": *schemas.NewSecretVar("dashboard")}
 				row.ToolPricing = tc.storedPrices
@@ -28406,8 +28422,6 @@ func TestLoadMCPConfig_UpgradeFillKeepsEveryStoredField(t *testing.T) {
 	}
 	stored.PendingOAuthConfig = &schemas.OAuth2Config{AuthorizeURL: "https://auth.example.com/authorize", TokenURL: "https://auth.example.com/token", Scopes: []string{"read"}}
 	stored.OauthConfigID = schemas.Ptr("billing-oauth")
-	stored.DiscoveredTools = map[string]schemas.ChatTool{"search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "search", Description: &description}}}
-	stored.DiscoveredInstructions = "Call search first."
 	stored.PerUserHeaderKeys = []string{"x-user-token"} // canonical, as the dashboard stores them
 	stored.ToolsToExecute = schemas.WhiteList{"search"}
 	stored.ToolsToAutoExecute = schemas.WhiteList{"search"}
@@ -28415,7 +28429,10 @@ func TestLoadMCPConfig_UpgradeFillKeepsEveryStoredField(t *testing.T) {
 	stored.Disabled = true
 	stored.ToolExecutionTimeout = 45 * time.Second
 	stored.IsPingAvailable = schemas.Ptr(false)
-	require.NoError(t, store.CreateMCPClientConfig(ctx, stored))
+	require.NoError(t, store.CreateMCPClientConfig(ctx, stored, &schemas.MCPDiscovery{
+		Tools:        map[string]schemas.ChatTool{"search": {Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "search", Description: &description}}},
+		Instructions: "Call search first.",
+	}))
 	before, err := store.GetMCPClientByName(ctx, "billing_tools")
 	require.NoError(t, err)
 
@@ -29069,7 +29086,7 @@ func TestReconcileFileVirtualMCPsForClient_KeepsFirstDuplicate(t *testing.T) {
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-github", Name: "github", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	fileVMCPs := []schemas.VirtualMCPConfig{
 		{Name: "Shared", Tools: []schemas.MCPToolSpecConfig{{MCPClientName: "github", ToolNames: []string{"*"}}}},
 		{Name: "Shared", Tools: []schemas.MCPToolSpecConfig{{MCPClientName: "jira", ToolNames: []string{"*"}}}},
@@ -29081,7 +29098,7 @@ func TestReconcileFileVirtualMCPsForClient_KeepsFirstDuplicate(t *testing.T) {
 
 	require.NoError(t, store.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
 		ID: "client-jira", Name: "jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
-	}))
+	}, nil))
 	ids, err := cfg.ReconcileFileVirtualMCPsForClient(ctx, "jira")
 	require.NoError(t, err)
 

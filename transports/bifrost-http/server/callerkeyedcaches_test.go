@@ -47,7 +47,7 @@ func newCallerFixture(t *testing.T) *callerFixture {
 		ID: "mcp-1", Name: "notes", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), PerUserDiscovery: schemas.Ptr(true),
 	}
-	require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(ctx, client))
+	require.NoError(t, cfg.ConfigStore.CreateMCPClientConfig(ctx, client, nil))
 	require.NoError(t, cfg.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: client.ID}}))
 	probe, err := cfg.LiveStore.NewTable[string, string](ctx, "caller_probe", livestore.WithLabels(func(_ string, label string) []string { return []string{label} }))
 	require.NoError(t, err)

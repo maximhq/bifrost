@@ -362,7 +362,7 @@ func TestAuditChange_MCPClientDeleteRecordedWhenRuntimeRemovalFails(t *testing.T
 		Name:             "audit_delete",
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("create client: %v", err)
 	}
 	h := &MCPHandler{store: libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: cfgStore}, libtest.Settings{Client: &configstore.ClientConfig{}}), manager: failingRemoveMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
