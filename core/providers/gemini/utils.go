@@ -2358,13 +2358,13 @@ func thoughtSignatureFromExtraContent(extraContent json.RawMessage) []byte {
 	if len(extraContent) == 0 {
 		return nil
 	}
-	signature := gjson.GetBytes(extraContent, "google.thought_signature").String()
-	if signature == "" {
+	signature := gjson.GetBytes(extraContent, "google.thought_signature")
+	if signature.Type != gjson.String || signature.Str == "" {
 		return nil
 	}
 	// the field's alphabet and padding are not specified, so accept all four base64 variants
 	for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
-		if decoded, err := encoding.DecodeString(signature); err == nil {
+		if decoded, err := encoding.DecodeString(signature.Str); err == nil {
 			return decoded
 		}
 	}

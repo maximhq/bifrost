@@ -460,6 +460,8 @@ func TestConvertBifrostMessagesToGemini_UnusableExtraContentFallsBackToTheSentin
 	for _, extra := range []string{
 		`{"google":{}}`,
 		`{"google":{"thought_signature":"not base64!"}}`,
+		`{"google":{"thought_signature":true}}`,
+		`{"google":{"thought_signature":1234}}`,
 		`{"google":{"thought_signature":"\n"}}`,
 		`{"other":{"thought_signature":"` + testExtraContentSignature + `"}}`,
 	} {
@@ -473,6 +475,38 @@ func TestConvertBifrostMessagesToGemini_ExtraContentThoughtSignatureAcceptsAnyBa
 		extra := json.RawMessage(`{"google":{"thought_signature":"` + encoding.EncodeToString([]byte(raw)) + `"}}`)
 
 		assert.Equal(t, raw, replayedSignature(t, extra), string(extra))
+	}
+}
+
+func TestConvertBifrostMessagesToGemini_ExtraContentThoughtSignatureHasLowerPriority(t *testing.T) {
+	const idSignature = "id signature"
+	const reasoningSignature = "reasoning signature"
+	for _, tc := range []struct {
+		name     string
+		idSuffix string
+		want     string
+	}{
+		{"tool call ID wins", thoughtSignatureSeparator + base64.RawURLEncoding.EncodeToString([]byte(idSignature)), idSignature},
+		{"reasoning details win", "", reasoningSignature},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			history := toolCallHistory(json.RawMessage(`{"google":{"thought_signature":"` + testExtraContentSignature + `"}}`))
+			assistant := history[1].ChatAssistantMessage
+			id := *assistant.ToolCalls[0].ID
+			assistant.ReasoningDetails = []schemas.ChatReasoningDetails{{
+				ID:        sptr("tool_call_" + id),
+				Type:      schemas.BifrostReasoningDetailsTypeEncrypted,
+				Signature: sptr(base64.StdEncoding.EncodeToString([]byte(reasoningSignature))),
+			}}
+			assistant.ToolCalls[0].ID = sptr(id + tc.idSuffix)
+			history[2].ChatToolMessage.ToolCallID = assistant.ToolCalls[0].ID
+
+			contents, _, err := convertBifrostMessagesToGemini(history)
+			require.NoError(t, err)
+			require.Len(t, contents, 3)
+			require.NotEmpty(t, contents[1].Parts)
+			assert.Equal(t, tc.want, string(contents[1].Parts[0].ThoughtSignature))
+		})
 	}
 }
 
