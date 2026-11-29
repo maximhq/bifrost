@@ -88,6 +88,16 @@ func (baseAccount *BaseAccount) GetConfigForMCPClientByName(string) (*schemas.MC
 	return nil, nil
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (baseAccount *BaseAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (baseAccount *BaseAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
 // TestMaximLoggerPlugin tests the integration of the Maxim Logger plugin with Bifrost.
 // It performs the following steps:
 // 1. Initializes the Maxim plugin with environment variables

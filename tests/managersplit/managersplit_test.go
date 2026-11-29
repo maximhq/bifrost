@@ -30,6 +30,24 @@ func names(findings []Finding) []string {
 	return out
 }
 
+// TestStoreInterfacesReportsInterfacesNamedLikeAStore checks an interface named Store or ending in
+// Store is reported, grouped declarations included, and a struct with such a name or an interface
+// with another name is not.
+func TestStoreInterfacesReportsInterfacesNamedLikeAStore(t *testing.T) {
+	files := parseSource(t, `package p
+type Store interface{ Get() }
+type (
+	PushStore interface{ Save() }
+	Storage   interface{ Load() }
+)
+type memoryStore struct{}
+type Reader interface{ Read() }
+`)
+	if got, want := StoreInterfaces(files), []string{"PushStore", "Store"}; !slices.Equal(got, want) {
+		t.Fatalf("StoreInterfaces = %v, want %v", got, want)
+	}
+}
+
 // TestHandlerRefreshesReportsLiveStoreRefreshes checks a handler function calling Refresh or
 // RefreshKind on a selector named LiveStore, or RefreshLiveStore, is reported once, and a refresh on
 // anything else, or a live-store read, is not.
@@ -336,13 +354,15 @@ func TestCompareNamesUnlistedAndStaleEntries(t *testing.T) {
 	}
 }
 
-// TestRepositoryKeepsHandlersAndManagersApart fails on a handler that refreshes the live store
-// and a manager method that writes the config store when the allowlist does not name it, and on
-// an allowlist entry that no longer names one. A handler does the database work and calls its
-// manager; a manager makes memory follow. When a crossing cannot move, add it to allowlist.txt
-// with its group and reason.
+// TestRepositoryKeepsHandlersAndManagersApart fails on a handler that refreshes the live store, a
+// manager method that writes the config store and a core package that declares a store interface,
+// when the allowlist does not name it, and on an allowlist entry that no longer names one. A handler
+// does the database work and calls its manager; a manager makes memory follow; a core runtime reads
+// configuration through the account. When a crossing cannot move, or a core store holds state the
+// runtime owns, add it to allowlist.txt with its group and reason.
 func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
-	root := filepath.Join("..", "..", "transports", "bifrost-http")
+	repo := filepath.Join("..", "..")
+	root := filepath.Join(repo, "transports", "bifrost-http")
 	parse := func(dir string) []*ast.File {
 		files, err := ParseDir(filepath.Join(root, dir))
 		if err != nil {
@@ -353,11 +373,20 @@ func TestRepositoryKeepsHandlersAndManagersApart(t *testing.T) {
 	handlers, server, lib := parse("handlers"), parse("server"), parse("lib")
 	findings := HandlerRefreshes("handlers", handlers)
 	findings = append(findings, ManagerWrites("server", server, "BifrostHTTPServer", ManagerMethods(handlers), StoreWriters(lib, "Config"))...)
+	coreStores, err := CoreStores(repo, filepath.Join(repo, "core"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings = append(findings, coreStores...)
 	unlisted, stale, err := Compare(findings, "allowlist.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range unlisted {
+		if f.Kind == CoreStore {
+			t.Errorf("store interface in core: %s; a core runtime reads configuration through the account, so remove it, or allowlist state the runtime owns with its reason", f)
+			continue
+		}
 		t.Errorf("crossing between handler and manager: %s; move the database work into the handler and the memory work into the manager, or allowlist it with its reason", f)
 	}
 	for _, entry := range stale {

@@ -15,6 +15,11 @@
 // constructor fills from one of its parameters that no method reads: the parameter only widens the
 // constructor. These checks have no allowlist.
 //
+// It also reports each interface a core package declares with a store name (Store, or a name
+// ending in Store): a core runtime reads configuration only through the account, so a store
+// interface in core is either state the runtime owns, listed with its reason, or a configuration
+// store still to be removed.
+//
 // It is a syntax check. It sees the config store through a selector or variable named
 // ConfigStore or configStore, or a local variable assigned from one; the configuration type
 // through a selector or variable named Config; and the live store through one named LiveStore or a
@@ -37,6 +42,7 @@ import (
 const (
 	HandlerRefresh = "handlerrefresh" // a handler refreshes the live store
 	ManagerWrite   = "managerwrite"   // a manager method writes the config store
+	CoreStore      = "corestore"      // a core package declares a store interface
 )
 
 // Finding is one crossing: its kind, the package it is in, the function (Type.Method or Func)
@@ -536,6 +542,60 @@ func StoreWriters(files []*ast.File, recv string) map[string]bool {
 		}
 	}
 	return out
+}
+
+// StoreInterfaces returns the names of the interface types in files named Store or ending in Store,
+// sorted.
+func StoreInterfaces(files []*ast.File) []string {
+	var out []string
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				ts := spec.(*ast.TypeSpec)
+				if _, ok := ts.Type.(*ast.InterfaceType); ok && strings.HasSuffix(ts.Name.Name, "Store") {
+					out = append(out, ts.Name.Name)
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// CoreStores reports each store interface (see StoreInterfaces) declared in the non-test files of
+// root and the packages under it, each under its package directory relative to base, with forward
+// slashes.
+func CoreStores(base, root string) ([]Finding, error) {
+	var out []Finding
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return err
+		}
+		if d.Name() == "testdata" {
+			return filepath.SkipDir
+		}
+		files, err := ParseDir(path)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(base, path)
+		if err != nil {
+			return err
+		}
+		for _, name := range StoreInterfaces(files) {
+			out = append(out, Finding{Kind: CoreStore, Package: filepath.ToSlash(rel), Name: name})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sortFindings(out)
+	return out, nil
 }
 
 // HandlerRefreshes reports each function in files that calls Refresh or RefreshKind on the live

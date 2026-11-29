@@ -87,6 +87,16 @@ func (a *testAccount) GetConfigForMCPClientByName(name string) (*schemas.MCPClie
 	return nil, fmt.Errorf("MCP client %s is not configured", name)
 }
 
+// GetConfiguredRelays lists no relays: this account configures none.
+func (a *testAccount) GetConfiguredRelays() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForRelay finds no relay: this account configures none.
+func (a *testAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
 // accountOf returns the testAccount m reads its clients from.
 func accountOf(m *MCPManager) *testAccount {
 	return m.account.(*testAccount)

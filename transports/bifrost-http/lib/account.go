@@ -119,6 +119,33 @@ func (baseAccount *BaseAccount) GetConfigForMCPClientByName(name string) (*schem
 	return &client.Config, nil
 }
 
+// GetConfiguredRelays returns the names of the relays in the live store. Implements the Account
+// interface.
+func (baseAccount *BaseAccount) GetConfiguredRelays() ([]string, error) {
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("store not initialized")
+	}
+	names := []string{}
+	baseAccount.config.LiveStore.Collections.Relays.Range(func(r *registry.Relay) bool {
+		names = append(names, registry.RelayName(r))
+		return true
+	})
+	return names, nil
+}
+
+// GetConfigForRelay returns a relay's configuration as the live store holds it, so the caller must
+// not change it. Implements the Account interface.
+func (baseAccount *BaseAccount) GetConfigForRelay(name string) (*schemas.RelayConfig, error) {
+	if baseAccount.config == nil {
+		return nil, fmt.Errorf("store not initialized")
+	}
+	r, ok := baseAccount.config.LiveStore.Collections.Relays.Get(name)
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return &r.Config, nil
+}
+
 // GetConfigForProvider returns the complete configuration for a specific provider.
 // Configuration is already fully processed (environment variables, key configs) by the store.
 // Implements the Account interface.
