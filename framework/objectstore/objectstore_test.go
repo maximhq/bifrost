@@ -638,13 +638,16 @@ func TestObjectStoreEndpointSecurity(t *testing.T) {
 		backend  StoreType
 		endpoint string
 		valid    bool
+		wantErr  string
 	}{
-		{"r2 https", StoreTypeR2, "https://account.r2.cloudflarestorage.com", true},
-		{"r2 jurisdiction https", StoreTypeR2, "https://account.eu.r2.cloudflarestorage.com", true},
-		{"r2 http", StoreTypeR2, "http://account.r2.cloudflarestorage.com", false},
-		{"r2 local http", StoreTypeR2, "http://localhost:9000", false},
-		{"r2 http from environment", StoreTypeR2, "env.BIFROST_TEST_R2_ENDPOINT", false},
-		{"s3 local http", StoreTypeS3, "http://localhost:9000", true},
+		{"r2 https", StoreTypeR2, "https://account.r2.cloudflarestorage.com", true, ""},
+		{"r2 jurisdiction https", StoreTypeR2, "https://account.eu.r2.cloudflarestorage.com", true, ""},
+		{"r2 trailing slash", StoreTypeR2, "https://account.r2.cloudflarestorage.com/", true, ""},
+		{"r2 bucket in path", StoreTypeR2, "https://account.r2.cloudflarestorage.com/test-bucket", false, "remove the bucket name"},
+		{"r2 http", StoreTypeR2, "http://account.r2.cloudflarestorage.com", false, "HTTPS"},
+		{"r2 local http", StoreTypeR2, "http://localhost:9000", false, "HTTPS"},
+		{"r2 http from environment", StoreTypeR2, "env.BIFROST_TEST_R2_ENDPOINT", false, "HTTPS"},
+		{"s3 local http", StoreTypeS3, "http://localhost:9000", true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &Config{
@@ -663,8 +666,8 @@ func TestObjectStoreEndpointSecurity(t *testing.T) {
 				if err := store.Close(); err != nil {
 					t.Fatal(err)
 				}
-			} else if err == nil || !strings.Contains(err.Error(), "HTTPS") {
-				t.Fatalf("expected HTTPS validation error, got %v", err)
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
 		})
 	}

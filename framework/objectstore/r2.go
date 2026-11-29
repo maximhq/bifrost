@@ -53,6 +53,9 @@ func NewR2ObjectStore(ctx context.Context, cfg *Config, logger schemas.Logger) (
 	if err != nil || parsed.Host == "" || parsed.Scheme != "https" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, fmt.Errorf("objectstore: r2 endpoint must be an HTTPS URL without credentials, query, or fragment")
 	}
+	if parsed.Path != "" && parsed.Path != "/" {
+		return nil, fmt.Errorf("objectstore: r2 endpoint must not include a path (got %q); remove the bucket name from the URL and set it in bucket instead", parsed.Path)
+	}
 	if cfg.AccessKeyID == nil || cfg.SecretAccessKey == nil || cfg.AccessKeyID.GetValue() == "" || cfg.SecretAccessKey.GetValue() == "" {
 		return nil, fmt.Errorf("objectstore: r2 access_key_id and secret_access_key must resolve to non-empty values")
 	}

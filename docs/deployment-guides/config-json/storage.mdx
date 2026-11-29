@@ -505,7 +505,7 @@ Use `type: "r2"` to select the Cloudflare R2 backend. It automatically omits uns
 }
 ```
 
-The bucket, endpoint, access key ID, and secret access key are required. Use the S3 API endpoint shown in the R2 dashboard, including a jurisdiction-specific endpoint if applicable. The region defaults to `auto`; `session_token` supports temporary R2 credentials. AWS `role_arn` is not supported by the R2 backend.
+The bucket, endpoint, access key ID, and secret access key are required. Use the S3 API endpoint shown in the R2 dashboard, including a jurisdiction-specific endpoint if applicable. The endpoint must be the account-level HTTPS URL with no path. The bucket settings page shows the S3 API URL with the bucket name appended (`https://<account-id>.r2.cloudflarestorage.com/<bucket>`); remove the bucket name and set it in `bucket`. The region defaults to `auto`; `session_token` supports temporary R2 credentials. AWS `role_arn` is not supported by the R2 backend.
 
 R2 does not store object tags, including tags supplied by Skills uploads. Payload storage, compression, and retrieval still work. Use bucket or prefix-based lifecycle rules instead of tag-based rules.
 
