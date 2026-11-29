@@ -665,13 +665,16 @@ func requireRecordedOrNone(t *testing.T, changes []configstore.AuditChange, reco
 
 // requireSavedNotLoaded asserts the one answer for a saved write memory could not follow: a 500
 // whose message is "<saved> in database but failed to reload in-memory state", carrying no error
-// text.
+// text, with the SavedNotAppliedCode code.
 func requireSavedNotLoaded(t *testing.T, ctx *fasthttp.RequestCtx, saved string) {
 	t.Helper()
 	requireStatus(t, ctx, fasthttp.StatusInternalServerError)
 	body := string(ctx.Response.Body())
 	if !strings.Contains(body, saved+" in database but failed to reload in-memory state") || strings.Contains(body, errCommitPointInjected.Error()) {
 		t.Fatalf("body = %s, want the saved-but-not-loaded answer for %q and no error text", body, saved)
+	}
+	if !strings.Contains(body, `"code":"`+SavedNotAppliedCode+`"`) {
+		t.Fatalf("body = %s, want the %s code", body, SavedNotAppliedCode)
 	}
 }
 

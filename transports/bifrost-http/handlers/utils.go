@@ -564,12 +564,24 @@ func RequestWorkContext(ctx context.Context, timeout time.Duration) (context.Con
 	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
 }
 
+// SavedNotAppliedCode is the error code SendReloadFailure's answer carries, so a client can tell a
+// change that is saved but not yet applied from a write that failed.
+const SavedNotAppliedCode = "saved_not_applied"
+
 // SendReloadFailure answers a write whose rows are saved but whose in-memory reload failed with the
 // 500 every such write answers: "<saved> in database but failed to reload in-memory state", where
-// saved names the change ("Team updated"). The answer carries no error text or ID; the failure
-// itself is logged where it happened.
+// saved names the change ("Team updated"), with the code SavedNotAppliedCode. The answer carries no
+// error text or ID; the failure itself is logged where it happened.
 func SendReloadFailure(ctx *fasthttp.RequestCtx, saved string) {
-	SendError(ctx, fasthttp.StatusInternalServerError, saved+" in database but failed to reload in-memory state")
+	code := SavedNotAppliedCode
+	statusCode := fasthttp.StatusInternalServerError
+	SendBifrostError(ctx, &schemas.BifrostError{
+		StatusCode: &statusCode,
+		Error: &schemas.ErrorField{
+			Code:    &code,
+			Message: saved + " in database but failed to reload in-memory state",
+		},
+	})
 }
 
 // sendReadBackFailure answers a write whose rows are saved but whose read-back of them, made with

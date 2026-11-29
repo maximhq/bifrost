@@ -150,7 +150,7 @@ reviews:
           after a failed re-read, an unretried pre-read or read-back and a withheld secret.
         - Create or update: the written rows are re-read through lib.RefreshLiveStore (AdminRetry by default; refreshRef and
           refreshRows wrap it). On failure memory keeps the previous record, the error is a lib.SavedNotAppliedError (the
-          only saved-but-not-loaded marker), and the handler answers handlers.SendReloadFailure. Flag a re-read without
+          only saved-but-not-loaded marker), and the handler answers handlers.SendReloadFailure (code saved_not_applied). Flag a re-read without
           retries, a new marker error, a failure answered 200 or with error text, or memory updated from the request body
           instead of the re-read. A manager method, callback or hook a write triggers returns its error; flag one that
           returns nothing or only logs, unless its caller is a background job, which logs.
@@ -400,6 +400,11 @@ reviews:
         Preserve workspace UI patterns: use existing shared components/constants, keep operational screens dense and predictable, and avoid renaming data-testid values without updating tests/e2e references.
         Review interactive changes for expected loading, empty, error, and mobile states.
         Alert if frontend code uses the browser crypto APIs because they can fail in non-HTTPS contexts, except localhost and other secure contexts.
+        A write the server saved but has not applied answers 500 with the error code saved_not_applied; the base query
+        (ui/lib/store/apis/baseApi.ts, isSavedNotApplied) shows it as "saved, not applied yet". Flag UI code that matches
+        the server's sentence instead of the code, a response with loaded: false (rotated key, webhook secret)
+        shown as a success or with a success toast beside its warning, and a loaded read other than loaded === false
+        (an answer without loaded reads as applied).
     - path: "tests/e2e/**"
       instructions: |
         Verify tests import fixtures from tests/e2e/core/fixtures/base.fixture and use data-testid selectors.
