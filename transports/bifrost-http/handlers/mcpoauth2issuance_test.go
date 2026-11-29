@@ -295,6 +295,9 @@ func TestHandleRegister_ConfidentialClient(t *testing.T) {
 			secret, _ := resp["client_secret"].(string)
 			assert.NotEmpty(t, secret)
 			assert.Equal(t, float64(0), resp["client_secret_expires_at"])
+			// The response carries a secret, so it must not be stored.
+			assert.Equal(t, "no-store", string(ctx.Response.Header.Peek("Cache-Control")))
+			assert.Equal(t, "no-cache", string(ctx.Response.Header.Peek("Pragma")))
 
 			// Only the hash of the secret is stored.
 			stored, err := store.GetOAuth2ClientByClientID(context.Background(), resp["client_id"].(string))
@@ -751,6 +754,18 @@ func TestHandleToken_ConfidentialClient(t *testing.T) {
 		assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode())
 		assert.Contains(t, string(ctx.Response.Body()), "invalid_client")
 		assert.Equal(t, `Basic realm="oauth2"`, string(ctx.Response.Header.Peek("WWW-Authenticate")))
+	})
+
+	t.Run("a secret in the query string is not accepted", func(t *testing.T) {
+		h, store, _ := newIssuanceHandler(t)
+		clientID, secret := registerConfidential(t, h, "client_secret_post")
+		seedConsentedRequest(t, store, "req-1", clientID, "code-1", challenge, "session", "sess-1", time.Now().Add(time.Minute))
+
+		ctx := codeExchange(clientID, "")
+		ctx.Request.SetRequestURI("/oauth2/token?" + url.Values{"client_secret": {secret}}.Encode())
+		h.handleToken(ctx)
+		assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode())
+		assert.Contains(t, string(ctx.Response.Body()), "invalid_client")
 	})
 
 	t.Run("a Basic username that differs from the form client_id is refused", func(t *testing.T) {
@@ -1996,4 +2011,25 @@ func TestConsentFlowSubmit_ConcurrentSubmitsMintOneCode(t *testing.T) {
 	}.Encode())
 	h.handleToken(exchange)
 	assert.Equal(t, fasthttp.StatusOK, exchange.Response.StatusCode(), string(exchange.Response.Body()))
+}
+
+// TestHandleRegister_RejectedRedirectURIIsRedacted pins that the error for a
+// redirect URI outside the allowlist names the callback without echoing its
+// userinfo, query or fragment.
+func TestHandleRegister_RejectedRedirectURIIsRedacted(t *testing.T) {
+	h, _, _ := newIssuanceHandler(t)
+	ctx := formPostCtx("")
+	ctx.Request.SetBodyString(`{"redirect_uris":["https://user:pw@remote.example/cb/path?token=abc#frag"]}`)
+	ctx.Request.Header.SetContentType("application/json")
+
+	h.handleRegister(ctx)
+	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	var resp map[string]any
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &resp))
+	assert.Equal(t, "invalid_redirect_uri", resp["error"])
+	desc, _ := resp["error_description"].(string)
+	assert.Contains(t, desc, `"https://remote.example/cb/path"`)
+	for _, leaked := range []string{"user", "pw", "token", "abc", "frag"} {
+		assert.NotContains(t, desc, leaked)
+	}
 }

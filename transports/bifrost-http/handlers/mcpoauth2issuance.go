@@ -165,7 +165,7 @@ func validateOAuth2ClientMetadata(store *lib.Config, req dcrRequest) (grantTypes
 			return reject("invalid_redirect_uri", "redirect_uri exceeds %d bytes", maxOAuth2RedirectURILen)
 		}
 		if !oauth2RedirectAllowed(store, uri) {
-			return reject("invalid_redirect_uri", "redirect_uri %q must be a valid local callback or an administrator-approved remote callback", uri)
+			return reject("invalid_redirect_uri", "redirect_uri %q must be a valid local callback or an administrator-approved remote callback", redirectURIForMessage(uri))
 		}
 	}
 	// Only public clients supported.
@@ -265,6 +265,10 @@ func (h *OAuth2IssuanceHandler) handleRegister(ctx *fasthttp.RequestCtx) {
 
 	ctx.SetStatusCode(fasthttp.StatusCreated)
 	ctx.SetContentType("application/json")
+	// The body can carry a client_secret, so neither clients nor intermediaries
+	// may store it (RFC 7591 §3.2.1, as for token responses).
+	ctx.Response.Header.Set("Cache-Control", "no-store")
+	ctx.Response.Header.Set("Pragma", "no-cache")
 	body := map[string]any{
 		"client_id":                  clientID,
 		"client_id_issued_at":        client.CreatedAt.Unix(),
@@ -290,9 +294,22 @@ func (h *OAuth2IssuanceHandler) handleRegister(ctx *fasthttp.RequestCtx) {
 
 // logRegisterFailure warns about a registration that did not succeed. Only the
 // error code and description are logged — never the request body or any header.
-// A rejected redirect URI appears inside the description; it is not a secret.
+// A rejected redirect URI appears in the description only as scheme, host and
+// path (see redirectURIForMessage).
 func logRegisterFailure(ctx *fasthttp.RequestCtx, code, description string) {
 	logger.Warn("[oauth2-register] rejected error=%q error_description=%q remote_ip=%s", code, description, ctx.RemoteIP().String())
+}
+
+// redirectURIForMessage reduces a rejected redirect URI to scheme://host/path for
+// error messages and logs. Userinfo, query and fragment are dropped because they
+// can carry credentials or other caller data; what is left is enough to see which
+// callback the allowlist refused. A URI that does not parse is not echoed at all.
+func redirectURIForMessage(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" {
+		return "(unparseable)"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
 }
 
 // --- GET /oauth2/authorize ---
@@ -855,8 +872,8 @@ func clientIDFromRequest(ctx *fasthttp.RequestCtx) string {
 }
 
 // clientCredentialsFromRequest resolves the client_id and client_secret of a
-// token request. A confidential client presents them either as request
-// parameters or as an HTTP Basic Authorization header (RFC 6749 §2.3.1); some
+// token request. A confidential client presents them either as form-encoded
+// body parameters or as an HTTP Basic Authorization header (RFC 6749 §2.3.1); some
 // clients default to the header form. Both are accepted.
 //
 // A request that names two different clients — one in the form, one in the
@@ -864,7 +881,10 @@ func clientIDFromRequest(ctx *fasthttp.RequestCtx) string {
 // returned client_id is empty and the caller reports invalid_request.
 func clientCredentialsFromRequest(ctx *fasthttp.RequestCtx) (clientID, secret string, viaBasic bool) {
 	formID := string(ctx.FormValue("client_id"))
-	formSecret := string(ctx.FormValue("client_secret"))
+	// The secret is read from the request body only. FormValue would also take
+	// it from the query string, and RFC 6749 §2.3.1 forbids sending client
+	// credentials in the request URI.
+	formSecret := string(ctx.PostArgs().Peek("client_secret"))
 	basicID, basicSecret, hasBasic := basicCredentials(ctx)
 	if !hasBasic {
 		return formID, formSecret, false
