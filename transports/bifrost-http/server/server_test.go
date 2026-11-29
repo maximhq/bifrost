@@ -307,7 +307,7 @@ func TestReloadVirtualKeysDropsAKeyDeletedMeanwhile(t *testing.T) {
 
 // TestReloadModelConfigKeepsLiveUsage checks that a model config reload installs the row's new
 // budget settings, keeps the usage and reset evidence governance counted since its budget and
-// rate limit were loaded, answers with them and writes nothing back to the database.
+// rate limit were loaded, and writes nothing back to the database.
 func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
@@ -333,17 +333,18 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	reloaded, err := server.ReloadModelConfig(ctx, mcID)
 	require.NoError(t, err)
 	require.Len(t, reloaded.Budgets, 1)
-	require.Equal(t, 20.0, reloaded.Budgets[0].MaxLimit, "the response carries the new setting")
-	require.Equal(t, 4.0, reloaded.Budgets[0].CurrentUsage, "and the usage governance counted")
-	require.Equal(t, resetAt.UnixNano(), reloaded.Budgets[0].UsageResetEpoch, "and the reset evidence")
-	require.NotNil(t, reloaded.RateLimit)
-	require.Equal(t, int64(7), reloaded.RateLimit.TokenCurrentUsage, "and the rate limit's usage")
-	require.Equal(t, int64(1), reloaded.RateLimit.RequestCurrentUsage)
+	require.Equal(t, 20.0, reloaded.Budgets[0].MaxLimit, "the row returned carries the new setting")
+	require.Zero(t, reloaded.Budgets[0].CurrentUsage, "as the database holds it; a response overlays memory's usage")
 
 	live := gs.LoadBudget(ctx, "budget-mc")
 	require.NotNil(t, live)
 	require.Equal(t, 20.0, live.MaxLimit, "governance enforces the new setting")
 	require.Equal(t, 4.0, live.CurrentUsage, "without losing the usage")
+	require.Equal(t, resetAt.UnixNano(), live.UsageResetEpoch, "or the reset evidence")
+	liveRate := gs.LoadRateLimit(ctx, rateLimitID)
+	require.NotNil(t, liveRate)
+	require.Equal(t, int64(7), liveRate.TokenCurrentUsage, "the rate limit keeps its usage too")
+	require.Equal(t, int64(1), liveRate.RequestCurrentUsage)
 	row, err := store.GetBudget(ctx, "budget-mc")
 	require.NoError(t, err)
 	require.Zero(t, row.CurrentUsage, "a reload writes nothing back; usage reaches the database through the tracker")
@@ -3647,10 +3648,10 @@ func TestGatewayServerOversizedBodyAnswered413BeforeBody(t *testing.T) {
 	}
 }
 
-// TestReloadTeamAnswersWithLiveUsageAndWritesNothing checks a team reload's response: its budget
-// carries the usage and last reset counted in memory and its rate limit the token and request usage
-// and last resets, while the rows keep what the database holds.
-func TestReloadTeamAnswersWithLiveUsageAndWritesNothing(t *testing.T) {
+// TestReloadTeamReturnsTheStoredRowAndWritesNothing checks that a team reload returns the team's
+// row as the database holds it, for a response to overlay memory's usage on, while memory keeps the
+// usage and last resets it counts and nothing is written back to the rows.
+func TestReloadTeamReturnsTheStoredRowAndWritesNothing(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
 	store := server.Config.ConfigStore
@@ -3679,13 +3680,19 @@ func TestReloadTeamAnswersWithLiveUsageAndWritesNothing(t *testing.T) {
 	team, err := server.ReloadTeam(ctx, "team-1")
 	require.NoError(t, err)
 	require.Len(t, team.Budgets, 1)
-	require.Equal(t, 3.0, team.Budgets[0].CurrentUsage, "the budget carries the usage counted in memory")
-	require.True(t, team.Budgets[0].LastReset.Equal(budgetReset), "and memory's last reset")
+	require.Zero(t, team.Budgets[0].CurrentUsage, "the budget is the row as stored")
+	require.True(t, team.Budgets[0].LastReset.Equal(movedAt), "with the row's last reset")
 	require.NotNil(t, team.RateLimit)
-	require.Equal(t, int64(40), team.RateLimit.TokenCurrentUsage)
-	require.Equal(t, int64(1), team.RateLimit.RequestCurrentUsage)
-	require.True(t, team.RateLimit.TokenLastReset.Equal(tokenReset), "the rate limit carries memory's last resets")
-	require.True(t, team.RateLimit.RequestLastReset.Equal(requestReset))
+	require.Zero(t, team.RateLimit.TokenCurrentUsage, "the rate limit is the row as stored")
+	require.True(t, team.RateLimit.TokenLastReset.Equal(movedAt))
+
+	liveBudget, liveRateLimit := gs.LoadBudget(ctx, "budget-team"), gs.LoadRateLimit(ctx, "rl-team")
+	require.Equal(t, 3.0, liveBudget.CurrentUsage, "memory keeps the usage it counted")
+	require.True(t, liveBudget.LastReset.Equal(budgetReset), "and its last reset")
+	require.Equal(t, int64(40), liveRateLimit.TokenCurrentUsage)
+	require.Equal(t, int64(1), liveRateLimit.RequestCurrentUsage)
+	require.True(t, liveRateLimit.TokenLastReset.Equal(tokenReset), "and its rate limit's last resets")
+	require.True(t, liveRateLimit.RequestLastReset.Equal(requestReset))
 
 	budgetRow, err := store.GetBudget(ctx, "budget-team")
 	require.NoError(t, err)
@@ -3697,48 +3704,6 @@ func TestReloadTeamAnswersWithLiveUsageAndWritesNothing(t *testing.T) {
 	require.True(t, budgetRow.LastReset.Equal(movedAt), "the stored last resets stay where the database put them")
 	require.True(t, rateLimitRow.TokenLastReset.Equal(movedAt))
 	require.True(t, rateLimitRow.RequestLastReset.Equal(movedAt))
-}
-
-// TestOverlayUsageCarriesMemoryState checks what a reload answers with for a limit: the usage and
-// last resets memory counts it from, with a budget's override cycles re-derived from the result, and
-// the row's own values for a limit memory does not hold.
-func TestOverlayUsageCarriesMemoryState(t *testing.T) {
-	server, gs := governedServer(t)
-	ctx := context.Background()
-	memoryReset := time.Now().Add(-time.Hour).Truncate(time.Second)
-	rowReset := memoryReset.Add(-24 * time.Hour)
-	store := server.Config.ConfigStore
-	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "b", MaxLimit: 10, ResetDuration: "1d", LastReset: memoryReset, CreatedAt: memoryReset}))
-	require.NoError(t, store.CreateRateLimit(ctx, &configstoreTables.TableRateLimit{ID: "rl", TokenMaxLimit: schemas.Ptr(int64(10)), TokenResetDuration: schemas.Ptr("1d"), TokenLastReset: memoryReset, RequestLastReset: memoryReset}))
-	require.NoError(t, server.Config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindBudget, ID: "b"}, {Kind: livestore.KindRateLimit, ID: "rl"}}))
-	require.NoError(t, gs.BumpBudgetUsage(ctx, "b", 2))
-	require.NoError(t, gs.BumpRateLimitUsage(ctx, "rl", 5, true, true))
-	// The resets memory counts from, which a write of the row may have stamped.
-	memoryBudget, memoryRateLimit := gs.LoadBudget(ctx, "b"), gs.LoadRateLimit(ctx, "rl")
-	require.NotNil(t, memoryBudget)
-	require.NotNil(t, memoryRateLimit)
-
-	// A two-cycle override anchored at the row's reset: memory's reset is one window later, so one
-	// cycle has closed and one remains.
-	budget := configstoreTables.TableBudget{ID: "b", MaxLimit: 10, ResetDuration: "1d", LastReset: rowReset,
-		OverrideMode: configstoreTables.BudgetOverrideModeCycles, OverrideAmount: 5, OverrideCyclesTotal: 2,
-		OverrideCyclesRemaining: 2, OverrideAnchorReset: &rowReset}
-	overlayBudgetUsage(ctx, gs, &budget)
-	require.Equal(t, 2.0, budget.CurrentUsage)
-	require.True(t, budget.LastReset.Equal(memoryBudget.LastReset), "memory's last reset, not the row's")
-	require.Equal(t, 1, budget.OverrideCyclesRemaining, "override cycles are re-derived from memory's last reset")
-
-	rateLimit := configstoreTables.TableRateLimit{ID: "rl", TokenLastReset: rowReset, RequestLastReset: rowReset}
-	overlayRateLimitUsage(ctx, gs, &rateLimit)
-	require.Equal(t, int64(5), rateLimit.TokenCurrentUsage)
-	require.Equal(t, int64(1), rateLimit.RequestCurrentUsage)
-	require.True(t, rateLimit.TokenLastReset.Equal(memoryRateLimit.TokenLastReset), "memory's last resets, not the row's")
-	require.True(t, rateLimit.RequestLastReset.Equal(memoryRateLimit.RequestLastReset))
-
-	unknown := configstoreTables.TableBudget{ID: "not-in-memory", CurrentUsage: 7, LastReset: rowReset}
-	overlayBudgetUsage(ctx, gs, &unknown)
-	require.Equal(t, 7.0, unknown.CurrentUsage, "a budget memory does not hold keeps the row's usage")
-	require.True(t, unknown.LastReset.Equal(rowReset))
 }
 
 // TestReloadTeamOfMissingRowFailsFast checks that reloading a team with no row returns not found

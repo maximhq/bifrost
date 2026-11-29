@@ -58,6 +58,29 @@ func BudgetHeld(b *Budget) bool {
 		b.CustomerID != nil || b.ModelConfigID != nil || b.Provider != ""
 }
 
+// SameBudgetHolder reports whether old and cur, two records of one budget, name a holder and the
+// same one: the holder fields BudgetHeld reads and the holder an owner a build adds with a Parent
+// names (LimitLink). A budget no holder names, or one another holder took over, has no same holder.
+// BudgetHeld alone does not answer this: it reads the registry's holders only, since the loader
+// asks it before a build's holder is set.
+func SameBudgetHolder(old, cur *Budget) bool {
+	if old == nil || cur == nil || (!BudgetHeld(old) && old.parent.owner == 0) {
+		return false
+	}
+	return samePtr(old.VirtualKeyID, cur.VirtualKeyID) && samePtr(old.ProviderConfigID, cur.ProviderConfigID) &&
+		samePtr(old.TeamID, cur.TeamID) && samePtr(old.CustomerID, cur.CustomerID) &&
+		samePtr(old.ModelConfigID, cur.ModelConfigID) && old.KeyID == cur.KeyID && old.Provider == cur.Provider &&
+		old.parent == cur.parent
+}
+
+// samePtr reports whether a and b are both nil or point to equal values.
+func samePtr[T comparable](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 // BudgetKeyID is the virtual key holding a budget, "" for another holder.
 func BudgetKeyID(b *Budget) string { return b.KeyID }
 
@@ -189,6 +212,16 @@ func RateLimitID(r *RateLimit) string { return r.ID }
 // budget.
 func RateLimitHeld(r *RateLimit) bool {
 	return r.KeyID != "" || r.TeamID != "" || r.CustomerID != "" || r.ModelConfigID != "" || r.Provider != ""
+}
+
+// SameRateLimitHolder reports whether old and cur, two records of one rate limit, name a holder and
+// the same one, as SameBudgetHolder does for a budget.
+func SameRateLimitHolder(old, cur *RateLimit) bool {
+	if old == nil || cur == nil || (!RateLimitHeld(old) && old.parent.owner == 0) {
+		return false
+	}
+	return old.KeyID == cur.KeyID && old.TeamID == cur.TeamID && old.CustomerID == cur.CustomerID &&
+		old.ModelConfigID == cur.ModelConfigID && old.Provider == cur.Provider && old.parent == cur.parent
 }
 
 // RateLimitKeyID is the virtual key holding a rate limit, "" for another holder.
