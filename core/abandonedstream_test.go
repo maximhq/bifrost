@@ -801,7 +801,9 @@ func BenchmarkChatCompletionRequestWithTracing(b *testing.B) {
 	for b.Loop() {
 		ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
 		ctx.SetValue(schemas.BifrostContextKeyTraceID, traceID)
-		if _, err := client.ChatCompletionRequest(ctx, abandonedTimingRequest()); err != nil {
+		_, err := client.ChatCompletionRequest(ctx, abandonedTimingRequest())
+		ctx.Cancel()
+		if err != nil {
 			b.Fatal(err)
 		}
 		<-started
