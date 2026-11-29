@@ -116,6 +116,10 @@ Every routing change a client can observe ships with scenarios in the routing ha
 
 ## Path-Specific Checks
 
+For `core/schemas/**`:
+
+- The Go SDK guide (`docs/quickstart/go-sdk/setting-up.mdx`) implements every `schemas.Account` method (`core/schemas/account.go`) and states how many there are. Flag a change to the interface without the same change there.
+
 For `core/providers/**`:
 
 - Verify error converters populate provider, model, and request type metadata.

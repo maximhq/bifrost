@@ -449,6 +449,9 @@ reviews:
           wrong.
     - path: "core/**"
       instructions: |
+        The Go SDK guide (docs/quickstart/go-sdk/setting-up.mdx) implements every schemas.Account method
+        (core/schemas/account.go) and states how many there are; flag a change to the interface without the same
+        change there.
         Review Go core changes for concurrency safety, provider isolation, pooled object reset discipline, and plugin hook ordering.
         Apply standard Go review practices: small interfaces, clear error wrapping, context propagation, race-safe shared state, goroutine/channel cleanup, and table-driven tests for behavior changes.
         Apply Go security practices: avoid logging secrets or request bodies by default, validate untrusted input before provider calls, use constant-time comparison for secrets/tokens, and prefer well-reviewed standard-library crypto primitives over custom crypto.
