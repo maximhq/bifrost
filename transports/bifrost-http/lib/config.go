@@ -10055,9 +10055,10 @@ func (c *Config) SetBifrostClient(client *bifrost.Bifrost) {
 
 // AddMCPClient connects the MCP client whose row the caller has written: it loads the row into the
 // live store and the discovery the row holds into the discovery store, then the runtime connects
-// the client from them; the MCP catalog prices its tools from that record. When connecting fails
-// the client is dropped from the live store again and the error is returned as is, so the caller
-// can report a failed connect and delete the row.
+// the client from them; the MCP catalog prices its tools from that record. When the row cannot be
+// read into the live store, a *SavedNotAppliedError is returned and the row stands. When connecting
+// fails the client is dropped from the live store again and the error is returned as is, so the
+// caller can report a failed connect and delete the row.
 //
 // A client the live store held before the call is never dropped: the runtime refuses an ID it
 // already has and keeps serving that client, so the live store keeps it too.
@@ -10089,8 +10090,9 @@ func (c *Config) AddMCPClient(ctx context.Context, id string, opts ...livestore.
 // re-reads the row, then the runtime client takes it (disabling or enabling the client when the
 // edit did); the MCP catalog prices follow the record. An error from an edit that still stands (only reconnecting
 // failed: mcp.ErrMCPSharedConnectFailedAfterUpdate or mcp.ErrMCPEnableConnectFailed) is returned
-// once everything has applied. On any other error the caller rolls the row back and refreshes
-// its live-store record again.
+// once everything has applied. When the row cannot be read into the live store, a
+// *SavedNotAppliedError is returned and the row keeps the edit. On any other error the caller rolls
+// the row back and refreshes its live-store record again.
 func (c *Config) UpdateMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")

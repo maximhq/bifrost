@@ -138,6 +138,13 @@ reviews:
           the caches bound to it are evicted, and the holders are re-read with lib.AdminRetry(). If that re-read fails the
           handler answers 500 saying the delete was saved but not reloaded. Flag a delete that reads the row before removing
           it, finds holders from memory instead of the database, or answers 200 when memory could not follow.
+        - A committed write is never rolled back because only its re-read failed; it answers handlers.SendReloadFailure.
+          A row a reload reads before its refresh is read with retries; steps after the commit (usage reset, calendar
+          adoption, pricing reload) answer the same 500; a step after the commit that is a further write of its own, not
+          memory following the write (a client update's virtual key MCP configs), answers its own 500 naming what failed;
+          a once-shown value (rotated key, webhook secret) answers 2xx with the value and loaded: false, and a bulk
+          rotation answers loaded as a map from each rotated key's ID to whether memory followed it. Flag a rollback
+          after a failed re-read, an unretried pre-read and a withheld secret.
         - Create or update: the written rows are re-read through lib.RefreshLiveStore (AdminRetry by default; refreshRef and
           refreshRows wrap it). On failure memory keeps the previous record, the error is a lib.SavedNotAppliedError (the
           only saved-but-not-loaded marker), and the handler answers handlers.SendReloadFailure. Flag a re-read without

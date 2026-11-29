@@ -163,11 +163,12 @@ func (h *RoutingHandler) prepareModelRouter(ctx *fasthttp.RequestCtx, router *co
 	return true
 }
 
-// reloadModelRouter serves a saved router, reporting a failure the way the
-// other routing endpoints do.
-func (h *RoutingHandler) reloadModelRouter(ctx *fasthttp.RequestCtx, id string) bool {
+// reloadModelRouter serves a saved router, answering a failed reload with SendReloadFailure; saved
+// names the change ("Model router created").
+func (h *RoutingHandler) reloadModelRouter(ctx *fasthttp.RequestCtx, id, saved string) bool {
 	if err := h.manager.ReloadModelRouter(ctx, id); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload model router in memory: %v, please restart bifrost to sync with the database", err))
+		logger.Error("failed to reload model router %s: %v", id, err)
+		SendReloadFailure(ctx, saved)
 		return false
 	}
 	return true
@@ -240,7 +241,7 @@ func (h *RoutingHandler) createModelRouter(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	rec := lib.RecordAuditChange(ctx, "model_router.created", "model_router", router.ID, router.Name, nil, router)
-	if !h.reloadModelRouter(ctx, router.ID) {
+	if !h.reloadModelRouter(ctx, router.ID, "Model router created") {
 		return
 	}
 	saved, err := h.configStore.GetModelRouter(ctx, router.ID)
@@ -312,7 +313,7 @@ func (h *RoutingHandler) updateModelRouter(ctx *fasthttp.RequestCtx) {
 		written.Routing = before.Routing
 	}
 	rec := lib.RecordAuditChange(ctx, "model_router.updated", "model_router", id, router.Name, before, &written)
-	if !h.reloadModelRouter(ctx, id) {
+	if !h.reloadModelRouter(ctx, id, "Model router updated") {
 		return
 	}
 	saved, err := h.configStore.GetModelRouter(ctx, id)
@@ -390,7 +391,7 @@ func (h *RoutingHandler) resetModelRouter(ctx *fasthttp.RequestCtx) {
 		written.Targets = before.Targets
 	}
 	rec := lib.RecordAuditChange(ctx, "model_router.reset", "model_router", restored.ID, restored.Name, before, &written)
-	if !h.reloadModelRouter(ctx, id) {
+	if !h.reloadModelRouter(ctx, id, "Model router reset") {
 		return
 	}
 	// Read back with its targets and routing, which the reset keeps.
@@ -527,7 +528,8 @@ func (h *RoutingHandler) setModelRouterTargets(ctx *fasthttp.RequestCtx) {
 	}
 	rec := lib.RecordAuditChange(ctx, "model_router.targets_updated", "model_router", id, targetsName, beforeTargets, targets)
 	if err := h.manager.ReloadModelRouterTargets(ctx, id); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload model router targets in memory: %v, please restart bifrost to sync with the database", err))
+		logger.Error("failed to reload model router %s targets: %v", id, err)
+		SendReloadFailure(ctx, "Model router targets updated")
 		return
 	}
 	saved, err := h.configStore.GetModelRouter(ctx, id)
@@ -639,7 +641,8 @@ func (h *RoutingHandler) setModelRouterRouting(ctx *fasthttp.RequestCtx) {
 	}
 	rec := lib.RecordAuditChange(ctx, "model_router.routing_updated", "model_router", id, before.Name, before.Routing, routing)
 	if err := h.manager.ReloadModelRouterRouting(ctx, id); err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload model router routing in memory: %v, please restart bifrost to sync with the database", err))
+		logger.Error("failed to reload model router %s routing: %v", id, err)
+		SendReloadFailure(ctx, "Model router routing updated")
 		return
 	}
 	saved, err := h.configStore.GetModelRouter(ctx, id)

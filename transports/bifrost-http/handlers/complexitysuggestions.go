@@ -798,7 +798,7 @@ func (h *RoutingHandler) addModelRouterPhrases(ctx *fasthttp.RequestCtx) {
 		// still fail: the save stands either way.
 		lib.RecordAuditChange(ctx, "model_router.phrases_added", "model_router", before.ID, before.Name, &before, edited)
 	}
-	if !h.reloadModelRouter(ctx, routerID) {
+	if !h.reloadModelRouter(ctx, routerID, "Model router updated") {
 		return
 	}
 	saved, err := h.configStore.GetModelRouter(ctx, routerID)

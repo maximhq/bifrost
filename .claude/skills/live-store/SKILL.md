@@ -69,6 +69,7 @@ Write, then re-read the written rows with `lib.AdminRetry()` (bounded by the req
 - Helper: `lib.RefreshLiveStore` (`lib/livestore.go`): `AdminRetry` by default, other options when given (a peer passes `lib.DBLookupRetry()`); `Config.refreshRef` and `refreshRow` / `refreshRows` (`server/server.go`) wrap it. The reload methods a manager offers take the same options.
 - Error: `lib.SavedNotAppliedError` / `lib.IsSavedNotApplied`, the only "saved but not loaded" marker; `RefreshLiveStore` returns it.
 - Answer: `handlers.SendReloadFailure(ctx, saved)`: 500 "<saved> in database but failed to reload in-memory state", no error text or ID.
+- Never roll back a committed write because only its re-read failed: keep the row and answer the 500. A row a reload reads before its refresh is read with retries too, and a step after the commit (usage reset, calendar adoption, pricing reload) answers the same 500. A step after the commit that is a further write of its own, not memory following the write (a client update's virtual key MCP configs), answers its own 500 naming what failed. A value shown once (rotated key, webhook secret) is answered 2xx with `loaded: false` instead; a bulk rotation answers `loaded` as a map from each rotated key's ID to whether memory followed it.
 - Example: `Config.AddProviderKey` / `UpdateProviderKey`, and the `updateProviderKey` handler.
 
 ### Never write configuration from memory
