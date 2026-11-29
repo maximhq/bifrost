@@ -481,7 +481,6 @@ func TestDisableEnablePreservesPendingVerification(t *testing.T) {
 	pending.Name = "PendingVerificationClient"
 	pending.AuthType = schemas.MCPAuthTypePerUserHeaders
 	pending.PerUserHeaderKeys = []string{"X-Upstream-Token"}
-	pending.DiscoveredTools = nil
 	pending.PendingVerification = true
 
 	manager := setupMCPManager(t, pending)

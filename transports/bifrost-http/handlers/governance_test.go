@@ -5999,7 +5999,7 @@ func TestVirtualKeyMCPConfigCallerErrorsAre400(t *testing.T) {
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
 		ToolsToExecute:   []string{"*"},
-	}))
+	}, nil))
 	require.NoError(t, store.AddProvider(ctx, schemas.OpenAI, configstore.ProviderConfig{}))
 
 	create := func(body string) *fasthttp.RequestCtx {
