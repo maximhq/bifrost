@@ -449,9 +449,9 @@ func InferenceOuterMiddlewares(tm *TracingMiddleware, cors *CorsMiddleware) []sc
 	return []schemas.BifrostHTTPMiddleware{tm.Middleware(), RecoveryMiddleware(cors)}
 }
 
-// corsMiddlewareConfig is an immutable snapshot of the CORS-relevant client config.
-// The slices are cloned at construction so a hot reload mutating the source
-// ClientConfig in place cannot race with in-flight requests reading these fields.
+// corsMiddlewareConfig is an immutable snapshot of the CORS-relevant client settings,
+// rebuilt by UpdateConfig when they are reloaded. The slices are cloned at construction,
+// so the snapshot never aliases the shared record.
 type corsMiddlewareConfig struct {
 	dumpErrorsInConsoleLogs bool
 	allowedOrigins          []string
@@ -477,17 +477,18 @@ func corsAllowHeaders(configured []string) string {
 	return strings.Join(headers, ", ")
 }
 
-// newCorsMiddlewareConfig builds an immutable snapshot from the live config,
-// cloning the slices so the snapshot never aliases the shared ClientConfig.
+// newCorsMiddlewareConfig builds an immutable snapshot from the client settings,
+// cloning the slices so the snapshot never aliases the shared record.
 func newCorsMiddlewareConfig(config *lib.Config) *corsMiddlewareConfig {
-	if config == nil || config.ClientConfig == nil {
+	if config == nil {
 		return nil
 	}
+	cc := config.ClientSettings()
 	return &corsMiddlewareConfig{
-		dumpErrorsInConsoleLogs: config.ClientConfig.DumpErrorsInConsoleLogs,
-		allowedOrigins:          slices.Clone(config.ClientConfig.AllowedOrigins),
-		allowedHeaders:          slices.Clone(config.ClientConfig.AllowedHeaders),
-		allowHeaders:            corsAllowHeaders(config.ClientConfig.AllowedHeaders),
+		dumpErrorsInConsoleLogs: cc.DumpErrorsInConsoleLogs,
+		allowedOrigins:          slices.Clone(cc.AllowedOrigins),
+		allowedHeaders:          slices.Clone(cc.AllowedHeaders),
+		allowHeaders:            corsAllowHeaders(cc.AllowedHeaders),
 	}
 }
 
@@ -666,8 +667,8 @@ const (
 
 // requestBodyCap is the configured request body cap in bytes, 100 MiB when unset.
 func requestBodyCap(config *lib.Config) int {
-	if config != nil && config.ClientConfig != nil && config.ClientConfig.MaxRequestBodySizeMB > 0 {
-		return config.ClientConfig.MaxRequestBodySizeMB * 1024 * 1024
+	if config != nil && config.ClientSettings().MaxRequestBodySizeMB > 0 {
+		return config.ClientSettings().MaxRequestBodySizeMB * 1024 * 1024
 	}
 	return 100 * 1024 * 1024
 }
@@ -1858,14 +1859,19 @@ type AuthMiddleware struct {
 	setupToken     atomic.Pointer[string] // the configured setup token, kept for the life of the process
 }
 
-// InitAuthMiddleware initializes the auth middleware. The tempTokens service
+// InitAuthMiddleware initializes the auth middleware. clientSettings is the client settings in
+// effect (lib.Config.ClientSettings); the whitelisted routes, allowed origins and temp-token
+// setting start from it, and each client settings reload updates them. The tempTokens service
 // is optional and still gated by client config — when nil or disabled, the
 // temp-token fallback path is skipped. configuredSetupToken is the operator-
 // provisioned bootstrap token resolved from config.json/env (see
 // lib.resolveSetupToken); pass "" when the operator hasn't configured one.
-func InitAuthMiddleware(store configstore.ConfigStore, wsTicketStore *WSTicketStore, tempTokensService *temptoken.Service, configuredSetupToken string) (*AuthMiddleware, error) {
+func InitAuthMiddleware(store configstore.ConfigStore, clientSettings *configstore.ClientConfig, wsTicketStore *WSTicketStore, tempTokensService *temptoken.Service, configuredSetupToken string) (*AuthMiddleware, error) {
 	if store == nil {
 		return nil, fmt.Errorf("store is not present")
+	}
+	if clientSettings == nil {
+		return nil, fmt.Errorf("client settings are not present")
 	}
 	authConfig, err := store.GetAuthConfig(context.Background())
 	if err != nil {
@@ -1904,17 +1910,9 @@ func InitAuthMiddleware(store configstore.ConfigStore, wsTicketStore *WSTicketSt
 		}
 	}
 
-	// Load whitelisted routes from client config
-	clientConfig, err := store.GetClientConfig(context.Background())
-	if err == nil && clientConfig != nil {
-		am.whitelistedRoutes.Store(&clientConfig.WhitelistedRoutes)
-		am.allowedOrigins.Store(&clientConfig.AllowedOrigins)
-		am.tempTokensEnabled.Store(clientConfig.MCPEnableTempTokenAuth)
-	} else {
-		emptyRoutes := []string{}
-		am.whitelistedRoutes.Store(&emptyRoutes)
-		am.tempTokensEnabled.Store(false)
-	}
+	am.UpdateWhitelistedRoutes(clientSettings.WhitelistedRoutes)
+	am.UpdateAllowedOrigins(clientSettings.AllowedOrigins)
+	am.UpdateTempTokenAuthEnabled(clientSettings.MCPEnableTempTokenAuth)
 
 	return am, nil
 }

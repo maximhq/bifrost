@@ -155,9 +155,8 @@ func TestUpdateMCPClient_DisabledToEnabled_WithInvalidReplacementHeaders_Preflig
 		Headers:           map[string]schemas.SecretVar{"Authorization": plain("Bearer old")},
 		PerUserHeaderKeys: nil,
 	}
-	store := &lib.Config{MCPConfig: &schemas.MCPConfig{}}
+	store := libtest.WithSettings(t, &lib.Config{MCPConfig: &schemas.MCPConfig{}}, libtest.Settings{Client: &configstore.ClientConfig{}})
 	libtest.MCPClients(t, store, existing)
-	store.ClientConfig = &configstore.ClientConfig{} // avoid nil deref in ConvertToBifrostContext
 	cfgStore := &mockUpdateConfigStore{stored: mcpClientRow(existing)}
 	store.ConfigStore = cfgStore
 	mgr := &fakeMCPManagerVerifyOnly{}

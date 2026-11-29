@@ -466,9 +466,6 @@ func NewLoggingHandler(logManager logging.LogManager, redactedKeysResolver Redac
 	if config == nil {
 		return nil, MissingDependency("logging", "config")
 	}
-	if config.ClientConfig == nil {
-		return nil, MissingDependency("logging", "config.ClientConfig")
-	}
 	if config.LiveStore == nil {
 		return nil, MissingDependency("logging", "config.LiveStore")
 	}
@@ -504,7 +501,7 @@ func (h *LoggingHandler) shouldHideDeletedVirtualKeysInFilters() bool {
 	if h == nil {
 		return false
 	}
-	return h.config.ClientConfig.HideDeletedVirtualKeysInFilters
+	return h.config.ClientSettings().HideDeletedVirtualKeysInFilters
 }
 
 // RegisterRoutes registers all logging-related routes. Log routes read the log store and stay

@@ -13,6 +13,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -49,7 +50,7 @@ func TestClientMetadataDocument(t *testing.T) {
 			if tc.wantClientID == "" {
 				tc.wantClientID = tc.wantBase + oauthClientMetadataPath
 			}
-			h := newMCPOAuthHandler(t, newTestOAuthProvider(t, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), &lib.Config{ClientConfig: clientConfig})
+			h := newMCPOAuthHandler(t, newTestOAuthProvider(t, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), libtest.WithSettings(t, &lib.Config{}, libtest.Settings{Client: clientConfig}))
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.Header.SetHost(tc.host)
 			if tc.proto != "" {
@@ -83,7 +84,7 @@ func BenchmarkClientMetadataDocument(b *testing.B) {
 			if externalURL != "" {
 				clientConfig.MCPExternalClientURL = schemas.NewSecretVar(externalURL)
 			}
-			h := newMCPOAuthHandler(b, newTestOAuthProvider(b, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), &lib.Config{ClientConfig: clientConfig})
+			h := newMCPOAuthHandler(b, newTestOAuthProvider(b, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), libtest.WithSettings(b, &lib.Config{}, libtest.Settings{Client: clientConfig}))
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.Header.SetHost("gateway.example.com")
 			ctx.Request.SetRequestURI(oauthClientMetadataPath)
@@ -120,7 +121,7 @@ func TestHandleOAuthCallback_ChecksIssuer(t *testing.T) {
 			SetLogger(&mockLogger{})
 			store := newRealOAuth2Store(t)
 			provider := newTestOAuthProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
-			h := newMCPOAuthHandler(t, provider, &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, OAuthProvider: provider})
+			h := newMCPOAuthHandler(t, provider, libtest.WithSettings(t, &lib.Config{ConfigStore: store, OAuthProvider: provider}, libtest.Settings{Client: &configstore.ClientConfig{}}))
 			ctx := bgCtx()
 			require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{
 				ID: "cfg-1", ClientID: schemas.NewSecretVar("client"), AuthorizeURL: issuer + "/authorize", TokenURL: "http://127.0.0.1:1/token",

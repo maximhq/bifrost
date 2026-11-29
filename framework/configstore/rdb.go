@@ -588,8 +588,14 @@ func (s *RDBConfigStore) UpdateFrameworkConfig(ctx context.Context, config *tabl
 
 // GetFrameworkConfig retrieves the framework configuration from the database.
 func (s *RDBConfigStore) GetFrameworkConfig(ctx context.Context) (*tables.TableFrameworkConfig, error) {
+	return ReadFrameworkConfig(ctx, s.DB())
+}
+
+// ReadFrameworkConfig reads the framework configuration row from db, nil when there is none. The
+// config store and the live store's framework settings kind both read it here.
+func ReadFrameworkConfig(ctx context.Context, db *gorm.DB) (*tables.TableFrameworkConfig, error) {
 	var dbConfig tables.TableFrameworkConfig
-	if err := s.DB().WithContext(ctx).First(&dbConfig).Error; err != nil {
+	if err := db.WithContext(ctx).First(&dbConfig).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
@@ -621,8 +627,14 @@ func (s *RDBConfigStore) UpsertFeatureFlag(ctx context.Context, id string, enabl
 
 // GetClientConfig retrieves the client configuration from the database.
 func (s *RDBConfigStore) GetClientConfig(ctx context.Context) (*ClientConfig, error) {
+	return ReadClientConfig(ctx, s.DB())
+}
+
+// ReadClientConfig reads the client configuration row from db, nil when there is none. The config
+// store and the live store's client settings kind both read it here.
+func ReadClientConfig(ctx context.Context, db *gorm.DB) (*ClientConfig, error) {
 	var dbConfig tables.TableClientConfig
-	if err := s.DB().WithContext(ctx).First(&dbConfig).Error; err != nil {
+	if err := db.WithContext(ctx).First(&dbConfig).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
@@ -7199,18 +7211,15 @@ func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context) (*GovernanceCo
 
 // GetComplexityAnalyzerConfig retrieves the typed complexity analyzer config.
 func (s *RDBConfigStore) GetComplexityAnalyzerConfig(ctx context.Context) (*ComplexityAnalyzerConfig, error) {
-	return s.getComplexityAnalyzerConfigWithDB(ctx, s.DB())
+	return ReadComplexityAnalyzerConfig(ctx, s.DB())
 }
 
-// getComplexityAnalyzerConfigWithDB reads the analyzer row and the semantic row
+// ReadComplexityAnalyzerConfig reads the analyzer row and the semantic row from db
 // and combines them into one runtime config. Both are required: the analyzer row
 // holds the tier boundaries and the semantic row holds the exemplars, and a
-// config missing either cannot classify anything.
-func (s *RDBConfigStore) getComplexityAnalyzerConfigWithDB(ctx context.Context, db *gorm.DB) (*ComplexityAnalyzerConfig, error) {
-	if db == nil {
-		db = s.DB()
-	}
-
+// config missing either cannot classify anything. The config store and the live
+// store's complexity settings kind both read it here.
+func ReadComplexityAnalyzerConfig(ctx context.Context, db *gorm.DB) (*ComplexityAnalyzerConfig, error) {
 	var configEntry tables.TableGovernanceConfig
 	err := db.WithContext(ctx).First(&configEntry, "key = ?", tables.ConfigComplexityAnalyzerConfigKey).Error
 	if err != nil {
@@ -7230,7 +7239,7 @@ func (s *RDBConfigStore) getComplexityAnalyzerConfigWithDB(ctx context.Context, 
 		return nil, nil
 	}
 
-	semantic, err := s.getComplexitySemanticConfigWithDB(ctx, db)
+	semantic, err := readComplexitySemanticConfig(ctx, db)
 	if err != nil {
 		return nil, err
 	}
@@ -7252,13 +7261,9 @@ func (s *RDBConfigStore) getComplexityAnalyzerConfigWithDB(ctx context.Context, 
 	return &normalized, nil
 }
 
-// getComplexitySemanticConfigWithDB reads the semantic row. An absent or empty
+// readComplexitySemanticConfig reads the semantic row from db. An absent or empty
 // row means semantic classification is not configured, which is not an error.
-func (s *RDBConfigStore) getComplexitySemanticConfigWithDB(ctx context.Context, db *gorm.DB) (*complexitySemanticConfigRecord, error) {
-	if db == nil {
-		db = s.DB()
-	}
-
+func readComplexitySemanticConfig(ctx context.Context, db *gorm.DB) (*complexitySemanticConfigRecord, error) {
 	var configEntry tables.TableGovernanceConfig
 	err := db.WithContext(ctx).First(&configEntry, "key = ?", tables.ConfigComplexitySemanticConfigKey).Error
 	if err != nil {
@@ -7318,7 +7323,7 @@ func (s *RDBConfigStore) ResetComplexityAnalyzerConfig(ctx context.Context, defa
 		if err := s.lockComplexityAnalyzerConfigRow(ctx, txDB); err != nil {
 			return err
 		}
-		existing, err := s.getComplexityAnalyzerConfigWithDB(ctx, dbForUpdate(txDB))
+		existing, err := ReadComplexityAnalyzerConfig(ctx, dbForUpdate(txDB))
 		if err != nil && !errors.Is(err, ErrConfigUnreadable) {
 			return err
 		}
@@ -7361,7 +7366,7 @@ func (s *RDBConfigStore) ResetComplexityAnalyzerConfig(ctx context.Context, defa
 // its defaults over the semantic block the save had just committed — the one section reset
 // exists to preserve. Inserting a placeholder first gives both transactions the same row to
 // contend for. An empty value still reads back as "no stored config" through
-// getComplexityAnalyzerConfigWithDB, so the placeholder changes no caller's view, and the
+// ReadComplexityAnalyzerConfig, so the placeholder changes no caller's view, and the
 // caller's own save overwrites it before the transaction commits.
 //
 // Both rows are locked, always analyzer first, because a save and a reset each
@@ -7390,7 +7395,7 @@ func (s *RDBConfigStore) lockComplexityAnalyzerConfigRow(ctx context.Context, tx
 // readComplexityCarryOverWithDB reads the section hashes and the embedding fingerprint
 // off the two stored rows, for a save that arrives without them.
 //
-// It reads the rows rather than going through getComplexityAnalyzerConfigWithDB, which
+// It reads the rows rather than going through ReadComplexityAnalyzerConfig, which
 // reports "nothing stored" whenever the analyzer row is absent or blank: that is what a
 // freshly inserted lock placeholder looks like, and what an installation whose only write
 // was the exemplar backfill migration looks like, and in both the semantic row still holds
@@ -7419,7 +7424,7 @@ func (s *RDBConfigStore) readComplexityCarryOverWithDB(ctx context.Context, db *
 		return hashes, "", err
 	}
 
-	semanticRow, err := s.getComplexitySemanticConfigWithDB(ctx, db)
+	semanticRow, err := readComplexitySemanticConfig(ctx, db)
 	if err != nil {
 		if errors.Is(err, ErrConfigUnreadable) {
 			return hashes, "", nil
@@ -7496,20 +7501,26 @@ func (s *RDBConfigStore) updateComplexityAnalyzerConfigWithTx(ctx context.Contex
 
 // GetAuthConfig retrieves the auth configuration from the database.
 func (s *RDBConfigStore) GetAuthConfig(ctx context.Context) (*AuthConfig, error) {
+	return ReadAuthConfig(ctx, s.DB())
+}
+
+// ReadAuthConfig reads the auth configuration from its three rows in db, nil when the username or
+// the password has none. The config store and the live store's auth settings kind both read it here.
+func ReadAuthConfig(ctx context.Context, db *gorm.DB) (*AuthConfig, error) {
 	var username *string
 	var password *string
 	var isEnabled bool
-	if err := s.DB().WithContext(ctx).First(&tables.TableGovernanceConfig{}, "key = ?", tables.ConfigAdminUsernameKey).Select("value").Scan(&username).Error; err != nil {
+	if err := db.WithContext(ctx).First(&tables.TableGovernanceConfig{}, "key = ?", tables.ConfigAdminUsernameKey).Select("value").Scan(&username).Error; err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, err
 		}
 	}
-	if err := s.DB().WithContext(ctx).First(&tables.TableGovernanceConfig{}, "key = ?", tables.ConfigAdminPasswordKey).Select("value").Scan(&password).Error; err != nil {
+	if err := db.WithContext(ctx).First(&tables.TableGovernanceConfig{}, "key = ?", tables.ConfigAdminPasswordKey).Select("value").Scan(&password).Error; err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, err
 		}
 	}
-	if err := s.DB().WithContext(ctx).First(&tables.TableGovernanceConfig{}, "key = ?", tables.ConfigIsAuthEnabledKey).Select("value").Scan(&isEnabled).Error; err != nil {
+	if err := db.WithContext(ctx).First(&tables.TableGovernanceConfig{}, "key = ?", tables.ConfigIsAuthEnabledKey).Select("value").Scan(&isEnabled).Error; err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, err
 		}
@@ -7551,8 +7562,15 @@ func (s *RDBConfigStore) UpdateAuthConfig(ctx context.Context, config *AuthConfi
 
 // GetProxyConfig retrieves the proxy configuration from the database.
 func (s *RDBConfigStore) GetProxyConfig(ctx context.Context) (*tables.GlobalProxyConfig, error) {
+	return ReadProxyConfig(ctx, s.DB())
+}
+
+// ReadProxyConfig reads the global proxy configuration row from db, nil when there is none, with
+// its password decrypted. A row that does not decode or decrypt fails with ErrConfigUnreadable. The
+// config store and the live store's proxy settings kind both read it here.
+func ReadProxyConfig(ctx context.Context, db *gorm.DB) (*tables.GlobalProxyConfig, error) {
 	var configEntry tables.TableGovernanceConfig
-	if err := s.DB().WithContext(ctx).First(&configEntry, "key = ?", tables.ConfigProxyKey).Error; err != nil {
+	if err := db.WithContext(ctx).First(&configEntry, "key = ?", tables.ConfigProxyKey).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
@@ -7563,7 +7581,7 @@ func (s *RDBConfigStore) GetProxyConfig(ctx context.Context) (*tables.GlobalProx
 	}
 	var proxyConfig tables.GlobalProxyConfig
 	if err := json.Unmarshal([]byte(configEntry.Value), &proxyConfig); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal proxy config: %w", err)
+		return nil, fmt.Errorf("%w: failed to unmarshal proxy config: %w", ErrConfigUnreadable, err)
 	}
 	// Decrypt the password if it's not empty
 	if proxyConfig.Password != "" {
@@ -7572,7 +7590,7 @@ func (s *RDBConfigStore) GetProxyConfig(ctx context.Context) (*tables.GlobalProx
 			// If decryption fails due to uninitialized key, the password might be stored in plaintext
 			// (from before encryption was enabled), so we return it as-is
 			if !errors.Is(err, encrypt.ErrEncryptionKeyNotInitialized) {
-				return nil, fmt.Errorf("failed to decrypt proxy password: %w", err)
+				return nil, fmt.Errorf("%w: failed to decrypt proxy password: %w", ErrConfigUnreadable, err)
 			}
 		} else {
 			proxyConfig.Password = decryptedPassword
