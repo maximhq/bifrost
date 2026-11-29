@@ -2242,8 +2242,9 @@ func repeatedHTTPBenchmarkHeaders(count int) [][2]string {
 
 func BenchmarkApplyHTTPRequestHeaders(b *testing.B) {
 	for _, tc := range []struct {
-		name    string
-		headers [][2]string
+		name     string
+		headers  [][2]string
+		repeated bool
 	}{
 		{
 			name: "single value",
@@ -2252,7 +2253,16 @@ func BenchmarkApplyHTTPRequestHeaders(b *testing.B) {
 			},
 		},
 		{
-			name: "repeated values",
+			name:    "10 single values",
+			headers: uniqueHTTPBenchmarkHeaders(10),
+		},
+		{
+			name:    "50 single values",
+			headers: uniqueHTTPBenchmarkHeaders(50),
+		},
+		{
+			name:     "repeated values",
+			repeated: true,
 			headers: [][2]string{
 				{"X-Test-Header", "first"},
 				{"X-Test-Header", "second"},
@@ -2263,21 +2273,16 @@ func BenchmarkApplyHTTPRequestHeaders(b *testing.B) {
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.Header.SetMethod(fasthttp.MethodGet)
 			ctx.Request.SetRequestURI("/")
-			req := schemas.AcquireHTTPRequest()
-			defer schemas.ReleaseHTTPRequest(req)
-			req.Method = fasthttp.MethodGet
-			req.Path = "/"
 			for _, header := range tc.headers {
 				ctx.Request.Header.Add(header[0], header[1])
-				req.Headers[header[0]] = header[1]
 			}
-			if len(tc.headers) > 1 {
-				req.Headers[tc.headers[0][0]] = "first, second"
-			}
+			req := schemas.AcquireHTTPRequest()
+			defer schemas.ReleaseHTTPRequest(req)
+			fasthttpToHTTPRequest(ctx, req)
 
 			b.ReportAllocs()
 			for b.Loop() {
-				if len(tc.headers) > 1 {
+				if tc.repeated {
 					ctx.Request.Header.Del(tc.headers[0][0])
 					for _, header := range tc.headers {
 						ctx.Request.Header.Add(header[0], header[1])
@@ -2287,6 +2292,14 @@ func BenchmarkApplyHTTPRequestHeaders(b *testing.B) {
 			}
 		})
 	}
+}
+
+func uniqueHTTPBenchmarkHeaders(count int) [][2]string {
+	headers := make([][2]string, count)
+	for i := range headers {
+		headers[i] = [2]string{fmt.Sprintf("X-Test-Header-%d", i), "value"}
+	}
+	return headers
 }
 
 // TestCorsMiddleware_DefaultHeaders tests that default CORS headers are set
