@@ -81,7 +81,9 @@ type LocalGovernanceStore struct {
 	logger schemas.Logger
 }
 
+// GovernanceData is the governance configuration served to admin reads and internal consumers.
 type GovernanceData struct {
+	// VirtualKeys lists each key once, under its ID.
 	VirtualKeys  map[string]*configstoreTables.TableVirtualKey `json:"virtual_keys"`
 	Teams        map[string]*configstoreTables.TableTeam       `json:"teams"`
 	Customers    map[string]*configstoreTables.TableCustomer   `json:"customers"`
@@ -89,7 +91,6 @@ type GovernanceData struct {
 	Budgets      map[string]*configstoreTables.TableBudget     `json:"budgets"`
 	RateLimits   map[string]*configstoreTables.TableRateLimit  `json:"rate_limits"`
 	ModelConfigs []*configstoreTables.TableModelConfig         `json:"model_configs"`
-	Providers    []*configstoreTables.TableProvider            `json:"providers"`
 }
 
 // BusinessUnitGovernance names the budgets and rate limit a business unit holds itself, as the
@@ -1039,16 +1040,13 @@ func (gs *LocalGovernanceStore) GetGovernanceUsageData(_ context.Context) *Gover
 }
 
 // GetGovernanceData returns a snapshot of what this store holds, as table structs: each key,
-// team, customer, model config and provider with its live budgets and rate limit, keys nested
-// under their team and customer, and teams under their customer. Only the fields the records
-// carry are set; the full rows are the config store's. Keys are keyed by value, and a key whose
-// value could not be resolved is left out. Lists are in ID order.
+// team, customer and model config with its live budgets and rate limit, keys nested under their
+// team and customer, and teams under their customer. Only the fields the records carry are set;
+// the full rows are the config store's. Every key is listed under its ID. Lists are in ID order.
 func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *GovernanceData {
 	virtualKeys := make(map[string]*configstoreTables.TableVirtualKey)
 	gs.live.Collections.VirtualKeys.Range(func(k *registry.VirtualKey) bool {
-		if k.Value != "" {
-			virtualKeys[k.Value] = gs.virtualKeyView(ctx, k)
-		}
+		virtualKeys[k.ID] = gs.virtualKeyView(ctx, k)
 		return true
 	})
 	teams := make(map[string]*configstoreTables.TableTeam)
@@ -1104,16 +1102,7 @@ func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *Governan
 		modelConfigs = append(modelConfigs, gs.modelConfigView(ctx, m))
 		return true
 	})
-	var providers []*configstoreTables.TableProvider
-	gs.live.Collections.Providers.Range(func(p *registry.Provider) bool {
-		providers = append(providers, &configstoreTables.TableProvider{
-			Name: string(p.Name), BudgetID: optionalID(p.BudgetID), RateLimitID: optionalID(p.RateLimitID),
-			Budget: gs.LoadBudget(ctx, p.BudgetID), RateLimit: gs.LoadRateLimit(ctx, p.RateLimitID),
-		})
-		return true
-	})
 	sort.Slice(modelConfigs, func(i, j int) bool { return modelConfigs[i].ID < modelConfigs[j].ID })
-	sort.Slice(providers, func(i, j int) bool { return providers[i].Name < providers[j].Name })
 	return &GovernanceData{
 		VirtualKeys:  virtualKeys,
 		Teams:        teams,
@@ -1121,16 +1110,15 @@ func (gs *LocalGovernanceStore) GetGovernanceData(ctx context.Context) *Governan
 		Budgets:      usage.Budgets,
 		RateLimits:   usage.RateLimits,
 		ModelConfigs: modelConfigs,
-		Providers:    providers,
 	}
 }
 
 // GovernanceDataFromRows assembles the snapshot GetGovernanceData used to build from in-memory
-// copies of the configuration rows, from the rows themselves: every key (listed under its value, and
-// under its previous value while a rotation's grace period lasts), team, customer, model config and
-// provider as the config store loads them, with their budgets and rate limits replaced by the live
-// ones in liveBudgets and liveRateLimits. Admin reads that serve the store's view of the configuration use
-// it, so their responses carry every column of the rows.
+// copies of the configuration rows, from the rows themselves: every key, team, customer and model
+// config as the config store loads them, with their budgets and rate limits replaced by the live
+// ones in liveBudgets and liveRateLimits. Admin reads that serve the store's view of the
+// configuration use it, so their responses carry every column of the rows and list each key once,
+// under its ID, as the database listing does, a key whose value no longer resolves included.
 func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigStore, liveBudgets map[string]*configstoreTables.TableBudget, liveRateLimits map[string]*configstoreTables.TableRateLimit) (*GovernanceData, error) {
 	src, err := loadSnapshotSources(ctx, configStore, liveBudgets, liveRateLimits)
 	if err != nil {
@@ -1234,7 +1222,7 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 		}
 		clone := *team
 		refreshTeamAssociations(&clone)
-		// Reset to 0: recomputed from the keys below, counting each listing of a key.
+		// Reset to 0: recomputed from the keys below.
 		clone.VirtualKeyCount = 0
 		teams[key.(string)] = &clone
 		return true // continue iteration
@@ -1371,37 +1359,9 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 		modelConfigsList = append(modelConfigsList, &clone)
 		return true // continue iteration
 	})
-	var providersList []*configstoreTables.TableProvider
-	src.providers.Range(func(key, value interface{}) bool {
-		p, ok := value.(*configstoreTables.TableProvider)
-		if !ok || p == nil {
-			return true // continue
-		}
-		// Cross-reference live budget/rate limit from standalone maps
-		clone := *p
-		if clone.BudgetID != nil {
-			if liveBudget, exists := src.budgets.Load(*clone.BudgetID); exists && liveBudget != nil {
-				if b, ok := liveBudget.(*configstoreTables.TableBudget); ok {
-					clone.Budget = b
-				}
-			}
-		}
-		if clone.RateLimitID != nil {
-			if liveRL, exists := src.rateLimits.Load(*clone.RateLimitID); exists && liveRL != nil {
-				if rl, ok := liveRL.(*configstoreTables.TableRateLimit); ok {
-					clone.RateLimit = rl
-				}
-			}
-		}
-		providersList = append(providersList, &clone)
-		return true // continue iteration
-	})
-	// Sort slice fields by CreatedAt so responses are sent in consistent order
+	// Sort model configs by CreatedAt so responses are sent in consistent order
 	sort.Slice(modelConfigsList, func(i, j int) bool {
 		return modelConfigsList[i].CreatedAt.Before(modelConfigsList[j].CreatedAt)
-	})
-	sort.Slice(providersList, func(i, j int) bool {
-		return providersList[i].CreatedAt.Before(providersList[j].CreatedAt)
 	})
 	return &GovernanceData{
 		VirtualKeys:  virtualKeys,
@@ -1410,7 +1370,6 @@ func GovernanceDataFromRows(ctx context.Context, configStore configstore.ConfigS
 		Budgets:      budgets,
 		RateLimits:   rateLimits,
 		ModelConfigs: modelConfigsList,
-		Providers:    providersList,
 	}, nil
 }
 
@@ -1436,7 +1395,7 @@ func (s snapshotSource) Range(fn func(key, value any) bool) {
 // snapshotSources holds the rows GovernanceDataFromRows assembles from, under the names the
 // in-memory snapshot read them by.
 type snapshotSources struct {
-	virtualKeys, teams, customers, budgets, rateLimits, modelConfigs, providers snapshotSource
+	virtualKeys, teams, customers, budgets, rateLimits, modelConfigs snapshotSource
 }
 
 // loadSnapshotSources reads the configuration rows from configStore with the loaders the store
@@ -1445,27 +1404,14 @@ type snapshotSources struct {
 func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStore, budgets map[string]*configstoreTables.TableBudget, rateLimits map[string]*configstoreTables.TableRateLimit) (*snapshotSources, error) {
 	src := &snapshotSources{
 		virtualKeys: snapshotSource{}, teams: snapshotSource{}, customers: snapshotSource{}, budgets: snapshotSource{},
-		rateLimits: snapshotSource{}, modelConfigs: snapshotSource{}, providers: snapshotSource{},
+		rateLimits: snapshotSource{}, modelConfigs: snapshotSource{},
 	}
 	keys, err := configStore.GetVirtualKeys(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load virtual keys: %w", err)
 	}
-	now := time.Now()
 	for i := range keys {
-		vk := &keys[i]
-		value := vk.Value.GetValue()
-		if value == "" {
-			continue
-		}
-		src.virtualKeys[value] = vk
-		if vk.HasActivePreviousValue(now) {
-			if prev := vk.PreviousValue.GetValue(); prev != "" && prev != value {
-				if _, taken := src.virtualKeys[prev]; !taken {
-					src.virtualKeys[prev] = vk
-				}
-			}
-		}
+		src.virtualKeys[keys[i].ID] = &keys[i]
 	}
 	teams, err := configStore.GetTeams(ctx, "")
 	if err != nil {
@@ -1487,13 +1433,6 @@ func loadSnapshotSources(ctx context.Context, configStore configstore.ConfigStor
 	}
 	for i := range modelConfigs {
 		src.modelConfigs[modelConfigs[i].ID] = &modelConfigs[i]
-	}
-	providers, err := configStore.GetProviders(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load providers: %w", err)
-	}
-	for i := range providers {
-		src.providers[providers[i].Name] = &providers[i]
 	}
 	for id, b := range budgets {
 		src.budgets[id] = b

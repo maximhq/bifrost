@@ -2677,28 +2677,25 @@ func (h *GovernanceHandler) getVirtualKey(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, 500, "Governance data is not available")
 			return
 		}
-		byKey := buildVKModelConfigIndex(data.ModelConfigs)
-		perModelByKey := buildVKModelBudgetsIndex(data.ModelConfigs)
-		for _, vk := range data.VirtualKeys {
-			if vk.ID == vkID {
-				clone := *vk
-				pcs := make([]configstoreTables.TableVirtualKeyProviderConfig, len(vk.ProviderConfigs))
-				copy(pcs, vk.ProviderConfigs)
-				clone.ProviderConfigs = pcs
-				applyVKGovernanceFromModelConfigs(&clone, byKey, perModelByKey)
-				h.applyExternalBudgets(ctx, &clone)
-				h.applyAssignees(ctx, []*configstoreTables.TableVirtualKey{&clone})
-				h.applyBusinessUnits(ctx, []*configstoreTables.TableVirtualKey{&clone})
-				if redactValuesRequested(ctx) {
-					maskVirtualKeyValues([]*configstoreTables.TableVirtualKey{&clone})
-				}
-				SendJSON(ctx, map[string]interface{}{
-					"virtual_key": &clone,
-				})
-				return
-			}
+		vk := data.VirtualKeys[vkID]
+		if vk == nil {
+			SendError(ctx, 404, "Virtual key not found")
+			return
 		}
-		SendError(ctx, 404, "Virtual key not found")
+		clone := *vk
+		pcs := make([]configstoreTables.TableVirtualKeyProviderConfig, len(vk.ProviderConfigs))
+		copy(pcs, vk.ProviderConfigs)
+		clone.ProviderConfigs = pcs
+		applyVKGovernanceFromModelConfigs(&clone, buildVKModelConfigIndex(data.ModelConfigs), buildVKModelBudgetsIndex(data.ModelConfigs))
+		h.applyExternalBudgets(ctx, &clone)
+		h.applyAssignees(ctx, []*configstoreTables.TableVirtualKey{&clone})
+		h.applyBusinessUnits(ctx, []*configstoreTables.TableVirtualKey{&clone})
+		if redactValuesRequested(ctx) {
+			maskVirtualKeyValues([]*configstoreTables.TableVirtualKey{&clone})
+		}
+		SendJSON(ctx, map[string]interface{}{
+			"virtual_key": &clone,
+		})
 		return
 	}
 	vk, err := h.configStore.GetVirtualKey(ctx, vkID)

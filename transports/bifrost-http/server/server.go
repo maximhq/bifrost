@@ -1314,24 +1314,25 @@ func setKeyConfig(catalog *modelcatalog.ModelCatalog, provider schemas.ModelProv
 	catalog.SetKeyConfigForProvider(provider, keys)
 }
 
-// GetGovernanceData returns the governance snapshot admin reads serve: every key, team, customer,
-// model config and provider row as the config store holds it, with live budget and rate-limit usage,
-// plus what the governance store adds. Without a config store, or if the rows cannot be read, it is
-// the governance store's own snapshot.
+// GetGovernanceData returns the governance snapshot the from_memory admin reads serve: every key,
+// team, customer and model config row as the config store holds it, with live budget and rate-limit
+// usage, plus what the governance store adds. It is nil, which those reads answer with 500, when
+// the governance plugin is not loaded, there is no config store or a row read fails: a listing
+// served from memory shows the database's rows or nothing, never the governance store's records,
+// which lack columns the rows carry.
 func (s *BifrostHTTPServer) GetGovernanceData(ctx context.Context) *governance.GovernanceData {
-	// Use type-safe finder from Config
 	governancePlugin, err := lib.FindPluginAs[governance.BaseGovernancePlugin](s.Config, s.getGovernancePluginName())
-	if err != nil {
+	if err != nil || s.Config.ConfigStore == nil {
 		return nil
 	}
 	data := governancePlugin.GetGovernanceStore().GetGovernanceData(ctx)
-	if data == nil || s.Config.ConfigStore == nil {
-		return data
+	if data == nil {
+		return nil
 	}
 	rows, err := governance.GovernanceDataFromRows(ctx, s.Config.ConfigStore, data.Budgets, data.RateLimits)
 	if err != nil {
-		logger.Warn("failed to read governance rows for the governance snapshot: %v", err)
-		return data
+		logger.Error("failed to read governance rows for the governance snapshot: %v", err)
+		return nil
 	}
 	rows.Users = data.Users
 	return rows

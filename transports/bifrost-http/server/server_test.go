@@ -259,6 +259,232 @@ func TestGetVirtualKeyAnswersAsyncJobKeyLookups(t *testing.T) {
 	require.Nil(t, row)
 }
 
+// errGovernanceRead is the error a failingGovernanceReadStore read returns.
+var errGovernanceRead = errors.New("governance read failed")
+
+// failingGovernanceReadStore fails the one listing read failing names ("virtual keys", "teams",
+// "customers", "model configs" or "providers") and passes every other call to the store it wraps.
+type failingGovernanceReadStore struct {
+	configstore.ConfigStore
+	failing string
+}
+
+// GetVirtualKeys fails when failing names virtual keys.
+func (s *failingGovernanceReadStore) GetVirtualKeys(ctx context.Context) ([]configstoreTables.TableVirtualKey, error) {
+	if s.failing == "virtual keys" {
+		return nil, errGovernanceRead
+	}
+	return s.ConfigStore.GetVirtualKeys(ctx)
+}
+
+// GetTeams fails when failing names teams.
+func (s *failingGovernanceReadStore) GetTeams(ctx context.Context, customerID string) ([]configstoreTables.TableTeam, error) {
+	if s.failing == "teams" {
+		return nil, errGovernanceRead
+	}
+	return s.ConfigStore.GetTeams(ctx, customerID)
+}
+
+// GetCustomers fails when failing names customers.
+func (s *failingGovernanceReadStore) GetCustomers(ctx context.Context) ([]configstoreTables.TableCustomer, error) {
+	if s.failing == "customers" {
+		return nil, errGovernanceRead
+	}
+	return s.ConfigStore.GetCustomers(ctx)
+}
+
+// GetModelConfigs fails when failing names model configs.
+func (s *failingGovernanceReadStore) GetModelConfigs(ctx context.Context) ([]configstoreTables.TableModelConfig, error) {
+	if s.failing == "model configs" {
+		return nil, errGovernanceRead
+	}
+	return s.ConfigStore.GetModelConfigs(ctx)
+}
+
+// GetProviders fails when failing names providers.
+func (s *failingGovernanceReadStore) GetProviders(ctx context.Context) ([]configstoreTables.TableProvider, error) {
+	if s.failing == "providers" {
+		return nil, errGovernanceRead
+	}
+	return s.ConfigStore.GetProviders(ctx)
+}
+
+// storeGovernanceListingFixture writes a customer, its team, two of the team's keys (vk-1 with a
+// description, vk-2 in its rotation grace period) and a global model config to the server's config
+// store, and loads each into memory.
+func storeGovernanceListingFixture(t *testing.T, server *BifrostHTTPServer) {
+	t.Helper()
+	ctx := context.Background()
+	store := server.Config.ConfigStore
+	customerID, teamID := "cust-1", "team-1"
+	require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: customerID, Name: "Acme"}))
+	require.NoError(t, store.CreateTeam(ctx, &configstoreTables.TableTeam{ID: teamID, Name: "Platform", CustomerID: &customerID}))
+	require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-1", Name: "app", Description: "kept in the row only", Value: *schemas.NewSecretVar("sk-bf-app"),
+		IsActive: schemas.Ptr(true), TeamID: &teamID,
+	}))
+	now := time.Now().UTC()
+	graceEnds := now.Add(time.Hour)
+	require.NoError(t, store.CreateVirtualKey(ctx, &configstoreTables.TableVirtualKey{
+		ID: "vk-2", Name: "rotated", Value: *schemas.NewSecretVar("sk-bf-new"), IsActive: schemas.Ptr(true), TeamID: &teamID,
+		PreviousValue: *schemas.NewSecretVar("sk-bf-old"), PreviousValueExpiresAt: &graceEnds, RotatedAt: &now,
+	}))
+	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{
+		ID: "mc-1", ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal,
+	}))
+	_, err := server.ReloadCustomer(ctx, customerID)
+	require.NoError(t, err)
+	_, err = server.ReloadTeam(ctx, teamID)
+	require.NoError(t, err)
+	for _, id := range []string{"vk-1", "vk-2"} {
+		_, err = server.ReloadVirtualKey(ctx, id)
+		require.NoError(t, err)
+	}
+	_, err = server.ReloadModelConfig(ctx, "mc-1")
+	require.NoError(t, err)
+}
+
+// TestGetGovernanceDataServesRowsOrNothing checks the snapshot the from_memory governance routes
+// serve. With the config store's rows readable it is those rows with live usage: a key carries its
+// description and creation time, and a key in its rotation grace period is listed once, as the
+// database listing shows it, and counted once by its team. Without a config store, or when the
+// key, team, customer or model config read fails, it is nil, which the routes answer with 500,
+// never the governance store's partial records. Provider rows are not part of it, so a failing
+// provider read changes nothing.
+func TestGetGovernanceDataServesRowsOrNothing(t *testing.T) {
+	server, _ := governedServer(t)
+	ctx := context.Background()
+	storeGovernanceListingFixture(t, server)
+	store := server.Config.ConfigStore
+	withStore := func(t *testing.T, s configstore.ConfigStore) {
+		t.Helper()
+		server.Config.ConfigStore = s
+		t.Cleanup(func() { server.Config.ConfigStore = store })
+	}
+	listings := func(data *governance.GovernanceData, id string) []*configstoreTables.TableVirtualKey {
+		var found []*configstoreTables.TableVirtualKey
+		for _, vk := range data.VirtualKeys {
+			if vk != nil && vk.ID == id {
+				found = append(found, vk)
+			}
+		}
+		return found
+	}
+	servesRows := func(t *testing.T) {
+		t.Helper()
+		data := server.GetGovernanceData(ctx)
+		require.NotNil(t, data, "readable rows are served")
+		keys := listings(data, "vk-1")
+		require.Len(t, keys, 1)
+		assert.Equal(t, "kept in the row only", keys[0].Description, "the row's columns are served")
+		assert.False(t, keys[0].CreatedAt.IsZero(), "the row's creation time is served")
+		require.Len(t, data.ModelConfigs, 1)
+		assert.False(t, data.ModelConfigs[0].CreatedAt.IsZero(), "a model config's creation time is served")
+	}
+
+	t.Run("readable rows are served with every column", servesRows)
+
+	t.Run("a key in its rotation grace period is listed once", func(t *testing.T) {
+		data := server.GetGovernanceData(ctx)
+		require.NotNil(t, data)
+		assert.Len(t, listings(data, "vk-2"), 1, "the database lists the key once")
+		require.Contains(t, data.Teams, "team-1")
+		assert.Equal(t, int64(2), data.Teams["team-1"].VirtualKeyCount, "the team counts each of its keys once")
+	})
+
+	t.Run("a failing provider read changes nothing", func(t *testing.T) {
+		withStore(t, &failingGovernanceReadStore{ConfigStore: store, failing: "providers"})
+		servesRows(t)
+	})
+
+	t.Run("no config store serves nothing", func(t *testing.T) {
+		withStore(t, nil)
+		assert.Nil(t, server.GetGovernanceData(ctx))
+	})
+
+	for _, read := range []string{"virtual keys", "teams", "customers", "model configs"} {
+		t.Run("a failing "+read+" read serves nothing", func(t *testing.T) {
+			withStore(t, &failingGovernanceReadStore{ConfigStore: store, failing: read})
+			assert.Nil(t, server.GetGovernanceData(ctx))
+		})
+	}
+}
+
+// TestFromMemoryGovernanceRoutesMatchTheDatabaseOrRefuse sends the from_memory governance reads
+// through their routes on a server over a config store. The key list names the same keys as the
+// database listing, each once, a key in its rotation grace period included, with the same counts;
+// once a row read fails, the key list, key, model config and provider governance reads answer 500
+// instead of a partial view. Each key the database lists is read from memory by its ID, and an ID
+// memory does not hold answers 404.
+func TestFromMemoryGovernanceRoutesMatchTheDatabaseOrRefuse(t *testing.T) {
+	server, _ := governedServer(t)
+	storeGovernanceListingFixture(t, server)
+	store := server.Config.ConfigStore
+	h, err := handlers.NewGovernanceHandler(server, store, server.Config.LiveStore, nil, nil, nil, nil)
+	require.NoError(t, err)
+	r := router.New()
+	h.RegisterRoutes(r)
+	get := func(path string) (int, []byte) {
+		var req fasthttp.Request
+		req.Header.SetMethod(fasthttp.MethodGet)
+		req.SetRequestURI(path)
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Init(&req, nil, nil)
+		r.Handler(ctx)
+		return ctx.Response.StatusCode(), append([]byte(nil), ctx.Response.Body()...)
+	}
+	type keyList struct {
+		VirtualKeys []struct {
+			ID string `json:"id"`
+		} `json:"virtual_keys"`
+		Count      int `json:"count"`
+		TotalCount int `json:"total_count"`
+	}
+	list := func(path string) (keyList, []string) {
+		t.Helper()
+		status, body := get(path)
+		require.Equal(t, fasthttp.StatusOK, status, string(body))
+		var out keyList
+		require.NoError(t, json.Unmarshal(body, &out))
+		ids := make([]string, 0, len(out.VirtualKeys))
+		for _, vk := range out.VirtualKeys {
+			ids = append(ids, vk.ID)
+		}
+		return out, ids
+	}
+
+	database, databaseIDs := list("/api/governance/virtual-keys")
+	fromMemory, fromMemoryIDs := list("/api/governance/virtual-keys?from_memory=true")
+	assert.ElementsMatch(t, databaseIDs, fromMemoryIDs, "the from_memory list names the database's keys, each once")
+	assert.Equal(t, database.Count, fromMemory.Count)
+	assert.Equal(t, database.TotalCount, fromMemory.TotalCount)
+	for _, id := range databaseIDs {
+		status, body := get("/api/governance/virtual-keys/" + id + "?from_memory=true")
+		require.Equal(t, fasthttp.StatusOK, status, "key %s: %s", id, body)
+		var one struct {
+			VirtualKey struct {
+				ID string `json:"id"`
+			} `json:"virtual_key"`
+		}
+		require.NoError(t, json.Unmarshal(body, &one))
+		assert.Equal(t, id, one.VirtualKey.ID, "the from_memory key read answers the key named by its ID")
+	}
+	status, body := get("/api/governance/virtual-keys/vk-missing?from_memory=true")
+	assert.Equal(t, fasthttp.StatusNotFound, status, "a key memory does not hold answers 404: %s", body)
+
+	server.Config.ConfigStore = &failingGovernanceReadStore{ConfigStore: store, failing: "teams"}
+	t.Cleanup(func() { server.Config.ConfigStore = store })
+	for _, path := range []string{
+		"/api/governance/virtual-keys?from_memory=true",
+		"/api/governance/virtual-keys/vk-1?from_memory=true",
+		"/api/governance/model-configs?from_memory=true",
+		"/api/governance/providers?from_memory=true",
+	} {
+		status, body := get(path)
+		assert.Equal(t, fasthttp.StatusInternalServerError, status, "%s answered %s", path, body)
+	}
+}
+
 // TestReloadVirtualKeysMatchesPerKeyReload checks that a batched reload leaves every key as
 // ReloadVirtualKey would: each key's row replaces its record, with its key-scoped model configs,
 // duplicates are read once, and an id with no row is read again as the options say, then skipped
