@@ -219,6 +219,17 @@ func TestHTTPRequest_CaseInsensitiveQueryLookup(t *testing.T) {
 	}
 }
 
+func TestHTTPRequestCombinedHeadersResetOnRelease(t *testing.T) {
+	req := AcquireHTTPRequest()
+	req.MarkHeaderCombined("X-Repeated-Header")
+	assert.True(t, req.HeaderWasCombined("x-repeated-header"))
+	ReleaseHTTPRequest(req)
+
+	reused := AcquireHTTPRequest()
+	defer ReleaseHTTPRequest(reused)
+	assert.False(t, reused.HeaderWasCombined("X-Repeated-Header"))
+}
+
 func TestHTTPResponseMetadataHeaderHelpers(t *testing.T) {
 	resp := &HTTPResponseMetadata{
 		Headers: map[string]string{"X-Custom-Header": "old"},

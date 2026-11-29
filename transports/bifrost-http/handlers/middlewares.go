@@ -1453,14 +1453,25 @@ func fasthttpToHTTPRequest(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) {
 	req.Method = string(ctx.Method())
 	req.Path = string(ctx.Request.URI().PathOriginal())
 
-	// Copy headers
+	// Copy headers, collecting repeated values so each combined string is built once.
+	var extraHeaderValues map[string][]string
 	for key, value := range ctx.Request.Header.All() {
 		keyStr := string(key)
-		if previousValue, ok := req.Headers[keyStr]; ok {
-			req.Headers[keyStr] = previousValue + ", " + string(value)
-		} else {
-			req.Headers[keyStr] = string(value)
+		if _, ok := req.Headers[keyStr]; ok {
+			if extraHeaderValues == nil {
+				extraHeaderValues = make(map[string][]string)
+			}
+			extraValues, repeated := extraHeaderValues[keyStr]
+			if !repeated {
+				req.MarkHeaderCombined(keyStr)
+			}
+			extraHeaderValues[keyStr] = append(extraValues, string(value))
+			continue
 		}
+		req.Headers[keyStr] = string(value)
+	}
+	for key, values := range extraHeaderValues {
+		req.Headers[key] += ", " + strings.Join(values, ", ")
 	}
 
 	// Copy query params
@@ -1580,10 +1591,9 @@ func applyHTTPRequestToCtx(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) b
 	bodyMode := pluginRequestBodyMode(ctx)
 	// Apply headers
 	for key, value := range req.Headers {
-		// Set replaces only the first ordinary header value. Remove all existing values
-		// when conversion combined repeated fields, but preserve the single-value path:
-		// some fasthttp-managed headers (notably Transfer-Encoding) cannot be restored by Set.
-		if len(ctx.Request.Header.PeekAll(key)) > 1 {
+		// Set replaces only the first ordinary header value. Remove all original values
+		// only when conversion combined them into a single plugin-visible value.
+		if req.HeaderWasCombined(key) {
 			ctx.Request.Header.Del(key)
 		}
 		ctx.Request.Header.Set(key, value)

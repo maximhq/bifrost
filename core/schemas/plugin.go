@@ -48,13 +48,38 @@ const (
 // valid only during the hook call. A plugin that replaces the body sets Body, which the
 // transport then writes over the original request body.
 type HTTPRequest struct {
-	Method     string            `json:"method"`
-	Path       string            `json:"path"`
-	Headers    map[string]string `json:"headers"`
-	Query      map[string]string `json:"query"`
-	Body       []byte            `json:"body"`
-	BodySource BodySource        `json:"-"`           // Read-only body handle, set instead of Body for bodies too large to copy
-	PathParams map[string]string `json:"path_params"` // Path variables extracted from the URL pattern (e.g., {model})
+	Method          string            `json:"method"`
+	Path            string            `json:"path"`
+	Headers         map[string]string `json:"headers"`
+	Query           map[string]string `json:"query"`
+	Body            []byte            `json:"body"`
+	BodySource      BodySource        `json:"-"`           // Read-only body handle, set instead of Body for bodies too large to copy
+	PathParams      map[string]string `json:"path_params"` // Path variables extracted from the URL pattern (e.g., {model})
+	combinedHeaders map[string]struct{}
+}
+
+// MarkHeaderCombined records that multiple wire values were combined into one Headers value.
+func (req *HTTPRequest) MarkHeaderCombined(key string) {
+	if req.combinedHeaders == nil {
+		req.combinedHeaders = make(map[string]struct{})
+	}
+	req.combinedHeaders[key] = struct{}{}
+}
+
+// HeaderWasCombined reports whether a Headers value represents multiple wire values.
+func (req *HTTPRequest) HeaderWasCombined(key string) bool {
+	if len(req.combinedHeaders) == 0 {
+		return false
+	}
+	if _, ok := req.combinedHeaders[key]; ok {
+		return true
+	}
+	for combinedKey := range req.combinedHeaders {
+		if strings.EqualFold(combinedKey, key) {
+			return true
+		}
+	}
+	return false
 }
 
 // CaseInsensitiveHeaderLookup looks up a header key in a case-insensitive manner
@@ -201,6 +226,7 @@ func ReleaseHTTPRequest(req *HTTPRequest) {
 	clear(req.Headers)
 	clear(req.Query)
 	clear(req.PathParams)
+	clear(req.combinedHeaders)
 	// Reset fields
 	req.Method = ""
 	req.Path = ""

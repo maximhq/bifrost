@@ -2211,6 +2211,10 @@ func BenchmarkFasthttpToHTTPRequestHeaders(b *testing.B) {
 				{"User-Agent", "bifrost-test"},
 			},
 		},
+		{
+			name:    "10000 repeated values",
+			headers: repeatedHTTPBenchmarkHeaders(10000),
+		},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			var ctx fasthttp.RequestCtx
@@ -2226,6 +2230,14 @@ func BenchmarkFasthttpToHTTPRequestHeaders(b *testing.B) {
 			}
 		})
 	}
+}
+
+func repeatedHTTPBenchmarkHeaders(count int) [][2]string {
+	headers := make([][2]string, count)
+	for i := range headers {
+		headers[i] = [2]string{"X-Repeated-Header", "value"}
+	}
+	return headers
 }
 
 func BenchmarkApplyHTTPRequestHeaders(b *testing.B) {

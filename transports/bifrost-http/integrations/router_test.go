@@ -119,6 +119,10 @@ func BenchmarkPassthroughSafeHeaders(b *testing.B) {
 				{"User-Agent", "bifrost-test"},
 			},
 		},
+		{
+			name:    "10000 repeated values",
+			headers: repeatedPassthroughBenchmarkHeaders(10000),
+		},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			var ctx fasthttp.RequestCtx
@@ -131,6 +135,14 @@ func BenchmarkPassthroughSafeHeaders(b *testing.B) {
 			}
 		})
 	}
+}
+
+func repeatedPassthroughBenchmarkHeaders(count int) [][2]string {
+	headers := make([][2]string, count)
+	for i := range headers {
+		headers[i] = [2]string{"X-Repeated-Header", "value"}
+	}
+	return headers
 }
 
 func TestParsePassthroughBody_MultipartExtractsModelAfterFilePart(t *testing.T) {
