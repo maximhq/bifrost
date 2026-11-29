@@ -53,10 +53,9 @@ func TestVirtualMCPDetachRetriesTheKeyRead(t *testing.T) {
 			storeTestVirtualKey(t, server, "vk-1", "app", "sk-bf-app")
 			def := &configstoreTables.TableVirtualMCP{Name: "research", Enabled: true}
 			require.NoError(t, store.CreateVirtualMCP(ctx, def))
-			_, err := server.ReloadVirtualMCP(ctx, def.ID)
-			require.NoError(t, err)
+			require.NoError(t, server.ReloadVirtualMCP(ctx, def.ID))
 			require.NoError(t, store.AttachVirtualMCPToVirtualKey(ctx, def.ID, "vk-1"))
-			_, err = server.ReloadVirtualKey(ctx, "vk-1")
+			_, err := server.ReloadVirtualKey(ctx, "vk-1")
 			require.NoError(t, err)
 			require.Equal(t, []uint{def.ID}, assignedVirtualMCPs(t, server, gs, "vk-1"))
 

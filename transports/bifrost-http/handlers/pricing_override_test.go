@@ -12,6 +12,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/stretchr/testify/assert"
@@ -30,37 +31,37 @@ func (pricingOverrideTestGovernanceManager) ResetBudgetUsageInMemory(context.Con
 func (pricingOverrideTestGovernanceManager) AdoptCalendarAlignmentInMemory(context.Context, BudgetUsageResetOwner, []string, []string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) ReloadVirtualKey(context.Context, string) (*configstoreTables.TableVirtualKey, error) {
+func (pricingOverrideTestGovernanceManager) ReloadVirtualKey(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	return nil, nil
 }
 func (pricingOverrideTestGovernanceManager) RemoveVirtualKey(context.Context, string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) ReloadTeam(context.Context, string) (*configstoreTables.TableTeam, error) {
+func (pricingOverrideTestGovernanceManager) ReloadTeam(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
 	return nil, nil
 }
 func (pricingOverrideTestGovernanceManager) RemoveTeam(context.Context, string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) ReloadCustomer(context.Context, string) (*configstoreTables.TableCustomer, error) {
+func (pricingOverrideTestGovernanceManager) ReloadCustomer(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
 	return nil, nil
 }
 func (pricingOverrideTestGovernanceManager) RemoveCustomer(context.Context, string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) ReloadModelConfig(context.Context, string) (*configstoreTables.TableModelConfig, error) {
+func (pricingOverrideTestGovernanceManager) ReloadModelConfig(context.Context, string, ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
 	return nil, nil
 }
 func (pricingOverrideTestGovernanceManager) RemoveModelConfig(context.Context, string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) ReloadRoutingRule(context.Context, string) error {
+func (pricingOverrideTestGovernanceManager) ReloadRoutingRule(context.Context, string, ...livestore.RefreshOption) error {
 	return nil
 }
 func (pricingOverrideTestGovernanceManager) RemoveRoutingRule(context.Context, string) error {
 	return nil
 }
-func (pricingOverrideTestGovernanceManager) UpsertPricingOverride(context.Context, *configstoreTables.TablePricingOverride) error {
+func (pricingOverrideTestGovernanceManager) UpsertPricingOverride(context.Context, *configstoreTables.TablePricingOverride, ...livestore.RefreshOption) error {
 	return nil
 }
 func (pricingOverrideTestGovernanceManager) DeletePricingOverride(context.Context, string) error {

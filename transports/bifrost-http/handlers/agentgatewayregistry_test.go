@@ -3,7 +3,6 @@ package handlers
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -214,7 +213,7 @@ func TestAgentDeleteAnswersASavedButStaleDelete(t *testing.T) {
 	_, ok := agents.Get("alpha")
 	require.True(t, ok, "a failed delete keeps the record")
 
-	saved := NewAgentGatewayHandler(manager, deleteResultRegistrations{err: fmt.Errorf("%w: holders", ErrSavedButNotReloaded)}, config, nil)
+	saved := NewAgentGatewayHandler(manager, deleteResultRegistrations{err: &lib.SavedNotAppliedError{Err: errors.New("holders")}}, config, nil)
 	reqCtx = &fasthttp.RequestCtx{}
 	reqCtx.SetUserValue("name", "alpha")
 	saved.delete(reqCtx)

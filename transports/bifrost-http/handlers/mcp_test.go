@@ -24,6 +24,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/mcp_headers"
 	"github.com/maximhq/bifrost/framework/mcpdiscovery"
@@ -1023,7 +1024,7 @@ type capturingAddMCPManager struct {
 	got *schemas.MCPClientConfig
 }
 
-func (m *capturingAddMCPManager) AddMCPClient(_ context.Context, config *schemas.MCPClientConfig) error {
+func (m *capturingAddMCPManager) AddMCPClient(_ context.Context, config *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	m.got = config
 	return errors.New("stop after capture")
 }
@@ -1074,7 +1075,7 @@ type capturingUpdateMCPManager struct {
 	got *schemas.MCPClientConfig
 }
 
-func (m *capturingUpdateMCPManager) UpdateMCPClient(_ context.Context, _ string, config *schemas.MCPClientConfig) error {
+func (m *capturingUpdateMCPManager) UpdateMCPClient(_ context.Context, _ string, config *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	m.got = config
 	return nil
 }
@@ -2295,7 +2296,7 @@ type dialFailingUpdateManager struct {
 }
 
 // UpdateMCPClient records the update and reports its dial as failed.
-func (m *dialFailingUpdateManager) UpdateMCPClient(ctx context.Context, id string, c *schemas.MCPClientConfig) error {
+func (m *dialFailingUpdateManager) UpdateMCPClient(ctx context.Context, id string, c *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	_ = m.openAPIRecordingManager.UpdateMCPClient(ctx, id, c)
 	return fmt.Errorf("%w for '%s': connection refused", coremcp.ErrMCPEnableConnectFailed, c.Name)
 }
@@ -2538,7 +2539,7 @@ func (m *connectionEditRecorder) VerifyHeadersConnection(_ context.Context, c *s
 }
 
 // UpdateMCPClientCredentials records the config the live client was updated with and answers applyErr.
-func (m *connectionEditRecorder) UpdateMCPClientCredentials(_ context.Context, _ string, c *schemas.MCPClientConfig) error {
+func (m *connectionEditRecorder) UpdateMCPClientCredentials(_ context.Context, _ string, c *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	m.applied = append(m.applied, c)
 	return m.applyErr
 }
@@ -2952,11 +2953,11 @@ func (r *verificationRecorder) VerifyPerUserOAuthConnection(_ context.Context, c
 	return r.verifiedDiscovery(config)
 }
 
-func (r *verificationRecorder) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig) error {
+func (r *verificationRecorder) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
 	return nil
 }
 
-func (r *verificationRecorder) AddMCPClient(_ context.Context, config *schemas.MCPClientConfig) error {
+func (r *verificationRecorder) AddMCPClient(_ context.Context, config *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.added = append(r.added, config)
@@ -2971,7 +2972,7 @@ func (r *verificationRecorder) SetClientDiscovery(clientID string, _ *schemas.MC
 	r.toolsSet = append(r.toolsSet, clientID)
 }
 
-func (r *verificationRecorder) UpdateMCPClientCredentials(_ context.Context, id string, config *schemas.MCPClientConfig) error {
+func (r *verificationRecorder) UpdateMCPClientCredentials(_ context.Context, id string, config *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !config.PendingVerification {
@@ -4079,12 +4080,12 @@ type runtimeUpdateFailingManager struct {
 	failed *atomic.Bool
 }
 
-func (m runtimeUpdateFailingManager) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig) error {
+func (m runtimeUpdateFailingManager) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
 	m.failed.Store(true)
 	return errors.New("runtime refused the update")
 }
 
-func (m runtimeUpdateFailingManager) UpdateMCPClientCredentials(context.Context, string, *schemas.MCPClientConfig) error {
+func (m runtimeUpdateFailingManager) UpdateMCPClientCredentials(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
 	m.failed.Store(true)
 	return errors.New("runtime refused the update")
 }

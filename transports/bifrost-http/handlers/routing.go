@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/complexity/suggest"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
@@ -39,7 +40,7 @@ var ErrRoutingPluginUnavailable = errors.New("routing plugin unavailable")
 // Writes land in the config store first; these calls refresh the in-memory state that
 // request evaluation reads, so an edit takes effect without a restart.
 type RoutingManager interface {
-	ReloadRoutingRule(ctx context.Context, id string) error
+	ReloadRoutingRule(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveRoutingRule(ctx context.Context, id string) error
 	ReloadComplexityAnalyzerConfig(ctx context.Context, config *complexity.AnalyzerConfig) error
 	// ValidateComplexityAnalyzerConfig checks runtime dependencies that static
@@ -62,13 +63,13 @@ type RoutingManager interface {
 	// DeleteComplexityGeneration removes one retired generation.
 	DeleteComplexityGeneration(ctx context.Context, namespace string) error
 	// ReloadModelRouter serves a saved model router.
-	ReloadModelRouter(ctx context.Context, id string) error
+	ReloadModelRouter(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	// ReloadModelRouterTargets serves a saved router's targets, leaving its
 	// classifiers as they are.
-	ReloadModelRouterTargets(ctx context.Context, id string) error
+	ReloadModelRouterTargets(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	// ReloadModelRouterRouting serves a saved router's routing, leaving its
 	// classifiers and targets as they are.
-	ReloadModelRouterRouting(ctx context.Context, id string) error
+	ReloadModelRouterRouting(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	// RemoveModelRouter stops serving a deleted router.
 	RemoveModelRouter(ctx context.Context, id string) error
 	// GetModelRouterStatus reports one router's classifier readiness;

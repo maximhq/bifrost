@@ -8,6 +8,7 @@ import (
 
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -72,7 +73,7 @@ type countingPromptReloader struct {
 	err     error
 }
 
-func (r *countingPromptReloader) RefreshPrompts(_ context.Context, promptIDs []string, removed bool) error {
+func (r *countingPromptReloader) RefreshPrompts(_ context.Context, promptIDs []string, removed bool, opts ...livestore.RefreshOption) error {
 	r.calls++
 	r.ids, r.removed = promptIDs, removed
 	return r.err

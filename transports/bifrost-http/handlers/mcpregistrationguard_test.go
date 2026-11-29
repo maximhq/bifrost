@@ -9,6 +9,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -154,7 +155,7 @@ type failingMCPManager struct {
 	MCPManager
 }
 
-func (failingMCPManager) AddMCPClient(context.Context, *schemas.MCPClientConfig) error {
+func (failingMCPManager) AddMCPClient(context.Context, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
 	return errors.New("manager must not be reached")
 }
 

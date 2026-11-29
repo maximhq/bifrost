@@ -31,19 +31,20 @@ func names(findings []Finding) []string {
 }
 
 // TestHandlerRefreshesReportsLiveStoreRefreshes checks a handler function calling Refresh or
-// RefreshKind on a selector named LiveStore is reported once, and a refresh on anything else, or a
-// live-store read, is not.
+// RefreshKind on a selector named LiveStore, or RefreshLiveStore, is reported once, and a refresh on
+// anything else, or a live-store read, is not.
 func TestHandlerRefreshesReportsLiveStoreRefreshes(t *testing.T) {
 	files := parseSource(t, `package p
 type H struct{ store *Config }
 func (h *H) one() { h.store.LiveStore.Refresh(ctx, refs); h.store.LiveStore.Refresh(ctx, refs) }
 func (h *H) kind() error { return h.store.LiveStore.RefreshKind(ctx, k) }
 func inLiteral(c *Config) { go func() { c.LiveStore.Refresh(ctx, refs) }() }
+func throughHelper(c *Config) error { return lib.RefreshLiveStore(ctx, c.LiveStore, refs) }
 func otherRefresh(t *Token) { t.Refresh(ctx) }
 func read(c *Config) { c.LiveStore.Get(k) }
 `)
 	got := names(HandlerRefreshes("p", files))
-	want := []string{"handlerrefresh H.kind", "handlerrefresh H.one", "handlerrefresh inLiteral"}
+	want := []string{"handlerrefresh H.kind", "handlerrefresh H.one", "handlerrefresh inLiteral", "handlerrefresh throughHelper"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q, want %q", got, want)
 	}

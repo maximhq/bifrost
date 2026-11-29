@@ -11,6 +11,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -356,7 +357,7 @@ type reloadCountingGovernanceManager struct {
 }
 
 // ReloadVirtualKeys records the batch and returns batchErr.
-func (m *reloadCountingGovernanceManager) ReloadVirtualKeys(_ context.Context, ids []string) error {
+func (m *reloadCountingGovernanceManager) ReloadVirtualKeys(_ context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	if m.batchErr != nil {
 		return m.batchErr
 	}
@@ -365,7 +366,7 @@ func (m *reloadCountingGovernanceManager) ReloadVirtualKeys(_ context.Context, i
 }
 
 // ReloadVirtualKey records the reloaded key.
-func (m *reloadCountingGovernanceManager) ReloadVirtualKey(_ context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+func (m *reloadCountingGovernanceManager) ReloadVirtualKey(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	m.reloaded = append(m.reloaded, id)
 	return nil, nil
 }

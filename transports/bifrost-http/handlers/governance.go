@@ -20,6 +20,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/sidekiq"
@@ -43,7 +44,7 @@ func dbForUpdate(db *gorm.DB) *gorm.DB {
 // model configs, Virtual MCPs) to memory.
 type GovernanceManager interface {
 	GetGovernanceData(ctx context.Context) *governance.GovernanceData
-	ReloadVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error)
+	ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error)
 	// ResetBudgetUsageInMemory clears usage for the given budgets in the store that
 	// enforces spend, leaving each reset boundary untouched. Enterprise also
 	// propagates the reset to cluster peers, which is what owner addresses.
@@ -55,26 +56,26 @@ type GovernanceManager interface {
 	// the current boundary.
 	AdoptCalendarAlignmentInMemory(ctx context.Context, owner BudgetUsageResetOwner, budgetIDs []string, rateLimitIDs []string) error
 	RemoveVirtualKey(ctx context.Context, id string) error
-	ReloadTeam(ctx context.Context, id string) (*configstoreTables.TableTeam, error)
+	ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error)
 	RemoveTeam(ctx context.Context, id string) error
-	ReloadCustomer(ctx context.Context, id string) (*configstoreTables.TableCustomer, error)
+	ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error)
 	RemoveCustomer(ctx context.Context, id string) error
-	ReloadModelConfig(ctx context.Context, id string) (*configstoreTables.TableModelConfig, error)
+	ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error)
 	RemoveModelConfig(ctx context.Context, id string) error
 	// ModelConfigIndexKey is the spelling the governance store indexes a config for
 	// (model, provider) under; two configs with the same key shadow each other.
 	ModelConfigIndexKey(model string, provider *string) string
-	UpsertPricingOverride(ctx context.Context, override *configstoreTables.TablePricingOverride) error
+	UpsertPricingOverride(ctx context.Context, override *configstoreTables.TablePricingOverride, opts ...livestore.RefreshOption) error
 	DeletePricingOverride(ctx context.Context, id string) error
 	// Virtual MCP cache refresh after a write, surgically per operation (mirrors the VK/team callbacks).
-	ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error)
+	ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error
 	RemoveVirtualMCP(ctx context.Context, id uint) error
-	ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool) error
+	ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error
 	// ReloadVirtualKeys reloads many virtual keys exactly as ReloadVirtualKey
 	// reloads one, from batched reads. Enterprise also propagates the reload to
 	// cluster peers. An error means nothing was reloaded, and the caller falls
 	// back to ReloadVirtualKey per key.
-	ReloadVirtualKeys(ctx context.Context, ids []string) error
+	ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error
 }
 
 // BudgetUsageResetOwner identifies the entity whose budgets had their usage reset.
@@ -2532,7 +2533,7 @@ func (h *GovernanceHandler) createVirtualKey(ctx *fasthttp.RequestCtx) {
 			rec.SetAfter(auditVirtualKey(saved))
 		}
 		logger.Error("failed to reload virtual key after create: %v", err)
-		SendError(ctx, 500, "Virtual key created in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Virtual key created")
 		return
 	}
 	// Reverse-map governance from the model configs just written, for display.
@@ -3234,7 +3235,7 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 	if _, err := h.manager.ReloadVirtualKey(ctx, vk.ID); err != nil {
 		// Should never happen but just in case
 		logger.Error("failed to reload virtual key after update: %v", err)
-		SendError(ctx, 500, "Virtual key updated in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Virtual key updated")
 		return
 	}
 	// Clear usage in the store that actually enforces spend. This must run after
@@ -3301,7 +3302,7 @@ func (h *GovernanceHandler) updateVirtualKey(ctx *fasthttp.RequestCtx) {
 	if _, err := h.manager.ReloadVirtualKey(ctx, vk.ID); err != nil {
 		// Should never happen but just in case
 		logger.Error("failed to reload virtual key after update: %v", err)
-		SendError(ctx, 500, "Virtual key updated in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Virtual key updated")
 		return
 	}
 
@@ -3333,7 +3334,7 @@ const virtualKeyReloadWarning = "rotated, but the in-memory reload failed; the o
 func (h *GovernanceHandler) rotateVirtualKey(ctx *fasthttp.RequestCtx) {
 	vkID := ctx.UserValue("vk_id").(string)
 	preloadedVk, err := h.rotateVirtualKeyByID(ctx, vkID)
-	if errors.Is(err, ErrVirtualKeyRotatedReloadFailed) && preloadedVk != nil {
+	if lib.IsSavedNotApplied(err) && preloadedVk != nil {
 		// The new value is saved; returning it is the only way the caller ever sees it.
 		logger.Error("failed to reload rotated virtual key %s: %v", vkID, err)
 		recordVirtualKeyRotated(ctx, preloadedVk)
@@ -3392,7 +3393,7 @@ func (h *GovernanceHandler) rotateVirtualKeys(ctx *fasthttp.RequestCtx) {
 	reloadFailures := make(map[string]string)
 	for _, id := range ids {
 		vk, err := h.rotateVirtualKeyByID(ctx, id)
-		if errors.Is(err, ErrVirtualKeyRotatedReloadFailed) && vk != nil {
+		if lib.IsSavedNotApplied(err) && vk != nil {
 			logger.Error("failed to reload rotated virtual key %s: %v", id, err)
 			reloadFailures[id] = virtualKeyReloadWarning
 			err = nil
@@ -3621,7 +3622,7 @@ func (h *GovernanceHandler) createTeam(ctx *fasthttp.RequestCtx) {
 			rec.SetAfter(auditTeam(saved))
 		}
 		logger.Error("failed to reload team after create: %v", err)
-		SendError(ctx, 500, "Team created in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Team created")
 		return
 	}
 	rec.SetAfter(auditTeam(preloadedTeam))
@@ -3832,7 +3833,7 @@ func (h *GovernanceHandler) updateTeam(ctx *fasthttp.RequestCtx) {
 	preloadedTeam, err := h.manager.ReloadTeam(ctx, team.ID)
 	if err != nil {
 		logger.Error("failed to reload team: %v", err)
-		SendError(ctx, 500, "Team updated in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Team updated")
 		return
 	}
 	// Clear usage in the store that enforces spend. This runs after the reload,
@@ -4042,7 +4043,7 @@ func (h *GovernanceHandler) createCustomer(ctx *fasthttp.RequestCtx) {
 			rec.SetAfter(auditCustomer(saved))
 		}
 		logger.Error("failed to reload customer after create: %v", err)
-		SendError(ctx, 500, "Customer created in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Customer created")
 		return
 	}
 	rec.SetAfter(auditCustomer(preloadedCustomer))
@@ -4224,7 +4225,7 @@ func (h *GovernanceHandler) updateCustomer(ctx *fasthttp.RequestCtx) {
 	preloadedCustomer, err := h.manager.ReloadCustomer(ctx, customer.ID)
 	if err != nil {
 		logger.Error("failed to reload customer: %v", err)
-		SendError(ctx, 500, "Customer updated in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Customer updated")
 		return
 	}
 	// Clear usage in the store that enforces spend. This runs after the reload,
@@ -4888,7 +4889,7 @@ func (h *GovernanceHandler) createModelConfig(ctx *fasthttp.RequestCtx) {
 	preloadedMC, err := h.manager.ReloadModelConfig(ctx, mc.ID)
 	if err != nil {
 		logger.Error("failed to reload model config after create: %v", err)
-		SendError(ctx, 500, "Model config created in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Model config created")
 		return
 	}
 	h.resolveModelConfigScopeName(ctx, preloadedMC, map[string]string{})
@@ -5031,7 +5032,7 @@ func (h *GovernanceHandler) updateModelConfig(ctx *fasthttp.RequestCtx) {
 	updatedMC, err := h.manager.ReloadModelConfig(ctx, mc.ID)
 	if err != nil {
 		logger.Error("failed to reload model config in memory: %v", err)
-		SendError(ctx, 500, "Model config updated in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Model config updated")
 		return
 	}
 	// Clear usage in the store that enforces spend. This runs after the reload,

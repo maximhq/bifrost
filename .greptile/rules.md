@@ -53,7 +53,7 @@ Every piece of data a process keeps (configuration, runtime state, caches) lives
 - `Store.Collections` holds config-store collections only; derived tables several packages read go in `Store.Views`, rebuilt by a subscriber once per publish. Records hold only what their loader fills, and provider settings and keys stay separate values.
 - Request-path reads go through typed handles and never modify a value read from the store.
 - Delete: holders are read inside the delete's transaction; the record is removed with a `Remove` ref and no read; bound caches are evicted; holders are re-read with `lib.AdminRetry()`; a failed re-read answers 500.
-- Create or update: the written rows are re-read with `lib.AdminRetry()`; on failure memory keeps the previous record and the handler answers 500.
+- Create or update: the written rows are re-read through `lib.RefreshLiveStore` (`lib.AdminRetry()` by default, `lib.DBLookupRetry()` on a peer); on failure memory keeps the previous record, the error is a `lib.SavedNotAppliedError`, and the handler answers `handlers.SendReloadFailure` with no error text. Flag a re-read without retries, a new saved-but-not-loaded marker, and a hand-written saved-but-not-loaded 500.
 - A partial update merges onto a database read, never onto the live record; a settings save never rewrites child rows.
 - Only an explicit delete removes a record without reading it; a reload or reconcile that lists rows itself re-reads (plain ref) a held record its list does not name. `RefreshKind` lists and publishes under every record lock, so its removals stand.
 - A change another process made is applied with `lib.DBLookupRetry()`.
