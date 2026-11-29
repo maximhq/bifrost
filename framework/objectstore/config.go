@@ -11,9 +11,10 @@ import (
 type StoreType string
 
 const (
-	StoreTypeS3  StoreType = "s3"
-	StoreTypeGCS StoreType = "gcs"
-	StoreTypeR2  StoreType = "r2"
+	StoreTypeS3    StoreType = "s3"
+	StoreTypeGCS   StoreType = "gcs"
+	StoreTypeR2    StoreType = "r2"
+	StoreTypeAzure StoreType = "azure"
 )
 
 // Object formats accepted by Config.Format.
@@ -38,8 +39,8 @@ const (
 
 // Config holds the configuration for an object store.
 type Config struct {
-	Type   StoreType         `json:"type"` // "s3", "gcs", or "r2"
-	Bucket schemas.SecretVar `json:"bucket"`
+	Type   StoreType         `json:"type"`   // "s3", "gcs", "r2", or "azure"
+	Bucket schemas.SecretVar `json:"bucket"` // Bucket name, or Azure container name.
 
 	// Common fields (apply to all store types)
 	Prefix   string `json:"prefix,omitempty"`   // Key prefix for all stored objects. Default: "bifrost".
@@ -48,9 +49,15 @@ type Config struct {
 	Format      string `json:"format,omitempty"`      // "json" (default) or "parquet".
 	Compression string `json:"compression,omitempty"` // "none", "gzip", "snappy" or "zstd".
 
+	// Endpoint is an S3-compatible endpoint or the Azure Blob service URL.
+	Endpoint *schemas.SecretVar `json:"endpoint,omitempty"`
+
+	// Azure fields (used when Type == "azure"). Omit ConnectionString to use
+	// DefaultAzureCredential with Endpoint instead.
+	ConnectionString *schemas.SecretVar `json:"connection_string,omitempty"`
+
 	// S3 API fields (used by S3 and R2; RoleARN is S3-only).
 	Region          *schemas.SecretVar `json:"region,omitempty"`
-	Endpoint        *schemas.SecretVar `json:"endpoint,omitempty"`
 	AccessKeyID     *schemas.SecretVar `json:"access_key_id,omitempty"`
 	SecretAccessKey *schemas.SecretVar `json:"secret_access_key,omitempty"`
 	SessionToken    *schemas.SecretVar `json:"session_token,omitempty"`
@@ -148,6 +155,8 @@ func NewObjectStore(ctx context.Context, cfg *Config, logger schemas.Logger) (Ob
 		return NewGCSObjectStore(ctx, cfg, logger)
 	case StoreTypeR2:
 		return NewR2ObjectStore(ctx, cfg, logger)
+	case StoreTypeAzure:
+		return NewAzureObjectStore(ctx, cfg, logger)
 	default:
 		return nil, fmt.Errorf("objectstore: unsupported type %q", cfg.Type)
 	}

@@ -44,11 +44,6 @@ AgentCreateRequest:
       items:
         type: string
       description: Virtual key IDs granted access to the agent. Empty and duplicate IDs are rejected.
-    extension_uris:
-      type: array
-      items:
-        type: string
-      description: A2A extension URIs enabled for upstream requests.
   required:
   - name
   - agent_card_url
@@ -157,11 +152,6 @@ AgentUpdateRequest:
       items:
         type: string
       description: Virtual key IDs granted access to the agent. Empty and duplicate IDs are rejected.
-    extension_uris:
-      type: array
-      items:
-        type: string
-      description: A2A extension URIs enabled for upstream requests.
   required:
   - agent_card_url
   - enabled
@@ -538,11 +528,6 @@ AgentRegistrationView:
       description: >
         Additional origins permitted for all runtime requests and their credentials.
         The card origin is permitted automatically.
-    extension_uris:
-      type: array
-      items:
-        type: string
-      description: A2A extension URIs enabled for upstream requests.
     virtual_key_ids:
       type: array
       items:
@@ -682,6 +667,9 @@ AgentLogSummary:
       type: string
     push_config_id:
       type: string
+    caller_correlation_id:
+      type: string
+      description: The caller's x-bf-agent-correlation-id, stored as sent. Agents that follow the integration guide send their A2A task ID, which links a subagent operation to its caller.
     delivery_id:
       type: string
     attempt_id:
@@ -826,6 +814,9 @@ AgentLogDetail:
       type: string
     push_config_id:
       type: string
+    caller_correlation_id:
+      type: string
+      description: The caller's x-bf-agent-correlation-id, stored as sent. Agents that follow the integration guide send their A2A task ID, which links a subagent operation to its caller.
     delivery_id:
       type: string
     attempt_id:
@@ -970,6 +961,9 @@ AgentLogOperation:
       type: string
     push_config_id:
       type: string
+    caller_correlation_id:
+      type: string
+      description: The caller's x-bf-agent-correlation-id, stored as sent. Agents that follow the integration guide send their A2A task ID, which links a subagent operation to its caller.
     delivery_id:
       type: string
     attempt_id:
