@@ -40,7 +40,11 @@ DeepSeek is a provider with a dedicated Bifrost provider implementation. By defa
 
 DeepSeek also ships two standalone web tools that are not model inference calls. Bifrost
 exposes them as first-class operations rather than chat tools, at the same paths DeepSeek
-uses, so migrating a client means changing only its base URL:
+uses, so migrating a client's requests means changing only its base URL. Responses are
+normalized, though: `rerank_score` becomes `score`, `date` becomes `published_at`, and
+`summary`, `site_name`, `site_icon` and `authority` move to `provider_fields`, so a client
+that reads DeepSeek's native response fields must update that handling (the result fields
+are listed below):
 
 | Operation | Route | Upstream |
 |-----------|-------|----------|
