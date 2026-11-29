@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
@@ -71,10 +72,56 @@ func (*fakeMCPManagerVerifyOnly) IsMCPCredentialActionAllowedOnOthers(*fasthttp.
 type mockUpdateConfigStore struct {
 	configstore.ConfigStore
 	updates int
+	// stored is the client row a read returns, the one memory was seeded with.
+	stored *configstoreTables.TableMCPClient
 }
 
+// GetMCPClientByID returns a copy of the stored row, or a row holding only its ID when none was
+// seeded.
 func (m *mockUpdateConfigStore) GetMCPClientByID(_ context.Context, id string) (*configstoreTables.TableMCPClient, error) {
-	return &configstoreTables.TableMCPClient{ClientID: id}, nil
+	if m.stored == nil {
+		return &configstoreTables.TableMCPClient{ClientID: id}, nil
+	}
+	row := *m.stored
+	return &row, nil
+}
+
+// mcpClientRow is the stored row of config, the fields configstore.MCPClientConfigFromTable reads
+// back, for a fake store that holds the client memory was seeded with.
+func mcpClientRow(config *schemas.MCPClientConfig) *configstoreTables.TableMCPClient {
+	return &configstoreTables.TableMCPClient{
+		ClientID:               config.ID,
+		Name:                   config.Name,
+		EndpointSlug:           config.EndpointSlug,
+		IsCodeModeClient:       config.IsCodeModeClient,
+		ServerTypeOnSlug:       config.ServerTypeOnSlug,
+		ConnectionType:         string(config.ConnectionType),
+		ConnectionString:       config.ConnectionString,
+		StdioConfig:            config.StdioConfig,
+		TLSConfig:              config.TLSConfig,
+		AuthType:               string(config.AuthType),
+		OauthConfigID:          config.OauthConfigID,
+		ToolsToExecute:         config.ToolsToExecute,
+		ToolsToAutoExecute:     config.ToolsToAutoExecute,
+		PromptsToExpose:        config.PromptsToExpose,
+		ResourcesToExpose:      config.ResourcesToExpose,
+		Headers:                config.Headers,
+		AllowedExtraHeaders:    config.AllowedExtraHeaders,
+		IsPingAvailable:        config.IsPingAvailable,
+		NeedsSessionStickiness: config.NeedsSessionStickiness,
+		RequirePublicTarget:    config.RequirePublicTarget,
+		PerUserDiscovery:       config.PerUserDiscovery,
+		ToolSyncInterval:       int(config.ToolSyncInterval / time.Second),
+		MaxProtocolVersion:     config.MaxProtocolVersion,
+		ToolExecutionTimeout:   int(config.ToolExecutionTimeout / time.Second),
+		MaxInstructionsLength:  config.MaxInstructionsLength,
+		AllowByDefault:         config.AllowByDefault,
+		Disabled:               config.Disabled,
+		ToolPricing:            config.ToolPricing,
+		PerUserHeaderKeys:      config.PerUserHeaderKeys,
+		TokenExchange:          config.TokenExchange,
+		OpenAPIConfig:          config.OpenAPIConfig,
+	}
 }
 
 func (m *mockUpdateConfigStore) GetClientConfig(_ context.Context) (*configstore.ClientConfig, error) {
@@ -111,7 +158,7 @@ func TestUpdateMCPClient_DisabledToEnabled_WithInvalidReplacementHeaders_Preflig
 	store := &lib.Config{MCPConfig: &schemas.MCPConfig{}}
 	libtest.MCPClients(t, store, existing)
 	store.ClientConfig = &configstore.ClientConfig{} // avoid nil deref in ConvertToBifrostContext
-	cfgStore := &mockUpdateConfigStore{}
+	cfgStore := &mockUpdateConfigStore{stored: mcpClientRow(existing)}
 	store.ConfigStore = cfgStore
 	mgr := &fakeMCPManagerVerifyOnly{}
 	h := &MCPHandler{store: store, manager: mgr, governanceManager: pricingOverrideTestGovernanceManager{}}

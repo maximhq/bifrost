@@ -348,7 +348,7 @@ type authConfigWithSetupToken struct {
 // Currently, it supports hot-reloading of the `drop_excess_requests` setting.
 // Note that settings like `prometheus_labels` cannot be changed at runtime.
 func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
-	// Overlapping saves would each snapshot the same live config and race its
+	// Overlapping saves would each read the same stored config and race its
 	// publication, so a later save could undo an earlier one.
 	h.saveMu.Lock()
 	defer h.saveMu.Unlock()
@@ -515,12 +515,24 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Snapshot the live config under the same lock used by reloads and runtime readers.
+	// The stored config, not the live one, is what the update merges onto: a field the request
+	// omits keeps the value the database holds, which a save on another node may have changed
+	// after this node loaded it. With no stored row yet the update merges onto the defaults.
+	currentConfig, err := h.store.ConfigStore.GetClientConfig(ctx)
+	if err != nil {
+		logger.Warn("failed to get client config from store: %v", err)
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get client config from store: %v", err))
+		return
+	}
+	if currentConfig == nil {
+		defaults := lib.DefaultClientConfig
+		currentConfig = &defaults
+	}
+	// What the compat plugin and the header matcher run decides whether a save reloads them, not
+	// the stored config, which can be ahead of them.
 	h.store.Mu.RLock()
-	currentSnapshot := *h.store.ClientConfig
-	currentSnapshot.A2APrivateAllowlist = slices.Clone(currentSnapshot.A2APrivateAllowlist)
+	runningCompat, runningHeaderFilter := h.store.ClientConfig.Compat, h.store.ClientConfig.HeaderFilterConfig
 	h.store.Mu.RUnlock()
-	currentConfig := &currentSnapshot
 	// Build the update on an independent copy: the live config must not
 	// change until persistence succeeds, or a failed store write would leave
 	// memory ahead of the database. A shallow copy is enough because every
@@ -980,7 +992,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 
 	// Compat plugin reload is applied after the save below
 	newCompat := payload.ClientConfig.Compat
-	shouldReloadCompat := newCompat != currentConfig.Compat
+	shouldReloadCompat := newCompat != runningCompat
 	updatedConfig.Compat = newCompat
 	// Only update MCP fields if explicitly provided (non-zero) to avoid clearing stored values
 	if payload.ClientConfig.MCPAgentDepth > 0 {
@@ -1100,7 +1112,8 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Handle HeaderFilterConfig changes
-	if !headerFilterConfigEqual(payload.ClientConfig.HeaderFilterConfig, currentConfig.HeaderFilterConfig) {
+	if !headerFilterConfigEqual(payload.ClientConfig.HeaderFilterConfig, currentConfig.HeaderFilterConfig) ||
+		!headerFilterConfigEqual(payload.ClientConfig.HeaderFilterConfig, runningHeaderFilter) {
 		// Validate that no security headers are in the allowlist or denylist
 		if err := validateHeaderFilterConfig(payload.ClientConfig.HeaderFilterConfig); err != nil {
 			logger.Warn("invalid header filter config: %v", err)

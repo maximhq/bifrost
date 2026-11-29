@@ -162,8 +162,15 @@ reviews:
           instead of the re-read. A manager method, callback or hook a write triggers returns its error; flag one that
           returns nothing or only logs, unless its caller is a background job, which logs.
         - Never write configuration from memory: a partial update merges onto a database read, never onto the live record,
-          and a settings save never rewrites child rows. Node-owned state (usage, reset times and epochs, discovery status)
-          is exempt.
+          and a settings save never rewrites child rows. A merge a store method does itself reads the row
+          inside its own transaction; a handler that merges reads the row first. Flag a merge onto a live record: a field the request omits, a masked or redacted value restored, a stored
+          field carried over (a config hash) or a rollback's previous state taken from memory, and a missing row merged
+          onto memory instead of the defaults. Comparing with the live record to gate a request or to decide what the
+          running client, plugin or matcher must change is fine, and that decision is made against what runs, never the stored
+          row (a row another process wrote may be ahead of it). Also flag a memory change or an announcement to other processes (a sync
+          delegate, a broadcast) made before the database write commits, so a failed write would leave memory or a peer
+          ahead of the database. Node-owned state (usage, reset times and epochs, discovery status) is exempt. A new partial
+          update adds a row to TestEveryPartialUpdateMergesOntoTheDatabase.
         - Only an explicit delete removes a record without reading it. A reload or reconcile that lists rows itself and
           finds a held record missing from that list must re-read that record (a plain ref), not remove it. RefreshKind
           lists and publishes under every record lock, so its listing is never older than a held record and its

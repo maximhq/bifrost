@@ -643,6 +643,7 @@ type ConfigStore interface {
 	// Datasheet overrides: user edits re-applied on top of every datasheet sync
 	GetDatasheetOverrides(ctx context.Context) ([]tables.TableDatasheetOverride, error)
 	GetDatasheetOverrideByID(ctx context.Context, id string) (*tables.TableDatasheetOverride, error)
+	GetDatasheetOverrideByTarget(ctx context.Context, provider, model, mode string, tx ...*gorm.DB) (*tables.TableDatasheetOverride, error)
 	UpsertDatasheetOverride(ctx context.Context, override *tables.TableDatasheetOverride, tx ...*gorm.DB) error
 	DeleteDatasheetOverride(ctx context.Context, id string, tx ...*gorm.DB) error
 

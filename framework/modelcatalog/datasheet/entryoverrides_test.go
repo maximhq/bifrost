@@ -241,8 +241,8 @@ func TestEntryOverride_IDlessTargetsWithSlashesStayDistinct(t *testing.T) {
 	})
 	assert.Equal(t, 5.0, *s.Get("team/model", "acme", schemas.ChatCompletionRequest).InputCostPerToken)
 	assert.Equal(t, 6.0, *s.Get("model", "acme/team", schemas.ChatCompletionRequest).InputCostPerToken, "the second target is not dropped as a duplicate")
-	a := s.FindEntryOverride("acme", "team/model", "chat")
-	b := s.FindEntryOverride("acme/team", "model", "chat")
+	a := s.findEntryOverride("acme", "team/model", "chat")
+	b := s.findEntryOverride("acme/team", "model", "chat")
 	require.NotNil(t, a)
 	require.NotNil(t, b)
 	assert.NotEqual(t, a.ID, b.ID)
@@ -266,7 +266,7 @@ func TestEntryOverride_OneOverridePerTarget(t *testing.T) {
 	require.Len(t, entries[0].Overrides, 1, "duplicates of a target are dropped")
 	assert.Equal(t, "first", entries[0].Overrides[0].ID)
 
-	found := s.FindEntryOverride("openai", "GPT-4o", "chat")
+	found := s.findEntryOverride("openai", "GPT-4o", "chat")
 	require.NotNil(t, found, "a target lookup ignores case")
 	assert.Equal(t, "first", found.ID)
 
@@ -332,7 +332,7 @@ func TestEntryOverride_BedrockAndMantleStayDistinct(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, mantle, "the bedrock_mantle override is not dropped as a duplicate")
 			assert.Equal(t, 200, *mantle.MaxOutputTokens)
-			b, m := s.FindEntryOverride("bedrock", "m", "chat"), s.FindEntryOverride("bedrock_mantle", "m", "chat")
+			b, m := s.findEntryOverride("bedrock", "m", "chat"), s.findEntryOverride("bedrock_mantle", "m", "chat")
 			require.NotNil(t, b)
 			require.NotNil(t, m)
 			assert.NotEqual(t, b.ID, m.ID)
@@ -373,7 +373,7 @@ func TestEntryOverride_PricingPatchesMustNotCollideAfterFolding(t *testing.T) {
 		{ID: "b", Provider: "bedrock_mantle", Model: "m", Mode: "chat", PricingPatch: json.RawMessage(`{"input_cost_per_token": 6}`)},
 	})
 	assert.Equal(t, 5.0, *s.Get("m", schemas.Bedrock, schemas.ChatCompletionRequest).InputCostPerToken, "a stored collision keeps the first override")
-	assert.Nil(t, s.FindEntryOverride("bedrock_mantle", "m", "chat"), "the colliding override is skipped")
+	assert.Nil(t, s.findEntryOverride("bedrock_mantle", "m", "chat"), "the colliding override is skipped")
 }
 
 // The detail view reads params for the provider asked about, not the provider
@@ -394,7 +394,7 @@ func TestGetDatasheetEntry_ParamsUseRequestedProvider(t *testing.T) {
 
 // A mixed-case provider alias in the listing filter folds like the override's
 // provider does, so it finds the canonical row, and the detail lookup through
-// that filter resolves the same target as FindEntryOverride.
+// that filter resolves the same target as findEntryOverride.
 func TestEntryOverride_ListProviderFilterFoldsMixedCaseAlias(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
@@ -498,10 +498,10 @@ func TestEntryOverride_DeleteRestoresUpstream(t *testing.T) {
 	})
 	assert.Contains(t, s.DeprecatedDatasheetModelsForProvider(schemas.OpenAI), "gpt-4o")
 
-	found := s.FindEntryOverride("openai", "gpt-4o", "chat")
+	found := s.findEntryOverride("openai", "gpt-4o", "chat")
 	require.NotNil(t, found)
 	assert.Equal(t, edit.ID, found.ID)
-	assert.Nil(t, s.FindEntryOverride("openai", "gpt-4o", "responses"))
+	assert.Nil(t, s.findEntryOverride("openai", "gpt-4o", "responses"))
 
 	s.DeleteEntryOverride(ctx, edit.ID)
 	s.DeleteEntryOverride(ctx, custom.ID)
@@ -532,13 +532,13 @@ func TestEntryOverride_ModeWideAndModeSpecificPrecedence(t *testing.T) {
 
 	// Applying mode-wide first must not detach an override from its saved row:
 	// the editor resets and deletes by the ID it gets back here.
-	require.NotNil(t, s.FindEntryOverride("openai", "m", "chat"))
-	assert.Equal(t, "chat", s.FindEntryOverride("openai", "m", "chat").ID)
-	assert.Equal(t, "all", s.FindEntryOverride("openai", "m", "").ID)
+	require.NotNil(t, s.findEntryOverride("openai", "m", "chat"))
+	assert.Equal(t, "chat", s.findEntryOverride("openai", "m", "chat").ID)
+	assert.Equal(t, "all", s.findEntryOverride("openai", "m", "").ID)
 	s.DeleteEntryOverride(context.Background(), "chat")
-	assert.Nil(t, s.FindEntryOverride("openai", "m", "chat"))
-	require.NotNil(t, s.FindEntryOverride("openai", "m", ""))
-	assert.Equal(t, "all", s.FindEntryOverride("openai", "m", "").ID)
+	assert.Nil(t, s.findEntryOverride("openai", "m", "chat"))
+	require.NotNil(t, s.findEntryOverride("openai", "m", ""))
+	assert.Equal(t, "all", s.findEntryOverride("openai", "m", "").ID)
 }
 
 // Concurrent saves for different targets all stay applied in memory.
@@ -560,7 +560,7 @@ func TestEntryOverride_ConcurrentUpsertsKeepEveryOverride(t *testing.T) {
 		}
 		wg.Wait()
 		for i := 0; i < n; i++ {
-			require.NotNil(t, s.FindEntryOverride("openai", fmt.Sprintf("m%d", i), "chat"), "round %d lost override o%d", round, i)
+			require.NotNil(t, s.findEntryOverride("openai", fmt.Sprintf("m%d", i), "chat"), "round %d lost override o%d", round, i)
 		}
 	}
 }
@@ -1121,4 +1121,18 @@ func BenchmarkApplyPricingEntryOverrides(b *testing.B) {
 		s.applyPricingEntryOverridesUnsafe()
 		s.mu.Unlock()
 	}
+}
+
+// findEntryOverride returns the override memory holds for a target, matched ignoring case.
+func (s *Store) findEntryOverride(provider, model, mode string) *configstoreTables.TableDatasheetOverride {
+	s.entryOverridesMu.RLock()
+	defer s.entryOverridesMu.RUnlock()
+	target := entryOverrideTarget(provider, model, mode)
+	for _, o := range s.entryOverrides.load() {
+		if entryOverrideTarget(o.Provider, o.Model, o.Mode) == target {
+			row := o.Row
+			return &row
+		}
+	}
+	return nil
 }

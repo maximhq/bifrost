@@ -852,20 +852,6 @@ func (s *Store) patchedCapabilities(raw []byte, provider string, names ...string
 	return &caps, true
 }
 
-// FindEntryOverride returns the persisted override for an exact target.
-func (s *Store) FindEntryOverride(provider, model, mode string) *configstoreTables.TableDatasheetOverride {
-	s.entryOverridesMu.RLock()
-	defer s.entryOverridesMu.RUnlock()
-	target := entryOverrideTarget(provider, model, mode)
-	for _, o := range s.entryOverrides.load() {
-		if entryOverrideTarget(o.Provider, o.Model, o.Mode) == target {
-			row := o.Row
-			return &row
-		}
-	}
-	return nil
-}
-
 // --- Management API views ---
 
 // DatasheetEntryQuery filters ListDatasheetEntries.

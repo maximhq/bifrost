@@ -1161,7 +1161,7 @@ func TestUpdateMCPClient_MaxProtocolVersion(t *testing.T) {
 			}
 			cfg := &lib.Config{MCPConfig: &schemas.MCPConfig{}, ClientConfig: &configstore.ClientConfig{}}
 			libtest.MCPClients(t, cfg, existing)
-			store := &capturingUpdateConfigStore{}
+			store := &capturingUpdateConfigStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}}
 			cfg.ConfigStore = store
 			manager := &capturingUpdateMCPManager{}
 			h := &MCPHandler{store: cfg, manager: manager, governanceManager: pricingOverrideTestGovernanceManager{}}
@@ -1279,7 +1279,7 @@ func TestUpdateMCPClient_ExposeLists(t *testing.T) {
 			}
 			cfg := &lib.Config{MCPConfig: &schemas.MCPConfig{}, ClientConfig: &configstore.ClientConfig{}}
 			libtest.MCPClients(t, cfg, existing)
-			store := &capturingUpdateConfigStore{}
+			store := &capturingUpdateConfigStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}}
 			cfg.ConfigStore = store
 			manager := &capturingUpdateMCPManager{}
 			h := &MCPHandler{store: cfg, manager: manager, governanceManager: pricingOverrideTestGovernanceManager{}}
@@ -2664,13 +2664,90 @@ func TestUpdateMCPClient_FailedTLSApplyIsStoredAsPartialSuccess(t *testing.T) {
 
 // TestUpdateMCPClient_UnchangedTLSIsNotReapplied: sending TLS settings that dial
 // the same way, as an editor saving an untouched form does, neither tries nor
-// redials anything.
+// redials anything. Neither does an edit that leaves the connection settings out.
 func TestUpdateMCPClient_UnchangedTLSIsNotReapplied(t *testing.T) {
-	h, rec, id := newConnectionEditHandler(t, "http", nil)
-	status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"tls_config":{"insecure_skip_verify":false}}`, id, false)
-	require.Equal(t, fasthttp.StatusOK, status, respBody)
-	assert.Empty(t, rec.verified)
-	assert.Empty(t, rec.applied)
+	for _, body := range []string{`{"tls_config":{"insecure_skip_verify":false}}`, `{"allowed_extra_headers":["x-tenant"]}`} {
+		h, rec, id := newConnectionEditHandler(t, "http", nil)
+		status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, body, id, false)
+		require.Equal(t, fasthttp.StatusOK, status, respBody)
+		assert.Empty(t, rec.verified, body)
+		assert.Empty(t, rec.applied, body)
+	}
+}
+
+// TestUpdateMCPClient_ConnectionEditIsAppliedWhenTheRunningClientDiffers: an edit
+// whose headers or TLS settings the stored row already holds, while the running
+// client still dials with the earlier ones, is tried and applied to the live
+// client: the redial compares with the running client, not the row.
+func TestUpdateMCPClient_ConnectionEditIsAppliedWhenTheRunningClientDiffers(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		store func(row *configtables.TableMCPClient)
+		body  string
+	}{
+		{"headers", func(row *configtables.TableMCPClient) {
+			row.Headers = map[string]schemas.SecretVar{"X-Key": *schemas.NewSecretVar("v2")}
+		}, `{"headers":{"X-Key":"v2"}}`},
+		{"tls", func(row *configtables.TableMCPClient) {
+			row.TLSConfig = &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar("PEM-B")}
+		}, `{"tls_config":{"ca_cert_pem":"PEM-B"}}`},
+		{"headers the edit leaves out", func(row *configtables.TableMCPClient) {
+			row.Headers = map[string]schemas.SecretVar{"X-Key": *schemas.NewSecretVar("v2")}
+		}, `{"allowed_extra_headers":["x-tenant"]}`},
+		{"tls the edit leaves out", func(row *configtables.TableMCPClient) {
+			row.TLSConfig = &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar("PEM-B")}
+		}, `{"allowed_extra_headers":["x-tenant"]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, rec, id := newConnectionEditHandler(t, "http", nil)
+			ctx := context.Background()
+			row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
+			require.NoError(t, err)
+			tc.store(row)
+			require.NoError(t, h.store.ConfigStore.UpdateMCPClientConfig(ctx, id, row))
+
+			status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, tc.body, id, false)
+			require.Equal(t, fasthttp.StatusOK, status, respBody)
+			assert.Len(t, rec.verified, 1, "the edit is tried first")
+			assert.Len(t, rec.applied, 1, "then applied to the live client")
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		client schemas.MCPClientConfig
+		store  func(row *configtables.TableMCPClient)
+	}{
+		{"client_credentials the edit leaves out", schemas.MCPClientConfig{AuthType: schemas.MCPAuthTypeClientCredentials, ClientCredentials: &schemas.MCPClientCredentialsConfig{
+			TokenURL: "https://idp.example/token", ClientID: schemas.NewSecretVar("bifrost"), ClientSecret: schemas.NewSecretVar("v1"),
+		}}, func(row *configtables.TableMCPClient) {
+			row.ClientCredentials.ClientSecret = schemas.NewSecretVar("v2")
+		}},
+		{"aws_sigv4 the edit leaves out", schemas.MCPClientConfig{AuthType: schemas.MCPAuthTypeAWSSigV4, AWSSigV4: &schemas.MCPAWSSigV4Config{
+			Region: schemas.NewSecretVar("us-east-1"),
+		}}, func(row *configtables.TableMCPClient) { row.AWSSigV4.Region = schemas.NewSecretVar("us-west-2") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, mgr := newOpenAPITestHandler(t)
+			ctx := context.Background()
+			client := tc.client
+			client.ID, client.Name = "behind", "behind"
+			client.ConnectionType, client.ConnectionString = schemas.MCPConnectionTypeHTTP, schemas.NewSecretVar("https://upstream.example/mcp")
+			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, &client))
+			loadMCPClient(t, h, client.ID)
+			status, respBody := doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"allowed_extra_headers":["x-team"]}`, client.ID, false)
+			require.Equal(t, fasthttp.StatusOK, status, respBody)
+			require.Empty(t, mgr.reconnected, "a client that runs the stored credentials is left connected")
+			row, err := h.store.ConfigStore.GetMCPClientByID(ctx, client.ID)
+			require.NoError(t, err)
+			tc.store(row)
+			require.NoError(t, h.store.ConfigStore.UpdateMCPClientConfig(ctx, client.ID, row))
+
+			status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"allowed_extra_headers":["x-tenant"]}`, client.ID, false)
+			require.Equal(t, fasthttp.StatusOK, status, respBody)
+			assert.Len(t, mgr.reconnected, 1, "the live client is redialed with the stored credentials")
+		})
+	}
 }
 
 // TestUpdateMCPClient_SSEHeaderEditIsTriedThenApplied: a header edit on an SSE

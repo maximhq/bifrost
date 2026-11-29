@@ -2152,7 +2152,13 @@ func (h *ProviderHandler) saveDatasheetOverride(ctx *fasthttp.RequestCtx) {
 		PricingPatch: req.PricingPatch,
 		ParamsPatch:  req.ParamsPatch,
 	}
-	existing := catalog.FindDatasheetOverride(row.Provider, row.Model, row.Mode)
+	// The stored override for the target, not memory's, decides a reset and gives the audit's
+	// before; the save takes its spelling and config hash from the store in its own transaction.
+	existing, err := h.configStore.GetDatasheetOverrideByTarget(ctx, row.Provider, row.Model, row.Mode)
+	if err != nil && !errors.Is(err, configstore.ErrNotFound) {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to read datasheet override: %v", err))
+		return
+	}
 	if !row.IsCustom && isEmptyJSONPatch(row.PricingPatch) && isEmptyJSONPatch(row.ParamsPatch) && existing != nil {
 		if err := catalog.DeleteDatasheetOverride(ctx, existing.ID); err != nil && !errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to remove datasheet override: %v", err))
@@ -2161,10 +2167,6 @@ func (h *ProviderHandler) saveDatasheetOverride(ctx *fasthttp.RequestCtx) {
 		lib.RecordAuditChange(ctx, "datasheet_override.deleted", "datasheet_override", existing.ID, existing.Provider+"/"+existing.Model, existing, nil)
 		SendJSON(ctx, map[string]any{"message": "Datasheet override removed", "override": nil})
 		return
-	}
-	if existing != nil {
-		// A UI edit of a config.json-managed entry stands until the file entry changes.
-		row.ConfigHash = existing.ConfigHash
 	}
 	if err := modelcatalog.ValidateDatasheetOverride(row); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())

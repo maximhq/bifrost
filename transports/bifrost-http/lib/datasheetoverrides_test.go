@@ -10,6 +10,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/stretchr/testify/assert"
@@ -89,11 +90,8 @@ func TestLoadDatasheetOverridesFromFile_HashGatedWithStore(t *testing.T) {
 	loadDatasheetOverridesFromFile(ctx, config, file)
 	assert.Equal(t, 64000, gpt4oContextLength(config))
 
-	// A UI edit keeps the stored config hash (the handler carries it over).
-	stored := config.ModelCatalog.FindDatasheetOverride("openai", "gpt-4o", "chat")
-	require.NotNil(t, stored)
-	uiEdit := *stored
-	uiEdit.PricingPatch = json.RawMessage(`{"context_length":32000}`)
+	// A UI edit carries no config hash, so the save keeps the stored one.
+	uiEdit := tables.TableDatasheetOverride{Provider: "openai", Model: "gpt-4o", Mode: "chat", PricingPatch: json.RawMessage(`{"context_length":32000}`)}
 	require.NoError(t, config.ModelCatalog.SaveDatasheetOverride(ctx, &uiEdit))
 
 	loadDatasheetOverridesFromFile(ctx, config, file)
@@ -184,7 +182,8 @@ func TestLoadDatasheetOverridesFromFile_NoStore(t *testing.T) {
 		{"provider":"openai","model":"bad","pricing_patch":{"not_a_field":1}}
 	]}`))
 	assert.Equal(t, 64000, gpt4oContextLength(config))
-	assert.Nil(t, config.ModelCatalog.FindDatasheetOverride("openai", "bad", ""), "the invalid entry is not installed")
+	_, installed := config.ModelCatalog.ListDatasheetEntries(modelcatalog.DatasheetEntryQuery{Search: "bad", OverriddenOnly: true})
+	assert.Zero(t, installed, "the invalid entry is not installed")
 
 	loadDatasheetOverridesFromFile(ctx, config, parseDatasheetConfig(t, `{"source_of_truth":"config.json","datasheet_overrides":[]}`))
 	assert.Equal(t, 128000, gpt4oContextLength(config), "an explicit empty list clears the in-memory set")
