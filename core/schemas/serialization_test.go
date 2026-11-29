@@ -866,8 +866,7 @@ func TestChatTool_MarshalJSON_EnforcesUnion(t *testing.T) {
 	t.Run("custom_type_clears_function_and_server_tool_fields", func(t *testing.T) {
 		tool := ChatTool{
 			Type:   ChatToolTypeCustom,
-			Custom: &ChatToolCustom{Format: &ChatToolCustomFormat{Type: "text"}},
-			Name:   "my_custom",
+			Custom: &ChatToolCustom{Name: "my_custom", Format: &ChatToolCustomFormat{Type: "text"}},
 			// Leaks
 			Function: &ChatToolFunction{Name: "should_be_stripped"},
 			MaxUses:  Ptr(5),
@@ -877,7 +876,7 @@ func TestChatTool_MarshalJSON_EnforcesUnion(t *testing.T) {
 		raw := string(data)
 
 		assert.Contains(t, raw, `"type":"custom"`)
-		assert.Contains(t, raw, `"my_custom"`) // custom tool retains top-level Name
+		assert.Contains(t, raw, `"my_custom"`) // custom tool keeps custom.name
 		assert.Contains(t, raw, `"format"`)    // custom's format field
 		assert.NotContains(t, raw, `"function"`)
 		assert.NotContains(t, raw, `"should_be_stripped"`)
@@ -2261,5 +2260,23 @@ func TestDeepCopyChatMessageHandlesNilAndEmptyCacheFields(t *testing.T) {
 			}
 			tc.validate(t, tc.input, copied.Content.ContentBlocks[0])
 		})
+	}
+}
+
+// TestDeepCopyChatMessagePreservesAzureContext pins that a deep-copied assistant message keeps
+// Azure On Your Data's citation context, and that the copy does not share the original's bytes.
+func TestDeepCopyChatMessagePreservesAzureContext(t *testing.T) {
+	original := ChatMessage{
+		Role:                 ChatMessageRoleAssistant,
+		Content:              &ChatMessageContent{ContentStr: Ptr("Bifrost routes requests [doc1].")},
+		ChatAssistantMessage: &ChatAssistantMessage{Context: json.RawMessage(`{"citations":[{"title":"overview.md"}]}`)},
+	}
+	copied := DeepCopyChatMessage(original)
+	if copied.ChatAssistantMessage == nil || string(copied.ChatAssistantMessage.Context) != string(original.ChatAssistantMessage.Context) {
+		t.Fatalf("context = %v, want %s", copied.ChatAssistantMessage, original.ChatAssistantMessage.Context)
+	}
+	copied.ChatAssistantMessage.Context[0] = '['
+	if original.ChatAssistantMessage.Context[0] != '{' {
+		t.Errorf("the copy shares the original's context bytes")
 	}
 }
