@@ -430,6 +430,43 @@ func TestDagonCountTokensHonoursBetaHeaderOverrides(t *testing.T) {
 	}
 }
 
+// TestDagonCountTokensDropsServerTools checks that CountTokens filters tools like the
+// generation call does: a built-in web_search tool is dropped before Dagon's
+// /v1/messages/count_tokens, so the count covers the request Dagon would actually run,
+// while the caller's function tool is kept.
+func TestDagonCountTokensDropsServerTools(t *testing.T) {
+	provider, captured := newMockDagon(t, map[string]http.HandlerFunc{"POST /v1/messages/count_tokens": jsonResponse(`{"input_tokens":7}`)})
+
+	request := responsesRequest()
+	request.Params = &schemas.ResponsesParameters{
+		Tools: []schemas.ResponsesTool{
+			{Type: schemas.ResponsesToolTypeWebSearch},
+			{
+				Type:                  schemas.ResponsesToolTypeFunction,
+				Name:                  schemas.Ptr("lookup"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+			},
+		},
+	}
+	if _, err := provider.CountTokens(testContext(t), testKey(), request); err != nil {
+		t.Fatalf("CountTokens: %v", llmtests.GetErrorMessage(err))
+	}
+
+	reqs := captured()
+	if len(reqs) != 1 {
+		t.Fatalf("expected 1 upstream request, got %d", len(reqs))
+	}
+	var body struct {
+		Tools []map[string]any `json:"tools"`
+	}
+	if err := json.Unmarshal(reqs[0].body, &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if len(body.Tools) != 1 || body.Tools[0]["name"] != "lookup" {
+		t.Fatalf("outbound tools = %v, want only the lookup function tool", body.Tools)
+	}
+}
+
 // TestDagonUnsupportedOperations checks that operations Dagon does not serve return
 // unsupported_operation without calling the upstream API.
 func TestDagonUnsupportedOperations(t *testing.T) {

@@ -459,6 +459,7 @@ func (provider *DagonProvider) CountTokens(ctx *schemas.BifrostContext, key sche
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
 			ShouldSendBackRawResponse: provider.sendBackRawResponse,
 			BetaHeaderOverrides:       provider.networkConfig.BetaHeaderOverrides,
+			ValidateTools:             true,
 		},
 		openai.BearerAuthHeader(key),
 		provider.networkConfig.ExtraHeaders,
