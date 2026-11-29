@@ -761,3 +761,75 @@ func TestR2StorageContract(t *testing.T) {
 		})
 	}
 }
+
+// TestR2GetReadLimits ensures Get bounds the stored body and the decompressed
+// payload separately, so a small gzip body cannot expand without limit.
+func TestR2GetReadLimits(t *testing.T) {
+	const limit = 64
+	small := []byte(`{"message":"hello"}`)
+	large := bytes.Repeat([]byte("a"), limit+1)
+	gzipSmall, err := gzipCompress(small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gzipLarge, err := gzipCompress(bytes.Repeat([]byte("a"), 100*limit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gzipLarge) > limit {
+		t.Fatalf("compressed fixture is %d bytes, want at most %d", len(gzipLarge), limit)
+	}
+	for _, tc := range []struct {
+		name     string
+		body     []byte
+		gzip     bool
+		chunked  bool
+		want     []byte
+		tooLarge bool
+	}{
+		{name: "body at limit", body: large[:limit], want: large[:limit]},
+		{name: "body over limit", body: large, tooLarge: true},
+		{name: "body over limit without content length", body: large, chunked: true, tooLarge: true},
+		{name: "gzip within limit", body: gzipSmall, gzip: true, want: small},
+		{name: "gzip expands over limit", body: gzipLarge, gzip: true, tooLarge: true},
+		{name: "invalid gzip returns raw bytes", body: small, gzip: true, want: small},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if tc.gzip {
+					w.Header().Set("Content-Encoding", "gzip")
+				}
+				if tc.chunked {
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+				}
+				_, _ = w.Write(tc.body)
+			}))
+			defer server.Close()
+			store := &R2ObjectStore{
+				client: s3.New(s3.Options{
+					Region:                     "auto",
+					BaseEndpoint:               aws.String(server.URL),
+					Credentials:                aws.AnonymousCredentials{},
+					UsePathStyle:               true,
+					RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+				}),
+				bucket:         "test-bucket",
+				maxObjectBytes: limit,
+			}
+			got, err := store.Get(context.Background(), "object")
+			if tc.tooLarge {
+				if !errors.Is(err, errR2ObjectTooLarge) {
+					t.Fatalf("Get error: got %v, want %v", err, errR2ObjectTooLarge)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, tc.want) {
+				t.Fatalf("Get returned %d bytes, want %d", len(got), len(tc.want))
+			}
+		})
+	}
+}

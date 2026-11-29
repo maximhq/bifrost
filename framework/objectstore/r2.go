@@ -2,6 +2,7 @@ package objectstore
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,16 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
+// r2MaxObjectBytes limits how many bytes Get reads for one object, applied
+// separately to the stored body and to the decompressed payload. It equals the
+// hybrid log store's upload queue budget (defaultMaxUploadQueueBytes in
+// framework/logstore), which is the largest payload that path can store, so
+// objects written by Bifrost stay readable.
+const r2MaxObjectBytes int64 = 1 << 30 // 1 GiB
+
+// errR2ObjectTooLarge reports an object that exceeds the Get read limit.
+var errR2ObjectTooLarge = errors.New("object exceeds the r2 read limit")
+
 // R2ObjectStore implements ObjectStore using Cloudflare R2's S3-compatible API.
 // It owns its client and operations independently of the S3 backend.
 type R2ObjectStore struct {
@@ -22,6 +33,8 @@ type R2ObjectStore struct {
 	bucket   string
 	compress bool
 	logger   schemas.Logger
+	// maxObjectBytes overrides r2MaxObjectBytes when positive.
+	maxObjectBytes int64
 }
 
 // NewR2ObjectStore creates an R2 object store with R2-compatible request settings.
@@ -106,7 +119,39 @@ func (r *R2ObjectStore) PutWithOptions(ctx context.Context, key string, data []b
 	return nil
 }
 
-// Get retrieves and decompresses an object by key.
+// r2ReadAllLimited reads r fully and fails once it yields more than limit bytes.
+func r2ReadAllLimited(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errR2ObjectTooLarge
+	}
+	return data, nil
+}
+
+// r2GzipDecompress decompresses gzip data, failing with errR2ObjectTooLarge
+// once the output exceeds limit so a small body cannot expand without bound.
+func r2GzipDecompress(data []byte, limit int64) ([]byte, error) {
+	reader, _ := gzipReaderPool.Get().(*gzip.Reader)
+	if reader == nil {
+		reader = new(gzip.Reader)
+	}
+	if err := reader.Reset(bytes.NewReader(data)); err != nil {
+		return nil, err
+	}
+	result, err := r2ReadAllLimited(reader, limit)
+	_ = reader.Close()
+	if err != nil {
+		return nil, err
+	}
+	gzipReaderPool.Put(reader)
+	return result, nil
+}
+
+// Get retrieves and decompresses an object by key. The stored body and the
+// decompressed payload are each limited to r2MaxObjectBytes.
 func (r *R2ObjectStore) Get(ctx context.Context, key string) ([]byte, error) {
 	output, err := r.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(r.bucket),
@@ -121,14 +166,24 @@ func (r *R2ObjectStore) Get(ctx context.Context, key string) ([]byte, error) {
 	}
 	defer output.Body.Close()
 
-	body, err := io.ReadAll(output.Body)
+	limit := r.maxObjectBytes
+	if limit <= 0 {
+		limit = r2MaxObjectBytes
+	}
+	if size := aws.ToInt64(output.ContentLength); size > limit {
+		return nil, fmt.Errorf("objectstore: r2 get object %s: stored size %d bytes: %w", key, size, errR2ObjectTooLarge)
+	}
+	body, err := r2ReadAllLimited(output.Body, limit)
 	if err != nil {
 		return nil, fmt.Errorf("objectstore: r2 read body %s: %w", key, err)
 	}
 
 	// Only attempt decompression when the object was stored with gzip encoding.
 	if aws.ToString(output.ContentEncoding) == "gzip" {
-		decompressed, err := gzipDecompress(body)
+		decompressed, err := r2GzipDecompress(body, limit)
+		if errors.Is(err, errR2ObjectTooLarge) {
+			return nil, fmt.Errorf("objectstore: r2 decompress object %s: %w", key, err)
+		}
 		if err != nil {
 			if r.logger != nil {
 				r.logger.Warn("objectstore: r2 gzip decompress failed for %s: %v, returning raw bytes", key, err)
