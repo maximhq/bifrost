@@ -84,7 +84,8 @@ func RunStdioBridge(ctx context.Context, cfg StdioBridgeConfig) error {
 	// injectable. A failure to register is not fatal: the bridge is still
 	// useful, only that one fault becomes unavailable, and saying so on stderr
 	// is better than refusing to start.
-	if err := registerStdio(client, cfg.FleetURL, cfg.ServerName, os.Getpid(), bridgeEnv()); err != nil {
+	env := bridgeEnv()
+	if err := registerStdio(client, cfg.FleetURL, cfg.ServerName, os.Getpid(), env); err != nil {
 		fmt.Fprintf(os.Stderr, "chaosmock: could not register pid: %v\n", err)
 	}
 
@@ -133,7 +134,18 @@ func RunStdioBridge(ctx context.Context, cfg StdioBridgeConfig) error {
 			return fmt.Errorf("stdio bridge could not write: %w", err)
 		}
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	// Lifecycle fixtures can opt in to an observable, non-instant EOF drain.
+	// Report only after EOF, not after relay failure or context cancellation.
+	if env["CHAOS_STDIO_DRAIN"] == "armed" && ctx.Err() == nil {
+		time.Sleep(400 * time.Millisecond)
+		env["CHAOS_STDIO_DRAIN"] = "complete"
+		control := &http.Client{Timeout: time.Second}
+		return registerStdio(control, cfg.FleetURL, cfg.ServerName, os.Getpid(), env)
+	}
+	return nil
 }
 
 // lineWriter writes whole newline-terminated lines, one at a time.
