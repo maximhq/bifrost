@@ -410,6 +410,137 @@ func TestToBedrockInvokeAnthropicResponse_IncludesCacheFields(t *testing.T) {
 	assert.Equal(t, 0, result.Usage.CacheReadInputTokens)
 }
 
+// Regression for #9198: Invoke egress must preserve the cache-write TTL breakdown.
+func TestInvokeCacheCreationTTLUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		details *schemas.ChatCachedWriteTokenDetails
+	}{
+		{"five minute", &schemas.ChatCachedWriteTokenDetails{CachedWriteTokens5m: 6016}},
+		{"one hour", &schemas.ChatCachedWriteTokenDetails{CachedWriteTokens1h: 6016}},
+		{"mixed", &schemas.ChatCachedWriteTokenDetails{CachedWriteTokens5m: 2048, CachedWriteTokens1h: 3968}},
+		{"explicit zero", &schemas.ChatCachedWriteTokenDetails{}},
+		{"flat counts only", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writes := 6016
+			if tc.details != nil {
+				writes = tc.details.CachedWriteTokens5m + tc.details.CachedWriteTokens1h
+			}
+			resp := &schemas.BifrostResponsesResponse{
+				Model: "us.anthropic.claude-opus-5-5",
+				Usage: &schemas.ResponsesResponseUsage{
+					InputTokens: writes + 111, OutputTokens: 6,
+					InputTokensDetails: &schemas.ResponsesResponseInputTokens{
+						CachedReadTokens: 100, CachedWriteTokens: writes, CachedWriteTokenDetails: tc.details,
+					},
+				},
+			}
+			checkUsage := func(t *testing.T, data []byte, path string) {
+				t.Helper()
+				usage := gjson.GetBytes(data, path)
+				assert.EqualValues(t, 11, usage.Get("input_tokens").Int())
+				assert.EqualValues(t, 6, usage.Get("output_tokens").Int())
+				assert.EqualValues(t, 100, usage.Get("cache_read_input_tokens").Int())
+				assert.EqualValues(t, writes, usage.Get("cache_creation_input_tokens").Int())
+				creation := usage.Get("cache_creation")
+				if tc.details == nil {
+					assert.False(t, creation.Exists(), "must not invent a TTL breakdown")
+					return
+				}
+				require.True(t, creation.IsObject(), "missing cache_creation in %s", data)
+				assert.True(t, creation.Get("ephemeral_5m_input_tokens").Exists())
+				assert.True(t, creation.Get("ephemeral_1h_input_tokens").Exists())
+				assert.EqualValues(t, tc.details.CachedWriteTokens5m, creation.Get("ephemeral_5m_input_tokens").Int())
+				assert.EqualValues(t, tc.details.CachedWriteTokens1h, creation.Get("ephemeral_1h_input_tokens").Int())
+			}
+			t.Run("invoke", func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				result, err := ToBedrockInvokeMessagesResponse(ctx, resp)
+				require.NoError(t, err)
+				data, err := sonic.Marshal(result)
+				require.NoError(t, err)
+				checkUsage(t, data, "usage")
+			})
+			for _, eventType := range []schemas.ResponsesStreamResponseType{
+				schemas.ResponsesStreamResponseTypeCreated,
+				schemas.ResponsesStreamResponseTypeCompleted,
+				schemas.ResponsesStreamResponseTypeIncomplete,
+			} {
+				t.Run(string(eventType), func(t *testing.T) {
+					ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+					_, result, err := ToBedrockInvokeMessagesStreamResponse(ctx, &schemas.BifrostResponsesStreamResponse{Type: eventType, Response: resp})
+					require.NoError(t, err)
+					event, ok := result.(*BedrockStreamEvent)
+					require.True(t, ok)
+					frames := event.ToEncodedEvents()
+					require.NotEmpty(t, frames)
+					chunk, ok := frames[0].Payload.(BedrockInvokeStreamChunkEvent)
+					require.True(t, ok)
+					path := "usage"
+					if eventType == schemas.ResponsesStreamResponseTypeCreated {
+						path = "message.usage"
+					}
+					checkUsage(t, chunk.Bytes, path)
+				})
+			}
+		})
+	}
+}
+
+func TestInvokeCacheCreationTTLUsageAbsent(t *testing.T) {
+	for _, usage := range []*schemas.ResponsesResponseUsage{nil, {InputTokens: 11, OutputTokens: 6}} {
+		resp := &schemas.BifrostResponsesResponse{Usage: usage}
+		result := toBedrockInvokeAnthropicResponse(resp, "anthropic.claude-opus-5-5")
+		data, err := sonic.Marshal(result)
+		require.NoError(t, err)
+		assert.False(t, gjson.GetBytes(data, "usage.cache_creation").Exists())
+		for _, eventType := range []schemas.ResponsesStreamResponseType{schemas.ResponsesStreamResponseTypeCreated, schemas.ResponsesStreamResponseTypeCompleted} {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			frames, err := toAnthropicInvokeStreamBytes(ctx, &schemas.BifrostResponsesStreamResponse{Type: eventType, Response: resp})
+			require.NoError(t, err)
+			require.NotEmpty(t, frames)
+			assert.False(t, gjson.GetBytes(frames[0], "message.usage.cache_creation").Exists())
+			assert.False(t, gjson.GetBytes(frames[0], "usage.cache_creation").Exists())
+		}
+	}
+}
+
+func BenchmarkInvokeCacheCreationTTLUsage(b *testing.B) {
+	for _, withDetails := range []bool{false, true} {
+		name := "without details"
+		usage := &schemas.ResponsesResponseUsage{InputTokens: 6027, OutputTokens: 6}
+		if withDetails {
+			name = "with details"
+			usage.InputTokensDetails = &schemas.ResponsesResponseInputTokens{
+				CachedWriteTokens:       6016,
+				CachedWriteTokenDetails: &schemas.ChatCachedWriteTokenDetails{CachedWriteTokens1h: 6016},
+			}
+		}
+		resp := &schemas.BifrostResponsesResponse{Model: "us.anthropic.claude-opus-5-5", Usage: usage}
+		b.Run(name+"/invoke", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := sonic.Marshal(toBedrockInvokeAnthropicResponse(resp, resp.Model)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		for _, eventType := range []schemas.ResponsesStreamResponseType{schemas.ResponsesStreamResponseTypeCreated, schemas.ResponsesStreamResponseTypeCompleted} {
+			b.Run(name+"/"+string(eventType), func(b *testing.B) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				chunk := &schemas.BifrostResponsesStreamResponse{Type: eventType, Response: resp}
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := toAnthropicInvokeStreamBytes(ctx, chunk); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
 // --- Regression tests for #5638: /invoke egress dropped the reasoning signature (and,
 // for Bedrock-originated reasoning, the thinking text itself) because neither the
 // non-streaming response builder nor the streaming signature event carried it. ---
@@ -1466,6 +1597,105 @@ func TestUsesAnthropicInvokePath_ComputerTools(t *testing.T) {
 	}
 }
 
+// Converse has no content block for tool_addition / tool_removal, so a request carrying
+// them (or a replayed compaction with tool_changes) must reach InvokeModel to keep them.
+func TestResponsesUsesAnthropicInvokePath_ToolChanges(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	model := "us.anthropic.claude-opus-5-5"
+	user := func(text string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr(text)}}
+	}
+	system := func(blocks ...schemas.ResponsesMessageContentBlock) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleSystem), Content: &schemas.ResponsesMessageContent{ContentBlocks: blocks}}
+	}
+	developer := func(blocks ...schemas.ResponsesMessageContentBlock) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleDeveloper), Content: &schemas.ResponsesMessageContent{ContentBlocks: blocks}}
+	}
+	text := schemas.ResponsesMessageContentBlock{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("reminder")}
+	removal := schemas.ResponsesMessageContentBlock{
+		Type:       schemas.ResponsesInputMessageContentBlockTypeToolRemoval,
+		ToolChange: &schemas.ResponsesToolChangeTarget{Type: schemas.ResponsesToolChangeTargetTypeToolReference, Name: schemas.Ptr("get_weather")},
+	}
+	addition := schemas.ResponsesMessageContentBlock{
+		Type:       schemas.ResponsesInputMessageContentBlockTypeToolAddition,
+		ToolChange: &schemas.ResponsesToolChangeTarget{Type: schemas.ResponsesToolChangeTargetTypeToolReference, Name: schemas.Ptr("get_weather")},
+	}
+	compaction := schemas.ResponsesMessage{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant), Content: &schemas.ResponsesMessageContent{
+		ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+			Type:                                    schemas.ResponsesOutputMessageContentTypeCompaction,
+			ResponsesOutputMessageContentCompaction: &schemas.ResponsesOutputMessageContentCompaction{Summary: "s", ToolChanges: []schemas.ResponsesMessageContentBlock{addition}},
+		}},
+	}}
+
+	for _, tc := range []struct {
+		name  string
+		model string
+		input []schemas.ResponsesMessage
+		want  bool
+	}{
+		{"tool_removal on a system message routes to invoke", model, []schemas.ResponsesMessage{user("hi"), system(text, removal)}, true},
+		{"tool_addition on a system message routes to invoke", model, []schemas.ResponsesMessage{user("hi"), system(addition)}, true},
+		{"tool_addition on a developer message routes to invoke", model, []schemas.ResponsesMessage{user("hi"), developer(addition)}, true},
+		{"compaction tool_changes route to invoke", model, []schemas.ResponsesMessage{user("hi"), compaction, user("go on")}, true},
+		{"plain system message stays on converse", model, []schemas.ResponsesMessage{user("hi"), system(text)}, false},
+		{"non-Claude model stays on converse", "amazon.nova-pro-v1:0", []schemas.ResponsesMessage{user("hi"), system(removal)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &schemas.BifrostResponsesRequest{Model: tc.model, Input: tc.input, Params: &schemas.ResponsesParameters{}}
+			require.Equal(t, tc.want, responsesUsesAnthropicInvokePath(ctx, req))
+		})
+	}
+	t.Run("nil params still routes on input", func(t *testing.T) {
+		req := &schemas.BifrostResponsesRequest{Model: model, Input: []schemas.ResponsesMessage{user("hi"), system(removal)}}
+		require.True(t, responsesUsesAnthropicInvokePath(ctx, req))
+	})
+}
+
+// BenchmarkResponsesUsesAnthropicInvokePath measures the Converse-vs-InvokeModel decision on a
+// 400-turn Claude Code input: the common case (no tool-change blocks, full walk) and one with a
+// tool_removal block near the end.
+func BenchmarkResponsesUsesAnthropicInvokePath(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	build := func(withToolChange bool) *schemas.BifrostResponsesRequest {
+		input := make([]schemas.ResponsesMessage, 0, 401)
+		for i := range 400 {
+			role := schemas.ResponsesInputMessageRoleUser
+			if i%2 == 1 {
+				role = schemas.ResponsesInputMessageRoleAssistant
+			}
+			input = append(input, schemas.ResponsesMessage{Role: schemas.Ptr(role), Content: &schemas.ResponsesMessageContent{
+				ContentBlocks: []schemas.ResponsesMessageContentBlock{{Type: schemas.ResponsesInputMessageContentBlockTypeText, Text: schemas.Ptr("x")}},
+			}})
+		}
+		if withToolChange {
+			input = append(input, schemas.ResponsesMessage{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleSystem), Content: &schemas.ResponsesMessageContent{
+				ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+					Type:       schemas.ResponsesInputMessageContentBlockTypeToolRemoval,
+					ToolChange: &schemas.ResponsesToolChangeTarget{Type: schemas.ResponsesToolChangeTargetTypeToolReference, Name: schemas.Ptr("Old")},
+				}},
+			}})
+		}
+		return &schemas.BifrostResponsesRequest{
+			Model: "us.anthropic.claude-opus-5-5", Input: input,
+			Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr("get_weather")}}},
+		}
+	}
+	for _, bc := range []struct {
+		name string
+		req  *schemas.BifrostResponsesRequest
+	}{
+		{"no tool-change blocks", build(false)},
+		{"one tool_removal block", build(true)},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = responsesUsesAnthropicInvokePath(ctx, bc.req)
+			}
+		})
+	}
+}
+
 // Bedrock rejects a toolset pair tagged on one half only. The InvokeModel body
 // must carry the toolset bare and toolset_name on both the tool_use and its tool_result.
 func TestInvokeAnthropicBody_ComputerToolsetReplayKeepsToolsetName(t *testing.T) {
@@ -1520,8 +1750,10 @@ func TestInvokeAnthropicBody_ToolSearchReplayKeepsServerBlocks(t *testing.T) {
 		Input:    input,
 		Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{
 			{Type: schemas.ResponsesToolTypeToolSearch, Name: new("tool_search_tool_bm25")},
-			{Type: schemas.ResponsesToolTypeFunction, Name: new("summarize_source_1"), DeferLoading: new(true),
-				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &schemas.ToolFunctionParameters{Type: "object"}}},
+			{
+				Type: schemas.ResponsesToolTypeFunction, Name: new("summarize_source_1"), DeferLoading: new(true),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+			},
 		}},
 	}
 	require.True(t, responsesUsesAnthropicInvokePath(ctx, req))
@@ -3022,8 +3254,10 @@ func TestInvokeChatGuardTagging_RendersMarkersAsInlineTags(t *testing.T) {
 	assert.False(t, gjson.GetBytes(body, "guardrailConfig").Exists(), "%s", body)
 	assert.Contains(t, string(body), queryOpen+"What is the capital of France?"+queryClosing)
 
-	plain := &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: "us.anthropic.claude-sonnet-4-6",
-		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hello")}}}}
+	plain := &schemas.BifrostChatRequest{
+		Provider: schemas.Bedrock, Model: "us.anthropic.claude-sonnet-4-6",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Hello")}}},
+	}
 	same, none, err := invokeChatGuardTagging(plain)
 	require.NoError(t, err)
 	assert.Same(t, plain, same)
@@ -3083,12 +3317,16 @@ func TestGuardTagSuffixValidation_InvokePath(t *testing.T) {
 	userRole := schemas.ResponsesInputMessageRoleUser
 	build := func(suffix string) (*schemas.BifrostResponsesRequest, *schemas.BifrostChatRequest) {
 		extra := map[string]any{"guardrailConfig": map[string]any{"guardrailIdentifier": "gr", "guardrailVersion": "1", "tagSuffix": suffix}}
-		responses := &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: "us.anthropic.claude-sonnet-4-6",
+		responses := &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock, Model: "us.anthropic.claude-sonnet-4-6",
 			Input:  []schemas.ResponsesMessage{{Role: &userRole, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
-			Params: &schemas.ResponsesParameters{ExtraParams: extra}}
-		chat := &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: "us.anthropic.claude-sonnet-4-6",
+			Params: &schemas.ResponsesParameters{ExtraParams: extra},
+		}
+		chat := &schemas.BifrostChatRequest{
+			Provider: schemas.Bedrock, Model: "us.anthropic.claude-sonnet-4-6",
 			Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
-			Params: &schemas.ChatParameters{ExtraParams: extra}}
+			Params: &schemas.ChatParameters{ExtraParams: extra},
+		}
 		return responses, chat
 	}
 	for _, bad := range []string{"xy>z", "with space", "toolongtoolongtoolong", "ünïcode", "a-b"} {
@@ -3491,9 +3729,11 @@ func TestToAnthropicInvokeStreamBytes_MessageDeltaStopReason(t *testing.T) {
 			events: []*BedrockStreamEvent{
 				{Role: schemas.Ptr("assistant")},
 				{ContentBlockIndex: &idx, Start: &BedrockContentBlockStart{
-					ToolUse: &BedrockToolUseStart{ToolUseID: "tooluse_1", Name: "get_weather"}}},
+					ToolUse: &BedrockToolUseStart{ToolUseID: "tooluse_1", Name: "get_weather"},
+				}},
 				{ContentBlockIndex: &idx, Delta: &BedrockContentBlockDelta{
-					ToolUse: &BedrockToolUseDelta{Input: `{"city":"Paris"}`}}},
+					ToolUse: &BedrockToolUseDelta{Input: `{"city":"Paris"}`},
+				}},
 				{ContentBlockIndex: &idx, ContentBlockStop: true},
 				{StopReason: schemas.Ptr("tool_use")},
 			},
@@ -3501,7 +3741,7 @@ func TestToAnthropicInvokeStreamBytes_MessageDeltaStopReason(t *testing.T) {
 		},
 		{name: "end_turn", events: textTurn("end_turn"), expected: "end_turn"},
 		{name: "max_tokens", events: textTurn("max_tokens"), expected: "max_tokens"},
-		{name: "guardrail_intervened", events: textTurn("guardrail_intervened"), expected: "refusal"},
+		{name: "guardrail_intervened", events: textTurn("guardrail_intervened"), expected: "end_turn"},
 		{name: "model_context_window_exceeded", events: textTurn("model_context_window_exceeded"), expected: "model_context_window_exceeded"},
 	}
 
@@ -3543,7 +3783,7 @@ func TestToAnthropicInvokeStreamBytes_StopReasonWithoutIncompleteDetails(t *test
 		{stopReason: "stop", expected: "end_turn"},
 		{stopReason: "compaction", expected: "compaction"},
 		{stopReason: "pause_turn", expected: "pause_turn"},
-		{stopReason: "guardrail_intervened", expected: "refusal"},
+		{stopReason: "guardrail_intervened", expected: "end_turn"},
 		{stopReason: "content_filter", expected: "refusal"},
 		{stopReason: "some_future_reason", expected: "end_turn"},
 	}
@@ -3612,5 +3852,185 @@ func TestInvokeIngressCarriesToolStrict(t *testing.T) {
 			assert.True(t, got.Exists(), "toolSpec.strict dropped on the Converse egress: %s", raw)
 			assert.True(t, got.Bool())
 		})
+	}
+}
+
+// The InvokeModel body must send a tail system reminder in the same form at turn N and at N+1,
+// after Claude's tool_use reply is appended behind it, with the datasheet row held false as it
+// is for released gateways. Before the placement pass, the role-less function_call item made
+// the converter inline at N+1 a reminder it sent natively at N, which broke the cached prefix
+// at that reminder on every turn (Opus 5.5 on InvokeModel, 2026-11-16).
+func TestInvokeAnthropicBody_MidConvSystemReminderStableAcrossTurns(t *testing.T) {
+	no := false
+	providerUtils.SetCapabilityResolver(func(provider schemas.ModelProvider, _ string) *schemas.ModelCapabilities {
+		if provider == schemas.Bedrock {
+			return &schemas.ModelCapabilities{SupportsMidConversationSystem: &no}
+		}
+		return nil
+	})
+	t.Cleanup(func() { providerUtils.SetCapabilityResolver(nil) })
+
+	const reminder = "R1: the date is 2026-11-18."
+	turn := func(raw string) []byte {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		var input []schemas.ResponsesMessage
+		require.NoError(t, sonic.Unmarshal([]byte(raw), &input))
+		req := &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    "us.anthropic.claude-opus-5-5",
+			Input:    input,
+			Params: &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{{
+				Type:                  schemas.ResponsesToolTypeFunction,
+				Name:                  schemas.Ptr("read"),
+				DeferLoading:          schemas.Ptr(true),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{},
+			}}},
+		}
+		require.True(t, responsesUsesAnthropicInvokePath(ctx, req), "a deferred tool must take InvokeModel")
+		body, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, req, (&BedrockProvider{}).invokeBuildConfig(req.Model, false, true, nil))
+		require.Nil(t, bifrostErr)
+		return body
+	}
+	head := `{"type":"message","role":"user","content":"q1"},
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a1"}]},
+		{"type":"message","role":"user","content":"q2"},
+		{"type":"message","role":"system","content":[{"type":"input_text","text":"` + reminder + `","cache_control":{"type":"ephemeral"}}]}`
+	reply := `,{"type":"function_call","call_id":"toolu_1","name":"read","arguments":"{}"},
+		{"type":"function_call_output","call_id":"toolu_1","output":"ok"}`
+
+	for _, body := range [][]byte{turn("[" + head + "]"), turn("[" + head + reply + "]")} {
+		msg := gjson.GetBytes(body, "messages.3")
+		assert.Equal(t, "system", msg.Get("role").String(), "messages=%s", gjson.GetBytes(body, "messages").Raw)
+		assert.Equal(t, reminder, msg.Get("content.0.text").String(), "messages=%s", gjson.GetBytes(body, "messages").Raw)
+		assert.Equal(t, "ephemeral", msg.Get("content.0.cache_control.type").String())
+	}
+}
+
+// InvokeModel non-streaming stop_reason follows the Anthropic enum and matches the streaming
+// route: StopReason wins over IncompleteDetails, so a guardrail block (end_turn) is not
+// reported as a model content filter (refusal). Issues #9379, #9495, #9497.
+func TestToBedrockInvokeAnthropicResponse_StopReason(t *testing.T) {
+	tests := []struct {
+		name       string
+		stopReason *string
+		incomplete *schemas.ResponsesResponseIncompleteDetails
+		expected   string
+	}{
+		{"max_tokens from length", schemas.Ptr("length"), nil, "max_tokens"},
+		{"max_tokens from incomplete max_output_tokens", nil, &schemas.ResponsesResponseIncompleteDetails{Reason: schemas.ResponsesResponseIncompleteReasonMaxOutputTokens}, "max_tokens"},
+		{"refusal from content_filter", schemas.Ptr("content_filter"), nil, "refusal"},
+		{"refusal from incomplete content_filter", nil, &schemas.ResponsesResponseIncompleteDetails{Reason: schemas.ResponsesResponseIncompleteReasonContentFilter}, "refusal"},
+		{"guardrail_intervened becomes end_turn", schemas.Ptr("guardrail_intervened"), &schemas.ResponsesResponseIncompleteDetails{Reason: schemas.ResponsesResponseIncompleteReasonContentFilter}, "end_turn"},
+		{"model_context_window_exceeded is kept", schemas.Ptr("model_context_window_exceeded"), nil, "model_context_window_exceeded"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := &schemas.BifrostResponsesResponse{StopReason: tt.stopReason, IncompleteDetails: tt.incomplete}
+			result := toBedrockInvokeAnthropicResponse(resp, "claude-sonnet-4-6")
+			assert.Equal(t, tt.expected, result.StopReason)
+		})
+	}
+}
+
+// A function_call output item upgrades end_turn to tool_use (Gemini reports a plain stop on
+// a tool turn), but never overrides a truncation, a refusal or a guardrail block.
+func TestToBedrockInvokeAnthropicResponse_StopReasonWithToolCall(t *testing.T) {
+	tests := []struct {
+		name       string
+		stopReason *string
+		expected   string
+	}{
+		{"stop with tool call is tool_use", schemas.Ptr("stop"), "tool_use"},
+		{"no stop reason with tool call is tool_use", nil, "tool_use"},
+		{"tool_calls is tool_use", schemas.Ptr("tool_calls"), "tool_use"},
+		{"length with tool call stays max_tokens", schemas.Ptr("length"), "max_tokens"},
+		{"content_filter with tool call stays refusal", schemas.Ptr("content_filter"), "refusal"},
+		{"guardrail_intervened with tool call stays end_turn", schemas.Ptr("guardrail_intervened"), "end_turn"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := &schemas.BifrostResponsesResponse{
+				StopReason: tt.stopReason,
+				Output:     []schemas.ResponsesMessage{invokeStopReasonToolCallItem()},
+			}
+			result := toBedrockInvokeAnthropicResponse(resp, "claude-sonnet-4-6")
+			assert.Equal(t, tt.expected, result.StopReason)
+		})
+	}
+}
+
+// The streaming route applies the same tool_use upgrade as the non-streaming one: a
+// provider that reports a plain stop on a function-call turn (Gemini) still ends the
+// stream with tool_use once a tool_use block was streamed. A server-side tool search is
+// not a client tool call and does not upgrade.
+func TestToAnthropicInvokeStreamBytes_StopReasonWithToolCall(t *testing.T) {
+	toolItem := invokeStopReasonToolCallItem()
+	searchItem := schemas.ResponsesMessage{
+		Type:                 schemas.Ptr(schemas.ResponsesMessageTypeToolSearchCall),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("srvtoolu_1"), Name: schemas.Ptr("tool_search")},
+	}
+	tests := []struct {
+		name       string
+		item       *schemas.ResponsesMessage
+		stopReason *string
+		expected   string
+	}{
+		{"stop with streamed tool call is tool_use", &toolItem, schemas.Ptr("stop"), "tool_use"},
+		{"no stop reason with streamed tool call is tool_use", &toolItem, nil, "tool_use"},
+		{"tool_calls is tool_use", &toolItem, schemas.Ptr("tool_calls"), "tool_use"},
+		{"length with streamed tool call stays max_tokens", &toolItem, schemas.Ptr("length"), "max_tokens"},
+		{"content_filter with streamed tool call stays refusal", &toolItem, schemas.Ptr("content_filter"), "refusal"},
+		{"guardrail_intervened with streamed tool call stays end_turn", &toolItem, schemas.Ptr("guardrail_intervened"), "end_turn"},
+		{"stop with only a server tool search stays end_turn", &searchItem, schemas.Ptr("stop"), "end_turn"},
+		{"stop without a tool call stays end_turn", nil, schemas.Ptr("stop"), "end_turn"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			if tt.item != nil {
+				_, err := toAnthropicInvokeStreamBytes(ctx, &schemas.BifrostResponsesStreamResponse{
+					Type:         schemas.ResponsesStreamResponseTypeOutputItemAdded,
+					OutputIndex:  schemas.Ptr(0),
+					ContentIndex: schemas.Ptr(0),
+					Item:         tt.item,
+				})
+				require.NoError(t, err)
+			}
+			frames, err := toAnthropicInvokeStreamBytes(ctx, &schemas.BifrostResponsesStreamResponse{
+				Type:     schemas.ResponsesStreamResponseTypeCompleted,
+				Response: &schemas.BifrostResponsesResponse{StopReason: tt.stopReason},
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, frames)
+			assert.Equal(t, tt.expected, gjson.GetBytes(frames[0], "delta.stop_reason").String())
+		})
+	}
+}
+
+func invokeStopReasonToolCallItem() schemas.ResponsesMessage {
+	return schemas.ResponsesMessage{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID:    schemas.Ptr("toolu_1"),
+			Name:      schemas.Ptr("get_weather"),
+			Arguments: schemas.Ptr(`{"city":"Paris"}`),
+		},
+	}
+}
+
+func BenchmarkToBedrockInvokeAnthropicResponse_StopReason(b *testing.B) {
+	resp := &schemas.BifrostResponsesResponse{
+		ID:                schemas.Ptr("msg_1"),
+		StopReason:        schemas.Ptr("length"),
+		IncompleteDetails: &schemas.ResponsesResponseIncompleteDetails{Reason: schemas.ResponsesResponseIncompleteReasonMaxOutputTokens},
+		Output: []schemas.ResponsesMessage{{
+			Type:    schemas.Ptr(schemas.ResponsesMessageTypeMessage),
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = toBedrockInvokeAnthropicResponse(resp, "claude-sonnet-4-6")
 	}
 }

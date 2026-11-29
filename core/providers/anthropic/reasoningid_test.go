@@ -714,7 +714,7 @@ func TestToBifrostResponsesResponseThinkingOrderByModelID(t *testing.T) {
 // message containing that tool call (a limit of the Chat shape, out of scope here).
 func TestInterleavedThinkingOutputToChatMessagesAttachesRunsToFlushingMessage(t *testing.T) {
 	resp := &AnthropicMessageResponse{ID: "msg_1", Type: "message", Role: "assistant", Model: "claude-opus-5-5", Content: interleavedThinkingTurn()}
-	chat := schemas.ToChatMessages(resp.ToBifrostResponsesResponse(&schemas.BifrostContext{}).Output)
+	chat := schemas.ToChatMessages(resp.ToBifrostResponsesResponse(&schemas.BifrostContext{}).Output, nil)
 
 	var sigs [][]string
 	for _, m := range chat {
@@ -743,7 +743,7 @@ func TestInterleavedThinkingOutputToChatMessagesKeepsClosingRun(t *testing.T) {
 		{Type: AnthropicContentBlockTypeText, Text: str("x0")},
 		{Type: AnthropicContentBlockTypeThinking, Thinking: str("closing"), Signature: str("sig-last")},
 	}}
-	chat := schemas.ToChatMessages(resp.ToBifrostResponsesResponse(&schemas.BifrostContext{}).Output)
+	chat := schemas.ToChatMessages(resp.ToBifrostResponsesResponse(&schemas.BifrostContext{}).Output, nil)
 
 	if len(chat) == 0 || chat[len(chat)-1].ChatAssistantMessage == nil {
 		t.Fatalf("expected a trailing assistant message, got %+v", chat)
