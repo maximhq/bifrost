@@ -4688,6 +4688,76 @@ func TestToOpenAIResponsesRequest_StripsWebSearchSourceProviderFields(t *testing
 		"the caller's input must not be mutated")
 }
 
+// TestToOpenAIResponsesRequest_KeepsIDLessWebSearchCallStatus: status is a required field of
+// OpenAI's web_search_call input item, and strict Responses backends (the Codex backend)
+// reject a replayed search without it: "Missing required parameter: 'input[N].status'".
+// A valid status survives conversion on a replayed web_search_call with no id.
+func TestToOpenAIResponsesRequest_KeepsIDLessWebSearchCallStatus(t *testing.T) {
+	cases := []struct {
+		name       string
+		item       string
+		wantStatus string // empty: the status must not reach the wire
+	}{
+		{
+			name:       "completed search without an id (Codex replay shape)",
+			item:       `{"type":"web_search_call","status":"completed","action":{"type":"search","query":"example.com"}}`,
+			wantStatus: "completed",
+		},
+		{
+			name:       "failed search",
+			item:       `{"type":"web_search_call","status":"failed","action":{"type":"search","query":"example.com"}}`,
+			wantStatus: "failed",
+		},
+		{
+			name:       "incomplete search",
+			item:       `{"type":"web_search_call","status":"incomplete","action":{"type":"search","query":"example.com"}}`,
+			wantStatus: "incomplete",
+		},
+		{
+			name:       "searching search",
+			item:       `{"type":"web_search_call","status":"searching","action":{"type":"search","query":"example.com"}}`,
+			wantStatus: "searching",
+		},
+		{
+			name:       "in_progress search",
+			item:       `{"type":"web_search_call","status":"in_progress","action":{"type":"search","query":"example.com"}}`,
+			wantStatus: "in_progress",
+		},
+		{
+			name: "status that web_search_call does not accept is stripped",
+			item: `{"type":"web_search_call","status":"queued","action":{"type":"search","query":"example.com"}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"model":"gpt-4o","input":[{"role":"user","content":"Reply with OK only."},` + tc.item + `]}`
+			var req schemas.BifrostResponsesRequest
+			require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+			req.Provider = schemas.OpenAI
+
+			converted := ToOpenAIResponsesRequest(nil, &req)
+			require.NotNil(t, converted)
+			wire, err := sonic.Marshal(converted)
+			require.NoError(t, err)
+
+			var payload struct {
+				Input []map[string]json.RawMessage `json:"input"`
+			}
+			require.NoError(t, sonic.Unmarshal(wire, &payload))
+			require.Len(t, payload.Input, 2, "wire: %s", wire)
+			require.NotContains(t, payload.Input[1], "id", "wire: %s", wire)
+			status, ok := payload.Input[1]["status"]
+			if tc.wantStatus == "" {
+				require.False(t, ok, "status must be stripped: %s", wire)
+				return
+			}
+			require.True(t, ok, "web_search_call status must reach the wire: %s", wire)
+			require.JSONEq(t, `"`+tc.wantStatus+`"`, string(status), "wire: %s", wire)
+		})
+	}
+}
+
 // TestToOpenAIResponsesRequest_ForwardsComputerTool locks in issue #7425: the
 // bare `computer` tool (GPT-6 Astra / GPT-5.6 computer use) must pass the
 // OpenAI tool whitelist unchanged, not be dropped or rewritten to
