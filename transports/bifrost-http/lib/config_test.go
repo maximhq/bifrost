@@ -824,10 +824,6 @@ func (m *MockConfigStore) RunMigration(context.Context, func(context.Context, *g
 	return nil
 }
 
-func (m *MockConfigStore) RetryOnNotFound(ctx context.Context, fn func(ctx context.Context) (any, error), maxRetries int, retryDelay time.Duration) (any, error) {
-	return fn(ctx)
-}
-
 // Client config
 func (m *MockConfigStore) UpdateClientConfig(ctx context.Context, config *configstore.ClientConfig) error {
 	m.clientConfig = config

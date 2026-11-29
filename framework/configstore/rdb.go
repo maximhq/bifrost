@@ -7777,33 +7777,6 @@ func (s *RDBConfigStore) ExecuteTransaction(ctx context.Context, fn func(tx *gor
 	return s.DB().WithContext(ctx).Transaction(fn)
 }
 
-// RetryOnNotFound retries a function up to 3 times with 1-second delays if it returns ErrNotFound
-func (s *RDBConfigStore) RetryOnNotFound(ctx context.Context, fn func(ctx context.Context) (any, error), maxRetries int, retryDelay time.Duration) (any, error) {
-	var lastErr error
-	for attempt := range maxRetries {
-		result, err := fn(ctx)
-		if err == nil {
-			return result, nil
-		}
-		if !errors.Is(err, ErrNotFound) && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, err
-		}
-
-		lastErr = err
-
-		// Don't wait after the last attempt
-		if attempt < maxRetries-1 {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(retryDelay):
-				// Continue to next retry
-			}
-		}
-	}
-	return nil, lastErr
-}
-
 // doesTableExist checks if a table exists in the database.
 func (s *RDBConfigStore) doesTableExist(ctx context.Context, tableName string) bool {
 	return s.DB().WithContext(ctx).Migrator().HasTable(tableName)

@@ -1048,7 +1048,8 @@ func TestReadDBRowWithRetriesRetriesAFailedReadAndNotAMissingRow(t *testing.T) {
 }
 
 // TestReadDBRowWithRetriesReturnsAnUnreadableRowAtOnce pins that a row this version cannot read is
-// returned after one read, as a missing row is: reading it again cannot change what is stored.
+// returned after one read, as a missing row is, whatever the options say: reading it again cannot
+// change what is stored.
 func TestReadDBRowWithRetriesReturnsAnUnreadableRowAtOnce(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -1056,8 +1057,69 @@ func TestReadDBRowWithRetriesReturnsAnUnreadableRowAtOnce(t *testing.T) {
 	_, err := ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
 		calls++
 		return "", fmt.Errorf("%w: row 1", configstore.ErrConfigUnreadable)
-	})
+	}, livestore.RetryErrors(3, time.Millisecond))
 	if calls != 1 || !errors.Is(err, configstore.ErrConfigUnreadable) || !IsSavedNotApplied(err) {
 		t.Fatalf("unreadable row: %v after %d reads; want one read and a saved but not applied unreadable error", err, calls)
+	}
+}
+
+// TestReadDBRowWithRetriesFollowsItsOptions checks the pre-read a reload makes retries as the
+// reload's refresh given the same options does: with options that retry a missing row, as a peer
+// applying a change made elsewhere passes, a row not readable yet is waited for and read; without
+// them it is returned as not found after one read; and a read that fails with an error is retried
+// as many times as the options allow.
+func TestReadDBRowWithRetriesFollowsItsOptions(t *testing.T) {
+	ctx := context.Background()
+	// hiddenFor answers not found for the first n reads, as a replica that has not caught up yet does.
+	hiddenFor := func(n int, calls *int) func(context.Context) (string, error) {
+		return func(context.Context) (string, error) {
+			*calls++
+			if *calls <= n {
+				return "", configstore.ErrNotFound
+			}
+			return "row", nil
+		}
+	}
+
+	calls := 0
+	row, err := ReadDBRowWithRetries(ctx, hiddenFor(2, &calls), livestore.RetryMissing(3, time.Millisecond))
+	if err != nil || row != "row" || calls != 3 {
+		t.Fatalf("waiting for a missing row: %q, %v after %d reads; want the row on the third read", row, err, calls)
+	}
+
+	calls = 0
+	_, err = ReadDBRowWithRetries(ctx, hiddenFor(5, &calls), livestore.RetryMissing(2, time.Millisecond))
+	if calls != 3 || !errors.Is(err, configstore.ErrNotFound) || !IsSavedNotApplied(err) {
+		t.Fatalf("row missing past the retries: %v after %d reads; want three reads and a saved but not applied not-found", err, calls)
+	}
+
+	calls = 0
+	_, err = ReadDBRowWithRetries(ctx, hiddenFor(2, &calls), livestore.RetryErrors(3, time.Millisecond))
+	if calls != 1 || !errors.Is(err, configstore.ErrNotFound) {
+		t.Fatalf("options that retry only errors: %v after %d reads; want the row not found after one read", err, calls)
+	}
+
+	calls = 0
+	_, err = ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
+		calls++
+		return "", errors.New("connection reset")
+	}, livestore.RetryErrors(2, time.Millisecond))
+	if calls != 3 || !IsSavedNotApplied(err) || errors.Is(err, configstore.ErrNotFound) {
+		t.Fatalf("failing read: %v after %d reads; want three reads and the read's error, saved but not applied", err, calls)
+	}
+
+	calls = 0
+	row, err = ReadDBRowWithRetries(ctx, func(context.Context) (string, error) {
+		calls++
+		switch calls {
+		case 1:
+			return "", errors.New("connection reset")
+		case 2:
+			return "", configstore.ErrNotFound
+		}
+		return "row", nil
+	}, livestore.RetryMissing(2, time.Millisecond), livestore.RetryErrors(2, time.Millisecond))
+	if err != nil || row != "row" || calls != 3 {
+		t.Fatalf("a failed read, then a missing row: %q, %v after %d reads; want the row on the third read", row, err, calls)
 	}
 }
