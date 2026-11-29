@@ -348721,6 +348721,61 @@
           }
         },
         {
+          "name": "376. Bedrock Converse: Anthropic-shaped document citation flag (Claude Haiku 5.5) - #9308",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Bedrock Converse returned HTTP 200', function () { pm.expect(pm.response.code, pm.response.text()).to.equal(200); });",
+                  "var j = pm.response.json(), text = '', citations = [];",
+                  "(((j.output || {}).message || {}).content || []).forEach(function (b) {",
+                  "  if (b.citationsContent) {",
+                  "    (b.citationsContent.content || []).forEach(function (x) { text += x.text || ''; });",
+                  "    (b.citationsContent.citations || []).forEach(function (x) { if (x.location && x.location.documentChar) { citations.push(x.location.documentChar); } });",
+                  "  }",
+                  "});",
+                  "pm.test('document citations preserve source locations', function () {",
+                  "  pm.expect(citations.length, pm.response.text()).to.be.above(0);",
+                  "  citations.forEach(function (a) {",
+                  "    pm.expect(a.documentIndex).to.eql(0);",
+                  "    pm.expect(a.start).to.be.at.least(0);",
+                  "    pm.expect(a.end).to.be.above(a.start);",
+                  "  });",
+                  "});",
+                  "pm.test('generated answer survives citation conversion', function () { pm.expect(text, pm.response.text()).to.match(/4\\.2/); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"document\",\n          \"title\": \"pack\",\n          \"source\": {\n            \"type\": \"text\",\n            \"media_type\": \"text/plain\",\n            \"data\": \"The board approved the 2026 budget of $4.2M.\"\n          },\n          \"citations\": {\n            \"enabled\": true\n          }\n        },\n        {\n          \"text\": \"What budget was approved? Respond in one short sentence and cite the supporting document.\"\n        }\n      ]\n    }\n  ],\n  \"inferenceConfig\": {\n    \"maxTokens\": 128\n  },\n  \"additionalModelRequestFields\": {\n    \"thinking\": {\n      \"type\": \"disabled\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-haiku-5-5/converse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-haiku-5-5",
+                "converse"
+              ]
+            }
+          }
+        },
+        {
           "name": "376.04 bedrock/claude-haiku-5-5 plain text ConverseStream (document citation fidelity)",
           "event": [
             {

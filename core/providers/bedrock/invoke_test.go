@@ -4240,3 +4240,70 @@ func BenchmarkToBedrockInvokeAnthropicResponse_StopReason(b *testing.B) {
 		_ = toBedrockInvokeAnthropicResponse(resp, "claude-sonnet-4-6")
 	}
 }
+
+// TestInvokeDocumentCitations checks the optional flag on both outbound wire shapes.
+func TestInvokeDocumentCitations(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		citations string
+		want      string
+	}{
+		{name: "enabled", citations: `,"citations":{"enabled":true}`, want: "true"},
+		{name: "disabled", citations: `,"citations":{"enabled":false}`, want: "false"},
+		{name: "omitted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"summarize"},{"type":"document","source":{"type":"text","media_type":"text/plain","data":"The report."}` + tc.citations + `}]}]}`
+			var req BedrockInvokeRequest
+			require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+			req.ModelID = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			input, err := req.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+			require.NoError(t, err)
+
+			converse, err := ToBedrockResponsesRequest(ctx, input)
+			require.NoError(t, err)
+			converseWire, err := providerUtils.MarshalSorted(converse)
+			require.NoError(t, err)
+			var converseDoc gjson.Result
+			for _, msg := range gjson.GetBytes(converseWire, "messages").Array() {
+				for _, block := range msg.Get("content").Array() {
+					if doc := block.Get("document"); doc.Exists() {
+						converseDoc = doc
+					}
+				}
+			}
+			require.True(t, converseDoc.Exists(), "Converse output: %s", converseWire)
+			assert.Equal(t, "VGhlIHJlcG9ydC4=", converseDoc.Get("source.bytes").String())
+			assert.Equal(t, tc.want, converseDoc.Get("citations.enabled").Raw, "Converse citations.enabled")
+
+			invoke, err := anthropic.ToAnthropicResponsesRequest(ctx, input)
+			require.NoError(t, err)
+			invokeWire, err := providerUtils.MarshalSorted(invoke)
+			require.NoError(t, err)
+			var invokeDoc gjson.Result
+			for _, msg := range gjson.GetBytes(invokeWire, "messages").Array() {
+				if doc := msg.Get(`content.#(type=="document")`); doc.Exists() {
+					invokeDoc = doc
+				}
+			}
+			require.True(t, invokeDoc.Exists(), "InvokeModel output: %s", invokeWire)
+			assert.Equal(t, "The report.", invokeDoc.Get("source.data").String())
+			assert.Equal(t, tc.want, invokeDoc.Get("citations.enabled").Raw, "InvokeModel citations.enabled")
+		})
+	}
+}
+
+// TestInvokeDocumentUnsupportedSources guards the inline-source boundary.
+func TestInvokeDocumentUnsupportedSources(t *testing.T) {
+	for _, source := range []string{
+		`{"type":"url","url":"https://example.com/report.pdf"}`,
+		`{"type":"content","content":[{"type":"text","text":"report"}]}`,
+		`{"type":"file","file_id":"file_1"}`,
+	} {
+		var block BedrockContentBlock
+		err := sonic.Unmarshal([]byte(`{"type":"document","source":`+source+`,"citations":{"enabled":true}}`), &block)
+		require.NoError(t, err)
+		assert.Nil(t, block.Document, "source %s", source)
+	}
+}

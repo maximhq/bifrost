@@ -169,7 +169,9 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 			MediaType string `json:"media_type,omitempty"`
 			Data      string `json:"data,omitempty"`
 		} `json:"source,omitempty"`
-		Title     *string         `json:"title,omitempty"`
+		Title     *string                 `json:"title,omitempty"`
+		Citations *BedrockCitationsConfig `json:"citations,omitempty"`
+
 		ID        *string         `json:"id,omitempty"`
 		Name      *string         `json:"name,omitempty"`
 		Input     json.RawMessage `json:"input,omitempty"`
@@ -213,8 +215,7 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 			Source: BedrockImageSourceData{Bytes: &imgData},
 		}
 	case "document":
-		// Only inline sources (base64 or text) map onto a Converse document.
-		// url / content / file sources have no Converse equivalent here.
+		// This decoder normalizes inline base64 and text sources.
 		if aux.Source == nil || aux.Source.Data == "" {
 			return nil
 		}
@@ -237,9 +238,10 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 			return nil
 		}
 		b.Document = &BedrockDocumentSource{
-			Format: format,
-			Name:   normalizeBedrockFilename(name),
-			Source: source,
+			Format:    format,
+			Name:      normalizeBedrockFilename(name),
+			Source:    source,
+			Citations: aux.Citations,
 		}
 	case "tool_use":
 		if aux.ID == nil || aux.Name == nil {
