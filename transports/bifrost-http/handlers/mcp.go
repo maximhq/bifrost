@@ -36,6 +36,8 @@ import (
 
 type MCPManager interface {
 	AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig) error
+	// RemoveMCPClient applies a committed delete; implementations that delegate
+	// to Config.RemoveMCPClient must forward ctx to retain the deletion lease.
 	RemoveMCPClient(ctx context.Context, id string) error
 	UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig) error
 	// UpdateMCPClientCredentials reconnects an existing MCP client using updated headers
@@ -4455,8 +4457,9 @@ func (h *MCPHandler) deleteMCPClient(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("invalid id: %v", err))
 		return
 	}
-	release := h.beginMCPClientMutation(ctx, id)
-	if release == nil {
+	removeCtx, release, err := h.store.BeginMCPClientDeletion(ctx, id)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusConflict, err.Error())
 		return
 	}
 	defer release()
@@ -4501,7 +4504,7 @@ func (h *MCPHandler) deleteMCPClient(ctx *fasthttp.RequestCtx) {
 	// and header credentials internally, covering the rows the database
 	// delete above cascaded over. It runs whether or not the keys reloaded, so
 	// the deleted client is never left connected.
-	removeErr := h.mcpManager.RemoveMCPClient(ctx, id)
+	removeErr := h.mcpManager.RemoveMCPClient(removeCtx, id)
 	if errors.Is(removeErr, schemas.ErrMCPClientNotFound) && !errors.Is(removeErr, mcp.ErrSTDIOChangeCommitted) {
 		removeErr = nil
 	}

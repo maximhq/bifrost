@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -72,8 +73,19 @@ func TestSTDIOWireChild(t *testing.T) {
 	os.Exit(0)
 }
 
+type stdioUpdateBarrier struct {
+	*BifrostHTTPServer
+	entered, proceed chan struct{}
+}
+
+func (b *stdioUpdateBarrier) UpdateMCPClient(ctx context.Context, id string, config *schemas.MCPClientConfig) error {
+	close(b.entered)
+	<-b.proceed
+	return b.BifrostHTTPServer.UpdateMCPClient(ctx, id, config)
+}
+
 func TestSTDIORetirementOverHTTP(t *testing.T) {
-	for _, operation := range []string{"disable", "delete"} {
+	for _, operation := range []string{"disable", "delete", "embedder-remove"} {
 		t.Run(operation, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -113,7 +125,13 @@ func TestSTDIORetirementOverHTTP(t *testing.T) {
 			gateway.MCPServerHandler, err = handlers.NewMCPServerHandler(ctx, cfg, gateway, nil, nil)
 			require.NoError(t, err)
 			routes := router.New()
-			handlers.NewMCPHandler(gateway, nil, client, cfg, nil, gateway).RegisterRoutes(routes)
+			var managerCallback handlers.MCPManager = gateway
+			var update *stdioUpdateBarrier
+			if operation == "embedder-remove" {
+				update = &stdioUpdateBarrier{gateway, make(chan struct{}), make(chan struct{})}
+				managerCallback = update
+			}
+			handlers.NewMCPHandler(managerCallback, nil, client, cfg, nil, gateway).RegisterRoutes(routes)
 			gateway.MCPServerHandler.RegisterRoutes(routes)
 			socket, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
@@ -131,18 +149,26 @@ func TestSTDIORetirementOverHTTP(t *testing.T) {
 			base := "http://" + socket.Addr().String()
 			httpClient := &http.Client{Timeout: 10 * time.Second}
 			defer httpClient.CloseIdleConnections()
-			request := func(method, path, body string, status int, want string) {
-				t.Helper()
+			doRequest := func(method, path, body string) (int, string, error) {
 				req, err := http.NewRequestWithContext(ctx, method, base+path, strings.NewReader(body))
-				require.NoError(t, err)
+				if err != nil {
+					return 0, "", err
+				}
 				req.Header.Set("Content-Type", "application/json")
 				res, err := httpClient.Do(req)
-				require.NoError(t, err)
+				if err != nil {
+					return 0, "", err
+				}
 				defer func() { _ = res.Body.Close() }()
 				data, err := io.ReadAll(res.Body)
+				return res.StatusCode, string(data), err
+			}
+			request := func(method, path, body string, status int, want string) {
+				t.Helper()
+				got, data, err := doRequest(method, path, body)
 				require.NoError(t, err)
-				require.Equal(t, status, res.StatusCode, string(data))
-				require.Contains(t, string(data), want)
+				require.Equal(t, status, got, data)
+				require.Contains(t, data, want)
 			}
 			toolNames := func() []string {
 				t.Helper()
@@ -172,6 +198,76 @@ func TestSTDIORetirementOverHTTP(t *testing.T) {
 			require.Contains(t, toolNames(), "wire_fixture-marker")
 			pid, err := os.ReadFile(filepath.Join(dir, "pid"))
 			require.NoError(t, err)
+			if update != nil {
+				const otherID = "other-stdio"
+				other := &schemas.MCPClientConfig{ID: otherID, Name: "other_fixture", ConnectionType: schemas.MCPConnectionTypeSTDIO,
+					AuthType: schemas.MCPAuthTypeNone, Disabled: true, StdioConfig: &schemas.MCPStdioConfig{Command: bin}}
+				require.NoError(t, store.CreateMCPClientConfig(ctx, other))
+				require.NoError(t, gateway.AddMCPClient(ctx, other))
+				// Pause a real dashboard PUT after its write and before runtime application.
+				var status int
+				var response string
+				var putErr error
+				updated := make(chan struct{})
+				resume := sync.OnceFunc(func() { close(update.proceed) })
+				go func() {
+					defer close(updated)
+					status, response, putErr = doRequest(http.MethodPut, route, `{"disabled":true}`)
+				}()
+				defer func() { resume(); <-updated }()
+				select {
+				case <-update.entered:
+				case <-updated:
+					t.Fatalf("PUT completed before runtime barrier: %d %s (%v)", status, response, putErr)
+				case <-ctx.Done():
+					t.Fatal("PUT did not reach runtime barrier")
+				}
+				pending, err := store.GetMCPClientByID(ctx, id)
+				require.NoError(t, err)
+				require.True(t, pending.Disabled)
+				require.ErrorIs(t, gateway.RemoveMCPClient(ctx, id), lib.ErrMCPClientMutationInProgress)
+				stored, err := store.GetMCPClientByID(ctx, id)
+				require.NoError(t, err)
+				require.Equal(t, pending, stored)
+				live, err := account.GetConfigForMCPClient(id)
+				require.NoError(t, err)
+				require.False(t, live.Disabled)
+				clients, err := client.GetMCPClients()
+				require.NoError(t, err)
+				require.Len(t, clients, 2)
+				require.NoFileExists(t, filepath.Join(dir, "eof"))
+				require.Contains(t, toolNames(), "wire_fixture-marker")
+
+				// Exported removal applies a delete already committed by the caller.
+				require.NoError(t, store.DeleteMCPClientConfig(ctx, otherID))
+				require.NoError(t, gateway.RemoveMCPClient(ctx, otherID))
+				_, err = account.GetConfigForMCPClient(otherID)
+				require.ErrorIs(t, err, lib.ErrNotFound)
+				clients, err = client.GetMCPClients()
+				require.NoError(t, err)
+				require.Len(t, clients, 1)
+				require.Equal(t, id, clients[0].Config.ID)
+
+				resume()
+				<-updated
+				require.NoError(t, putErr)
+				require.Equal(t, 200, status, response)
+				require.Contains(t, response, `"status":"success"`)
+				eof, err := os.ReadFile(filepath.Join(dir, "eof"))
+				require.NoError(t, err)
+				require.Equal(t, pid, eof)
+				require.NoError(t, store.DeleteMCPClientConfig(ctx, id))
+				require.NoError(t, gateway.RemoveMCPClient(ctx, id))
+				_, err = account.GetConfigForMCPClient(id)
+				require.ErrorIs(t, err, lib.ErrNotFound)
+				clients, err = client.GetMCPClients()
+				require.NoError(t, err)
+				require.Empty(t, clients)
+				release, err := cfg.BeginMCPClientMutation(id)
+				require.NoError(t, err, "successful retry must release the lease")
+				release()
+				return
+			}
 			manager, ok := client.MCPManager.(*coremcp.MCPManager)
 			require.True(t, ok)
 			release, err := manager.HoldSTDIOReapForTest(id)

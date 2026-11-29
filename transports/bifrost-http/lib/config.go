@@ -10039,6 +10039,13 @@ func (c *Config) RemoveMCPClient(ctx context.Context, id string) error {
 	if c.ConfigStore == nil {
 		return ErrNoConfigStore
 	}
+	if !c.consumeMCPClientRemoval(ctx, id) {
+		release, err := c.BeginMCPClientMutation(id)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	// Withdraw a deleted STDIO record before detaching the child. AddClient
 	// rechecks the Account under its manager lock, so an add that read the
 	// record earlier cannot publish behind this removal's runtime check.
@@ -10072,10 +10079,44 @@ var ErrMCPClientMutationInProgress = errors.New("MCP client configuration change
 // BeginMCPClientMutation owns a client ID for a local DB-first admin mutation.
 // It does not serialize writes from another replica or direct database writers.
 func (c *Config) BeginMCPClientMutation(id string) (release func(), err error) {
-	if _, exists := c.mcpClientMutations.LoadOrStore(id, struct{}{}); exists {
+	return c.beginMCPClientMutation(id, nil)
+}
+
+type mcpClientRemovalKey struct{}
+
+type mcpClientRemoval struct{ used atomic.Bool }
+
+// BeginMCPClientDeletion reserves id for a DB-first delete. Pass the returned
+// context only to the synchronous removal callback after the DB commit, so
+// Config.RemoveMCPClient can use the existing lease once without reacquiring it.
+func (c *Config) BeginMCPClientDeletion(ctx context.Context, id string) (context.Context, func(), error) {
+	removal := &mcpClientRemoval{}
+	release, err := c.beginMCPClientMutation(id, removal)
+	if err != nil {
+		return nil, nil, err
+	}
+	return context.WithValue(ctx, mcpClientRemovalKey{}, removal), release, nil
+}
+
+func (c *Config) beginMCPClientMutation(id string, removal *mcpClientRemoval) (func(), error) {
+	if _, exists := c.mcpClientMutations.LoadOrStore(id, removal); exists {
 		return nil, ErrMCPClientMutationInProgress
 	}
-	return func() { c.mcpClientMutations.Delete(id) }, nil
+	return func() {
+		if removal != nil {
+			removal.used.Store(true)
+		}
+		c.mcpClientMutations.Delete(id)
+	}, nil
+}
+
+func (c *Config) consumeMCPClientRemoval(ctx context.Context, id string) bool {
+	removal, _ := ctx.Value(mcpClientRemovalKey{}).(*mcpClientRemoval)
+	if removal == nil {
+		return false
+	}
+	owner, _ := c.mcpClientMutations.Load(id)
+	return owner == removal && removal.used.CompareAndSwap(false, true)
 }
 
 // DisableMCPClient persists disabled=true to the DB, re-reads the row into the

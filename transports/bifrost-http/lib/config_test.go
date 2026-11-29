@@ -28756,6 +28756,22 @@ func TestSTDIOPersistenceAgainstAccount(t *testing.T) {
 	}
 }
 
+func TestMCPClientDeletionLeaseIsSingleUse(t *testing.T) {
+	var cfg, other Config
+	ctx := context.Background()
+	const id = "client"
+	removeCtx, release, err := cfg.BeginMCPClientDeletion(ctx, id)
+	require.NoError(t, err)
+	t.Cleanup(release)
+	require.False(t, cfg.consumeMCPClientRemoval(ctx, id))
+	require.False(t, cfg.consumeMCPClientRemoval(removeCtx, "other"))
+	require.False(t, other.consumeMCPClientRemoval(removeCtx, id))
+	require.True(t, cfg.consumeMCPClientRemoval(removeCtx, id))
+	require.False(t, cfg.consumeMCPClientRemoval(removeCtx, id), "a reentrant removal cannot reuse the context")
+	_, err = cfg.BeginMCPClientMutation(id)
+	require.ErrorIs(t, err, ErrMCPClientMutationInProgress)
+}
+
 type stdioToggleReadBarrier struct {
 	configstore.ConfigStore
 	entered, proceed chan struct{}

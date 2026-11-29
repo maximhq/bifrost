@@ -513,7 +513,7 @@ func (s *BifrostHTTPServer) UpdateMCPClientCredentials(ctx context.Context, id s
 	return nil
 }
 
-// RemoveMCPClient removes an MCP client from the in-memory store
+// RemoveMCPClient applies a committed MCP client deletion to the runtime and caches.
 func (s *BifrostHTTPServer) RemoveMCPClient(ctx context.Context, id string) error {
 	err := s.Config.RemoveMCPClient(ctx, id)
 	if err != nil && !errors.Is(err, coremcp.ErrSTDIOChangeCommitted) {
