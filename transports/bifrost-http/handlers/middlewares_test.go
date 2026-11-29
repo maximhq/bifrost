@@ -2170,6 +2170,23 @@ func TestHTTPRequestHeaderRoundTripPreservesRepeatedHeaders(t *testing.T) {
 	assert.Equal(t, "first, second", roundTripReq.Headers["X-Repeated-Header"])
 }
 
+func TestHTTPRequestHeaderRoundTripHandlesCombinedHeaderCaseChange(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Add("X-Repeated-Header", "first")
+	ctx.Request.Header.Add("X-Repeated-Header", "second")
+
+	req := schemas.AcquireHTTPRequest()
+	defer schemas.ReleaseHTTPRequest(req)
+	fasthttpToHTTPRequest(ctx, req)
+
+	combined := req.Headers["X-Repeated-Header"]
+	delete(req.Headers, "X-Repeated-Header")
+	req.Headers["x-repeated-header"] = combined
+
+	assert.True(t, applyHTTPRequestToCtx(ctx, req))
+	assert.Equal(t, [][]byte{[]byte("first, second")}, ctx.Request.Header.PeekAll("X-Repeated-Header"))
+}
+
 func TestHTTPRequestHeaderRoundTripPreservesTransferEncoding(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetContentLength(-1)
