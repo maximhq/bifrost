@@ -125,8 +125,8 @@ func TestSTDIORetirementOverHTTP(t *testing.T) {
 				// RequestCtx.Done reads: v1.74.0 writes the Server.done pointer in it.
 				// No keep-alives; join Serve and wait for its short-lived connections.
 				require.NoError(t, socket.Close())
-				<-done
-				require.Eventually(t, func() bool { return httpServer.GetOpenConnectionsCount() == 0 }, 2*time.Second, 10*time.Millisecond)
+				require.NoError(t, <-done)
+				require.Eventually(t, func() bool { return httpServer.GetCurrentConcurrency() == 0 }, 2*time.Second, 10*time.Millisecond)
 			}()
 			base := "http://" + socket.Addr().String()
 			httpClient := &http.Client{Timeout: 10 * time.Second}
