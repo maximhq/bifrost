@@ -646,3 +646,56 @@ func TestRefreshClientTools_AVerificationThatLandedBeforeItsRecordRefreshes(t *t
 	require.Equal(t, []string{"verified-echo", "verified-ping"}, refreshToolMapKeys(m, config.ID),
 		"and the refresh picks up what changed upstream")
 }
+
+type skippedToolRefreshPipeline struct {
+	listGatePipeline
+	skipped [][]schemas.SkippedMCPTool
+}
+
+func (p *skippedToolRefreshPipeline) RunMCPPostHooks(_ *schemas.BifrostContext, resp *schemas.BifrostMCPResponse, err *schemas.BifrostError, _ int) (*schemas.BifrostMCPResponse, *schemas.BifrostError) {
+	if resp != nil && resp.BifrostMCPListToolsResponse != nil {
+		p.skipped = append(p.skipped, resp.BifrostMCPListToolsResponse.SkippedTools)
+	}
+	return resp, err
+}
+
+func TestSavedSessionDiscoveryWarnsOnceAndReportsSkippedTools(t *testing.T) {
+	for _, authType := range []schemas.MCPAuthType{schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypePerUserHeaders} {
+		t.Run(string(authType), func(t *testing.T) {
+			ts := buildInvalidToolMCPServer(t)
+			logger := &skipWarnLogger{}
+			m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, logger, nil)
+			t.Cleanup(func() { _ = m.Cleanup() })
+			pipeline := &skippedToolRefreshPipeline{}
+			m.SetPluginPipeline(func() PluginPipeline { return pipeline }, func(PluginPipeline) {})
+			config := newRefreshConfig("saved", "saved", ts.URL, false)
+			config.AuthType = authType
+
+			verify := func(ctx context.Context) {
+				t.Helper()
+				var discovery *schemas.MCPDiscovery
+				var err error
+				if authType == schemas.MCPAuthTypePerUserOauth {
+					discovery, err = m.VerifyPerUserOAuthConnection(ctx, config, "token")
+				} else {
+					discovery, err = m.VerifyHeadersConnection(ctx, config, map[string]string{"X-Key": "value"})
+				}
+				require.NoError(t, err)
+				require.Contains(t, discovery.Tools, "saved-echo")
+			}
+
+			verify(context.Background())
+			_, retained := m.skippedToolWarned.clients.Load(config.Name)
+			require.False(t, retained)
+
+			saved := context.WithValue(context.Background(), schemas.BifrostContextKeyMCPSavedSessionRefresh, true)
+			verify(saved)
+			verify(saved)
+			require.Len(t, pipeline.skipped, 3)
+			require.Len(t, pipeline.skipped[0], 1)
+			require.Equal(t, pipeline.skipped[0], pipeline.skipped[1])
+			require.Equal(t, pipeline.skipped[0], pipeline.skipped[2])
+			require.Equal(t, 2, logger.skipWarnCount(), "pre-save verification and the first refresh each warn")
+		})
+	}
+}

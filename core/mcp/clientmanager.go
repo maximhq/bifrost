@@ -1329,7 +1329,16 @@ func (m *MCPManager) newVerifyTransport(config *schemas.MCPClientConfig, url str
 //   - map[string]schemas.ChatTool: discovered tools keyed by prefixed name
 //   - error: any error during verification
 func (m *MCPManager) VerifyPerUserOAuthConnection(ctx context.Context, config *schemas.MCPClientConfig, accessToken string) (*schemas.MCPDiscovery, error) {
-	return m.verifyPerUserOAuthConnection(ctx, config, accessToken, 0, skipWarnUnsaved)
+	return m.verifyPerUserOAuthConnection(ctx, config, accessToken, 0, verificationSkipWarnMode(ctx))
+}
+
+// verificationSkipWarnMode records warnings for saved caller sessions without pruning
+// names seen by other callers. Pre-save verification leaves the record untouched.
+func verificationSkipWarnMode(ctx context.Context) skipWarnMode {
+	if ctx.Value(schemas.BifrostContextKeyMCPSavedSessionRefresh) == true {
+		return skipWarnPartial
+	}
+	return skipWarnUnsaved
 }
 
 // verifyPerUserOAuthConnection is VerifyPerUserOAuthConnection; eachList > 0 gives each resources and
@@ -1509,7 +1518,7 @@ func (m *MCPManager) verifyPerUserOAuthConnection(ctx context.Context, config *s
 //   - map[string]schemas.ChatTool: discovered tools keyed by prefixed name
 //   - error: any error during verification
 func (m *MCPManager) VerifyHeadersConnection(ctx context.Context, config *schemas.MCPClientConfig, userHeaders map[string]string) (*schemas.MCPDiscovery, error) {
-	return m.verifyHeadersConnection(ctx, config, userHeaders, 0, skipWarnUnsaved)
+	return m.verifyHeadersConnection(ctx, config, userHeaders, 0, verificationSkipWarnMode(ctx))
 }
 
 // verifyHeadersConnection is VerifyHeadersConnection; eachList as in verifyPerUserOAuthConnection.
