@@ -5,6 +5,7 @@
 
 ## ✨ Features
 
+- **MCP OAuth Confidential Clients** - Dynamic Client Registration accepts `token_endpoint_auth_method` `client_secret_basic` and `client_secret_post` besides `none`. Bifrost issues a client secret once and stores only its SHA-256 hash, and `/oauth2/token` requires the secret for those clients on both the code and refresh grants. PKCE stays mandatory. This lets Gemini custom apps connect to the MCP gateway [@lucndm](https://github.com/lucndm)
 - **Model Routers** - Named model routers classify each request into SIMPLE, MEDIUM or COMPLEX with a semantic, decision-model or LLM classifier, and send each tier to its own weighted provider/model/key targets with fallbacks. A router takes the requests its routing matches (global, team, customer, virtual key or user scope, an optional CEL condition and a priority) after the routing rules run. Routers are managed from the new Routers section in the dashboard, under `/api/routing/model-routers`, or in config.json, and request logs record which router routed each request. The existing Complexity Router config keeps filling `complexity_tier` for routing rules unchanged, and the router page warns about routing rules that still read `complexity_tier`
 - **Complexity Router Phrase Suggestions** - A model router can sample its traffic, cluster it on a schedule within a spend budget and suggest phrases for each tier. The suggestions view shows their impact on past traffic, adds accepted phrases to the router, backfills its window from existing logs, and can classify a test statement against the router's tiers. Runs can also be started on demand through the API. The dashboard view is behind a feature flag
 - **Bifrost MCP Server** - `POST /v1/mcp` serves Bifrost's own HTTP API as MCP tools, so MCP clients such as Claude Code can manage a gateway and call its inference routes. Every tool call runs through the same auth and permission checks as a direct `/api` request. Configured with `client.bifrost_url`, `client.bifrost_mcp_allow_writes` (reads only by default) and `framework.pricing.openapi_url`, or `BIFROST_MCP_SPEC` for air-gapped installs
@@ -47,6 +48,7 @@
 
 ## 🐞 Fixed
 
+- **MCP OAuth Redirect Errors** - A rejected registration now names the `redirect_uri` that failed the allowlist, and rejected registrations are logged with their OAuth error [@lucndm](https://github.com/lucndm)
 - **A2A Push Relay Startup** - The HTTP server initializes tracing before the relay's first cleanup, fixing a startup data race for programs that embed Bifrost
 - **Custom Provider Prefixes on Create** - A provider created through the API resolves by its `name/model` prefix as soon as its configuration is stored, so requests sent during the post-create reload and model discovery are no longer load balanced to another provider. A create that is rolled back also stops any workers such a request started
 - **Mid-Conversation System Reminders** - Claude Code's trailing system reminder now keeps one form (native or `<system-reminder>`) across turns, decided from the messages actually sent. On Bedrock InvokeModel the changing form had invalidated the prompt cache every turn, cutting cached input and raising cost. The `<system-reminder>` envelope also drops its trailing newline, and the cache breakpoint stays on the marked block. Native placement is now controlled by the `supports_native_mid_conversation_system` datasheet field
@@ -115,6 +117,7 @@
 This release adds columns to the `logs` table (`logs_add_model_routing_columns`) and the `agent_logs` table (`agent_logs_add_caller_correlation_id_column`). Bifrost handles concurrent access on the application side, but on large log tables the change still takes locks and adds load. Deploy during a low-traffic window.
 </Warning>
 
+- **add_oauth2_clients_secret_columns** - Adds `token_endpoint_auth_method` (default `none`) and `client_secret_hash` to `oauth2_clients`. Existing clients stay public. Reversible: rolls back by dropping both columns.
 - **add_usage_estimation_tokenizers_json_column** - Adds the nullable tokenizer settings column to `config_client` for usage estimation. Reversible: rolls back by dropping the column.
 - **add_datasheet_overrides_table** - Creates `governance_datasheet_overrides`. Non-reversible: dropping it would delete user datasheet edits. The table is additive and older binaries ignore it.
 - **add_databricks_scopes_column** - Adds `databricks_scopes` to `config_keys`. Reversible: rolls back by dropping the column.

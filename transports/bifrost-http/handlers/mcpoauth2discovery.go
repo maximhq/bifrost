@@ -119,7 +119,7 @@ func (h *OAuth2DiscoveryHandler) handleASMetadata(ctx *fasthttp.RequestCtx) {
 		doc["response_types_supported"] = []string{"code"}
 		doc["grant_types_supported"] = []string{"authorization_code", "refresh_token"}
 		doc["code_challenge_methods_supported"] = []string{"S256"}
-		doc["token_endpoint_auth_methods_supported"] = []string{"none"}
+		doc["token_endpoint_auth_methods_supported"] = []string{"none", "client_secret_basic", "client_secret_post"}
 		doc["scopes_supported"] = []string{"mcp"}
 		// RFC 9207: we include iss in authorization responses.
 		doc["authorization_response_iss_parameter_supported"] = true

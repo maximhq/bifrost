@@ -7,9 +7,20 @@ import (
 	"gorm.io/gorm"
 )
 
+// The client authentication methods a registered client may use at the token
+// endpoint (RFC 7591 §2). The secret methods require the client to present its
+// secret; none is a public client.
+const (
+	OAuth2AuthMethodNone        = "none"
+	OAuth2AuthMethodSecretBasic = "client_secret_basic"
+	OAuth2AuthMethodSecretPost  = "client_secret_post"
+)
+
 // TableOAuth2Client holds a registered OAuth2 client created via Dynamic Client
-// Registration (RFC 7591). Bifrost only supports public clients
-// (token_endpoint_auth_method=none) — no client secrets.
+// Registration (RFC 7591). Both public clients (token_endpoint_auth_method=none)
+// and confidential clients (client_secret_basic / client_secret_post) are
+// supported. Only the SHA-256 hash of a confidential client's secret is stored;
+// the plaintext is returned once, at registration.
 //
 // ClientName and Scope are text rather than varchar: RFC 7591 §2 puts no bound on
 // either, and the registered scope flows unchanged into authorize requests and
@@ -23,12 +34,28 @@ type TableOAuth2Client struct {
 	Scope            string    `gorm:"type:text" json:"scope"`
 	CreatedAt        time.Time `gorm:"index;not null" json:"created_at"`
 
+	// TokenEndpointAuthMethod is how the client authenticates at the token
+	// endpoint: none for a public client, client_secret_basic or
+	// client_secret_post for a confidential one. Clients registered before this
+	// column existed carry its default and stay public clients.
+	TokenEndpointAuthMethod string `gorm:"type:varchar(64);not null;default:'none'" json:"token_endpoint_auth_method"`
+	// ClientSecretHash is the hex SHA-256 of a confidential client's secret.
+	// Empty for a public client.
+	ClientSecretHash string `gorm:"type:varchar(128)" json:"-"`
+
 	// Virtual fields
 	RedirectURIs []string `gorm:"-" json:"redirect_uris"`
 	GrantTypes   []string `gorm:"-" json:"grant_types"`
 }
 
 func (TableOAuth2Client) TableName() string { return "oauth2_clients" }
+
+// IsConfidential reports whether the client must authenticate at the token
+// endpoint with a client secret. Anything else — including the empty value of
+// a client registered before the secret columns existed — is a public client.
+func (c *TableOAuth2Client) IsConfidential() bool {
+	return c.TokenEndpointAuthMethod == OAuth2AuthMethodSecretBasic || c.TokenEndpointAuthMethod == OAuth2AuthMethodSecretPost
+}
 
 func (c *TableOAuth2Client) BeforeSave(tx *gorm.DB) error {
 	if c.RedirectURIs != nil {
