@@ -467,6 +467,134 @@ func TestDagonCountTokensDropsServerTools(t *testing.T) {
 	}
 }
 
+// TestDagonRequiredToolChoiceWithFilteredTools checks every Dagon surface that filters
+// unsupported built-in tools before /v1/messages or /v1/messages/count_tokens. When the
+// filter removes every tool, tool_choice is dropped with them, as if the request had
+// no tools: a forced "any" with no tools is a request the upstream rejects. When a
+// custom function survives, the required choice still reaches the upstream as "any".
+func TestDagonRequiredToolChoiceWithFilteredTools(t *testing.T) {
+	messagesEvents := []string{
+		"event: message_start\ndata: " + `{"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"abliterated-model","content":[],"usage":{"input_tokens":3,"output_tokens":0}}}` + "\n\n",
+		"event: message_delta\ndata: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}` + "\n\n",
+		"event: message_stop\ndata: " + `{"type":"message_stop"}` + "\n\n",
+	}
+	drain := func(t *testing.T, stream chan *schemas.BifrostStreamChunk, err *schemas.BifrostError) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("stream: %v", llmtests.GetErrorMessage(err))
+		}
+		for chunk := range stream {
+			if chunk.BifrostError != nil {
+				t.Fatalf("stream chunk: %v", llmtests.GetErrorMessage(chunk.BifrostError))
+			}
+		}
+	}
+	responsesWith := func(withFunction bool) *schemas.BifrostResponsesRequest {
+		request := responsesRequest()
+		tools := []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}}
+		if withFunction {
+			tools = append(tools, schemas.ResponsesTool{
+				Type:                  schemas.ResponsesToolTypeFunction,
+				Name:                  schemas.Ptr("lookup"),
+				ResponsesToolFunction: &schemas.ResponsesToolFunction{Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+			})
+		}
+		request.Params = &schemas.ResponsesParameters{
+			Tools:      tools,
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(schemas.ResponsesToolChoiceTypeRequired))},
+		}
+		return request
+	}
+	chatWith := func(withFunction bool) *schemas.BifrostChatRequest {
+		request := chatRequest()
+		tools := []schemas.ChatTool{{Type: schemas.ChatToolType("web_search_20250305"), Name: "web_search"}}
+		if withFunction {
+			tools = append(tools, schemas.ChatTool{
+				Type:     schemas.ChatToolTypeFunction,
+				Function: &schemas.ChatToolFunction{Name: "lookup", Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+			})
+		}
+		request.Params = &schemas.ChatParameters{
+			Tools:      tools,
+			ToolChoice: &schemas.ChatToolChoice{ChatToolChoiceStr: schemas.Ptr(string(schemas.ChatToolChoiceTypeRequired))},
+		}
+		return request
+	}
+	surfaces := []struct {
+		name   string
+		path   string
+		stream bool
+		call   func(t *testing.T, provider *dagon.DagonProvider, withFunction bool)
+	}{
+		{"chat", "/v1/messages", false, func(t *testing.T, provider *dagon.DagonProvider, withFunction bool) {
+			if _, err := provider.ChatCompletion(testContext(t), anthropicKey(), chatWith(withFunction)); err != nil {
+				t.Fatalf("ChatCompletion: %v", llmtests.GetErrorMessage(err))
+			}
+		}},
+		{"chat stream", "/v1/messages", true, func(t *testing.T, provider *dagon.DagonProvider, withFunction bool) {
+			stream, err := provider.ChatCompletionStream(testContext(t), passThroughPostHook, nil, anthropicKey(), chatWith(withFunction))
+			drain(t, stream, err)
+		}},
+		{"responses", "/v1/messages", false, func(t *testing.T, provider *dagon.DagonProvider, withFunction bool) {
+			if _, err := provider.Responses(testContext(t), anthropicKey(), responsesWith(withFunction)); err != nil {
+				t.Fatalf("Responses: %v", llmtests.GetErrorMessage(err))
+			}
+		}},
+		{"responses stream", "/v1/messages", true, func(t *testing.T, provider *dagon.DagonProvider, withFunction bool) {
+			stream, err := provider.ResponsesStream(testContext(t), passThroughPostHook, nil, anthropicKey(), responsesWith(withFunction))
+			drain(t, stream, err)
+		}},
+		{"count tokens", "/v1/messages/count_tokens", false, func(t *testing.T, provider *dagon.DagonProvider, withFunction bool) {
+			if _, err := provider.CountTokens(testContext(t), testKey(), responsesWith(withFunction)); err != nil {
+				t.Fatalf("CountTokens: %v", llmtests.GetErrorMessage(err))
+			}
+		}},
+	}
+	for _, surface := range surfaces {
+		for _, withFunction := range []bool{false, true} {
+			name := surface.name + " - only web_search"
+			if withFunction {
+				name = surface.name + " - web_search and a function"
+			}
+			t.Run(name, func(t *testing.T) {
+				handler := jsonResponse(messagesBody)
+				if surface.stream {
+					handler = sseResponse(messagesEvents...)
+				}
+				provider, captured := newMockDagon(t, map[string]http.HandlerFunc{
+					"POST /v1/messages":              handler,
+					"POST /v1/messages/count_tokens": jsonResponse(`{"input_tokens":7}`),
+				})
+				surface.call(t, provider, withFunction)
+
+				reqs := captured()
+				if len(reqs) != 1 || reqs[0].path != surface.path {
+					t.Fatalf("unexpected upstream requests: %+v", reqs)
+				}
+				var body struct {
+					Tools      []map[string]any `json:"tools"`
+					ToolChoice map[string]any   `json:"tool_choice"`
+				}
+				if err := json.Unmarshal(reqs[0].body, &body); err != nil {
+					t.Fatalf("decode body: %v", err)
+				}
+				if !withFunction {
+					if len(body.Tools) != 0 || body.ToolChoice != nil {
+						t.Fatalf("upstream body = %s, want no tools and no tool_choice", reqs[0].body)
+					}
+					return
+				}
+				if len(body.Tools) != 1 || body.Tools[0]["name"] != "lookup" {
+					t.Fatalf("outbound tools = %v, want only the lookup function tool", body.Tools)
+				}
+				if body.ToolChoice["type"] != "any" {
+					t.Fatalf("tool_choice = %v, want type any", body.ToolChoice)
+				}
+			})
+		}
+	}
+}
+
 // TestDagonUnsupportedOperations checks that operations Dagon does not serve return
 // unsupported_operation without calling the upstream API.
 func TestDagonUnsupportedOperations(t *testing.T) {

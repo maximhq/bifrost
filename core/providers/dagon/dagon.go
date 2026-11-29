@@ -105,7 +105,7 @@ func (provider *DagonProvider) ChatCompletion(ctx *schemas.BifrostContext, key s
 			ctx,
 			provider.client,
 			provider.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/messages"),
-			request,
+			withoutChatToolChoiceIfNoToolsRemain(ctx, request),
 			anthropic.AnthropicRequestBuildConfig{
 				Provider:                  schemas.Dagon,
 				BetaHeaderOverrides:       provider.networkConfig.BetaHeaderOverrides,
@@ -141,7 +141,7 @@ func (provider *DagonProvider) ChatCompletion(ctx *schemas.BifrostContext, key s
 // Returns a channel containing BifrostStreamChunk objects representing the stream or an error if the request fails.
 func (provider *DagonProvider) ChatCompletionStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	if anthropic.ResolveUseAnthropicEndpoints(ctx, key) {
-		jsonData, bifrostErr := anthropic.BuildAnthropicChatRequestBody(ctx, request, anthropic.AnthropicRequestBuildConfig{
+		jsonData, bifrostErr := anthropic.BuildAnthropicChatRequestBody(ctx, withoutChatToolChoiceIfNoToolsRemain(ctx, request), anthropic.AnthropicRequestBuildConfig{
 			Provider:                  schemas.Dagon,
 			IsStreaming:               true,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
@@ -202,7 +202,7 @@ func (provider *DagonProvider) Responses(ctx *schemas.BifrostContext, key schema
 			ctx,
 			provider.client,
 			provider.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/messages"),
-			request,
+			withoutToolChoiceIfNoToolsRemain(ctx, request),
 			anthropic.AnthropicRequestBuildConfig{
 				Provider:                  schemas.Dagon,
 				ValidateTools:             true,
@@ -238,7 +238,7 @@ func (provider *DagonProvider) Responses(ctx *schemas.BifrostContext, key schema
 // its Anthropic-compatible /v1/messages endpoint when use_anthropic_endpoints is set.
 func (provider *DagonProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	if anthropic.ResolveUseAnthropicEndpoints(ctx, key) {
-		jsonData, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, request, anthropic.AnthropicRequestBuildConfig{
+		jsonData, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, withoutToolChoiceIfNoToolsRemain(ctx, request), anthropic.AnthropicRequestBuildConfig{
 			Provider:                  schemas.Dagon,
 			ValidateTools:             true,
 			IsStreaming:               true,
@@ -453,7 +453,7 @@ func (provider *DagonProvider) CountTokens(ctx *schemas.BifrostContext, key sche
 		ctx,
 		provider.client,
 		provider.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/messages/count_tokens"),
-		request,
+		withoutToolChoiceIfNoToolsRemain(ctx, request),
 		anthropic.AnthropicRequestBuildConfig{
 			Provider:                  schemas.Dagon,
 			ShouldSendBackRawRequest:  provider.sendBackRawRequest,
@@ -531,4 +531,44 @@ func (provider *DagonProvider) Passthrough(_ *schemas.BifrostContext, _ schemas.
 // PassthroughStream is not supported by the Dagon provider.
 func (provider *DagonProvider) PassthroughStream(_ *schemas.BifrostContext, _ schemas.PostHookRunner, _ func(context.Context), _ schemas.Key, _ *schemas.BifrostPassthroughRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	return nil, providerUtils.NewUnsupportedOperationError(schemas.PassthroughStreamRequest, provider.GetProviderKey())
+}
+
+// withoutToolChoiceIfNoToolsRemain returns the request with tools and tool_choice removed
+// when the Anthropic-path tool filter would drop every declared tool, as a request with no
+// tools is sent. Otherwise a forced choice such as "required" would reach /v1/messages as
+// tool_choice "any" with no tools, which Dagon rejects. While any tool remains the request
+// is returned unchanged, so a named or forced choice is never rewritten. The caller's
+// request and params are never mutated.
+func withoutToolChoiceIfNoToolsRemain(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) *schemas.BifrostResponsesRequest {
+	if request == nil || request.Params == nil || request.Params.ToolChoice == nil || len(request.Params.Tools) == 0 {
+		return request
+	}
+	caps := schemas.ResolveModelCaps(schemas.Dagon, schemas.ResolveCanonicalModel(ctx, request.Model))
+	if keep, _ := anthropic.ValidateResponsesToolsForProvider(request.Params.Tools, caps); len(keep) > 0 {
+		return request
+	}
+	reqCopy := *request
+	paramsCopy := *request.Params
+	paramsCopy.Tools = nil
+	paramsCopy.ToolChoice = nil
+	reqCopy.Params = &paramsCopy
+	return &reqCopy
+}
+
+// withoutChatToolChoiceIfNoToolsRemain is withoutToolChoiceIfNoToolsRemain for chat requests,
+// whose Anthropic conversion filters tools with ValidateChatToolsForProvider.
+func withoutChatToolChoiceIfNoToolsRemain(ctx *schemas.BifrostContext, request *schemas.BifrostChatRequest) *schemas.BifrostChatRequest {
+	if request == nil || request.Params == nil || request.Params.ToolChoice == nil || len(request.Params.Tools) == 0 {
+		return request
+	}
+	caps := schemas.ResolveModelCaps(schemas.Dagon, schemas.ResolveCanonicalModel(ctx, request.Model))
+	if keep, _ := anthropic.ValidateChatToolsForProvider(request.Params.Tools, caps); len(keep) > 0 {
+		return request
+	}
+	reqCopy := *request
+	paramsCopy := *request.Params
+	paramsCopy.Tools = nil
+	paramsCopy.ToolChoice = nil
+	reqCopy.Params = &paramsCopy
+	return &reqCopy
 }
