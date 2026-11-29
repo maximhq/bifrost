@@ -97,6 +97,16 @@ func (a *testAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (a *testAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a *testAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // accountOf returns the testAccount m reads its clients from.
 func accountOf(m *MCPManager) *testAccount {
 	return m.account.(*testAccount)

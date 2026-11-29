@@ -573,6 +573,16 @@ func (splitKeysAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) 
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (splitKeysAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (splitKeysAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // allowedKeysPlugin narrows a request to the keys its virtual key may use, as governance does,
 // and records the key each unit was billed on.
 type allowedKeysPlugin struct {
@@ -931,6 +941,16 @@ func (a twoLiveProvidersAccount) GetConfiguredRelays() ([]string, error) {
 
 // GetConfigForRelay finds no relay: this account configures none.
 func (a twoLiveProvidersAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error) {
+	return nil, nil
+}
+
+// GetConfiguredAgents serves no agent registrations.
+func (a twoLiveProvidersAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a twoLiveProvidersAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
 	return nil, nil
 }
 

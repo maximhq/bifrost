@@ -140,6 +140,16 @@ func (a azureRouteTestAccount) GetConfigForRelay(string) (*schemas.RelayConfig, 
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (a azureRouteTestAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a azureRouteTestAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 func newAzureRouteTestRouter(t *testing.T, account azureRouteTestAccount, plugins ...schemas.LLMPlugin) *router.Router {
 	t.Helper()
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{

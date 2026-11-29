@@ -64,6 +64,16 @@ func (baseAccount *BaseAccount) GetConfigForRelay(string) (*schemas.RelayConfig,
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (baseAccount *BaseAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (baseAccount *BaseAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 // TestMockerPlugin_GetName tests the plugin name
 func TestMockerPlugin_GetName(t *testing.T) {
 	plugin, err := Init(MockerConfig{})

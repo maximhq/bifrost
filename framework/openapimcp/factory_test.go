@@ -94,6 +94,16 @@ func (a oneClientAccount) GetConfigForRelay(string) (*schemas.RelayConfig, error
 	return nil, nil
 }
 
+// GetConfiguredAgents serves no agent registrations.
+func (a oneClientAccount) GetConfiguredAgents() ([]string, error) {
+	return nil, nil
+}
+
+// GetConfigForAgent serves no agent registration.
+func (a oneClientAccount) GetConfigForAgent(string) (*schemas.AgentRegistration, error) {
+	return nil, nil
+}
+
 func TestFactory_EndToEndThroughCoreManager(t *testing.T) {
 	var got struct {
 		path, query, auth, static string

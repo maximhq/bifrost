@@ -8,9 +8,6 @@
 # table and its cache), telemetry (request-path telemetry), queued (a crossing to move: the database
 # work goes to the handler and the memory work to the manager).
 
-handlerrefresh	handlers	AgentGatewayHandler.ReloadRegistration	queued: applies a registration written elsewhere; moves to the agent manager
-handlerrefresh	handlers	AgentGatewayHandler.ResyncFromStore	queued: has no caller; to be removed
-handlerrefresh	handlers	AgentGatewayHandler.refreshAgent	queued: the registration refresh moves to the agent manager
 handlerrefresh	handlers	MCPHandler.refreshMCPClientRow	queued: the client row refresh moves to the MCP manager
 managerwrite	server	BifrostHTTPServer.DisableMCPClient via Config.DisableMCPClient	queued: has no caller; to be removed
 managerwrite	server	BifrostHTTPServer.EnableMCPClient via Config.EnableMCPClient	queued: has no caller; to be removed
@@ -22,7 +19,6 @@ managerwrite	server	BifrostHTTPServer.ReloadProvider via ConfigStore.UpdateStatu
 managerwrite	server	BifrostHTTPServer.UpdateSyncConfig via ConfigStore.UpdateStatus	state: the key status a model listing records
 managerwrite	server	BifrostHTTPServer.UpsertModelPricingAttributes via ConfigStore.UpsertModelPricingAttributes	queued: the handler runs the transaction; the manager reloads pricing
 corestore	core	SessionAffinityStore	state: the routes and keys session affinity keeps between requests
-corestore	core/agent	PushStore	state: the push configs and deliveries the agent runtime owns
-corestore	core/agent	Store	queued: the agent runtime is to read its registrations through the account
+corestore	core/schemas	AgentPushStore	state: the push configs and deliveries the agent runtime owns
 corestore	core/schemas	MCPCredentialStore	state: the per-call MCP credentials the runtime resolves
 corestore	core/schemas	MCPDiscoveryStore	state: the MCP tool discoveries the runtime makes
