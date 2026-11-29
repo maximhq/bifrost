@@ -1523,6 +1523,7 @@ func TestUpdateConfig_BrowserBaseURLChangeNeedsAdminSession(t *testing.T) {
 	SetLogger(&mockLogger{})
 	cfg := newTestOAuth2Config(t, newRealOAuth2Store(t), configtables.MCPServerAuthModeOAuth, false)
 	cfg.ClientConfig.OAuth2ServerConfig.BrowserBaseURL = schemas.NewSecretVar(testBrowserBase)
+	require.NoError(t, cfg.ConfigStore.UpdateClientConfig(context.Background(), cfg.ClientConfig))
 	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	put := func(browser string) *fasthttp.RequestCtx {
 		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"` + testIssuer + `","browser_base_url":"` + browser + `"}}}`)
@@ -1546,6 +1547,7 @@ func TestUpdateConfig_BrowserBaseURLChangeNeedsAdminSession(t *testing.T) {
 func TestUpdateConfig_AdditionalIssuers(t *testing.T) {
 	SetLogger(&mockLogger{})
 	cfg := withTunnelIssuer(newTestOAuth2Config(t, newRealOAuth2Store(t), configtables.MCPServerAuthModeOAuth, false))
+	require.NoError(t, cfg.ConfigStore.UpdateClientConfig(context.Background(), cfg.ClientConfig))
 	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 	put := func(issuers string, bypassed bool) *fasthttp.RequestCtx {
 		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"` + testIssuer + `","additional_issuer_urls":` + issuers + `}}}`)

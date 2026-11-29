@@ -1702,6 +1702,11 @@ func (m *MockConfigStore) GetDatasheetOverrideByID(ctx context.Context, id strin
 	return nil, configstore.ErrNotFound
 }
 
+// GetDatasheetOverrideByTarget reports that no override is stored for the target.
+func (m *MockConfigStore) GetDatasheetOverrideByTarget(ctx context.Context, provider, model, mode string, tx ...*gorm.DB) (*tables.TableDatasheetOverride, error) {
+	return nil, configstore.ErrNotFound
+}
+
 func (m *MockConfigStore) UpsertDatasheetOverride(ctx context.Context, override *tables.TableDatasheetOverride, tx ...*gorm.DB) error {
 	return nil
 }
@@ -25976,7 +25981,7 @@ func TestRegisterFeatureFlags_WarpDefaultsPerBuildAndIsIdempotent(t *testing.T) 
 	oss, err := featureflags.New(newLiveStoreForTest(t), featureflags.Config{})
 	require.NoError(t, err)
 	require.True(t, oss.IsEnabled(FeatureFlagWarp))
-	_, err = oss.Set(context.Background(), FeatureFlagWarp, false)
+	_, err = oss.Set(context.Background(), FeatureFlagWarp, false, time.Now().UnixNano())
 	require.NoError(t, err)
 	require.False(t, oss.IsEnabled(FeatureFlagWarp), "an OSS operator can still turn Warp off")
 
@@ -25986,7 +25991,7 @@ func TestRegisterFeatureFlags_WarpDefaultsPerBuildAndIsIdempotent(t *testing.T) 
 	status, err := enterprise.Status(FeatureFlagWarp)
 	require.NoError(t, err)
 	require.False(t, status.Default, "the reported default is the enterprise one")
-	_, err = enterprise.Set(context.Background(), FeatureFlagWarp, true)
+	_, err = enterprise.Set(context.Background(), FeatureFlagWarp, true, time.Now().UnixNano())
 	require.NoError(t, err)
 	require.True(t, enterprise.IsEnabled(FeatureFlagWarp))
 }
@@ -26007,7 +26012,7 @@ func TestRegisterFeatureFlags_PhraseSuggestionsOffByDefault(t *testing.T) {
 		store, err := featureflags.New(newLiveStoreForTest(t), featureflags.Config{IsEnterprise: isEnterprise})
 		require.NoError(t, err)
 		require.False(t, store.IsEnabled(FeatureFlagPhraseSuggestions), "enterprise=%v", isEnterprise)
-		_, err = store.Set(context.Background(), FeatureFlagPhraseSuggestions, true)
+		_, err = store.Set(context.Background(), FeatureFlagPhraseSuggestions, true, time.Now().UnixNano())
 		require.NoError(t, err)
 		require.True(t, store.IsEnabled(FeatureFlagPhraseSuggestions), "enterprise=%v: an operator can turn it on", isEnterprise)
 	}

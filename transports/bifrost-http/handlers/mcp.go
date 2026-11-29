@@ -3552,6 +3552,25 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 	})
 }
 
+// storedMCPClientConfig reads MCP client id's stored row and converts it with the live store's
+// loader converter, for an update to merge onto. It returns the config, the row, and whether the
+// row exists. Without a config store it returns runtime, the live record, which is then the
+// client's only copy, and no row.
+func (h *MCPHandler) storedMCPClientConfig(ctx context.Context, id string, runtime *schemas.MCPClientConfig) (*schemas.MCPClientConfig, *configstoreTables.TableMCPClient, bool, error) {
+	if h.store.ConfigStore == nil {
+		return runtime, nil, true, nil
+	}
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
+	if errors.Is(err, configstore.ErrNotFound) {
+		return nil, nil, false, nil
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	config := configstore.MCPClientConfigFromTable(row)
+	return &config, row, true, nil
+}
+
 // updateMCPClient handles PUT /api/mcp/client/{id} - Edit MCP client
 func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	id, err := getIDFromCtx(ctx)
@@ -3589,14 +3608,28 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Fetch existing config first — needed to resolve optional fields before validation.
-	// It keeps its pre-update values throughout: UpdateMCPClient below replaces the live
-	// store's record rather than changing this one.
-	existingConfig := findMCPClientConfig(h.store, id)
-	if existingConfig == nil {
+	// The stored row is the merge base: a field the request omits keeps what the database
+	// holds, never the live record, which may be behind a change another node made. Without a
+	// config store the live record is the client's only copy and serves as the base.
+	// runtimeConfig is the live record, kept for what compares with the running client and for
+	// the audit; it keeps its pre-update values throughout, since UpdateMCPClient below replaces
+	// the live store's record rather than changing this one. A client memory does not hold has no
+	// running client to update, so it answers 404 like one the database does not hold.
+	runtimeConfig := findMCPClientConfig(h.store, id)
+	if runtimeConfig == nil {
 		SendError(ctx, fasthttp.StatusNotFound, "MCP client not found")
 		return
 	}
-	before := auditMCPClient(h.store, existingConfig)
+	existingConfig, oldDBConfig, found, err := h.storedMCPClientConfig(ctx, id, runtimeConfig)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get existing mcp client config: %v", err))
+		return
+	}
+	if !found {
+		SendError(ctx, fasthttp.StatusNotFound, "MCP client not found")
+		return
+	}
+	before := auditMCPClient(h.store, runtimeConfig)
 	if rejectAWSSigV4IfAuthBypassed(ctx, "", req.AWSSigV4) {
 		return
 	}
@@ -3670,8 +3703,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// verified on enable instead, which dials for real.
 	sharedHeaderAuth := existingConfig.AuthType == schemas.MCPAuthTypeHeaders || existingConfig.AuthType == schemas.MCPAuthTypeNone
 	remoteTransport := existingConfig.ConnectionType == schemas.MCPConnectionTypeHTTP || existingConfig.ConnectionType == schemas.MCPConnectionTypeSSE
-	staticHeadersChanged := sharedHeaderAuth && remoteTransport && !disabled &&
-		req.Headers != nil && !mcpHeadersEqual(existingConfig.Headers, headers)
+	// Whether an edit changes the connection compares with the running client, not the stored
+	// row: a row another process wrote may be ahead of what this client dials with. That holds for
+	// settings the request leaves out too, since the update takes the stored ones.
+	staticHeadersChanged := sharedHeaderAuth && remoteTransport && !disabled && !mcpHeadersEqual(runtimeConfig.Headers, headers)
 
 	// TLSConfig: if omitted keep existing; if provided, restore raw CACertPEM when the
 	// incoming value is the redacted placeholder returned by the API.
@@ -3697,13 +3732,13 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// it takes the same path: tried first where the pre-flight can reach the
 	// upstream with the client's own credential (headers and none), then
 	// applied by redialing.
-	tlsChanged := remoteTransport && !disabled && !mcpTLSConfigEqual(existingConfig.TLSConfig, tlsConfig)
+	tlsChanged := remoteTransport && !disabled && !mcpTLSConfigEqual(runtimeConfig.TLSConfig, tlsConfig)
 	preflightConnectionEdit := staticHeadersChanged || (tlsChanged && sharedHeaderAuth)
 	// An aws_sigv4 client's headers are set on its live connection too. They aren't
 	// checked against the server first: VerifyHeadersConnection doesn't sign.
 	sigV4HeadersChanged := existingConfig.AuthType == schemas.MCPAuthTypeAWSSigV4 && remoteTransport && !disabled &&
-		req.Headers != nil && !mcpHeadersEqual(existingConfig.Headers, headers)
-	connectionEditChanged := (staticHeadersChanged || sigV4HeadersChanged || tlsChanged) && !existingConfig.Disabled
+		!mcpHeadersEqual(runtimeConfig.Headers, headers)
+	connectionEditChanged := (staticHeadersChanged || sigV4HeadersChanged || tlsChanged) && !runtimeConfig.Disabled
 	resolvedMaxProtocolVersion := existingConfig.MaxProtocolVersion
 	if req.MaxProtocolVersion != nil {
 		if err := schemas.ValidateMCPMaxProtocolVersion("max_protocol_version", *req.MaxProtocolVersion); err != nil {
@@ -3984,7 +4019,6 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 				return
 			}
 			clientCredentials = resolved
-			connectionEditChanged = connectionEditChanged || !existingConfig.Disabled
 		}
 	}
 
@@ -4004,9 +4038,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		}
 		if !req.AWSSigV4.Equal(existingConfig.AWSSigV4) {
 			awsSigV4 = req.AWSSigV4
-			connectionEditChanged = connectionEditChanged || !existingConfig.Disabled
 		}
 	}
+	connectionEditChanged = connectionEditChanged || (!runtimeConfig.Disabled &&
+		(!clientCredentials.Equal(runtimeConfig.ClientCredentials) || !awsSigV4.Equal(runtimeConfig.AWSSigV4)))
 	if existingConfig.AuthType == schemas.MCPAuthTypeAWSSigV4 {
 		headers, extras := existingConfig.Headers, existingConfig.AllowedExtraHeaders
 		if req.Headers != nil {
@@ -4196,22 +4231,12 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// UpdateMCPClient even run, would mean a later failure in either reports
 	// this request as failed while every holder was already signed out.
 
-	var oldDBConfig *configstoreTables.TableMCPClient
-	pendingVerification := existingConfig.PendingVerification
-	if h.store.ConfigStore != nil {
-		var err error
-		oldDBConfig, err = h.store.ConfigStore.GetMCPClientByID(ctx, id)
-		if err != nil {
-			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get existing mcp client config: %v", err))
-			return
-		}
-	}
 	// The request flips per_user_discovery when the value differs from the runtime's, or, when it
 	// sends the flag, from the stored one, which the store compares against: a committed flip whose
 	// read-back or runtime update failed leaves the two apart until the runtime catches up.
 	storedPerUserDiscovery := oldDBConfig != nil && oldDBConfig.PerUserDiscovery != nil && *oldDBConfig.PerUserDiscovery
 	wantPerUserDiscovery := perUserDiscovery != nil && *perUserDiscovery
-	perUserDiscoveryChanged := perUserDiscoveryOn(existingConfig) != wantPerUserDiscovery ||
+	perUserDiscoveryChanged := perUserDiscoveryOn(runtimeConfig) != wantPerUserDiscovery ||
 		(req.PerUserDiscovery != nil && oldDBConfig != nil && storedPerUserDiscovery != wantPerUserDiscovery)
 
 	perUserHeaderKeys := resolvePerUserHeaderKeys(existingConfig, req)
@@ -4315,7 +4340,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		AWSSigV4:               awsSigV4,
 		OpenAPIConfig:          resolvedOpenAPIConfig,
 		PerUserDiscovery:       perUserDiscovery,
-		PendingVerification:    pendingVerification,
+		PendingVerification:    existingConfig.PendingVerification,
 	}
 
 	if h.store.ConfigStore != nil {
@@ -4363,12 +4388,12 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			})
 			if err != nil {
 				// The flip committed with every resolved field of this request.
-				lib.RecordAuditChange(ctx, "mcp_client.updated", "mcp_client", id, name, before, auditMCPClient(h.store, mcpClientAfterUpdate(existingConfig, schemasConfig)))
+				lib.RecordAuditChange(ctx, "mcp_client.updated", "mcp_client", id, name, before, auditMCPClient(h.store, mcpClientAfterUpdate(runtimeConfig, schemasConfig)))
 				logger.Error(fmt.Sprintf("per_user_discovery of MCP client %s was changed, but reading the client back failed, so the running client does not have the change yet; the same request sent again applies it: %v", id, err))
 				sendReadBackFailure(ctx, err, "MCP client updated", func(error) { SendError(ctx, fasthttp.StatusNotFound, "MCP client not found") })
 				return
 			}
-			pendingVerification = stored.PendingVerification
+			schemasConfig.PendingVerification = stored.PendingVerification
 		}
 	}
 
@@ -4380,10 +4405,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// sides). UpdateMCPClient below applies the change live: it closes the
 	// persistent connection if this just became per-call, or dials one if it
 	// just became sticky.
-	wasPerCallConnection := h.manager.RequiresPerCallConnection(existingConfig)
+	wasPerCallConnection := h.manager.RequiresPerCallConnection(runtimeConfig)
 	isPerCallConnection := h.manager.RequiresPerCallConnection(schemasConfig)
-	// Snapshotted now: existingConfig is the live entry the runtime update replaces.
-	afterConfig := *mcpClientAfterUpdate(existingConfig, schemasConfig)
+	// Snapshotted now: runtimeConfig is the live entry the runtime update replaces.
+	afterConfig := *mcpClientAfterUpdate(runtimeConfig, schemasConfig)
 	if req.PerUserDiscovery == nil && oldDBConfig != nil {
 		afterConfig.PerUserDiscovery = oldDBConfig.PerUserDiscovery // an omitted flag keeps the stored value, which can differ from the runtime's
 	}
