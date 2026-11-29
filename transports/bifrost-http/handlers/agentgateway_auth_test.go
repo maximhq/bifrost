@@ -1238,7 +1238,7 @@ func TestAgentGatewayRequiresExternalURL(t *testing.T) {
 	manager, err := agent.NewManager(context.Background(), &agentAuthStore{}, nil, "", http.DefaultClient, agent.ManagerConfig{})
 	require.NoError(t, err)
 	defer manager.Close()
-	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, &lib.Config{LiveStore: liveStoreForTest(t)}, pricingOverrideTestGovernanceManager{})
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, libtest.WithSettings(t, &lib.Config{}, libtest.Settings{}), pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
 	r := router.New()
 	shortCircuit := func(next fasthttp.RequestHandler) fasthttp.RequestHandler {

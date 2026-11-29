@@ -2171,7 +2171,7 @@ func TestReloadProxyConfigUpdatesHTTPClientFactory(t *testing.T) {
 	proxy := &configstoreTables.GlobalProxyConfig{Enabled: true, Type: network.GlobalProxyTypeHTTP, URL: "http://10.0.0.9:3128", EnableForAPI: true}
 	require.NoError(t, s.Config.ConfigStore.UpdateProxyConfig(context.Background(), proxy))
 
-	if err := s.ReloadProxyConfig(context.Background(), proxy); err != nil {
+	if err := s.ReloadProxyConfig(context.Background()); err != nil {
 		t.Fatalf("ReloadProxyConfig: %v", err)
 	}
 	got := factory.GetProxyConfig()
@@ -2197,7 +2197,7 @@ func TestReloadProxyConfigUpdatesConfigFactory(t *testing.T) {
 	s := &BifrostHTTPServer{Config: config}
 	proxy := &configstoreTables.GlobalProxyConfig{Enabled: true, Type: network.GlobalProxyTypeHTTP, URL: "http://10.0.0.9:3128", EnableForAPI: true}
 	require.NoError(t, config.ConfigStore.UpdateProxyConfig(context.Background(), proxy))
-	if err := s.ReloadProxyConfig(context.Background(), proxy); err != nil {
+	if err := s.ReloadProxyConfig(context.Background()); err != nil {
 		t.Fatalf("ReloadProxyConfig: %v", err)
 	}
 	if got := factory.GetProxyConfig(); got == nil || got.URL != proxy.URL {
@@ -2205,8 +2205,8 @@ func TestReloadProxyConfigUpdatesConfigFactory(t *testing.T) {
 	}
 }
 
-// TestReloadProxyConfigAcceptsRemoval pins that removing the global proxy (a nil config,
-// which enterprise passes on removal) clears it everywhere instead of panicking.
+// TestReloadProxyConfigAcceptsRemoval pins that with no proxy stored the reload clears the
+// global proxy everywhere instead of panicking.
 func TestReloadProxyConfigAcceptsRemoval(t *testing.T) {
 	prevLogger := logger
 	logger = noopTestLogger{}
@@ -2216,8 +2216,8 @@ func TestReloadProxyConfigAcceptsRemoval(t *testing.T) {
 	config := libtest.Config(t, nil, nil)
 	config.HTTPClientFactory = factory
 	s := &BifrostHTTPServer{Config: config}
-	if err := s.ReloadProxyConfig(context.Background(), nil); err != nil {
-		t.Fatalf("ReloadProxyConfig(nil): %v", err)
+	if err := s.ReloadProxyConfig(context.Background()); err != nil {
+		t.Fatalf("ReloadProxyConfig: %v", err)
 	}
 	if got := factory.GetProxyConfig(); got != nil {
 		t.Fatalf("factory proxy = %+v, want none after removal", got)
@@ -2551,7 +2551,7 @@ func TestIssue8212RetentionChange(t *testing.T) {
 
 				// Exercise the production route and the actual server reload callback.
 				r := router.New()
-				configHandler, err := handlers.NewConfigHandler(s, s, cfg)
+				configHandler, err := handlers.NewConfigHandler(s, cfg)
 				require.NoError(t, err)
 				configHandler.RegisterRoutes(r)
 				var req fasthttp.Request

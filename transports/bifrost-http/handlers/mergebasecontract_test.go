@@ -11,7 +11,6 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/featureflags"
-	"github.com/maximhq/bifrost/plugins/compat"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -153,7 +152,7 @@ func TestEveryPartialUpdateMergesOntoTheDatabase(t *testing.T) {
 		require.NoError(t, err)
 		stored.MCPOpenAPIMaxSpecMB = 16
 		require.NoError(t, store.UpdateClientConfig(bgCtx(), stored))
-		h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}, pluginManager: noopPluginManager{}}
+		h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
 
 		save := putConfigCtx(`{"client_config":{"log_retention_days":7}}`)
 		h.updateConfig(save)
@@ -172,7 +171,7 @@ func TestEveryPartialUpdateMergesOntoTheDatabase(t *testing.T) {
 		stored, err := store.GetClientConfig(bgCtx())
 		require.NoError(t, err)
 		require.Nil(t, stored, "the fixture's row is gone")
-		h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}, pluginManager: noopPluginManager{}}
+		h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
 
 		save := putConfigCtx(`{"client_config":{"log_retention_days":7}}`)
 		h.updateConfig(save)
@@ -183,44 +182,6 @@ func TestEveryPartialUpdateMergesOntoTheDatabase(t *testing.T) {
 		assert.Zero(t, saved.MCPOpenAPIMaxSpecMB, "the update merges onto the defaults, not onto memory")
 		assert.Equal(t, 7, saved.LogRetentionDays)
 	})
-}
-
-// compatReloads is a plugin manager that records the configs the compat plugin is reloaded with.
-type compatReloads struct {
-	noopPluginManager
-	configs []any
-}
-
-// ReloadPlugin records the compat plugin's config.
-func (m *compatReloads) ReloadPlugin(_ context.Context, name string, _ *string, config any, _ *schemas.PluginPlacement, _ *int) error {
-	if name == compat.PluginName {
-		m.configs = append(m.configs, config)
-	}
-	return nil
-}
-
-// TestAConfigSaveReloadsTheCompatPluginWhenItRunsOtherSettings: whether a save reloads the compat
-// plugin is decided by the settings the plugin runs, so a save whose values the database already
-// holds still reaches a plugin that runs others.
-func TestAConfigSaveReloadsTheCompatPluginWhenItRunsOtherSettings(t *testing.T) {
-	SetLogger(&mockLogger{})
-	store := newRealOAuth2Store(t)
-	cfg := newTestOAuth2Config(t, store, configstoreTables.MCPServerAuthModeHeaders, false)
-	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientSettings()))
-	stored, err := store.GetClientConfig(bgCtx())
-	require.NoError(t, err)
-	stored.Compat = configstore.CompatConfig{ConvertTextToChat: true}
-	require.NoError(t, store.UpdateClientConfig(bgCtx(), stored))
-	plugins := &compatReloads{}
-	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: plugins}
-
-	sent, err := json.Marshal(map[string]any{"client_config": map[string]any{"log_retention_days": 7, "compat": stored.Compat}})
-	require.NoError(t, err)
-	save := putConfigCtx(string(sent))
-	h.updateConfig(save)
-	require.Equal(t, fasthttp.StatusOK, save.Response.StatusCode(), string(save.Response.Body()))
-	require.Len(t, plugins.configs, 1, "the plugin runs the settings memory holds, not the stored ones")
-	assert.True(t, plugins.configs[0].(*compat.Config).ConvertTextToChat)
 }
 
 // flagWriteLog records, in order, a feature flag's database writes and its announcements to peers.
