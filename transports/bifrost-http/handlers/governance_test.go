@@ -43,6 +43,11 @@ func (m *mockGovernanceManagerForVK) GetGovernanceData(ctx context.Context) *gov
 	return m.data
 }
 
+// OverlayLiveUsage changes nothing: the mock has no governance store.
+func (m *mockGovernanceManagerForVK) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
+}
+
 // mockConfigStoreForVK embeds the interface so unimplemented methods panic.
 // Only GetVirtualKeysPaginated is called in the paginated path.
 type mockConfigStoreForVK struct {
@@ -169,6 +174,21 @@ type mockRotateGovernanceManager struct {
 	store     *mockRotateConfigStore
 	reloadIDs []string
 	reloadErr error
+	// liveBudgetUsage stands in for a governance store's usage, by budget ID; nil means none is loaded.
+	liveBudgetUsage map[string]float64
+}
+
+// OverlayLiveUsage gives each budget the usage liveBudgetUsage holds for its ID, as a governance
+// store would, and changes nothing when liveBudgetUsage is nil.
+func (m *mockRotateGovernanceManager) OverlayLiveUsage(_ context.Context, budgets [][]configstoreTables.TableBudget, _ []*configstoreTables.TableRateLimit) bool {
+	for _, group := range budgets {
+		for i := range group {
+			if usage, ok := m.liveBudgetUsage[group[i].ID]; ok {
+				group[i].CurrentUsage = usage
+			}
+		}
+	}
+	return m.liveBudgetUsage != nil
 }
 
 // budgetOverrideTestGovernanceManager records reloads after budget override mutations.
@@ -176,6 +196,11 @@ type budgetOverrideTestGovernanceManager struct {
 	GovernanceManager
 	store     configstore.ConfigStore
 	reloadIDs []string
+}
+
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*budgetOverrideTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
 }
 
 // ReloadVirtualKey records the reload and returns the current persisted virtual key.
@@ -649,6 +674,11 @@ func TestVirtualKeyContentLoggingRoundTrip(t *testing.T) {
 type modelConfigTestGovernanceManager struct {
 	GovernanceManager
 	store configstore.ConfigStore
+}
+
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*modelConfigTestGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
 }
 
 func (m *modelConfigTestGovernanceManager) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
@@ -2055,6 +2085,48 @@ func TestRotateVirtualKeys_ReloadFailureCountsAsRotated(t *testing.T) {
 	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
 	if len(changes) != 1 {
 		t.Fatalf("expected one audit change, got %#v", changes)
+	}
+}
+
+// TestRotateVirtualKeys_ReloadFailureShowsLiveUsage checks that a bulk rotation whose reload fails
+// still answers the key's budgets with the usage the governance store counts, not the stored usage.
+func TestRotateVirtualKeys_ReloadFailureShowsLiveUsage(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	store := &mockRotateConfigStore{
+		virtualKeys: map[string]*configstoreTables.TableVirtualKey{
+			"vk-1": {
+				ID: "vk-1", Name: "One", Value: *schemas.NewSecretVar("sk-bf-old"),
+				Budgets: []configstoreTables.TableBudget{{ID: "budget-1", CurrentUsage: 1}},
+			},
+		},
+	}
+	manager := &mockRotateGovernanceManager{store: store, reloadErr: errors.New("reload failed"), liveBudgetUsage: map[string]float64{"budget-1": 7}}
+	h := &GovernanceHandler{configStore: store, manager: manager, live: livestoretest.WithClientSettings(t, store.clientConfig)}
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetBody([]byte(`{"ids":["vk-1"]}`))
+	h.rotateVirtualKeys(ctx)
+
+	if ctx.Response.StatusCode() != 200 {
+		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	var resp struct {
+		VirtualKeys []struct {
+			Budgets []struct {
+				CurrentUsage float64 `json:"current_usage"`
+			} `json:"budgets"`
+		} `json:"virtual_keys"`
+		Loaded map[string]bool `json:"loaded"`
+	}
+	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if loaded, ok := resp.Loaded["vk-1"]; !ok || loaded {
+		t.Fatalf("expected vk-1 rotated with loaded false, got %s", string(ctx.Response.Body()))
+	}
+	if len(resp.VirtualKeys) != 1 || len(resp.VirtualKeys[0].Budgets) != 1 || resp.VirtualKeys[0].Budgets[0].CurrentUsage != 7 {
+		t.Fatalf("expected the budget to show the live usage 7, got %s", string(ctx.Response.Body()))
 	}
 }
 
@@ -4145,6 +4217,11 @@ type mockCustomerGovernanceManager struct {
 	// "alignment was already on and nothing needed adopting".
 	adoptedBudgetIDs []string
 	adoptCalls       int
+}
+
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*mockCustomerGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
 }
 
 func (m *mockCustomerGovernanceManager) AdoptCalendarAlignmentInMemory(_ context.Context, _ BudgetUsageResetOwner, budgetIDs []string, _ []string) error {
@@ -6309,6 +6386,11 @@ func TestDeleteTeamAndCustomerDeleteTheRowBeforeRemovingTheRecord(t *testing.T) 
 type createReloadFailureGovernanceManager struct {
 	GovernanceManager
 	reloadIDs []string
+}
+
+// OverlayLiveUsage changes nothing: the fake has no governance store.
+func (*createReloadFailureGovernanceManager) OverlayLiveUsage(context.Context, [][]configstoreTables.TableBudget, []*configstoreTables.TableRateLimit) bool {
+	return false
 }
 
 // errCreateReload is what every reload of createReloadFailureGovernanceManager answers.
