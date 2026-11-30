@@ -657,6 +657,10 @@ test.describe("Providers", () => {
       providersPage,
       page,
     }) => {
+      // OpenAI is always listed, so once it shows the provider list has rendered.
+      await expect(providersPage.getProviderItem("openai")).toBeVisible({
+        timeout: 15000,
+      });
       if (!(await providersPage.providerExists("assetfeed"))) {
         // Registered before the click so cleanup runs even if the add times out.
         createdProviders.push("assetfeed");
