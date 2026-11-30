@@ -89,7 +89,19 @@ test.describe('Routers', () => {
           routers.push(created)
           return route.fulfill({ json: created })
         }
-        return route.fulfill({ json: { routers, count: routers.length } })
+        // Search, the status filter (enabled=true or false) and paging are applied on the gateway.
+        const params = new URL(route.request().url()).searchParams
+        const enabled = params.get('enabled')
+        const search = (params.get('search') ?? '').toLowerCase()
+        const offset = Number(params.get('offset') ?? 0)
+        const limit = Number(params.get('limit') ?? 25)
+        const matching = routers.filter(
+          (router) =>
+            (enabled === null || String(router.routing.enabled) === enabled) &&
+            [router.id, router.name, router.description].some((field) => String(field ?? '').toLowerCase().includes(search)),
+        )
+        const listed = matching.slice(offset, offset + limit)
+        return route.fulfill({ json: { routers: listed, count: listed.length, total_count: matching.length, limit, offset } })
       },
     )
     await page.route(
@@ -214,18 +226,41 @@ test.describe('Routers', () => {
     await page.unrouteAll({ behavior: 'ignoreErrors' })
   })
 
-  test('should list routers with their classifier, scope, priority, traffic and switch', async ({ page }) => {
+  test('should list routers with their classifier, scope, priority and switch, leaving traffic to each router page', async ({ page }) => {
     await page.goto('/workspace/model-routers')
     const support = page.getByTestId('model-router-row-support')
     await expect(support).toContainText('Decision model')
     await expect(support).toContainText('Team')
     await expect(support).toContainText('2')
-    await expect(support).toContainText('41,960')
+    await expect(support).not.toContainText('41,960')
+    await expect(page.getByTestId('model-routers-filter-daterange')).toHaveCount(0)
     await expect(page.getByTestId('model-router-enabled-support-switch')).toBeChecked()
 
     const billing = page.getByTestId('model-router-row-billing')
     await expect(billing).toContainText('LLM classifier')
     await expect(page.getByTestId('model-router-enabled-billing-switch')).not.toBeChecked()
+  })
+
+  test('should page through the routers 25 at a time, read from the gateway a page at a time', async ({ page }) => {
+    for (let i = routers.length; i < 30; i++) {
+      routers.push({ ...structuredClone(routers[0]), id: `bulk-${String(i).padStart(2, '0')}`, name: `Bulk ${i}` })
+    }
+    await page.goto('/workspace/model-routers')
+    await expect(page.getByTestId('model-routers-pagination')).toContainText('1-25 of 30')
+    await expect(page.getByTestId('model-routers-pagination-prev-btn')).toBeDisabled()
+
+    const secondPage = page.waitForRequest(
+      (request) => new URL(request.url()).pathname === '/api/routing/model-routers' && new URL(request.url()).searchParams.get('offset') === '25',
+    )
+    await page.getByTestId('model-routers-pagination-next-btn').click()
+    await secondPage
+    await expect(page.getByTestId('model-routers-pagination')).toContainText('26-30 of 30')
+    await expect(page.getByTestId(`model-router-row-${routers[29].id}-targets`)).toBeVisible()
+    await expect(page.getByTestId(`model-router-row-${routers[0].id}-targets`)).toHaveCount(0)
+    await expect(page.getByTestId('model-routers-pagination-next-btn')).toBeDisabled()
+
+    await page.getByTestId('model-routers-pagination-prev-btn').click()
+    await expect(page.getByTestId(`model-router-row-${routers[0].id}-targets`)).toBeVisible()
   })
 
   test('should turn a router on from the list, sending only the switch', async ({ page }) => {
@@ -502,19 +537,25 @@ test.describe('Routers', () => {
     await expect(page.getByTestId('model-router-migrated')).toHaveText('Migrated')
   })
 
-  test('should show where each router sends requests', async ({ page }) => {
+  test('should show what each router takes and where it sends it, and filter the list by status', async ({ page }) => {
     await page.goto('/workspace/model-routers')
-    // A conditional router shows its heaviest target and how many more it has.
-    await expect(page.getByTestId('model-router-row-eu-azure-routes').getByText('gpt-4o', { exact: true })).toBeVisible()
-    await expect(page.getByTestId('model-router-row-eu-azure-routes')).toContainText('+1 more')
+    // A conditional router shows its heaviest target, provider and model, and how many more it has.
+    await expect(page.getByTestId('model-router-row-eu-azure-targets').getByText('OpenAI / gpt-4o', { exact: true })).toBeVisible()
+    await expect(page.getByTestId('model-router-row-eu-azure-targets')).toContainText('+1 more target')
     // A classifier router shows one chip per tier, and hovering one lists the tier's models.
-    await expect(page.getByTestId('model-router-row-support-routes')).toContainText('1 model')
     await page.getByTestId('model-router-row-support-tier-medium').hover()
-    await expect(page.getByRole('tooltip')).toContainText('openai/gpt-4o-mini')
-    // A tier without a target says what the router does with its requests.
-    await expect(page.getByTestId('model-router-row-general-routes')).toContainText('0 models')
-    await page.getByTestId('model-router-row-general-tier-simple').hover()
-    await expect(page.getByRole('tooltip')).toContainText("Keep the request's model")
+    await expect(page.getByRole('tooltip')).toContainText('OpenAI / gpt-4o-mini')
+    // A classifier router with no model yet says so.
+    await expect(page.getByTestId('model-router-row-general-targets')).toContainText('Not set up yet')
+    // The condition a router takes requests on, or every request in its scope.
+    await expect(page.getByTestId('model-router-row-support-condition')).toContainText('model == "support-assistant"')
+    await expect(page.getByTestId('model-router-row-general-type')).toContainText('Every request in scope')
+
+    await page.getByTestId('model-routers-status-filter').click()
+    await page.getByRole('option', { name: 'Enabled' }).click()
+    await expect(page).toHaveURL(/status=enabled/)
+    await expect(page.getByTestId('model-router-row-support')).toBeVisible()
+    await expect(page.getByTestId('model-router-row-general')).toHaveCount(0)
   })
 
   test('should edit a conditional router in its sheet from its row, and save its targets there', async ({ page }) => {
@@ -693,6 +734,26 @@ test.describe('Routers', () => {
     await page.getByTestId('model-router-sheet-save-button').click()
     await expect(sheet.getByTestId('model-router-ttft-error')).toBeVisible()
     expect(targetBodies).toHaveLength(0)
+  })
+
+  test('should start a status filter on its first page, also when going back to it', async ({ page }) => {
+    // 80 routers, 40 of them on, read a page at a time.
+    await page.route(
+      (url) => url.pathname === '/api/routing/model-routers',
+      (route) => {
+        const enabled = new URL(route.request().url()).searchParams.get('enabled')
+        return route.fulfill({ json: { routers, count: routers.length, total_count: enabled ? 40 : 80 } })
+      },
+    )
+    await page.goto('/workspace/model-routers')
+    await page.getByTestId('model-routers-pagination-next-btn').click()
+    await expect(page.getByTestId('model-routers-pagination-prev-btn')).toBeEnabled()
+    await page.getByTestId('model-routers-status-filter').click()
+    await page.getByRole('option', { name: 'Enabled' }).click()
+    await expect(page.getByTestId('model-routers-pagination-prev-btn')).toBeDisabled()
+    await page.getByTestId('model-routers-status-filter').click()
+    await page.getByRole('option', { name: 'All statuses' }).click()
+    await expect(page.getByTestId('model-routers-pagination-prev-btn')).toBeDisabled()
   })
 
   test('should draw the routers in the routing tree', async ({ page }) => {

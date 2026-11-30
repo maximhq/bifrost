@@ -46,6 +46,7 @@ import {
 	ModelRouter,
 	ModelRouterDefaults,
 	ModelRouterList,
+	ModelRouterListQuery,
 	ModelRouterRouting,
 	ModelRouterTarget,
 	SemanticStatusInfo,
@@ -882,8 +883,18 @@ export const governanceApi = baseApi.injectEndpoints({
 		// Model routers.
 		// A router's classifier, targets and routing are saved on separate
 		// endpoints, so saving one never changes the others.
-		getModelRouters: builder.query<ModelRouterList, void>({
-			query: () => ({ url: "/routing/model-routers", method: "GET" }),
+		getModelRouters: builder.query<ModelRouterList, ModelRouterListQuery | void>({
+			query: (params) => ({
+				url: "/routing/model-routers",
+				method: "GET",
+				params: {
+					...(params?.limit && { limit: params.limit }),
+					...(params?.offset !== undefined && { offset: params.offset }),
+					...(params?.search && { search: params.search }),
+					...(params?.enabled !== undefined && { enabled: params.enabled }),
+					...(params?.include_keywords !== undefined && { include_keywords: params.include_keywords }),
+				},
+			}),
 			providesTags: ["ModelRouters"],
 		}),
 		getModelRouter: builder.query<ModelRouter, string>({

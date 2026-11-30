@@ -253,6 +253,22 @@ export interface ModelRouterDefaults {
 export interface ModelRouterList {
 	routers: ModelRouter[];
 	count: number;
+	// Set on a page: how many routers match the search, and the page asked for.
+	total_count?: number;
+	limit?: number;
+	offset?: number;
+}
+
+// ModelRouterListQuery pages, searches and filters the routers list, as the
+// routing rule list was paged. enabled lists only the routers on (true) or off
+// (false). include_keywords: false leaves each router's classifier keywords
+// out, for a list that does not show them.
+export interface ModelRouterListQuery {
+	limit?: number;
+	offset?: number;
+	search?: string;
+	enabled?: boolean;
+	include_keywords?: boolean;
 }
 
 export type KeywordListKey = keyof EditableKeywordConfig;
