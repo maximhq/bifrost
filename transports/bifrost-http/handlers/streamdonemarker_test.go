@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -259,6 +261,9 @@ func TestStreamIdleHarnessFixture(t *testing.T) {
 	fixtureCtx, stop := context.WithTimeout(t.Context(), 25*time.Second)
 	pauseStarted := make(chan struct{})
 	secondWritten := make(chan struct{})
+	terminalClosed := make(chan struct{})
+	markTerminalClosed := sync.OnceFunc(func() { close(terminalClosed) })
+	var chatUsed, retrieveUsed atomic.Bool
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -283,10 +288,10 @@ func TestStreamIdleHarnessFixture(t *testing.T) {
 			io.WriteString(w, `data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_idle_fixture","model":"gpt-4o-mini","status":"in_progress"}}`+"\n\n"+
 				`data: {"type":"error","sequence_number":1,"message":"terminal failure","code":"bifrost_terminal_error_fixture"}`+"\n\n")
 			w.(http.Flusher).Flush()
-			// Wait for the gateway to discard the incomplete body. A client
-			// timeout cannot satisfy the assertion that the response completes.
+			// Keep the incomplete body open until the gateway disconnects.
 			select {
 			case <-r.Context().Done():
+				markTerminalClosed()
 			case <-fixtureCtx.Done():
 			}
 		default:
@@ -315,6 +320,11 @@ func TestStreamIdleHarnessFixture(t *testing.T) {
 				schemas.Unmarshal(req.PostBody(), &payload) != nil || !payload.Stream || payload.Model != "openai/gpt-4o-mini" {
 				cancel()
 				req.Error("invalid chat fixture request", http.StatusBadRequest)
+				return
+			}
+			if !chatUsed.CompareAndSwap(false, true) {
+				cancel()
+				req.Error("chat fixture already used", http.StatusConflict)
 				return
 			}
 			paused := false
@@ -360,6 +370,11 @@ func TestStreamIdleHarnessFixture(t *testing.T) {
 				req.Error("invalid Responses fixture request", http.StatusBadRequest)
 				return
 			}
+			if !retrieveUsed.CompareAndSwap(false, true) {
+				cancel()
+				req.Error("Responses fixture already used", http.StatusConflict)
+				return
+			}
 			hook := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 				if err != nil {
 					// The SDK post-hook runner sets the request type before the HTTP writer sees the error.
@@ -367,6 +382,8 @@ func TestStreamIdleHarnessFixture(t *testing.T) {
 					timer := time.NewTimer(3 * idle)
 					defer timer.Stop()
 					select {
+					case <-terminalClosed:
+						t.Error("upstream disconnected during the terminal error post-hook")
 					case <-timer.C:
 					case <-ctx.Done():
 					}
@@ -403,6 +420,13 @@ func TestStreamIdleHarnessFixture(t *testing.T) {
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("live fixture collection assertions: %v\n%s", err, output)
+	}
+	closeTimer := time.NewTimer(2 * idle)
+	defer closeTimer.Stop()
+	select {
+	case <-terminalClosed:
+	case <-closeTimer.C:
+		t.Fatal("upstream did not disconnect after the terminal response was drained")
 	}
 	t.Logf("%s", output)
 }

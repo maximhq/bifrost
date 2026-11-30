@@ -1431,19 +1431,25 @@ if (streamIdleFixtureURL) {
     const request = row.request;
     const url = new URL(request.url.replace("{{baseUrl}}", fixture.origin));
     assert.equal(url.origin, fixture.origin);
+    const send = () => fetch(url, {
+      method: request.method,
+      headers: request.header.map(({ key, value }) => [key, value]),
+      body: request.body?.raw,
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
     const start = performance.now();
     try {
-      const response = await fetch(url, {
-        method: request.method,
-        headers: request.header.map(({ key, value }) => [key, value]),
-        body: request.body?.raw,
-        redirect: "error",
-        signal: AbortSignal.timeout(10_000),
-      });
+      const response = await send();
       const body = await response.text();
       const elapsed = performance.now() - start;
       test(`loopback HTTP fixture runs ${row.name}`, () => {
         assert.ok(runStreamAssertion(index, body, response.status, elapsed, response.headers.get("content-type")), body);
+      });
+      const repeated = await send();
+      const repeatedBody = await repeated.text();
+      test(`loopback HTTP fixture rejects a second request for ${row.name}`, () => {
+        assert.strictEqual(repeated.status, 409, repeatedBody);
       });
     } catch (error) {
       test(`loopback HTTP fixture runs ${row.name}`, () => { throw error; });
