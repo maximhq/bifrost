@@ -1530,6 +1530,63 @@ func (m *mockKVStore) Delete(key string) {
 	delete(m.data, key)
 }
 
+// A model-less Search or Fetch names no model to check, so governance admits it only on an access
+// that allows every model of the provider. Key selection must hold the keys to the same rule: a
+// key whose Models list gates models would otherwise serve the call through a narrowed allowance
+// the caller never made, while the model-bearing path refuses that same key.
+func TestSelectKeyFromProviderForModel_ModellessToolsSkipKeysThatGateModels(t *testing.T) {
+	for _, requestType := range []schemas.RequestType{schemas.SearchRequest, schemas.FetchRequest} {
+		t.Run(string(requestType), func(t *testing.T) {
+			account := NewMockAccount()
+			account.AddProvider(schemas.DeepSeek, 5, 1000)
+			account.SetKeysForProvider(schemas.DeepSeek, []schemas.Key{
+				{ID: "gates-one", Name: "Gates one model", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"deepseek-chat"}},
+				{ID: "gates-none", Name: "Gates every model out", Value: *schemas.NewSecretVar("sk-2"), Models: schemas.WhiteList{}},
+				{ID: "blacklists", Name: "Blacklists a model", Value: *schemas.NewSecretVar("sk-3"), Models: schemas.WhiteList{"*"}, BlacklistedModels: schemas.BlackList{"deepseek-chat"}},
+				{ID: "every-model", Name: "Allows every model", Value: *schemas.NewSecretVar("sk-4"), Models: schemas.WhiteList{"*"}},
+			})
+
+			bifrost, err := Init(context.Background(), schemas.BifrostConfig{
+				Account: account,
+				Logger:  NewDefaultLogger(schemas.LogLevelError),
+			})
+			if err != nil {
+				t.Fatalf("Init failed: %v", err)
+			}
+			defer bifrost.Shutdown()
+
+			pool, _, err := bifrost.selectKeyFromProviderForModelWithPool(
+				schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
+				requestType, schemas.DeepSeek, "", schemas.DeepSeek)
+			if err != nil {
+				t.Fatalf("selectKeyFromProviderForModelWithPool: %v", err)
+			}
+			var ids []string
+			for _, k := range pool {
+				ids = append(ids, k.ID)
+			}
+			if len(ids) != 1 || ids[0] != "every-model" {
+				t.Fatalf("model-less %s selected keys %v, want only the key that allows every model", requestType, ids)
+			}
+
+			// The same filter is the tools rule alone: a model-bearing request is untouched by it,
+			// and the gated key still serves the model it names.
+			chatPool, _, err := bifrost.selectKeyFromProviderForModelWithPool(
+				schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
+				schemas.ChatCompletionRequest, schemas.DeepSeek, "deepseek-chat", schemas.DeepSeek)
+			if err != nil {
+				t.Fatalf("selectKeyFromProviderForModelWithPool (chat): %v", err)
+			}
+			for _, k := range chatPool {
+				if k.ID == "gates-one" {
+					return
+				}
+			}
+			t.Fatalf("a chat request must still use the key that gates this model, got %v", chatPool)
+		})
+	}
+}
+
 // Test selectKeyFromProviderForModelWithPool with session stickiness: nothing is bound until a
 // request is served, and a bound key then comes back alone with rotation off.
 func TestSelectKeyFromProviderForModel_SessionStickiness(t *testing.T) {
@@ -9947,6 +10004,40 @@ func TestPatternKeyAliasTemplateFollowsSelectedKey(t *testing.T) {
 	}
 	if served["sk-us"] == 0 || served["sk-eu"] == 0 || served["sk-fail"] != 0 {
 		t.Errorf("served per key = %v, want both healthy keys used and the failing key never", served)
+	}
+}
+
+// The SDK reaches FetchRequest without passing through the HTTP route, so the URL rules the
+// route applies must hold here too: a provider is never asked to read a URL the gateway would
+// refuse from a client. Both paths use schemas.ValidateFetchURL.
+func TestFetchRequest_ValidatesTheURLBeforeDispatch(t *testing.T) {
+	bifrost := &Bifrost{}
+	cases := []struct {
+		name string
+		url  string
+	}{
+		{name: "empty", url: ""},
+		{name: "whitespace", url: "  "},
+		{name: "no scheme", url: "example.com/page"},
+		{name: "file scheme", url: "file:///etc/passwd"},
+		{name: "no host", url: "https://"},
+		{name: "credentials", url: "https://user:pass@example.com/page"},
+		{name: "too long", url: "https://example.com/" + strings.Repeat("a", schemas.MaxFetchURLLength)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp, bifrostErr := bifrost.FetchRequest(ctx, &schemas.BifrostFetchRequest{Provider: schemas.DeepSeek, URL: tc.url})
+			if resp != nil || bifrostErr == nil {
+				t.Fatalf("FetchRequest(%q) = (%v, %v), want a validation error before dispatch", tc.url, resp, bifrostErr)
+			}
+			if bifrostErr.Error == nil || bifrostErr.Error.Message == "" {
+				t.Fatalf("error = %+v, want the caller-facing reason", bifrostErr)
+			}
+		})
+	}
+	if err := schemas.ValidateFetchURL("https://example.com/page"); err != nil {
+		t.Fatalf("ValidateFetchURL(valid url) = %v, want nil", err)
 	}
 }
 

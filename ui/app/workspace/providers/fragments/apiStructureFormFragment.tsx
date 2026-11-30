@@ -17,6 +17,7 @@ import { toast } from "sonner";
 import { z } from "zod";
 import { buildProviderUpdatePayload } from "../views/utils";
 import { AllowedRequestsFields } from "./allowedRequestsFields";
+import { withToolsFlagDefaults } from "./apiStructureForm.utils";
 
 // Type for form data
 type FormCustomProviderConfig = z.infer<typeof formCustomProviderConfigSchema>;
@@ -60,17 +61,21 @@ const GATEWAY_ONLY_REQUEST_TYPES = [
 	"cached_content_delete",
 ];
 
-// formValuesFor shows the saved config: a stored allowed_requests block as stored,
-// or every request type allowed when none is stored. The initial values and every
-// reload both use it, so the form never shows defaults as if they were saved.
-const formValuesFor = (provider: ModelProvider): FormCustomProviderConfig => ({
-	base_provider_type: provider.custom_provider_config?.base_provider_type ?? "openai",
-	is_key_less: provider.custom_provider_config?.is_key_less ?? false,
-	does_not_send_done_marker: provider.custom_provider_config?.does_not_send_done_marker ?? false,
-	wait_for_usage: provider.custom_provider_config?.wait_for_usage ?? false,
-	allowed_requests: provider.custom_provider_config?.allowed_requests ?? allRequestsAllowed(),
-	request_path_overrides: provider.custom_provider_config?.request_path_overrides ?? undefined,
-});
+// formValuesFor shows the saved config: a stored allowed_requests block as stored, with
+// the tools flags a pre-flags block lacks filled false, or every request type allowed when
+// none is stored. The initial values and every reload both use it, so the form never shows
+// defaults as if they were saved.
+const formValuesFor = (provider: ModelProvider): FormCustomProviderConfig => {
+	const stored = withToolsFlagDefaults(provider.custom_provider_config);
+	return {
+		base_provider_type: provider.custom_provider_config?.base_provider_type ?? "openai",
+		is_key_less: provider.custom_provider_config?.is_key_less ?? false,
+		does_not_send_done_marker: provider.custom_provider_config?.does_not_send_done_marker ?? false,
+		wait_for_usage: provider.custom_provider_config?.wait_for_usage ?? false,
+		allowed_requests: stored?.allowed_requests ?? allRequestsAllowed(),
+		request_path_overrides: provider.custom_provider_config?.request_path_overrides ?? undefined,
+	};
+};
 
 // Standalone usage (for provider configuration tabs)
 interface Props {

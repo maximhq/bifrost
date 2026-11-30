@@ -1687,6 +1687,92 @@ func (bifrost *Bifrost) RerankRequest(ctx *schemas.BifrostContext, req *schemas.
 	return response.RerankResponse, nil
 }
 
+// SearchRequest sends a web search request to the specified provider's tools API.
+func (bifrost *Bifrost) SearchRequest(ctx *schemas.BifrostContext, req *schemas.BifrostSearchRequest) (*schemas.BifrostSearchResponse, *schemas.BifrostError) {
+	if req == nil {
+		return nil, &schemas.BifrostError{
+			IsBifrostError: false,
+			Error: &schemas.ErrorField{
+				Message: "search request is nil",
+			},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				RequestType: schemas.SearchRequest,
+			},
+		}
+	}
+	if strings.TrimSpace(req.Query) == "" {
+		return nil, &schemas.BifrostError{
+			IsBifrostError: false,
+			Error: &schemas.ErrorField{
+				Message: "query not provided for search request",
+			},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				RequestType: schemas.SearchRequest,
+			},
+		}
+	}
+	if req.MaxResults != nil && *req.MaxResults < 1 {
+		return nil, &schemas.BifrostError{
+			IsBifrostError: false,
+			Error: &schemas.ErrorField{
+				Message: "max_results must be at least 1 for search request",
+			},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				RequestType: schemas.SearchRequest,
+			},
+		}
+	}
+	bifrostReq := bifrost.getBifrostRequest()
+	bifrostReq.RequestType = schemas.SearchRequest
+	bifrostReq.SearchRequest = req
+
+	response, err := bifrost.handleRequest(ctx, bifrostReq)
+	if err != nil {
+		return nil, err
+	}
+	return response.SearchResponse, nil
+}
+
+// FetchRequest sends a page fetch request to the specified provider's tools API.
+func (bifrost *Bifrost) FetchRequest(ctx *schemas.BifrostContext, req *schemas.BifrostFetchRequest) (*schemas.BifrostFetchResponse, *schemas.BifrostError) {
+	if req == nil {
+		return nil, &schemas.BifrostError{
+			IsBifrostError: false,
+			Error: &schemas.ErrorField{
+				Message: "fetch request is nil",
+			},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				RequestType: schemas.FetchRequest,
+			},
+		}
+	}
+	// Normalize before validating so the URL that was checked is the URL that is dispatched:
+	// the HTTP route trims first, and the SDK path must not send whitespace the route drops.
+	req.URL = strings.TrimSpace(req.URL)
+	// The same checks the HTTP route applies: this entry point is reachable from the SDK, so a
+	// URL the route would refuse must not reach a provider just because it skipped the handler.
+	if err := schemas.ValidateFetchURL(req.URL); err != nil {
+		return nil, &schemas.BifrostError{
+			IsBifrostError: false,
+			Error: &schemas.ErrorField{
+				Message: err.Error(),
+			},
+			ExtraFields: schemas.BifrostErrorExtraFields{
+				RequestType: schemas.FetchRequest,
+			},
+		}
+	}
+	bifrostReq := bifrost.getBifrostRequest()
+	bifrostReq.RequestType = schemas.FetchRequest
+	bifrostReq.FetchRequest = req
+
+	response, err := bifrost.handleRequest(ctx, bifrostReq)
+	if err != nil {
+		return nil, err
+	}
+	return response.FetchResponse, nil
+}
+
 // DecisionRequest sends an decision request to the specified provider.
 func (bifrost *Bifrost) DecisionRequest(ctx *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 	if req == nil {
@@ -5973,6 +6059,22 @@ func (bifrost *Bifrost) prepareFallbackRequest(req *schemas.BifrostRequest, fall
 		tmp.Model = fallback.Model
 		fallbackReq.RerankRequest = &tmp
 	}
+	// Search and Fetch keep their arms even though only DeepSeek implements ToolsProvider
+	// today: a fallback to a provider without the capability returns the standard
+	// unsupported-operation error, which is honest, whereas a missing arm would silently
+	// re-run the primary and report it as a fallback (#6966).
+	if req.SearchRequest != nil {
+		tmp := *req.SearchRequest
+		tmp.Provider = fallback.Provider
+		tmp.Model = fallback.Model
+		fallbackReq.SearchRequest = &tmp
+	}
+	if req.FetchRequest != nil {
+		tmp := *req.FetchRequest
+		tmp.Provider = fallback.Provider
+		tmp.Model = fallback.Model
+		fallbackReq.FetchRequest = &tmp
+	}
 	if req.DecisionRequest != nil {
 		tmp := *req.DecisionRequest
 		tmp.Provider = fallback.Provider
@@ -9670,6 +9772,40 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 			return nil, bifrostError
 		}
 		response.RerankResponse = rerankResponse
+	case schemas.SearchRequest:
+		var customProviderConfig *schemas.CustomProviderConfig
+		if config != nil {
+			customProviderConfig = config.CustomProviderConfig
+		}
+		if bifrostError := providerUtils.CheckOperationAllowed(provider.GetProviderKey(), customProviderConfig, schemas.SearchRequest); bifrostError != nil {
+			return nil, bifrostError
+		}
+		tools, ok := provider.(schemas.ToolsProvider)
+		if !ok {
+			return nil, providerUtils.NewUnsupportedOperationError(schemas.SearchRequest, provider.GetProviderKey())
+		}
+		searchResponse, bifrostError := tools.Search(req.Context, key, req.SearchRequest)
+		if bifrostError != nil {
+			return nil, bifrostError
+		}
+		response.SearchResponse = searchResponse
+	case schemas.FetchRequest:
+		var customProviderConfig *schemas.CustomProviderConfig
+		if config != nil {
+			customProviderConfig = config.CustomProviderConfig
+		}
+		if bifrostError := providerUtils.CheckOperationAllowed(provider.GetProviderKey(), customProviderConfig, schemas.FetchRequest); bifrostError != nil {
+			return nil, bifrostError
+		}
+		tools, ok := provider.(schemas.ToolsProvider)
+		if !ok {
+			return nil, providerUtils.NewUnsupportedOperationError(schemas.FetchRequest, provider.GetProviderKey())
+		}
+		fetchResponse, bifrostError := tools.Fetch(req.Context, key, req.FetchRequest)
+		if bifrostError != nil {
+			return nil, bifrostError
+		}
+		response.FetchResponse = fetchResponse
 	case schemas.DecisionRequest:
 		var decisionResponse *schemas.BifrostDecisionResponse
 		var bifrostError *schemas.BifrostError
@@ -11268,6 +11404,8 @@ func resetBifrostRequest(req *schemas.BifrostRequest) {
 	req.CompactionRequest = nil
 	req.EmbeddingRequest = nil
 	req.RerankRequest = nil
+	req.SearchRequest = nil
+	req.FetchRequest = nil
 	req.DecisionRequest = nil
 	req.OCRRequest = nil
 	req.SpeechRequest = nil
@@ -11619,7 +11757,13 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 
 	// Skip model check conditions
 	// We can improve these conditions in the future
-	skipModelCheck := (model == "" && (isFileRequestType(requestType) || isBatchRequestType(requestType) || isContainerRequestType(requestType) || isCachedContentRequestType(requestType) || isModellessVideoRequestType(requestType) || isPassthroughRequestType(requestType) || requestType == schemas.LiveRequest || requestType == schemas.LiveContentRequest)) || requestType == schemas.ListModelsRequest || isResponsesLifecycleRequestType(requestType)
+	skipModelCheck := (model == "" && (isFileRequestType(requestType) || isBatchRequestType(requestType) || isContainerRequestType(requestType) || isCachedContentRequestType(requestType) || isModellessVideoRequestType(requestType) || isPassthroughRequestType(requestType) || isToolsRequestType(requestType) || requestType == schemas.LiveRequest || requestType == schemas.LiveContentRequest)) || requestType == schemas.ListModelsRequest || isResponsesLifecycleRequestType(requestType)
+	// A model-less Search or Fetch names no model to check, so the check it gets instead is the
+	// one governance settled the request on: only an access that allows every model of the
+	// provider reaches a model-less tools call (resolver.go). A key that gates models would
+	// then spend outside that promise, so key selection holds model-less tools calls to the
+	// same rule the access answered — every model, or nothing.
+	modelLessTools := model == "" && isToolsRequestType(requestType)
 	if skipModelCheck {
 		// When skipping model check: just verify keys are enabled and have values
 		for _, key := range keys {
@@ -11629,6 +11773,9 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 			}
 			if err := validateKey(baseProviderType, &key); err != nil {
 				bifrost.logger.Warn("error validating key %s (%s) for provider %s: %s, skipping key", key.Name, key.ID, providerKey, err.Error())
+				continue
+			}
+			if modelLessTools && !keyAllowsEveryModel(&key) {
 				continue
 			}
 			if strings.TrimSpace(key.Value.GetValue()) != "" || keyValueMayBeEmpty(baseProviderType, &key) {
@@ -11739,6 +11886,14 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 
 	// Normal case: return the full filtered pool with rotation enabled.
 	return supportedKeys, true, nil
+}
+
+// keyAllowsEveryModel reports whether a key's model permission gates nothing: its allow list is
+// ["*"] and its blacklist is empty. It is what a model-less Search or Fetch asks of a key, since
+// the request names no model to check and governance admits it only on an access that allows
+// every model of the provider. An empty allow list allows no model and so fails the test.
+func keyAllowsEveryModel(key *schemas.Key) bool {
+	return key.Models.IsUnrestricted() && key.BlacklistedModels.IsEmpty()
 }
 
 // keySupportsModel reports whether a key's allow list, deny list and vLLM served model admit model.

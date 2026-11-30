@@ -2,6 +2,7 @@ package logging
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -4478,6 +4479,99 @@ func TestApplyNonStreamingOutputToEntryContentLoggingEnabled(t *testing.T) {
 	}
 }
 
+// TestApplyNonStreamingOutputToEntryDropsToolsRawResponse verifies that Search and Fetch keep
+// their bodies out of the log store even when raw storage and content logging are enabled: a
+// Fetch with need_content returns whole page text, and a Search result can carry page content.
+// The caller's ExtraFields.RawResponse stays intact so the API response is unaffected.
+func TestApplyNonStreamingOutputToEntryDropsToolsRawResponse(t *testing.T) {
+	const pageText = "whole page text that must not be persisted"
+	rawBody := map[string]any{"content": pageText}
+
+	fetchResult := &schemas.BifrostResponse{
+		FetchResponse: &schemas.BifrostFetchResponse{
+			Title:       "example",
+			Content:     pageText,
+			ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.FetchRequest, RawResponse: rawBody},
+		},
+	}
+	searchResult := &schemas.BifrostResponse{
+		SearchResponse: &schemas.BifrostSearchResponse{
+			Results:     []schemas.BifrostSearchResult{{Title: "t", URL: "https://example.com", Content: pageText}},
+			ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.SearchRequest, RawResponse: rawBody},
+		},
+	}
+	chatResult := &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ChatCompletionRequest, RawResponse: rawBody},
+		},
+	}
+
+	tests := []struct {
+		name   string
+		result *schemas.BifrostResponse
+	}{
+		{name: "fetch drops the body", result: fetchResult},
+		{name: "search drops the body", result: searchResult},
+		{name: "chat keeps the body", result: chatResult},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plugin := &LoggerPlugin{}
+			entry := &logstore.Log{}
+
+			plugin.applyNonStreamingOutputToEntry(entry, tt.result, true, true)
+
+			if tt.result == chatResult {
+				require.NotEmpty(t, entry.RawResponse, "other request types keep raw-response persistence")
+				return
+			}
+			require.Empty(t, entry.RawResponse, "tools page text must not be persisted")
+			require.NotNil(t, tt.result.GetExtraFields().RawResponse, "the API response keeps its raw body")
+		})
+	}
+}
+
+// TestApplyNonStreamingOutputToEntrySearchKeepsCountNotPages pins what a Search row does keep: the
+// number of results it matched, and only that. Cost recomputation needs the count to tell a billed
+// Search from a free no-match one, so it is recorded whatever the content policy says — while the
+// result pages stay out of every content field, whatever the raw-storage setting.
+func TestApplyNonStreamingOutputToEntrySearchKeepsCountNotPages(t *testing.T) {
+	const pageText = "whole page text that must not be persisted"
+	searchResult := &schemas.BifrostResponse{
+		SearchResponse: &schemas.BifrostSearchResponse{
+			Results: []schemas.BifrostSearchResult{
+				{Title: "t1", URL: "https://example.com/1", Snippet: pageText, Content: pageText},
+				{Title: "t2", URL: "https://example.com/2", Snippet: pageText, Content: pageText},
+			},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.SearchRequest,
+				RawResponse: map[string]any{"results": []any{pageText}},
+			},
+		},
+	}
+
+	for _, contentLoggingEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("content logging %v", contentLoggingEnabled), func(t *testing.T) {
+			plugin := &LoggerPlugin{}
+			entry := &logstore.Log{}
+
+			plugin.applyNonStreamingOutputToEntry(entry, searchResult, true, contentLoggingEnabled)
+
+			require.NotNil(t, entry.SearchResultCount, "the count is a pricing input, recorded whatever the content policy")
+			require.Equal(t, 2, *entry.SearchResultCount)
+			require.Empty(t, entry.RawResponse, "the raw body is never stored for Search")
+			require.NoError(t, entry.SerializeFields())
+			for _, column := range []string{entry.RawRequest, entry.RawResponse, entry.OutputMessage, entry.ResponsesOutput, entry.Params, entry.ContentSummary} {
+				require.NotContains(t, column, pageText, "no page text may reach a log column")
+			}
+			serialized, err := json.Marshal(entry)
+			require.NoError(t, err)
+			require.NotContains(t, string(serialized), pageText, "no page text may reach a log column")
+		})
+	}
+}
+
 // TestApplyNonStreamingOutputToEntryVideoOutputs verifies that each video response lands in
 // its own log column. Generation, remix and retrieve all return BifrostVideoGenerationResponse,
 // so the request type is the only thing separating generation from retrieve.
@@ -7561,4 +7655,97 @@ func (a oneMCPClientAccount) GetConfigForMCPClientByName(name string) (*schemas.
 		return nil, fmt.Errorf("MCP client %s is not configured", name)
 	}
 	return a.client, nil
+}
+
+// TestPostLLMHookFetchRawRequestIsRedacted exercises what Greptile's review measured: a Fetch URL
+// with a token in its query string. The full URL goes upstream and stays in the Params column,
+// but the raw request the row persists — on a successful call and on a failed one — must carry
+// the page's identity without the token.
+func TestPostLLMHookFetchRawRequestIsRedacted(t *testing.T) {
+	const (
+		requestID = "req-fetch-raw-redacted"
+		fullURL   = "https://example.com/report?access_token=secret"
+	)
+	// The provider attaches the body it sent as the raw request, in either encoding the
+	// provider layer can hand over.
+	rawRequests := map[string]any{
+		"map body":  map[string]any{"url": fullURL},
+		"json body": []byte(`{"url":"` + fullURL + `"}`),
+	}
+
+	for name, rawRequest := range rawRequests {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name   string
+				status int
+			}{
+				{name: "successful call", status: 200},
+				{name: "failed call", status: 403},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					plugin := policyTestPlugin(nil, nil, false)
+					plugin.writeQueue = make(chan *writeQueueEntry, 1)
+
+					ctx := policyCtx(false, nil)
+					ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
+					ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, true)
+
+					request := &schemas.BifrostRequest{
+						RequestType:  schemas.FetchRequest,
+						FetchRequest: &schemas.BifrostFetchRequest{Provider: schemas.DeepSeek, URL: fullURL},
+					}
+					_, _, err := plugin.PreLLMHook(ctx, request)
+					require.NoError(t, err)
+
+					extraFields := schemas.BifrostResponseExtraFields{
+						RequestType: schemas.FetchRequest,
+						Provider:    schemas.DeepSeek,
+						RawRequest:  rawRequest,
+					}
+					if tc.status == 200 {
+						_, _, err = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{
+							FetchResponse: &schemas.BifrostFetchResponse{Title: "report", Content: "# page", ExtraFields: extraFields},
+						}, nil)
+					} else {
+						status := tc.status
+						_, _, err = plugin.PostLLMHook(ctx, nil, &schemas.BifrostError{
+							IsBifrostError: true,
+							StatusCode:     &status,
+							Error:          &schemas.ErrorField{Message: "fetch rejected"},
+							ExtraFields:    schemas.BifrostErrorExtraFields{RequestType: schemas.FetchRequest, Provider: schemas.DeepSeek, RawRequest: rawRequest},
+						})
+					}
+					require.NoError(t, err)
+
+					entry := (<-plugin.writeQueue).log
+					require.NotEmpty(t, entry.RawRequest, "raw storage is on, so the request body is kept")
+					// A JSON body is stored as its bytes, which the row carries base64'd.
+					stored := entry.RawRequest
+					if _, isBytes := rawRequest.([]byte); isBytes {
+						var encoded string
+						require.NoError(t, json.Unmarshal([]byte(entry.RawRequest), &encoded))
+						decoded, err := base64.StdEncoding.DecodeString(encoded)
+						require.NoError(t, err)
+						stored = string(decoded)
+					}
+					require.NotContains(t, stored, "secret", "the token in the URL must not reach a log column")
+					require.Contains(t, stored, "https://example.com/report", "the page the caller read is still identifiable")
+
+					// The body the provider was sent is untouched.
+					stillFull := func(vehicle any) bool {
+						switch body := vehicle.(type) {
+						case map[string]any:
+							return body["url"] == fullURL
+						case []byte:
+							return strings.Contains(string(body), "access_token=secret")
+						}
+						return false
+					}
+					if tc.status == 200 {
+						require.True(t, stillFull(rawRequest), "the upstream body keeps the full URL")
+					}
+				})
+			}
+		})
+	}
 }
