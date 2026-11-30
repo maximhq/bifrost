@@ -1695,6 +1695,71 @@ func BenchmarkApplyParamHeaders(b *testing.B) {
 	})
 }
 
+func BenchmarkPrepareToolExecution(b *testing.B) {
+	srv := server.NewMCPServer("bench", "1.0.0")
+	cl, err := client.NewInProcessClient(srv)
+	require.NoError(b, err)
+	require.NoError(b, cl.Start(context.Background()))
+	b.Cleanup(func() { _ = cl.Close() })
+	_, err = cl.Initialize(context.Background(), mcp.InitializeRequest{
+		Params: mcp.InitializeParams{
+			ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+			ClientInfo:      mcp.Implementation{Name: "bench", Version: "1.0.0"},
+		},
+	})
+	require.NoError(b, err)
+
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, &MockLogger{}, nil)
+	m.mu.Lock()
+	m.clientMap["bench-id"] = &schemas.MCPClientState{
+		Name:  "bench",
+		State: schemas.MCPConnectionStateHealthy,
+		Conn:  cl,
+		ExecutionConfig: &schemas.MCPClientConfig{
+			ID:             "bench-id",
+			Name:           "bench",
+			ConnectionType: schemas.MCPConnectionTypeInProcess,
+			ToolsToExecute: []string{"*"},
+		},
+	}
+	m.discoveryStore.SetDiscovery(context.Background(), &schemas.MCPClientConfig{ID: "bench-id"}, &schemas.MCPDiscovery{
+		Tools: map[string]schemas.ChatTool{
+			"bench-echo": {
+				Type: schemas.ChatToolTypeFunction,
+				Function: &schemas.ChatToolFunction{
+					Name: "bench-echo",
+				},
+				MCP: &schemas.MCPToolMetadata{Title: "Echo", HasParamHeaders: schemas.Ptr(false)},
+			},
+		},
+	})
+	m.mu.Unlock()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	toolName := "bench-echo"
+	mcpReq := &schemas.BifrostMCPRequest{
+		RequestType: schemas.MCPRequestTypeChatToolCall,
+		ChatAssistantMessageToolCall: &schemas.ChatAssistantMessageToolCall{
+			Function: schemas.ChatAssistantMessageToolCallFunction{Name: &toolName},
+		},
+	}
+	callReq := mcp.CallToolRequest{
+		Request: mcp.Request{Method: string(mcp.MethodToolsCall)},
+		Params:  mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"message": "hi"}},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		state, conn, resolvedTool, release, prepErr := m.prepareToolExecution(ctx, mcpReq)
+		if prepErr != nil || state == nil {
+			b.Fatal(prepErr)
+		}
+		ApplyParamHeaders(conn, &callReq, &resolvedTool)
+		release()
+	}
+}
+
 func TestApplyParamHeaders_PrimitiveTypesAndCachedBindings(t *testing.T) {
 	srv := server.NewMCPServer("primitives", "1.0.0")
 	cl, err := client.NewInProcessClient(srv)
