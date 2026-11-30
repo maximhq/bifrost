@@ -23,7 +23,9 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/push"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/expfmt"
 	"github.com/valyala/fasthttp"
 )
 
@@ -676,11 +678,22 @@ func TestPushGatewayPushesBifrostButNotRuntimeCollectors(t *testing.T) {
 	}
 	waitForCounter(t, p.registry, "bifrost_input_tokens_total", 3)
 
-	bodies := make(chan []byte, 4)
+	// A family that spans several batches must still reach the gateway as one family.
+	for i := range 2*scrapeBatch + 7 {
+		p.ObserveWarmupRoutingEmbedding("openai", "model-"+strconv.Itoa(i), 0)
+	}
+
+	type pushed struct {
+		method, path, contentType, encoding, user string
+		length                                    int64
+		body                                      []byte
+	}
+	pushes := make(chan pushed, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		user, _, _ := r.BasicAuth()
 		select {
-		case bodies <- body:
+		case pushes <- pushed{r.Method, r.URL.EscapedPath(), r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding"), user, r.ContentLength, body}:
 		default:
 		}
 		w.WriteHeader(http.StatusOK)
@@ -690,7 +703,9 @@ func TestPushGatewayPushesBifrostButNotRuntimeCollectors(t *testing.T) {
 	cfg := &PushGatewayConfig{
 		Enabled:        true,
 		PushGatewayURL: schemas.NewSecretVar(srv.URL),
+		InstanceID:     "gw-1",
 		PushInterval:   3600, // long, so only the immediate initial push fires during the test
+		BasicAuth:      &BasicAuthConfig{Username: schemas.NewSecretVar("pusher"), Password: schemas.NewSecretVar("secret")},
 	}
 	if err := p.EnablePushGateway(cfg); err != nil {
 		t.Fatalf("EnablePushGateway: %v", err)
@@ -698,15 +713,201 @@ func TestPushGatewayPushesBifrostButNotRuntimeCollectors(t *testing.T) {
 	defer p.DisablePushGateway()
 
 	select {
-	case body := <-bodies:
-		if !bytes.Contains(body, []byte("bifrost_input_tokens_total")) {
-			t.Error("pushed payload missing Bifrost metric bifrost_input_tokens_total")
+	case got := <-pushes:
+		if got.method != http.MethodPut || got.path != "/metrics/job/bifrost/instance/gw-1" {
+			t.Errorf("push was %s %s, want PUT /metrics/job/bifrost/instance/gw-1", got.method, got.path)
 		}
+		if got.contentType != "text/plain; version=0.0.4; charset=utf-8" || got.encoding != "gzip" {
+			t.Errorf("push was sent as %q with encoding %q, want gzip-compressed text", got.contentType, got.encoding)
+		}
+		if got.user != "pusher" {
+			t.Errorf("basic auth user = %q, want pusher", got.user)
+		}
+		// Streamed: the length is not known when the request starts.
+		if got.length != -1 {
+			t.Errorf("Content-Length = %d, want a chunked body", got.length)
+		}
+		body := gunzip(t, got.body)
 		if bytes.Contains(body, []byte("go_goroutines")) || bytes.Contains(body, []byte("process_cpu_seconds_total")) {
 			t.Error("pushed payload unexpectedly contains Go/process runtime collectors (should be push-excluded)")
 		}
+		// The same families, one header each and the same lines as a gather of the registry.
+		// Scraping it would add to the http_* metrics, so the registry is encoded directly.
+		mfs, err := p.registry.Gather()
+		if err != nil {
+			t.Fatalf("Gather: %v", err)
+		}
+		var want bytes.Buffer
+		if _, err := encodeMetrics(&want, mfs, nil, expfmt.NewFormat(expfmt.TypeTextPlain), false); err != nil {
+			t.Fatalf("encodeMetrics: %v", err)
+		}
+		families, lines := scrapeShape(body)
+		wantFamilies, wantLines := scrapeShape(want.Bytes())
+		if len(families) == 0 || !slices.Equal(families, wantFamilies) {
+			t.Errorf("pushed families = %q, registry holds %q", families, wantFamilies)
+		}
+		if !slices.Equal(lines, wantLines) {
+			t.Errorf("pushed lines differ from the registry's: got %d, want %d", len(lines), len(wantLines))
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("fake push gateway received no push within 5s")
+	}
+}
+
+// The push URL must be the one client_golang's pusher builds, which the gateway decodes.
+func TestPushGatewayURLMatchesClientGolang(t *testing.T) {
+	paths := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.EscapedPath()
+	}))
+	defer srv.Close()
+	cases := []struct{ job, instance string }{
+		{"bifrost", "host-1"},
+		{"team/gateway", "host-1"},
+		{"bifrost", "eu/west/1"},
+		{"bifrost", ""},
+		{"job name+1", "host?a=b&c"},
+	}
+	for _, tc := range cases {
+		if err := push.New(srv.URL+"/", tc.job).Grouping("instance", tc.instance).Push(); err != nil {
+			t.Fatalf("client_golang push for %+v: %v", tc, err)
+		}
+		want := srv.URL + <-paths
+		if got := pushGatewayURL(srv.URL+"/", tc.job, tc.instance); got != want {
+			t.Errorf("pushGatewayURL(%q, %q) = %q, client_golang pushes to %q", tc.job, tc.instance, got, want)
+		}
+	}
+	if got := pushGatewayURL("pushgateway:9091", "bifrost", "h"); got != "http://pushgateway:9091/metrics/job/bifrost/instance/h" {
+		t.Errorf("a URL without a scheme became %q, want http:// added", got)
+	}
+}
+
+// A gateway that stops answering must not hold a push forever: the push ends when its context
+// is cancelled (DisablePushGateway, shutdown) or its deadline passes, and leaves nothing running.
+func TestPushGatewayPushEndsWhenTheGatewayHangs(t *testing.T) {
+	p := newTestPlugin(t)
+	for i := range 2000 { // more than the connection buffers, so the encoder is mid-write
+		p.ObserveWarmupRoutingEmbedding("openai", "model-"+strconv.Itoa(i), 0)
+	}
+	arrived, release := make(chan struct{}, 2), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-release // never reads the body, never answers
+	}))
+	defer srv.Close()
+	idle := runtime.NumGoroutine()
+
+	t.Run("cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- p.push(ctx, &pushTarget{url: srv.URL + "/metrics/job/bifrost", timeout: time.Minute}) }()
+		<-arrived
+		cancel()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Error("push to a hung gateway reported success")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("push did not return after its context was cancelled")
+		}
+	})
+	t.Run("deadline", func(t *testing.T) {
+		start := time.Now()
+		err := p.push(context.Background(), &pushTarget{url: srv.URL + "/metrics/job/bifrost", timeout: 100 * time.Millisecond})
+		if err == nil {
+			t.Error("push to a hung gateway reported success")
+		}
+		if took := time.Since(start); took > 5*time.Second {
+			t.Errorf("push took %v, want it to stop at its 100ms deadline", took)
+		}
+	})
+	close(release) // the handlers are goroutines too
+	http.DefaultClient.CloseIdleConnections()
+	srv.CloseClientConnections()
+	for deadline := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > idle; {
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines = %d, want %d: a push left its encoder running", runtime.NumGoroutine(), idle)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A push the gateway rejects is an error carrying the gateway's answer.
+func TestPushGatewayPushReportsARejectedPush(t *testing.T) {
+	p := newTestPlugin(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		http.Error(w, "pushed metrics are invalid", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	err := p.push(context.Background(), &pushTarget{url: srv.URL + "/metrics/job/bifrost", timeout: time.Minute})
+	if err == nil || !strings.Contains(err.Error(), "400") || !strings.Contains(err.Error(), "pushed metrics are invalid") {
+		t.Errorf("push error = %v, want the 400 and the gateway's message", err)
+	}
+}
+
+// A gateway URL that answers 307 or 308 is followed with the whole payload sent again, for the
+// plugin's own registry and for a supplied one. A redirect that never ends is an error.
+func TestPushGatewayPushFollowsMethodPreservingRedirects(t *testing.T) {
+	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+	for _, supplied := range []bool{false, true} {
+		for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			t.Run(fmt.Sprintf("supplied registry %v, %d", supplied, code), func(t *testing.T) {
+				cfg := &Config{}
+				if supplied {
+					cfg.Registry = prometheus.NewRegistry()
+				}
+				p, err := Init(cfg, nil, logger)
+				if err != nil {
+					t.Fatalf("Init: %v", err)
+				}
+				for i := range 2*scrapeBatch + 7 {
+					p.ObserveWarmupRoutingEmbedding("openai", "model-"+strconv.Itoa(i), 0)
+				}
+				type pushed struct {
+					method, path string
+					body         []byte
+				}
+				pushes := make(chan pushed, 1)
+				final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					pushes <- pushed{r.Method, r.URL.Path, body}
+				}))
+				defer final.Close()
+				front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, final.URL+r.URL.Path, code)
+				}))
+				defer front.Close()
+				if err := p.push(context.Background(), &pushTarget{url: front.URL + "/metrics/job/bifrost", timeout: time.Minute}); err != nil {
+					t.Fatalf("push: %v", err)
+				}
+				got := <-pushes
+				if got.method != http.MethodPut || got.path != "/metrics/job/bifrost" {
+					t.Errorf("redirected request = %s %s, want PUT /metrics/job/bifrost", got.method, got.path)
+				}
+				_, lines := scrapeShape(gunzip(t, got.body))
+				series := 0
+				for _, line := range lines {
+					if strings.HasPrefix(line, "bifrost_routing_embedding_requests_total{") {
+						series++
+					}
+				}
+				if want := 2*scrapeBatch + 7; series != want {
+					t.Errorf("redirected push carries %d routing embedding series, want %d", series, want)
+				}
+			})
+		}
+	}
+
+	p := newTestPlugin(t)
+	var loop *httptest.Server
+	loop = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, loop.URL+r.URL.Path, http.StatusPermanentRedirect)
+	}))
+	defer loop.Close()
+	if err := p.push(context.Background(), &pushTarget{url: loop.URL + "/metrics/job/bifrost", timeout: time.Minute}); err == nil || !strings.Contains(err.Error(), "redirects") {
+		t.Errorf("push through a redirect loop = %v, want the client's redirect limit", err)
 	}
 }
 
@@ -1807,7 +2008,7 @@ func BenchmarkPushGatewayPush(b *testing.B) {
 	var sent, alloc, peak float64
 	for b.Loop() {
 		start := received.Load()
-		allocated, top := footprintMeasure(p.doPush)
+		allocated, top := footprintMeasure(func() { p.doPush(context.Background()) })
 		sent += float64(received.Load() - start)
 		alloc += float64(allocated)
 		peak += float64(top)
