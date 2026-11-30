@@ -658,8 +658,9 @@ test.describe("Providers", () => {
       page,
     }) => {
       if (!(await providersPage.providerExists("assetfeed"))) {
-        await providersPage.addKnownProviderFromDropdown("assetfeed");
+        // Registered before the click so cleanup runs even if the add times out.
         createdProviders.push("assetfeed");
+        await providersPage.addKnownProviderFromDropdown("assetfeed");
       }
       await expect(providersPage.getProviderItem("assetfeed")).toBeVisible({
         timeout: 15000,
@@ -669,7 +670,7 @@ test.describe("Providers", () => {
       const keyData = createProviderKeyData({
         name: `AssetFeed-Key-${Date.now()}`,
         value: "af_e2e-assetfeed-key",
-        weight: 1.0,
+        weight: 0.4,
       });
       createdKeys.push({ provider: "assetfeed", keyName: keyData.name });
 
@@ -678,11 +679,12 @@ test.describe("Providers", () => {
 
       const keysResponse = await page.request.get("/api/providers/assetfeed/keys");
       expect(keysResponse.ok()).toBe(true);
-      const provider = (await keysResponse.json()) as { keys: { name: string }[] };
-      expect(
-        provider.keys.some((k) => k.name === keyData.name),
-        "saved key must be listed",
-      ).toBe(true);
+      const provider = (await keysResponse.json()) as {
+        keys: { name: string; weight?: number }[];
+      };
+      const saved = provider.keys.find((k) => k.name === keyData.name);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.weight).toBe(0.4);
 
       await page.reload();
       await expect(providersPage.getProviderItem("assetfeed")).toBeVisible({
