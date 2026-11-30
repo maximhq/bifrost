@@ -487,9 +487,28 @@ ProjectMember:
       format: date-time
       readOnly: true
 
+ProjectRelayConfig:
+  type: object
+  description: One relay the holder may call at /relay/{relay_name}/..., and which of its routes.
+  required:
+    - relay_name
+  properties:
+    relay_name:
+      type: string
+      description: Name of an existing relay.
+    routes:
+      type: array
+      uniqueItems: true
+      description: Routes of the relay allowed, as allowed_models works - `["*"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.
+      items:
+        type: string
+        pattern: '^(\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'
+  additionalProperties: false
+
 ProjectRelayGrant:
   type: object
-  description: One relay the holder may call at /relay/{relay_name}/....
+  deprecated: true
+  description: 'Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.'
   required:
     - relay_name
   properties:
@@ -586,9 +605,15 @@ Project:
       type: array
       items:
         $ref: '#/ProjectVirtualMCP'
+    relay_configs:
+      type: array
+      description: Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.
+      items:
+        $ref: '#/ProjectRelayConfig'
     relay_grants:
       type: array
-      description: Relays that requests scoped to this project may call. With access_rule intersect, no grants allow no relay; with union, the caller's own relay access remains available and these grants only add to it.
+      deprecated: true
+      description: 'Deprecated: use relay_configs. The relays the project allows on every route; a relay allowed on only some routes is left out.'
       items:
         $ref: '#/ProjectRelayGrant'
     members:
@@ -685,9 +710,15 @@ CreateProjectRequest:
       type: array
       items:
         $ref: '#/ProjectVirtualMCP'
+    relay_configs:
+      type: array
+      description: Relays that requests scoped to this project may call, and which of their routes. Each relay_name must name an existing relay and each route ID one of its routes.
+      items:
+        $ref: '#/ProjectRelayConfig'
     relay_grants:
       type: array
-      description: Relays that requests scoped to this project may call. Each relay_name must name an existing relay.
+      deprecated: true
+      description: 'Deprecated: use relay_configs. Grants each named relay on every route; ignored when relay_configs is sent.'
       items:
         $ref: '#/ProjectRelayGrant'
   additionalProperties: false
@@ -770,10 +801,17 @@ UpdateProjectRequest:
       nullable: true
       items:
         $ref: '#/ProjectVirtualMCP'
-    relay_grants:
+    relay_configs:
       type: array
       nullable: true
-      description: Replaces the project's relay grants. Omit to leave them unchanged; [] clears them.
+      description: Replaces the project's relay access. Omit to leave it unchanged; [] clears it.
+      items:
+        $ref: '#/ProjectRelayConfig'
+    relay_grants:
+      type: array
+      deprecated: true
+      nullable: true
+      description: 'Deprecated: use relay_configs. Replaces the project''s relay access with each named relay on every route; ignored when relay_configs is sent.'
       items:
         $ref: '#/ProjectRelayGrant'
     reset_budget_usage:

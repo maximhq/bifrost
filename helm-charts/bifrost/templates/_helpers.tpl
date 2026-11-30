@@ -868,6 +868,7 @@ false
 {{- if .provider_configs }}{{- $_ := set $vk "provider_configs" .provider_configs }}{{- end }}
 {{- if .mcp_configs }}{{- $_ := set $vk "mcp_configs" .mcp_configs }}{{- end }}
 {{- /* Rendered as declared; [] must survive so the key hash records an explicit empty list. */ -}}
+{{- if hasKey . "relay_configs" }}{{- $_ := set $vk "relay_configs" (default (list) .relay_configs) }}{{- end }}
 {{- if hasKey . "relay_grants" }}{{- $_ := set $vk "relay_grants" (default (list) .relay_grants) }}{{- end }}
 {{- $vks = append $vks $vk }}
 {{- end }}

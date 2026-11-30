@@ -64700,12 +64700,41 @@
                               }
                             }
                           },
-                          "relay_grants": {
+                          "relay_configs": {
                             "type": "array",
-                            "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                            "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                             "items": {
                               "type": "object",
-                              "description": "One relay the holder may call at /relay/{relay_name}/....",
+                              "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                              "required": [
+                                "relay_name"
+                              ],
+                              "properties": {
+                                "relay_name": {
+                                  "type": "string",
+                                  "description": "Name of an existing relay."
+                                },
+                                "routes": {
+                                  "type": "array",
+                                  "uniqueItems": true,
+                                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                  "items": {
+                                    "type": "string",
+                                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                  }
+                                }
+                              },
+                              "additionalProperties": false
+                            }
+                          },
+                          "relay_grants": {
+                            "type": "array",
+                            "deprecated": true,
+                            "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                            "items": {
+                              "type": "object",
+                              "deprecated": true,
+                              "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                               "required": [
                                 "relay_name"
                               ],
@@ -65192,12 +65221,41 @@
                       }
                     }
                   },
-                  "relay_grants": {
+                  "relay_configs": {
                     "type": "array",
-                    "description": "Relays that keys governed by this profile may call. Each relay_name must name an existing relay.",
+                    "description": "Relays that keys governed by this profile may call, and which of their routes. Each relay_name must name an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/....",
+                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "required": [
+                        "relay_name"
+                      ],
+                      "properties": {
+                        "relay_name": {
+                          "type": "string",
+                          "description": "Name of an existing relay."
+                        },
+                        "routes": {
+                          "type": "array",
+                          "uniqueItems": true,
+                          "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "relay_grants": {
+                    "type": "array",
+                    "deprecated": true,
+                    "description": "Deprecated: use relay_configs. Grants each named relay on every route; ignored when relay_configs is sent.",
+                    "items": {
+                      "type": "object",
+                      "deprecated": true,
+                      "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                       "required": [
                         "relay_name"
                       ],
@@ -65651,12 +65709,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -66171,12 +66258,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -66707,12 +66823,41 @@
                       }
                     }
                   },
-                  "relay_grants": {
+                  "relay_configs": {
                     "type": "array",
-                    "description": "Replaces the profile's relay grants. Omit to leave them unchanged; [] clears them. Each relay_name must name an existing relay.",
+                    "description": "Replaces the profile's relay access. Omit to leave it unchanged; [] clears it. Each relay_name must name an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/....",
+                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "required": [
+                        "relay_name"
+                      ],
+                      "properties": {
+                        "relay_name": {
+                          "type": "string",
+                          "description": "Name of an existing relay."
+                        },
+                        "routes": {
+                          "type": "array",
+                          "uniqueItems": true,
+                          "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "relay_grants": {
+                    "type": "array",
+                    "deprecated": true,
+                    "description": "Deprecated: use relay_configs. Replaces the profile's relay access with each named relay on every route; ignored when relay_configs is sent.",
+                    "items": {
+                      "type": "object",
+                      "deprecated": true,
+                      "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                       "required": [
                         "relay_name"
                       ],
@@ -67166,12 +67311,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -67753,12 +67927,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -68263,12 +68466,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -68793,12 +69025,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -68990,11 +69251,12 @@
                         "virtual_mcps",
                         "mcp_configs",
                         "agent_grants",
+                        "relay_configs",
                         "relay_grants",
                         "mcp_servers",
                         "mcp_tool_overrides"
                       ],
-                      "description": "mcp_configs is the current MCP field; mcp_servers and mcp_tool_overrides are retired aliases for it, accepted for back-compat. An unrecognized value, including the removed mcp_tool_groups, is refused."
+                      "description": "mcp_configs is the current MCP field; mcp_servers and mcp_tool_overrides are retired aliases for it, accepted for back-compat. relay_grants is the deprecated name for relay_configs. An unrecognized value, including the removed mcp_tool_groups, is refused."
                     },
                     "minItems": 1
                   },
@@ -70999,12 +71261,41 @@
                               "additionalProperties": false
                             }
                           },
-                          "relay_grants": {
+                          "relay_configs": {
                             "type": "array",
-                            "description": "Relays that requests scoped to this project may call. With access_rule intersect, no grants allow no relay; with union, the caller's own relay access remains available and these grants only add to it.",
+                            "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                             "items": {
                               "type": "object",
-                              "description": "One relay the holder may call at /relay/{relay_name}/....",
+                              "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                              "required": [
+                                "relay_name"
+                              ],
+                              "properties": {
+                                "relay_name": {
+                                  "type": "string",
+                                  "description": "Name of an existing relay."
+                                },
+                                "routes": {
+                                  "type": "array",
+                                  "uniqueItems": true,
+                                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                  "items": {
+                                    "type": "string",
+                                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                  }
+                                }
+                              },
+                              "additionalProperties": false
+                            }
+                          },
+                          "relay_grants": {
+                            "type": "array",
+                            "deprecated": true,
+                            "description": "Deprecated: use relay_configs. The relays the project allows on every route; a relay allowed on only some routes is left out.",
+                            "items": {
+                              "type": "object",
+                              "deprecated": true,
+                              "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                               "required": [
                                 "relay_name"
                               ],
@@ -72078,12 +72369,41 @@
                       "additionalProperties": false
                     }
                   },
-                  "relay_grants": {
+                  "relay_configs": {
                     "type": "array",
-                    "description": "Relays that requests scoped to this project may call. Each relay_name must name an existing relay.",
+                    "description": "Relays that requests scoped to this project may call, and which of their routes. Each relay_name must name an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/....",
+                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "required": [
+                        "relay_name"
+                      ],
+                      "properties": {
+                        "relay_name": {
+                          "type": "string",
+                          "description": "Name of an existing relay."
+                        },
+                        "routes": {
+                          "type": "array",
+                          "uniqueItems": true,
+                          "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "relay_grants": {
+                    "type": "array",
+                    "deprecated": true,
+                    "description": "Deprecated: use relay_configs. Grants each named relay on every route; ignored when relay_configs is sent.",
+                    "items": {
+                      "type": "object",
+                      "deprecated": true,
+                      "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                       "required": [
                         "relay_name"
                       ],
@@ -72774,12 +73094,41 @@
                             "additionalProperties": false
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that requests scoped to this project may call. With access_rule intersect, no grants allow no relay; with union, the caller's own relay access remains available and these grants only add to it.",
+                          "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the project allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -73865,12 +74214,41 @@
                             "additionalProperties": false
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that requests scoped to this project may call. With access_rule intersect, no grants allow no relay; with union, the caller's own relay access remains available and these grants only add to it.",
+                          "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the project allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -74944,13 +75322,43 @@
                       "additionalProperties": false
                     }
                   },
-                  "relay_grants": {
+                  "relay_configs": {
                     "type": "array",
                     "nullable": true,
-                    "description": "Replaces the project's relay grants. Omit to leave them unchanged; [] clears them.",
+                    "description": "Replaces the project's relay access. Omit to leave it unchanged; [] clears it.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/....",
+                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "required": [
+                        "relay_name"
+                      ],
+                      "properties": {
+                        "relay_name": {
+                          "type": "string",
+                          "description": "Name of an existing relay."
+                        },
+                        "routes": {
+                          "type": "array",
+                          "uniqueItems": true,
+                          "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "relay_grants": {
+                    "type": "array",
+                    "deprecated": true,
+                    "nullable": true,
+                    "description": "Deprecated: use relay_configs. Replaces the project's relay access with each named relay on every route; ignored when relay_configs is sent.",
+                    "items": {
+                      "type": "object",
+                      "deprecated": true,
+                      "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                       "required": [
                         "relay_name"
                       ],
@@ -75645,12 +76053,41 @@
                             "additionalProperties": false
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that requests scoped to this project may call. With access_rule intersect, no grants allow no relay; with union, the caller's own relay access remains available and these grants only add to it.",
+                          "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the project allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -78413,12 +78850,41 @@
                               "additionalProperties": false
                             }
                           },
-                          "relay_grants": {
+                          "relay_configs": {
                             "type": "array",
-                            "description": "Relays that requests scoped to this project may call. With access_rule intersect, no grants allow no relay; with union, the caller's own relay access remains available and these grants only add to it.",
+                            "description": "Relays that requests scoped to this project may call, and which of their routes. With access_rule intersect, none allows no relay; with union, the caller's own relay access remains available and these only add to it.",
                             "items": {
                               "type": "object",
-                              "description": "One relay the holder may call at /relay/{relay_name}/....",
+                              "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                              "required": [
+                                "relay_name"
+                              ],
+                              "properties": {
+                                "relay_name": {
+                                  "type": "string",
+                                  "description": "Name of an existing relay."
+                                },
+                                "routes": {
+                                  "type": "array",
+                                  "uniqueItems": true,
+                                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                  "items": {
+                                    "type": "string",
+                                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                  }
+                                }
+                              },
+                              "additionalProperties": false
+                            }
+                          },
+                          "relay_grants": {
+                            "type": "array",
+                            "deprecated": true,
+                            "description": "Deprecated: use relay_configs. The relays the project allows on every route; a relay allowed on only some routes is left out.",
+                            "items": {
+                              "type": "object",
+                              "deprecated": true,
+                              "description": "Deprecated: use ProjectRelayConfig. One relay the holder may call on every route.",
                               "required": [
                                 "relay_name"
                               ],
@@ -83394,12 +83860,41 @@
                               }
                             }
                           },
-                          "relay_grants": {
+                          "relay_configs": {
                             "type": "array",
-                            "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                            "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                             "items": {
                               "type": "object",
-                              "description": "One relay the holder may call at /relay/{relay_name}/....",
+                              "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                              "required": [
+                                "relay_name"
+                              ],
+                              "properties": {
+                                "relay_name": {
+                                  "type": "string",
+                                  "description": "Name of an existing relay."
+                                },
+                                "routes": {
+                                  "type": "array",
+                                  "uniqueItems": true,
+                                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                  "items": {
+                                    "type": "string",
+                                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                  }
+                                }
+                              },
+                              "additionalProperties": false
+                            }
+                          },
+                          "relay_grants": {
+                            "type": "array",
+                            "deprecated": true,
+                            "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                            "items": {
+                              "type": "object",
+                              "deprecated": true,
+                              "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                               "required": [
                                 "relay_name"
                               ],
@@ -83889,12 +84384,41 @@
                       }
                     }
                   },
-                  "relay_grants": {
+                  "relay_configs": {
                     "type": "array",
-                    "description": "Relays that keys governed by this profile may call. Each relay_name must name an existing relay.",
+                    "description": "Relays that keys governed by this profile may call, and which of their routes. Each relay_name must name an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/....",
+                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "required": [
+                        "relay_name"
+                      ],
+                      "properties": {
+                        "relay_name": {
+                          "type": "string",
+                          "description": "Name of an existing relay."
+                        },
+                        "routes": {
+                          "type": "array",
+                          "uniqueItems": true,
+                          "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "relay_grants": {
+                    "type": "array",
+                    "deprecated": true,
+                    "description": "Deprecated: use relay_configs. Grants each named relay on every route; ignored when relay_configs is sent.",
+                    "items": {
+                      "type": "object",
+                      "deprecated": true,
+                      "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                       "required": [
                         "relay_name"
                       ],
@@ -84348,12 +84872,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -84871,12 +85424,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -85410,12 +85992,41 @@
                       }
                     }
                   },
-                  "relay_grants": {
+                  "relay_configs": {
                     "type": "array",
-                    "description": "Replaces the profile's relay grants. Omit to leave them unchanged; [] clears them. Each relay_name must name an existing relay.",
+                    "description": "Replaces the profile's relay access. Omit to leave it unchanged; [] clears it. Each relay_name must name an existing relay and each route ID one of its routes.",
                     "items": {
                       "type": "object",
-                      "description": "One relay the holder may call at /relay/{relay_name}/....",
+                      "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                      "required": [
+                        "relay_name"
+                      ],
+                      "properties": {
+                        "relay_name": {
+                          "type": "string",
+                          "description": "Name of an existing relay."
+                        },
+                        "routes": {
+                          "type": "array",
+                          "uniqueItems": true,
+                          "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "relay_grants": {
+                    "type": "array",
+                    "deprecated": true,
+                    "description": "Deprecated: use relay_configs. Replaces the profile's relay access with each named relay on every route; ignored when relay_configs is sent.",
+                    "items": {
+                      "type": "object",
+                      "deprecated": true,
+                      "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                       "required": [
                         "relay_name"
                       ],
@@ -85869,12 +86480,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -86462,12 +87102,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -86975,12 +87644,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -87508,12 +88206,41 @@
                             }
                           }
                         },
-                        "relay_grants": {
+                        "relay_configs": {
                           "type": "array",
-                          "description": "Relays that keys governed by this profile may call. With no grants, they may call no relay.",
+                          "description": "Relays that keys governed by this profile may call, and which of their routes. With none, they may call no relay.",
                           "items": {
                             "type": "object",
-                            "description": "One relay the holder may call at /relay/{relay_name}/....",
+                            "description": "One relay the holder may call at /relay/{relay_name}/..., and which of its routes.",
+                            "required": [
+                              "relay_name"
+                            ],
+                            "properties": {
+                              "relay_name": {
+                                "type": "string",
+                                "description": "Name of an existing relay."
+                              },
+                              "routes": {
+                                "type": "array",
+                                "uniqueItems": true,
+                                "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                                }
+                              }
+                            },
+                            "additionalProperties": false
+                          }
+                        },
+                        "relay_grants": {
+                          "type": "array",
+                          "deprecated": true,
+                          "description": "Deprecated: use relay_configs. The relays the profile allows on every route; a relay allowed on only some routes is left out.",
+                          "items": {
+                            "type": "object",
+                            "deprecated": true,
+                            "description": "Deprecated: use AccessProfileRelayConfig. One relay the holder may call on every route.",
                             "required": [
                               "relay_name"
                             ],
@@ -87708,11 +88435,12 @@
                         "virtual_mcps",
                         "mcp_configs",
                         "agent_grants",
+                        "relay_configs",
                         "relay_grants",
                         "mcp_servers",
                         "mcp_tool_overrides"
                       ],
-                      "description": "mcp_configs is the current MCP field; mcp_servers and mcp_tool_overrides are retired aliases for it, accepted for back-compat. An unrecognized value, including the removed mcp_tool_groups, is refused."
+                      "description": "mcp_configs is the current MCP field; mcp_servers and mcp_tool_overrides are retired aliases for it, accepted for back-compat. relay_grants is the deprecated name for relay_configs. An unrecognized value, including the removed mcp_tool_groups, is refused."
                     },
                     "minItems": 1
                   },
@@ -158691,9 +159419,42 @@
             "type": "boolean",
             "description": "When true, this virtual key may use every configured provider. provider_configs still apply as optional per-provider overrides (budgets, rate limits, model allow/blacklists, key selection); a provider without a config gets all models, all keys, and no per-provider limits.\n"
           },
+          "relay_configs": {
+            "type": "array",
+            "description": "Relays this key may call and which of their routes. With none, the key may call no relay.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "virtual_key_id": {
+                  "type": "string"
+                },
+                "relay_name": {
+                  "type": "string"
+                },
+                "routes": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                  }
+                },
+                "created_at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "virtual_key_id",
+                "relay_name"
+              ]
+            }
+          },
           "relay_grants": {
             "type": "array",
-            "description": "Relays this key may call, one by one. With no grants, the key may call no relay.",
+            "deprecated": true,
+            "description": "Deprecated: use relay_configs. The relays this key may call on every route; a relay granted on only some routes is left out.",
             "items": {
               "type": "object",
               "properties": {
@@ -159325,9 +160086,34 @@
             "default": false,
             "description": "When true, this virtual key may use every configured provider. provider_configs remain optional per-provider overrides for budgets, rate limits, model allow/blacklists, and key selection.\n"
           },
+          "relay_configs": {
+            "type": "array",
+            "description": "Relays this key may call and which of their routes; with none, the key may call no relay. Each relay_name must be an existing relay and each route ID one of its routes; an unknown or duplicate name is rejected with 400.",
+            "items": {
+              "type": "object",
+              "required": [
+                "relay_name"
+              ],
+              "properties": {
+                "relay_name": {
+                  "type": "string"
+                },
+                "routes": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                  }
+                }
+              }
+            }
+          },
           "relay_grants": {
             "type": "array",
-            "description": "Relays this key may call, one by one; with no grants, the key may call no relay. Each relay_name must be an existing relay; an unknown or duplicate name is rejected with 400.",
+            "deprecated": true,
+            "description": "Deprecated: use relay_configs. Grants each named relay on every route; ignored when relay_configs is sent.",
             "items": {
               "type": "object",
               "required": [
@@ -159576,9 +160362,34 @@
             "type": "boolean",
             "description": "When true, this virtual key may use every configured provider. provider_configs remain optional per-provider overrides. Omit to leave the current setting unchanged.\n"
           },
+          "relay_configs": {
+            "type": "array",
+            "description": "Replaces the key's relay access. Omit to leave it unchanged; [] clears it. Each relay_name must be an existing relay and each route ID one of its routes; an unknown or duplicate name is rejected with 400.",
+            "items": {
+              "type": "object",
+              "required": [
+                "relay_name"
+              ],
+              "properties": {
+                "relay_name": {
+                  "type": "string"
+                },
+                "routes": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "description": "Routes of the relay allowed, as allowed_models works - `[\"*\"]` for every route, including calls no route matches, route IDs for only those routes, and omitted or `[]` for none.",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^(\\*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+                  }
+                }
+              }
+            }
+          },
           "relay_grants": {
             "type": "array",
-            "description": "Replaces the key's relay grants. Omit to leave them unchanged; [] clears them. Each relay_name must be an existing relay; an unknown or duplicate name is rejected with 400.",
+            "deprecated": true,
+            "description": "Deprecated: use relay_configs. Replaces the key's relay access with each named relay on every route; ignored when relay_configs is sent.",
             "items": {
               "type": "object",
               "required": [
@@ -170557,8 +171368,13 @@
       },
       "RelayRouteConfig": {
         "type": "object",
-        "description": "One upstream operation. The most specific matching route wins, and listed order only breaks ties. Without `skip_route_check`, a request matching no route is refused with 404.\n",
+        "description": "One upstream operation. The most specific matching route wins, and routes of equal rank keep the order they were first added in. Without `skip_route_check`, a request matching no route is refused with 404.\n",
         "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "description": "Stable route ID (a lowercase UUID) that relay_configs name. On update, send a route's ID back to keep it; a route sent without one keeps the ID of the stored route with the same method, path and headers, or gets a new ID when none matches. An ID that is not one of the relay's routes is rejected with 400.\n"
+          },
           "method": {
             "type": "string",
             "enum": [

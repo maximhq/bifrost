@@ -1,0 +1,14 @@
+---
+title: "v2.1.53"
+description: "Helm v2.1.53 changelog - 2026-12-03"
+---
+
+<Update label="Bifrost Helm" description="v2.1.53">
+
+## Changelog
+
+- Added `relay_configs` to `bifrost.governance.virtualKeys[]`, `bifrost.governance.projects[]` and `bifrost.accessProfiles[]` (`relay_configs`): each entry names a relay and its allowed `routes`, `["*"]` for all, route IDs for only those, `[]` or omitted for none.
+- Added `bifrost.relays[].routes[].id` (`relays[].routes[].id`): an optional route UUID to pin, so `relay_configs` in the same file can name the route.
+- Deprecated `relay_grants` on virtual keys, projects and access profiles. It still grants the whole relay as before, and is ignored when `relay_configs` is set.
+
+</Update>
