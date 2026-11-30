@@ -524,6 +524,38 @@ func TestAgentOAuthTokenAccepts2xxStatusCodes(t *testing.T) {
 	require.Equal(t, "Bearer created-token", headers.Get("Authorization"))
 }
 
+func TestAgentA2APostRejectsNon200StatusCodes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"1","result":{}}`))
+	}))
+	defer server.Close()
+
+	m := &Manager{privateAllowlistFn: func() []string { return []string{"127.0.0.1"} }, httpClient: server.Client()}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	client, err := m.clientForContext(ctx, nil, nil, false)
+	require.NoError(t, err)
+	defer client.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(
+		context.WithValue(ctx, schemas.BifrostContextKeyA2AUpstreamTransport, string(a2a.TransportProtocolJSONRPC)),
+		http.MethodPost,
+		server.URL,
+		strings.NewReader(`{"jsonrpc":"2.0","id":"1","method":"message/send"}`),
+	)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	var statusErr *upstreamHTTPStatusError
+	require.ErrorAs(t, err, &statusErr)
+	require.Equal(t, http.StatusCreated, statusErr.StatusCode)
+}
+
 func TestAgentOAuthFetchesAreScopedAndCancellable(t *testing.T) {
 	var slowCalls, sharedCalls atomic.Int64
 	slowStarted := make(chan struct{})
@@ -3130,7 +3162,8 @@ func BenchmarkCredentialTransportRoundTrip(b *testing.B) {
 						Body:       http.NoBody,
 					},
 				},
-				headers: http.Header{"Authorization": []string{"Bearer token"}},
+				headers:      http.Header{"Authorization": []string{"Bearer token"}},
+				acceptAny2xx: true,
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
