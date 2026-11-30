@@ -16,6 +16,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 - Added `client_credentials` to `bifrost.mcp.clientConfigs[].authType`, with a `clientCredentials` block that renders into `client_credentials`: Bifrost requests one token with credentials registered at the server's authorization server.
 - Added `aws_sigv4` to `bifrost.mcp.clientConfigs[].authType`, with an `awsSigV4` block (`region`, `service`, `roleArn`, `externalId`, `sessionName`) that renders into `aws_sigv4`: Bifrost signs requests with its own AWS identity, for Amazon Bedrock AgentCore Gateway and other IAM-protected servers.
 - `aws_sigv4` is accepted for `http`, `sse` and `openapi` clients, and `client_credentials` for `http` and `sse`. The chart refuses both on `stdio`.
+- Added `bifrost.client.memorySnapshotsEnabled`, `memorySnapshotIntervalSeconds` and `memorySnapshotRetentionDays` (`client.memory_snapshots_enabled`, `memory_snapshot_interval_seconds`, `memory_snapshot_retention_days`) for the in-memory data snapshots the In-Memory Data page reads: on by default, every 300 seconds, kept 7 days.
 
 ### 2.1.49
 

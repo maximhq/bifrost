@@ -198,6 +198,25 @@
           "description": "Number of days to retain logs",
           "default": 365
         },
+        "memory_snapshots_enabled": {
+          "type": "boolean",
+          "description": "Whether each node saves a snapshot of the entries and estimated size of every in-memory structure to the logs store, which the In-Memory Data page reads. Needs a logs store.",
+          "default": true
+        },
+        "memory_snapshot_interval_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3600,
+          "description": "Seconds between in-memory data snapshots: 0 for the default of 300, or 60 to 3600.",
+          "default": 300
+        },
+        "memory_snapshot_retention_days": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30,
+          "description": "Days in-memory data snapshots are kept, apart from the logs retention: 0 for the default of 7, or 1 to 30.",
+          "default": 7
+        },
         "enforce_governance_header": {
           "type": "boolean",
           "description": "Deprecated: use enforce_auth_on_inference"

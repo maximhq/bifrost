@@ -310,6 +310,9 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		DisableDBPingsInHealth:                    config.DisableDBPingsInHealth,
 		DumpErrorsInConsoleLogs:                   config.DumpErrorsInConsoleLogs,
 		LogRetentionDays:                          config.LogRetentionDays,
+		MemorySnapshotsEnabled:                    config.MemorySnapshotsEnabled,
+		MemorySnapshotIntervalSeconds:             config.MemorySnapshotIntervalSeconds,
+		MemorySnapshotRetentionDays:               config.MemorySnapshotRetentionDays,
 		EnforceAuthOnInference:                    config.EnforceAuthOnInference,
 		DualCredentialConflictBehavior:            config.DualCredentialConflictBehavior,
 		ExtraFieldsPlacement:                      config.ExtraFieldsPlacement,
@@ -411,6 +414,34 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		}
 		return nil
 	})
+}
+
+// UpdateMemorySnapshotSettings writes the three in-memory data snapshot columns of the client
+// config row and leaves every other column as it is. It takes the client config lock first, so it
+// serializes with UpdateClientConfig's delete and recreate of the row; with tx it runs inside the
+// caller's transaction. A store without a client config row returns ErrNotFound.
+func (s *RDBConfigStore) UpdateMemorySnapshotSettings(ctx context.Context, enabled bool, intervalSeconds, retentionDays int, tx ...*gorm.DB) error {
+	write := func(tx *gorm.DB) error {
+		if err := lockClientConfigRow(tx); err != nil {
+			return err
+		}
+		res := tx.Session(&gorm.Session{AllowGlobalUpdate: true}).Model(&tables.TableClientConfig{}).Updates(map[string]any{
+			"memory_snapshots_enabled":         enabled,
+			"memory_snapshot_interval_seconds": intervalSeconds,
+			"memory_snapshot_retention_days":   retentionDays,
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		return nil
+	}
+	if len(tx) > 0 && tx[0] != nil {
+		return write(tx[0].WithContext(ctx))
+	}
+	return s.DB().WithContext(ctx).Transaction(write)
 }
 
 // Ping checks if the database is reachable.
@@ -638,6 +669,9 @@ func (s *RDBConfigStore) GetClientConfig(ctx context.Context) (*ClientConfig, er
 		DisableDBPingsInHealth:         dbConfig.DisableDBPingsInHealth,
 		DumpErrorsInConsoleLogs:        dbConfig.DumpErrorsInConsoleLogs,
 		LogRetentionDays:               dbConfig.LogRetentionDays,
+		MemorySnapshotsEnabled:         dbConfig.MemorySnapshotsEnabled,
+		MemorySnapshotIntervalSeconds:  dbConfig.MemorySnapshotIntervalSeconds,
+		MemorySnapshotRetentionDays:    dbConfig.MemorySnapshotRetentionDays,
 		EnforceAuthOnInference:         dbConfig.EnforceAuthOnInference,
 		DualCredentialConflictBehavior: dbConfig.DualCredentialConflictBehavior,
 		ExtraFieldsPlacement:           dbConfig.ExtraFieldsPlacement,

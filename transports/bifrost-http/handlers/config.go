@@ -407,6 +407,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_openapi_max_spec_mb must be an integer between 0 (the default, 32) and %d", maxMCPOpenAPISpecMB))
 		return
 	}
+	// The same for the in-memory data snapshot settings: a null would silently put a stored value
+	// back to its default; omit the field to keep it.
+	for _, field := range []string{"memory_snapshots_enabled", "memory_snapshot_interval_seconds", "memory_snapshot_retention_days"} {
+		if raw, present := clientConfigFields[field]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			SendError(ctx, fasthttp.StatusBadRequest, field+" must not be null")
+			return
+		}
+	}
 
 	// vk_rotation_cooldown bounds: negative is meaningless, and anything past 30
 	// days keeps a retired credential alive long enough to defeat the rotation.
@@ -746,6 +754,10 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_openapi_max_spec_mb must be between 0 (the default, 32) and %d", maxMCPOpenAPISpecMB))
 		return
 	}
+	if err := lib.ValidateMemorySnapshotSettings(payload.ClientConfig.MemorySnapshotIntervalSeconds, payload.ClientConfig.MemorySnapshotRetentionDays); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
 	if payload.ClientConfig.LogRetentionDays < 1 {
 		logger.Warn("log_retention_days must be at least 1")
 		SendError(ctx, fasthttp.StatusBadRequest, "log_retention_days must be at least 1")
@@ -1029,6 +1041,18 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// The next spec load reads it, so no reload is needed.
 	if _, present := clientConfigFields["mcp_openapi_max_spec_mb"]; present {
 		updatedConfig.MCPOpenAPIMaxSpecMB = payload.ClientConfig.MCPOpenAPIMaxSpecMB
+	}
+	// The in-memory data snapshot settings are copied only when sent, so a partial save keeps them;
+	// the snapshot worker reads them on its next tick and the reload hands the retention to the
+	// logs cleanup.
+	if _, present := clientConfigFields["memory_snapshots_enabled"]; present {
+		updatedConfig.MemorySnapshotsEnabled = payload.ClientConfig.MemorySnapshotsEnabled
+	}
+	if _, present := clientConfigFields["memory_snapshot_interval_seconds"]; present {
+		updatedConfig.MemorySnapshotIntervalSeconds = payload.ClientConfig.MemorySnapshotIntervalSeconds
+	}
+	if _, present := clientConfigFields["memory_snapshot_retention_days"]; present {
+		updatedConfig.MemorySnapshotRetentionDays = payload.ClientConfig.MemorySnapshotRetentionDays
 	}
 	// Copied only when sent (validated up front), so a partial save keeps the stored entity access profile mode.
 	if _, present := clientConfigFields["entity_access_profile_mode"]; present {

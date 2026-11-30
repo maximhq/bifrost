@@ -2931,6 +2931,54 @@ func TestUpdateClientConfig(t *testing.T) {
 	assert.Equal(t, 100, result.InitialPoolSize)
 }
 
+// TestUpdateMemorySnapshotSettingsWritesOnlyTheSnapshotColumns pins that the snapshot settings
+// write leaves the rest of the client config as it was, joins a caller's transaction (and rolls
+// back with it), and reports a store without a client config row as not found.
+func TestUpdateMemorySnapshotSettingsWritesOnlyTheSnapshotColumns(t *testing.T) {
+	store := setupRDBTestStore(t)
+	ctx := context.Background()
+
+	require.ErrorIs(t, store.UpdateMemorySnapshotSettings(ctx, true, 120, 14), ErrNotFound, "no client config row to update")
+
+	require.NoError(t, store.UpdateClientConfig(ctx, &ClientConfig{
+		EnableLogging:        new(true),
+		InitialPoolSize:      100,
+		LogRetentionDays:     30,
+		MaxRequestBodySizeMB: 50,
+	}))
+	require.NoError(t, store.UpdateMemorySnapshotSettings(ctx, false, 120, 14))
+	result, err := store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, result.MemorySnapshotsEnabled)
+	assert.False(t, *result.MemorySnapshotsEnabled)
+	assert.Equal(t, 120, result.MemorySnapshotIntervalSeconds)
+	assert.Equal(t, 14, result.MemorySnapshotRetentionDays)
+	assert.Equal(t, 100, result.InitialPoolSize, "other columns keep their values")
+	assert.Equal(t, 30, result.LogRetentionDays)
+	assert.Equal(t, 50, result.MaxRequestBodySizeMB)
+
+	rollback := errors.New("roll back")
+	err = store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		require.NoError(t, store.UpdateMemorySnapshotSettings(ctx, true, 600, 3, tx))
+		return rollback
+	})
+	require.ErrorIs(t, err, rollback)
+	result, err = store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.False(t, *result.MemorySnapshotsEnabled, "a rolled-back transaction leaves the settings unchanged")
+	assert.Equal(t, 120, result.MemorySnapshotIntervalSeconds)
+	assert.Equal(t, 14, result.MemorySnapshotRetentionDays)
+
+	require.NoError(t, store.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
+		return store.UpdateMemorySnapshotSettings(ctx, true, 600, 3, tx)
+	}))
+	result, err = store.GetClientConfig(ctx)
+	require.NoError(t, err)
+	assert.True(t, *result.MemorySnapshotsEnabled)
+	assert.Equal(t, 600, result.MemorySnapshotIntervalSeconds)
+	assert.Equal(t, 3, result.MemorySnapshotRetentionDays)
+}
+
 func TestUpdateClientConfig_VKRotationCooldownRoundTrip(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()

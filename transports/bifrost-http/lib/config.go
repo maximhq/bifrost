@@ -1767,6 +1767,9 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 	if mb := cc.MCPOpenAPIMaxSpecMB; mb < 0 || mb > configstore.MaxMCPOpenAPISpecMB {
 		return fmt.Errorf("mcp_openapi_max_spec_mb %d must be between 0 (the default, 32) and %d", mb, configstore.MaxMCPOpenAPISpecMB)
 	}
+	if err := ValidateMemorySnapshotSettings(cc.MemorySnapshotIntervalSeconds, cc.MemorySnapshotRetentionDays); err != nil {
+		return err
+	}
 	// The allowlist relaxes an SSRF guard, so a typo must stop startup rather
 	// than leave an entry that silently matches nothing.
 	if _, err := network.ValidatePrivateTargetAllowlist(cc.MCPOAuthPrivateAllowlist); err != nil {
@@ -8907,6 +8910,58 @@ func (c *Config) MCPOpenAPIMaxSpecBytes() int {
 	c.Mu.RLock()
 	defer c.Mu.RUnlock()
 	return mcpOpenAPIMaxSpecBytes(c.ClientConfig)
+}
+
+// MemorySnapshotSettings is how the in-memory data snapshots run: whether each node saves them,
+// how often, and how many days they are kept.
+type MemorySnapshotSettings struct {
+	Enabled       bool
+	Interval      time.Duration
+	RetentionDays int
+}
+
+// MemorySnapshotSettings reports the client settings for in-memory data snapshots, with unset
+// values read as their defaults (on, 300 seconds, 7 days). It reads under Mu, like the other live
+// readers, so the snapshot worker sees a saved change on its next tick.
+func (c *Config) MemorySnapshotSettings() MemorySnapshotSettings {
+	c.Mu.RLock()
+	defer c.Mu.RUnlock()
+	return MemorySnapshotSettingsOf(c.ClientConfig)
+}
+
+// MemorySnapshotSettingsOf reads the snapshot settings from a client config, applying the defaults,
+// for a caller holding a client config read from the config store rather than the live one.
+func MemorySnapshotSettingsOf(cc *configstore.ClientConfig) MemorySnapshotSettings {
+	out := MemorySnapshotSettings{
+		Enabled:       true,
+		Interval:      configstore.DefaultMemorySnapshotIntervalSeconds * time.Second,
+		RetentionDays: configstore.DefaultMemorySnapshotRetentionDays,
+	}
+	if cc == nil {
+		return out
+	}
+	if cc.MemorySnapshotsEnabled != nil {
+		out.Enabled = *cc.MemorySnapshotsEnabled
+	}
+	if cc.MemorySnapshotIntervalSeconds > 0 {
+		out.Interval = time.Duration(cc.MemorySnapshotIntervalSeconds) * time.Second
+	}
+	if cc.MemorySnapshotRetentionDays > 0 {
+		out.RetentionDays = cc.MemorySnapshotRetentionDays
+	}
+	return out
+}
+
+// ValidateMemorySnapshotSettings checks the snapshot interval and retention against their bounds;
+// 0 is allowed for each and reads as the default.
+func ValidateMemorySnapshotSettings(intervalSeconds, retentionDays int) error {
+	if s := intervalSeconds; s != 0 && (s < configstore.MinMemorySnapshotIntervalSeconds || s > configstore.MaxMemorySnapshotIntervalSeconds) {
+		return fmt.Errorf("memory_snapshot_interval_seconds %d must be 0 (the default, %d) or between %d and %d", s, configstore.DefaultMemorySnapshotIntervalSeconds, configstore.MinMemorySnapshotIntervalSeconds, configstore.MaxMemorySnapshotIntervalSeconds)
+	}
+	if d := retentionDays; d < 0 || d > configstore.MaxMemorySnapshotRetentionDays {
+		return fmt.Errorf("memory_snapshot_retention_days %d must be 0 (the default, %d) or between 1 and %d", d, configstore.DefaultMemorySnapshotRetentionDays, configstore.MaxMemorySnapshotRetentionDays)
+	}
+	return nil
 }
 
 func mcpOpenAPIMaxSpecBytes(cc *configstore.ClientConfig) int {

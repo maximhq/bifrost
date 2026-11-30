@@ -481,6 +481,9 @@ bifrost:
     # bifrostUrl: "https://bifrost.example.com/bifrost" # Gateway's public base URL as clients reach it, including server.basePath. Required for /v1/mcp; unset, /v1/mcp answers 503. Supports env.VAR_NAME and vault references
     # bifrostMcpAllowWrites: true            # Whether /v1/mcp serves non-GET /api operations (configuration changes) as tools; inference, batch and file routes are served either way
     # mcpOpenapiMaxSpecMb: 32                # Size limit in MiB on an openapi MCP client's spec (inline, specFile or fetched from specUrl); 0 = built-in default (32), max 256. Parsing holds several times the spec's size in memory
+    # memorySnapshotsEnabled: true           # Whether each node saves in-memory data snapshots to the logs store, for the In-Memory Data page
+    # memorySnapshotIntervalSeconds: 300     # Seconds between snapshots: 60 to 3600; 0 = default (300)
+    # memorySnapshotRetentionDays: 7         # Days snapshots are kept, apart from the logs retention: 1 to 30; 0 = default (7)
     # skillsExternalClientUrl: "https://bifrost.example.com" # Public base URL for skills marketplaces; unset disables marketplace serving, not skill management or downloads. Supports env.VAR_NAME and vault references
     # a2aPrivateAllowlist: ["research.internal"] # Private hosts, IPs, or CIDRs permitted for Agent Gateway outbound requests
     # a2aExternalClientUrl: ""               # Public base URL for agent cards and push callbacks; unset disables all Agent Gateway protocol endpoints, not management. Supports env.VAR_NAME

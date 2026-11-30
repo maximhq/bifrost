@@ -534,6 +534,16 @@ false
 {{- if hasKey .Values.bifrost.client "mcpOpenapiMaxSpecMb" }}
 {{- $_ := set $client "mcp_openapi_max_spec_mb" (.Values.bifrost.client.mcpOpenapiMaxSpecMb | int) }}
 {{- end }}
+{{- /* hasKey: an explicit false must render, since the default is true */ -}}
+{{- if hasKey .Values.bifrost.client "memorySnapshotsEnabled" }}
+{{- $_ := set $client "memory_snapshots_enabled" .Values.bifrost.client.memorySnapshotsEnabled }}
+{{- end }}
+{{- if hasKey .Values.bifrost.client "memorySnapshotIntervalSeconds" }}
+{{- $_ := set $client "memory_snapshot_interval_seconds" (.Values.bifrost.client.memorySnapshotIntervalSeconds | int) }}
+{{- end }}
+{{- if hasKey .Values.bifrost.client "memorySnapshotRetentionDays" }}
+{{- $_ := set $client "memory_snapshot_retention_days" (.Values.bifrost.client.memorySnapshotRetentionDays | int) }}
+{{- end }}
 {{- if hasKey .Values.bifrost.client "skillsExternalClientUrl" }}
 {{- $_ := set $client "skills_external_client_url" .Values.bifrost.client.skillsExternalClientUrl }}
 {{- end }}

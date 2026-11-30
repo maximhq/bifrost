@@ -61,6 +61,9 @@ type TableClientConfig struct {
 	DisableDBPingsInHealth                  bool                           `gorm:"default:false" json:"disable_db_pings_in_health"`
 	DumpErrorsInConsoleLogs                 bool                           `gorm:"default:false" json:"dump_errors_in_console_logs"`       // Dump full error details to the server console logs
 	LogRetentionDays                        int                            `gorm:"default:365" json:"log_retention_days" validate:"min=1"` // Number of days to retain logs (minimum 1 day)
+	MemorySnapshotsEnabled                  *bool                          `gorm:"default:true" json:"memory_snapshots_enabled"`           // Whether each node saves in-memory data snapshots; nil is true
+	MemorySnapshotIntervalSeconds           int                            `gorm:"default:300" json:"memory_snapshot_interval_seconds"`    // Seconds between in-memory data snapshots
+	MemorySnapshotRetentionDays             int                            `gorm:"default:7" json:"memory_snapshot_retention_days"`        // Days in-memory data snapshots are kept
 	EnforceAuthOnInference                  bool                           `gorm:"default:false" json:"enforce_auth_on_inference"`
 	EnforceGovernanceHeader                 bool                           `gorm:"" json:"enforce_governance_header"`
 	EnforceSCIMAuth                         bool                           `gorm:"default:false" json:"enforce_scim_auth"`

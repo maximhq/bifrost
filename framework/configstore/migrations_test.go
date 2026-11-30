@@ -5079,6 +5079,37 @@ func TestMigrationAddClientConfigMCPOpenAPIMaxSpecMBColumn(t *testing.T) {
 	require.NoError(t, migrationAddClientConfigMCPOpenAPIMaxSpecMBColumn(ctx, db, testMigrationLogger))
 }
 
+// TestMigrationAddClientConfigMemorySnapshotColumns checks that the snapshot settings columns are
+// added, that an existing row reads back their defaults (on, 300 seconds, 7 days), and that a re-run
+// with the columns present does not fail.
+func TestMigrationAddClientConfigMemorySnapshotColumns(t *testing.T) {
+	db := setupVKTestDBWithoutRotationColumns(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableClientConfig{}))
+	require.NoError(t, db.Create(&tables.TableClientConfig{}).Error)
+	columns := []string{"memory_snapshots_enabled", "memory_snapshot_interval_seconds", "memory_snapshot_retention_days"}
+	mg := db.Migrator()
+	for _, column := range columns {
+		require.NoError(t, mg.DropColumn(&tables.TableClientConfig{}, column))
+		require.False(t, mg.HasColumn(&tables.TableClientConfig{}, column))
+	}
+
+	require.NoError(t, migrationAddClientConfigMemorySnapshotColumns(ctx, db, testMigrationLogger))
+	for _, column := range columns {
+		assert.True(t, mg.HasColumn(&tables.TableClientConfig{}, column), column)
+	}
+
+	var cfg tables.TableClientConfig
+	require.NoError(t, db.First(&cfg).Error)
+	require.NotNil(t, cfg.MemorySnapshotsEnabled)
+	assert.True(t, *cfg.MemorySnapshotsEnabled)
+	assert.Equal(t, 300, cfg.MemorySnapshotIntervalSeconds)
+	assert.Equal(t, 7, cfg.MemorySnapshotRetentionDays)
+
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_client_config_memory_snapshot_columns").Error)
+	require.NoError(t, migrationAddClientConfigMemorySnapshotColumns(ctx, db, testMigrationLogger))
+}
+
 func TestMigrationAddClientConfigBifrostURLAndBifrostMCPColumns(t *testing.T) {
 	db := setupVKTestDBWithoutRotationColumns(t)
 	ctx := context.Background()

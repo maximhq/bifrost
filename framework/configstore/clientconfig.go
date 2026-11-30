@@ -46,6 +46,17 @@ const MaxVKRotationCooldown = 30 * 24 * time.Hour
 // PUT /api/config and the config.json load path, matching the maximum in config.schema.json.
 const MaxMCPOpenAPISpecMB = 256
 
+// In-memory data snapshot settings: how often each node saves a snapshot of what its live store
+// holds, and how long snapshots are kept. A zero interval or retention reads as the default.
+// Enforced at PUT /api/config and the config.json load path, matching config.schema.json.
+const (
+	DefaultMemorySnapshotIntervalSeconds = 300
+	MinMemorySnapshotIntervalSeconds     = 60
+	MaxMemorySnapshotIntervalSeconds     = 3600
+	DefaultMemorySnapshotRetentionDays   = 7
+	MaxMemorySnapshotRetentionDays       = 30
+)
+
 // EnvKeyInfo stores information about a key sourced from environment
 type EnvKeyInfo struct {
 	SecretVar  string                // The environment variable name (without env. prefix)
@@ -110,6 +121,9 @@ type ClientConfig struct {
 	VKRotationCooldown                      schemas.Duration                      `json:"vk_rotation_cooldown,omitempty"`             // Grace period during which a rotated virtual key's previous value still authenticates (e.g. "5m"); 0 = old value stops working immediately
 	DisableDBPingsInHealth                  bool                                  `json:"disable_db_pings_in_health"`
 	LogRetentionDays                        int                                   `json:"log_retention_days" validate:"min=1"`           // Number of days to retain logs (minimum 1 day)
+	MemorySnapshotsEnabled                  *bool                                 `json:"memory_snapshots_enabled,omitempty"`            // Whether each node saves in-memory data snapshots to the logs store; nil is true
+	MemorySnapshotIntervalSeconds           int                                   `json:"memory_snapshot_interval_seconds"`              // Seconds between in-memory data snapshots; 0 is the default (300)
+	MemorySnapshotRetentionDays             int                                   `json:"memory_snapshot_retention_days"`                // Days in-memory data snapshots are kept; 0 is the default (7)
 	EnforceAuthOnInference                  bool                                  `json:"enforce_auth_on_inference"`                     // Require auth (VK, API key, or user token) on inference endpoints
 	DualCredentialConflictBehavior          tables.DualCredentialConflictBehavior `json:"dual_credential_conflict_behavior,omitempty"`   // Behavior when both an IDP token and a VK are present on an inference request
 	ExtraFieldsPlacement                    tables.ExtraFieldsPlacement           `json:"extra_fields_placement,omitempty"`              // Where inference responses carry extra_fields: "body" (default) or "headers"
@@ -429,6 +443,18 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 		return "", err
 	}
 	hash.Write(data)
+
+	// The snapshot settings hash by their effective values and only when they differ from the
+	// defaults, so an unset value and its default hash alike and existing configs keep their hash.
+	if c.MemorySnapshotsEnabled != nil && !*c.MemorySnapshotsEnabled {
+		hash.Write([]byte("memorySnapshotsEnabled:false"))
+	}
+	if s := c.MemorySnapshotIntervalSeconds; s > 0 && s != DefaultMemorySnapshotIntervalSeconds {
+		hash.Write([]byte("memorySnapshotIntervalSeconds:" + strconv.Itoa(s)))
+	}
+	if d := c.MemorySnapshotRetentionDays; d > 0 && d != DefaultMemorySnapshotRetentionDays {
+		hash.Write([]byte("memorySnapshotRetentionDays:" + strconv.Itoa(d)))
+	}
 
 	data, err = sonic.Marshal(c.MaxRequestBodySizeMB)
 	if err != nil {

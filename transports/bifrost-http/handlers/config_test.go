@@ -618,6 +618,57 @@ func TestUpdateConfig_SkipAccessProfileUserVirtualKeyLifecyclePresence(t *testin
 	}
 }
 
+// The in-memory data snapshot settings are copied only when sent, so a partial save keeps them; the
+// accessor reads 0 as the default; and an out-of-range or null value is refused before anything
+// changes.
+func TestUpdateConfig_MemorySnapshotSettings(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	stored := func() *configstore.ClientConfig {
+		t.Helper()
+		persisted, err := store.GetClientConfig(bgCtx())
+		require.NoError(t, err)
+		return persisted
+	}
+
+	saved := putConfigCtx(`{"client_config":{"log_retention_days":8,"memory_snapshots_enabled":false,"memory_snapshot_interval_seconds":120,"memory_snapshot_retention_days":14}}`)
+	h.updateConfig(saved)
+	require.Equal(t, fasthttp.StatusOK, saved.Response.StatusCode(), string(saved.Response.Body()))
+	assert.Equal(t, lib.MemorySnapshotSettings{Enabled: false, Interval: 2 * time.Minute, RetentionDays: 14}, cfg.MemorySnapshotSettings())
+	persisted := stored()
+	require.NotNil(t, persisted.MemorySnapshotsEnabled)
+	assert.False(t, *persisted.MemorySnapshotsEnabled)
+	assert.Equal(t, 120, persisted.MemorySnapshotIntervalSeconds)
+	assert.Equal(t, 14, persisted.MemorySnapshotRetentionDays)
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.Equal(t, lib.MemorySnapshotSettings{Enabled: false, Interval: 2 * time.Minute, RetentionDays: 14}, cfg.MemorySnapshotSettings(), "omitted fields keep the live values")
+
+	for _, body := range []string{
+		`{"client_config":{"log_retention_days":8,"memory_snapshot_interval_seconds":59}}`,
+		`{"client_config":{"log_retention_days":8,"memory_snapshot_interval_seconds":3601}}`,
+		`{"client_config":{"log_retention_days":8,"memory_snapshot_retention_days":31}}`,
+		`{"client_config":{"log_retention_days":8,"memory_snapshot_retention_days":-1}}`,
+		`{"client_config":{"log_retention_days":8,"memory_snapshot_interval_seconds":null}}`,
+		`{"client_config":{"log_retention_days":8,"memory_snapshots_enabled":null}}`,
+	} {
+		refused := putConfigCtx(body)
+		h.updateConfig(refused)
+		assert.Equal(t, fasthttp.StatusBadRequest, refused.Response.StatusCode(), "%s: %s", body, refused.Response.Body())
+		assert.Equal(t, 120, stored().MemorySnapshotIntervalSeconds, "%s left the stored value unchanged", body)
+	}
+
+	reset := putConfigCtx(`{"client_config":{"log_retention_days":8,"memory_snapshots_enabled":true,"memory_snapshot_interval_seconds":0,"memory_snapshot_retention_days":0}}`)
+	h.updateConfig(reset)
+	require.Equal(t, fasthttp.StatusOK, reset.Response.StatusCode(), string(reset.Response.Body()))
+	assert.Equal(t, lib.MemorySnapshotSettings{Enabled: true, Interval: 5 * time.Minute, RetentionDays: 7}, cfg.MemorySnapshotSettings(), "0 reads as the default")
+}
+
 // mcp_openapi_max_spec_mb is copied only when sent, so a partial save keeps the stored limit, 0
 // resets it to the default, and a value outside 0..maxMCPOpenAPISpecMB is refused before anything
 // changes.

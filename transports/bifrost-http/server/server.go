@@ -1811,6 +1811,7 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 	s.Config.Mu.Unlock()
 	if s.LogsCleaner != nil {
 		s.LogsCleaner.UpdateRetentionDays(config.LogRetentionDays)
+		s.LogsCleaner.UpdateMemorySnapshotRetentionDays(lib.MemorySnapshotSettingsOf(config).RetentionDays)
 	}
 	s.reloadBifrostMCP(ctx)
 	// Cluster peers reload here too, so every node's /mcp follows the cap.
@@ -3817,6 +3818,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	if s.Config.LogsStore != nil {
 		// If log retention days remains 0, then we wont be initializing the log retention cleaner
 		logRetentionDays := 0
+		snapshotSettings := s.Config.MemorySnapshotSettings()
 		if s.Config.ConfigStore != nil {
 			// Get logs store config from config store
 			clientConfig, err := s.Config.ConfigStore.GetClientConfig(ctx)
@@ -3826,17 +3828,24 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 			}
 			if clientConfig != nil {
 				logRetentionDays = clientConfig.LogRetentionDays
+				snapshotSettings = lib.MemorySnapshotSettingsOf(clientConfig)
 			}
 		} else {
 			// We will check if the config file has the log retention days set
 			logRetentionDays = s.Config.ClientConfig.LogRetentionDays
+		}
+		// The memory snapshot table's ClickHouse TTL follows the snapshot retention, set once per
+		// start as the logs table's is; the cleaner deletes past it in between.
+		if err := s.Config.LogsStore.ReconcileMemorySnapshotTTL(ctx, snapshotSettings.RetentionDays); err != nil {
+			logger.Warn("failed to set the memory snapshot retention on the logs store: %v", err)
 		}
 		logger.Info("log retention days: %d", logRetentionDays)
 		if logRetentionDays > 0 {
 			// Type assert to get RDBLogStore (which implements LogRetentionManager)
 			if rdbStore, ok := s.Config.LogsStore.(logstore.LogRetentionManager); ok {
 				cleanerConfig := logstore.CleanerConfig{
-					RetentionDays: logRetentionDays,
+					RetentionDays:               logRetentionDays,
+					MemorySnapshotRetentionDays: snapshotSettings.RetentionDays,
 				}
 				s.LogsCleaner = logstore.NewLogsCleaner(rdbStore, cleanerConfig, logger)
 				s.LogsCleaner.StartCleanupRoutine()

@@ -281,6 +281,9 @@ type ConfigStore interface {
 
 	// Client config CRUD
 	UpdateClientConfig(ctx context.Context, config *ClientConfig) error
+	// UpdateMemorySnapshotSettings writes only the in-memory data snapshot settings of the client
+	// config, inside tx when one is given, so a caller can save them with other rows atomically.
+	UpdateMemorySnapshotSettings(ctx context.Context, enabled bool, intervalSeconds, retentionDays int, tx ...*gorm.DB) error
 	GetClientConfig(ctx context.Context) (*ClientConfig, error)
 	// Client config metadata (UI/admin preferences blob — bypasses config.json sync)
 	GetClientMetadata(ctx context.Context) (map[string]any, error)

@@ -844,6 +844,25 @@
               "description": "Number of days to retain logs",
               "default": 365
             },
+            "memorySnapshotsEnabled": {
+              "type": "boolean",
+              "default": true,
+              "description": "Whether each node saves in-memory data snapshots to the logs store, for the In-Memory Data page. Maps to client.memory_snapshots_enabled."
+            },
+            "memorySnapshotIntervalSeconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600,
+              "default": 300,
+              "description": "Seconds between in-memory data snapshots: 0 for the default of 300, or 60 to 3600. Maps to client.memory_snapshot_interval_seconds."
+            },
+            "memorySnapshotRetentionDays": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 30,
+              "default": 7,
+              "description": "Days in-memory data snapshots are kept, apart from the logs retention: 0 for the default of 7, or 1 to 30. Maps to client.memory_snapshot_retention_days."
+            },
             "enforceGovernanceHeader": {
               "type": "boolean",
               "description": "Deprecated: use enforceAuthOnInference"
