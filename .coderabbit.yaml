@@ -26,6 +26,12 @@ reviews:
     auto_pause_after_reviewed_commits: 0
     base_branches:
       - ".*"
+  pre_merge_checks:
+    custom_checks:
+      - name: "Audit commit point"
+        mode: "warning"
+        instructions: |
+          Fail if a changed handler under transports/bifrost-http/handlers/ can return an error after a successful write but before its typed audit record, including a step the PR inserts above an existing record call. Pass otherwise.
   path_instructions:
     - path: package.json
       instructions: |
@@ -99,7 +105,7 @@ reviews:
           or a map behind an atomic pointer, used as a cache, an index or runtime state.
         - The fix is a live-store structure chosen by what a miss means: a collection (every row of a config-database kind;
           a miss means the row does not exist), a cache (only what was asked for; a miss means go fetch), or a table
-          (what the process writes itself; a miss means nothing was written yet; state keyed by a record uses RegisterState).
+          (what the process writes itself; a miss means nothing was written yet; state keyed by a record uses NewTable with KeyedBy).
         - Components keep only handles (connections, goroutines, locks, compiled programs) and per-request buffers.
         - A map that genuinely cannot move must be added to tests/rawmaps/allowlist.txt with its group and a reason;
           TestRepositoryKeepsDataInTheLiveStore fails otherwise.
@@ -139,8 +145,10 @@ reviews:
         - Never write configuration from memory: a partial update merges onto a database read, never onto the live record,
           and a settings save never rewrites child rows. Node-owned state (usage, reset times and epochs, discovery status)
           is exempt.
-        - Only an explicit delete removes a record without reading it. A reload or reconcile that finds a held record
-          missing from a list it read earlier must re-read that record (a plain ref), not remove it.
+        - Only an explicit delete removes a record without reading it. A reload or reconcile that lists rows itself and
+          finds a held record missing from that list must re-read that record (a plain ref), not remove it. RefreshKind
+          lists and publishes under every record lock, so its listing is never older than a held record and its
+          removals stand; do not flag them.
         - A change another process made is applied with lib.DBLookupRetry().
         - The audit change is recorded right after the write commits, before the reload that can still fail.
         Tests: each new or changed write path that re-reads needs a test where that re-read fails, showing the retry and the
@@ -328,6 +336,9 @@ reviews:
         Apply HTTP/API security review: authentication and authorization checks, fail-closed behavior, input size limits, request validation, SSRF/path traversal/header injection defenses, CORS/cookie safety, and secret redaction in logs/errors.
         Preserve transport patterns: handlers are dependency-injected structs with RegisterRoutes, route middleware is applied through lib.ChainMiddlewares, SDK integration compatibility must remain drop-in, and config changes must update transports/config.schema.json first.
         Verify HTTP handlers preserve SDK compatibility, middleware ordering, context conversion, and route-level middleware behavior.
+    - path: "transports/bifrost-http/handlers/**"
+      instructions: |
+        Audit commit point: a handler that saves config must record its typed audit event with `lib.RecordAuditChange` right after the write commits, before any step that can still fail (reload, read-back, rebuild, broadcast, key or cache reload). Flag an error return between a successful write and the record call, including a step a PR inserts above an existing, unchanged record call, so review the whole handler and not just the diff. Also flag a record placed before the write, a handler that saves config with no typed event, and a snapshot that carries a secret.
     - path: "plugins/**"
       instructions: |
         Review plugin changes for hook symmetry, nil response/error handling, fallback behavior, and module-local dependency hygiene.
