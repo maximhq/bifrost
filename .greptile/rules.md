@@ -180,6 +180,7 @@ For `helm-charts/**`:
 
 For `docs/**`:
 
+- Helm and deployment examples set only values the chart renders. Flag an example that sets a value `values.schema.json` marks `deprecated` instead of the setting its description names.
 - Check examples against actual config schema, handler names, provider support, and Make targets.
 - New docs pages should be included in `docs/docs.json` when they are intended to be navigable.
 - In `docs/openapi`, a write route documents every answer its handler can send: its 500 through `$ref: "#/components/responses/SavedNotApplied"` when the write can be saved but not applied, except a write that returns a value shown once (a rotated key, a webhook secret), which answers 2xx with the value and `loaded: false` instead (a bulk rotation answers `loaded` as a map from each rotated key's ID to whether memory followed it); the `loaded` field on an answer that carries one; and the 404 it answers when the row it names is missing. Flag a change to the bundles (`openapi.json`, `openapi-oss.json`) without the same change in the YAML sources.
