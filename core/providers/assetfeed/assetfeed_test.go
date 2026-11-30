@@ -13,6 +13,7 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/assetfeed"
+	"github.com/maximhq/bifrost/core/providers/kimchi"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -298,5 +299,104 @@ func TestAssetFeedLargePayloadKeepsModelPrefix(t *testing.T) {
 				t.Error("context metadata was not restored")
 			}
 		})
+	}
+}
+
+// benchServer replies to every request with a fixed body, so the benchmarks measure provider code and not the mock.
+func benchServer(b *testing.B, body string) *httptest.Server {
+	b.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	b.Cleanup(server.Close)
+	return server
+}
+
+func benchConfig(url string) *schemas.ProviderConfig {
+	return &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{BaseURL: url, DefaultRequestTimeoutInSeconds: 10, AllowPrivateNetwork: true}}
+}
+
+const (
+	benchEmbeddingBody = `{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":1,"total_tokens":1}}`
+	benchChatBody      = `{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`
+)
+
+func benchEmbeddingRequest(provider schemas.ModelProvider, model string) *schemas.BifrostEmbeddingRequest {
+	return &schemas.BifrostEmbeddingRequest{
+		Provider: provider,
+		Model:    model,
+		Input:    []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: schemas.Ptr("hi")}}}},
+	}
+}
+
+func benchChatRequest(provider schemas.ModelProvider, model string) *schemas.BifrostChatRequest {
+	return &schemas.BifrostChatRequest{
+		Provider: provider,
+		Model:    model,
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+	}
+}
+
+// The AssetFeed benchmarks add the request copy, the model-id rewrite and the large-payload check on top of the shared
+// OpenAI handler. The Kimchi benchmarks run the same handler with none of them, against the same mock, as the baseline.
+func BenchmarkAssetFeedEmbedding(b *testing.B) {
+	server := benchServer(b, benchEmbeddingBody)
+	provider, _ := assetfeed.NewAssetFeedProvider(benchConfig(server.URL), bifrost.NewNoOpLogger())
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	req := benchEmbeddingRequest(schemas.AssetFeed, "assetfeed-embed-v1")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := provider.Embedding(ctx, testKey(), req); err != nil {
+			b.Fatal(err.Error.Message)
+		}
+	}
+}
+
+func BenchmarkKimchiEmbeddingBaseline(b *testing.B) {
+	server := benchServer(b, benchEmbeddingBody)
+	provider, _ := kimchi.NewKimchiProvider(benchConfig(server.URL), bifrost.NewNoOpLogger())
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	req := benchEmbeddingRequest(schemas.Kimchi, "embed")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := provider.Embedding(ctx, testKey(), req); err != nil {
+			b.Fatal(err.Error.Message)
+		}
+	}
+}
+
+func BenchmarkAssetFeedChatCompletion(b *testing.B) {
+	server := benchServer(b, benchChatBody)
+	provider, _ := assetfeed.NewAssetFeedProvider(benchConfig(server.URL), bifrost.NewNoOpLogger())
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	req := benchChatRequest(schemas.AssetFeed, "assetfeed-ocr-v1")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := provider.ChatCompletion(ctx, testKey(), req); err != nil {
+			b.Fatal(err.Error.Message)
+		}
+	}
+}
+
+func BenchmarkKimchiChatCompletionBaseline(b *testing.B) {
+	server := benchServer(b, benchChatBody)
+	provider, _ := kimchi.NewKimchiProvider(benchConfig(server.URL), bifrost.NewNoOpLogger())
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	req := benchChatRequest(schemas.Kimchi, "chat")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := provider.ChatCompletion(ctx, testKey(), req); err != nil {
+			b.Fatal(err.Error.Message)
+		}
 	}
 }
