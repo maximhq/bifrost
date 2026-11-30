@@ -122,7 +122,15 @@ func TestConvertMCPTool_KeepsTitleIconsAndOutputSchema(t *testing.T) {
 	assert.Contains(t, string(converted.MCP.OutputSchema), `"temp"`)
 
 	plain := mcp.NewTool("echo")
-	assert.Nil(t, convertMCPToolToBifrostSchema(&plain, &MockLogger{}).MCP)
+	plainMeta := convertMCPToolToBifrostSchema(&plain, &MockLogger{}).MCP
+	require.NotNil(t, plainMeta)
+	assert.Empty(t, plainMeta.Title)
+	assert.Empty(t, plainMeta.Icons)
+	assert.Nil(t, plainMeta.OutputSchema)
+	assert.Nil(t, plainMeta.Meta)
+	require.NotNil(t, plainMeta.HasParamHeaders)
+	assert.False(t, *plainMeta.HasParamHeaders)
+	assert.Empty(t, plainMeta.ParamHeaderBindings)
 
 	// A type-less output schema is kept, and no "type" is added.
 	var untyped mcp.Tool

@@ -261,11 +261,12 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 		return nil, fmt.Errorf("client not found for server name: %s", clientName)
 	}
 
-	// Get client using a tool from this client
+	// Get client and discovery using a tool from this client
 	var client *schemas.MCPClientState
+	var discovery *schemas.MCPDiscovery
 	for _, tool := range tools {
 		if tool.Function != nil && tool.Function.Name != "" {
-			client, _ = s.clientManager.GetClientForTool(ctx, tool.Function.Name)
+			client, discovery = s.clientManager.GetClientForTool(ctx, tool.Function.Name)
 			if client != nil {
 				break
 			}
@@ -420,11 +421,18 @@ func (s *StarlarkCodeMode) callMCPTool(ctx *schemas.BifrostContext, clientName, 
 				Arguments: effectiveArgs,
 			},
 		}
-		if s.clientManager != nil && client.ExecutionConfig != nil {
-			if t, ok := s.clientManager.GetToolsForClient(nestedCtx, client.ExecutionConfig.ID)[effectivePrefixedName]; ok {
-				codemcp.ApplyParamHeaders(conn, &callRequest, &t)
+		var resolvedTool *schemas.ChatTool
+		if discovery != nil {
+			if t, ok := discovery.GetTools()[effectivePrefixedName]; ok {
+				resolvedTool = &t
 			}
 		}
+		if resolvedTool == nil && s.clientManager != nil && client.ExecutionConfig != nil {
+			if t, ok := s.clientManager.GetToolsForClient(nestedCtx, client.ExecutionConfig.ID)[effectivePrefixedName]; ok {
+				resolvedTool = &t
+			}
+		}
+		codemcp.ApplyParamHeaders(conn, &callRequest, resolvedTool)
 
 		// The socket wait is upstream time, as for a direct tool call; overlapping calls count once.
 		toolWait := schemas.BeginUpstreamWait(nestedCtx)

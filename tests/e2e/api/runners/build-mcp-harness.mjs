@@ -8207,7 +8207,7 @@ const EP85 = folder("EP-85 Annotated parameter headers (Mcp-Param-*)", "Setup: f
   modernRpc("EP-85", "legacy upstream call omits Mcp-Param-Action", "tools/call", { name: "ep85_b-param_tool", arguments: { action: "project.list" } },
     [A.status(200), ep85LacksHeader], { name: "ep85_b-param_tool", headers: [{ key: "Mcp-Param-Action", value: "project.list" }] }),
   code("EP-85", "code-mode modern call mirrors Mcp-Param-Action", 'r = ep85_c.param_tool(action="project.code")\nresult = r["headers"]["Mcp-Param-Action"]',
-    [A.status(200), noIsError(), contentHas("Return value: project.code")]),
+    [A.status(200), noIsError(), contentHas('Return value: "project.code"')]),
   deleteClient("EP-85", "ep85-a"), deleteClient("EP-85", "ep85-b"), deleteClient("EP-85", "ep85-c"),
 ]);
 

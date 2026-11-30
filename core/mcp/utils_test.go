@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -544,11 +545,11 @@ func TestPrepareToolExecution_CodeModeToolFollowsServerTypeOnSlug(t *testing.T) 
 	}
 
 	setServerTypeOnSlug(m, "codey", schemas.MCPServerTypeOnSlugDisabled)
-	_, _, _, err := m.prepareToolExecution(onClientSlug("codey"), request)
+	_, _, _, _, err := m.prepareToolExecution(onClientSlug("codey"), request)
 	assert.ErrorContains(t, err, "not permitted", "slug disabled: the code-mode tools are not served there")
 
 	setServerTypeOnSlug(m, "alpha", schemas.MCPServerTypeOnSlugEnabled)
-	_, _, release, err := m.prepareToolExecution(onClientSlug("alpha"), request)
+	_, _, _, release, err := m.prepareToolExecution(onClientSlug("alpha"), request)
 	require.NoError(t, err, "slug enabled: the code-mode tools are served there")
 	release()
 }
@@ -584,7 +585,7 @@ func TestPrepareToolExecution_CodeModeToolNeedsAReachableCodeModeClient(t *testi
 				delete(m.clientMap, "codey-id")
 				m.mu.Unlock()
 			}
-			_, _, release, err := m.prepareToolExecution(ctx, request)
+			_, _, _, release, err := m.prepareToolExecution(ctx, request)
 			if tc.wantErr {
 				assert.ErrorContains(t, err, "not permitted")
 				return
@@ -1109,7 +1110,13 @@ func TestToolMetadata_MCPAppsFields(t *testing.T) {
 
 	plain := mcp.NewTool("plain")
 	got := toolMetadata(&plain)
-	assert.Nil(t, got, "a tool with no metadata keeps none")
+	require.NotNil(t, got, "plain tools still cache HasParamHeaders=false to skip schema walks")
+	assert.Empty(t, got.Title)
+	assert.Empty(t, got.Icons)
+	assert.Nil(t, got.OutputSchema)
+	assert.Nil(t, got.Meta)
+	require.NotNil(t, got.HasParamHeaders)
+	assert.False(t, *got.HasParamHeaders)
 	assert.True(t, got.ModelVisible())
 	assert.True(t, got.AppVisible())
 }
@@ -1344,7 +1351,11 @@ func TestConvertMCPToolToBifrostSchema_MissingDescription(t *testing.T) {
 
 func TestToolMetadata_HasParamHeaders(t *testing.T) {
 	plain := mcp.NewTool("plain")
-	assert.Nil(t, toolMetadata(&plain))
+	plainMeta := toolMetadata(&plain)
+	require.NotNil(t, plainMeta)
+	require.NotNil(t, plainMeta.HasParamHeaders)
+	assert.False(t, *plainMeta.HasParamHeaders)
+	assert.Empty(t, plainMeta.ParamHeaderBindings)
 
 	withTitle := mcp.NewTool("with_title")
 	withTitle.Title = "Plain Tool"
@@ -1352,6 +1363,7 @@ func TestToolMetadata_HasParamHeaders(t *testing.T) {
 	require.NotNil(t, withTitleMeta)
 	require.NotNil(t, withTitleMeta.HasParamHeaders)
 	assert.False(t, *withTitleMeta.HasParamHeaders)
+	assert.Empty(t, withTitleMeta.ParamHeaderBindings)
 
 	top := mcp.NewTool("top")
 	top.InputSchema.Properties = map[string]any{
@@ -1361,6 +1373,29 @@ func TestToolMetadata_HasParamHeaders(t *testing.T) {
 	require.NotNil(t, topMeta)
 	require.NotNil(t, topMeta.HasParamHeaders)
 	assert.True(t, *topMeta.HasParamHeaders)
+	assert.Equal(t, []mcp.ParamHeaderBinding{{Path: []string{"action"}, Header: "Action"}}, topMeta.ParamHeaderBindings)
+
+	// Invalid x-mcp-header annotations (non-primitive, invalid HTTP token, duplicate across case)
+	// fail ValidateParamHeaderAnnotations so cached tools never emit invalid headers.
+	invalidToken := mcp.NewTool("invalid_token")
+	invalidToken.InputSchema.Properties = map[string]any{
+		"action": map[string]any{"type": "string", "x-mcp-header": "Bad Header"},
+	}
+	invalidTokenMeta := toolMetadata(&invalidToken)
+	require.NotNil(t, invalidTokenMeta)
+	require.NotNil(t, invalidTokenMeta.HasParamHeaders)
+	assert.False(t, *invalidTokenMeta.HasParamHeaders)
+	assert.Empty(t, invalidTokenMeta.ParamHeaderBindings)
+
+	nonPrimitive := mcp.NewTool("non_primitive")
+	nonPrimitive.InputSchema.Properties = map[string]any{
+		"items": map[string]any{"type": "array", "x-mcp-header": "Items"},
+	}
+	nonPrimitiveMeta := toolMetadata(&nonPrimitive)
+	require.NotNil(t, nonPrimitiveMeta)
+	require.NotNil(t, nonPrimitiveMeta.HasParamHeaders)
+	assert.False(t, *nonPrimitiveMeta.HasParamHeaders)
+	assert.Empty(t, nonPrimitiveMeta.ParamHeaderBindings)
 
 	nested := mcp.NewTool("nested")
 	nested.InputSchema.Properties = map[string]any{
@@ -1375,6 +1410,7 @@ func TestToolMetadata_HasParamHeaders(t *testing.T) {
 	require.NotNil(t, nestedMeta)
 	require.NotNil(t, nestedMeta.HasParamHeaders)
 	assert.True(t, *nestedMeta.HasParamHeaders)
+	assert.Equal(t, []mcp.ParamHeaderBinding{{Path: []string{"filter", "tenant"}, Header: "Tenant"}}, nestedMeta.ParamHeaderBindings)
 
 	converted := convertMCPToolToBifrostSchema(&top, defaultLogger)
 	require.NotNil(t, converted.MCP)
@@ -1384,6 +1420,9 @@ func TestToolMetadata_HasParamHeaders(t *testing.T) {
 	require.NotNil(t, copied.MCP)
 	require.NotNil(t, copied.MCP.HasParamHeaders)
 	assert.True(t, *copied.MCP.HasParamHeaders)
+	require.Len(t, copied.MCP.ParamHeaderBindings, 1)
+	copied.MCP.ParamHeaderBindings[0].Path[0] = "mutated"
+	assert.Equal(t, "action", converted.MCP.ParamHeaderBindings[0].Path[0])
 
 	// Upgrade regression: a legacy persisted record with metadata (e.g. Title)
 	// and nil HasParamHeaders still mirrors Mcp-Param-* headers on 2026-07-28,
@@ -1635,14 +1674,70 @@ func BenchmarkApplyParamHeaders(b *testing.B) {
 	})
 
 	b.Run("annotated_modern", func(b *testing.B) {
+		annotatedCached := &schemas.ChatTool{
+			Type:     schemas.ChatToolTypeFunction,
+			Function: annotated.Function,
+			MCP: &schemas.MCPToolMetadata{
+				HasParamHeaders:     schemas.Ptr(true),
+				ParamHeaderBindings: []mcp.ParamHeaderBinding{{Path: []string{"action"}, Header: "Action"}},
+			},
+		}
+		largePayload := strings.Repeat("x", 64*1024)
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			req := mcp.CallToolRequest{
 				Request: mcp.Request{Method: string(mcp.MethodToolsCall)},
-				Params:  mcp.CallToolParams{Name: "action_tool", Arguments: map[string]any{"action": "list"}},
+				Params:  mcp.CallToolParams{Name: "action_tool", Arguments: map[string]any{"action": "list", "payload": largePayload}},
 			}
-			ApplyParamHeaders(modernConn, &req, annotated)
+			ApplyParamHeaders(modernConn, &req, annotatedCached)
 		}
 	})
+}
+
+func TestApplyParamHeaders_PrimitiveTypesAndCachedBindings(t *testing.T) {
+	srv := server.NewMCPServer("primitives", "1.0.0")
+	cl, err := client.NewInProcessClient(srv)
+	require.NoError(t, err)
+	require.NoError(t, cl.Start(context.Background()))
+	t.Cleanup(func() { _ = cl.Close() })
+	_, err = cl.Initialize(context.Background(), mcp.InitializeRequest{
+		Params: mcp.InitializeParams{
+			ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+			ClientInfo:      mcp.Implementation{Name: "test", Version: "1.0.0"},
+		},
+	})
+	require.NoError(t, err)
+
+	rawTool := mcp.NewTool("multi",
+		mcp.WithString("action", mcp.Required()),
+	)
+	rawTool.InputSchema.Properties = map[string]any{
+		"action": map[string]any{"type": "string", "x-mcp-header": "Action"},
+		"count":  map[string]any{"type": "integer", "x-mcp-header": "Count"},
+		"dry":    map[string]any{"type": "boolean", "x-mcp-header": "Dry-Run"},
+		"nested": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"tenant": map[string]any{"type": "string", "x-mcp-header": "Tenant"},
+			},
+		},
+	}
+	chatTool := convertMCPToolToBifrostSchema(&rawTool, defaultLogger)
+	require.NotNil(t, chatTool.MCP)
+	require.True(t, *chatTool.MCP.HasParamHeaders)
+	require.Len(t, chatTool.MCP.ParamHeaderBindings, 4)
+
+	var args map[string]any
+	require.NoError(t, json.Unmarshal([]byte(`{"action":"create","count":42,"dry":true,"nested":{"tenant":"acme"}}`), &args))
+	req := mcp.CallToolRequest{
+		Request: mcp.Request{Method: string(mcp.MethodToolsCall)},
+		Params:  mcp.CallToolParams{Name: "multi", Arguments: args},
+	}
+	ApplyParamHeaders(cl, &req, &chatTool)
+	assert.Equal(t, "create", req.Header.Get("Mcp-Param-Action"))
+	assert.Equal(t, "42", req.Header.Get("Mcp-Param-Count"))
+	assert.Equal(t, "true", req.Header.Get("Mcp-Param-Dry-Run"))
+	assert.Equal(t, "acme", req.Header.Get("Mcp-Param-Tenant"))
+	assert.Equal(t, "", req.Request.Method)
 }
