@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/maximhq/bifrost/core/providers/utils"
@@ -331,12 +332,28 @@ func ConvertOpenAIMessagesToBifrostMessages(messages []OpenAIMessage) []schemas.
 // carrier for. Over-long tool call IDs are stripped of embedded provider
 // reasoning signatures, and tool messages lose is_error so providers that reject
 // unknown message parameters never see it.
+// Media a tool returned becomes a text placeholder, since a Chat tool message
+// takes text only; ToOpenAIChatRequest moves the images into user content
+// instead when the destination model accepts images.
 // The caller's messages are never mutated: shared pointers are cloned before edit.
 func ConvertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage) []OpenAIMessage {
-	return convertBifrostMessagesToOpenAIMessages(messages, false)
+	return convertBifrostMessagesToOpenAIMessages(messages, false, false)
 }
 
-func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, supportsStructuredToolOutputs bool) []OpenAIMessage {
+// convertBifrostMessagesToOpenAIMessages is ConvertBifrostMessagesToOpenAIMessages
+// with separate options to hoist URL-backed images for vision models or keep
+// them in tool results for a custom provider that explicitly accepts them.
+func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hoistToolImages, supportsStructuredToolOutputs bool) []OpenAIMessage {
+	hasToolImages := false
+	keepToolImage := func(block schemas.ChatContentBlock) bool {
+		if (!hoistToolImages && !supportsStructuredToolOutputs) || !schemas.IsImageBlock(block) || block.ImageURLStruct == nil || block.ImageURLStruct.URL == "" {
+			return false
+		}
+		if hoistToolImages {
+			hasToolImages = true
+		}
+		return true
+	}
 	openaiMessages := make([]OpenAIMessage, len(messages))
 	for i, message := range messages {
 		openaiMessages[i] = OpenAIMessage{
@@ -345,15 +362,9 @@ func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, supp
 			Content:         message.Content,
 			ChatToolMessage: message.ChatToolMessage,
 		}
-		// Tool results are text-only by default. When a custom provider opts in to
-		// structured output, preserve image blocks only when they have a usable URL;
-		// file-ID-only Responses images have no Chat Completions image source.
+		// Keep portable images for the selected destination; other media becomes a placeholder.
 		if message.Role == schemas.ChatMessageRoleTool {
-			keep := func(block schemas.ChatContentBlock) bool {
-				return supportsStructuredToolOutputs && block.Type == schemas.ChatContentBlockTypeImage &&
-					block.ImageURLStruct != nil && block.ImageURLStruct.URL != ""
-			}
-			openaiMessages[i].Content = schemas.FlattenToolResultMedia(message.Content, keep)
+			openaiMessages[i].Content = schemas.FlattenToolResultMedia(message.Content, keepToolImage)
 		}
 		// Strip provider reasoning signatures (e.g. Gemini thoughtSignatures embedded in
 		// call_id as "<baseID>_ts_<sig>") from the tool result's tool_call_id, but only when it
@@ -406,7 +417,114 @@ func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, supp
 			}
 		}
 	}
+	if hasToolImages {
+		return hoistChatToolResultImages(openaiMessages)
+	}
 	return openaiMessages
+}
+
+// hoistChatToolResultImages moves images after each complete run of tool results.
+// It prepends them to an existing following user turn when possible, avoiding
+// consecutive user turns. Message content still aliases the caller and is copied
+// before edit; image payloads themselves are reused, not decoded or copied.
+func hoistChatToolResultImages(messages []OpenAIMessage) []OpenAIMessage {
+	out := make([]OpenAIMessage, 0, len(messages)+1)
+	var attachments []schemas.ChatContentBlock
+	for i := 0; i < len(messages); i++ {
+		message := messages[i]
+		if message.Role == schemas.ChatMessageRoleTool && message.Content != nil {
+			var blocks []schemas.ChatContentBlock
+			for j, block := range message.Content.ContentBlocks {
+				if block.Type != schemas.ChatContentBlockTypeImage {
+					continue
+				}
+				if blocks == nil {
+					blocks = slices.Clone(message.Content.ContentBlocks)
+					caption := "Images returned by tool:"
+					if message.ChatToolMessage != nil && message.ToolCallID != nil {
+						caption = "Images returned by tool call " + *message.ToolCallID + ":"
+					}
+					attachments = append(attachments, schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeText, Text: &caption})
+				}
+				// Keep the original cache boundary on a text part, where Chat
+				// accepts it, rather than duplicating it on the moved image.
+				blocks[j] = schemas.ChatContentBlock{
+					Type: schemas.ChatContentBlockTypeText, Text: schemas.Ptr("Image attached below."),
+					CacheControl: block.CacheControl, PromptCacheBreakpoint: block.PromptCacheBreakpoint,
+				}
+				block.CacheControl = nil
+				block.PromptCacheBreakpoint = nil
+				block.CachePoint = nil
+				block.GuardContent = nil
+				attachments = append(attachments, block)
+			}
+			if blocks != nil {
+				// Flattening previously joined refusal text into the tool's
+				// string. Retain that text, not an assistant-only refusal part.
+				for j, block := range blocks {
+					if block.Type != schemas.ChatContentBlockTypeRefusal {
+						continue
+					}
+					block.Type = schemas.ChatContentBlockTypeText
+					if block.Text == nil {
+						block.Text = block.Refusal
+					}
+					if block.Text == nil {
+						block.Text = schemas.Ptr("")
+					}
+					block.Refusal = nil
+					blocks[j] = block
+				}
+				message.Content = toolTextContent(message.Content, blocks)
+			}
+		}
+		out = append(out, message)
+		if len(attachments) == 0 || (i+1 < len(messages) && messages[i+1].Role == schemas.ChatMessageRoleTool) {
+			continue
+		}
+
+		user := OpenAIMessage{Role: schemas.ChatMessageRoleUser}
+		content := &schemas.ChatMessageContent{ContentBlocks: attachments}
+		if i+1 < len(messages) && messages[i+1].Role == schemas.ChatMessageRoleUser {
+			i++
+			user = messages[i]
+			if user.Content != nil {
+				if user.Content.ContentStr != nil {
+					content.ContentBlocks = append(content.ContentBlocks, schemas.ChatContentBlock{Type: schemas.ChatContentBlockTypeText, Text: user.Content.ContentStr})
+				} else {
+					content.ContentBlocks = append(content.ContentBlocks, user.Content.ContentBlocks...)
+				}
+			}
+		}
+		user.Content = content
+		out = append(out, user)
+		attachments = nil
+	}
+	return out
+}
+
+// toolTextContent is content with blocks, all text, in place of its parts. They
+// are joined into one string, the form FlattenToolResultMedia gives a text-only
+// tool result and the one strict servers accept, unless a part carries a cache
+// marker that needs a part to stay on.
+func toolTextContent(content *schemas.ChatMessageContent, blocks []schemas.ChatContentBlock) *schemas.ChatMessageContent {
+	out := *content
+	for _, block := range blocks {
+		if block.CacheControl != nil || block.PromptCacheBreakpoint != nil {
+			out.ContentBlocks = blocks
+			return &out
+		}
+	}
+	texts := make([]string, 0, len(blocks))
+	for _, block := range blocks {
+		if block.Text != nil {
+			texts = append(texts, *block.Text)
+		}
+	}
+	joined := strings.Join(texts, "\n")
+	out.ContentBlocks = nil
+	out.ContentStr = &joined
+	return &out
 }
 
 // MaxUserFieldLength for OpenAI enforces a 64 character maximum on the user field

@@ -88,8 +88,11 @@ const server = http.createServer(async (req, res) => {
 			const hasExpectedImage = Array.isArray(tool?.content) && tool.content.some(
 				(part) => part.type === "image_url" && part.image_url?.url === imageURL,
 			);
-			if (!hasExpectedImage) {
-				send(res, 400, { error: { message: "expected URL-backed image in tool result" } });
+			const hasHoistedImage = typeof tool?.content === "string" && tool.content.includes("Image attached below.") &&
+				(body.messages || []).some((message) => message.role === "user" && Array.isArray(message.content) &&
+					message.content.some((part) => part.type === "image_url" && part.image_url?.url === imageURL));
+			if (!hasExpectedImage && !hasHoistedImage) {
+				send(res, 400, { error: { message: "expected URL-backed image in tool result or following user message" } });
 				return;
 			}
 			send(res, 200, {
@@ -97,7 +100,7 @@ const server = http.createServer(async (req, res) => {
 				object: "chat.completion",
 				created: 0,
 				model: body.model || "fixture-model",
-				choices: [{ index: 0, message: { role: "assistant", content: "fixture accepted structured image" }, finish_reason: "stop" }],
+				choices: [{ index: 0, message: { role: "assistant", content: hasExpectedImage ? "fixture accepted structured image" : "fixture accepted hoisted image" }, finish_reason: "stop" }],
 				usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
 			});
 			return;
