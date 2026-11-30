@@ -279,7 +279,7 @@ then run:
 
 ```bash
 newman run tests/e2e/api/collections/provider-harness.json \
-  --folder "393. Azure Responses honour openai_config.disable_store (azure disable store)" \
+  --folder "394. Azure Responses honour openai_config.disable_store (azure disable store)" \
   --env-var baseUrl=http://127.0.0.1:8790 \
   --env-var providerErrorFixture=1
 ```

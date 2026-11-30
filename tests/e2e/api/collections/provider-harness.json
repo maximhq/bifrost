@@ -371320,11 +371320,11 @@
       ]
     },
     {
-      "name": "393. Azure Responses honour openai_config.disable_store (azure disable store)",
+      "name": "394. Azure Responses honour openai_config.disable_store (azure disable store)",
       "description": "Local fixture regression, no live provider calls. Start provider-error-fixture.mjs and an isolated gateway using provider-error-fixture.config.json, whose Azure provider sets openai_config.disable_store; enable providerErrorFixture=1. The fixture model store-false-required answers only a request whose body carries store: false and refuses any other with a 400 naming the store it received; store-true-required does the same for store: true. Cases 1 to 3 send store: true to Azure on /v1/responses (unary and streamed) and on the OpenAI SDK route /openai/v1/responses: before the Azure provider read disable_store, the request reached the fixture with store: true and came back 400. Case 4 is the control: a chat completion with store: true still reaches Azure with store: true, since disable_store applies to Responses requests only. Setup and scoped run commands are in tests/e2e/api/README.md under Azure disable_store on Responses requests.",
       "item": [
         {
-          "name": "393.1 azure azure/store-false-required Responses request goes out with store false (azure disable store)",
+          "name": "394.1 azure azure/store-false-required Responses request goes out with store false (azure disable store)",
           "event": [
             {
               "listen": "prerequest",
@@ -371379,7 +371379,7 @@
           }
         },
         {
-          "name": "393.2 azure azure/store-false-required streamed Responses request goes out with store false (azure disable store)",
+          "name": "394.2 azure azure/store-false-required streamed Responses request goes out with store false (azure disable store)",
           "event": [
             {
               "listen": "prerequest",
@@ -371435,7 +371435,7 @@
           }
         },
         {
-          "name": "393.3 azure azure/store-false-required OpenAI SDK drop-in /openai/v1/responses request goes out with store false (azure disable store)",
+          "name": "394.3 azure azure/store-false-required OpenAI SDK drop-in /openai/v1/responses request goes out with store false (azure disable store)",
           "event": [
             {
               "listen": "prerequest",
@@ -371491,7 +371491,7 @@
           }
         },
         {
-          "name": "393.4 azure azure/store-true-required chat completion keeps store true (azure disable store)",
+          "name": "394.4 azure azure/store-true-required chat completion keeps store true (azure disable store)",
           "event": [
             {
               "listen": "prerequest",
