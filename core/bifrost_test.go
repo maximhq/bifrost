@@ -11196,6 +11196,22 @@ type observedContextIdentity struct {
 	virtualKey string
 	customVal  any
 	rootCtx    *schemas.BifrostContext
+	isStream   bool
+}
+
+func drainStreamWithDeadline(ch <-chan *schemas.BifrostStreamChunk, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return nil
+			}
+		case <-timer.C:
+			return fmt.Errorf("timed out after %v waiting for stream to close", timeout)
+		}
+	}
 }
 
 type identityRecordingPlugin struct {
@@ -11229,6 +11245,7 @@ func (p *identityRecordingPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *s
 		virtualKey: vk,
 		customVal:  customVal,
 		rootCtx:    ctx.Root(),
+		isStream:   req.RequestType == schemas.ChatCompletionStreamRequest,
 	})
 	p.capturedCtx = ctx.Root()
 	p.mu.Unlock()
@@ -11304,6 +11321,7 @@ func (p *mcpIdentityRecordingPlugin) PreMCPHook(ctx *schemas.BifrostContext, req
 		virtualKey: vk,
 		customVal:  customVal,
 		rootCtx:    ctx.Root(),
+		isStream:   false,
 	})
 	p.mu.Unlock()
 
@@ -11374,8 +11392,7 @@ func TestNilContextSDKRequestsHaveIsolatedIdentity(t *testing.T) {
 		}},
 	})
 	require.Nil(t, streamErr)
-	for range streamCh {
-	}
+	require.NoError(t, drainStreamWithDeadline(streamCh, 2*time.Second))
 
 	// 3. Non-stream chat request with nil context.
 	_, chatErr := client.ChatCompletionRequest(nil, &schemas.BifrostChatRequest{
@@ -11510,8 +11527,7 @@ func TestNilContextSDKRequestsHaveIsolatedIdentity(t *testing.T) {
 		}},
 	})
 	require.Nil(t, explicitErr)
-	for range explicitCh {
-	}
+	require.NoError(t, drainStreamWithDeadline(explicitCh, 2*time.Second))
 	assert.NoError(t, callerCtx.Err())
 
 	plugin.mu.Lock()
@@ -11593,6 +11609,14 @@ func TestNilContextStreamForwardingStopsOnShutdown(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Shutdown()
 
+	forwarderDone := make(chan struct{})
+	var forwarderOnce sync.Once
+	client.streamForwarderDoneHook = func() {
+		forwarderOnce.Do(func() {
+			close(forwarderDone)
+		})
+	}
+
 	streamCh, streamErr := client.ChatCompletionStreamRequest(nil, &schemas.BifrostChatRequest{
 		Provider: schemas.OpenAI,
 		Model:    "gpt-4o-mini",
@@ -11620,22 +11644,19 @@ func TestNilContextStreamForwardingStopsOnShutdown(t *testing.T) {
 		t.Fatal("timed out waiting for forwarder to accept second chunk")
 	}
 
-	// Shutting down the client must unblock forwarding and close the output stream promptly.
+	// Shutting down the client must unblock the blocked send and exit the forwarder while streamCh stays unread.
 	client.Shutdown()
-	shutdownDeadline := time.After(2 * time.Second)
+	select {
+	case <-forwarderDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("nil-context stream forwarding blocked after client.Shutdown()")
+	}
+
 	select {
 	case _, ok := <-streamCh:
-		if ok {
-			// Forwarder may select wrapped <- chunk once concurrently before observing ctx.Done().
-			select {
-			case _, ok = <-streamCh:
-			case <-shutdownDeadline:
-				t.Fatal("nil-context stream forwarding blocked after client.Shutdown()")
-			}
-		}
-		assert.False(t, ok, "expected nil-context output stream to close on shutdown with stopped consumer")
-	case <-shutdownDeadline:
-		t.Fatal("nil-context stream forwarding blocked after client.Shutdown()")
+		assert.False(t, ok, "expected wrapped output stream to close on shutdown without draining in-flight chunks")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out reading closed state from wrapped stream")
 	}
 
 	select {
@@ -11696,9 +11717,8 @@ func TestConcurrentNilContextSDKRequestsHaveIsolatedIdentity(t *testing.T) {
 			})
 			if streamErr != nil {
 				recordErr(fmt.Sprintf("worker %d stream err: %v", idx, streamErr))
-			} else {
-				for range streamCh {
-				}
+			} else if err := drainStreamWithDeadline(streamCh, 2*time.Second); err != nil {
+				recordErr(fmt.Sprintf("worker %d stream drain err: %v", idx, err))
 			}
 
 			switch idx % 5 {
@@ -11772,10 +11792,13 @@ func TestConcurrentNilContextSDKRequestsHaveIsolatedIdentity(t *testing.T) {
 		assert.Nil(t, item.customVal, "call %d inherited init custom value", i)
 		assert.NotContains(t, seenReqIDs, item.requestID, "call %d reused requestID", i)
 		seenReqIDs[item.requestID] = struct{}{}
-		if item.traceID != "" {
-			assert.NotEqual(t, "init-trace-id", item.traceID, "call %d inherited init trace ID", i)
-			assert.NotContains(t, seenTraceIDs, item.traceID, "call %d reused traceID", i)
+		if item.isStream {
+			assert.NotEmpty(t, item.traceID, "stream call %d missing traceID", i)
+			assert.NotEqual(t, "init-trace-id", item.traceID, "stream call %d inherited init trace ID", i)
+			assert.NotContains(t, seenTraceIDs, item.traceID, "stream call %d reused traceID", i)
 			seenTraceIDs[item.traceID] = struct{}{}
+		} else {
+			assert.Empty(t, item.traceID, "unary call %d unexpectedly inherited traceID", i)
 		}
 	}
 	assert.Len(t, seenTraceIDs, workers)

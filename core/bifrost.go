@@ -169,6 +169,7 @@ type Bifrost struct {
 	keySelector                schemas.KeySelector                   // Custom key selector function
 	keyPoolFilter              schemas.KeyPoolFilter                 // optional hook to veto keys before selection (nil = all eligible)
 	sessionAffinity            schemas.SessionAffinity               // decides which route and key a session stays on; nil when none is configured
+	streamForwarderDoneHook    func()                                // optional test hook invoked after the nil-ctx stream forwarder closes wrapped
 }
 
 // ProviderQueue wraps a provider's request channel with lifecycle management
@@ -6347,9 +6348,15 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 			wrapped := make(chan *schemas.BifrostStreamChunk, cap(stream))
 			rawStream := stream
 			stream = wrapped
+			onDone := bifrost.streamForwarderDoneHook
 			go func() {
-				defer cancelCtx()
-				defer close(wrapped)
+				defer func() {
+					cancelCtx()
+					close(wrapped)
+					if onDone != nil {
+						onDone()
+					}
+				}()
 				for {
 					if ctx.Err() != nil {
 						return
