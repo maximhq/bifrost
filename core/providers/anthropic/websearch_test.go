@@ -444,12 +444,10 @@ const interleavedSearchTurn = `[{"type":"thinking","thinking":"th0 search the ad
 
 const interleavedSearchFollowUp = `{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01Qn","content":"8 nodes Ready"}]}`
 
-// A replayed turn with several searches must leave in the order the client sent it. A
+// A replayed turn with several searches leaves in the order the client sent it. A
 // thinking block's signature binds to the content before it, so a turn rebuilt with its
-// thinking hoisted ahead of an earlier search is rejected by Anthropic with "thinking
-// blocks in the latest assistant message cannot be modified" (#10451). The web_search
-// egress branch prepended the pending reasoning before every tool block already queued,
-// which with one search per turn was the same as appending and went unnoticed.
+// thinking moved ahead of an earlier search is rejected by Anthropic with "thinking
+// blocks in the latest assistant message cannot be modified".
 func TestWebSearch_InterleavedThinkingKeepsOrderOnRequestRoundTrip(t *testing.T) {
 	want := "thinking:th0 search the advisory,server_tool_use,web_search_tool_result," +
 		"thinking:th3 search the fixed build,server_tool_use,web_search_tool_result," +
@@ -464,11 +462,8 @@ func TestWebSearch_InterleavedThinkingKeepsOrderOnRequestRoundTrip(t *testing.T)
 	}
 }
 
-// Mixing server tools in one turn goes through the web_fetch branch of the same switch,
-// which prepended the pending reasoning in the same way (and so do the advisor, MCP,
-// computer-use, tool_search and code-execution branches). An agent that declares
-// web_search and web_fetch together replays thinking A, search, thinking B, fetch,
-// thinking C, tool_use.
+// Mixing server tools in one turn keeps the same order: an agent that declares web_search
+// and web_fetch together replays thinking A, search, thinking B, fetch, thinking C, tool_use.
 const searchThenFetchTurn = `[{"type":"thinking","thinking":"th0 search first","signature":"sig0"},
 {"type":"server_tool_use","id":"srvtoolu_01","name":"web_search","input":{"query":"VMSA-2025-0013"}},
 {"type":"web_search_tool_result","tool_use_id":"srvtoolu_01","content":[{"type":"web_search_result","url":"https://example.com/a","title":"A","encrypted_content":"enc"}]},
@@ -528,6 +523,138 @@ func TestWebSearch_InterleavedReasoningKeepsOrderFromNeutralInput(t *testing.T) 
 		"thinking:th6 check the hosts,tool_use"
 	if got := strings.Join(thinkingAwareBlockTypes(webSearchAssistantBlocks(out.Messages)), ","); got != want {
 		t.Fatalf("assistant turn reordered on egress\n got: %s\nwant: %s", got, want)
+	}
+}
+
+// Every server-tool call type the egress turns into assistant blocks keeps the reasoning
+// around it in place: thinking, call, thinking, call, thinking, client tool_use.
+func TestWebSearch_InterleavedReasoningKeepsOrderForEveryServerToolCall(t *testing.T) {
+	type callFn func(id string) schemas.ResponsesMessage
+	item := func(typ schemas.ResponsesMessageType, id string, tm *schemas.ResponsesToolMessage) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{ID: schemas.Ptr(id), Type: schemas.Ptr(typ), Status: schemas.Ptr("completed"), ResponsesToolMessage: tm}
+	}
+	calls := map[string]callFn{
+		"web_search_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeWebSearchCall, id, &schemas.ResponsesToolMessage{Action: &schemas.ResponsesToolMessageActionStruct{
+				ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{Type: "search", Query: schemas.Ptr("q " + id)}}})
+		},
+		"web_fetch_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeWebFetchCall, id, &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id)})
+		},
+		"code_interpreter_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeCodeInterpreterCall, id, &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id),
+				ResponsesCodeInterpreterToolCall: &schemas.ResponsesCodeInterpreterToolCall{Code: schemas.Ptr("print(1)")}})
+		},
+		"tool_search_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeToolSearchCall, id, &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id), Arguments: schemas.Ptr(`{"query":"weather"}`)})
+		},
+		"advisor_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeAdvisorCall, id, &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id)})
+		},
+		"mcp_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeMCPCall, id, &schemas.ResponsesToolMessage{Name: schemas.Ptr("lookup"), ServerLabel: schemas.Ptr("docs"), Arguments: schemas.Ptr(`{}`)})
+		},
+		"mcp_approval_request": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeMCPApprovalRequest, id, &schemas.ResponsesToolMessage{Name: schemas.Ptr("lookup"), ServerLabel: schemas.Ptr("docs"), Arguments: schemas.Ptr(`{}`)})
+		},
+		"computer_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeComputerCall, id, &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id)})
+		},
+	}
+	user := schemas.ResponsesInputMessageRoleUser
+	reasoning := func(text string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{{Text: text}}}}
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Anthropic,
+				Model:    "claude-sonnet-4-6",
+				Input: []schemas.ResponsesMessage{
+					{Role: &user, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("go")}},
+					reasoning("A"), call("srvtoolu_01"),
+					reasoning("B"), call("srvtoolu_02"),
+					reasoning("C"),
+					{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), Status: schemas.Ptr("completed"),
+						ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("toolu_01Qn"), Name: schemas.Ptr("kubectl"), Arguments: schemas.Ptr(`{"args":"get nodes"}`)}},
+				},
+			}
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			out, err := ToAnthropicResponsesRequest(ctx, req)
+			if err != nil {
+				t.Fatalf("ToAnthropicResponsesRequest: %v", err)
+			}
+			// Collapse the turn to thinking markers and tool blocks: A, B and C must each be
+			// separated by the blocks of one call, and the client tool_use must close the turn.
+			var shape []string
+			for _, b := range webSearchAssistantBlocks(out.Messages) {
+				switch {
+				case b.Thinking != nil:
+					shape = append(shape, *b.Thinking)
+				case len(shape) > 0 && shape[len(shape)-1] == "call":
+				default:
+					shape = append(shape, "call")
+				}
+			}
+			if got, want := strings.Join(shape, ","), "A,call,B,call,C,call"; got != want {
+				t.Fatalf("assistant turn reordered on egress\n got: %s\nwant: %s\nblocks: %v", got, want,
+					thinkingAwareBlockTypes(webSearchAssistantBlocks(out.Messages)))
+			}
+		})
+	}
+}
+
+// A non-streaming response with thinking between searches reaches the client in the order
+// Anthropic produced it: one reasoning item per thinking run at its position in the
+// /v1/responses output, the same blocks in place on /anthropic/v1/messages, and the output
+// replayed as the next request's input rebuilds the turn unchanged.
+func TestWebSearch_InterleavedThinkingKeepsOrderOnResponse(t *testing.T) {
+	want := "thinking:th0 search the advisory,server_tool_use,web_search_tool_result," +
+		"thinking:th3 search the fixed build,server_tool_use,web_search_tool_result," +
+		"thinking:th6 check the hosts,tool_use"
+	var resp AnthropicMessageResponse
+	if err := json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-6",
+"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":10},"content":`+interleavedSearchTurn+`}`), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	neutral := resp.ToBifrostResponsesResponse(ctx)
+	var items []string
+	for _, o := range neutral.Output {
+		items = append(items, string(*o.Type))
+	}
+	if got, wantItems := strings.Join(items, ","), "reasoning,web_search_call,reasoning,web_search_call,reasoning,function_call"; got != wantItems {
+		t.Errorf("/v1/responses output items = %s, want %s", got, wantItems)
+	}
+	back := ToAnthropicResponsesResponse(ctx, neutral)
+	if got := strings.Join(thinkingAwareBlockTypes(back.Content), ","); got != want {
+		t.Errorf("/anthropic/v1/messages response content reordered\n got: %s\nwant: %s", got, want)
+	}
+
+	// A /v1/responses client sends the output items back as it received them.
+	wire, err := providerUtils.MarshalSorted(neutral.Output)
+	if err != nil {
+		t.Fatalf("marshal output: %v", err)
+	}
+	var input []schemas.ResponsesMessage
+	if err := json.Unmarshal(wire, &input); err != nil {
+		t.Fatalf("unmarshal output as input: %v", err)
+	}
+	var toolOutput schemas.ResponsesMessage
+	if err := json.Unmarshal([]byte(`{"type":"function_call_output","call_id":"toolu_01Qn","output":"8 nodes Ready"}`), &toolOutput); err != nil {
+		t.Fatalf("unmarshal function_call_output: %v", err)
+	}
+	replay, err := ToAnthropicResponsesRequest(ctx, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Anthropic, Model: "claude-sonnet-4-6", Input: append(input, toolOutput),
+	})
+	if err != nil {
+		t.Fatalf("ToAnthropicResponsesRequest: %v", err)
+	}
+	if got := strings.Join(thinkingAwareBlockTypes(webSearchAssistantBlocks(replay.Messages)), ","); got != want {
+		t.Fatalf("replayed /v1/responses output reordered on egress\n got: %s\nwant: %s", got, want)
 	}
 }
 
@@ -1146,6 +1273,35 @@ func BenchmarkWebSearchRequestRoundTrip(b *testing.B) {
 // BenchmarkWebSearchStream measures a streamed turn through the provider converter and back
 // to Anthropic SSE: a search that finished in the turn (the common case), a deferred search,
 // and the next message carrying the deferred search's result.
+// BenchmarkWebSearchResponseRoundTrip measures the non-streaming response path (Anthropic
+// response -> /v1/responses output -> /anthropic/v1/messages response) for a turn with
+// one search and text, and for a turn that interleaves thinking with two searches.
+func BenchmarkWebSearchResponseRoundTrip(b *testing.B) {
+	const finished = `[{"type":"thinking","thinking":"search first","signature":"sig0"},
+{"type":"server_tool_use","id":"srvtoolu_01Js","name":"web_search","input":{"query":"pod crashloop"}},
+{"type":"web_search_tool_result","tool_use_id":"srvtoolu_01Js","content":[{"type":"web_search_result","url":"https://example.com/a","title":"A","encrypted_content":"enc"}]},
+{"type":"text","text":"Found it."}]`
+	contents := map[string]string{"finished": finished, "interleaved": interleavedSearchTurn}
+	for _, name := range []string{"finished", "interleaved"} {
+		b.Run(name, func(b *testing.B) {
+			var resp AnthropicMessageResponse
+			if err := json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-6",
+"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":10},"content":`+contents[name]+`}`), &resp); err != nil {
+				b.Fatal(err)
+			}
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if ToAnthropicResponsesResponse(ctx, resp.ToBifrostResponsesResponse(ctx)) == nil {
+					b.Fatal("nil response")
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkWebSearchStream(b *testing.B) {
 	finished := []string{
 		deferredSearchTurnNEvents[0],
