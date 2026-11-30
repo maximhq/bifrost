@@ -63,6 +63,8 @@ var chColumnOverrides = map[string]string{
 	"inc_number": "`inc_number` Int64 DEFAULT CAST(generateSnowflakeID() AS Int64)",
 }
 
+// clickhouseModelColumnOverride returns the full column definition that replaces
+// the type derived from the Go struct for model's column, if there is one.
 func clickhouseModelColumnOverride(model any, column string) (string, bool) {
 	if _, ok := model.(*AgentLog); ok && column == "created_at" {
 		return "`created_at` DateTime64(3) DEFAULT now64(3)", true
@@ -345,6 +347,8 @@ var chTTLClauseDaysRe = regexp.MustCompile(`^toDateTime\(created_at\) \+ INTERVA
 // system.tables.engine_full: `INTERVAL n DAY` becomes `toIntervalDay(n)`.
 var chTTLEngineFullDaysRe = regexp.MustCompile(`TTL toDateTime\(created_at\) \+ toIntervalDay\((\d+)\)`)
 
+// chTTLDaysFromMatch returns the day count re captures from s, or false when
+// re does not match.
 func chTTLDaysFromMatch(re *regexp.Regexp, s string) (int, bool) {
 	m := re.FindStringSubmatch(s)
 	if m == nil {
@@ -732,6 +736,7 @@ var clickhouseMigrationSteps = []clickhouseMigrationStep{
 	migrationClickHouseWarpVectorDeletesTable,
 	migrationClickHouseRelayLogsTable,
 	migrationClickHouseComplexitySuggestionTables,
+	migrationClickHouseMemorySnapshotsTable,
 }
 
 // triggerClickHouseMigrations runs all registered ClickHouse table migrations
@@ -775,4 +780,23 @@ func migrationClickHouseComplexitySuggestionTables(ctx context.Context, db *gorm
 		}
 	}
 	return nil
+}
+
+// migrationClickHouseMemorySnapshotsTable creates memory_snapshots, partitioned
+// by month like the logs and ordered by (node_id, observed_at, id), so a
+// node's newest snapshot and its series each read one key range.
+//
+// It is created without a TTL. Snapshots expire on their own retention, not
+// logs_store.retention_days, and that setting is not reachable from a
+// log-store migration; ReconcileMemorySnapshotTTL sets the TTL at start.
+func migrationClickHouseMemorySnapshotsTable(ctx context.Context, db *gorm.DB, cluster string, _ int, logger schemas.Logger) error {
+	logger.Info("[logstore] clickhouse: creating table memory_snapshots")
+	if err := clickhouseCreateTable(ctx, db, &MemorySnapshot{}, chTableOpts{
+		table:       "memory_snapshots",
+		partitionBy: "toYYYYMM(observed_at)",
+		orderBy:     "(node_id, observed_at, id)",
+	}, cluster); err != nil {
+		return fmt.Errorf("clickhouse: create memory_snapshots table: %w", err)
+	}
+	return clickhouseReconcileColumns(ctx, db, &MemorySnapshot{}, "memory_snapshots", cluster, logger)
 }

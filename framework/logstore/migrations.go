@@ -359,6 +359,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_add_model_routing_columns"}, run: migrationAddModelRoutingColumns},
 	{IDs: []string{"logs_tune_retention_autovacuum"}, run: migrationTuneRetentionAutovacuum},
 	{IDs: []string{"relay_logs_add_job_debug_widen_job_status"}, run: migrationRelayLogJobColumns},
+	{IDs: []string{"logs_add_memory_snapshots_table"}, run: migrationAddMemorySnapshotsTable},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -6614,4 +6615,30 @@ func retentionAutovacuumMigration(ctx context.Context, logger schemas.Logger) *m
 			})
 		},
 	}
+}
+
+// migrationAddMemorySnapshotsTable creates memory_snapshots, one row per
+// in-memory snapshot a node takes, with its (node_id, observed_at) and
+// created_at indexes. See memorysnapshots.go. Rollback drops the table: the
+// snapshots are a record of past memory use that nothing else depends on.
+func migrationAddMemorySnapshotsTable(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "logs_add_memory_snapshots_table"
+	logger.Info("[logstore] starting migration %s", migrationName)
+	defer logger.Info("[logstore] finished migration %s", migrationName)
+	// No boundDDLLockWait: this only creates a table that does not exist yet.
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			return tx.WithContext(ctx).AutoMigrate(&MemorySnapshot{})
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return tx.WithContext(ctx).Migrator().DropTable(&MemorySnapshot{})
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %s", migrationName, err.Error())
+	}
+	return nil
 }

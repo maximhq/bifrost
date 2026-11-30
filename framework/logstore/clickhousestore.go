@@ -2325,3 +2325,22 @@ func (s *ClickHouseLogStore) DeleteComplexityVectorDeletes(ctx context.Context, 
 	}
 	return nil
 }
+
+// --- Memory snapshots ---
+//
+// Inserts and reads are inherited: each snapshot has its own ID and is never
+// rewritten, and the reads are plain SQL. Only the retention delete and the
+// TTL differ.
+
+// DeleteMemorySnapshotsBatch deletes every snapshot written before cutoff with
+// one lightweight delete; see DeleteLogsBatch for why batchSize is ignored.
+func (s *ClickHouseLogStore) DeleteMemorySnapshotsBatch(ctx context.Context, cutoff time.Time, _ int) (int64, error) {
+	return s.chRetentionDelete(ctx, "memory_snapshots", "created_at", cutoff)
+}
+
+// ReconcileMemorySnapshotTTL sets the memory_snapshots TTL to created_at plus
+// retentionDays days, with the same metadata-only ALTER the logs table's TTL
+// gets on start. Values below 1 leave the TTL as it is.
+func (s *ClickHouseLogStore) ReconcileMemorySnapshotTTL(ctx context.Context, retentionDays int) error {
+	return clickhouseReconcileTTL(ctx, s.db, "memory_snapshots", s.cluster, chLogsTTL(retentionDays), s.logger)
+}

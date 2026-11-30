@@ -16,6 +16,10 @@ const (
 	postgresCleanupInterval = time.Hour
 	defaultRetentionDays    = 365
 
+	// defaultMemorySnapshotRetentionDays is how long memory snapshots are kept
+	// when CleanerConfig.MemorySnapshotRetentionDays is below 1.
+	defaultMemorySnapshotRetentionDays = 7
+
 	// batchSize is how many expired rows one retention statement deletes. At
 	// ~5.6M expired rows per day, 100-row batches under a 30-minute cap could
 	// never catch up; 5000 keeps each statement short (one index range walk,
@@ -76,6 +80,14 @@ type WarpTopicRetentionManager interface {
 	DeleteWarpTopicUnmatchedBatch(ctx context.Context, cutoff time.Time, batchSize int) (deletedCount int64, err error)
 }
 
+// MemorySnapshotRetentionManager is implemented by stores that keep memory
+// snapshots. Optional for the same reason MCPToolLogRetentionManager is.
+// Snapshots expire on their own retention (CleanerConfig.MemorySnapshotRetentionDays),
+// not the logs'.
+type MemorySnapshotRetentionManager interface {
+	DeleteMemorySnapshotsBatch(ctx context.Context, cutoff time.Time, batchSize int) (deletedCount int64, err error)
+}
+
 // SpaceReclaimer is implemented by stores whose engine keeps deleted pages in
 // the file until told to release them (SQLite). Optional for the same reason
 // MCPToolLogRetentionManager is. The cleaner calls it after a retention pass.
@@ -95,6 +107,10 @@ type RetentionScheduler interface {
 // CleanerConfig holds configuration for the log cleaner
 type CleanerConfig struct {
 	RetentionDays int
+	// MemorySnapshotRetentionDays is how many days memory snapshots are kept,
+	// whatever RetentionDays is; below 1 it is
+	// defaultMemorySnapshotRetentionDays.
+	MemorySnapshotRetentionDays int
 }
 
 // LogsCleaner manages the cleanup of old logs
@@ -129,6 +145,15 @@ func (c *LogsCleaner) RetentionDays() int {
 func (c *LogsCleaner) UpdateRetentionDays(retentionDays int) {
 	c.mu.Lock()
 	c.config.RetentionDays = retentionDays
+	c.mu.Unlock()
+}
+
+// UpdateMemorySnapshotRetentionDays updates how many days memory snapshots are
+// kept, from the next cleanup pass on. A pass already in progress keeps its
+// cutoff.
+func (c *LogsCleaner) UpdateMemorySnapshotRetentionDays(retentionDays int) {
+	c.mu.Lock()
+	c.config.MemorySnapshotRetentionDays = retentionDays
 	c.mu.Unlock()
 }
 
@@ -203,61 +228,71 @@ func (c *LogsCleaner) runCleanupPass(stopCh <-chan struct{}) {
 	c.cleanupOldLogs(ctx)
 }
 
-// cleanupOldLogs deletes logs, and MCP tool logs and Warp topic rows when the
-// manager supports them, older than the retention period. Each table is drained
-// in batches until no expired rows remain or ctx ends.
+// cleanupOldLogs deletes logs, and MCP tool logs, relay logs and Warp topic rows
+// when the manager supports them, older than the retention period, and memory
+// snapshots older than their own retention. Each table is drained in batches
+// until no expired rows remain or ctx ends.
 func (c *LogsCleaner) cleanupOldLogs(ctx context.Context) {
 	c.mu.Lock()
 	retentionDays := c.config.RetentionDays
+	snapshotRetentionDays := c.config.MemorySnapshotRetentionDays
 	c.mu.Unlock()
 	if retentionDays < 1 {
 		retentionDays = defaultRetentionDays
 	}
+	if snapshotRetentionDays < 1 {
+		snapshotRetentionDays = defaultMemorySnapshotRetentionDays
+	}
 
 	// Calculate cutoff time
-	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays)
+	now := time.Now().UTC()
+	cutoff := now.AddDate(0, 0, -retentionDays)
 	c.logger.Info("starting log cleanup: deleting logs older than %s (retention: %d days)", cutoff.Format(time.RFC3339), retentionDays)
 	// Reclaim runs even when this pass deleted nothing: an earlier pass may have
 	// stopped at its time ceiling or on an error with freed pages still waiting,
 	// and with an empty freelist the call returns without taking the write lock.
 	defer c.reclaimSpace(ctx)
 
-	mcp, hasMCP := c.manager.(MCPToolLogRetentionManager)
-	topics, hasTopics := c.manager.(WarpTopicRetentionManager)
+	// The tables after logs share what logs left. Each may use an equal part of
+	// the time remaining when it starts, so an endless backlog on one cannot
+	// starve the ones after it; time a table does not use passes to the rest,
+	// and the last may use all that remains. Warp's topic rows and the memory
+	// snapshots go last: they are narrow and indexed on the cutoff column. Every
+	// table but the memory snapshots expires on the logs cutoff.
+	type expiringTable struct {
+		label       string
+		cutoff      time.Time
+		deleteBatch func(context.Context, time.Time, int) (int64, error)
+	}
+	var rest []expiringTable
+	if mcp, ok := c.manager.(MCPToolLogRetentionManager); ok {
+		rest = append(rest, expiringTable{"MCP tool logs", cutoff, mcp.DeleteMCPToolLogsBatch})
+	}
+	if endpoints, ok := c.manager.(RelayLogRetentionManager); ok {
+		rest = append(rest, expiringTable{"relay logs", cutoff, endpoints.DeleteRelayLogsBatch})
+	}
+	if topics, ok := c.manager.(WarpTopicRetentionManager); ok {
+		rest = append(rest,
+			expiringTable{"Warp topic assignments", cutoff, topics.DeleteWarpTopicAssignmentsBatch},
+			expiringTable{"Warp unmatched requests", cutoff, topics.DeleteWarpTopicUnmatchedBatch})
+	}
+	if snapshots, ok := c.manager.(MemorySnapshotRetentionManager); ok {
+		rest = append(rest, expiringTable{"memory snapshots", now.AddDate(0, 0, -snapshotRetentionDays), snapshots.DeleteMemorySnapshotsBatch})
+	}
+
 	// A logs backlog can outlast the whole pass, and a logs delete can fail on
 	// every run. Neither may starve the tables after it of retention, so logs get
 	// their own sub-deadline that leaves a reserved share of the pass for the
 	// rest, and the rest run whatever the logs outcome, unless the pass itself
 	// has ended (stopped or past its deadline).
 	logsCtx, cancelLogs := ctx, context.CancelFunc(func() {})
-	if deadline, ok := ctx.Deadline(); ok && (hasMCP || hasTopics) {
+	if deadline, ok := ctx.Deadline(); ok && len(rest) > 0 {
 		logsBudget := time.Until(deadline) * cleanupLogsShareNum / cleanupLogsShareDen
 		logsCtx, cancelLogs = context.WithTimeout(ctx, logsBudget)
 	}
 	c.drainExpired(logsCtx, "logs", cutoff, c.manager.DeleteLogsBatch)
 	cancelLogs()
 
-	// The tables after logs share what logs left. Each may use an equal part of
-	// the time remaining when it starts, so an endless backlog on one cannot
-	// starve the ones after it; time a table does not use passes to the rest,
-	// and the last may use all that remains. Warp's topic rows go last: they are
-	// narrow and indexed on the cutoff column.
-	type expiringTable struct {
-		label       string
-		deleteBatch func(context.Context, time.Time, int) (int64, error)
-	}
-	var rest []expiringTable
-	if hasMCP {
-		rest = append(rest, expiringTable{"MCP tool logs", mcp.DeleteMCPToolLogsBatch})
-	}
-	if endpoints, ok := c.manager.(RelayLogRetentionManager); ok {
-		rest = append(rest, expiringTable{"relay logs", endpoints.DeleteRelayLogsBatch})
-	}
-	if hasTopics {
-		rest = append(rest,
-			expiringTable{"Warp topic assignments", topics.DeleteWarpTopicAssignmentsBatch},
-			expiringTable{"Warp unmatched requests", topics.DeleteWarpTopicUnmatchedBatch})
-	}
 	for index, table := range rest {
 		if ctx.Err() != nil {
 			return
@@ -266,7 +301,7 @@ func (c *LogsCleaner) cleanupOldLogs(ctx context.Context) {
 		if deadline, ok := ctx.Deadline(); ok && index < len(rest)-1 {
 			tableCtx, cancelTable = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(rest)-index))
 		}
-		c.drainExpired(tableCtx, table.label, cutoff, table.deleteBatch)
+		c.drainExpired(tableCtx, table.label, table.cutoff, table.deleteBatch)
 		cancelTable()
 	}
 }
@@ -374,6 +409,7 @@ func (c *LogsCleaner) batchSizeFor(label string) int {
 	return batchSize
 }
 
+// setBatchSize records label's batch size, so later passes start from it.
 func (c *LogsCleaner) setBatchSize(label string, size int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -3323,3 +3323,43 @@ func (h *HybridLogStore) ListComplexityReplayUsage(ctx context.Context, logIDs [
 func (h *HybridLogStore) EachComplexityRouterLog(ctx context.Context, routerID string, from, to time.Time, fn func([]ComplexityRouterLog) error) error {
 	return h.inner.EachComplexityRouterLog(ctx, routerID, from, to, fn)
 }
+
+// Memory snapshot methods - delegated directly. A snapshot holds no payload,
+// so it stays in the database.
+
+// InsertMemorySnapshot writes one snapshot.
+func (h *HybridLogStore) InsertMemorySnapshot(ctx context.Context, snapshot *MemorySnapshot) error {
+	return h.inner.InsertMemorySnapshot(ctx, snapshot)
+}
+
+// ListMemorySnapshotNodes returns every node with a snapshot in the window.
+func (h *HybridLogStore) ListMemorySnapshotNodes(ctx context.Context, start, end time.Time) ([]MemorySnapshotNode, error) {
+	return h.inner.ListMemorySnapshotNodes(ctx, start, end)
+}
+
+// LatestMemorySnapshot returns the node's newest snapshot at or before at.
+func (h *HybridLogStore) LatestMemorySnapshot(ctx context.Context, nodeID string, at time.Time) (*MemorySnapshot, error) {
+	return h.inner.LatestMemorySnapshot(ctx, nodeID, at)
+}
+
+// MemorySnapshotSeries returns the node's snapshots in the window, thinned to
+// at most maxPoints.
+func (h *HybridLogStore) MemorySnapshotSeries(ctx context.Context, nodeID string, start, end time.Time, maxPoints int, withStructures bool) ([]MemorySnapshot, error) {
+	return h.inner.MemorySnapshotSeries(ctx, nodeID, start, end, maxPoints, withStructures)
+}
+
+// DeleteMemorySnapshotsBatch deletes expired snapshots in batches.
+func (h *HybridLogStore) DeleteMemorySnapshotsBatch(ctx context.Context, cutoff time.Time, batchSize int) (int64, error) {
+	return h.inner.DeleteMemorySnapshotsBatch(ctx, cutoff, batchSize)
+}
+
+// MemorySnapshotRowCount counts the stored snapshots.
+func (h *HybridLogStore) MemorySnapshotRowCount(ctx context.Context) (int64, error) {
+	return h.inner.MemorySnapshotRowCount(ctx)
+}
+
+// ReconcileMemorySnapshotTTL sets the snapshot table's TTL where the backend
+// has one.
+func (h *HybridLogStore) ReconcileMemorySnapshotTTL(ctx context.Context, retentionDays int) error {
+	return h.inner.ReconcileMemorySnapshotTTL(ctx, retentionDays)
+}

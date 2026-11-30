@@ -89,6 +89,9 @@ type LogStore interface {
 	// suggestions, and the runs that wrote them, are kept. See
 	// complexitysuggestions.go.
 	ComplexitySuggestionStore
+	// MemorySnapshotStore is where each node's periodic in-memory snapshots
+	// are kept. See memorysnapshots.go.
+	MemorySnapshotStore
 
 	Ping(ctx context.Context) error
 	Create(ctx context.Context, entry *Log) error
