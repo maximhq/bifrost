@@ -10,7 +10,7 @@ icon: "a"
 
 | Model | Use | Page |
 |-------|-----|------|
-| `assetfeed/assetfeed-embed-v1` | Embeddings, 1024, 512 or 256 dimensions | [Embeddings](https://assetfeed.com/models/embeddings) |
+| `assetfeed/assetfeed-embed-v1` | Embeddings with 1024, 512 or 256 dimensions | [Embeddings](https://assetfeed.com/models/embeddings) |
 | `assetfeed/assetfeed-rerank-v1` | Rerank, up to 100 documents per request | [Reranker](https://assetfeed.com/models/reranker) |
 | `assetfeed/assetfeed-ocr-v1` | Text from images, through chat completions | [OCR](https://assetfeed.com/models/ocr) |
 
@@ -31,14 +31,14 @@ icon: "a"
 | Batch | ❌ | ❌ | - |
 
 <Note>
-**Unsupported Operations** (❌) return `UnsupportedOperationError`. The OCR model does not stream, and it is served on chat completions, so the OCR request type of Bifrost is not used.
+**Unsupported Operations** (❌) return `UnsupportedOperationError`. The OCR model does not stream, and it is served on chat completions, so Bifrost's OCR request type is not used.
 </Note>
 
 ## Setup & Configuration
 
-Bifrost calls `https://api.assetfeed.com/api/v1/models` by default and sends the AssetFeed API key as a bearer token. Create a key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys). Plans and credits are listed at [assetfeed.com/pricing](https://assetfeed.com/pricing).
+Bifrost calls `https://api.assetfeed.com/api/v1/models` by default and sends the AssetFeed API key as a bearer token. Create a key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys). Plans and credits are listed at [assetfeed.com/pricing](https://assetfeed.com/pricing). Free accounts get 100 credits a month; requests paid for with free-plan credits may be stored for up to 24 months and used to train AssetFeed models ([inference data policy](https://assetfeed.com/inference-data-policy)).
 
-Model ids start with `assetfeed/`. In Bifrost the provider name comes first, so a model is addressed as `assetfeed/assetfeed-embed-v1`. The provider adds the `assetfeed/` prefix back before it calls the API, so `assetfeed/assetfeed/assetfeed-embed-v1` also works.
+AssetFeed model ids are `assetfeed/<name>`. Bifrost reads the first `assetfeed/` as the provider name, so you address a model as `assetfeed/assetfeed-embed-v1`. The provider adds the prefix back before it calls the API, so `assetfeed/assetfeed/assetfeed-embed-v1` also works.
 
 <Tabs>
 <Tab title="Web UI">
