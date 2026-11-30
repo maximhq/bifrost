@@ -5,7 +5,7 @@ import { ModelSelector } from "@/components/ui/modelSelector";
 import { ProviderSelector } from "@/components/ui/providerSelector";
 import { Switch } from "@/components/ui/switch";
 import { getProviderLabel } from "@/lib/constants/logs";
-import { MAX_LLM_MESSAGE_HISTORY, MIN_LLM_MESSAGE_HISTORY } from "@/lib/types/complexityRouter";
+import { MAX_LLM_MESSAGE_HISTORY, MIN_LLM_MESSAGE_HISTORY } from "@/lib/types/modelRouters";
 import { ModelProvider, ModelProviderName } from "@/lib/types/config";
 import { cn } from "@/lib/utils";
 import { Link } from "@tanstack/react-router";

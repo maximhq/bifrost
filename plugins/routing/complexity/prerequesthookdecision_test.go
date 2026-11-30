@@ -506,10 +506,10 @@ func TestValidateComplexityAnalyzerConfig_Decision(t *testing.T) {
 	newPlugin := func(t *testing.T) *routing.RoutingPlugin {
 		t.Helper()
 		logger := rules.NewMockLogger()
-		ruleStore, err := rules.NewTestRules(context.Background(), t.TempDir(), logger)
+		ruleStore, err := rules.NewTestStores(context.Background(), t.TempDir(), logger)
 		require.NoError(t, err)
 		t.Cleanup(ruleStore.Close)
-		plugin, err := routing.InitFromStore(context.Background(), nil, logger, nil, ruleStore.Store, routing.NewMockGovernance())
+		plugin, err := routing.Init(context.Background(), nil, logger, nil, ruleStore.Live(), routing.NewMockGovernance())
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 		return plugin
@@ -538,10 +538,10 @@ func TestValidateComplexityAnalyzerConfig_Decision(t *testing.T) {
 	t.Run("decision session without semantic block", func(t *testing.T) {
 		routingConfig := newTestKVStore(t)
 		logger := rules.NewMockLogger()
-		ruleStore, err := rules.NewTestRules(context.Background(), t.TempDir(), logger)
+		ruleStore, err := rules.NewTestStores(context.Background(), t.TempDir(), logger)
 		require.NoError(t, err)
 		t.Cleanup(ruleStore.Close)
-		plugin, err := routing.InitFromStore(context.Background(), routingConfig, logger, nil, ruleStore.Store, routing.NewMockGovernance())
+		plugin, err := routing.Init(context.Background(), routingConfig, logger, nil, ruleStore.Live(), routing.NewMockGovernance())
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 		plugin.SetDecisionRequestExecutor((&decisionRecorder{}).execute)

@@ -118,9 +118,8 @@ reviews:
         - Store.Collections holds config-store collections only; flag methods added to it that merge records or hide state.
         - Store.Views holds tables derived from collections that several packages read, rebuilt by a subscriber once per
           publish; a table only one component uses stays with that component.
-        - Settings (client with the MCP settings, framework, global proxy, auth, complexity analyzer) are live-store
-          records read through their lib.Config accessor (ClientSettings, FrameworkSettings, GlobalProxyConfig,
-          AuthSettings, ComplexitySettings), or, in a plugin, framework package or handler given the live store, from
+        - Settings (client with the MCP settings, framework, global proxy, auth) are live-store records read through
+          their lib.Config accessor (ClientSettings, FrameworkSettings, GlobalProxyConfig, AuthSettings), or, in a plugin, framework package or handler given the live store, from
           its singleton (live.Singletons.ClientSettings.Get()). Flag a new plain settings field on lib.Config, a settings
           value read on the request path any other way (a collection Get, a config store read), a write that changes a
           value either one returned, and a plugin config, framework package or handler that takes a pointer into settings
@@ -130,7 +129,7 @@ reviews:
           the setting, on each read. Flag a component that does neither, and do not ask for a check on each read of one
           that refuses nil when it is built.
         - A settings write saves the rows, then its manager reload (ReloadClientConfigFromConfigStore, UpdateSyncConfig,
-          ReloadProxyConfig, ReloadAuthConfig, ReloadComplexityAnalyzerConfig) re-reads the record through
+          ReloadProxyConfig, ReloadAuthConfig) re-reads the record through
           lib.RefreshLiveStore and applies the runtime (header matcher, HTTP client factories, auth middleware, routing
           plugin, tool manager, refreshers) from the record. Flag a setting applied to the runtime from the request or
           before its row commits, a manager reload that takes the new value as a parameter, a failed re-read answered with

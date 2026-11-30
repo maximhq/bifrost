@@ -12,7 +12,7 @@ import {
 	useSetModelRouterRoutingMutation,
 	useUpdateModelRouterMutation,
 } from "@/lib/store/apis/governanceApi";
-import { isConditionalRouter, MAX_SEMANTIC_PHRASES } from "@/lib/types/complexityRouter";
+import { isConditionalRouter, MAX_SEMANTIC_PHRASES } from "@/lib/types/modelRouters";
 import SuggestionsDraftBar from "./suggestionsDraftBar";
 import SuggestionsTab, { suggestionsViewParser } from "./suggestionsTab";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";

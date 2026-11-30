@@ -598,3 +598,14 @@ func TestNoMatchTrailLine(t *testing.T) {
 		noMatchValues(variables)+noMatchKeys(keys, variables))
 	assert.Empty(t, noMatchKeys(celMapKeysOf(`model == "gpt-4o"`), variables), "a condition that reads no headers or params adds nothing")
 }
+
+// Match returns the id of the first enabled router whose condition holds, in the order Walk visits
+// them; "" when none does. The router walk itself goes through Walk; tests read a first match here.
+func (m *ModelRouterMatcher) Match(ctx *schemas.BifrostContext, evaluation *EvaluationContext) (string, error) {
+	matched := ""
+	err := m.Walk(ctx, evaluation, nil, func(router MatchedRouter) bool {
+		matched = router.ID
+		return true
+	})
+	return matched, err
+}

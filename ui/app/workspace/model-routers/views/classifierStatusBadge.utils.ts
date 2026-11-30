@@ -1,7 +1,7 @@
 import type { ParseKeys } from "i18next";
 
 import i18n from "@/lib/i18n";
-import type { SemanticFallback, SemanticStatusInfo } from "@/lib/types/complexityRouter";
+import type { SemanticFallback, SemanticStatusInfo } from "@/lib/types/modelRouters";
 
 const complexityT = i18n.getFixedT(null, "models", "routing.complexityUi");
 
@@ -24,9 +24,9 @@ export function semanticWarmupFailureMessage(status: SemanticStatusInfo): string
 	return complexityT("failureUnknown");
 }
 
-// Rules only pause when nothing else can name a tier: a saved llm or decision
-// fallback is tried on every request while semantic warmup is failing, though
-// it can itself fail or name no tier.
+// The router only stops classifying when nothing else can name a tier: a saved
+// llm or decision fallback is tried on every request while semantic warmup is
+// failing, though it can itself fail or name no tier.
 export function semanticWarmupImpactMessage(status: SemanticStatusInfo, fallback: SemanticFallback): string {
 	if (status.serving_previous) return complexityT("impactServingPrevious");
 	if (fallback !== "none") {

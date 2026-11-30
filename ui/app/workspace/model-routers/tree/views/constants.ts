@@ -1,4 +1,4 @@
-import type { ModelRouter } from "@/lib/types/complexityRouter";
+import type { ModelRouter } from "@/lib/types/modelRouters";
 import type { ParseKeys } from "i18next";
 
 // ─── Scope config ──────────────────────────────────────────────────────────

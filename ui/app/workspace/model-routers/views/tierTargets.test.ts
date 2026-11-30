@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { ModelRouterTarget } from "@/lib/types/complexityRouter";
+import { ModelRouterTarget } from "@/lib/types/modelRouters";
 import {
 	addTargetTo,
 	heaviestTarget,

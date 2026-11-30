@@ -17,8 +17,8 @@ import {
 	ModelRouter,
 	ModelRouterTarget,
 	TIER_PHRASE_LIST_DEFINITIONS,
-} from "@/lib/types/complexityRouter";
-import { normalizeFallback, summarizeTargetsTTFT } from "@/lib/utils/routingRules";
+} from "@/lib/types/modelRouters";
+import { normalizeFallback, summarizeTargetsTTFT } from "@/lib/utils/routing";
 import { getScopeLabel } from "@/lib/utils/labels";
 import { COMPACT_NUMBER_FORMAT, formatCurrencyNumber } from "@/lib/utils/numbers";
 import NumberFlow from "@number-flow/react";
@@ -46,8 +46,8 @@ export function classifierSummary(
 ) {
 	switch (router.classifier) {
 		case "decision":
-			// Read as the Complexity Router form reads it: a block saved without
-			// both a provider and a model uses the gateway's default model.
+			// A block saved without both a provider and a model uses the
+			// gateway's default model.
 			return {
 				name: t("classifierNameDecision"),
 				model: router.decision?.provider && router.decision?.model ? router.decision.model : DEFAULT_DECISION_CONFIG.model,

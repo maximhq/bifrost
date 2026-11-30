@@ -3,6 +3,7 @@ package rules
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"sort"
 	"strings"
@@ -18,7 +19,7 @@ import (
 )
 
 // ModelRouterMatcher holds the routing of every enabled model router and picks
-// the router that takes a request, after the routing rules.
+// the router that takes a request.
 //
 // It keeps each router's last routing that compiled, grouped by scope,
 // priority ascending, in a live-store table read without a lock, where a write
@@ -113,8 +114,8 @@ func (m *ModelRouterMatcher) storeGroupLocked(key string, group []modelRouterRou
 	}
 }
 
-// ValidateModelRouterCEL checks a router's routing condition: it must compile
-// like a routing rule's, and it must not use complexity_tier, which the
+// ValidateModelRouterCEL checks a router's routing condition: it must compile,
+// and it must not use complexity_tier, which the
 // router decides only once it has taken the request. Empty is valid and takes
 // every request in the router's scope.
 func ValidateModelRouterCEL(expr string) error {
@@ -217,7 +218,7 @@ func (m *ModelRouterMatcher) removeFromScopes(routerID, keep string) {
 }
 
 // HasRoutes reports whether any router is enabled: the per-request gate that
-// lets a gateway with none skip the step, as LocalStore.HasRules does.
+// lets a gateway with none skip the step.
 func (m *ModelRouterMatcher) HasRoutes() bool {
 	if m == nil {
 		return false
@@ -225,19 +226,17 @@ func (m *ModelRouterMatcher) HasRoutes() bool {
 	return m.groups.Load() > 0
 }
 
-// Match returns the id of the first enabled router whose condition holds, in
-// the order Walk visits them; "" when none does.
-func (m *ModelRouterMatcher) Match(ctx *schemas.BifrostContext, evaluation *EvaluationContext) (string, error) {
-	matched := ""
-	err := m.Walk(ctx, evaluation, nil, func(router MatchedRouter) bool {
-		matched = router.ID
-		return true
-	})
-	return matched, err
+// scopeKey is a scope level's key in the routes table: the scope and the entity it names, empty
+// for the global scope.
+func scopeKey(scope, scopeID string) string {
+	if scope == "global" {
+		return "global:"
+	}
+	return scope + ":" + scopeID
 }
 
-// Walk visits each enabled router whose condition holds on evaluation, in the
-// routing rules' order: by scope (virtual key, user, team, customer, global),
+// Walk visits each enabled router whose condition holds on evaluation, by
+// scope (virtual key, user, team, customer, global),
 // then by priority within a scope. visit is given the router, with the routing
 // it matched under, and reports whether the walk ends there; a router that
 // passes the request on returns
@@ -245,11 +244,11 @@ func (m *ModelRouterMatcher) Match(ctx *schemas.BifrostContext, evaluation *Eval
 // nil, names routers the walk passes over without evaluating their
 // condition, which is how a chained router that already fired stays out of a
 // later pass. A condition that fails to evaluate is logged on the request and
-// its router skipped. As the routing rule engine did, the variables a condition
+// its router skipped. The variables a condition
 // reads are built only once a scope in the request's chain holds a router, so
 // a request no router's scope holds is not evaluated at all.
 //
-// The walk writes the request's routing trail as the routing rules' did: what
+// The walk writes the request's routing trail: what
 // is being routed and the scopes in their order, how many routers each scope
 // holds, and each router passed over with the values its condition read. It
 // writes at most modelRouterTrailLimit of those "no match" lines and counts
@@ -342,6 +341,56 @@ func SelectModelRouterTarget(targets []configstoreTables.TableModelRouterTarget,
 		}
 	}
 	return pickWeighted(candidates, func(t configstoreTables.TableModelRouterTarget) float64 { return t.Weight })
+}
+
+// pickWeighted picks one target from the slice using weighted random selection.
+// Each target's weight contributes proportionally to its probability of being chosen.
+// Weights do not need to be normalised to 100; the function normalises internally.
+// Returns ok=false only when len(targets)==0 or all targets have negative weights (filtered out).
+// When all valid targets have weight==0 the function falls back to uniform random selection
+// and still returns ok=true, so zero-weight targets are valid and handled.
+func pickWeighted[T any](targets []T, weight func(T) float64) (T, bool) {
+	var zero T
+	if len(targets) == 0 {
+		return zero, false
+	}
+
+	// Filter out negative weights as a precaution against malformed DB data.
+	// Negative weights are blocked at write time by validateRoutingTargets, but
+	// we guard here defensively so a bad row cannot corrupt the cumulative range.
+	valid := make([]T, 0, len(targets))
+	for _, t := range targets {
+		if weight(t) >= 0 {
+			valid = append(valid, t)
+		}
+	}
+	if len(valid) == 0 {
+		return zero, false
+	}
+
+	total := 0.0
+	for _, t := range valid {
+		total += weight(t)
+	}
+
+	// All weights are 0 — select uniformly at random among valid targets.
+	if total == 0 {
+		return valid[rand.IntN(len(valid))], true
+	}
+
+	if len(valid) == 1 {
+		return valid[0], true
+	}
+
+	r := rand.Float64() * total
+	cumulative := 0.0
+	for _, t := range valid {
+		cumulative += weight(t)
+		if r < cumulative {
+			return t, true
+		}
+	}
+	return valid[len(valid)-1], true
 }
 
 // valueOrEmpty dereferences an optional scope ID.
