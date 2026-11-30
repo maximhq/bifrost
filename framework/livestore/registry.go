@@ -24,6 +24,13 @@ const providerKeyListsTable = internalPrefix + "provider_key_lists"
 // KindMCPClient names the MCP client collection.
 const KindMCPClient Kind = "mcp_client"
 
+// KindMCPUserDiscovery names the collection of per-user MCP discoveries, and
+// KindMCPUserDiscoveryContent the interned discoveries they hold.
+const (
+	KindMCPUserDiscovery        Kind = "mcp_user_discovery"
+	KindMCPUserDiscoveryContent Kind = "mcp_user_discovery_content"
+)
+
 // Governance kinds: virtual keys, the teams and customers they sit under, the budgets and rate
 // limits those hold, model configs, and virtual MCPs.
 const (
@@ -65,20 +72,21 @@ const KindGrantSet Kind = "grant_set"
 // registers every one of them, so a reader takes them from Store.Collections. The record types and
 // the reads that load them are in the registry package.
 type Collections struct {
-	Providers    *Collection[registry.Provider]    // provider settings; their keys are ProviderKeys
-	ProviderKeys *Collection[registry.ProviderKey] // one record per key, children of Providers
-	MCPClients   *Collection[registry.MCPClient]
-	VirtualKeys  *Collection[registry.VirtualKey]
-	Teams        *Collection[registry.Team]
-	Customers    *Collection[registry.Customer]
-	Budgets      *Collection[registry.Budget]
-	RateLimits   *Collection[registry.RateLimit]
-	ModelConfigs *Collection[registry.ModelConfig]
-	VirtualMCPs  *Collection[registry.VirtualMCP]
-	Agents       *Collection[registry.Agent]
-	RoutingRules *Collection[registry.RoutingRule]
-	ModelRouters *Collection[registry.ModelRouter]
-	Prompts      *Collection[registry.Prompt]
+	Providers          *Collection[registry.Provider]    // provider settings; their keys are ProviderKeys
+	ProviderKeys       *Collection[registry.ProviderKey] // one record per key, children of Providers
+	MCPClients         *Collection[registry.MCPClient]
+	MCPUserDiscoveries *Collection[registry.MCPUserDiscovery]
+	VirtualKeys        *Collection[registry.VirtualKey]
+	Teams              *Collection[registry.Team]
+	Customers          *Collection[registry.Customer]
+	Budgets            *Collection[registry.Budget]
+	RateLimits         *Collection[registry.RateLimit]
+	ModelConfigs       *Collection[registry.ModelConfig]
+	VirtualMCPs        *Collection[registry.VirtualMCP]
+	Agents             *Collection[registry.Agent]
+	RoutingRules       *Collection[registry.RoutingRule]
+	ModelRouters       *Collection[registry.ModelRouter]
+	Prompts            *Collection[registry.Prompt]
 	// PricingOverrides holds every pricing override; the model catalog prices requests with them.
 	PricingOverrides *Collection[registry.PricingOverride]
 	// WebhookEndpoints holds every webhook endpoint, by ID and by name, for async job submissions
@@ -87,23 +95,17 @@ type Collections struct {
 	// PromptVersions holds every prompt version, by prompt and number and as each prompt's latest;
 	// a prompt's refresh re-reads its versions and its removal removes them.
 	PromptVersions *Collection[registry.PromptVersion]
-	// GrantSets holds the grant set of every key, once per content. A key names its own by
-	// VirtualKey.Grants; GrantSet looks one up.
-	GrantSets *Interned[registry.GrantSet]
+	// grantSets holds the grant set of every key, once per content; VirtualKey.Grants holds the
+	// key's shared copy.
+	grantSets *Interned[registry.GrantSet]
+	// mcpDiscoveries holds every per-user MCP discovery once per content; a binding's Discovery
+	// holds its shared copy.
+	mcpDiscoveries *Interned[registry.MCPUserDiscoveryContent]
 }
 
-// GrantSet returns the grant set id names, and false when the store holds none under it.
-func (c *Collections) GrantSet(id registry.GrantSetID) (*registry.GrantSet, bool) {
-	return c.GrantSets.Get(Hash(id))
-}
-
-// FileRecords interns the grant sets of the keys fc holds and returns every record in fc, for
-// LoadRecords: what a gateway without a config store loads from config.json. The sets are interned
-// first, so each is there when its key is.
+// FileRecords returns every record in fc, for LoadRecords: what a gateway without a config store
+// loads from config.json.
 func (c *Collections) FileRecords(fc *registry.FileRecords) []Record {
-	for _, set := range fc.GrantSets {
-		c.GrantSets.Intern(set)
-	}
 	recs := make([]Record, 0, len(fc.Providers)+len(fc.ProviderKeys)+len(fc.VirtualKeys)+len(fc.Teams)+
 		len(fc.Customers)+len(fc.Budgets)+len(fc.RateLimits)+len(fc.ModelConfigs)+len(fc.PricingOverrides))
 	for _, p := range fc.Providers {
@@ -183,13 +185,6 @@ type storeOptions struct {
 	limits registry.LimitReads
 }
 
-// keyReads is how the store reads virtual keys, interning each key's grant set in grants.
-func (o *storeOptions) keyReads(grants *Interned[registry.GrantSet]) registry.KeyReads {
-	return registry.KeyReads{Grants: func(g *registry.GrantSet) registry.GrantSetID {
-		return registry.GrantSetID(grants.Intern(g))
-	}}
-}
-
 // LimitOwners adds a build's own owners of budgets and rate limits to the ones the registry knows,
 // for a build whose own entities hold limits. Every read of budgets and rate limits reads them in
 // the same query as the registry's own, and a limit no holder the registry knows holds is calendar
@@ -211,7 +206,7 @@ func LimitOwners(budgets, rateLimits []registry.LimitOwner) StoreOption {
 func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 	c := &Collections{}
 	var err error
-	if c.GrantSets, err = s.RegisterInterned[registry.GrantSet](KindGrantSet, func(g *registry.GrantSet) Hash { return Hash(g.ID) }); err != nil {
+	if c.grantSets, err = s.RegisterInterned[registry.GrantSet](KindGrantSet, func(g *registry.GrantSet) Hash { return Hash(g.PoolKey()) }); err != nil {
 		return nil, err
 	}
 	if c.Providers, err = s.Register(KindProvider, []Kind{KindBudget, KindRateLimit}, Loader[registry.Provider]{
@@ -236,6 +231,9 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		UniqueIndex(registry.MCPClientByName, registry.MCPClientName),
 		UniqueIndex(registry.MCPClientBySlug, registry.MCPClientSlug),
 	); err != nil {
+		return nil, err
+	}
+	if err := registerMCPUserDiscoveries(s, c); err != nil {
 		return nil, err
 	}
 	if err := registerGovernance(s, c, o); err != nil {
@@ -359,11 +357,10 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 	); err != nil {
 		return err
 	}
-	reads := o.keyReads(c.GrantSets)
 	if c.VirtualKeys, err = s.Register(KindVirtualKey, []Kind{KindBudget, KindRateLimit, KindTeam, KindCustomer, KindVirtualMCP}, Loader[registry.VirtualKey]{
 		ID:   registry.VirtualKeyID,
-		Page: reads.Page,
-		ByID: reads.ByID,
+		Page: registry.VirtualKeysPage,
+		ByID: registry.VirtualKeysByID,
 	},
 		UniqueIndex(registry.VirtualKeyByValue, registry.VirtualKeyValue),
 		MultiIndex(registry.VirtualKeyByPreviousValue, registry.VirtualKeyPreviousValue),
@@ -372,7 +369,7 @@ func registerGovernance(s *Store, c *Collections, o *storeOptions) error {
 		ReadInBatches[registry.VirtualKey](DefaultReadBatch),
 		ChildIDsOf(KindTeam, registry.VirtualKeyTeamID, registry.VirtualKeyIDsByTeams, SetNull),
 		ChildIDsOf(KindCustomer, registry.VirtualKeyCustomerID, registry.VirtualKeyIDsByCustomers, SetNull),
-		Uses(c.GrantSets, func(k *registry.VirtualKey) Hash { return Hash(k.Grants) }),
+		Interns(c.grantSets, func(k *registry.VirtualKey) **registry.GrantSet { return &k.Grants }),
 	); err != nil {
 		return err
 	}
@@ -439,4 +436,26 @@ func buildLimitLinks[T any](links []registry.LimitLink[T]) []Option[T] {
 		opts = append(opts, ChildIDsOf(Kind(l.Parent), l.ParentID, l.ChildIDs, Cascade))
 	}
 	return opts
+}
+
+// registerMCPUserDiscoveries registers the per-user MCP discoveries: bindings keyed by caller and
+// client, read in batches, removed with their client and re-read when it is refreshed, listed by
+// caller, and holding their discovery's shared copy.
+func registerMCPUserDiscoveries(s *Store, c *Collections) error {
+	var err error
+	poolKey := func(d *registry.MCPUserDiscoveryContent) Hash { return Hash(d.PoolKey()) }
+	if c.mcpDiscoveries, err = s.RegisterInterned[registry.MCPUserDiscoveryContent](KindMCPUserDiscoveryContent, poolKey); err != nil {
+		return err
+	}
+	c.MCPUserDiscoveries, err = s.Register(KindMCPUserDiscovery, []Kind{KindMCPClient}, Loader[registry.MCPUserDiscovery]{
+		ID:   registry.MCPUserDiscoveryID,
+		Page: registry.MCPUserDiscoveriesPage,
+		ByID: registry.MCPUserDiscoveriesByID,
+	},
+		ReadInBatches[registry.MCPUserDiscovery](DefaultReadBatch),
+		ChildIDsOf(KindMCPClient, registry.MCPUserDiscoveryClientID, registry.MCPUserDiscoveryIDsByClients, Cascade),
+		MultiIndex(registry.MCPUserDiscoveryByCaller, registry.MCPUserDiscoveryCallers),
+		Interns(c.mcpDiscoveries, func(d *registry.MCPUserDiscovery) **registry.MCPUserDiscoveryContent { return &d.Discovery }),
+	)
+	return err
 }

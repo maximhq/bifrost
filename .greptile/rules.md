@@ -55,7 +55,7 @@ Every piece of data a process keeps (configuration, runtime state, caches) lives
 - Delete: holders are read inside the delete's transaction; the record is removed with a `Remove` ref and no read; bound caches are evicted; holders are re-read with `lib.AdminRetry()`; a failed re-read answers 500.
 - Create or update: the written rows are re-read with `lib.AdminRetry()`; on failure memory keeps the previous record and the handler answers 500.
 - A partial update merges onto a database read, never onto the live record; a settings save never rewrites child rows.
-- Only an explicit delete removes a record without reading it; a reload or reconcile re-reads a held record its list does not name.
+- Only an explicit delete removes a record without reading it; a reload or reconcile that lists rows itself re-reads (plain ref) a held record its list does not name. `RefreshKind` lists and publishes under every record lock, so its removals stand.
 - A change another process made is applied with `lib.DBLookupRetry()`.
 - A write path that re-reads needs a test where the re-read fails; a delete needs a test that it removes without reading.
 
@@ -133,6 +133,10 @@ For `plugins/semanticcache/**` and `framework/vectorstore/**`:
 
 - Every vector store gives the same answer for the same rows: similarity is cosine on every store, and a store-specific change ships with the cosine check in that store's test file.
 - Ask for semantic cache wiring rows for observable behaviour changes (see Semantic Cache Wiring above).
+
+For audit events in `transports/bifrost-http/handlers/**`:
+
+- Audit commit point: a handler that saves config must record its typed audit event with `lib.RecordAuditChange` right after the write commits, before any step that can still fail (reload, read-back, rebuild, broadcast, key or cache reload). Flag an error return between a successful write and the record call, including a step a PR inserts above an existing, unchanged record call, so review the whole handler and not just the diff. Also flag a record placed before the write, a handler that saves config with no typed event, and a snapshot that carries a secret.
 
 For `plugins/governance/**`:
 
