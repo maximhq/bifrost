@@ -107,6 +107,14 @@ type RoutingRulesQueryParams struct {
 	Search string
 }
 
+// ModelRoutersQueryParams holds pagination and search for listing model routers.
+type ModelRoutersQueryParams struct {
+	Limit   int
+	Offset  int
+	Search  string
+	Enabled *bool // nil lists routers whether they are on or off
+}
+
 // WebhookEndpointsQueryParams holds pagination, filtering, and search
 // parameters for webhook endpoint queries.
 type WebhookEndpointsQueryParams struct {
@@ -390,6 +398,9 @@ type ConfigStore interface {
 
 	// Model routers CRUD.
 	GetModelRouters(ctx context.Context) ([]ModelRouter, error)
+	// GetModelRoutersPaginated returns one page of the routers GetModelRouters lists and how many
+	// match the search; see RDBConfigStore.GetModelRoutersPaginated.
+	GetModelRoutersPaginated(ctx context.Context, params ModelRoutersQueryParams) ([]ModelRouter, int64, error)
 	GetModelRouter(ctx context.Context, id string) (*ModelRouter, error)
 	CreateModelRouter(ctx context.Context, router *ModelRouter, tx ...*gorm.DB) error
 	UpdateModelRouter(ctx context.Context, router *ModelRouter, tx ...*gorm.DB) error

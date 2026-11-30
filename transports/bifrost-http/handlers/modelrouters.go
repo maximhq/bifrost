@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/fasthttp/router"
@@ -269,17 +270,93 @@ func (h *RoutingHandler) reloadModelRouter(ctx *fasthttp.RequestCtx, id, saved s
 	return true
 }
 
-// listModelRouters returns every router, oldest first.
+// listModelRouters lists the routers the caller may see, oldest first. With limit, offset, search
+// or enabled it returns one page, as the routing rule list did: up to limit routers (25 unless 1 to
+// 100) from offset, matching search on the name, description or id and, with enabled, only the
+// routers on (true) or off (false), with total_count. Without them it returns every router. include_keywords=false leaves each router's classifier keywords out,
+// for a list that does not show them; GET /api/routing/model-routers/{id} returns them.
 func (h *RoutingHandler) listModelRouters(ctx *fasthttp.RequestCtx) {
+	includeKeywords := true
+	if raw := string(ctx.QueryArgs().Peek("include_keywords")); raw != "" {
+		include, err := strconv.ParseBool(raw)
+		if err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, "Invalid include_keywords parameter: must be true or false")
+			return
+		}
+		includeKeywords = include
+	}
+	listed := func(routers []configstore.ModelRouter) []configstore.ModelRouter {
+		if routers == nil {
+			return []configstore.ModelRouter{}
+		}
+		if !includeKeywords {
+			for i := range routers {
+				routers[i].Keywords = configstore.ComplexityEditableKeywordConfig{}
+			}
+		}
+		return routers
+	}
+
+	limitStr := string(ctx.QueryArgs().Peek("limit"))
+	offsetStr := string(ctx.QueryArgs().Peek("offset"))
+	search := string(ctx.QueryArgs().Peek("search"))
+	enabledStr := string(ctx.QueryArgs().Peek("enabled"))
+	if limitStr != "" || offsetStr != "" || search != "" || enabledStr != "" {
+		params := configstore.ModelRoutersQueryParams{Search: search}
+		if enabledStr != "" {
+			enabled, err := strconv.ParseBool(enabledStr)
+			if err != nil {
+				SendError(ctx, fasthttp.StatusBadRequest, "Invalid enabled parameter: must be true or false")
+				return
+			}
+			params.Enabled = &enabled
+		}
+		if limitStr != "" {
+			n, err := strconv.Atoi(limitStr)
+			if err != nil {
+				SendError(ctx, fasthttp.StatusBadRequest, "Invalid limit parameter: must be a number")
+				return
+			}
+			if n < 0 {
+				SendError(ctx, fasthttp.StatusBadRequest, "Invalid limit parameter: must be non-negative")
+				return
+			}
+			params.Limit = n
+		}
+		if offsetStr != "" {
+			n, err := strconv.Atoi(offsetStr)
+			if err != nil {
+				SendError(ctx, fasthttp.StatusBadRequest, "Invalid offset parameter: must be a number")
+				return
+			}
+			if n < 0 {
+				SendError(ctx, fasthttp.StatusBadRequest, "Invalid offset parameter: must be non-negative")
+				return
+			}
+			params.Offset = n
+		}
+		params.Limit, params.Offset = ClampPaginationParams(params.Limit, params.Offset)
+		routers, totalCount, err := h.configStore.GetModelRoutersPaginated(ctx, params)
+		if err != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to list model routers: %v", err))
+			return
+		}
+		SendJSON(ctx, map[string]any{
+			"routers":     listed(routers),
+			"count":       len(routers),
+			"total_count": totalCount,
+			"limit":       params.Limit,
+			"offset":      params.Offset,
+		})
+		return
+	}
+
 	routers, err := h.configStore.GetModelRouters(ctx)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to list model routers: %v", err))
 		return
 	}
-	if routers == nil {
-		routers = []configstore.ModelRouter{}
-	}
-	SendJSON(ctx, map[string]any{"routers": routers, "count": len(routers)})
+	SendJSON(ctx, map[string]any{"routers": listed(routers), "count": len(routers)})
 }
 
 // getModelRouterDefaults returns what a new router starts from, so the
