@@ -865,6 +865,7 @@ bifrost:
       #     # tokenUrl: "https://as.example.com/token"  # optional — discovered from the server when omitted
       #     scopes: ["mcp:read"]
       #     # resource: ""                              # omitted = the server URL; "" sends none
+      #     # audience: ""                              # Auth0: the API Identifier; empty sends none
       #
       # - name: "example_agentcore_gateway"
       #   connectionType: "http"

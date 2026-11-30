@@ -401,6 +401,9 @@ export function authRows(config: MCPClientConfig, scopeLabel: string): MCPClient
 						: cc?.resource || i18n.t("registry.clientCredentials.resourceDefault", { ns: "mcp" }),
 			},
 		);
+		if (cc?.audience) {
+			rows.push({ key: "client_credentials_audience", label: i18n.t("registry.form.audience", { ns: "mcp" }), value: cc.audience });
+		}
 	}
 	if (config.connection_type === "openapi") {
 		const schemes = Object.keys(config.openapi_config?.security_credentials ?? {});

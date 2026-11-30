@@ -1892,6 +1892,12 @@ func TestUpdateMCPClient_ClientCredentials(t *testing.T) {
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	assert.Equal(t, "good", storedSecret(), "a masked secret keeps the stored one")
 
+	status, respBody = update(`{"token_url":"` + upstream.URL + `/token","client_id":"bifrost","client_secret":"` + masked + `","auth_method":"client_secret_basic","audience":"https://api.example.com"}`)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, "https://api.example.com", row.ClientCredentials.Audience, "an audience-only edit is stored")
+
 	status, respBody = update(`{"client_id":"bifrost","client_secret":"` + masked + `"}`)
 	require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
 	assert.Contains(t, respBody, "must be resent explicitly")
@@ -1913,7 +1919,7 @@ func TestUpdateMCPClient_ClientCredentials(t *testing.T) {
 		`{"client_credentials":{"token_url":"`+upstream.URL+`/token","client_id":"bifrost","client_secret":"good","scopes":["read"]}}`, id, true)
 	require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
 	assert.Contains(t, respBody, "could not obtain a token")
-	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
+	row, err = h.store.ConfigStore.GetMCPClientByID(ctx, id)
 	require.NoError(t, err)
 	assert.Empty(t, row.ClientCredentials.Scopes, "the refused block is not stored")
 }

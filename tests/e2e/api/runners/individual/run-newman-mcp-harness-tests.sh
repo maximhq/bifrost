@@ -80,6 +80,7 @@ CHAOS_TLS_PORT=""
 INPUT_PORT="8496"
 APPS_PORT="8497"
 PROXY_PORT="8498"
+WELLKNOWN_AS_PORT="8499"
 FOLDER=""
 REPORTERS="cli"
 VERBOSE=""
@@ -98,6 +99,7 @@ while [[ $# -gt 0 ]]; do
         --input-port) INPUT_PORT="$2"; shift 2 ;;
         --apps-port) APPS_PORT="$2"; shift 2 ;;
         --proxy-port) PROXY_PORT="$2"; shift 2 ;;
+        --wellknown-as-port) WELLKNOWN_AS_PORT="$2"; shift 2 ;;
         --folder) FOLDER="$2"; shift 2 ;;
         --html) REPORTERS="${REPORTERS},html"; shift ;;
         --json) REPORTERS="${REPORTERS},json"; shift ;;
@@ -114,6 +116,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --input-port <p>  Port for the input-required MCP server (default: 8496)"
             echo "  --apps-port <p>   Port for the MCP Apps server (default: 8497)"
             echo "  --proxy-port <p>  Port for the mcpchaos forward proxy (default: 8498)"
+            echo "  --wellknown-as-port <p>  Port for the Auth0 and Entra token endpoint stand-ins (default: 8499)"
             echo "  --folder <name>   Run only this collection folder (e.g. \"ADM\" or \"ADM-05 ...\")"
             echo "  --html            Generate HTML report"
             echo "  --json            Generate JSON report"
@@ -156,9 +159,10 @@ CHAOS_PID=""
 CHAOS_DIR=""
 INPUT_PID=""
 APPS_PID=""
+WELLKNOWN_AS_PID=""
 
 cleanup() {
-    for pid in "$SERVER_PID" "$CHAOS_PID" "$INPUT_PID" "$APPS_PID"; do
+    for pid in "$SERVER_PID" "$CHAOS_PID" "$INPUT_PID" "$APPS_PID" "$WELLKNOWN_AS_PID"; do
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
@@ -206,6 +210,14 @@ if [[ "$APPS_PORT" == "$CHAOS_PORT" || "$APPS_PORT" == "$CHAOS_TLS_PORT" || "$AP
 fi
 if port_in_use "$PROXY_PORT"; then
     echo -e "${RED}Error: port $PROXY_PORT is already in use; pass --proxy-port to use another${NC}"
+    exit 1
+fi
+if port_in_use "$WELLKNOWN_AS_PORT"; then
+    echo -e "${RED}Error: port $WELLKNOWN_AS_PORT is already in use; pass --wellknown-as-port to use another${NC}"
+    exit 1
+fi
+if [[ "$WELLKNOWN_AS_PORT" == "$CHAOS_PORT" || "$WELLKNOWN_AS_PORT" == "$CHAOS_TLS_PORT" || "$WELLKNOWN_AS_PORT" == "$INPUT_PORT" || "$WELLKNOWN_AS_PORT" == "$APPS_PORT" || "$WELLKNOWN_AS_PORT" == "$PROXY_PORT" || "$WELLKNOWN_AS_PORT" == "$PORT" ]]; then
+    echo -e "${RED}Error: --wellknown-as-port $WELLKNOWN_AS_PORT is already another server's port; pass another${NC}"
     exit 1
 fi
 if [[ "$PROXY_PORT" == "$CHAOS_PORT" || "$PROXY_PORT" == "$CHAOS_TLS_PORT" || "$PROXY_PORT" == "$INPUT_PORT" || "$PROXY_PORT" == "$APPS_PORT" || "$PROXY_PORT" == "$PORT" ]]; then
@@ -291,6 +303,26 @@ start_example_server() {
         echo -e "${RED}$name did not become ready${NC}" >&2; cat "$log" >&2; kill "$pid" 2>/dev/null; exit 1
     fi
     echo -e "${GREEN}$name ready on :$port${NC}" >&2
+    echo "$pid"
+}
+
+# start_wellknown_as starts the Auth0 and Entra token endpoint stand-ins (AUTH-68) and prints their pid.
+start_wellknown_as() {
+    local log="$API_DIR/$REPORT_DIR/wellknown-as-fixture.log"
+    node "$API_DIR/runners/wellknown-as-fixture.mjs" --port "$WELLKNOWN_AS_PORT" > "$log" 2>&1 &
+    local pid=$!
+    local waited=0
+    while [ $waited -lt 40 ]; do
+        port_in_use "$WELLKNOWN_AS_PORT" && break
+        if ! kill -0 "$pid" 2>/dev/null; then
+            echo -e "${RED}wellknown-as-fixture exited during startup${NC}" >&2; cat "$log" >&2; exit 1
+        fi
+        sleep 0.5; waited=$((waited + 1))
+    done
+    if ! port_in_use "$WELLKNOWN_AS_PORT"; then
+        echo -e "${RED}wellknown-as-fixture did not become ready${NC}" >&2; cat "$log" >&2; kill "$pid" 2>/dev/null; exit 1
+    fi
+    echo -e "${GREEN}wellknown-as-fixture ready on :$WELLKNOWN_AS_PORT${NC}" >&2
     echo "$pid"
 }
 
@@ -391,6 +423,7 @@ enable_dashboard_auth() {
 start_chaos
 INPUT_PID=$(start_example_server input-required-server "$INPUT_PORT") || exit 1
 APPS_PID=$(start_example_server apps-server "$APPS_PORT") || exit 1
+WELLKNOWN_AS_PID=$(start_wellknown_as) || exit 1
 start_bifrost
 enable_dashboard_auth
 
@@ -403,6 +436,7 @@ cmd=(newman run "$COLLECTION"
     --env-var "chaos_bin=$CHAOS_DIR/mcpchaos"
     --env-var "input_url=http://127.0.0.1:$INPUT_PORT"
     --env-var "apps_url=http://127.0.0.1:$APPS_PORT"
+    --env-var "wellknown_as_url=http://127.0.0.1:$WELLKNOWN_AS_PORT"
     --env-var "setup_token=$SETUP_TOKEN"
     --timeout-script 60000 --timeout-request 120000
     -r "$REPORTERS")

@@ -236,6 +236,7 @@ export interface MCPClientCredentialsConfig {
 	assertion_audience?: string; // client assertion aud; defaults to token_url
 	scopes?: string[];
 	resource?: string; // resource indicator; omitted = the server URL
+	audience?: string; // audience parameter (Auth0); omitted = not sent
 	auth_mode?: MCPResourceAuthMode; // form only, never sent
 	scopes_text?: string; // form only: comma-separated scopes
 	omit_resource?: boolean; // form only: send resource "" so none is sent
