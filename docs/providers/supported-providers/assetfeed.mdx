@@ -111,6 +111,15 @@ curl -X POST http://localhost:8080/v1/embeddings \
   }'
 ```
 
+In the Go SDK, set `Params.ExtraParams` and the context flag together. Without the flag the field is dropped.
+
+```go
+ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+req.Params = &schemas.EmbeddingParameters{
+    ExtraParams: map[string]interface{}{"input_type": "query"},
+}
+```
+
 Model page: [assetfeed.com/models/embeddings](https://assetfeed.com/models/embeddings). API reference: [assetfeed.com/models/embeddings/api](https://assetfeed.com/models/embeddings/api).
 
 ---
