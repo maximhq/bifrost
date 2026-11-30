@@ -53,7 +53,8 @@ export function RoutingTreeView() {
 	const { t: tc } = useTranslation("common");
 	const isMobile = useIsMobile();
 	const navigate = useNavigate();
-	const { data, isLoading, isError } = useGetModelRoutersQuery();
+	// Every router, without the classifier keywords the tree does not show.
+	const { data, isLoading, isError } = useGetModelRoutersQuery({ include_keywords: false });
 	const rules = useMemo(() => treeRoutes(data?.routers ?? []), [data]);
 
 	// ── Position persistence ───────────────────────────────────────────────
