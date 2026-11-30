@@ -137,6 +137,10 @@ reviews:
           LoadConfig. No setting is an exception. Flag a database step of the save (the restart-required flag, the
           session flush after an auth change) skipped because the reload failed. The model catalog download a framework
           settings save starts is not a step of the save: its failure is logged and the next sync retries it.
+        - A setting that applies without a restart is read where it is used: its accessor each time, or a function set
+          on lib.Config before the server starts (StreamingDecompressThreshold, called on every compressed request).
+          Flag a value copied into a field or a closure at boot, and a dashboard restart notice shown for a setting
+          that applies at once.
         - Records hold only what their loader fills: flag a record type reused with fields its loader never sets, and
           settings and provider keys merged back into one value (functions that need keys take them as a parameter).
           Flag a snapshot or adapter that builds table-typed views filling only some columns from records (hand out

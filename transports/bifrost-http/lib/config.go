@@ -920,11 +920,12 @@ type Config struct {
 
 	DisableOnboarding bool // Hides the UI setup checklist for every user
 
-	// StreamingDecompressThreshold overrides the default threshold (10MB) for
-	// switching from buffered to streaming request decompression. Set by
-	// enterprise from LargePayloadConfig.RequestThresholdBytes. Zero means
-	// use schemas.DefaultLargePayloadRequestThresholdBytes.
-	StreamingDecompressThreshold int64
+	// StreamingDecompressThreshold, when set, returns the request size above which a
+	// compressed request body is decompressed as a stream rather than into memory. It is
+	// called on every compressed request, so a size that changes while the server runs
+	// applies to the next request. Nil, or an answer of zero or less, uses
+	// schemas.DefaultLargePayloadRequestThresholdBytes. Set it before the server starts.
+	StreamingDecompressThreshold func() int64
 	// WebSocket configuration for WS gateway features (Responses WS mode, Realtime API).
 	WebSocketConfig *schemas.WebSocketConfig
 

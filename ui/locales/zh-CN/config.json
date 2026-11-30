@@ -81,7 +81,7 @@
 		"toastMaxVsResponse": "最大载荷大小必须大于或等于响应阈值。",
 		"toastSaveClientFailed": "保存客户端配置失败：{{error}}",
 		"toastSaveLargePayloadFailed": "保存大载荷配置失败：{{error}}",
-		"toastSavedWithRestart": "设置已更新。大载荷相关更改需重启后生效。",
+		"toastSavedWithRestart": "设置已更新。开启或关闭大载荷优化需重启后生效。",
 		"toastSaved": "客户端设置已成功更新。",
 		"droppedRequests_one": "自上次重启以来已丢弃 {{count}} 个请求。",
 		"droppedRequests_other": "自上次重启以来已丢弃 {{count}} 个请求。",
