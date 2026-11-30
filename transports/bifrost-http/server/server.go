@@ -3410,6 +3410,16 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	oauth2SessionsHandler.RegisterRoutes(s.Router, configRoutes...)
 	oauth2ConsentHandler.RegisterRoutes(s.Router, configRoutes...)
 	healthHandler.RegisterRoutes(s.Router, middlewares...)
+	// The in-memory data routes read the logs store; without one they answer 503.
+	var memorySnapshotStore logstore.MemorySnapshotStore
+	if s.Config.LogsStore != nil {
+		memorySnapshotStore = s.Config.LogsStore
+	}
+	memorySnapshotsHandler, err := handlers.NewMemorySnapshotsHandler(memorySnapshotStore, s.Config)
+	if err != nil {
+		return fmt.Errorf("failed to create the in-memory data handler: %w", err)
+	}
+	memorySnapshotsHandler.RegisterRoutes(s.Router, middlewares...)
 	providerHandler.RegisterRoutes(s.Router, configRoutes...)
 	handlers.NewGithubCopilotSignInHandler().RegisterRoutes(s.Router, configRoutes...)
 	mcpHandler.RegisterRoutes(s.Router, configRoutes...)
