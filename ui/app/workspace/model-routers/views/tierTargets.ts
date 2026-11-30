@@ -104,10 +104,3 @@ export function targetShare(target: { weight: number }, among: readonly { weight
 	if (total <= 0) return undefined;
 	return Math.round((Math.max(target.weight, 0) / total) * 100);
 }
-
-// distinctModelCount counts the different models targets send to, a provider
-// and model pair each; a target that names neither keeps the request's model
-// and counts as one more.
-export function distinctModelCount(targets: readonly ModelRouterTarget[]): number {
-	return new Set(targets.map((target) => `${target.provider ?? ""}/${target.model ?? ""}`)).size;
-}

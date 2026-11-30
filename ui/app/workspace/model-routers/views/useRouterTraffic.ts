@@ -133,9 +133,8 @@ export interface RouterTrafficRead {
 // useRouterTraffic reads how many requests each model router took over the
 // window, what they cost, and how that cost moved against the period before,
 // keyed by router id. One rankings call covers every router; `all` so a
-// router outside any top-N still gets its figures. The Routers page calls it
-// once and hands the figures to the list and to a router's page, as the
-// projects page does, so moving between them does not read the logs again.
+// router outside any top-N still gets its figures. A router's page reads it
+// for its overview.
 export function useRouterTraffic(window: TrafficWindow): RouterTrafficRead {
 	const { data, isLoading, error } = useGetDimensionRankingsQuery({ filters: window, dimension: "model_router", all: true });
 	const byRouter = useMemo(() => {
@@ -146,15 +145,6 @@ export function useRouterTraffic(window: TrafficWindow): RouterTrafficRead {
 	}, [data]);
 	const state = metricsState(data, isLoading, error);
 	return useMemo(() => ({ byRouter, state }), [byRouter, state]);
-}
-
-// routerRequests is what the routers list shows for one router's requests:
-// nothing until the read has answered (or when it failed), then its count,
-// with zero for a router the read does not list, as the router's own page
-// reads it.
-export function routerRequests(traffic: Map<string, RouterTraffic> | undefined, routerId: string): number | undefined {
-	if (!traffic) return undefined;
-	return traffic.get(routerId)?.requests ?? 0;
 }
 
 export type ComplexityTierValue = (typeof COMPLEXITY_TIER_VALUES)[number];

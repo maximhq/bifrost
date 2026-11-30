@@ -2,7 +2,6 @@ import { describe, expect, test } from "vitest";
 import { ModelRouterTarget } from "@/lib/types/complexityRouter";
 import {
 	addTargetTo,
-	distinctModelCount,
 	heaviestTarget,
 	removeTargetAt,
 	targetsByTier,
@@ -286,17 +285,5 @@ describe("summarizing a router's targets for the routers list", () => {
 		expect(targetShare(heavy, [heavy, light])).toBe(70);
 		expect(targetShare(light, [heavy, light])).toBe(30);
 		expect(targetShare({ weight: 0 }, [{ weight: 0 }])).toBeUndefined();
-	});
-
-	test("models are counted once per provider and model, the request's own model counting as one", () => {
-		expect(
-			distinctModelCount([
-				routed("SIMPLE", "openai", "gpt-4o-mini", 1),
-				routed("MEDIUM", "openai", "gpt-4o-mini", 1),
-				routed("COMPLEX", "anthropic", "claude-opus-4", 1),
-				{ tier: "COMPLEX", weight: 1 },
-			]),
-		).toBe(3);
-		expect(distinctModelCount([])).toBe(0);
 	});
 });
