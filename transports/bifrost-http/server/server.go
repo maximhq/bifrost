@@ -280,6 +280,8 @@ type BifrostHTTPServer struct {
 	LogOutputStyle  string
 	LogsCleaner     *logstore.LogsCleaner
 	AsyncJobCleaner *logstore.AsyncJobCleaner
+	// memorySnapshots saves this process's in-memory data snapshots; StartMemorySnapshots starts it.
+	memorySnapshots *memorySnapshots
 
 	Client *bifrost.Bifrost
 	Config *lib.Config
@@ -3859,6 +3861,8 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		s.AsyncJobCleaner = logstore.NewAsyncJobCleaner(s.Config.LogsStore, logger)
 		s.AsyncJobCleaner.StartCleanupRoutine()
 	}
+	// A single process has no node ID: its snapshots are the only ones in the logs store.
+	s.StartMemorySnapshots("")
 	// Load all plugins
 	if err := s.LoadPlugins(ctx); err != nil {
 		return fmt.Errorf("failed to instantiate plugins: %v", err)
@@ -4363,6 +4367,7 @@ func (s *BifrostHTTPServer) Start() error {
 				logger.Info("stopping async job cleaner...")
 				s.AsyncJobCleaner.StopCleanupRoutine()
 			}
+			s.stopMemorySnapshots()
 			if s.WebhookDispatcher != nil {
 				logger.Info("stopping webhook dispatcher...")
 				s.WebhookDispatcher.Stop()
