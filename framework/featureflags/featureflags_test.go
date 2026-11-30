@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/maximhq/bifrost/framework/livestore"
 )
 
 // recordingDelegate captures OnSet invocations so tests can assert delegate
@@ -35,20 +37,33 @@ func (d *recordingDelegate) Calls() []recordedCall {
 	return out
 }
 
+// newTestStore returns an OSS flag store over a new live store, with an empty registry.
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 	resetRegistryForTest()
-	s, err := New(Config{})
+	live, err := livestore.New()
+	if err != nil {
+		t.Fatalf("live store: %v", err)
+	}
+	t.Cleanup(live.Close)
+	s, err := New(live, Config{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	return s
 }
 
+// newEnterpriseTestStore returns an enterprise flag store over a new live store, with an empty
+// registry.
 func newEnterpriseTestStore(t *testing.T) *Store {
 	t.Helper()
 	resetRegistryForTest()
-	s, err := New(Config{IsEnterprise: true})
+	live, err := livestore.New()
+	if err != nil {
+		t.Fatalf("live store: %v", err)
+	}
+	t.Cleanup(live.Close)
+	s, err := New(live, Config{IsEnterprise: true})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -101,6 +116,52 @@ func TestIsEnabled_UsesDefault(t *testing.T) {
 	}
 	if s.IsEnabled("unknown") {
 		t.Errorf("unknown flag: want false")
+	}
+}
+
+// A flag can ship with a different default per build. EnterpriseDefault wins
+// in the enterprise store, is ignored in the OSS store, and nil leaves both
+// builds on Default - and Status reports the default the running binary
+// actually uses, so the UI's "default" label and a reset agree with IsEnabled.
+func TestIsEnabled_EnterpriseDefaultIsPerBuild(t *testing.T) {
+	register := func() {
+		_ = Register(FlagDef{ID: "oss-on", Default: true, EnterpriseDefault: new(false)})
+		_ = Register(FlagDef{ID: "ent-on", Default: false, EnterpriseDefault: new(true)})
+		_ = Register(FlagDef{ID: "shared", Default: true})
+	}
+
+	oss := newTestStore(t)
+	register()
+	if !oss.IsEnabled("oss-on") || oss.IsEnabled("ent-on") || !oss.IsEnabled("shared") {
+		t.Errorf("OSS: oss-on=%v ent-on=%v shared=%v, want true false true",
+			oss.IsEnabled("oss-on"), oss.IsEnabled("ent-on"), oss.IsEnabled("shared"))
+	}
+	if st, _ := oss.Status("oss-on"); !st.Default || !st.Enabled || st.Source != SourceDefault {
+		t.Errorf("OSS status = %+v, want default=true enabled=true source=default", st)
+	}
+
+	ent := newEnterpriseTestStore(t)
+	register()
+	if ent.IsEnabled("oss-on") || !ent.IsEnabled("ent-on") || !ent.IsEnabled("shared") {
+		t.Errorf("enterprise: oss-on=%v ent-on=%v shared=%v, want false true true",
+			ent.IsEnabled("oss-on"), ent.IsEnabled("ent-on"), ent.IsEnabled("shared"))
+	}
+	if st, _ := ent.Status("oss-on"); st.Default || st.Enabled || st.Source != SourceDefault {
+		t.Errorf("enterprise status = %+v, want default=false enabled=false source=default", st)
+	}
+
+	// An override still beats either default, in both directions.
+	if _, err := ent.Set(context.Background(), "oss-on", true); err != nil {
+		t.Fatal(err)
+	}
+	if !ent.IsEnabled("oss-on") {
+		t.Error("enterprise: an operator turning oss-on on must win over the build default")
+	}
+	if _, err := oss.Set(context.Background(), "oss-on", false); err != nil {
+		t.Fatal(err)
+	}
+	if oss.IsEnabled("oss-on") {
+		t.Error("OSS: an operator turning oss-on off must win over the build default")
 	}
 }
 
@@ -257,7 +318,7 @@ func TestSnapshotRestore_PreservesSource(t *testing.T) {
 	// back. Direct entry write since Set would be rejected by the file
 	// lock - we want to verify Restore puts the metadata back exactly.
 	s.mu.Lock()
-	s.entries["feat.file"] = entry{enabled: false, source: SourceRemote, writtenAt: 999}
+	s.entries.Put("feat.file", entry{enabled: false, source: SourceRemote, writtenAt: 999})
 	s.mu.Unlock()
 
 	s.Restore("feat.file", snap, had)

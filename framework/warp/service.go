@@ -7,10 +7,13 @@ package warp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/vectorstore"
@@ -24,6 +27,10 @@ var (
 	// ErrInvalidConfig wraps every validation failure from SaveConfig, so a
 	// caller can map the whole family to one status without matching text.
 	ErrInvalidConfig = errors.New("warp: invalid configuration")
+	// ErrTopicsAlreadyBuilt refuses a seed run for an embedding model that
+	// already has topics: from there they are kept up to date as requests
+	// are indexed, and a run would only replace them.
+	ErrTopicsAlreadyBuilt = errors.New("warp: topics are already built for this embedding model")
 	// ErrNoVectorStore means Warp's required semantic index has no backend.
 	ErrNoVectorStore = errors.New("warp: vector store is not connected")
 )
@@ -48,14 +55,24 @@ type Service struct {
 	// narrows describe_virtual_key to reporting itself unavailable, the same
 	// pattern semantic search already uses for its own optional dependency.
 	governance GovernanceReader
-	// client owns Warp's dedicated Bifrost instance. It exists only when there is
-	// something to read; tests replace chatOverride instead, so the loop can be
-	// driven by a scripted model.
-	client *Client
+	// vkDecorator and userGovernance are the governance overlays the HTTP
+	// layer may hand in (see VirtualKeyDecorator and UserGovernanceReader).
+	// Both nil by default: the key row is taken as is, and describe_user_limits
+	// is not offered.
+	vkDecorator    VirtualKeyDecorator
+	userGovernance UserGovernanceReader
+	// callerRestriction says whether row-level access control narrows a
+	// caller's reads (see CallerRestrictionResolver). Nil by default: the
+	// scope is then read off the context alone.
+	callerRestriction CallerRestrictionResolver
+	// responses is the gateway client's responses path, which Warp chats
+	// through. Set once at construction; tests replace chatOverride instead, so
+	// the loop can be driven by a scripted model.
+	responses ResponsesExecutor
 	// chatOverride, when set, replaces the real inference path. Test seam only.
 	chatOverride ChatFunc
-	// mu guards logs, client and chatOverride - the fields that change after
-	// construction. Every reader takes it, not just the ones near SetLogReader:
+	// mu guards logs and the searcher built over it - the fields that change
+	// after construction. Every reader takes it, not just the ones near SetLogReader:
 	// an unguarded read elsewhere is the same race, just harder to find. A logging plugin enabled at runtime rebinds them while
 	// requests are already being served.
 	mu sync.RWMutex
@@ -68,18 +85,93 @@ type Service struct {
 	cleanupOnce     sync.Once
 	cleanupStopOnce sync.Once
 	stopCleanup     chan struct{}
+	// upkeepOnce/stopUpkeep/upkeepStopOnce own the topic upkeep loop the
+	// same way, and topicJobs is what it starts discovery through.
+	upkeepOnce     sync.Once
+	upkeepStopOnce sync.Once
+	stopUpkeep     chan struct{}
+	topicJobs      TopicJobQueue
+	// topicsAdmitMu admits jobs to TopicsJobPartition one at a time (see
+	// LockTopicsJobAdmission).
+	topicsAdmitMu sync.Mutex
 	// catalog prices Warp's own usage. Nil is supported: the panel then reports
 	// tokens without a cost, rather than reporting a cost of zero.
-	catalog      *modelcatalog.ModelCatalog
-	vectorStore  vectorstore.VectorStore
+	catalog     *modelcatalog.ModelCatalog
+	vectorStore vectorstore.VectorStore
+	// logRetention reports the logs' retention in days, for the vector sweep.
+	logRetention func() int
 	embed        EmbeddingExecutor
 	indexer      *LogIndexer
 	semantic     *SemanticSearcher
+	topics       *TopicReader
 	backfillJobs BackfillJobStore
+	// topicLimits bounds a topics run. Zero means the defaults; tests shrink
+	// them so a run crosses its thresholds on a handful of requests.
+	topicLimits topicLimits
+	// management is the gateway's Bifrost MCP, nil until the server binds it
+	// with SetManagementTools. Guarded by mu.
+	management ManagementTools
+	bifrostMCP bool // Warp uses management; BifrostMCPEnabled unless WithBifrostMCP says otherwise
+	// usedConfirmations is the confirmation tokens this instance has seen
+	// claimed, by when, in a live-store table; the durable claim is in the
+	// conversation store (see claimConfirmation).
+	usedConfirmations *livestore.Table[string, time.Time]
+	live              *livestore.Store
 }
+
+// usedConfirmationsTable is the live-store table a service keeps the confirmations it has seen
+// claimed in, one per process.
+const usedConfirmationsTable = "warp_used_confirmations"
+
+// topicLister returns the topic reader as the tool interface, or a nil
+// interface when there is none - a typed nil would pass the tool's nil check.
+// ListTopics answers a topic query from the current reader, so a caller that
+// holds the service - the logs filter dimension does - follows the reader
+// through a log store rebind rather than keeping a stale one.
+func (s *Service) ListTopics(ctx context.Context, query TopicQuery) (*TopicList, error) {
+	lister := s.topicLister()
+	if lister == nil {
+		return nil, ErrUnavailable
+	}
+	return lister.ListTopics(ctx, query)
+}
+
+func (s *Service) topicLister() TopicLister {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.topics == nil {
+		return nil
+	}
+	return s.topics
+}
+
+// buildTopicReader returns a reader over the log store's topic tables, or
+// nil when the reader Warp has cannot reach them. Callers must hold s.mu, or
+// be the constructor.
+func (s *Service) buildTopicReader() *TopicReader {
+	topics := topicStoreOf(s.logs)
+	if s.store == nil || topics == nil {
+		return nil
+	}
+	return NewTopicReader(s.store, topics)
+}
+
+// BifrostMCPEnabled is whether Warp reaches the gateway's /api through the
+// Bifrost MCP: configuration reads, confirmed writes, and refusing to answer
+// while the Bifrost MCP is not loaded. It is off for now, so Warp answers from
+// its own traffic tools only, as it did before the two were coupled. The wiring
+// stays in place - the gateway still binds its tools with SetManagementTools -
+// and turning this back on restores all of it.
+const BifrostMCPEnabled = false
 
 // Option configures a Service.
 type Option func(*Service)
+
+// WithBifrostMCP overrides BifrostMCPEnabled for one service, so the coupled
+// behaviour stays tested while it is switched off.
+func WithBifrostMCP(enabled bool) Option {
+	return func(s *Service) { s.bifrostMCP = enabled }
+}
 
 // WithLogger sets the logger used for warnings the service cannot surface to a
 // caller (a failed write after a successful answer, for example).
@@ -93,9 +185,8 @@ func WithLogReader(logs LogReader) Option {
 	return func(s *Service) { s.logs = logs }
 }
 
-// WithModelCatalog lets the service price its own spend. Warp's client is
-// plugin-free, so nothing upstream computes a cost for it; its spend is
-// invisible to the gateway's budgets and has to be visible in the panel instead.
+// WithModelCatalog lets the service price its own spend, so the panel can show
+// what a turn cost as it finishes rather than only in the logs afterwards.
 func WithModelCatalog(catalog *modelcatalog.ModelCatalog) Option {
 	return func(s *Service) { s.catalog = catalog }
 }
@@ -103,6 +194,12 @@ func WithModelCatalog(catalog *modelcatalog.ModelCatalog) Option {
 // WithVectorStore connects Warp to the deployment-wide vector store.
 func WithVectorStore(store vectorstore.VectorStore) Option {
 	return func(s *Service) { s.vectorStore = store }
+}
+
+// WithResponsesExecutor supplies the main gateway responses path, which Warp's
+// chat runs on. Without one, Warp serves configuration only.
+func WithResponsesExecutor(executor ResponsesExecutor) Option {
+	return func(s *Service) { s.responses = executor }
 }
 
 // WithEmbeddingExecutor supplies the main gateway embedding path.
@@ -146,11 +243,42 @@ func WithGovernanceReader(reader GovernanceReader) Option {
 	return func(s *Service) { s.governance = reader }
 }
 
+// WithVirtualKeyDecorator sets the overlay describe_virtual_key applies to a
+// key row before projecting it. The HTTP layer owns the overlays (standalone
+// key rehydration, the enterprise access-profile resolver), so it builds the
+// decorator and hands it in here.
+func WithVirtualKeyDecorator(decorator VirtualKeyDecorator) Option {
+	return func(s *Service) { s.vkDecorator = decorator }
+}
+
+// WithUserGovernanceReader offers describe_user_limits, answered by reader. A
+// nil reader leaves the tool out, which is what an OSS deployment wants.
+func WithUserGovernanceReader(reader UserGovernanceReader) Option {
+	return func(s *Service) { s.userGovernance = reader }
+}
+
+// WithCallerRestrictionResolver tells Warp whether row-level access control
+// narrows a caller's reads, on a deployment whose store applies that scope per
+// read rather than carrying it on the request. A nil resolver leaves the
+// context-derived answer in place, which is what an OSS deployment wants.
+func WithCallerRestrictionResolver(resolver CallerRestrictionResolver) Option {
+	return func(s *Service) { s.callerRestriction = resolver }
+}
+
 // NewService builds a Service over the deployment's config store. A store that
 // does not implement WarpStore is supported: the service then reports
-// ErrUnavailable from every configuration call.
-func NewService(store configstore.ConfigStore, opts ...Option) *Service {
-	service := &Service{}
+// ErrUnavailable from every configuration call. live, which is required, holds the
+// confirmations the service has seen claimed; Shutdown drops their table, so a later
+// service on the same store can create it again.
+func NewService(store configstore.ConfigStore, live *livestore.Store, opts ...Option) (*Service, error) {
+	if live == nil {
+		return nil, fmt.Errorf("warp: %w", livestore.ErrNoLiveStore)
+	}
+	used, err := live.NewTable[string, time.Time](context.Background(), usedConfirmationsTable)
+	if err != nil {
+		return nil, err
+	}
+	service := &Service{bifrostMCP: BifrostMCPEnabled, usedConfirmations: used, live: live}
 	if store != nil {
 		service.store, _ = store.(configstore.WarpStore)
 		service.backfillJobs, _ = store.(BackfillJobStore)
@@ -159,11 +287,10 @@ func NewService(store configstore.ConfigStore, opts ...Option) *Service {
 	for _, opt := range opts {
 		opt(service)
 	}
-	if service.logs != nil {
-		service.client = NewClient(service.logger)
-	}
+	service.topics = service.buildTopicReader()
 	if service.store != nil && service.vectorStore != nil && service.embed != nil {
 		service.indexer = NewLogIndexer(service.store, service.vectorStore, service.embed, service.logger)
+		service.indexer.SetTopicStore(topicStoreOf(service.logs))
 		if service.logs != nil {
 			// Only when the reader can hydrate. A reader that cannot is still a
 			// perfectly good LogReader for every other Warp tool, so semantic
@@ -173,7 +300,7 @@ func NewService(store configstore.ConfigStore, opts ...Option) *Service {
 			}
 		}
 	}
-	return service
+	return service, nil
 }
 
 // HasHistory reports whether conversations can be listed and filed.
@@ -189,48 +316,38 @@ func (s *Service) HasHistory() bool {
 func (s *Service) CanChat() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.logs != nil && (s.client != nil || s.chatOverride != nil)
+	return s.logs != nil && (s.responses != nil || s.chatOverride != nil)
 }
 
-// turnDeps returns the model client and the log reader as one consistent pair.
+// turnDeps returns the chat func, the log reader and the searcher for a turn.
 //
-// Taken under a single RLock, because SetLogReader replaces both and reading
-// them separately let a turn keep a usable chat func while the reader went nil
-// underneath it - RunTurn then handed nil to NewAgent, and the first log tool
-// the model reached for dereferenced it.
-func (s *Service) turnDeps(ctx context.Context, config *schemas.WarpConfig, conversationID string) (ChatFunc, LogReader, *SemanticSearcher) {
+// The reader and searcher are taken under a single RLock, because SetLogReader
+// replaces both and a turn that read them separately could search one backend
+// and hydrate from another.
+func (s *Service) turnDeps(_ context.Context, config *schemas.WarpConfig, conversationID string) (ChatFunc, LogReader, *SemanticSearcher) {
 	s.mu.RLock()
-	override, client, logs, semantic := s.chatOverride, s.client, s.logs, s.semantic
+	logs, semantic := s.logs, s.semantic
 	s.mu.RUnlock()
-	return s.chatFuncFrom(ctx, config, conversationID, override, client), logs, semantic
+	return s.chatFuncFrom(config, conversationID), logs, semantic
 }
 
 // chatFuncFor resolves the inference function for a request. The conversation
-// id travels upstream as a logging header, so it is settled before the first
-// model call rather than after the last one.
-func (s *Service) chatFuncFor(ctx context.Context, config *schemas.WarpConfig, conversationID string) ChatFunc {
-	// Copied out under the read lock rather than used in place: SetLogReader
-	// writes s.client while requests are in flight, so reading it here unguarded
-	// is a race on a pointer another goroutine is assigning. Holding the lock
-	// across the inference call itself would serialize every chat behind a
-	// settings reload, which is why only the read is guarded.
-	s.mu.RLock()
-	override, client := s.chatOverride, s.client
-	s.mu.RUnlock()
-	return s.chatFuncFrom(ctx, config, conversationID, override, client)
+// id travels with every model call as a logging label, so it is settled before
+// the first call rather than after the last one.
+func (s *Service) chatFuncFor(_ context.Context, config *schemas.WarpConfig, conversationID string) ChatFunc {
+	return s.chatFuncFrom(config, conversationID)
 }
 
-// chatFuncFrom resolves an already-snapshotted override and client. Split out so
-// turnDeps can take the client and the reader under one lock without reading
-// s.client a second time.
-func (s *Service) chatFuncFrom(ctx context.Context, config *schemas.WarpConfig, conversationID string, override ChatFunc, client *Client) ChatFunc {
-	if override != nil {
-		return override
+// chatFuncFrom prefers the test override, then the gateway client. Neither
+// changes after construction, so no lock is needed to read them.
+func (s *Service) chatFuncFrom(config *schemas.WarpConfig, conversationID string) ChatFunc {
+	if s.chatOverride != nil {
+		return s.chatOverride
 	}
-	if client == nil {
+	if s.responses == nil {
 		return nil
 	}
-	return client.Chat(ctx, config, conversationID)
+	return NewChat(s.responses, config, conversationID)
 }
 
 // costFuncFor prices usage against the model Warp is configured to run on.
@@ -243,34 +360,35 @@ func (s *Service) costFuncFor(config *schemas.WarpConfig) CostFunc {
 		return nil
 	}
 	return func(usage *schemas.BifrostLLMUsage) float64 {
-		// ResponsesRequest, because that is what the agent calls. The catalog
+		// ResponsesStreamRequest, because that is what the agent calls (see
+		// StreamedResponses); it prices on the responses rate card. The catalog
 		// keeps separate chat and responses rates and only falls back when the
 		// requested mode is absent, so naming the wrong one silently prices the
 		// turn off the other rate card.
 		// costProviderFor, not config.Provider: a provider-qualified model routes
 		// by its own prefix, and pricing must follow routing or the turn is
 		// priced off the wrong rate card.
-		return s.catalog.CalculateCostForUsage(usage, costProviderFor(config), catalogModel(config.Model), schemas.ResponsesRequest, nil)
+		return s.catalog.CalculateCostForUsage(usage, costProviderFor(config), catalogModel(config.Model), schemas.ResponsesStreamRequest, nil)
 	}
 }
 
-// Shutdown releases Warp's model client. Safe to call on a service that never
-// built one.
+// Shutdown stops Warp's background work. The model client is the gateway's and
+// is not Warp's to close.
 func (s *Service) Shutdown() {
 	s.mu.Lock()
 	s.closed = true
 	// Takes no lock of its own, so it is safe inside this one.
 	s.stopHistoryCleanup()
+	s.stopTopicUpkeep()
 	if s.indexer != nil {
 		s.indexer.Close()
 	}
-	client := s.client
-	s.mu.Unlock()
-	// Outside the lock: the instance's own Shutdown drains queued requests, and
-	// closed is already set, so nothing can build a replacement meanwhile.
-	if client != nil {
-		client.Shutdown()
+	if s.management != nil {
+		closeManagementTools(s.management)
+		s.management = nil
 	}
+	s.mu.Unlock()
+	_ = s.live.DropTable(context.Background(), usedConfirmationsTable)
 }
 
 // SetLogReader rebinds what Warp researches through, after construction.
@@ -278,27 +396,80 @@ func (s *Service) Shutdown() {
 // Routes are registered once at startup, so a logging plugin enabled later
 // cannot be picked up by rebuilding the handler - the router still holds the
 // original one's closures. Rebinding inside the live service is what lets the
-// chat endpoint start working without a restart. Building the model client here
-// too keeps CanChat honest: a reader with no client still cannot answer.
+// chat endpoint start working without a restart.
 func (s *Service) SetLogReader(logs LogReader) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// A service constructed without a log reader has no client, so Shutdown had
-	// nothing to close and left no trace that it ran. A plugin reload landing
-	// after that would build a fresh Client outside the completed shutdown, and
-	// the next chat would stand up a Bifrost instance nobody owns.
+	// A plugin reload landing after Shutdown must not revive a service whose
+	// lifecycle is over.
 	if s.closed {
 		return
 	}
 	s.logs = logs
-	if logs != nil && s.client == nil && s.chatOverride == nil {
-		s.client = NewClient(s.logger)
-	}
 	// The searcher holds its own reference to the reader, so rebinding without
 	// rebuilding it left semantic search hydrating through the reader this
 	// service no longer uses - or absent entirely on a deployment that enabled
 	// logging after startup, which is exactly the case SetLogReader exists for.
+	// The topic reader reads through the same reader's store, so it follows.
 	s.semantic = s.buildSemanticSearcher()
+	s.topics = s.buildTopicReader()
+	// Live assignment files through the same store, so it follows too.
+	if s.indexer != nil {
+		s.indexer.SetTopicStore(topicStoreOf(logs))
+	}
+}
+
+// SetManagementTools binds the gateway's Bifrost MCP. The gateway builds it
+// after Warp's routes are registered, so it arrives late; nil unbinds it.
+func (s *Service) SetManagementTools(tools ManagementTools) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		closeManagementTools(tools)
+		return
+	}
+	// The replaced tools close their client once the turns still using it end.
+	if previous := s.management; previous != nil && previous != tools {
+		closeManagementTools(previous)
+	}
+	s.management = tools
+}
+
+// managementTools returns the bound Bifrost MCP and its current catalog,
+// read together so a turn never pairs a catalog with another binding.
+func (s *Service) managementTools() (ManagementTools, *ManagementCatalog) {
+	s.mu.RLock()
+	tools := s.management
+	s.mu.RUnlock()
+	// Decoupled: the binding is kept but nothing reads through it.
+	if tools == nil || !s.bifrostMCP {
+		return nil, nil
+	}
+	return tools, tools.Catalog()
+}
+
+// leaseManagementTools is managementTools for a turn: the release keeps the
+// catalog's load open until the turn ends (see ManagementLeaser). Always non-nil.
+func (s *Service) leaseManagementTools() (ManagementTools, *ManagementCatalog, func()) {
+	s.mu.RLock()
+	tools := s.management
+	s.mu.RUnlock()
+	if tools == nil || !s.bifrostMCP {
+		return nil, nil, func() {}
+	}
+	if leaser, ok := tools.(ManagementLeaser); ok {
+		catalog, release := leaser.LeaseCatalog()
+		return tools, catalog, release
+	}
+	return tools, tools.Catalog(), func() {}
+}
+
+// closeManagementTools closes tools that hold resources of their own, such as
+// the gateway's in-process client.
+func closeManagementTools(tools ManagementTools) {
+	if closer, ok := tools.(interface{ Close() error }); ok {
+		_ = closer.Close()
+	}
 }
 
 // buildSemanticSearcher returns a searcher for the current dependencies, or nil

@@ -1,6 +1,7 @@
 import { Command as CommandPrimitive, defaultFilter } from "cmdk";
 import { Loader2, Plus, SearchIcon } from "lucide-react";
 import * as React from "react";
+import { useTranslation } from "react-i18next";
 
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -43,6 +44,8 @@ interface SearchSelectSyncProps<T extends SearchSelectOption = SearchSelectOptio
 	isLoading?: never;
 	isError?: never;
 	errorMessage?: never;
+	loadMoreErrorMessage?: never;
+	onRetry?: never;
 }
 
 interface SearchSelectAsyncProps<T extends SearchSelectOption = SearchSelectOption> extends SearchSelectBaseProps<T> {
@@ -52,9 +55,22 @@ interface SearchSelectAsyncProps<T extends SearchSelectOption = SearchSelectOpti
 	isLoading?: boolean;
 	isError?: boolean;
 	errorMessage?: string;
+	/** Shown under the options when a later page failed, so the rows already loaded stay visible. */
+	loadMoreErrorMessage?: string;
+	/** Retries the failed request from the error row. */
+	onRetry?: () => void;
 }
 
 type SearchSelectProps<T extends SearchSelectOption = SearchSelectOption> = SearchSelectSyncProps<T> | SearchSelectAsyncProps<T>;
+
+function RetryButton({ onRetry }: { onRetry: () => void }) {
+	const { t } = useTranslation("common");
+	return (
+		<button type="button" className="text-foreground ml-2 underline underline-offset-2" onClick={onRetry} data-testid="search-select-retry">
+			{t("loadError.retry")}
+		</button>
+	);
+}
 
 function DefaultEntryView({ option }: { option: SearchSelectOption }) {
 	return (
@@ -74,14 +90,15 @@ function filterByText(_value: string, search: string, keywords?: string[]) {
 }
 
 function SearchSelect<T extends SearchSelectOption = SearchSelectOption>(props: SearchSelectProps<T>) {
+	const { t } = useTranslation("common");
 	const {
 		options,
 		onValueSelect,
 		label,
 		entryView,
 		footer,
-		searchPlaceholder = "Search...",
-		emptyMessage = "No results found.",
+		searchPlaceholder = t("combobox.search"),
+		emptyMessage = t("combobox.noResults"),
 		disabled = false,
 		open: controlledOpen,
 		onOpenChange,
@@ -99,7 +116,9 @@ function SearchSelect<T extends SearchSelectOption = SearchSelectOption>(props: 
 	const isSearching = isAsync ? (props.isSearching ?? false) : false;
 	const isLoading = isAsync ? (props.isLoading ?? false) : false;
 	const isError = isAsync ? (props.isError ?? false) : false;
-	const errorMessage = isAsync ? (props.errorMessage ?? "Failed to load.") : "";
+	const errorMessage = isAsync ? (props.errorMessage ?? t("searchSelect.failedToLoad")) : "";
+	const loadMoreErrorMessage = isAsync ? props.loadMoreErrorMessage : undefined;
+	const onRetry = isAsync ? props.onRetry : undefined;
 
 	const [internalOpen, setInternalOpen] = React.useState(false);
 	const [search, setSearch] = React.useState("");
@@ -217,7 +236,10 @@ function SearchSelect<T extends SearchSelectOption = SearchSelectOption>(props: 
 								))}
 							</div>
 						) : isError ? (
-							<div className="text-destructive py-6 text-center text-sm">{errorMessage}</div>
+							<div className="text-destructive py-6 text-center text-sm">
+								{errorMessage}
+								{onRetry && <RetryButton onRetry={onRetry} />}
+							</div>
 						) : (
 							<>
 								<CommandPrimitive.Empty className="text-muted-foreground py-6 text-center text-sm">{emptyMessage}</CommandPrimitive.Empty>
@@ -237,6 +259,12 @@ function SearchSelect<T extends SearchSelectOption = SearchSelectOption>(props: 
 								{isLoadingMore && (
 									<div className="flex justify-center py-2">
 										<Loader2 className="size-4 animate-spin opacity-50" />
+									</div>
+								)}
+								{!isLoadingMore && loadMoreErrorMessage && (
+									<div className="text-destructive py-2 text-center text-sm" data-testid="search-select-load-more-error">
+										{loadMoreErrorMessage}
+										{onRetry && <RetryButton onRetry={onRetry} />}
 									</div>
 								)}
 							</>
