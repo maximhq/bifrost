@@ -26,7 +26,7 @@ A change that reaches both a provider's conversion and MCP behaviour needs both 
 Every MCP change sits on some of these axes. Section 3 says which ones a kind of change must cover; cover every value the change can reach, not only the one named in the issue.
 
 - **Connection type:** `http`, `sse`, `stdio` (a STDIO client spawns `{{chaos_bin}}`, which bridges to the fleet), `openapi`; the in-process clients only through the Bifrost MCP and Warp.
-- **Upstream auth type:** `none`, `headers`, `oauth`, `per_user_oauth`, `per_user_headers`, `token_exchange`. Helpers: `mockAuth`, `asServer`, `createOAuth`, `consentAs`, `followCallback`, `completeOAuth`, `puConfig`, `puConnect`, `flowStart`, `puFinish`.
+- **Upstream auth type:** `none`, `headers`, `oauth`, `per_user_oauth`, `per_user_headers`, `token_exchange`, `client_credentials`, `aws_sigv4`. Helpers: `mockAuth`, `asServer`, `createOAuth`, `consentAs`, `followCallback`, `completeOAuth`, `puConfig`, `puConnect`, `flowStart`, `puFinish`.
 - **Inbound auth mode on `/mcp`:** `headers`, `both`, `oauth` (`mcp_server_auth_mode`; `withMode`, `MODE_NAMES`, `modePrefix`), with `enforce_auth_on_inference` on and off (`setEnforce`).
 - **Caller credential:** none, a virtual key (`x-bf-vk`; `vkCreate`, `vkExec`), a token from Bifrost's OAuth server, a temp token (`TT`); a key with and without MCP grants; two credentials at once.
 - **Surface:** `/mcp` (`initialize`, `tools/list`, `tools/call`, prompts, resources, notifications), `/mcp/<slug>`, `/v1/mcp/tool/execute`, `/v1/chat/completions` and `/v1/responses` with MCP tools (manual and auto-execute, streaming and not), code mode, the Bifrost MCP on `/v1/mcp`.
