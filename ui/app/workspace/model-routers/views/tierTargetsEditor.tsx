@@ -9,10 +9,10 @@ import {
 	ModelRouterEmptyTarget,
 	ModelRouterTarget,
 	TIER_PHRASE_LIST_DEFINITIONS,
-} from "@/lib/types/complexityRouter";
+} from "@/lib/types/modelRouters";
 import { DBKey } from "@/lib/types/governance";
-import { DEFAULT_ROUTING_FALLBACK, RoutingFallbackFormData } from "@/lib/types/routingRules";
-import { denormalizeFallback, normalizeFallback } from "@/lib/utils/routingRules";
+import { DEFAULT_ROUTING_FALLBACK, RoutingFallbackFormData } from "@/lib/types/routing";
+import { denormalizeFallback, normalizeFallback } from "@/lib/utils/routing";
 import type { TFunction } from "i18next";
 import { Plus } from "lucide-react";
 import { useMemo } from "react";

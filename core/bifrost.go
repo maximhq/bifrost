@@ -6287,7 +6287,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 
 // continueOnServedRoute sends a later turn of an MCP agent loop to the provider/model that
 // served the loop's first turn. Routing already ran for this request on turn 1, so the
-// PreRequestHooks (routing rules, load balancing, catalog resolution) and session routing are
+// PreRequestHooks (model routers, load balancing, catalog resolution) and session routing are
 // not run again and no fallback chain is tried: re-running them would route the rewritten
 // model a second time, and a primary that turn 1 fell back from would be retried, failing or
 // answering from a different model mid-conversation. Key pins committed on turn 1 are still on
@@ -8129,10 +8129,10 @@ func executeRequestWithRetries[T any](
 
 // clearAnthropicPassthroughForNonNativeProvider disables Anthropic raw-body passthrough when a
 // request from the Anthropic-format integration resolves to a provider/model pair that doesn't
-// speak the Anthropic Messages API natively (e.g. Bedrock, or a routing rule that retargets a
+// speak the Anthropic Messages API natively (e.g. Bedrock, or a model router that retargets a
 // Claude Code request to an OpenAI-family model on Bedrock Mantle), forcing that provider to
 // convert the request itself. Gated on the final resolved provider and model so it fires
-// regardless of how either was picked (prefix, catalog, key alias, governance, routing rule)
+// regardless of how either was picked (prefix, catalog, key alias, governance, model router)
 // and re-runs per attempt for fallbacks. No-op for Anthropic and for non-Anthropic integrations.
 //
 // Vertex, Azure and Bedrock Mantle are multi-family: they serve Anthropic Messages for Claude and
@@ -8288,9 +8288,9 @@ func restoreGenAIPassthrough(ctx *schemas.BifrostContext) {
 // schema. The raw body would forward output_config.format verbatim and the provider answers 400
 // "output_config.format: Extra inputs are not permitted"; typed conversion instead rewrites the
 // schema into the synthetic bf_so_* tool these providers do accept. Gated on the final resolved
-// provider so it fires however that was picked (prefix, key alias, governance, routing rule) and
+// provider so it fires however that was picked (prefix, key alias, governance, model router) and
 // re-runs per attempt for fallbacks — the ingress guard in the Anthropic integration only sees a
-// provider the caller spelled out in the model string, so an alias or routing rule hides it.
+// provider the caller spelled out in the model string, so an alias or model router hides it.
 func clearAnthropicPassthroughForUnsupportedStructuredOutput(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, req *schemas.BifrostRequest) {
 	if integrationType, _ := ctx.Value(schemas.BifrostContextKeyIntegrationType).(string); integrationType != "anthropic" {
 		return
@@ -10402,12 +10402,12 @@ func (p *PluginPipeline) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sc
 	}
 	ctx.UnblockRestrictedWrites()
 
-	// Commit the routing-rule key pin. A matched routing rule writes the pinned key ID to the
+	// Commit the routing key pin. A model router target that names a key writes the pinned key ID to the
 	// non-reserved BifrostContextKeyRoutingPinnedAPIKeyID during the blocked phase above — a
 	// direct write to the reserved BifrostContextKeyAPIKeyID would have been silently dropped.
 	// Core is the sole writer of the reserved key, so normalize the routing pin into it here,
 	// after unblocking, so key selection reads a single canonical pin. A non-empty routing pin
-	// overrides a caller-supplied pin: the routing rule is authoritative server-side policy and
+	// overrides a caller-supplied pin: the router is authoritative server-side policy and
 	// has typically already rewritten provider/model for this request.
 	if pin, ok := ctx.Value(schemas.BifrostContextKeyRoutingPinnedAPIKeyID).(string); ok {
 		if pin = strings.TrimSpace(pin); pin != "" {

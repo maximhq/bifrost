@@ -9,7 +9,9 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -315,18 +317,109 @@ func TestHeartbeatDoesNotWipePeerClaimsOnAReadFailure(t *testing.T) {
 	assert.Contains(t, claims, complexityGenerationClaimKey("node-peer", "ns-peer"), "a failed read must not overwrite peers out of the row")
 }
 
-// TestDeleteComplexityGenerationWithoutAClassifierReports keeps the API from
-// answering "deleted" when there was nothing to delete with. Reporting success
-// would tell an operator a generation was reclaimed that still exists.
-func TestDeleteComplexityGenerationWithoutAClassifierReports(t *testing.T) {
+// TestComplexityGenerationsWithoutAStoreOrRouters pins what a plugin with no
+// configured vector store and no model routers answers: it lists no
+// generations, deleting a generation finds nothing to remove and succeeds, so
+// a retry converges, and a namespace outside the generations' naming scheme is
+// refused.
+func TestComplexityGenerationsWithoutAStoreOrRouters(t *testing.T) {
+	ctx := context.Background()
 	plugin := &RoutingPlugin{}
-	err := plugin.DeleteComplexityGeneration(context.Background(), "BifrostComplexityRouter_abc")
-	require.ErrorIs(t, err, complexity.ErrClassifierUnavailable)
 
-	// Listing has an honest empty answer, so it stays non-fatal.
-	generations, err := plugin.ListComplexityGenerations(context.Background())
+	generations, err := plugin.ListComplexityGenerations(ctx)
 	require.NoError(t, err)
 	assert.Empty(t, generations)
+
+	require.NoError(t, plugin.DeleteComplexityGeneration(ctx, complexity.SemanticVectorStoreNamespace+"_abc"))
+	for _, namespace := range []string{"BifrostSemanticCache", "", complexity.SemanticVectorStoreNamespace} {
+		require.ErrorIs(t, plugin.DeleteComplexityGeneration(ctx, namespace), complexity.ErrNotAGeneration, "namespace %q", namespace)
+	}
+}
+
+// storeOnlyGenerationPlugin serves one semantic model router, "support", on
+// an embedded vector store, beside a configured vector store holding a
+// generation no router serves or holds. It returns the plugin, the configured
+// store, that generation's namespace and the one the router serves.
+func storeOnlyGenerationPlugin(t *testing.T) (*RoutingPlugin, vectorstore.VectorStore, string, string) {
+	t.Helper()
+	p, _ := sharedClassifierTestPlugin(t)
+	store := newChromemTestStore(t)
+	p.SetComplexityVectorStore(store)
+	config := semanticRouterConfig("a casual greeting")
+	config.Semantic.VectorStore = configstore.ComplexitySemanticVectorStoreEmbedded
+	serving := serveReadyRouter(t, p, "support", config).semantic.Status().Namespace
+	require.NotEmpty(t, serving)
+	retired := complexity.SemanticVectorStoreNamespace + "_retired"
+	require.NoError(t, store.CreateNamespace(context.Background(), retired, 3, nil))
+	return p, store, retired, serving
+}
+
+// generationsByNamespace lists the plugin's generations, each with whether a
+// router serves it.
+func generationsByNamespace(t *testing.T, p *RoutingPlugin) map[string]bool {
+	t.Helper()
+	generations, err := p.ListComplexityGenerations(context.Background())
+	require.NoError(t, err)
+	active := make(map[string]bool, len(generations))
+	for _, generation := range generations {
+		active[generation.Namespace] = generation.Active
+	}
+	return active
+}
+
+// storeGenerations lists the generation namespaces store holds.
+func storeGenerations(t *testing.T, store vectorstore.VectorStore) []string {
+	t.Helper()
+	names, err := store.ListNamespaces(context.Background(), complexity.SemanticVectorStoreNamespace+"_")
+	require.NoError(t, err)
+	return names
+}
+
+// TestComplexityGenerationOnlyTheConfiguredStoreHolds pins that a generation
+// in the configured vector store that no router's classifier holds is listed,
+// not flagged as served, beside the generation a router serves, and that
+// deleting it removes it from that store and leaves the router's generation
+// serving. A namespace outside the generations' naming scheme is refused and
+// left in the store, which other features share.
+func TestComplexityGenerationOnlyTheConfiguredStoreHolds(t *testing.T) {
+	ctx := context.Background()
+	p, store, retired, serving := storeOnlyGenerationPlugin(t)
+
+	listed := generationsByNamespace(t, p)
+	require.Contains(t, listed, retired, "a generation only the configured store holds is listed")
+	assert.False(t, listed[retired], "no router serves it")
+	require.Contains(t, listed, serving)
+	assert.True(t, listed[serving], "the router's generation is flagged as served")
+
+	require.NoError(t, p.DeleteComplexityGeneration(ctx, retired))
+	assert.NotContains(t, storeGenerations(t, store), retired)
+	listed = generationsByNamespace(t, p)
+	assert.NotContains(t, listed, retired)
+	assert.True(t, listed[serving], "the router's generation still serves")
+
+	const foreign = "BifrostSemanticCache"
+	require.NoError(t, store.CreateNamespace(ctx, foreign, 3, nil))
+	require.ErrorIs(t, p.DeleteComplexityGeneration(ctx, foreign), complexity.ErrNotAGeneration)
+	names, err := store.ListNamespaces(ctx, "")
+	require.NoError(t, err)
+	assert.Contains(t, names, foreign, "the namespace outside the naming scheme is untouched")
+}
+
+// TestSweepReclaimsAGenerationOnlyTheConfiguredStoreHolds pins that the sweep,
+// run over the plugin itself, reclaims a generation in the configured vector
+// store that no router's classifier holds, and spares the one a router serves.
+func TestSweepReclaimsAGenerationOnlyTheConfiguredStoreHolds(t *testing.T) {
+	ctx := context.Background()
+	p, store, retired, serving := storeOnlyGenerationPlugin(t)
+	registry := newTestRegistry(t, newStubDimensionConfigStore(), "node-a", p)
+
+	found := registry.heartbeatOnce(ctx)
+	registry.sweepOnce(ctx, found)
+	require.Contains(t, storeGenerations(t, store), retired, "the first pass only observes")
+
+	registry.sweepOnce(ctx, found)
+	assert.NotContains(t, storeGenerations(t, store), retired)
+	assert.True(t, generationsByNamespace(t, p)[serving], "the router's generation still serves")
 }
 
 // TestSweepSparesAGenerationClaimedBetweenPasses is the window this two-pass

@@ -52,7 +52,6 @@ var ignoreSchemaProps = map[string]string{
 	// these entries prevent the missing-in-go warning for them.
 	"/properties/governance/properties/virtual_keys/items/properties/provider_configs": "gorm fk slice; user-submittable",
 	"/properties/governance/properties/virtual_keys/items/properties/mcp_configs":      "gorm fk slice; user-submittable",
-	"/properties/governance/properties/routing_rules/items/properties/targets":         "gorm fk slice; user-submittable",
 	// MCP headers map<string, SecretVar> — documented escape hatch is envFrom:
 	// plus env.X references in values; no chart-native secretRef.
 	"/properties/mcp/properties/client_configs/items/properties/headers/additionalProperties": "documented envFrom pattern",
@@ -89,12 +88,8 @@ var ignoreSchemaProps = map[string]string{
 	"/properties/governance/properties/projects":      "enterprise-only; GovernanceConfigExtension.Projects in bifrost-enterprise/transports/bifrost-http/lib/config.go",
 	"/properties/alerting":                            "enterprise-only; enterpriseConfigScaffold.AlertingConfig in bifrost-enterprise/transports/bifrost-http/lib/config.go",
 	// OSS deprecated/compat spellings accepted by validators or custom UnmarshalJSON; no struct field survives.
-	"/properties/governance/properties/auth_config/properties/disable_auth_on_inference":                                   "deprecated & ignored; kept for backward-compatible validation (use client.enforce_auth_on_inference)",
-	"/properties/governance/properties/complexity_analyzer_config/properties/tier_boundaries/properties/complex_reasoning": "deprecated compat field; only on the unexported persisted row shape, ignored by the runtime",
-	"/properties/governance/properties/complexity_analyzer_config/properties/keywords/properties/code_keywords":            "deprecated four-list spelling; folded onto the canonical tiers by ComplexityEditableKeywordConfig.UnmarshalJSON",
-	"/properties/governance/properties/complexity_analyzer_config/properties/keywords/properties/reasoning_keywords":       "deprecated four-list spelling; folded onto the canonical tiers by ComplexityEditableKeywordConfig.UnmarshalJSON",
-	"/properties/governance/properties/complexity_analyzer_config/properties/keywords/properties/technical_keywords":       "deprecated four-list spelling; folded onto the canonical tiers by ComplexityEditableKeywordConfig.UnmarshalJSON",
-	"/properties/mcp/properties/client_configs/items/properties/allow_on_all_virtual_keys":                                 "deprecated alias of allow_by_default; read by MCPClientConfig.UnmarshalJSON, no dedicated struct field",
+	"/properties/governance/properties/auth_config/properties/disable_auth_on_inference":   "deprecated & ignored; kept for backward-compatible validation (use client.enforce_auth_on_inference)",
+	"/properties/mcp/properties/client_configs/items/properties/allow_on_all_virtual_keys": "deprecated alias of allow_by_default; read by MCPClientConfig.UnmarshalJSON, no dedicated struct field",
 	// Same class as the gorm fk entries above: schemasync's gorm filter hides the Go field.
 	"/properties/governance/properties/customers/items/properties/budgets": "gorm fk slice; user-submittable",
 	// Stale reverted feature kept deprecated in schema (virtual_keys items are additionalProperties:false,
@@ -140,10 +135,11 @@ var ignoreGoFields = map[string]string{
 	"/properties/governance/properties/providers/items|passthrough":           "gorm:\"-\" field never read from governance.providers; configured under providers.<name>.passthrough",
 	"/properties/governance/properties/providers/items|safeguards_classifier": "never read from governance.providers (the loader writes only budget_id and rate_limit_id); configured under providers.<name>.safeguards_classifier",
 
-	// Phrase suggestions are set per model router (model_routers[].suggestions);
-	// the global complexity analyzer config refuses them, so the schema leaves them out.
-	// Mirrors excludedGoFields in transports/bifrost-http/lib/config_test.go.
-	"/properties/governance/properties/complexity_analyzer_config|suggestions": "set per model router; refused on the global complexity analyzer config",
+	// Removed with routing rules and the global Complexity Router: config.json still parses them only
+	// so a file that declares them is refused at boot (refuseRemovedRoutingConfig), so the schema
+	// leaves them out. Mirrors excludedGoFields in transports/bifrost-http/lib/config_test.go.
+	"/properties/governance|routing_rules":              "removed; read from config.json only to refuse a file that declares it",
+	"/properties/governance|complexity_analyzer_config": "removed; read from config.json only to refuse a file that declares it",
 	// oauth_client_id / oauth_client_secret are response-only fields on MCPClientConfig:
 	// populated on GET from the oauth_configs table, never accepted as config.json input.
 	"/properties/mcp/properties/client_configs/items|oauth_client_id":     "response-only; populated on GET from oauth_configs, not user-configurable via config.json",
@@ -230,11 +226,7 @@ var ignoreGoFieldNames = map[string]string{
 // (e.g. schemas.ModelProvider) but whose schema node intentionally has no enum:
 // the field also accepts operator-defined custom provider names, which a closed
 // enum would reject.
-var ignoreEnumPaths = map[string]string{
-	"/properties/governance/properties/complexity_analyzer_config/properties/semantic/properties/provider": "accepts custom provider names; enum would reject them",
-	"/properties/governance/properties/complexity_analyzer_config/properties/llm/properties/provider":      "accepts custom provider names; enum would reject them",
-	"/properties/governance/properties/complexity_analyzer_config/properties/decision/properties/provider": "accepts custom provider names (Laya, Nimble, Clef); enum would reject them",
-}
+var ignoreEnumPaths = map[string]string{}
 
 // narrowedEnumPaths are schema paths whose enum intentionally omits some of the Go
 // type's consts, because the Go type is shared with a feature that accepts more values

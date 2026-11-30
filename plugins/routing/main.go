@@ -7,9 +7,9 @@
 // virtual key's provider allowlist get published and its providers load balanced. Requests
 // with no router enabled pay a single counter read before that materialization.
 //
-// Routing rules no longer run: the migration that made model routers of them left the rules
-// stored, and the rule store and engine here only serve the management API until they are
-// removed.
+// Routing rules stored by earlier versions are converted into model routers by the config store
+// migration routing_rules_to_model_routers when the gateway starts; nothing in this plugin reads
+// them.
 package routing
 
 import (
@@ -47,13 +47,10 @@ type Governance interface {
 	LoadBalanceProvider(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error
 }
 
-const noSemanticClassifierLog = "Complexity analysis skipped: no embedding model is configured for the complexity router; continuing with existing routing path"
+const noSemanticClassifierLog = "Complexity analysis skipped: no embedding model is configured for the model router; continuing with existing routing path"
 
 // Config is the configuration for the routing plugin
 type Config struct {
-	// ComplexityAnalyzerConfig overrides the analyzer defaults. When nil, the persisted
-	// config is used, falling back to the built-in defaults.
-	ComplexityAnalyzerConfig *complexity.AnalyzerConfig `json:"complexity_analyzer_config,omitempty"`
 	// Sessions is the table complexity session tiers live in, beside core's session
 	// bindings: the host passes the same table it builds core's session affinity over.
 	// Keys are strings the plugin builds, values are strings, and an entry expires
@@ -66,15 +63,7 @@ type Config struct {
 
 // RoutingPlugin walks the model routers for every request.
 type RoutingPlugin struct {
-	rules              *rules.Store
-	ownsRules          bool // Init built the rule store, so Cleanup closes it
-	engine             *rules.Engine
-	complexityAnalyzer atomic.Pointer[complexity.ComplexityAnalyzer]
-	complexityConfig   atomic.Pointer[complexity.AnalyzerConfig]
-	semanticClassifier *complexity.SemanticClassifier
-	llmClassifier      *complexity.LLMClassifier
-	sessions           *livestore.Table[string, string] // session tiers and continuation tiers
-	sessionEnabled     atomic.Bool
+	sessions *livestore.Table[string, string] // session tiers and continuation tiers
 	// capture samples classified requests' vectors for phrase suggestions;
 	// see complexitycapture.go.
 	capture *complexityCapture
@@ -133,14 +122,12 @@ type RoutingPlugin struct {
 
 // Init initializes and returns a routing plugin instance.
 //
-// The rule store serves the routing rules live holds and is closed with the plugin.
-//
 // Parameters:
 //   - ctx: base context, used for the plugin's background work.
 //   - config: plugin flags; may be nil, in which case defaults apply.
-//   - logger: logger used by the engine and the rule store.
+//   - logger: logger used by the plugin.
 //   - configStore: configuration store model routers are read from; may be nil.
-//   - live: the live store holding the routing rules and the plugin's runtime state; must not be nil.
+//   - live: the live store holding the model routers and the plugin's runtime state; must not be nil.
 //   - governancePlugin: virtual key state and provider materialization; must not be nil.
 func Init(
 	ctx context.Context,
@@ -150,55 +137,21 @@ func Init(
 	live *livestore.Store,
 	governancePlugin Governance,
 ) (*RoutingPlugin, error) {
-	ruleStore, err := rules.NewStore(live, logger)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize routing rule store: %w", err)
-	}
-	plugin, err := InitFromStore(ctx, config, logger, configStore, ruleStore, governancePlugin)
-	if err != nil {
-		ruleStore.Close()
-		return nil, err
-	}
-	plugin.ownsRules = true
-	return plugin, nil
-}
-
-// InitFromStore initializes and returns a routing plugin instance over a rule store the caller
-// built and keeps: the plugin does not close it. Parameters are the same as Init, with the rule
-// store, which must not be nil, in place of the live store; the plugin keeps its runtime state in
-// the rule store's live store.
-func InitFromStore(
-	ctx context.Context,
-	config *Config,
-	logger schemas.Logger,
-	configStore configstore.ConfigStore,
-	ruleStore *rules.Store,
-	governancePlugin Governance,
-) (*RoutingPlugin, error) {
 	if logger == nil {
 		return nil, fmt.Errorf("logger cannot be nil")
 	}
-	if ruleStore == nil {
-		return nil, fmt.Errorf("rule store cannot be nil")
+	if live == nil {
+		return nil, fmt.Errorf("live store cannot be nil")
 	}
-
-	live := ruleStore.LiveStore()
-
-	engine, err := rules.NewEngine(ruleStore, governancePlugin, logger)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize routing engine: %w", err)
+	if governancePlugin == nil {
+		return nil, fmt.Errorf("governance store cannot be nil")
 	}
-
 	plugin := &RoutingPlugin{
-		rules:              ruleStore,
-		engine:             engine,
-		governance:         governancePlugin,
-		configStore:        configStore,
-		logger:             logger,
-		semanticClassifier: complexity.NewSemanticClassifier(ctx, logger),
-		llmClassifier:      complexity.NewLLMClassifier(logger),
-		runtimeCtx:         ctx,
-		live:               live,
+		governance:  governancePlugin,
+		configStore: configStore,
+		logger:      logger,
+		runtimeCtx:  ctx,
+		live:        live,
 	}
 	if config != nil {
 		plugin.sessions = config.Sessions
@@ -210,7 +163,6 @@ func InitFromStore(
 		// skip the work is written last. Absent a warm table this stays nil and
 		// each process warms independently, exactly as before.
 		if coordinator := newComplexityWarmCoordinator(config.Warm, newRoutingNodeID()); coordinator != nil {
-			plugin.semanticClassifier.SetWarmCoordinator(coordinator)
 			plugin.warmCoordinator = coordinator
 		}
 	}
@@ -221,11 +173,9 @@ func InitFromStore(
 	// to ask.
 	dimensions, err := newPersistentEmbeddingDimensionStore(ctx, configStore, live, logger)
 	if err != nil {
-		_ = plugin.semanticClassifier.Close()
 		return nil, fmt.Errorf("failed to initialize embedding width memory: %w", err)
 	}
 	if dimensions != nil {
-		plugin.semanticClassifier.SetEmbeddingDimensionStore(dimensions)
 		plugin.dimensionStore = dimensions
 		plugin.widths = dimensions
 	}
@@ -236,11 +186,10 @@ func InitFromStore(
 	if registry := newComplexityGenerationRegistry(configStore, logger, newRoutingNodeID(), plugin); registry != nil {
 		registryCtx, cancel := context.WithCancel(ctx)
 		plugin.generationsCancel = cancel
+		// Each router's classifier announces the namespace it is building through
+		// this (newModelRouterRuntime), so a peer's sweep can see a generation
+		// under construction rather than only one already in service.
 		plugin.generations = registry
-		// The classifier announces the namespace it is building through this,
-		// so a peer's sweep can see a generation under construction rather than
-		// only one already in service.
-		plugin.semanticClassifier.SetGenerationClaimer(registry)
 		plugin.generationsWg.Add(1)
 		go func() {
 			defer plugin.generationsWg.Done()
@@ -256,16 +205,8 @@ func InitFromStore(
 		return nil, fmt.Errorf("failed to start complexity suggestions: %w", err)
 	}
 
-	var analyzerOverride *complexity.AnalyzerConfig
-	if config != nil {
-		analyzerOverride = config.ComplexityAnalyzerConfig
-	}
-	if err := plugin.storeComplexityAnalyzerConfig(resolveAnalyzerConfigFromStoreOrArg(ctx, logger, configStore, analyzerOverride)); err != nil {
-		_ = plugin.Cleanup()
-		return nil, err
-	}
-	plugin.routerRecords = ruleStore.LiveStore().Collections.ModelRouters
-	routerMatcher, err := rules.NewModelRouterMatcher(ruleStore.LiveStore())
+	plugin.routerRecords = live.Collections.ModelRouters
+	routerMatcher, err := rules.NewModelRouterMatcher(live)
 	if err != nil {
 		_ = plugin.Cleanup()
 		return nil, fmt.Errorf("failed to initialize model router matching: %w", err)
@@ -280,73 +221,25 @@ func (p *RoutingPlugin) GetName() string {
 	return PluginName
 }
 
-// ReloadComplexityAnalyzerConfig swaps the analyzer used by complexity_tier routing.
-func (p *RoutingPlugin) ReloadComplexityAnalyzerConfig(config *complexity.AnalyzerConfig) error {
-	return p.storeComplexityAnalyzerConfig(config)
-}
-
-// storeComplexityAnalyzerConfig validates and installs the runtime classifier configuration:
-// the Complexity Router page's config, which routing rules read complexity_tier from.
-// Model routers are configured apart from it; see ReloadModelRouter.
-//
-// The config makes no phrase suggestions: those are a model router's. A
-// suggestions block stored before they moved to routers is dropped here, so
-// an incomplete one cannot fail validation and send the config to defaults.
-func (p *RoutingPlugin) storeComplexityAnalyzerConfig(config *complexity.AnalyzerConfig) error {
-	if config != nil && config.Suggestions != nil {
-		withoutSuggestions := *config
-		withoutSuggestions.Suggestions = nil
-		config = &withoutSuggestions
-	}
-	resolved, err := p.resolveRouterConfig(config)
-	if err != nil {
-		return err
-	}
-	p.complexityAnalyzer.Store(complexity.NewComplexityAnalyzerWithConfig(resolved))
-	applyRouterConfig(p.complexityRuntime(), resolved)
-	return nil
-}
-
-// ComplexityLLMStatus returns the current llm classifier readiness.
-func (p *RoutingPlugin) ComplexityLLMStatus() complexity.LLMStatusInfo {
-	if p.llmClassifier == nil {
-		return complexity.LLMStatusInfo{State: complexity.LLMStatusDisabled}
-	}
-	return p.llmClassifier.Status()
-}
-
 // RearmComplexitySemanticClassifier restarts semantic warmup after the given
 // provider's own configuration changed (key re-enabled, model list widened).
 // The classifier decides whether the change is worth acting on.
 func (p *RoutingPlugin) RearmComplexitySemanticClassifier(provider schemas.ModelProvider) {
-	if p.semanticClassifier != nil {
-		p.semanticClassifier.RearmForProvider(provider)
-	}
 	p.forEachRouterClassifiers(func(rt *modelRouterRuntime) { rt.semantic.RearmForProvider(provider) })
 }
 
-// ValidateComplexityAnalyzerConfig runs the semantic classifier's own
-// validation before a handler persists a complexity configuration.
-//
-// Semantic configuration also requires the runtime classifier and embedding
-// executor that will apply it. Keyword-only configuration remains valid without
-// either dependency.
+// ValidateComplexityAnalyzerConfig validates a router's classifier settings before a handler
+// persists them, and checks that the runtime dependencies they need are wired: the embedding
+// executor for semantic classification, the decision and chat executors for the decision and llm
+// classifiers, and the session store for session routing. Keyword-only settings need none of them.
 func (p *RoutingPlugin) ValidateComplexityAnalyzerConfig(config *complexity.AnalyzerConfig) error {
 	resolved, err := complexity.ValidateAndNormalize(config)
 	if err != nil {
 		return err
 	}
 	usesSemantic := resolved.Classifier == complexity.ClassifierSemantic
-	if usesSemantic && resolved.Semantic != nil && p.semanticClassifier == nil {
-		return fmt.Errorf("semantic complexity classifier is unavailable")
-	}
 	if usesSemantic && resolved.Semantic != nil && p.embeddingExecutor() == nil {
 		return fmt.Errorf("semantic complexity embedding executor is unavailable")
-	}
-	if usesSemantic && p.semanticClassifier != nil {
-		if err := p.semanticClassifier.ValidateConfig(resolved); err != nil {
-			return err
-		}
 	}
 	usesDecision := resolved.Classifier == complexity.ClassifierDecision || (resolved.Semantic != nil && resolved.Semantic.Fallback == configstore.ComplexitySemanticFallbackDecision)
 	if usesDecision && p.decisionExecutor() == nil {
@@ -361,45 +254,22 @@ func (p *RoutingPlugin) ValidateComplexityAnalyzerConfig(config *complexity.Anal
 	return nil
 }
 
-// ComplexitySemanticStatus returns the current semantic classifier readiness.
-func (p *RoutingPlugin) ComplexitySemanticStatus() complexity.SemanticStatusInfo {
-	if p.semanticClassifier == nil {
-		return complexity.SemanticStatusInfo{State: complexity.SemanticStatusDisabled}
-	}
-	return p.semanticClassifier.Status()
-}
-
-// RetryComplexitySemanticWarmup restarts the saved semantic classifier after
-// a failed warmup and reports whether a retry was actually started.
-func (p *RoutingPlugin) RetryComplexitySemanticWarmup() (complexity.SemanticStatusInfo, bool) {
-	if p.semanticClassifier == nil {
-		return complexity.SemanticStatusInfo{State: complexity.SemanticStatusDisabled}, false
-	}
-	return p.semanticClassifier.RetryWarmup()
-}
-
-// ListComplexityGenerations reports the exemplar generations held in the
-// vector stores of every model router, flagging each one some router serves.
-// Routers with identical settings share a generation, so a namespace is
-// listed once and is active if any router serves it.
+// ListComplexityGenerations reports the exemplar generations in the configured vector store and
+// in every model router's own store, flagging each one some router serves. Routers with identical
+// settings share a generation, so a namespace is listed once and is active if any router serves it.
+// The configured store is listed itself, not only through the routers that use it: it keeps
+// generations no router serves any more, which the sweep must still see to reclaim them.
 func (p *RoutingPlugin) ListComplexityGenerations(ctx context.Context) ([]complexity.GenerationInfo, error) {
-	if p.semanticClassifier == nil {
-		return []complexity.GenerationInfo{}, nil
-	}
-	generations, err := p.semanticClassifier.ListGenerations(ctx)
+	generations, err := complexity.ListStoreGenerations(ctx, p.configuredComplexityStore())
 	if err != nil {
 		return nil, err
-	}
-	if len(p.modelRouters()) == 0 {
-		return generations, nil
 	}
 	index := make(map[string]int, len(generations))
 	for i, generation := range generations {
 		index[generation.Namespace] = i
 	}
 	for _, rt := range p.allClassifiers() {
-		// The Complexity Router page's are listed above.
-		if rt.shared || rt.semantic == nil {
+		if rt.semantic == nil {
 			continue
 		}
 		listed, err := rt.semantic.ListGenerations(ctx)
@@ -418,14 +288,17 @@ func (p *RoutingPlugin) ListComplexityGenerations(ctx context.Context) ([]comple
 	return generations, nil
 }
 
+// configuredComplexityStore is the vector store wired by SetComplexityVectorStore, or nil.
+func (p *RoutingPlugin) configuredComplexityStore() vectorstore.VectorStore {
+	if ptr := p.complexityVectorStore.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
+}
+
 // DeleteComplexityGeneration removes one retired exemplar generation.
 func (p *RoutingPlugin) DeleteComplexityGeneration(ctx context.Context, namespace string) error {
-	if p.semanticClassifier == nil {
-		// Reporting success here would tell an operator a generation was removed
-		// when nothing was even asked to remove it.
-		return complexity.ErrClassifierUnavailable
-	}
-	// The classifier can only see its own state, so on its own it would happily
+	// A classifier can only see its own state, so on its own it would happily
 	// delete a generation another node is serving. The registry knows what every
 	// node has claimed, and is asked the same question the sweep asks before it
 	// reclaims anything.
@@ -451,17 +324,11 @@ func (p *RoutingPlugin) DeleteComplexityGeneration(ctx context.Context, namespac
 // would fail. The classifier's own guards — the serving generation, in-flight
 // requests, a warm in progress — still apply.
 //
-// With several model routers, a generation one router serves is refused even
-// when the router asked holds it retired, and each router whose store holds it
-// deletes it: a shared vector store holds every router's, an embedded one only
-// its own router's.
+// A generation one router serves is refused even when the router asked holds
+// it retired, and each router whose store holds it deletes it: a shared vector
+// store holds every router's, an embedded one only its own router's. One no
+// router's classifier holds is deleted from the configured store directly.
 func (p *RoutingPlugin) deleteComplexityGenerationUnchecked(ctx context.Context, namespace string) error {
-	if p.semanticClassifier == nil {
-		return complexity.ErrClassifierUnavailable
-	}
-	if len(p.modelRouters()) == 0 {
-		return p.semanticClassifier.DeleteGeneration(ctx, namespace)
-	}
 	var holders []*complexity.SemanticClassifier
 	for _, rt := range p.allClassifiers() {
 		if rt.semantic == nil {
@@ -482,7 +349,7 @@ func (p *RoutingPlugin) deleteComplexityGenerationUnchecked(ctx context.Context,
 		}
 	}
 	if len(holders) == 0 {
-		return p.semanticClassifier.DeleteGeneration(ctx, namespace)
+		return complexity.DeleteStoreGeneration(ctx, p.configuredComplexityStore(), namespace)
 	}
 	for _, holder := range holders {
 		if err := holder.DeleteGeneration(ctx, namespace); err != nil {
@@ -655,14 +522,6 @@ func (p *RoutingPlugin) Cleanup() error {
 		p.closeComplexityCapture()
 		p.closeModelRouters()
 		p.routerMatcher.Close()
-		if p.ownsRules {
-			p.rules.Close()
-		}
-		if p.semanticClassifier != nil {
-			if err := p.semanticClassifier.Close(); err != nil {
-				p.logger.Warn("[Routing] failed to close semantic classifier: %v", err)
-			}
-		}
 		p.widths.close()
 		p.logger.Debug("[Routing] plugin cleaned up")
 	})

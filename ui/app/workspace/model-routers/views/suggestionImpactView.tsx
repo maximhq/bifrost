@@ -4,7 +4,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { getLocale } from "@/lib/i18n";
 import { getErrorMessage } from "@/lib/store";
 import { useGetComplexitySuggestionImpactMutation } from "@/lib/store/apis/governanceApi";
-import { UNMATCHED_TIER } from "@/lib/types/complexityRouter";
+import { UNMATCHED_TIER } from "@/lib/types/modelRouters";
 import { cn } from "@/lib/utils";
 import { ArrowLeft, ChevronDown, LoaderCircle } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";

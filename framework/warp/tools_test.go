@@ -2555,9 +2555,9 @@ func TestWarpGuidesFromAnErrorRankingToItsRows(t *testing.T) {
 }
 
 // Anything the Logs page can filter on, Warp has to be able to ask about.
-// Routing rules, provider keys, aliases, routing engines, complexity tiers, tool
+// Model routers, provider keys, aliases, routing engines, complexity tiers, tool
 // calls and metadata were all filters there and arguments nowhere here, so "how
-// much went through the premium rule" had no query behind it. Every field of
+// much went through the premium router" had no query behind it. Every field of
 // SearchFilters is checked against the schema the model is shown, so a filter
 // added to the store and the page fails here until the tools take it too.
 func TestWarpToolsAcceptEveryLogsFilter(t *testing.T) {
@@ -2659,8 +2659,8 @@ func TestWarpRanksAndLinksRoutingDimensions(t *testing.T) {
 
 	content := systemInstructions(&schemas.WarpConfig{}, true)
 	require.Contains(t, content, "Per model router, provider key, alias, routing engine, complexity tier or tool call: query_usage_by")
-	// Without the management tools, how a rule is configured is out of reach.
-	require.Contains(t, content, "how a routing rule is configured")
+	// Without the management tools, how a router is configured is out of reach.
+	require.Contains(t, content, "how a model router is configured")
 	// With them, it is a management-tool question, not a traffic one.
 	withManagement := systemInstructionsFor(&schemas.WarpConfig{}, toolAvailability{semantic: true, management: true})
 	require.Contains(t, withManagement, "A question about how something is configured goes to the management tools")

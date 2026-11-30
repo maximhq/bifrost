@@ -26,7 +26,7 @@ import {
 	PhraseTierGrid,
 	SessionRoutingCard,
 } from "./sections";
-import { MAX_SEMANTIC_PHRASES } from "@/lib/types/complexityRouter";
+import { MAX_SEMANTIC_PHRASES } from "@/lib/types/modelRouters";
 import { cn } from "@/lib/utils";
 import { ChevronRight, ExternalLink, Info, LoaderCircle, RotateCcw, Settings2, TriangleAlert } from "lucide-react";
 import { useState } from "react";
@@ -161,7 +161,7 @@ function ClassifierSection({ config }: { config: RouterConfigForm }) {
 			</div>
 			<CollapsibleContent className="space-y-3 border-t p-4">
 				<p className="text-muted-foreground text-sm">{tcpx("classifierSwitchHelp")}</p>
-				<ClassifierChoice value={classifier} onChange={config.selectClassifier} includeLlm />
+				<ClassifierChoice value={classifier} onChange={config.selectClassifier} />
 			</CollapsibleContent>
 		</Collapsible>
 	);

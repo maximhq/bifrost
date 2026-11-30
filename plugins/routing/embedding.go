@@ -136,9 +136,6 @@ const warmupEmbeddingTimeout = 60 * time.Second
 // SetComplexityWarmupDependencies.
 func (p *RoutingPlugin) SetEmbeddingRequestExecutor(executor EmbeddingRequestExecutor) {
 	embed, embedBatch := p.storeEmbeddingExecutor(executor)
-	if p.semanticClassifier != nil {
-		p.semanticClassifier.SetEmbeddingFunctions(embed, embedBatch)
-	}
 	p.forEachRouterClassifiers(func(rt *modelRouterRuntime) { rt.semantic.SetEmbeddingFunctions(embed, embedBatch) })
 }
 
@@ -150,9 +147,6 @@ func (p *RoutingPlugin) SetEmbeddingRequestExecutor(executor EmbeddingRequestExe
 // SetComplexityWarmupDependencies.
 func (p *RoutingPlugin) SetComplexityVectorStore(store vectorstore.VectorStore) {
 	p.storeComplexityVectorStore(store)
-	if p.semanticClassifier != nil {
-		p.semanticClassifier.SetConfiguredStore(store)
-	}
 	p.forEachRouterClassifiers(func(rt *modelRouterRuntime) { rt.semantic.SetConfiguredStore(store) })
 }
 
@@ -169,9 +163,6 @@ func (p *RoutingPlugin) SetComplexityVectorStore(store vectorstore.VectorStore) 
 func (p *RoutingPlugin) SetComplexityWarmupDependencies(store vectorstore.VectorStore, executor EmbeddingRequestExecutor) {
 	p.storeComplexityVectorStore(store)
 	embed, embedBatch := p.storeEmbeddingExecutor(executor)
-	if p.semanticClassifier != nil {
-		p.semanticClassifier.SetWarmupDependencies(store, embed, embedBatch)
-	}
 	p.forEachRouterClassifiers(func(rt *modelRouterRuntime) { rt.semantic.SetWarmupDependencies(store, embed, embedBatch) })
 }
 

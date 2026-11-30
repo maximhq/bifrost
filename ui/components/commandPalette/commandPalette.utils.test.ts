@@ -28,7 +28,7 @@ const tree: NavItem[] = [
 	nav("Models", "/workspace/providers", {
 		subItems: [
 			nav("Model Providers", "/workspace/providers"),
-			nav("Routing Rules", "/workspace/routing-rules"),
+			nav("Model Routers", "/workspace/model-routers"),
 			nav("Model Settings", "/workspace/custom-pricing", { hasAccess: false }),
 		],
 	}),
@@ -52,7 +52,7 @@ describe("flattenNavItems", () => {
 		expect(commands.map((c) => [c.title, c.section ?? null])).toEqual([
 			["Home", null],
 			["Model Providers", "Models"],
-			["Routing Rules", "Models"],
+			["Model Routers", "Models"],
 			["Virtual Keys", "Governance"],
 			["Teams", "Governance"],
 			["Client Settings", "Settings"],
@@ -97,11 +97,11 @@ describe("searchCommands", () => {
 
 	it("matches initials and in-order letters", () => {
 		expect(titles("vk")[0]).toBe("Virtual Keys");
-		expect(titles("rtng")).toEqual(["Routing Rules"]);
+		expect(titles("rtrs")).toEqual(["Model Routers"]);
 	});
 
 	it("matches words split across breadcrumb and title", () => {
-		expect(titles("models routing")).toEqual(["Routing Rules"]);
+		expect(titles("models routers")).toEqual(["Model Routers"]);
 	});
 
 	it("is case and whitespace insensitive and returns nothing for no match", () => {

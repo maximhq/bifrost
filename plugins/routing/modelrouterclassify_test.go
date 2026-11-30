@@ -52,14 +52,19 @@ func classifyTestEmbeddings(_ *schemas.BifrostContext, req *schemas.BifrostEmbed
 // their own classifiers.
 const classifyTestRouterID = "general"
 
-// serveOwnClassifierAs serves the classifiers a test configured on the
-// plugin's own fields as the model router id, so the classify tests reuse the
-// decision and semantic test plugins instead of building a router each.
-func serveOwnClassifierAs(p *RoutingPlugin, id string) {
-	rt := p.complexityRuntime()
-	rt.id = id
+// serveTestRouter serves model router id in place of every router the plugin
+// serves, on classifiers built for it as every router's are, and returns its
+// runtime. The config is installed as given rather than resolved, so a test
+// can hand the classifiers settings with fields left unset. The classifiers
+// close when the test ends.
+func serveTestRouter(t testing.TB, p *RoutingPlugin, id string, config *complexity.AnalyzerConfig) *modelRouterRuntime {
+	t.Helper()
+	rt := p.newModelRouterRuntime(id)
+	t.Cleanup(func() { rt.close(p.logger, false) })
+	applyRouterConfig(rt, config)
 	routers := map[string]*modelRouterRuntime{id: rt}
 	p.routers.Store(&routers)
+	return rt
 }
 
 // semanticClassifyTestPlugin serves a ready semantic router whose
@@ -74,33 +79,19 @@ func semanticClassifyTestPlugin(t *testing.T) *RoutingPlugin {
 func semanticClassifyTestPluginWithFallback(t *testing.T, fallback string, decide DecisionRequestExecutor) *RoutingPlugin {
 	t.Helper()
 	logger := rules.NewMockLogger()
-	ruleStore, err := rules.NewTestRules(context.Background(), t.TempDir(), logger)
+	ruleStore, err := rules.NewTestStores(context.Background(), t.TempDir(), logger)
 	require.NoError(t, err)
 	t.Cleanup(ruleStore.Close)
-	p, err := InitFromStore(context.Background(), nil, logger, nil, ruleStore.Store, NewMockGovernance())
+	p, err := Init(context.Background(), nil, logger, nil, ruleStore.Live(), NewMockGovernance())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, p.Cleanup()) })
 	p.SetEmbeddingRequestExecutor(classifyTestEmbeddings)
 	if decide != nil {
 		p.SetDecisionRequestExecutor(decide)
 	}
-	require.NoError(t, p.ReloadComplexityAnalyzerConfig(&complexity.AnalyzerConfig{
-		Keywords: configstore.ComplexityEditableKeywordConfig{
-			SimpleKeywords:  []string{"a casual greeting"},
-			MediumKeywords:  []string{"an implementation detail question"},
-			ComplexKeywords: []string{"a deep architectural tradeoff analysis"},
-		},
-		Semantic: &configstore.ComplexitySemanticConfig{
-			Provider:       "openai",
-			EmbeddingModel: "test-embedding-model",
-			MinSimilarity:  0.9,
-			Fallback:       fallback,
-		},
-	}))
-	require.Eventually(t, func() bool {
-		return p.ComplexitySemanticStatus().State == complexity.SemanticStatusReady
-	}, 5*time.Second, 10*time.Millisecond, "semantic warmup should become ready")
-	serveOwnClassifierAs(p, classifyTestRouterID)
+	config := semanticRouterConfig("a casual greeting")
+	config.Semantic.Fallback = fallback
+	serveReadyRouter(t, p, classifyTestRouterID, config)
 	return p
 }
 
@@ -186,7 +177,7 @@ func TestClassifyWithModelRouterDecisionIsolatedFromLiveState(t *testing.T) {
 	count := 3
 	var mu sync.Mutex
 	var seen [][]complexity.ConversationMessage
-	p := decisionTestPlugin(&complexity.DecisionConfig{PreviousMessageCount: &count, Timeout: time.Second},
+	p, _ := decisionTestPlugin(t, &complexity.DecisionConfig{PreviousMessageCount: &count, Timeout: time.Second},
 		func(ctx *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 			requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
 			sessionID, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string)
@@ -199,7 +190,6 @@ func TestClassifyWithModelRouterDecisionIsolatedFromLiveState(t *testing.T) {
 			mu.Unlock()
 			return decisionChoiceResponse("COMPLEX"), nil
 		})
-	serveOwnClassifierAs(p, classifyTestRouterID)
 	parent := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
 	parent.SetValue(schemas.BifrostContextKeyRequestID, "live-request")
 	parent.SetValue(schemas.BifrostContextKeySessionID, "live-session")
@@ -225,11 +215,10 @@ func TestClassifyWithModelRouterDecisionIsolatedFromLiveState(t *testing.T) {
 // run at once and gets each answer back at its own index.
 func TestClassifyWithModelRouterKeepsInputOrder(t *testing.T) {
 	tiers := []string{complexity.TierSimple, complexity.TierMedium, complexity.TierComplex}
-	p := decisionTestPlugin(nil, func(_ *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	p, _ := decisionTestPlugin(t, nil, func(_ *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 		text := *req.Input.Messages[len(req.Input.Messages)-1].Content.Text
 		return decisionChoiceResponse(tiers[len(text)%3]), nil
 	})
-	serveOwnClassifierAs(p, classifyTestRouterID)
 	inputs := make([]ModelRouterClassifyInput, 3*modelRouterClassifyConcurrency)
 	for i := range inputs {
 		inputs[i] = ModelRouterClassifyInput{Text: strings.Repeat("x", i+1)}
@@ -246,11 +235,10 @@ func TestClassifyWithModelRouterKeepsInputOrder(t *testing.T) {
 // pages that are empty, too large, or hold an empty or oversized statement,
 // before any classifier is called.
 func TestClassifyWithModelRouterRejectsBadRequests(t *testing.T) {
-	p := decisionTestPlugin(nil, func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	p, _ := decisionTestPlugin(t, nil, func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 		t.Error("no classifier may run for a rejected request")
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "unexpected classify call"}}
 	})
-	serveOwnClassifierAs(p, classifyTestRouterID)
 	_, err := p.ClassifyWithModelRouter(t.Context(), "no-such-router", []ModelRouterClassifyInput{{Text: "hi"}})
 	require.ErrorIs(t, err, ErrUnknownComplexityRouter)
 

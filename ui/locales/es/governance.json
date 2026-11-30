@@ -558,8 +558,6 @@
 			"dashboard": "panel",
 			"custom pricing": "precios personalizados",
 			"configuration": "configuración",
-			"complexity router": "router de complejidad",
-			"routing rules": "reglas de enrutamiento",
 			"relays": "relés",
 			"Agent gateway configuration": "configuración del gateway de agentes",
 			"guardrail incidents": "incidentes de guardrails",

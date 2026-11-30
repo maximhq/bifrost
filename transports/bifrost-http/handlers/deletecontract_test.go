@@ -169,15 +169,10 @@ func (p deleteContractProviders) OnKeyDeleted(context.Context, schemas.ModelProv
 	return nil
 }
 
-// deleteContractRouting is the routing manager of the routing rule and model router delete routes.
+// deleteContractRouting is the routing manager of the model router delete route.
 type deleteContractRouting struct {
 	RoutingManager
 	e *deleteContractEnv
-}
-
-// RemoveRoutingRule drops the rule.
-func (r deleteContractRouting) RemoveRoutingRule(ctx context.Context, id string) error {
-	return r.e.refresh(ctx, removeRef(livestore.KindRoutingRule, id))
 }
 
 // RemoveModelRouter drops the router.
@@ -400,27 +395,6 @@ func deleteContractRoutes() []deleteContractRoute {
 			},
 			drop: func(t *testing.T, e *deleteContractEnv) {
 				require.NoError(t, e.store.DeletePricingOverride(context.Background(), "override-del"))
-			},
-		},
-		{
-			name: "routing rule", noun: "Routing rule deleted", event: "routing_rule.deleted",
-			seed: func(t *testing.T, ctx context.Context, store configstore.ConfigStore) {
-				require.NoError(t, store.CreateRoutingRule(ctx, &configstoreTables.TableRoutingRule{
-					ID: "rule-del", Name: "Deleted rule", Enabled: schemas.Ptr(true), CelExpression: "true", Scope: "global",
-					Targets: []configstoreTables.TableRoutingTarget{{Provider: schemas.Ptr("openai"), Weight: 1}},
-				}))
-			},
-			call: func(t *testing.T, e *deleteContractEnv, ctx *fasthttp.RequestCtx) {
-				ctx.SetUserValue("rule_id", "rule-del")
-				routing(e).deleteRoutingRule(ctx)
-			},
-			held: func(e *deleteContractEnv) bool { _, ok := e.live.Collections.RoutingRules.Get("rule-del"); return ok },
-			stored: func(t *testing.T, e *deleteContractEnv) bool {
-				_, err := e.store.GetRoutingRule(context.Background(), "rule-del")
-				return exists(err)
-			},
-			drop: func(t *testing.T, e *deleteContractEnv) {
-				require.NoError(t, e.store.DeleteRoutingRule(context.Background(), "rule-del"))
 			},
 		},
 		{

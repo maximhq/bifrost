@@ -220,7 +220,7 @@ func (h *WSRealtimeHandler) handleUpgrade(ctx *fasthttp.RequestCtx) {
 	routedProvider, routedModel, _ := preReq.GetRequestFields()
 	if routedProvider == "" {
 		// Mirror the empty-provider check in core handleRequest. No routing layer
-		// (governance routing rules / LB / modelcatalogresolver) could pick a provider
+		// (model routers / LB / modelcatalogresolver) could pick a provider
 		// for this model — caller's input is unresolvable.
 		upgrader := h.websocketUpgrader("")
 		upgradeErr := upgrader.Upgrade(ctx, func(conn *ws.Conn) {
@@ -505,7 +505,7 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 	defer cancel()
 
 	// Restore governance and routing values from the transport middleware context.
-	// These include routing rule ID/name, virtual key ID/name, routing engines,
+	// These include model router ID/name, virtual key ID/name, routing engines,
 	// routing engine logs, raw-storage header overrides, and other values set by
 	// HTTPTransportPreHook plugins (governance, prompts, etc.).
 	applyRealtimeMiddlewareValues(bifrostCtx, middlewareValues)
@@ -1543,7 +1543,7 @@ func newRealtimeWireBifrostError(status int, code, message string) *schemas.Bifr
 // applyRealtimeMiddlewareValues copies governance and routing values from the transport
 // middleware BifrostContext (populated by HTTPTransportPreHook plugins) to the long-lived
 // WebSocket session context. Without this, values set by the governance plugin during
-// the HTTP upgrade (routing rule ID/name, VK ID/name, routing engines, routing engine
+// the HTTP upgrade (model router ID/name, VK ID/name, routing engines, routing engine
 // logs, raw-storage overrides) would be lost because the WebSocket handler creates a
 // fresh BifrostContext that outlives the fasthttp request.
 //
@@ -1616,7 +1616,7 @@ var realtimeMiddlewareKeys = []any{
 // snapshotRealtimeMiddlewareValues reads governance/routing values from the fasthttp
 // context's UserValue store. TransportInterceptorMiddleware copies them there as
 // individual key-value pairs (not inside a BifrostContext). Routing engine logs
-// emitted by PreRequestHook (governance routing rules, LB, modelcatalogresolver)
+// emitted by PreRequestHook (model routers, LB, modelcatalogresolver)
 // are surfaced through the same mechanism — the hooks write them onto preReqCtx
 // and handleUpgrade mirrors that ctx's user values onto the fasthttp ctx before
 // this function is called.

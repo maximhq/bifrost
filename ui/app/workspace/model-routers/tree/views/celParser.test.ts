@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ModelRouter } from "@/lib/types/complexityRouter";
+import type { ModelRouter } from "@/lib/types/modelRouters";
 import { evalChainCondition, expandCEL, normalizeCond } from "./celParser";
 import { treeRoutes } from "./constants";
 
@@ -136,8 +136,7 @@ describe("celParser - Bug Fix Cases (Quoted Literals & Escape Handling)", () => 
 	});
 });
 describe("treeRoutes", () => {
-	// The routers a gateway holds after its routing rules moved over: a merged
-	// tier router whose targets carry their tier, and a chained conditional router.
+	// A tier router whose targets carry their tier, and a chained conditional router.
 	const routers = [
 		{
 			id: "tier-simple",

@@ -1,4 +1,4 @@
-import type { ModelRouter } from "@/lib/types/complexityRouter";
+import type { ModelRouter } from "@/lib/types/modelRouters";
 import { describe, expect, it } from "vitest";
 import {
 	type ConditionalRouterCondition,
@@ -15,7 +15,7 @@ import { withSavedRouting } from "./routerSheet.utils";
 
 const t = ((key: string) => key) as never;
 
-// A router made from the routing rule "EU to Azure": team scope, a header
+// A conditional router "EU to Azure": team scope, a header
 // condition, two weighted targets with a key pin and a first-token deadline,
 // and the rule's fallback chain on each target, as the upgrade writes it.
 const chain = ["anthropic/claude-sonnet", { provider: "openai", model: "gpt-4o-mini", key_id: "key-backup" }];

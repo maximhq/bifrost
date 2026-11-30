@@ -23,7 +23,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Field, QueryBuilder, RuleGroupType } from "react-querybuilder";
 import "react-querybuilder/dist/query-builder.css";
-import { normalizeRoutingRuleGroupQuery } from "@/lib/utils/routingRuleGroupQuery";
+import { normalizeRuleGroupQuery } from "@/lib/utils/ruleGroupQuery";
 import { ActionButton } from "./actionButton";
 import { CombinatorSelector } from "./combinatorSelector";
 import { FieldSelector } from "./fieldSelector";
@@ -114,7 +114,7 @@ export function CELRuleBuilder({
 }: CELRuleBuilderProps) {
 	const { t, i18n } = useTranslation("observability");
 	const { t: tc } = useTranslation("common");
-	const normalizedInitial = normalizeRoutingRuleGroupQuery(initialQuery ?? defaultQuery);
+	const normalizedInitial = normalizeRuleGroupQuery(initialQuery ?? defaultQuery);
 	const [query, setQuery] = useState<RuleGroupType>(normalizedInitial);
 	const [celExpression, setCelExpression] = useState("");
 	const [mode, setMode] = useState<CELBuilderMode>(allowCelMode ? initialMode : "builder");
