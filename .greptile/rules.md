@@ -174,6 +174,10 @@ For `ui/**`:
 - Preserve existing component conventions and avoid broad visual rewrites in unrelated PRs.
 - Reuse existing constants, page structure, shared components, and `data-testid` naming patterns before introducing one-off UI conventions.
 
+For `helm-charts/**`:
+
+- The chart renders only the config fields the gateway reads (`transports/config.schema.json` is the source of truth). Flag a template or value that renders a field nothing reads. A field the gateway stops reading stays accepted in `values.schema.json`, marked `deprecated` with a description naming its replacement, is no longer rendered by `templates/_helpers.tpl`, and `.github/workflows/scripts/validate-helm-config-fields.sh` asserts it is absent from the rendered config.
+
 For `docs/**`:
 
 - Check examples against actual config schema, handler names, provider support, and Make targets.

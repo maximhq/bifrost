@@ -578,6 +578,8 @@ Tool access follows: Global filter → Client-level filter → Tool-level filter
 
 `transports/config.schema.json` (~2700 lines) is the authoritative definition for all `config.json` fields. Documentation examples must match. When adding config fields: update schema first → handlers → docs.
 
+The Helm chart (`helm-charts/bifrost`) renders only the fields the gateway reads. A field the gateway stops reading stays accepted in `values.schema.json`, marked `deprecated` with a description naming the setting that replaced it, and `templates/_helpers.tpl` stops rendering it; `.github/workflows/scripts/validate-helm-config-fields.sh` asserts it is absent from the rendered config.
+
 ### 17. UI `data-testid` Attributes Are Load-Bearing
 
 E2E tests depend on `data-testid` attributes. Convention: `data-testid="<entity>-<element>-<qualifier>"`. If you rename or remove one, search `tests/e2e/` for references. If you add new interactive elements, add `data-testid`.

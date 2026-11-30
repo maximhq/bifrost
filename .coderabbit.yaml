@@ -505,6 +505,13 @@ reviews:
         Verify tests import fixtures from tests/e2e/core/fixtures/base.fixture and use data-testid selectors.
         Preserve E2E patterns: page objects extend BasePage, unique test data should avoid parallel collisions, created resources should be cleaned up, and API payload field order must remain intentional.
         Do not marshal API payloads through Records, maps, Object.fromEntries, or JSON round trips because field order matters.
+    - path: "helm-charts/**"
+      instructions: |
+        The chart renders only the config fields the gateway reads (transports/config.schema.json is the source of
+        truth). Flag a template or value that renders a field nothing reads. A field the gateway stops reading stays
+        accepted in values.schema.json, marked deprecated with a description naming its replacement, is no longer
+        rendered by templates/_helpers.tpl, and .github/workflows/scripts/validate-helm-config-fields.sh asserts it is
+        absent from the rendered config.
     - path: "docs/**"
       instructions: |
         Check docs for parity with code, config.schema.json, and provider behavior.
