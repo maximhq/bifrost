@@ -963,6 +963,42 @@ func TestShouldUseAdaptiveThinking(t *testing.T) {
 	}
 }
 
+// BenchmarkShouldUseAdaptiveThinking measures the per-request gate that the
+// Anthropic and Bedrock converters call when a reasoning request reaches an
+// adaptive-capable model. The common case (no alias, or an alias without the
+// override) must stay a context lookup and a nil check with zero allocations.
+//
+// Run:
+//
+//	go test ./core/schemas/ -run '^$' -bench ShouldUseAdaptiveThinking -benchmem
+func BenchmarkShouldUseAdaptiveThinking(b *testing.B) {
+	withAlias := func(ra *ResolvedAlias) *BifrostContext {
+		bc := NewBifrostContext(nil, NoDeadline)
+		if ra != nil {
+			bc.SetValue(BifrostContextKeyResolvedAlias, ra)
+		}
+		return bc
+	}
+	cases := []struct {
+		name         string
+		ctx          *BifrostContext
+		adaptiveOnly bool
+	}{
+		{"no_alias", withAlias(nil), false},
+		{"alias_override_unset", withAlias(&ResolvedAlias{Key: "best-claude", Config: &AliasConfig{ModelID: "claude-sonnet-4-6"}}), false},
+		{"alias_override_true", withAlias(&ResolvedAlias{Key: "best-claude", Config: &AliasConfig{ModelID: "claude-sonnet-4-6", ForceFixedBudgetThinking: Ptr(true)}}), false},
+		{"adaptive_only_model", withAlias(&ResolvedAlias{Key: "best-claude", Config: &AliasConfig{ModelID: "claude-sonnet-5", ForceFixedBudgetThinking: Ptr(true)}}), true},
+	}
+	for _, c := range cases {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = ShouldUseAdaptiveThinking(c.ctx, true, c.adaptiveOnly)
+			}
+		})
+	}
+}
+
 func TestModelFamilyIsValid(t *testing.T) {
 	valid := []ModelFamily{
 		ModelFamilyAnthropic, ModelFamilyOpenAI, ModelFamilyMistral,
