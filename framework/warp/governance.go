@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -136,7 +137,8 @@ func describeVirtualKeyTool() Tool {
 			"Use query_usage_by with dimension virtual_key for what it has actually spent; use this for what it is allowed to spend or call before it is throttled. " +
 			"Takes the key's id (from describe_filter_space's virtual_keys list, or a ranking row) or its exact name. " +
 			"This reads configuration, not traffic: a key that exists but has never been used is not in describe_filter_space and is still found here by name, so a name missing from that list is not proof the key does not exist. " +
-			"A key managed by an access profile reports the profile's budgets and rate limit, and names its owner; the person's full limits are then a describe_user_limits question.",
+			"A key managed by an access profile reports the profile's budgets and rate limit, and names its owner; the person's full limits are then a describe_user_limits question. " +
+			"Budget amounts are US dollars: write them with a $ sign.",
 		schemaJSON: `{
   "type": "object",
   "properties": {
@@ -303,6 +305,9 @@ func describeVirtualKey(vk *tables.TableVirtualKey) map[string]any {
 	if vk.DisableContentLogging != nil {
 		out["disable_content_logging"] = *vk.DisableContentLogging
 	}
+	if len(vk.Metadata) > 0 {
+		out["metadata"] = maps.Clone(vk.Metadata)
+	}
 	if vk.IsAccessProfileManaged {
 		out["access_profile_managed"] = true
 	}
@@ -332,15 +337,20 @@ func describeVirtualKey(vk *tables.TableVirtualKey) map[string]any {
 // capped at right now (EffectiveMaxLimit, which folds in an active override
 // rather than the raw MaxLimit an override has already changed), what has
 // been spent against that cap, and when it next resets.
+//
+// The amounts carry their unit in the key. A budget is stored in US dollars,
+// but a bare "max_limit": 5000 says so nowhere, and a model that is not told
+// reports "5,000 units". The key is the one place the unit cannot be read
+// apart from the number it belongs to.
 func budgetSummary(budget tables.TableBudget) map[string]any {
 	limit := budget.EffectiveMaxLimit()
 	out := map[string]any{
-		"id":             budget.ID,
-		"max_limit":      limit,
-		"current_usage":  budget.CurrentUsage,
-		"remaining":      max(limit-budget.CurrentUsage, 0),
-		"reset_duration": budget.ResetDuration,
-		"last_reset":     budget.LastReset,
+		"id":                budget.ID,
+		"max_limit_usd":     limit,
+		"current_usage_usd": budget.CurrentUsage,
+		"remaining_usd":     max(limit-budget.CurrentUsage, 0),
+		"reset_duration":    budget.ResetDuration,
+		"last_reset":        budget.LastReset,
 	}
 	if budget.HasActiveOverride() {
 		out["override_active"] = true
@@ -416,7 +426,8 @@ func describeUserLimitsTool() Tool {
 		name: UserLimitsToolName,
 		description: "Look up what governs one person's spend: the budgets, per-provider budgets and rate limits their access profile puts on them, with live usage - their configured room, not their traffic. " +
 			"Use it for \"how much budget do I have left\", a person's limit or allowance, and any budget question about a key that describe_virtual_key reports as managed by an access profile. " +
-			"Needs the user's id: caller_user_id from describe_filter_space for the person asking, or the id on a user ranking row (query_usage_by with dimension user) for someone else - a name is not enough.",
+			"Needs the user's id: caller_user_id from describe_filter_space for the person asking, or the id on a user ranking row (query_usage_by with dimension user) for someone else - a name is not enough. " +
+			"Budget amounts are US dollars: write them with a $ sign.",
 		schemaJSON: `{
   "type": "object",
   "properties": {
@@ -433,14 +444,14 @@ func describeUserLimitsTool() Tool {
 			if id == "" {
 				return nil, fmt.Errorf("user_id is required")
 			}
-			gov, err := deps.userGovernance.DescribeUserGovernance(ctx, id)
+			limits, err := DescribeUserLimits(ctx, deps.userGovernance, id)
 			if err != nil {
 				if errors.Is(err, ErrUserNotFound) {
 					return nil, fmt.Errorf("no user with id %q that you can see - describe_filter_space gives the caller's id, and a user ranking gives everyone else's", id)
 				}
 				return nil, fmt.Errorf("user limits lookup failed: %w", err)
 			}
-			return describeUserGovernance(gov), nil
+			return withUserLimitsGuidance(limits), nil
 		},
 	}
 }
@@ -449,10 +460,39 @@ func describeUserLimitsTool() Tool {
 // declarations name the same tool.
 const UserLimitsToolName = "describe_user_limits"
 
-// describeUserGovernance projects a person's governance the way
-// describeVirtualKey projects a key's, with the same budget and rate-limit
-// summaries so a number means the same thing in both.
+// DescribeUserLimits is what governs one person's spend: their access profiles'
+// budgets and rate limits, per profile, provider and model, with live usage.
+// GET /api/governance/users/{user_id}/limits serves it and describe_user_limits
+// reads it, so both report the same numbers. A user the caller may not see is
+// ErrUserNotFound.
+func DescribeUserLimits(ctx context.Context, reader UserGovernanceReader, userID string) (map[string]any, error) {
+	gov, err := reader.DescribeUserGovernance(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return userLimits(gov), nil
+}
+
+// describeUserGovernance is the tool's view of a person's governance: the
+// limits, plus guidance on reading them.
 func describeUserGovernance(gov *UserGovernance) map[string]any {
+	return withUserLimitsGuidance(userLimits(gov))
+}
+
+// withUserLimitsGuidance adds the tool's reading guidance to a user's limits.
+func withUserLimitsGuidance(out map[string]any) map[string]any {
+	if profiles, _ := out["profiles"].([]map[string]any); len(profiles) == 0 {
+		out["guidance"] = "No access profile is attached to this user, so nothing caps their spend at the user level. A budget on a key they use, or on their team, customer or business unit, may still apply."
+	} else {
+		out["guidance"] = "remaining_usd is max_limit_usd minus current_usage_usd, per budget, in US dollars, and resets reset_duration after last_reset. An inactive or expired profile does not cap anything. Report each profile by name."
+	}
+	return out
+}
+
+// userLimits projects a person's governance the way describeVirtualKey
+// projects a key's, with the same budget and rate-limit summaries so a number
+// means the same thing in both.
+func userLimits(gov *UserGovernance) map[string]any {
 	out := map[string]any{"user_id": gov.UserID}
 	if gov.Name != "" {
 		out["name"] = gov.Name
@@ -502,10 +542,5 @@ func describeUserGovernance(gov *UserGovernance) map[string]any {
 		profiles[i] = entry
 	}
 	out["profiles"] = profiles
-	if len(profiles) == 0 {
-		out["guidance"] = "No access profile is attached to this user, so nothing caps their spend at the user level. A budget on a key they use, or on their team, customer or business unit, may still apply."
-	} else {
-		out["guidance"] = "remaining is max_limit minus current_usage, per budget, and resets reset_duration after last_reset. An inactive or expired profile does not cap anything. Report each profile by name."
-	}
 	return out
 }

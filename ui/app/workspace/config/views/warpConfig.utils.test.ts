@@ -1,11 +1,20 @@
 import type { ModelProvider } from "@/lib/types/config";
-import { describe, expect, it } from "vitest";
+import i18n from "@/lib/i18n";
+import { beforeAll, describe, expect, it } from "vitest";
 import {
 	embeddingSpaceChanged,
 	normalizeWarpNamespace,
+	setWarpManagementWrite,
+	warpManagementWriteSwitchDisabled,
 	supportsWarpEmbedding,
-	validateWarpEmbedding,
 	type WarpEmbeddingFields,
+	validateWarpEmbedding,
+	validateWarpModelRows,
+	warpManagementTokens,
+	warpManagementWritesChanged,
+	warpModelRowsChanged,
+	warpModelRowsFromConfig,
+	warpModelsPayload,
 } from "./warpConfig.utils";
 
 const valid: WarpEmbeddingFields = {
@@ -16,6 +25,10 @@ const valid: WarpEmbeddingFields = {
 	threshold: 0.8,
 	searchLimit: 10,
 };
+
+beforeAll(async () => {
+	await i18n.changeLanguage("en");
+});
 
 describe("Warp embedding configuration", () => {
 	it("requires a connected vector store and complete embedding space when enabled", () => {
@@ -35,13 +48,29 @@ describe("Warp embedding configuration", () => {
 		expect(
 			supportsWarpEmbedding({
 				name: "my-provider",
-				custom_provider_config: { allowed_requests: { embedding: true } },
+				custom_provider_config: { base_provider_type: "openai", allowed_requests: { embedding: true } },
 			} as ModelProvider),
 		).toBe(true);
 		expect(
 			supportsWarpEmbedding({
 				name: "my-chat-provider",
-				custom_provider_config: { allowed_requests: { chat_completion: true } },
+				custom_provider_config: { base_provider_type: "openai", allowed_requests: { chat_completion: true } },
+			} as ModelProvider),
+		).toBe(false);
+	});
+
+	it("treats a custom provider without allowed_requests as unrestricted, within what its base serves", () => {
+		expect(
+			supportsWarpEmbedding({
+				name: "my-unrestricted-provider",
+				custom_provider_config: { base_provider_type: "openai" },
+			} as ModelProvider),
+		).toBe(true);
+		// Anthropic serves no embeddings, so neither does a custom provider built on it.
+		expect(
+			supportsWarpEmbedding({
+				name: "my-anthropic-provider",
+				custom_provider_config: { base_provider_type: "anthropic", allowed_requests: { embedding: true } },
 			} as ModelProvider),
 		).toBe(false);
 	});
@@ -106,5 +135,135 @@ describe("embeddingSpaceChanged normalizes before comparing", () => {
 	it("still sees a real change", () => {
 		expect(embeddingSpaceChanged({ ...saved, embeddingModel: "text-embedding-3-large" }, saved)).toBe(true);
 		expect(embeddingSpaceChanged({ ...saved, embeddingDimension: 3072 }, saved)).toBe(true);
+	});
+});
+
+describe("Warp model rows", () => {
+	const stored = {
+		provider: "openai",
+		model: "gpt-4o",
+		api_key_id: "key-1",
+		additional_models: [{ provider: "anthropic", model: "claude-sonnet-5" }],
+	};
+	const values = (rows: { provider: string; model: string; apiKeyID: string }[]) =>
+		rows.map(({ provider, model, apiKeyID }) => ({ provider, model, apiKeyID }));
+
+	it("hydrates the default first, then one row per additional model", () => {
+		const rows = warpModelRowsFromConfig(stored);
+		expect(values(rows)).toEqual([
+			{ provider: "openai", model: "gpt-4o", apiKeyID: "key-1" },
+			{ provider: "anthropic", model: "claude-sonnet-5", apiKeyID: "" },
+		]);
+		expect(new Set(rows.map((row) => row.id)).size).toBe(2);
+	});
+
+	it("always has a default row, blank on a config that never chose a model", () => {
+		expect(values(warpModelRowsFromConfig({ provider: "", model: "" }))).toEqual([{ provider: "", model: "", apiKeyID: "" }]);
+	});
+
+	it("writes the first row as the default and the rest as additional_models", () => {
+		expect(
+			warpModelsPayload([
+				{ provider: " openai ", model: " gpt-4o ", apiKeyID: "key-1" },
+				{ provider: "anthropic", model: "claude-sonnet-5", apiKeyID: "" },
+				{ provider: "openai", model: "gpt-4o-mini", apiKeyID: "key-2" },
+			]),
+		).toEqual({
+			provider: "openai",
+			model: "gpt-4o",
+			api_key_id: "key-1",
+			additional_models: [
+				{ provider: "anthropic", model: "claude-sonnet-5" },
+				{ provider: "openai", model: "gpt-4o-mini", api_key_id: "key-2" },
+			],
+		});
+	});
+
+	it("sends an empty list when only the default is left, so removed models are cleared", () => {
+		expect(warpModelsPayload([{ provider: "openai", model: "gpt-4o", apiKeyID: "" }]).additional_models).toEqual([]);
+	});
+
+	it("reads a freshly loaded config as unchanged", () => {
+		expect(warpModelRowsChanged(warpModelRowsFromConfig(stored), stored)).toBe(false);
+		expect(warpModelRowsChanged(warpModelRowsFromConfig({ provider: "", model: "" }), { provider: "", model: "" })).toBe(false);
+	});
+
+	it("sees an added, removed, edited or reordered model as a change", () => {
+		const rows = warpModelRowsFromConfig(stored);
+		expect(warpModelRowsChanged([...rows, { id: "new", provider: "openai", model: "gpt-4o-mini", apiKeyID: "" }], stored)).toBe(true);
+		expect(warpModelRowsChanged(rows.slice(0, 1), stored)).toBe(true);
+		expect(warpModelRowsChanged([rows[0], { ...rows[1], apiKeyID: "key-9" }], stored)).toBe(true);
+		// Making another model the default is a reorder.
+		expect(warpModelRowsChanged([rows[1], rows[0]], stored)).toBe(true);
+	});
+
+	it("lets the default stay blank only while Warp is off", () => {
+		const blank = [{ provider: "", model: "", apiKeyID: "" }];
+		expect(validateWarpModelRows(blank, false)).toEqual([null]);
+		expect(validateWarpModelRows(blank, true)).toEqual(["Choose a provider and model to enable Warp."]);
+		expect(validateWarpModelRows([{ provider: "openai", model: "", apiKeyID: "" }], true)[0]).toContain("Choose a provider and model");
+	});
+
+	it("never accepts a half-filled additional model, enabled or not", () => {
+		const rows = [
+			{ provider: "openai", model: "gpt-4o", apiKeyID: "" },
+			{ provider: "anthropic", model: "", apiKeyID: "" },
+		];
+		expect(validateWarpModelRows(rows, false)).toEqual([null, "Choose a provider and model, or remove this model."]);
+		expect(validateWarpModelRows(rows, true)[1]).toContain("remove this model");
+	});
+
+	it("flags a repeated provider and model on the later row, whatever its key", () => {
+		expect(
+			validateWarpModelRows(
+				[
+					{ provider: "openai", model: "gpt-4o", apiKeyID: "key-1" },
+					{ provider: "azure", model: "gpt-4o", apiKeyID: "" },
+					{ provider: "openai", model: " gpt-4o ", apiKeyID: "key-2" },
+				],
+				true,
+			),
+		).toEqual([null, null, "This provider and model is already listed."]);
+	});
+});
+describe("Warp management writes", () => {
+	it("toggles a kind on and off in the stored order", () => {
+		expect(setWarpManagementWrite([], "delete", true)).toEqual(["delete"]);
+		expect(setWarpManagementWrite(["delete"], "create", true)).toEqual(["create", "delete"]);
+		expect(setWarpManagementWrite(["create", "delete"], "create", false)).toEqual(["delete"]);
+		expect(setWarpManagementWrite(["create"], "create", true)).toEqual(["create"]);
+	});
+
+	it("compares the chosen kinds with the saved ones, order aside", () => {
+		expect(warpManagementWritesChanged([], undefined)).toBe(false);
+		expect(warpManagementWritesChanged(["create", "delete"], ["delete", "create"])).toBe(false);
+		expect(warpManagementWritesChanged(["create"], [])).toBe(true);
+		expect(warpManagementWritesChanged([], ["update"])).toBe(true);
+	});
+
+	it("locks every switch without access, and otherwise only stops turning a kind on", () => {
+		const base = { disabled: false, checked: false, writesAvailable: true, loaded: true, offered: true };
+		expect(warpManagementWriteSwitchDisabled(base)).toBe(false);
+		expect(warpManagementWriteSwitchDisabled({ ...base, disabled: true })).toBe(true);
+		expect(warpManagementWriteSwitchDisabled({ ...base, disabled: true, checked: true })).toBe(true);
+		// Writes off at the ceiling: an off kind cannot be turned on, an on kind can still be turned off.
+		expect(warpManagementWriteSwitchDisabled({ ...base, writesAvailable: false })).toBe(true);
+		expect(warpManagementWriteSwitchDisabled({ ...base, writesAvailable: false, checked: true })).toBe(false);
+		// A kind the loaded catalog does not offer: the same.
+		expect(warpManagementWriteSwitchDisabled({ ...base, offered: false })).toBe(true);
+		expect(warpManagementWriteSwitchDisabled({ ...base, offered: false, checked: true })).toBe(false);
+	});
+
+	it("adds up what reads and the chosen kinds send with every request", () => {
+		const sizes = [
+			{ kind: "read" as const, tools: 98, estimated_tokens: 30000 },
+			{ kind: "create" as const, tools: 20, estimated_tokens: 50000 },
+			{ kind: "update" as const, tools: 36, estimated_tokens: 87000 },
+		];
+		expect(warpManagementTokens(sizes, [])).toBe(30000);
+		expect(warpManagementTokens(sizes, ["update"])).toBe(117000);
+		expect(warpManagementTokens(sizes, ["create", "update", "delete"])).toBe(167000);
+		expect(warpManagementTokens(undefined, ["create"])).toBeNull();
+		expect(warpManagementTokens([], [])).toBeNull();
 	});
 });

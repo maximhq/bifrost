@@ -1,9 +1,10 @@
+import { readStoredWarpModelKey, storeWarpModelKey } from "@/components/warp/warpComposer.utils";
 import type { WarpQuestion, WarpUsage } from "@/components/warp/warpStream.utils";
 import { WarpStreamSession } from "@/components/warp/warpStreamSession";
 import { useFeatureFlag } from "@/hooks/useFeatureFlag";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { FEATURE_FLAGS } from "@/lib/constants/featureFlags";
-import { createContext, useCallback, useContext, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 /** One turn in an Warp conversation. */
 export interface WarpTurn {
@@ -107,6 +108,21 @@ interface WarpContextValue {
 	question: WarpQuestion | null;
 	setQuestion: (question: WarpQuestion | null) => void;
 	setConversationId: (id: string) => void;
+	/**
+	 * The model this viewer picked, as a warpModelKey, or null for none.
+	 *
+	 * A preference, not a setting: the panel resolves it against the models the
+	 * operator exposes on every read (resolveWarpModel). Provider state so it
+	 * survives the dock closing, like the rest of the thread.
+	 */
+	selectedModelKey: string | null;
+	selectModel: (key: string) => void;
+	/** Opens the dock and hands it a question to send, for callers outside the panel such as the ⌘K palette. */
+	ask: (text: string) => void;
+	/** Bumped by each ask, so a mounted panel knows to call takeHandoff. */
+	handoffSeq: number;
+	/** Returns the oldest handed-over question and removes it, so each can be sent only once. */
+	takeHandoff: () => string | null;
 }
 
 const WarpContext = createContext<WarpContextValue | null>(null);
@@ -142,6 +158,11 @@ export function WarpProvider({ children }: { children: React.ReactNode }) {
 	const [turns, setTurns] = useState<WarpTurn[]>([]);
 	const [conversationId, setConversationIdState] = useState("");
 	const [question, setQuestion] = useState<WarpQuestion | null>(null);
+	const [selectedModelKey, setSelectedModelKey] = useState<string | null>(readStoredWarpModelKey);
+	// A ref, not state: taking one must remove it at once, or a second effect pass sees it again and sends it twice.
+	// A list, so a second question asked while the first waits for a busy panel is not overwritten.
+	const handoff = useRef<string[]>([]);
+	const [handoffSeq, setHandoffSeq] = useState(0);
 	// One session for the provider's lifetime. The sink only closes over state
 	// setters, which are stable, so nothing here goes stale across renders.
 	const [stream] = useState(
@@ -164,6 +185,22 @@ export function WarpProvider({ children }: { children: React.ReactNode }) {
 	const toggle = useCallback(() => setIsOpen((current) => !current), []);
 	const appendTurn = useCallback((turn: WarpTurn) => setTurns((current) => [...current, turn]), []);
 	const replaceTurns = useCallback((next: WarpTurn[]) => setTurns(next), []);
+	const ask = useCallback((text: string) => {
+		handoff.current.push(text);
+		setHandoffSeq((n) => n + 1);
+		setIsOpen(true);
+	}, []);
+	const takeHandoff = useCallback(() => {
+		return handoff.current.shift() ?? null;
+	}, []);
+	// Closing the dock before the panel sent it drops the question, so it can't fire on some later open.
+	useEffect(() => {
+		if (!isOpen) handoff.current = [];
+	}, [isOpen]);
+	const selectModel = useCallback((key: string) => {
+		setSelectedModelKey(key);
+		storeWarpModelKey(key);
+	}, []);
 	// Clearing starts a new thread as well as a new transcript, or the next
 	// question would be appended to the conversation just discarded.
 	const clear = useCallback(() => {
@@ -191,8 +228,31 @@ export function WarpProvider({ children }: { children: React.ReactNode }) {
 			setConversationId,
 			question,
 			setQuestion,
+			selectedModelKey,
+			selectModel,
+			ask,
+			handoffSeq,
+			takeHandoff,
 		}),
-		[isOpen, open, close, toggle, turns, stream, appendTurn, replaceTurns, clear, conversationId, setConversationId, question],
+		[
+			isOpen,
+			open,
+			close,
+			toggle,
+			turns,
+			stream,
+			appendTurn,
+			replaceTurns,
+			clear,
+			conversationId,
+			setConversationId,
+			question,
+			selectedModelKey,
+			selectModel,
+			ask,
+			handoffSeq,
+			takeHandoff,
+		],
 	);
 	return <WarpContext.Provider value={isWarpEnabled ? value : null}>{children}</WarpContext.Provider>;
 }

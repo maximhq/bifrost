@@ -9,6 +9,7 @@ import (
 
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -60,6 +61,13 @@ func toGeminiStreamBifrostError(err error) *schemas.BifrostError {
 		}
 		ApplyRetryInfo(bifrostErr, apiErr.Err.Details)
 	}
+	// No usable status: the payload did not parse as a typed API error, or it parsed
+	// with "code" omitted, which Code's int zero value cannot distinguish from a real
+	// status. Either way ClassifyFailure has nothing to act on, so the failure is never
+	// retried — and a zero here is only saved from a caller 400 by status normalization.
+	if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode == 0 {
+		bifrostErr.StatusCode = schemas.Ptr(fasthttp.StatusBadGateway)
+	}
 	return bifrostErr
 }
 
@@ -87,6 +95,29 @@ func ToGeminiError(bifrostErr *schemas.BifrostError) *GeminiGenerationError {
 			Status:  status,
 		},
 	}
+}
+
+// parseGeminiDecisionError parses a decisions error. The decisions endpoint
+// answers with {"error": {"code": "invalid_request", "message": ...}}, whose code
+// is a string ("invalid_request", "not_found", or a safety reason such as
+// "safety") that parseGeminiError's numeric code cannot hold, so the string
+// becomes the error's code. An error with a numeric code, such as a rejected API
+// key, is Google's usual shape and goes through parseGeminiError unchanged.
+func parseGeminiDecisionError(resp *fasthttp.Response) *schemas.BifrostError {
+	body, err := providerUtils.CheckAndDecodeBody(resp)
+	if err != nil || gjson.GetBytes(body, "error.code").Type != gjson.String {
+		return parseGeminiError(resp)
+	}
+	var errorResp GeminiDecisionError
+	bifrostErr := providerUtils.HandleProviderAPIError(resp, &errorResp)
+	if errorResp.Error != nil {
+		if bifrostErr.Error == nil {
+			bifrostErr.Error = &schemas.ErrorField{}
+		}
+		bifrostErr.Error.Code = schemas.Ptr(errorResp.Error.Code)
+		bifrostErr.Error.Message = errorResp.Error.Message
+	}
+	return bifrostErr
 }
 
 // parseGeminiError parses Gemini error responses

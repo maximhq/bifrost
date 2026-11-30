@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
@@ -25,6 +26,8 @@ const (
 	logStatusSuccess    = "success"
 	logStatusError      = "error"
 	logStatusCancelled  = "cancelled"
+	// An MCP round whose server asked the caller for input; the retry is its own row.
+	logStatusInputRequired = "input_required"
 )
 
 func logStatusForError(err *schemas.BifrostError) string {
@@ -115,6 +118,7 @@ func (p *LoggerPlugin) insertInitialLogEntry(
 	if data.App != "" {
 		entry.App = new(clampString(data.App, maxPersistedAppLen))
 	}
+	entry.ClientIP = optionalString(data.ClientIP)
 	return p.store.CreateIfNotExists(ctx, entry)
 }
 
@@ -385,9 +389,21 @@ func (p *LoggerPlugin) makePostWriteCallback(enrichFn func(*logstore.Log)) func(
 	}
 }
 
+// speechSessionObject is the object of a speech session's row, which an HTTP speech stream's is not.
+const speechSessionObject = "speech.session"
+
+// applySpeechSessionInput records the text a speech session spoke as the row's input.
+func applySpeechSessionInput(entry *logstore.Log, result *schemas.BifrostResponse, contentLoggingEnabled bool) {
+	if !contentLoggingEnabled || result == nil || result.SpeechStreamResponse == nil || result.SpeechStreamResponse.SessionInput == "" {
+		return
+	}
+	entry.SpeechInputParsed = &schemas.SpeechInput{Input: result.SpeechStreamResponse.SessionInput}
+}
+
 // applyStreamingOutputToEntry applies accumulated streaming data to a log entry.
 // shouldStoreRaw gates whether raw request/response bytes are written to the entry.
 func (p *LoggerPlugin) applyStreamingOutputToEntry(entry *logstore.Log, streamResponse *streaming.ProcessedStreamResponse, shouldStoreRaw bool, contentLoggingEnabled bool) {
+	defer applyRefusalLogOutcome(entry)
 	if streamResponse.Data == nil {
 		return
 	}
@@ -411,6 +427,7 @@ func (p *LoggerPlugin) applyStreamingOutputToEntry(entry *logstore.Log, streamRe
 	if streamResponse.Data.TokenUsage != nil {
 		usage := streamResponse.Data.TokenUsage.DeepCopy()
 		entry.TokenUsageParsed = usage
+		p.dropIgnoredProviderCost(entry)
 		entry.PromptTokens = usage.PromptTokens
 		entry.CompletionTokens = usage.CompletionTokens
 		entry.TotalTokens = usage.TotalTokens
@@ -454,7 +471,7 @@ func (p *LoggerPlugin) applyStreamingOutputToEntry(entry *logstore.Log, streamRe
 			entry.TranscriptionOutputParsed = streamResponse.Data.TranscriptionOutput
 		}
 		// Speech output
-		if streamResponse.Data.AudioOutput != nil {
+		if streamResponse.Data.AudioOutput != nil && len(streamResponse.Data.AudioOutput.Audio) > 0 {
 			entry.SpeechOutputParsed = streamResponse.Data.AudioOutput
 		}
 		// Image generation output
@@ -489,6 +506,7 @@ func (p *LoggerPlugin) applyStreamingOutputToEntry(entry *logstore.Log, streamRe
 			// Raw response
 			if streamResponse.Data.RawResponse != nil {
 				entry.RawResponse = *streamResponse.Data.RawResponse
+				entry.RawResponseFormat = streamResponse.Data.RawResponseFormat
 			}
 		}
 	}
@@ -532,6 +550,8 @@ func applyServedTierToEntry(entry *logstore.Log, result *schemas.BifrostResponse
 		case result.ResponsesStreamResponse != nil && result.ResponsesStreamResponse.Response != nil:
 			r := result.ResponsesStreamResponse.Response
 			serviceTier, speed, inferenceGeo = r.ServiceTier, r.Speed, r.InferenceGeo
+		case result.PassthroughResponse != nil && result.PassthroughResponse.PassthroughUsage != nil:
+			serviceTier = result.PassthroughResponse.PassthroughUsage.ServiceTier
 		}
 	}
 	if usage != nil {
@@ -567,7 +587,114 @@ func isPassthroughErrorResponse(result *schemas.BifrostResponse) bool {
 
 // applyNonStreamingOutputToEntry applies non-streaming response data to a log entry.
 // shouldStoreRaw gates whether raw request/response bytes are written to the entry.
+// responseStopReason returns the stop reason a non-streaming response reports: the first choice's
+// finish reason for text and chat completions, the response-level stop reason for Responses.
+func responseStopReason(result *schemas.BifrostResponse) *string {
+	var stopReason *string
+	if result.TextCompletionResponse != nil && len(result.TextCompletionResponse.Choices) > 0 {
+		if choice := result.TextCompletionResponse.Choices[0]; choice.FinishReason != nil {
+			stopReason = choice.FinishReason
+		}
+	}
+	if result.ChatResponse != nil && len(result.ChatResponse.Choices) > 0 {
+		if choice := result.ChatResponse.Choices[0]; choice.FinishReason != nil {
+			stopReason = choice.FinishReason
+		}
+	}
+	if result.ResponsesResponse != nil && result.ResponsesResponse.StopReason != nil {
+		stopReason = result.ResponsesResponse.StopReason
+	}
+	return stopReason
+}
+
+// applyContentOutputToEntry sets the content output of a non-streaming response on entry: the
+// conversation (text and chat completions as OutputMessage, Responses and compaction as
+// ResponsesOutput) and the per-kind outputs (list models, embeddings, rerank, decisions, OCR,
+// speech, transcription, images and video). Callers gate it on content logging. Passthrough log
+// parsing applies it to the typed response decoded from a passthrough body, so both rows record
+// the same fields.
+func applyContentOutputToEntry(entry *logstore.Log, result *schemas.BifrostResponse) {
+	if result.ListModelsResponse != nil && result.ListModelsResponse.Data != nil {
+		entry.ListModelsOutputParsed = result.ListModelsResponse.Data
+	}
+	if result.TextCompletionResponse != nil {
+		if len(result.TextCompletionResponse.Choices) > 0 {
+			choice := result.TextCompletionResponse.Choices[0]
+			if choice.TextCompletionResponseChoice != nil {
+				entry.OutputMessageParsed = &schemas.ChatMessage{
+					Role: schemas.ChatMessageRoleAssistant,
+					Content: &schemas.ChatMessageContent{
+						ContentStr: choice.TextCompletionResponseChoice.Text,
+					},
+				}
+			}
+		}
+	}
+	if result.ChatResponse != nil {
+		if len(result.ChatResponse.Choices) > 0 {
+			choice := result.ChatResponse.Choices[0]
+			if choice.ChatNonStreamResponseChoice != nil {
+				entry.OutputMessageParsed = choice.ChatNonStreamResponseChoice.Message
+			}
+		}
+	}
+	if result.ResponsesResponse != nil {
+		entry.ResponsesOutputParsed = result.ResponsesResponse.Output
+	}
+	if result.CompactionResponse != nil {
+		entry.ResponsesOutputParsed = result.CompactionResponse.Output
+	}
+	if result.EmbeddingResponse != nil && len(result.EmbeddingResponse.Data) > 0 {
+		entry.EmbeddingOutputParsed = result.EmbeddingResponse.Data
+	}
+	if result.RerankResponse != nil && len(result.RerankResponse.Results) > 0 {
+		entry.RerankOutputParsed = result.RerankResponse.Results
+	}
+	if result.DecisionResponse != nil && len(result.DecisionResponse.Answers) > 0 {
+		if answersJSON, err := sonic.Marshal(result.DecisionResponse.Answers); err == nil {
+			answers := string(answersJSON)
+			entry.OutputMessageParsed = &schemas.ChatMessage{
+				Role: schemas.ChatMessageRoleAssistant,
+				Content: &schemas.ChatMessageContent{
+					ContentStr: &answers,
+				},
+			}
+		}
+	}
+	if result.OCRResponse != nil {
+		entry.OCROutputParsed = result.OCRResponse
+	}
+	if result.SpeechResponse != nil {
+		entry.SpeechOutputParsed = result.SpeechResponse
+	}
+	if result.TranscriptionResponse != nil {
+		entry.TranscriptionOutputParsed = result.TranscriptionResponse
+	}
+	if result.ImageGenerationResponse != nil {
+		entry.ImageGenerationOutputParsed = result.ImageGenerationResponse
+	}
+	if result.VideoGenerationResponse != nil {
+		// Generation, remix and retrieve all return BifrostVideoGenerationResponse;
+		// the request type is the only discriminator.
+		if result.GetExtraFields().RequestType == schemas.VideoRetrieveRequest {
+			entry.VideoRetrieveOutputParsed = result.VideoGenerationResponse
+		} else {
+			entry.VideoGenerationOutputParsed = result.VideoGenerationResponse
+		}
+	}
+	if result.VideoDownloadResponse != nil {
+		entry.VideoDownloadOutputParsed = result.VideoDownloadResponse
+	}
+	if result.VideoListResponse != nil {
+		entry.VideoListOutputParsed = result.VideoListResponse
+	}
+	if result.VideoDeleteResponse != nil {
+		entry.VideoDeleteOutputParsed = result.VideoDeleteResponse
+	}
+}
+
 func (p *LoggerPlugin) applyNonStreamingOutputToEntry(entry *logstore.Log, result *schemas.BifrostResponse, shouldStoreRaw bool, contentLoggingEnabled bool) {
+	defer applyRefusalLogOutcome(entry)
 	if result == nil {
 		return
 	}
@@ -577,6 +704,7 @@ func (p *LoggerPlugin) applyNonStreamingOutputToEntry(entry *logstore.Log, resul
 	if usage != nil {
 		usage = usage.DeepCopy()
 		entry.TokenUsageParsed = usage
+		p.dropIgnoredProviderCost(entry)
 		entry.PromptTokens = usage.PromptTokens
 		entry.CompletionTokens = usage.CompletionTokens
 		entry.TotalTokens = usage.TotalTokens
@@ -587,18 +715,8 @@ func (p *LoggerPlugin) applyNonStreamingOutputToEntry(entry *logstore.Log, resul
 	extraFields := result.GetExtraFields()
 
 	// Extract stop_reason - always persist regardless of content logging settings
-	if result.TextCompletionResponse != nil && len(result.TextCompletionResponse.Choices) > 0 {
-		if choice := result.TextCompletionResponse.Choices[0]; choice.FinishReason != nil {
-			entry.StopReason = choice.FinishReason
-		}
-	}
-	if result.ChatResponse != nil && len(result.ChatResponse.Choices) > 0 {
-		if choice := result.ChatResponse.Choices[0]; choice.FinishReason != nil {
-			entry.StopReason = choice.FinishReason
-		}
-	}
-	if result.ResponsesResponse != nil && result.ResponsesResponse.StopReason != nil {
-		entry.StopReason = result.ResponsesResponse.StopReason
+	if stopReason := responseStopReason(result); stopReason != nil {
+		entry.StopReason = stopReason
 	}
 
 	if contentLoggingEnabled {
@@ -616,83 +734,7 @@ func (p *LoggerPlugin) applyNonStreamingOutputToEntry(entry *logstore.Log, resul
 				}
 			}
 		}
-		if result.ListModelsResponse != nil && result.ListModelsResponse.Data != nil {
-			entry.ListModelsOutputParsed = result.ListModelsResponse.Data
-		}
-		if result.TextCompletionResponse != nil {
-			if len(result.TextCompletionResponse.Choices) > 0 {
-				choice := result.TextCompletionResponse.Choices[0]
-				if choice.TextCompletionResponseChoice != nil {
-					entry.OutputMessageParsed = &schemas.ChatMessage{
-						Role: schemas.ChatMessageRoleAssistant,
-						Content: &schemas.ChatMessageContent{
-							ContentStr: choice.TextCompletionResponseChoice.Text,
-						},
-					}
-				}
-			}
-		}
-		if result.ChatResponse != nil {
-			if len(result.ChatResponse.Choices) > 0 {
-				choice := result.ChatResponse.Choices[0]
-				if choice.ChatNonStreamResponseChoice != nil {
-					entry.OutputMessageParsed = choice.ChatNonStreamResponseChoice.Message
-				}
-			}
-		}
-		if result.ResponsesResponse != nil {
-			entry.ResponsesOutputParsed = result.ResponsesResponse.Output
-		}
-		if result.CompactionResponse != nil {
-			entry.ResponsesOutputParsed = result.CompactionResponse.Output
-		}
-		if result.EmbeddingResponse != nil && len(result.EmbeddingResponse.Data) > 0 {
-			entry.EmbeddingOutputParsed = result.EmbeddingResponse.Data
-		}
-		if result.RerankResponse != nil && len(result.RerankResponse.Results) > 0 {
-			entry.RerankOutputParsed = result.RerankResponse.Results
-		}
-		if result.DecisionResponse != nil && len(result.DecisionResponse.Answers) > 0 {
-			if answersJSON, err := sonic.Marshal(result.DecisionResponse.Answers); err == nil {
-				answers := string(answersJSON)
-				entry.OutputMessageParsed = &schemas.ChatMessage{
-					Role: schemas.ChatMessageRoleAssistant,
-					Content: &schemas.ChatMessageContent{
-						ContentStr: &answers,
-					},
-				}
-			}
-		}
-		if result.OCRResponse != nil {
-			entry.OCROutputParsed = result.OCRResponse
-		}
-		if result.SpeechResponse != nil {
-			entry.SpeechOutputParsed = result.SpeechResponse
-		}
-		if result.TranscriptionResponse != nil {
-			entry.TranscriptionOutputParsed = result.TranscriptionResponse
-		}
-		if result.ImageGenerationResponse != nil {
-			entry.ImageGenerationOutputParsed = result.ImageGenerationResponse
-		}
-		if result.VideoGenerationResponse != nil {
-			// Generation, remix and retrieve all return BifrostVideoGenerationResponse;
-			// the request type is the only discriminator.
-			if extraFields.RequestType == schemas.VideoRetrieveRequest {
-				entry.VideoRetrieveOutputParsed = result.VideoGenerationResponse
-			} else {
-				entry.VideoGenerationOutputParsed = result.VideoGenerationResponse
-			}
-		}
-		if result.VideoDownloadResponse != nil {
-			entry.VideoDownloadOutputParsed = result.VideoDownloadResponse
-		}
-		if result.VideoListResponse != nil {
-			entry.VideoListOutputParsed = result.VideoListResponse
-		}
-		if result.VideoDeleteResponse != nil {
-			entry.VideoDeleteOutputParsed = result.VideoDeleteResponse
-		}
+		applyContentOutputToEntry(entry, result)
 		if result.PassthroughResponse != nil && len(result.PassthroughResponse.Body) > 0 {
 			entry.PassthroughResponseBody = string(result.PassthroughResponse.Body)
 		}
@@ -729,6 +771,7 @@ func nonStreamingToolCalls(result *schemas.BifrostResponse) []schemas.ChatAssist
 }
 
 func (p *LoggerPlugin) applyRealtimeOutputToEntry(entry *logstore.Log, result *schemas.BifrostResponse, shouldStoreRaw bool, contentLoggingEnabled bool) {
+	defer applyRefusalLogOutcome(entry)
 	if result == nil || result.ResponsesResponse == nil {
 		return
 	}
@@ -741,6 +784,7 @@ func (p *LoggerPlugin) applyRealtimeOutputToEntry(entry *logstore.Log, result *s
 	if usage := result.ResponsesResponse.Usage; usage != nil {
 		bifrostUsage := usage.ToBifrostLLMUsage()
 		entry.TokenUsageParsed = bifrostUsage
+		p.dropIgnoredProviderCost(entry)
 		entry.PromptTokens = bifrostUsage.PromptTokens
 		entry.CompletionTokens = bifrostUsage.CompletionTokens
 		entry.TotalTokens = bifrostUsage.TotalTokens
@@ -797,6 +841,7 @@ func applyRealtimeRawRequestBackfill(entry *logstore.Log, rawRequest any, conten
 	}
 	if inputHistory := extractRealtimeInputHistoryFromRawRequest(rawStr); len(inputHistory) > 0 {
 		entry.InputHistoryParsed = mergeRealtimeInputHistory(entry.InputHistoryParsed, inputHistory)
+		recordRealtimeInputItems(entry, rawStr)
 	}
 }
 
@@ -1333,6 +1378,13 @@ func (p *LoggerPlugin) GetAvailableApps(ctx context.Context, limit int, query st
 // them to a 400 rather than a 500.
 var ErrInvalidUserAgentMapping = errors.New("invalid user agent mapping")
 
+// Character limits of a user-agent mapping, the column sizes of the mapping table.
+const (
+	maxUserAgentMappingPatternLen  = 512
+	maxUserAgentMappingAppLen      = 128
+	maxUserAgentMappingLogoMIMELen = 128
+)
+
 func validateUserAgentMapping(mapping *logstore.UserAgentMapping) error {
 	mapping.Pattern = strings.TrimSpace(mapping.Pattern)
 	mapping.App = strings.TrimSpace(mapping.App)
@@ -1342,6 +1394,15 @@ func validateUserAgentMapping(mapping *logstore.UserAgentMapping) error {
 	}
 	if mapping.App == "" {
 		return fmt.Errorf("%w: app cannot be empty", ErrInvalidUserAgentMapping)
+	}
+	if utf8.RuneCountInString(mapping.Pattern) > maxUserAgentMappingPatternLen {
+		return fmt.Errorf("%w: pattern exceeds %d characters", ErrInvalidUserAgentMapping, maxUserAgentMappingPatternLen)
+	}
+	if utf8.RuneCountInString(mapping.App) > maxUserAgentMappingAppLen {
+		return fmt.Errorf("%w: app exceeds %d characters", ErrInvalidUserAgentMapping, maxUserAgentMappingAppLen)
+	}
+	if mapping.LogoMime != nil && utf8.RuneCountInString(*mapping.LogoMime) > maxUserAgentMappingLogoMIMELen {
+		return fmt.Errorf("%w: logo_mime exceeds %d characters", ErrInvalidUserAgentMapping, maxUserAgentMappingLogoMIMELen)
 	}
 	switch schemas.UserAgentMappingMatchType(mapping.MatchType) {
 	case schemas.UserAgentMappingMatchTypeContains,
@@ -1447,6 +1508,51 @@ func (p *LoggerPlugin) GetAvailableMCPVirtualKeys(ctx context.Context, limit int
 	}), nil
 }
 
+// GetAvailableMCPUsers returns the users ID-Name pairs from MCP tool logs.
+func (p *LoggerPlugin) GetAvailableMCPUsers(ctx context.Context, limit int, query string) ([]KeyPair, error) {
+	results, err := p.store.GetDistinctMCPKeyPairs(ctx, "user_id", "user_name", limit, query)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get available users from MCP logs: %w", err)
+	}
+	return keyPairResultsToKeyPairs(results), nil
+}
+
+// GetAvailableMCPTeams returns the teams ID-Name pairs from MCP tool logs.
+func (p *LoggerPlugin) GetAvailableMCPTeams(ctx context.Context, limit int, query string) ([]KeyPair, error) {
+	results, err := p.store.GetDistinctMCPKeyPairs(ctx, "team_id", "team_name", limit, query)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get available teams from MCP logs: %w", err)
+	}
+	return keyPairResultsToKeyPairs(results), nil
+}
+
+// GetAvailableMCPCustomers returns the customers ID-Name pairs from MCP tool logs.
+func (p *LoggerPlugin) GetAvailableMCPCustomers(ctx context.Context, limit int, query string) ([]KeyPair, error) {
+	results, err := p.store.GetDistinctMCPKeyPairs(ctx, "customer_id", "customer_name", limit, query)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get available customers from MCP logs: %w", err)
+	}
+	return keyPairResultsToKeyPairs(results), nil
+}
+
+// GetAvailableMCPBusinessUnits returns the business units ID-Name pairs from MCP tool logs.
+func (p *LoggerPlugin) GetAvailableMCPBusinessUnits(ctx context.Context, limit int, query string) ([]KeyPair, error) {
+	results, err := p.store.GetDistinctMCPKeyPairs(ctx, "business_unit_id", "business_unit_name", limit, query)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get available business units from MCP logs: %w", err)
+	}
+	return keyPairResultsToKeyPairs(results), nil
+}
+
+// GetAvailableMCPProjects returns the projects ID-Name pairs from MCP tool logs.
+func (p *LoggerPlugin) GetAvailableMCPProjects(ctx context.Context, limit int, query string) ([]KeyPair, error) {
+	results, err := p.store.GetDistinctMCPKeyPairs(ctx, "project_id", "project_name", limit, query)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get available projects from MCP logs: %w", err)
+	}
+	return keyPairResultsToKeyPairs(results), nil
+}
+
 // extractUniqueMCPKeyPairs extracts unique non-empty key pairs from MCP logs using the provided extractor function
 func (p *LoggerPlugin) extractUniqueMCPKeyPairs(logs []logstore.MCPToolLog, extractor func(*logstore.MCPToolLog) KeyPair) []KeyPair {
 	uniqueSet := make(map[string]KeyPair)
@@ -1488,34 +1594,35 @@ func (p *LoggerPlugin) RecalculateCostsWithProgress(ctx context.Context, filters
 	}
 
 	// filters.MissingCostOnly controls the scope:
-	//   true  -> only rows without a cost are visited (the result set shrinks as we
-	//            update, so we only advance the offset past rows that stay missing)
-	//   false -> every row matching the filters is visited (the result set is stable,
-	//            so we advance the offset by the full batch size)
+	//   true  -> only rows without a cost are visited
+	//   false -> every row matching the filters is visited
+	// Either way the walk pages by a (timestamp, id) keyset: rows at or before the
+	// cursor are never revisited, whether or not an update dropped them out of the
+	// scope, so each in-scope row is visited exactly once, the same rows the old
+	// offset walk visited, without an OFFSET scan or a COUNT per page.
+	total, err := p.CountRecalcTargets(ctx, filters, filters.MissingCostOnly)
+	if err != nil {
+		return nil, err
+	}
+	result := &RecalculateCostResult{TotalMatched: total}
+
 	pagination := logstore.PaginationOptions{
 		Limit: limit,
 		// Always look at the oldest requests first
 		SortBy: "timestamp",
 		Order:  "asc",
+		// The total was counted once above; the page reads never need it.
+		SkipCount: true,
 	}
-
-	result := &RecalculateCostResult{}
-	seenInitialTotal := false
-	remainingOffset := 0
 	processed := 0
 
 	for {
-		pagination.Offset = remainingOffset
 		// Billing projection, not the list projection: see SearchLogsForBilling. The
 		// list rows omit the modality output payloads and, where payloads are
 		// offloaded, carry a usage stub that prices cached tokens at full rate.
 		searchResult, err := p.store.SearchLogsForBilling(ctx, filters, pagination)
 		if err != nil {
 			return nil, fmt.Errorf("failed to search logs for cost recalculation: %w", err)
-		}
-		if !seenInitialTotal {
-			result.TotalMatched = searchResult.Stats.TotalRequests
-			seenInitialTotal = true
 		}
 		if len(searchResult.Logs) == 0 {
 			break
@@ -1535,21 +1642,12 @@ func (p *LoggerPlugin) RecalculateCostsWithProgress(ctx context.Context, filters
 		result.Skipped += tally.skipped
 		result.Unpriceable += tally.unpriceable
 
-		stillMissingInBatch := 0
-		for _, priced := range tally.priced {
-			if !priced {
-				stillMissingInBatch++
-			}
-		}
+		// Advance the keyset cursor past the last row of the page.
+		last := searchResult.Logs[len(searchResult.Logs)-1]
+		cursor := last.Timestamp
+		pagination.AfterTimestamp = &cursor
+		pagination.AfterID = last.ID
 
-		if filters.MissingCostOnly {
-			// Updated rows drop out of the result set, so only advance past rows
-			// that remain missing (skipped / zero-cost) to avoid skipping fresh work.
-			remainingOffset += stillMissingInBatch
-		} else {
-			// Result set is stable across updates, so advance by the full batch.
-			remainingOffset += len(searchResult.Logs)
-		}
 		if progress != nil {
 			progress(RecalculateCostProgress{
 				TotalMatched: result.TotalMatched,
@@ -1881,6 +1979,18 @@ func (p *LoggerPlugin) attachCostBreakdown(ctx *schemas.BifrostContext, entry *l
 		entry.InputCost = breakdown.InputCost
 		entry.OutputCost = breakdown.OutputCost
 		entry.AdditionalCost = breakdown.AdditionalCost
+	}
+}
+
+// dropIgnoredProviderCost clears a provider-reported cost from freshly copied usage
+// when that provider is configured to ignore it, so Bifrost's own breakdown is stored.
+// Call it only where provider usage is copied onto the entry, never after pricing.
+func (p *LoggerPlugin) dropIgnoredProviderCost(entry *logstore.Log) {
+	if p.pricingManager == nil || entry == nil || entry.TokenUsageParsed == nil || entry.TokenUsageParsed.Cost == nil {
+		return
+	}
+	if p.pricingManager.IsProviderCostIgnored(schemas.ModelProvider(entry.Provider)) {
+		entry.TokenUsageParsed.Cost = nil
 	}
 }
 
@@ -2282,5 +2392,23 @@ func pricingScopesForLog(logEntry *logstore.Log) modelcatalog.PricingLookupScope
 		// schedule reprices against the wall clock and the same row yields a
 		// different cost on every run.
 		BilledAt: logEntry.Timestamp,
+	}
+}
+
+// applyRefusalLogOutcome exposes explicit provider refusals as log errors without changing the inference response or retry policy.
+func applyRefusalLogOutcome(entry *logstore.Log) {
+	if entry == nil || entry.StopReason == nil || entry.ErrorDetailsParsed != nil || entry.Status == logStatusCancelled {
+		return
+	}
+	switch *entry.StopReason {
+	case "refusal", "content_filter", "safety":
+		entry.Status = logStatusError
+		entry.ErrorDetailsParsed = &schemas.BifrostError{
+			Error: &schemas.ErrorField{
+				Type:    schemas.Ptr("model_refusal"),
+				Code:    schemas.Ptr(*entry.StopReason),
+				Message: "The provider refused or safety-filtered this response (stop reason: " + *entry.StopReason + ").",
+			},
+		}
 	}
 }

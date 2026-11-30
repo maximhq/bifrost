@@ -11,6 +11,8 @@ import {
 	type WarpUsage,
 } from "@/components/warp/warpStream.utils";
 import type { WarpTurn, WarpTurnToolCall } from "@/lib/contexts/warpContext";
+import i18n from "@/lib/i18n";
+import type { WarpModel } from "@/lib/types/warp";
 import { getApiBaseUrl } from "@/lib/utils/port";
 
 /** What the panel renders while an answer is in flight, plus the last turn's error. */
@@ -98,7 +100,8 @@ export class WarpStreamSession {
 		this.patch({ text: "", toolCalls: [], isStreaming: false });
 	};
 
-	send = async (history: WarpTurn[], question: string): Promise<void> => {
+	/** `model` names one of the exposed models; omitted, the server's default answers. */
+	send = async (history: WarpTurn[], question: string, model?: Pick<WarpModel, "provider" | "model">): Promise<void> => {
 		this.stop();
 		const controller = new AbortController();
 		this.abortController = controller;
@@ -180,6 +183,8 @@ export class WarpStreamSession {
 					],
 					// Omitted on a chat's first message so the server opens a new thread.
 					conversation_id: this.conversationId || undefined,
+					provider: model?.provider,
+					model: model?.model,
 					stream: true,
 					// Sent every turn: named dates need the IANA zone, since DST can differ from today's offset.
 					timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -190,16 +195,25 @@ export class WarpStreamSession {
 
 			if (!response.ok) {
 				let reason = "";
+				// A refusal the server worded for the asker, such as a model that is no longer exposed.
+				let message = "";
 				try {
-					reason = ((await response.json()) as { reason?: string }).reason ?? "";
+					const body = (await response.json()) as { reason?: string; error?: { message?: string } };
+					reason = body.reason ?? "";
+					message = body.error?.message ?? "";
 				} catch {
 					reason = "";
 				}
-				throw new Error(encodeTurnError(reason || undefined, reason ? "" : `Warp request failed (${response.status})`));
+				throw new Error(
+					encodeTurnError(
+						reason || undefined,
+						reason ? "" : message || i18n.t("warp.errors.requestFailedStatus", { ns: "shell", status: response.status }),
+					),
+				);
 			}
 
 			const reader = response.body?.getReader();
-			if (!reader) throw new Error(encodeTurnError(undefined, "Warp returned no response body"));
+			if (!reader) throw new Error(encodeTurnError(undefined, i18n.t("warp.errors.noResponseBody", { ns: "shell" })));
 
 			const decoder = new TextDecoder();
 			let buffer = "";
@@ -207,7 +221,7 @@ export class WarpStreamSession {
 				const { done, value } = await reader.read();
 				if (done) {
 					if (!sawTerminal) {
-						throw new Error(encodeTurnError("upstream_error", "The connection closed before Warp finished answering."));
+						throw new Error(encodeTurnError("upstream_error", i18n.t("warp.errors.connectionClosed", { ns: "shell" })));
 					}
 					break;
 				}
@@ -222,7 +236,7 @@ export class WarpStreamSession {
 		} catch (caught) {
 			// An abort is the user pressing stop: keep the partial answer.
 			if (!(caught instanceof DOMException && caught.name === "AbortError")) {
-				const raw = caught instanceof Error ? caught.message : "Warp request failed";
+				const raw = caught instanceof Error ? caught.message : i18n.t("warp.errors.requestFailed", { ns: "shell" });
 				// Checked against known codes, not a colon: "TypeError: Failed to fetch" is not encoded.
 				terminalError = isEncodedTurnError(raw) ? raw : encodeTurnError(undefined, raw);
 			}
