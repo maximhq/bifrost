@@ -6,6 +6,7 @@ package assetfeed
 
 import (
 	"context"
+	"io"
 	"strings"
 	"time"
 
@@ -31,12 +32,27 @@ func fullModelID(model string) string {
 	return modelPrefix + model
 }
 
-// keepModelPrefixInLargePayload stops the shared large-payload path from stripping "assetfeed/" from the
-// streamed body: it rewrites the model only when the metadata carries one. The returned func restores it.
+// keepModelPrefixInLargePayload makes the streamed body carry the same model id as the parsed path
+// (fullModelID of the model without its first provider prefix). The shared helper would strip "assetfeed/",
+// so it rewrites the model itself and then hides the model from the helper. The returned func restores the metadata.
 func keepModelPrefixInLargePayload(ctx *schemas.BifrostContext) func() {
 	meta, ok := ctx.Value(schemas.BifrostContextKeyLargePayloadMetadata).(*schemas.LargePayloadMetadata)
 	if !ok || meta == nil || !providerUtils.IsLargePayloadPassthroughEnabled(ctx) {
 		return func() {}
+	}
+	if raw := strings.TrimSpace(meta.Model); raw != "" {
+		_, model := schemas.ParseModelString(raw, schemas.AssetFeed)
+		if want := fullModelID(model); want != raw {
+			contentType, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadContentType).(string)
+			reader, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadReader).(io.Reader)
+			if strings.Contains(strings.ToLower(contentType), "application/json") && reader != nil {
+				rewritten, delta := providerUtils.RewriteLargePayloadModelInJSONPrefix(reader, raw, want)
+				ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, rewritten)
+				if size, ok := ctx.Value(schemas.BifrostContextKeyLargePayloadContentLength).(int); ok && size >= 0 {
+					ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, size+delta)
+				}
+			}
+		}
 	}
 	noModel := *meta
 	noModel.Model = ""
