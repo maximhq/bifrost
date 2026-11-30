@@ -1135,6 +1135,8 @@ func TestShouldStripReasoningAfterClientError(t *testing.T) {
 		{"anthropic retired thinking mode", "\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\" and \"output_config.effort\" instead.", 400, false},
 		{"openrouter outer envelope alone", "Provider returned error", 400, false},
 		{"openrouter after the provider lifts metadata.raw", "Provider returned error (Anthropic): messages.1.content.0: Invalid `signature` in `thinking` block", 400, true},
+		{"anthropic prefix binding mismatch", "messages.402.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". That setting requires the `thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header. This block was created as the first `thinking` block after its prompt, but another one now precedes it.", 400, false},
+		{"openrouter wrapping a prefix binding mismatch", "Provider returned error (Anthropic): messages.4.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.", 400, false},
 		{"anthropic latest-turn block is never healable", "messages.3.content.0: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.", 400, false},
 		{"unauthorized", "invalid encrypted reasoning", 401, false},
 		{"sigv4 mismatch", "The request signature we calculated does not match the signature you provided", 403, false},
@@ -1548,6 +1550,19 @@ func TestIsEncryptedReasoningRejection(t *testing.T) {
 				Error: &schemas.ErrorField{
 					Type:    schemas.Ptr("invalid_request_error"),
 					Message: "messages.1.content.0: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.",
+				},
+			},
+			want: false,
+		},
+		// A prefix binding mismatch: the signature is valid, but the content before the
+		// block changed. Stripping cannot fix it (see shouldStripReasoningAfterClientError).
+		{
+			name: "anthropic prefix binding mismatch is not an encryption refusal",
+			err: &schemas.BifrostError{
+				StatusCode: schemas.Ptr(400),
+				Error: &schemas.ErrorField{
+					Type:    schemas.Ptr("invalid_request_error"),
+					Message: "messages.402.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". That setting requires the `thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header. This block was created as the first `thinking` block after its prompt, but another one now precedes it.",
 				},
 			},
 			want: false,
@@ -3493,5 +3508,60 @@ func TestStripResponsesEncryptedContentKeepsToolSearchItems(t *testing.T) {
 	}
 	if tools := string(req.ResponsesRequest.Input[2].ToolSearchOutputTools); !strings.Contains(tools, `"f"`) {
 		t.Errorf("the loaded definitions are kept, got %s", tools)
+	}
+}
+
+// TestExecuteRequestWithRetries_PrefixBindingMismatchNeverStrips pins that a thinking
+// block bound to a different conversation is returned to the caller on the first attempt
+// with the body untouched. Stripping every thinking block and retrying gets a 200 whose new
+// block is bound to a prefix with no thinking, and the client then replays it after the
+// blocks it still holds, so every later turn fails the same way.
+func TestExecuteRequestWithRetries_PrefixBindingMismatchNeverStrips(t *testing.T) {
+	config := createTestConfig(0, time.Millisecond, time.Millisecond)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+
+	body := `{"model":"claude-sonnet-5-5","messages":[` +
+		`{"role":"user","content":"run the tests"},` +
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EsgBsig1"},{"type":"text","text":"On it."}]},` +
+		`{"role":"user","content":"continue"},` +
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"EsgBsig2"},{"type":"text","text":"Done."}]},` +
+		`{"role":"user","content":"next"}` +
+		`],"max_tokens":1024,"thinking":{"type":"adaptive"}}`
+	req := &schemas.BifrostRequest{
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.Azure,
+			Model:    "claude-sonnet-5-5",
+			Input: []schemas.ResponsesMessage{{
+				Role:    new(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: new("next")},
+			}},
+			RawRequestBody: []byte(body),
+		},
+	}
+
+	attempts := 0
+	handler := func(_ schemas.Key) (string, *schemas.BifrostError) {
+		attempts++
+		return "", &schemas.BifrostError{
+			StatusCode: schemas.Ptr(400),
+			Error: &schemas.ErrorField{
+				Type:    schemas.Ptr("invalid_request_error"),
+				Message: "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". That setting requires the `thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header. This block was created as the first `thinking` block after its prompt, but another one now precedes it.",
+			},
+		}
+	}
+	_, err := executeRequestWithRetries(ctx, config, handler, nil,
+		schemas.ResponsesStreamRequest, schemas.Azure, "claude-sonnet-5-5", req, NewDefaultLogger(schemas.LogLevelError))
+	if err == nil {
+		t.Fatal("expected the prefix binding refusal to be returned to the caller")
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts)
+	}
+	if got := string(req.ResponsesRequest.RawRequestBody); got != body {
+		t.Errorf("the request body was rewritten although no retry was spent:\n got %s\nwant %s", got, body)
 	}
 }
