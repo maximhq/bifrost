@@ -3518,7 +3518,10 @@ func (provider *AnthropicProvider) Passthrough(
 	if key.Value.GetValue() != "" {
 		setKeyAuth(fasthttpReq, key)
 	}
-	fasthttpReq.Header.Set("anthropic-version", provider.apiVersion)
+	// Keep the caller's anthropic-version: it selects API behavior on passthrough.
+	if len(fasthttpReq.Header.Peek("anthropic-version")) == 0 {
+		fasthttpReq.Header.Set("anthropic-version", provider.apiVersion)
+	}
 
 	fasthttpReq.SetBody(req.Body)
 
@@ -3598,7 +3601,10 @@ func (provider *AnthropicProvider) PassthroughStream(
 	if key.Value.GetValue() != "" {
 		setKeyAuth(fasthttpReq, key)
 	}
-	fasthttpReq.Header.Set("anthropic-version", provider.apiVersion)
+	// Keep the caller's anthropic-version: it selects API behavior on passthrough.
+	if len(fasthttpReq.Header.Peek("anthropic-version")) == 0 {
+		fasthttpReq.Header.Set("anthropic-version", provider.apiVersion)
+	}
 
 	fasthttpReq.SetBody(req.Body)
 
