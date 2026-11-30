@@ -1,6 +1,7 @@
 package assetfeed_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -244,5 +245,58 @@ func TestAssetFeedUnsupportedOperations(t *testing.T) {
 	}
 	if reqs := captured(); len(reqs) != 0 {
 		t.Errorf("expected no upstream requests, got %d", len(reqs))
+	}
+}
+
+// TestAssetFeedLargePayloadKeepsModelPrefix checks that large-payload passthrough sends the full model id upstream,
+// like the parsed path. The shared handler would otherwise strip the "assetfeed/" prefix from the streamed body.
+func TestAssetFeedLargePayloadKeepsModelPrefix(t *testing.T) {
+	cases := []struct {
+		name, path, model string
+		call              func(p *assetfeed.AssetFeedProvider, ctx *schemas.BifrostContext) *schemas.BifrostError
+	}{
+		{"chat", "/api/v1/models/chat/completions", "assetfeed/assetfeed-ocr-v1", func(p *assetfeed.AssetFeedProvider, ctx *schemas.BifrostContext) *schemas.BifrostError {
+			_, err := p.ChatCompletion(ctx, testKey(), &schemas.BifrostChatRequest{Provider: schemas.AssetFeed, Model: "assetfeed-ocr-v1"})
+			return err
+		}},
+		{"rerank", "/api/v1/models/rerank", "assetfeed/assetfeed-rerank-v1", func(p *assetfeed.AssetFeedProvider, ctx *schemas.BifrostContext) *schemas.BifrostError {
+			_, err := p.Rerank(ctx, testKey(), &schemas.BifrostRerankRequest{Provider: schemas.AssetFeed, Model: "assetfeed-rerank-v1"})
+			return err
+		}},
+		{"embedding", "/api/v1/models/embeddings", "assetfeed/assetfeed-embed-v1", func(p *assetfeed.AssetFeedProvider, ctx *schemas.BifrostContext) *schemas.BifrostError {
+			_, err := p.Embedding(ctx, testKey(), &schemas.BifrostEmbeddingRequest{Provider: schemas.AssetFeed, Model: "assetfeed-embed-v1"})
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider, captured := newMockAssetFeed(t, map[string]http.HandlerFunc{
+				"POST " + tc.path: jsonResponse(`{"results":[],"data":[],"choices":[],"usage":{}}`),
+			})
+			body := []byte(`{"model":"` + tc.model + `","input":"x"}`)
+			ctx := testContext(t)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, bytes.NewReader(body))
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, len(body))
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentType, "application/json")
+			meta := &schemas.LargePayloadMetadata{Model: tc.model}
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadMetadata, meta)
+
+			tc.call(provider, ctx)
+
+			reqs := captured()
+			if len(reqs) != 1 {
+				t.Fatalf("expected 1 upstream request, got %d", len(reqs))
+			}
+			if got := reqs[0].body["model"]; got != tc.model {
+				t.Errorf("upstream model = %v, want %s", got, tc.model)
+			}
+			if meta.Model != tc.model {
+				t.Errorf("context metadata model was changed to %q", meta.Model)
+			}
+			if ctx.Value(schemas.BifrostContextKeyLargePayloadMetadata) != meta {
+				t.Error("context metadata was not restored")
+			}
+		})
 	}
 }

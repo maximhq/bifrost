@@ -31,6 +31,19 @@ func fullModelID(model string) string {
 	return modelPrefix + model
 }
 
+// keepModelPrefixInLargePayload stops the shared large-payload path from stripping "assetfeed/" from the
+// streamed body: it rewrites the model only when the metadata carries one. The returned func restores it.
+func keepModelPrefixInLargePayload(ctx *schemas.BifrostContext) func() {
+	meta, ok := ctx.Value(schemas.BifrostContextKeyLargePayloadMetadata).(*schemas.LargePayloadMetadata)
+	if !ok || meta == nil || !providerUtils.IsLargePayloadPassthroughEnabled(ctx) {
+		return func() {}
+	}
+	noModel := *meta
+	noModel.Model = ""
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadMetadata, &noModel)
+	return func() { ctx.SetValue(schemas.BifrostContextKeyLargePayloadMetadata, meta) }
+}
+
 // AssetFeedProvider implements the Provider interface for AssetFeed's API.
 type AssetFeedProvider struct {
 	logger              schemas.Logger        // Logger for provider operations
@@ -115,6 +128,7 @@ func (provider *AssetFeedProvider) TextCompletionStream(ctx *schemas.BifrostCont
 // ChatCompletion performs a non-streaming chat completion request. AssetFeed uses it for the OCR model,
 // which takes image_url parts and returns the text in the images.
 func (provider *AssetFeedProvider) ChatCompletion(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	defer keepModelPrefixInLargePayload(ctx)()
 	upstream := *request
 	upstream.Model = fullModelID(request.Model)
 	return openai.HandleOpenAIChatCompletionRequest(
@@ -152,6 +166,7 @@ func (provider *AssetFeedProvider) ResponsesStream(ctx *schemas.BifrostContext, 
 // Embedding performs an embedding request to the AssetFeed API.
 // `input_type` ("query" or "document") goes through the request's extra params.
 func (provider *AssetFeedProvider) Embedding(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+	defer keepModelPrefixInLargePayload(ctx)()
 	upstream := *request
 	upstream.Model = fullModelID(request.Model)
 	return openai.HandleOpenAIEmbeddingRequest(
@@ -192,6 +207,7 @@ func (provider *AssetFeedProvider) TranscriptionStream(ctx *schemas.BifrostConte
 
 // Rerank performs a rerank request to the AssetFeed API.
 func (provider *AssetFeedProvider) Rerank(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostRerankRequest) (*schemas.BifrostRerankResponse, *schemas.BifrostError) {
+	defer keepModelPrefixInLargePayload(ctx)()
 	upstream := *request
 	upstream.Model = fullModelID(request.Model)
 	response, err := openai.HandleOpenAIRerankRequest(
