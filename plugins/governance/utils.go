@@ -476,6 +476,14 @@ func (p *GovernancePlugin) objectOwnershipEnforced() bool {
 	return p.objectOwnershipEnforcedFn == nil || p.objectOwnershipEnforcedFn()
 }
 
+// excludeCachedTokens reports whether token rate limits skip the prompt tokens the provider served
+// from its prefix cache (client.exclude_cached_tokens_from_rate_limits). Unlike
+// objectOwnershipEnforced it is off unless configured on: a build that constructs Config without
+// the getter keeps the historical count.
+func (p *GovernancePlugin) excludeCachedTokens() bool {
+	return p.excludeCachedTokensFromRateLimitsFn != nil && p.excludeCachedTokensFromRateLimitsFn()
+}
+
 // candidateExclusionReason is what a routing log says about a candidate governance would not fund.
 //
 // Routing logs are read by whoever made the request, so this says what happened in plain words rather

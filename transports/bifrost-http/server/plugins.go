@@ -95,6 +95,24 @@ func loggingPluginConfig(pluginConfig any, bifrostConfig *lib.Config) (*logging.
 	return loggingConfig, nil
 }
 
+// governancePluginConfig decodes the governance plugin config into a copy, so the caller's config is left as it was,
+// and sets the fields that always come from the transport: the getters that read the live client config (a reload
+// decodes the stored plugin config, which cannot carry them since they are json:"-") and the log timestamp precision
+// of the transport's log store.
+func governancePluginConfig(pluginConfig any, bifrostConfig *lib.Config) (*governance.Config, error) {
+	decoded, err := MarshalPluginConfig[governance.Config](pluginConfig)
+	if err != nil {
+		return nil, err
+	}
+	var governanceConfig governance.Config
+	if decoded != nil {
+		governanceConfig = *decoded
+	}
+	governanceConfig.ExcludeCachedTokensFromRateLimits = bifrostConfig.ShouldExcludeCachedTokensFromRateLimits
+	governanceConfig.LogTimestampPrecision = GovernanceLogTimestampPrecision(bifrostConfig)
+	return &governanceConfig, nil
+}
+
 // loadBuiltinPlugin instantiates a built-in plugin by name
 func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifrostConfig *lib.Config) (schemas.BasePlugin, error) {
 	switch name {
@@ -138,15 +156,11 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 			bifrostConfig.ConfigStore, bifrostConfig.ModelCatalog, bifrostConfig.MCPCatalog)
 
 	case governance.PluginName:
-		governanceConfig, err := MarshalPluginConfig[governance.Config](pluginConfig)
+		governanceConfig, err := governancePluginConfig(pluginConfig, bifrostConfig)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal governance plugin config: %w", err)
 		}
-		// A copy, so the caller's config is left as it was; the log timestamp precision is always
-		// the transport's log store's.
-		withPrecision := *governanceConfig
-		withPrecision.LogTimestampPrecision = GovernanceLogTimestampPrecision(bifrostConfig)
-		governancePlugin, err := governance.Init(ctx, &withPrecision, logger, bifrostConfig.ConfigStore,
+		governancePlugin, err := governance.Init(ctx, governanceConfig, logger, bifrostConfig.ConfigStore,
 			bifrostConfig.LiveStore, bifrostConfig.ModelCatalog, bifrostConfig.MCPCatalog)
 		if err != nil {
 			return nil, err
@@ -305,7 +319,8 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 			RequiredHeaders:       &s.Config.ClientConfig.RequiredHeaders,
 			DisableAutoToolInject: &s.Config.ClientConfig.MCPDisableAutoToolInject,
 
-			ObjectOwnershipEnforced: s.Config.ShouldEnforceVKObjectOwnership,
+			ObjectOwnershipEnforced:           s.Config.ShouldEnforceVKObjectOwnership,
+			ExcludeCachedTokensFromRateLimits: s.Config.ShouldExcludeCachedTokensFromRateLimits,
 		}
 		s.registerPluginWithStatus(ctx, governance.PluginName, nil, config, false)
 	} else {
