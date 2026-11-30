@@ -643,9 +643,7 @@ func TestGeminiResponses_MidConversationUnsignedReasoningIsPreserved(t *testing.
 	assert.Equal(t, "user", out.Contents[2].Role)
 }
 
-// A trailing function_call_output that omits call_id used to bypass the in-loop end-of-slice
-// flush, dropping every preceding pending functionResponse and leaving contents ending on the
-// model's functionCall turn.
+// Pending function responses must flush even when the final function_call_output omits call_id.
 func TestGeminiResponses_TrailingFunctionCallOutputWithoutCallIDFlushesPending(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	userRole := schemas.ResponsesInputMessageRoleUser
@@ -752,4 +750,131 @@ func TestGeminiResponses_FunctionCallOutputFlushesBeforeReasoning(t *testing.T) 
 	assert.Equal(t, "model", out.Contents[3].Role)
 	assert.True(t, out.Contents[3].Parts[0].Thought)
 	assert.Equal(t, "user", out.Contents[4].Role)
+}
+
+func BenchmarkConvertResponsesMessagesToGeminiContents_TrailingReasoningAndFunctionOutputs(b *testing.B) {
+	userRole := schemas.ResponsesInputMessageRoleUser
+	assistantRole := schemas.ResponsesInputMessageRoleAssistant
+	msgType := schemas.ResponsesMessageTypeMessage
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+	callType := schemas.ResponsesMessageTypeFunctionCall
+	outputType := schemas.ResponsesMessageTypeFunctionCallOutput
+
+	ordinary := make([]schemas.ResponsesMessage, 0, 21)
+	for i := 0; i < 10; i++ {
+		ordinary = append(ordinary,
+			schemas.ResponsesMessage{
+				Role:    &userRole,
+				Type:    &msgType,
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Question")},
+			},
+			schemas.ResponsesMessage{
+				Role:    &assistantRole,
+				Type:    &msgType,
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Answer")},
+			},
+		)
+	}
+	ordinary = append(ordinary, schemas.ResponsesMessage{
+		Role:    &userRole,
+		Type:    &msgType,
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Follow-up")},
+	})
+
+	trailing50 := make([]schemas.ResponsesMessage, 0, len(ordinary)+50)
+	trailing50 = append(trailing50, ordinary...)
+	for i := 0; i < 50; i++ {
+		trailing50 = append(trailing50, schemas.ResponsesMessage{
+			Type: &reasoningType,
+			ResponsesReasoning: &schemas.ResponsesReasoning{
+				Summary: []schemas.ResponsesReasoningSummary{{Type: "summary_text", Text: "Step summary."}},
+			},
+		})
+	}
+
+	missingCallID := []schemas.ResponsesMessage{
+		{
+			Role:    &userRole,
+			Type:    &msgType,
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Run tool")},
+		},
+		{
+			Type: &callType,
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				Name:      schemas.Ptr("echo"),
+				CallID:    schemas.Ptr("call_1"),
+				Arguments: schemas.Ptr(`{"x":"a"}`),
+			},
+		},
+		{
+			Type: &outputType,
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("call_1"),
+				Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("ok")},
+			},
+		},
+		{
+			Type: &outputType,
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				Name:   schemas.Ptr("synthetic_output"),
+				Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("extra")},
+			},
+		},
+	}
+
+	fcoBeforeReasoning := []schemas.ResponsesMessage{
+		{
+			Role:    &userRole,
+			Type:    &msgType,
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Run tool")},
+		},
+		{
+			Type: &callType,
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				Name:      schemas.Ptr("echo"),
+				CallID:    schemas.Ptr("call_1"),
+				Arguments: schemas.Ptr(`{"x":"a"}`),
+			},
+		},
+		{
+			Type: &outputType,
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr("call_1"),
+				Output: &schemas.ResponsesToolMessageOutputStruct{ResponsesToolCallOutputStr: schemas.Ptr("ok")},
+			},
+		},
+		{
+			Type: &reasoningType,
+			ResponsesReasoning: &schemas.ResponsesReasoning{
+				Summary: []schemas.ResponsesReasoningSummary{{Type: "summary_text", Text: "Considering output."}},
+			},
+		},
+		{
+			Role:    &userRole,
+			Type:    &msgType,
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Continue")},
+		},
+	}
+
+	cases := []struct {
+		name  string
+		input []schemas.ResponsesMessage
+	}{
+		{name: "ordinary_history", input: ordinary},
+		{name: "trailing_unsigned_reasoning_50", input: trailing50},
+		{name: "trailing_fco_missing_call_id", input: missingCallID},
+		{name: "fco_followed_by_reasoning", input: fcoBeforeReasoning},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				contents, _, err := convertResponsesMessagesToGeminiContents(tc.input, "gemini-3.7-flash", schemas.Vertex)
+				if err != nil || len(contents) == 0 {
+					b.Fatalf("unexpected result: len=%d err=%v", len(contents), err)
+				}
+			}
+		})
+	}
 }
