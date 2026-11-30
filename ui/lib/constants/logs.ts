@@ -39,6 +39,7 @@ export const KnownProvidersNames = [
 	"machgen",
 	"baseten",
 	"kimchi",
+	"assetfeed",
 	"databricks",
 	"cloudflare",
 	"github-copilot",
@@ -83,6 +84,7 @@ export const EmbeddingSupportedProviders: readonly ProviderName[] = [
 	"byteplus",
 	"baseten",
 	"kimchi",
+	"assetfeed",
 	"github-copilot",
 ] as const;
 
@@ -209,6 +211,7 @@ export const ProviderLabels: Record<ProviderName, string> = {
 	machgen: "MachGen",
 	baseten: "Baseten",
 	kimchi: "Kimchi",
+	assetfeed: "AssetFeed",
 	databricks: "Databricks",
 	cloudflare: "Cloudflare",
 	"github-copilot": "GitHub Copilot",

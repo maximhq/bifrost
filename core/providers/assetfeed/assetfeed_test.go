@@ -1,0 +1,248 @@
+package assetfeed_test
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/providers/assetfeed"
+	"github.com/maximhq/bifrost/core/schemas"
+)
+
+type capturedRequest struct {
+	method string
+	path   string
+	auth   string
+	body   map[string]any
+}
+
+// newMockAssetFeed starts a server that records each request and replies with the handler registered for "METHOD /path".
+func newMockAssetFeed(t *testing.T, handlers map[string]http.HandlerFunc) (*assetfeed.AssetFeedProvider, func() []capturedRequest) {
+	t.Helper()
+	var mu sync.Mutex
+	var captured []capturedRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := map[string]any{}
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		captured = append(captured, capturedRequest{method: r.Method, path: r.URL.Path, auth: r.Header.Get("Authorization"), body: body})
+		mu.Unlock()
+		if handler, ok := handlers[r.Method+" "+r.URL.Path]; ok {
+			handler(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	provider, err := assetfeed.NewAssetFeedProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{
+			BaseURL:                        server.URL + "/api/v1/models/",
+			DefaultRequestTimeoutInSeconds: 10,
+			AllowPrivateNetwork:            true,
+		},
+	}, bifrost.NewNoOpLogger())
+	if err != nil {
+		t.Fatalf("NewAssetFeedProvider: %v", err)
+	}
+	return provider, func() []capturedRequest {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]capturedRequest(nil), captured...)
+	}
+}
+
+func jsonResponse(body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}
+}
+
+func testContext(t *testing.T) *schemas.BifrostContext {
+	t.Helper()
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func testKey() schemas.Key {
+	return schemas.Key{Value: *schemas.NewSecretVar("test-key"), Models: []string{"*"}}
+}
+
+// TestAssetFeedDefaultBaseURL checks that the constructor fills in AssetFeed's base URL when the config leaves it empty.
+func TestAssetFeedDefaultBaseURL(t *testing.T) {
+	config := &schemas.ProviderConfig{}
+	if _, err := assetfeed.NewAssetFeedProvider(config, bifrost.NewNoOpLogger()); err != nil {
+		t.Fatalf("NewAssetFeedProvider: %v", err)
+	}
+	want := "https://api.assetfeed.com/api/v1/models"
+	if config.NetworkConfig.BaseURL != want {
+		t.Fatalf("BaseURL = %q, want %q", config.NetworkConfig.BaseURL, want)
+	}
+}
+
+// TestAssetFeedEmbedding pins the path, the bearer key, the full model id and the input_type extra param.
+func TestAssetFeedEmbedding(t *testing.T) {
+	provider, captured := newMockAssetFeed(t, map[string]http.HandlerFunc{
+		"POST /api/v1/models/embeddings": jsonResponse(`{"object":"list","model":"assetfeed/assetfeed-embed-v1","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":1,"total_tokens":1}}`),
+	})
+	ctx := testContext(t)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+
+	resp, err := provider.Embedding(ctx, testKey(), &schemas.BifrostEmbeddingRequest{
+		Provider: schemas.AssetFeed,
+		Model:    "assetfeed-embed-v1",
+		Input: []schemas.EmbeddingInputItem{
+			{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: schemas.Ptr("hi")}}},
+		},
+		Params: &schemas.EmbeddingParameters{
+			Dimensions:  schemas.Ptr(512),
+			ExtraParams: map[string]interface{}{"input_type": "query"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Embedding: %v", err.Error.Message)
+	}
+	if resp == nil || len(resp.Data) != 1 {
+		t.Fatalf("unexpected embedding response: %#v", resp)
+	}
+
+	reqs := captured()
+	if len(reqs) != 1 {
+		t.Fatalf("expected 1 upstream request, got %d", len(reqs))
+	}
+	got := reqs[0]
+	if got.auth != "Bearer test-key" {
+		t.Errorf("Authorization = %q, want Bearer test-key", got.auth)
+	}
+	if got.body["model"] != "assetfeed/assetfeed-embed-v1" {
+		t.Errorf("model = %v, want assetfeed/assetfeed-embed-v1", got.body["model"])
+	}
+	if got.body["input_type"] != "query" {
+		t.Errorf("input_type = %v, want query", got.body["input_type"])
+	}
+	if got.body["dimensions"] != float64(512) {
+		t.Errorf("dimensions = %v, want 512", got.body["dimensions"])
+	}
+}
+
+// TestAssetFeedRerank checks the Cohere-style body and that results come back sorted by score.
+func TestAssetFeedRerank(t *testing.T) {
+	provider, captured := newMockAssetFeed(t, map[string]http.HandlerFunc{
+		"POST /api/v1/models/rerank": jsonResponse(`{"results":[{"index":0,"relevance_score":0.1},{"index":1,"relevance_score":0.9}]}`),
+	})
+
+	resp, err := provider.Rerank(testContext(t), testKey(), &schemas.BifrostRerankRequest{
+		Provider:  schemas.AssetFeed,
+		Model:     "assetfeed/assetfeed-rerank-v1",
+		Query:     "rate decision",
+		Documents: []schemas.RerankDocument{{Text: "weather"}, {Text: "central bank raises rates"}},
+		Params:    &schemas.RerankParameters{TopN: schemas.Ptr(2)},
+	})
+	if err != nil {
+		t.Fatalf("Rerank: %v", err.Error.Message)
+	}
+	if len(resp.Results) != 2 || resp.Results[0].Index != 1 || resp.Results[0].RelevanceScore != 0.9 {
+		t.Fatalf("unexpected rerank results: %#v", resp.Results)
+	}
+	if resp.Model != "assetfeed/assetfeed-rerank-v1" {
+		t.Errorf("response model = %q", resp.Model)
+	}
+
+	reqs := captured()
+	if len(reqs) != 1 {
+		t.Fatalf("expected 1 upstream request, got %d", len(reqs))
+	}
+	body := reqs[0].body
+	if body["model"] != "assetfeed/assetfeed-rerank-v1" {
+		t.Errorf("model = %v, want assetfeed/assetfeed-rerank-v1 (no doubled prefix)", body["model"])
+	}
+	if body["query"] != "rate decision" || body["top_n"] != float64(2) {
+		t.Errorf("unexpected body: %#v", body)
+	}
+	if docs, _ := body["documents"].([]any); len(docs) != 2 {
+		t.Errorf("documents = %#v", body["documents"])
+	}
+}
+
+// TestAssetFeedOCRChat checks that an image_url part reaches the chat completions path unchanged.
+func TestAssetFeedOCRChat(t *testing.T) {
+	provider, captured := newMockAssetFeed(t, map[string]http.HandlerFunc{
+		"POST /api/v1/models/chat/completions": jsonResponse(`{"id":"c1","object":"chat.completion","created":1,"model":"assetfeed/assetfeed-ocr-v1","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"TOTAL 42.00"}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`),
+	})
+
+	resp, err := provider.ChatCompletion(testContext(t), testKey(), &schemas.BifrostChatRequest{
+		Provider: schemas.AssetFeed,
+		Model:    "assetfeed-ocr-v1",
+		Input: []schemas.ChatMessage{{
+			Role: schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{
+				Type:           schemas.ChatContentBlockTypeImage,
+				ImageURLStruct: &schemas.ChatInputImage{URL: "data:image/png;base64,AAAA"},
+			}}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion: %v", err.Error.Message)
+	}
+	if len(resp.Choices) != 1 || resp.Choices[0].Message == nil || resp.Choices[0].Message.Content == nil || *resp.Choices[0].Message.Content.ContentStr != "TOTAL 42.00" {
+		t.Fatalf("unexpected chat response: %#v", resp)
+	}
+
+	reqs := captured()
+	if len(reqs) != 1 {
+		t.Fatalf("expected 1 upstream request, got %d", len(reqs))
+	}
+	body := reqs[0].body
+	if body["model"] != "assetfeed/assetfeed-ocr-v1" {
+		t.Errorf("model = %v, want assetfeed/assetfeed-ocr-v1", body["model"])
+	}
+	msgs, _ := body["messages"].([]any)
+	if len(msgs) != 1 {
+		t.Fatalf("messages = %#v", body["messages"])
+	}
+	parts, _ := msgs[0].(map[string]any)["content"].([]any)
+	if len(parts) != 1 || parts[0].(map[string]any)["type"] != "image_url" {
+		t.Errorf("content = %#v, want one image_url part", msgs[0])
+	}
+}
+
+// TestAssetFeedListModels checks that listing models calls the public models path.
+func TestAssetFeedListModels(t *testing.T) {
+	provider, captured := newMockAssetFeed(t, map[string]http.HandlerFunc{
+		"GET /api/v1/models/models": jsonResponse(`{"object":"list","data":[{"id":"assetfeed/assetfeed-rerank-v1","object":"model","owned_by":"assetfeed"}]}`),
+	})
+	if _, err := provider.ListModels(testContext(t), []schemas.Key{testKey()}, &schemas.BifrostListModelsRequest{Provider: schemas.AssetFeed}); err != nil {
+		t.Fatalf("ListModels: %v", err.Error.Message)
+	}
+	if reqs := captured(); len(reqs) != 1 || reqs[0].method != "GET" {
+		t.Fatalf("unexpected upstream requests: %#v", reqs)
+	}
+}
+
+// TestAssetFeedUnsupportedOperations checks that operations AssetFeed does not serve fail without a network call.
+func TestAssetFeedUnsupportedOperations(t *testing.T) {
+	provider, captured := newMockAssetFeed(t, nil)
+	ctx := testContext(t)
+
+	if _, err := provider.TextCompletion(ctx, testKey(), &schemas.BifrostTextCompletionRequest{Provider: schemas.AssetFeed, Model: "assetfeed-ocr-v1"}); err == nil {
+		t.Error("TextCompletion: expected an unsupported-operation error")
+	}
+	if _, err := provider.ChatCompletionStream(ctx, nil, nil, testKey(), &schemas.BifrostChatRequest{Provider: schemas.AssetFeed, Model: "assetfeed-ocr-v1"}); err == nil {
+		t.Error("ChatCompletionStream: expected an unsupported-operation error")
+	}
+	if _, err := provider.Responses(ctx, testKey(), &schemas.BifrostResponsesRequest{Provider: schemas.AssetFeed, Model: "assetfeed-ocr-v1"}); err == nil {
+		t.Error("Responses: expected an unsupported-operation error")
+	}
+	if reqs := captured(); len(reqs) != 0 {
+		t.Errorf("expected no upstream requests, got %d", len(reqs))
+	}
+}

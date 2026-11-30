@@ -93,6 +93,7 @@ const (
 	MachGen       ModelProvider = "machgen"
 	Baseten       ModelProvider = "baseten"
 	Kimchi        ModelProvider = "kimchi"
+	AssetFeed     ModelProvider = "assetfeed"
 	Soniox        ModelProvider = "soniox"
 )
 
@@ -150,6 +151,7 @@ var StandardProviders = []ModelProvider{
 	MachGen,
 	Baseten,
 	Kimchi,
+	AssetFeed,
 	Soniox,
 }
 
