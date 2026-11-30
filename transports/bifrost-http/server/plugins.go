@@ -168,7 +168,7 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 		// configuration.
 		routingConfig.Sessions = bifrostConfig.SharedTables.Sessions
 		routingConfig.Warm = bifrostConfig.SharedTables.Warm
-		// Routing rules read the virtual key and its live budget/rate-limit usage, so the
+		// Model router conditions read the virtual key and its live budget/rate-limit usage, so the
 		// governance plugin must already be registered when this runs.
 		governancePlugin, err := lib.FindPluginAs[governance.BaseGovernancePlugin](bifrostConfig, governancePluginNameFromContext(ctx))
 		if err != nil {
@@ -313,9 +313,9 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	}
 	s.Config.SetPluginOrderInfo(governance.PluginName, builtinPlacement, schemas.Ptr(4))
 
-	// 5. Routing rules. Runs after governance so rules evaluate against a fully stamped
-	// context, and drives the rest of the routing pipeline itself: it publishes the virtual
-	// key's provider allowlist and load balances its providers once a rule has decided.
+	// 5. Model routers. Runs after governance so router conditions evaluate against a fully
+	// stamped context, and drives the rest of the routing pipeline itself: it publishes the
+	// virtual key's provider allowlist and load balances its providers once a router has decided.
 	if s.Config.IsPluginLoaded(s.getGovernancePluginName()) {
 		config := &routing.Config{
 			ChainMaxDepth: &s.Config.ClientConfig.RoutingChainMaxDepth,
@@ -368,8 +368,8 @@ func (s *BifrostHTTPServer) loadBuiltinPlugins(ctx context.Context) error {
 	s.Config.SetPluginOrderInfo(maxim.PluginName, builtinPlacement, schemas.Ptr(9))
 
 	// 10. ModelCatalogResolver (last routing layer — fills req.Provider from catalog only when
-	// no earlier routing plugin (governance routing rules, governance VK LB, enterprise LB)
-	// already set one. CEL rules can still match on provider == "" because this runs last.
+	// no earlier routing plugin (model routers, governance VK LB, enterprise LB)
+	// already set one. Router conditions can still match on provider == "" because this runs last.
 	// Requires a model catalog; only register when one is configured.
 	if s.Config.ModelCatalog != nil {
 		s.registerPluginWithStatus(ctx, modelcatalogresolver.PluginName, nil, nil, false)

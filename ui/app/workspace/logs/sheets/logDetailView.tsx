@@ -49,7 +49,7 @@ import {
 } from "@/lib/constants/logs";
 import { getLogRoutingPanel } from "@/lib/registries/logs";
 import { useGetLogsQuery, useGetProvidersQuery, useGetUserAgentMappingsQuery } from "@/lib/store";
-import { COMPLEXITY_MECHANISM_LABELS } from "@/lib/types/complexityRouter";
+import { COMPLEXITY_MECHANISM_LABELS } from "@/lib/types/modelRouters";
 import {
 	BatchRequestCounts,
 	ContentBlock,

@@ -480,7 +480,7 @@
 		"modelDiscoveryIntervalHelp": "Fréquence à laquelle la liste de modèles de chaque fournisseur est rechargée en arrière-plan, afin que les modèles qu’un fournisseur commence à servir deviennent disponibles sans redémarrage. Définissez 0 pour désactiver et n’actualiser que depuis la page Fournisseurs.",
 		"modelDiscoveryOffHelp": "La découverte en arrière-plan est désactivée. Les listes de modèles ne sont mises à jour qu’au démarrage, lors des changements de clés, et lors d’un rafraîchissement manuel.",
 		"routingChainMaxDepth": "Profondeur max. de la chaîne de routage",
-		"routingChainMaxDepthHelp": "Nombre maximal d’évaluations de règles de routage chaînées par requête. Empêche les boucles infinies dues à des définitions de règles circulaires.",
+		"routingChainMaxDepthHelp": "Nombre maximal de fois où le choix d’un routeur de modèles chaîné est routé à nouveau par requête. Empêche les boucles entre routeurs qui s’enchaînent les uns aux autres.",
 		"urlScheme": "L’URL doit commencer par http://, https:// ou file://",
 		"pricingSyncRequired": "L’intervalle de synchronisation de la tarification est requis",
 		"pricingSyncMin": "L’intervalle de synchronisation doit être d’au moins 1 heure",
@@ -1103,14 +1103,14 @@
 			"title": "Outils de configuration",
 			"description": "Warp peut lire la configuration de Bifrost. Choisissez quels types de modification il peut aussi effectuer ; chacun attend toujours la confirmation de l'utilisateur.",
 			"reads": "Lire la configuration",
-			"readsHelp": "Fournisseurs, clés virtuelles, équipes, budgets, règles de routage et le reste.",
+			"readsHelp": "Fournisseurs, clés virtuelles, équipes, budgets, routeurs de modèles et le reste.",
 			"alwaysOn": "Toujours actif",
 			"size_one": "{{count}} outil · ~{{tokens}} jetons",
 			"size_other": "{{count}} outils · ~{{tokens}} jetons",
 			"kinds": {
 				"create": {
 					"label": "Créer",
-					"help": "Ajouter des clés virtuelles, des équipes, des règles de routage, etc."
+					"help": "Ajouter des clés virtuelles, des équipes, des routeurs de modèles, etc."
 				},
 				"update": {
 					"label": "Mettre à jour",
@@ -1133,7 +1133,7 @@
 		"mcpNotice": {
 			"title": "Warp passe désormais par le Bifrost MCP",
 			"intro": "Voici ce qui change et les paramètres qui le contrôlent.",
-			"changeReads": "Lit votre configuration : fournisseurs, clés virtuelles, équipes, budgets, règles de routage, etc.",
+			"changeReads": "Lit votre configuration : fournisseurs, clés virtuelles, équipes, budgets, routeurs de modèles, etc.",
 			"changeWrites": "N'effectue que les modifications qu'un administrateur autorise dans les paramètres de Warp, chacune après confirmation de l'utilisateur. Par défaut, il ne fait que lire.",
 			"changeAccess": "Utilise les autorisations propres à chaque utilisateur et envoie ce qu'il lit au fournisseur de modèles de Warp, sans les valeurs des clés virtuelles.",
 			"settingsHeading": "Vos paramètres",

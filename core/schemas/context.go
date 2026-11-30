@@ -1102,7 +1102,7 @@ func (bc *BifrostContext) CalculateCostBreakdown(resp *BifrostResponse) *Bifrost
 // AppendRoutingEngineLog appends a routing engine log entry to the context.
 // Parameters:
 //   - ctx: The Bifrost context
-//   - engineName: Name of the routing engine (e.g., "governance", "routing-rule")
+//   - engineName: Name of the routing engine (e.g., "governance", "model-router")
 //   - message: Human-readable log message describing the decision/action
 func (bc *BifrostContext) AppendRoutingEngineLog(engineName string, level LogLevel, message string) {
 	entry := RoutingEngineLogEntry{

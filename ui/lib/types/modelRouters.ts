@@ -1,10 +1,11 @@
 /**
- * Complexity Router Type Definitions
- * Mirrors the AnalyzerConfig shape exchanged with /governance/complexity-analyzer-config.
+ * Model router type definitions: routers, their classifier configuration
+ * (AnalyzerConfig), targets, routing and phrase suggestions, as exchanged
+ * with /routing/model-routers.
  */
 
 import i18n from "@/lib/i18n";
-import type { RoutingFallbackWire, RoutingRule } from "@/lib/types/routingRules";
+import type { RoutingFallbackWire } from "@/lib/types/routing";
 import type { ParseKeys } from "i18next";
 import type { RuleGroupType } from "react-querybuilder";
 
@@ -89,9 +90,7 @@ export interface SessionConfig {
 }
 
 // Phrase suggestions: samples classified requests' vectors so suggestions can
-// cluster real traffic. Edited through config.json and the API until the
-// suggestions page exists; the complexity router page carries it through
-// saves unchanged.
+// cluster real traffic.
 // Runs start at start_at and repeat every interval after it; start_at sets
 // the time of day.
 export interface SuggestionsSchedule {
@@ -259,10 +258,10 @@ export interface ModelRouterList {
 	offset?: number;
 }
 
-// ModelRouterListQuery pages, searches and filters the routers list, as the
-// routing rule list was paged. enabled lists only the routers on (true) or off
-// (false). include_keywords: false leaves each router's classifier keywords
-// out, for a list that does not show them.
+// ModelRouterListQuery pages, searches and filters the routers list. enabled
+// lists only the routers on (true) or off (false). include_keywords: false
+// leaves each router's classifier keywords out, for a list that does not show
+// them.
 export interface ModelRouterListQuery {
 	limit?: number;
 	offset?: number;
@@ -281,7 +280,7 @@ export const COMPLEXITY_TIER_VALUES = ["SIMPLE", "MEDIUM", "COMPLEX"] as const;
 export const LEGACY_COMPLEXITY_TIER_VALUES = ["REASONING"] as const;
 
 // Mirrors the complexity_mechanism values recorded by the gateway (plugins/governance/complexity).
-// "skipped" means classification was demanded by a routing rule but produced no tier.
+// "skipped" means a router asked for classification but it produced no tier.
 // The filter offers exactly these, with no legacy entry alongside them (unlike
 // LEGACY_COMPLEXITY_TIER_VALUES): the complexity_mechanism column ships with the
 // semantic classifier, so no row was ever written with the retired "lexical"
@@ -819,7 +818,7 @@ export interface ModelRouterTarget {
  */
 export interface ModelRouterRouting {
 	enabled: boolean;
-	scope: RoutingRule["scope"];
+	scope: "global" | "team" | "customer" | "virtual_key" | "user";
 	scope_id?: string | null;
 	/** Empty takes every request in the scope. Cannot use complexity_tier. */
 	cel_expression?: string;

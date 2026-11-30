@@ -362,7 +362,7 @@ export default function Providers() {
 											{/* A custom provider has no logo of its own, so it shows its base format's. Decision-model
 											    providers (Laya, Nimble, Clef) are the one exception: they get their model family's logo
 											    instead of Typesafe's. See lib/utils/decisionModelProviders.ts; that logic is specific to the
-											    Complexity Router's decision models, not a general custom-provider icon. */}
+											    decision models that classifier routers use, not a general custom-provider icon. */}
 											<RenderProviderIcon
 												provider={
 													(isCustom

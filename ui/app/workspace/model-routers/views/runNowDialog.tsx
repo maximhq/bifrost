@@ -4,7 +4,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { getErrorMessage } from "@/lib/store";
 import { useGetComplexitySuggestionRunEstimateQuery, useStartComplexitySuggestionRunMutation } from "@/lib/store/apis/governanceApi";
-import { SuggestionRunWindow } from "@/lib/types/complexityRouter";
+import { SuggestionRunWindow } from "@/lib/types/modelRouters";
 import { LoaderCircle, Play } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";

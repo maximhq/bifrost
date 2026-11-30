@@ -231,8 +231,7 @@ var ErrComplexitySuggestionWindow = errors.New("the run window must be at least 
 // suggestionRouters lists the routers suggestions are made for: every model
 // router this node serves, by ID. Whether one has suggestions on, and is
 // semantic, is checked where it matters (a run, the schedule), so a router
-// with them off still lists what it had. The Complexity Router page's config
-// is not one: it captures nothing.
+// with them off still lists what it had.
 func (p *RoutingPlugin) suggestionRouters() []suggestionRouter {
 	routers := p.modelRouters()
 	out := make([]suggestionRouter, 0, len(routers))

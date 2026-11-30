@@ -280,7 +280,7 @@ func (r RelayRouteConfig) EffectiveBodyOverrides(relay map[string]json.RawMessag
 // RelayConfig is one relay: a raw HTTP relay to a non-LLM API served at
 // /relay/{name}/{path}. Bifrost injects the endpoint's single credential, strips the caller's,
 // pins the upstream host, prices each call with the usage mapping, and charges the result to the
-// caller's overall budgets. It is not a provider: no key selection, routing rules or model budgets.
+// caller's overall budgets. It is not a provider: no key selection, model routers or model budgets.
 type RelayConfig struct {
 	Name               string                     `json:"name"`                           // served at /relay/{name}; immutable once created
 	Description        string                     `json:"description,omitempty"`          // free text shown in the UI

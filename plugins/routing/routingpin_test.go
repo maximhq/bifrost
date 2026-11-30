@@ -22,13 +22,13 @@ const pinRouterID = "pin"
 
 // pinRouterPlugin builds a routing plugin with one conditional router, named name, that sends the
 // requests condition holds for to target, with fallbacks as the router's fallback chain.
-func pinRouterPlugin(t *testing.T, governance *MockGovernance, name, condition string, target configstoreTables.TableModelRouterTarget, fallbacks ...configstoreTables.RoutingFallback) (*RoutingPlugin, *rules.TestRules) {
+func pinRouterPlugin(t *testing.T, governance *MockGovernance, name, condition string, target configstoreTables.TableModelRouterTarget, fallbacks ...configstoreTables.RoutingFallback) (*RoutingPlugin, *rules.TestStores) {
 	t.Helper()
 	ctx := context.Background()
-	store, err := rules.NewTestRules(ctx, t.TempDir(), rules.NewMockLogger())
+	store, err := rules.NewTestStores(ctx, t.TempDir(), rules.NewMockLogger())
 	require.NoError(t, err)
 	t.Cleanup(store.Close)
-	plugin, err := InitFromStore(ctx, nil, rules.NewMockLogger(), nil, store.Store, governance)
+	plugin, err := Init(ctx, nil, rules.NewMockLogger(), nil, store.Live(), governance)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
 	require.NoError(t, store.SaveModelRouter(ctx, &configstore.ModelRouter{
@@ -41,7 +41,7 @@ func pinRouterPlugin(t *testing.T, governance *MockGovernance, name, condition s
 }
 
 // servePinRouter serves the router as the live store holds it, as the server does after a save.
-func servePinRouter(t *testing.T, plugin *RoutingPlugin, store *rules.TestRules) {
+func servePinRouter(t *testing.T, plugin *RoutingPlugin, store *rules.TestStores) {
 	t.Helper()
 	record, ok := store.Live().Collections.ModelRouters.Get(pinRouterID)
 	require.True(t, ok)
@@ -51,7 +51,7 @@ func servePinRouter(t *testing.T, plugin *RoutingPlugin, store *rules.TestRules)
 // storePinRouterFallbacks writes the router's fallback column as given and reads the router back,
 // the way a gateway reads it at boot. It bypasses the save path's checks, so a test can store
 // what a rule that became this router left there.
-func storePinRouterFallbacks(t *testing.T, plugin *RoutingPlugin, store *rules.TestRules, stored *string) {
+func storePinRouterFallbacks(t *testing.T, plugin *RoutingPlugin, store *rules.TestStores, stored *string) {
 	t.Helper()
 	ctx := context.Background()
 	require.NoError(t, store.ConfigStore().DB().WithContext(ctx).Model(&configstoreTables.TableModelRouter{}).

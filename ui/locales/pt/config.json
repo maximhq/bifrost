@@ -480,7 +480,7 @@
 		"modelDiscoveryIntervalHelp": "Com que frequência a lista de modelos de cada fornecedor é voltada a obter em segundo plano, para que os modelos que um fornecedor começa a servir fiquem disponíveis sem reinício. Defina 0 para desativar e atualizar apenas a partir da página Fornecedores.",
 		"modelDiscoveryOffHelp": "A descoberta em segundo plano está desativada. As listas de modelos atualizam-se apenas no arranque, em alterações de chave e quando atualizadas manualmente.",
 		"routingChainMaxDepth": "Profundidade máxima da cadeia de encaminhamento",
-		"routingChainMaxDepthHelp": "Número máximo de avaliações encadeadas de regras de encaminhamento por pedido. Impede ciclos infinitos de definições circulares de regras.",
+		"routingChainMaxDepthHelp": "Número máximo de vezes que a escolha de um roteador de modelos encadeado é roteada novamente por pedido. Impede ciclos entre roteadores que se encadeiam entre si.",
 		"urlScheme": "O URL tem de começar com http://, https:// ou file://",
 		"pricingSyncRequired": "O intervalo de sincronização de preços é obrigatório",
 		"pricingSyncMin": "O intervalo de sincronização tem de ser pelo menos 1 hora",
@@ -1061,12 +1061,41 @@
 		"quickStartGuide": "Guia de início rápido",
 		"readMore": "Ler mais",
 		"items": {
-			"quickStart": ["Configuração do transporte HTTP", "Utilização do pacote Go", "Guia do Docker"],
-			"architecture": ["Visão geral do sistema", "Fluxo de pedidos", "Modelo de concorrência", "Decisões de design"],
-			"usageGuides": ["Configuração de fornecedores", "Gestão de chaves", "Tratamento de erros", "Memória e rede"],
-			"contributing": ["Guia de contribuição", "Adicionar fornecedores", "Desenvolvimento de plugins", "Convenções de código"],
-			"integrationExamples": ["Integração com OpenAI", "Integração com Anthropic", "Integração com GenAI", "Guias de migração"],
-			"benchmarks": ["Resultados do teste de 5K RPS", "Métricas de desempenho", "Ajuste de configuração", "Comparações de hardware"]
+			"quickStart": [
+				"Configuração do transporte HTTP",
+				"Utilização do pacote Go",
+				"Guia do Docker"
+			],
+			"architecture": [
+				"Visão geral do sistema",
+				"Fluxo de pedidos",
+				"Modelo de concorrência",
+				"Decisões de design"
+			],
+			"usageGuides": [
+				"Configuração de fornecedores",
+				"Gestão de chaves",
+				"Tratamento de erros",
+				"Memória e rede"
+			],
+			"contributing": [
+				"Guia de contribuição",
+				"Adicionar fornecedores",
+				"Desenvolvimento de plugins",
+				"Convenções de código"
+			],
+			"integrationExamples": [
+				"Integração com OpenAI",
+				"Integração com Anthropic",
+				"Integração com GenAI",
+				"Guias de migração"
+			],
+			"benchmarks": [
+				"Resultados do teste de 5K RPS",
+				"Métricas de desempenho",
+				"Ajuste de configuração",
+				"Comparações de hardware"
+			]
 		}
 	},
 	"warp": {
@@ -1074,14 +1103,14 @@
 			"title": "Ferramentas de configuração",
 			"description": "O Warp pode ler como o Bifrost está configurado. Escolha quais tipos de alteração ele também pode fazer; cada um continua aguardando a confirmação do usuário.",
 			"reads": "Ler a configuração",
-			"readsHelp": "Provedores, chaves virtuais, equipes, orçamentos, regras de roteamento e o resto.",
+			"readsHelp": "Provedores, chaves virtuais, equipes, orçamentos, roteadores de modelos e o resto.",
 			"alwaysOn": "Sempre ativo",
 			"size_one": "{{count}} ferramenta · ~{{tokens}} tokens",
 			"size_other": "{{count}} ferramentas · ~{{tokens}} tokens",
 			"kinds": {
 				"create": {
 					"label": "Criar",
-					"help": "Adicionar chaves virtuais, equipes, regras de roteamento e mais."
+					"help": "Adicionar chaves virtuais, equipes, roteadores de modelos e mais."
 				},
 				"update": {
 					"label": "Atualizar",
@@ -1104,7 +1133,7 @@
 		"mcpNotice": {
 			"title": "O Warp agora funciona por meio do Bifrost MCP",
 			"intro": "Veja o que muda e as configurações que controlam isso.",
-			"changeReads": "Lê sua configuração: provedores, chaves virtuais, equipes, orçamentos, regras de roteamento e mais.",
+			"changeReads": "Lê sua configuração: provedores, chaves virtuais, equipes, orçamentos, roteadores de modelos e mais.",
 			"changeWrites": "Faz apenas as alterações que um administrador permite nas configurações do Warp, cada uma após a confirmação do usuário. Por padrão, só lê.",
 			"changeAccess": "Usa as permissões de cada usuário e envia o que lê ao provedor de modelos do Warp, sem os valores das chaves virtuais.",
 			"settingsHeading": "Suas configurações",

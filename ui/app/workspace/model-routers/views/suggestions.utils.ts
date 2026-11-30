@@ -11,7 +11,7 @@ import {
 	type SuggestionRun,
 	type SuggestionRunEstimate,
 	type SuggestionRunWindow,
-} from "@/lib/types/complexityRouter";
+} from "@/lib/types/modelRouters";
 
 // Staging is how a suggestion reaches the phrase bank: its phrases are added to
 // the draft lists, where they can be edited or taken back, and the page's Save

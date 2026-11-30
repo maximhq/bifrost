@@ -95,13 +95,6 @@ type SkillVersionListQueryParams struct {
 	Search string // substring match on the version string (optional)
 }
 
-// RoutingRulesQueryParams holds pagination, filtering, and search parameters for routing rules queries.
-type RoutingRulesQueryParams struct {
-	Limit  int
-	Offset int
-	Search string
-}
-
 // ModelRoutersQueryParams holds pagination and search for listing model routers.
 type ModelRoutersQueryParams struct {
 	Limit   int
@@ -379,15 +372,6 @@ type ConfigStore interface {
 	// Config CRUD
 	GetConfig(ctx context.Context, key string) (*tables.TableGovernanceConfig, error)
 	UpdateConfig(ctx context.Context, config *tables.TableGovernanceConfig, tx ...*gorm.DB) error
-	// GetComplexityAnalyzerConfig retrieves the persisted analyzer config, if configured.
-	GetComplexityAnalyzerConfig(ctx context.Context) (*ComplexityAnalyzerConfig, error)
-	// UpdateComplexityAnalyzerConfig persists the normalized analyzer config.
-	UpdateComplexityAnalyzerConfig(ctx context.Context, config *ComplexityAnalyzerConfig, tx ...*gorm.DB) error
-	// ResetComplexityAnalyzerConfig restores the tier boundaries and phrase lists from the
-	// supplied defaults, preserves every other section of the stored record, and returns what
-	// was persisted. Read and save share one transaction so a concurrent edit to a preserved
-	// section cannot be overwritten.
-	ResetComplexityAnalyzerConfig(ctx context.Context, defaults *ComplexityAnalyzerConfig) (*ComplexityAnalyzerConfig, error)
 
 	// Model routers CRUD.
 	GetModelRouters(ctx context.Context) ([]ModelRouter, error)
@@ -572,20 +556,6 @@ type ConfigStore interface {
 	UpdateBudgets(ctx context.Context, budgets []*tables.TableBudget, tx ...*gorm.DB) error
 	DeleteBudget(ctx context.Context, id string, tx ...*gorm.DB) error
 	UpdateBudgetUsage(ctx context.Context, id string, currentUsage float64, tx ...*gorm.DB) error
-
-	// Routing Rules CRUD
-	GetRoutingRules(ctx context.Context) ([]tables.TableRoutingRule, error)
-	GetRoutingRulesByScope(ctx context.Context, scope string, scopeID string) ([]tables.TableRoutingRule, error)
-	GetRoutingRule(ctx context.Context, id string) (*tables.TableRoutingRule, error)
-	GetRedactedRoutingRules(ctx context.Context, ids []string) ([]tables.TableRoutingRule, error) // leave ids empty to get all
-	GetRoutingRulesPaginated(ctx context.Context, params RoutingRulesQueryParams) ([]tables.TableRoutingRule, int64, error)
-	CreateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error
-	UpdateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error
-	// SyncRoutingRules applies a batch of creates and updates atomically, deferring the
-	// unique-priority-per-scope check until all rules are written so that a valid permutation
-	// (e.g. swapping two rules' priorities) succeeds despite a transient intermediate collision.
-	SyncRoutingRules(ctx context.Context, toAdd []tables.TableRoutingRule, toUpdate []tables.TableRoutingRule, tx ...*gorm.DB) error
-	DeleteRoutingRule(ctx context.Context, id string, tx ...*gorm.DB) error
 
 	// Model config CRUD
 	// GetModelConfigs reads every model config with no row-visibility scope. It serves internal

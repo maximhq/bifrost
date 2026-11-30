@@ -15,9 +15,9 @@ import (
 
 // recordingRedactedKeys records the id list of every redacted lookup. The real
 // store treats an empty or nil list as "every row", so a per-request path that
-// hands it one reads the whole keys, virtual keys or routing rules table.
+// hands it one reads the whole keys or virtual keys table.
 type recordingRedactedKeys struct {
-	keys, virtualKeys, routingRules [][]string
+	keys, virtualKeys [][]string
 }
 
 // GetAllRedactedKeys records the lookup and returns nothing.
@@ -32,16 +32,10 @@ func (r *recordingRedactedKeys) GetAllRedactedVirtualKeys(_ context.Context, ids
 	return nil
 }
 
-// GetAllRedactedRoutingRules records the lookup and returns nothing.
-func (r *recordingRedactedKeys) GetAllRedactedRoutingRules(_ context.Context, ids []string) []tables.TableRoutingRule {
-	r.routingRules = append(r.routingRules, ids)
-	return nil
-}
-
 // requireNoEmptyLookup fails when any recorded lookup carried an empty id list.
 func (r *recordingRedactedKeys) requireNoEmptyLookup(t *testing.T) {
 	t.Helper()
-	for name, calls := range map[string][][]string{"keys": r.keys, "virtual keys": r.virtualKeys, "routing rules": r.routingRules} {
+	for name, calls := range map[string][][]string{"keys": r.keys, "virtual keys": r.virtualKeys} {
 		for _, ids := range calls {
 			require.NotEmpty(t, ids, "%s lookup with an empty id list reads every row", name)
 		}

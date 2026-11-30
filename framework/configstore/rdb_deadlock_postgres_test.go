@@ -45,48 +45,6 @@ func setupPostgresDeadlockStore(t *testing.T) *RDBConfigStore {
 	return store
 }
 
-// TestPostgresRoutingRuleUpdateDeleteDoesNotDeadlock verifies routing rule update/delete races do not deadlock.
-func TestPostgresRoutingRuleUpdateDeleteDoesNotDeadlock(t *testing.T) {
-	store := setupPostgresDeadlockStore(t)
-	ctx := context.Background()
-	installRoutingRuleDeadlockAmplifier(t, store.DB())
-
-	for i := 0; i < 25; i++ {
-		ruleID := fmt.Sprintf("route-deadlock-%02d", i)
-		require.NoError(t, store.CreateRoutingRule(ctx, routingRuleFixture(ruleID, i, "openai")))
-
-		start := make(chan struct{})
-		errs := make(chan error, 2)
-		var wg sync.WaitGroup
-		wg.Add(2)
-
-		go func() {
-			defer wg.Done()
-			<-start
-			errs <- store.UpdateRoutingRule(ctx, routingRuleFixture(ruleID, i, "anthropic"))
-		}()
-		go func() {
-			defer wg.Done()
-			<-start
-			errs <- store.DeleteRoutingRule(ctx, ruleID)
-		}()
-
-		close(start)
-		wg.Wait()
-		close(errs)
-
-		for err := range errs {
-			if isPostgresDeadlock(err) {
-				t.Fatalf("routing rule update/delete deadlocked on iteration %d: %v", i, err)
-			}
-			if err != nil && !errors.Is(err, ErrNotFound) && !isUniqueRace(err) {
-				t.Fatalf("unexpected routing rule race error on iteration %d: %v", i, err)
-			}
-		}
-		_ = store.DeleteRoutingRule(ctx, ruleID)
-	}
-}
-
 // TestPostgresProviderGraphConcurrentMutationsDoNotDeadlock verifies provider graph mutations avoid deadlocks.
 func TestPostgresProviderGraphConcurrentMutationsDoNotDeadlock(t *testing.T) {
 	store := setupPostgresDeadlockStore(t)
@@ -194,38 +152,6 @@ func TestPostgresVirtualKeyBudgetConcurrentMutationsDoNotDeadlock(t *testing.T) 
 				t.Fatalf("unexpected virtual key budget race error on iteration %d: %v", i, err)
 			}
 		}
-	}
-}
-
-// installRoutingRuleDeadlockAmplifier widens the old routing-rule lock inversion window.
-func installRoutingRuleDeadlockAmplifier(t *testing.T, db *gorm.DB) {
-	t.Helper()
-	require.NoError(t, db.Callback().Update().After("gorm:update").Register("bifrost:test_sleep_after_routing_rule_update", func(tx *gorm.DB) {
-		if tx.Statement != nil && tx.Statement.Table == "routing_rules" {
-			_ = tx.Session(&gorm.Session{NewDB: true}).Exec("SELECT pg_sleep(0.05)").Error
-		}
-	}))
-	require.NoError(t, db.Callback().Delete().After("gorm:delete").Register("bifrost:test_sleep_after_routing_target_delete", func(tx *gorm.DB) {
-		if tx.Statement != nil && tx.Statement.Table == "routing_targets" {
-			_ = tx.Session(&gorm.Session{NewDB: true}).Exec("SELECT pg_sleep(0.05)").Error
-		}
-	}))
-}
-
-// routingRuleFixture builds a routing rule with one deterministic target.
-func routingRuleFixture(id string, priority int, provider string) *tables.TableRoutingRule {
-	enabled := true
-	model := "gpt-test"
-	return &tables.TableRoutingRule{
-		ID:            id,
-		Name:          id,
-		Enabled:       &enabled,
-		CelExpression: "true",
-		Scope:         "global",
-		Priority:      priority,
-		Targets: []tables.TableRoutingTarget{
-			{Provider: &provider, Model: &model, Weight: 1.0},
-		},
 	}
 }
 

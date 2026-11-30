@@ -101,8 +101,8 @@ type BaseGovernancePlugin interface {
 	PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.BifrostMCPResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostMCPResponse, *schemas.BifrostError, error)
 	Cleanup() error
 	GetGovernanceStore() GovernanceStore
-	// Routing collaboration: the routing plugin calls these after evaluating routing rules,
-	// so the allowlist and the load balancer both act on the post-rule provider/model.
+	// Routing collaboration: the routing plugin calls these after walking the model routers,
+	// so the allowlist and the load balancer both act on the provider/model the routers chose.
 	// ResolveAccess answers what a request may reach, resolving it once and recording it on the
 	// request's grant so every later reader sees the same answer. A request context that carries no
 	// grant is a wiring fault, and is reported as one.
@@ -433,8 +433,8 @@ func (p *GovernancePlugin) HTTPTransportStreamChunkHook(ctx *schemas.BifrostCont
 }
 
 // GetBudgetAndRateLimitStatus reports how close a request is to the limits it answers to, for a
-// provider and model pair. Exposed so routing rules can test budget_used, tokens_used and request
-// counts.
+// provider and model pair. Exposed so a model router's condition can test budget_used,
+// tokens_used and request counts.
 //
 // It reads the request's access off its grant rather than taking a credential: what governs a
 // request is what granted it, and a rule asking "how much room is left" wants the answer for every
@@ -955,10 +955,10 @@ func (p *GovernancePlugin) ResolveAccess(ctx *schemas.BifrostContext) (schemas.A
 // its identity on the grant for downstream plugins, and narrows the MCP tool list to what the
 // access allows.
 //
-// It deliberately runs before the routing plugin so a routing rule evaluates against a fully
-// stamped context. The provider allowlist and load balancing that used to live here now run
-// from the routing plugin after rule evaluation, through PublishRoutingAllowlist and
-// LoadBalanceProvider, because both must act on the post-rule model.
+// It deliberately runs before the routing plugin so a model router's condition evaluates against
+// a fully stamped context. The provider allowlist and load balancing run from the routing plugin
+// after the routers, through PublishRoutingAllowlist and LoadBalanceProvider, because both must act
+// on the model the routers chose.
 //
 // Realtime + generic streaming bypass handleRequest (see core/bifrost.go
 // RunRealtimeTurnPreHooks / RunStreamPreHooks) and are still handled at HTTPTransportPreHook.

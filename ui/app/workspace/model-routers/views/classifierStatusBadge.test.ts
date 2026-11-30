@@ -1,4 +1,4 @@
-import type { SemanticStatusInfo } from "@/lib/types/complexityRouter";
+import type { SemanticStatusInfo } from "@/lib/types/modelRouters";
 import { describe, expect, it } from "vitest";
 import { semanticWarmupFailureMessage, semanticWarmupImpactMessage } from "./classifierStatusBadge.utils";
 
@@ -24,14 +24,16 @@ describe("semantic warmup status copy", () => {
 
 	it("distinguishes a failed replacement from having no serving classifier", () => {
 		expect(semanticWarmupImpactMessage(failedStatus({ serving_previous: true }), "none")).toContain("previous classifier is still routing");
-		expect(semanticWarmupImpactMessage(failedStatus({ serving_previous: false }), "none")).toContain("rules are paused");
+		expect(semanticWarmupImpactMessage(failedStatus({ serving_previous: false }), "none")).toContain(
+			"can't classify requests until the classifier is ready",
+		);
 	});
 
-	it("does not claim rules are paused while a fallback is tried, nor that it always names a tier", () => {
+	it("does not claim the router can't classify while a fallback is tried, nor that it always names a tier", () => {
 		const llm = semanticWarmupImpactMessage(failedStatus({ serving_previous: false }), "llm");
 		expect(llm).toContain("the LLM classifier fallback");
 		expect(llm).toContain("only when it returns a tier");
-		expect(llm).not.toContain("paused");
+		expect(llm).not.toContain("can't classify");
 		expect(semanticWarmupImpactMessage(failedStatus({ serving_previous: false }), "decision")).toContain("the decision model fallback");
 		expect(semanticWarmupImpactMessage(failedStatus({ serving_previous: true }), "llm")).toContain("previous classifier is still routing");
 	});

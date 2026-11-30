@@ -16,7 +16,7 @@ import {
 	ModelRouter,
 	Suggestion,
 	SuggestionTierDefaults,
-} from "@/lib/types/complexityRouter";
+} from "@/lib/types/modelRouters";
 import { ModelProvider } from "@/lib/types/config";
 import { DBKey } from "@/lib/types/governance";
 import { zodResolver } from "@hookform/resolvers/zod";

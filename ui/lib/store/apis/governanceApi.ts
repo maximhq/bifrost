@@ -59,8 +59,8 @@ import {
 	Suggestion,
 	SuggestionsList,
 	SuggestionStatus,
-} from "@/lib/types/complexityRouter";
-import type { RoutingFallbackWire } from "@/lib/types/routingRules";
+} from "@/lib/types/modelRouters";
+import type { RoutingFallbackWire } from "@/lib/types/routing";
 import { nextSuggestionsOffset, SUGGESTIONS_PAGE_SIZE } from "@/lib/utils/suggestionPages";
 import { baseApi } from "./baseApi";
 
@@ -918,11 +918,10 @@ export const governanceApi = baseApi.injectEndpoints({
 		// Changes the router's name, description and classifier. Only what the
 		// body sends changes, so a rename sends only the name and description
 		// and keeps the stored classifier; targets and routing are left as they
-		// are. Suggestions read the classifier's settings, so they refresh too,
-		// as after a Complexity Router page save.
+		// are. Suggestions read the classifier's settings, so they refresh too.
 		updateModelRouter: builder.mutation<ModelRouter, Pick<ModelRouter, "id"> & Partial<Omit<ModelRouter, "id" | "routing" | "targets">>>({
 			query: ({ id, ...body }) => ({ url: `/routing/model-routers/${encodeURIComponent(id)}`, method: "PUT", body }),
-			invalidatesTags: ["ModelRouters", "ComplexityAnalyzerConfig"],
+			invalidatesTags: ["ModelRouters", "ModelRouterClassifier"],
 		}),
 		// Replaces the router's targets and, when sent, a conditional router's
 		// fallbacks: left out keeps them, [] clears them.
@@ -971,7 +970,7 @@ export const governanceApi = baseApi.injectEndpoints({
 				params: { status: statuses.join(","), ...(limit ? { limit } : {}) },
 			}),
 			// A config save changes whether suggestions are on and when they run.
-			providesTags: ["ComplexitySuggestions", "ComplexityAnalyzerConfig"],
+			providesTags: ["ComplexitySuggestions", "ModelRouterClassifier"],
 		}),
 		// A router's suggestions page by page, for a list that loads more on
 		// request. A refetch (polling, a status change) reloads every page
@@ -986,7 +985,7 @@ export const governanceApi = baseApi.injectEndpoints({
 				method: "GET",
 				params: { status: statuses.join(","), limit: SUGGESTIONS_PAGE_SIZE, offset: pageParam },
 			}),
-			providesTags: ["ComplexitySuggestions", "ComplexityAnalyzerConfig"],
+			providesTags: ["ComplexitySuggestions", "ModelRouterClassifier"],
 		}),
 		getComplexitySuggestion: builder.query<SuggestionDetail, { id: string; routerId: string }>({
 			query: ({ id, routerId }) => ({ url: suggestionsUrl(routerId, `/${encodeURIComponent(id)}`), method: "GET" }),

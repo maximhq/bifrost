@@ -46,9 +46,6 @@ const (
 // KindAgent names the agent-gateway registration collection.
 const KindAgent Kind = "agent"
 
-// KindRoutingRule names the routing rule collection.
-const KindRoutingRule Kind = "routing_rule"
-
 // KindModelRouter names the model router collection.
 const KindModelRouter Kind = "model_router"
 
@@ -84,7 +81,6 @@ type Collections struct {
 	ModelConfigs       *Collection[registry.ModelConfig]
 	VirtualMCPs        *Collection[registry.VirtualMCP]
 	Agents             *Collection[registry.Agent]
-	RoutingRules       *Collection[registry.RoutingRule]
 	ModelRouters       *Collection[registry.ModelRouter]
 	Prompts            *Collection[registry.Prompt]
 	// PricingOverrides holds every pricing override; the model catalog prices requests with them.
@@ -244,16 +240,6 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		Page: registry.AgentsPage,
 		ByID: registry.AgentsByName,
 	}, MultiIndex(registry.AgentsAllowedByDefault, registry.AgentAllowedByDefault)); err != nil {
-		return nil, err
-	}
-	if c.RoutingRules, err = s.Register(KindRoutingRule, nil, Loader[registry.RoutingRule]{
-		ID:   registry.RoutingRuleID,
-		Page: registry.RoutingRulesPage,
-		ByID: registry.RoutingRulesByID,
-	},
-		MultiIndex(registry.RoutingRuleByScope, registry.RoutingRuleScopes),
-		ReadInBatches[registry.RoutingRule](DefaultReadBatch),
-	); err != nil {
 		return nil, err
 	}
 	if c.ModelRouters, err = s.Register(KindModelRouter, nil, Loader[registry.ModelRouter]{

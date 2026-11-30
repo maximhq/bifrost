@@ -20,7 +20,7 @@ import {
 	SUGGESTION_TIER_CLASSIFIERS,
 	SuggestionTierClassifier,
 	SuggestionTierDefaults,
-} from "@/lib/types/complexityRouter";
+} from "@/lib/types/modelRouters";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { ModelProvider, ModelProviderName } from "@/lib/types/config";

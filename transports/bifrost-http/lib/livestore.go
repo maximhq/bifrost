@@ -118,11 +118,11 @@ func (c *Config) moveGovernanceContentToBoot() {
 	c.boot.governance = &configstore.GovernanceConfig{
 		VirtualKeys: g.VirtualKeys, Teams: g.Teams, Customers: g.Customers,
 		Budgets: g.Budgets, RateLimits: g.RateLimits, ModelConfigs: g.ModelConfigs, Providers: g.Providers,
-		RoutingRules: g.RoutingRules, PricingOverrides: g.PricingOverrides,
+		PricingOverrides: g.PricingOverrides,
 	}
 	g.VirtualKeys, g.Teams, g.Customers = nil, nil, nil
 	g.Budgets, g.RateLimits, g.ModelConfigs, g.Providers = nil, nil, nil, nil
-	g.RoutingRules, g.PricingOverrides = nil, nil
+	g.PricingOverrides = nil
 }
 
 // oauth2SigningKeyCache names the cache holding the OAuth2 signing key, and
@@ -208,9 +208,8 @@ type bootConfig struct {
 	// virtualMCPs is config.json's virtual MCPs, set by loadMCPConfig. Skipped without a config store.
 	virtualMCPs []schemas.VirtualMCPConfig
 	// governance is loadGovernanceConfig's entity lists (keys, teams, customers, budgets, rate
-	// limits, model configs, provider governance, routing rules and pricing overrides); its
-	// settings stay on Config.GovernanceConfig. Loaded without a config store, routing rules
-	// excepted: those need one.
+	// limits, model configs, provider governance and pricing overrides); its settings stay on
+	// Config.GovernanceConfig. Loaded with or without a config store.
 	governance *configstore.GovernanceConfig
 	// webhooks is config.json's webhook endpoints, set by loadWebhooksConfig. Skipped without a
 	// config store.

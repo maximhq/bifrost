@@ -1,5 +1,5 @@
 /**
- * CEL Rule Builder for Routing Rules
+ * CEL Rule Builder for routing conditions
  * Thin wrapper around the reusable CELRuleBuilder with routing-specific config
  */
 

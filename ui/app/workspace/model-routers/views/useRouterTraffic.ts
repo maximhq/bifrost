@@ -1,7 +1,7 @@
 import { type MetricsState, metricsState } from "@/app/workspace/logs/views/metricStrip.utils";
 import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { useGetDimensionRankingsQuery, useGetModelRankingsQuery } from "@/lib/store/apis/logsApi";
-import { COMPLEXITY_TIER_VALUES } from "@/lib/types/complexityRouter";
+import { COMPLEXITY_TIER_VALUES } from "@/lib/types/modelRouters";
 import { dateUtils, type DimensionRankingEntry, type ModelRankingEntry } from "@/lib/types/logs";
 import { getRangeForPeriod, TIME_PERIODS } from "@/lib/utils/timeRange";
 import { parseAsInteger, parseAsString, useQueryStates } from "nuqs";
