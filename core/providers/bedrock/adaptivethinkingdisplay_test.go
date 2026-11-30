@@ -618,3 +618,97 @@ func TestConvertChatParameters_Haiku55EffortIsAdaptive(t *testing.T) {
 		t.Errorf("output_config.effort = %v, want \"low\"", effort)
 	}
 }
+
+// thinking.block_binding (thinking-binding-controls-2026-08-01) reaches Bedrock on both
+// APIs. Converse rebuilds the thinking object from the neutral reasoning shape, so the
+// caller's binding is reattached from the native request and its beta rides in
+// additionalModelRequestFields.anthropic_beta, where Bedrock's edge leaves it for the
+// model. A thinking mode that cannot carry it, or a request that never set it, gets
+// neither.
+func TestAnthropicIngressToConverse_BlockBinding(t *testing.T) {
+	const binding = "drop_block"
+	cases := []struct {
+		name     string
+		model    string
+		thinking *anthropic.AnthropicThinking
+		want     bool
+	}{
+		{"adaptive carries it", "global.anthropic.claude-sonnet-5-5", &anthropic.AnthropicThinking{Type: "adaptive", BlockBinding: &anthropic.AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new(binding)}}, true},
+		{"enabled carries it", "global.anthropic.claude-sonnet-4-6", &anthropic.AnthropicThinking{Type: "enabled", BudgetTokens: new(2048), BlockBinding: &anthropic.AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new(binding)}}, true},
+		{"disabled drops it", "global.anthropic.claude-sonnet-4-6", &anthropic.AnthropicThinking{Type: "disabled", BlockBinding: &anthropic.AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new(binding)}}, false},
+		{"unset sends neither", "global.anthropic.claude-sonnet-5-5", &anthropic.AnthropicThinking{Type: "adaptive"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			in := &anthropic.AnthropicMessageRequest{
+				Model:     tc.model,
+				MaxTokens: 4096,
+				Messages: []anthropic.AnthropicMessage{{
+					Role:    anthropic.AnthropicMessageRoleUser,
+					Content: anthropic.AnthropicContent{ContentStr: schemas.Ptr("hi")},
+				}},
+				Thinking: tc.thinking,
+			}
+			if tc.thinking.Type == "adaptive" {
+				in.OutputConfig = &anthropic.AnthropicOutputConfig{Effort: schemas.Ptr("medium")}
+			}
+			bifrostReq := in.ToBifrostResponsesRequest(ctx)
+			bifrostReq.Provider = schemas.Bedrock
+			bedrockReq, err := ToBedrockResponsesRequest(ctx, bifrostReq)
+			if err != nil {
+				t.Fatalf("ToBedrockResponsesRequest failed: %v", err)
+			}
+			var thinking map[string]any
+			if bedrockReq.AdditionalModelRequestFields != nil {
+				raw, _ := bedrockReq.AdditionalModelRequestFields.Get("thinking")
+				thinking, _ = raw.(map[string]any)
+			}
+			got, present := thinking["block_binding"]
+			if present != tc.want {
+				t.Fatalf("thinking.block_binding present = %v, want %v; thinking: %+v", present, tc.want, thinking)
+			}
+			if tc.want {
+				if fmt.Sprint(got) != fmt.Sprint(map[string]any{"prefix_mismatch_behavior": binding}) {
+					t.Errorf("thinking.block_binding = %v, want prefix_mismatch_behavior %q", got, binding)
+				}
+			}
+			var betas any
+			if bedrockReq.AdditionalModelRequestFields != nil {
+				betas, _ = bedrockReq.AdditionalModelRequestFields.Get("anthropic_beta")
+			}
+			if hasBeta := strings.Contains(fmt.Sprint(betas), anthropic.AnthropicThinkingBindingControlsBetaHeader); hasBeta != tc.want {
+				t.Errorf("anthropic_beta carries %s = %v, want %v (anthropic_beta: %v)", anthropic.AnthropicThinkingBindingControlsBetaHeader, hasBeta, tc.want, betas)
+			}
+		})
+	}
+}
+
+// InvokeModel builds the native Anthropic body through the shared builder, on Claude
+// Code's raw body too, so thinking.block_binding is kept and its beta lands in the
+// body's anthropic_beta.
+func TestInvokeBody_BlockBinding(t *testing.T) {
+	provider := &BedrockProvider{}
+	const model = "global.anthropic.claude-sonnet-5-5"
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+	req := &schemas.BifrostResponsesRequest{
+		Provider: schemas.Bedrock,
+		Model:    model,
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+		}},
+		RawRequestBody: []byte(`{"model":"` + model + `","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}}}`),
+	}
+	body, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, req, provider.invokeBuildConfig(model, false, true, nil))
+	if bifrostErr != nil {
+		t.Fatalf("build invoke body failed: %v", bifrostErr.Error.Message)
+	}
+	if got := providerUtils.GetJSONField(body, "thinking.block_binding.prefix_mismatch_behavior").String(); got != "drop_block" {
+		t.Errorf("thinking.block_binding dropped on InvokeModel; body=%s", body)
+	}
+	if !strings.Contains(providerUtils.GetJSONField(body, "anthropic_beta").Raw, anthropic.AnthropicThinkingBindingControlsBetaHeader) {
+		t.Errorf("anthropic_beta missing %s; body=%s", anthropic.AnthropicThinkingBindingControlsBetaHeader, body)
+	}
+}

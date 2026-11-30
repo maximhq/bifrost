@@ -148,6 +148,10 @@ var reasoningConfigParams = []string{
 	"includethoughts",
 }
 
+// thinkingPrefixBindingMismatchMarker is the lowercased phrase Anthropic adds to a thinking
+// block's signature refusal when the block is valid but the content before it changed.
+const thinkingPrefixBindingMismatchMarker = "bound to a different conversation"
+
 // shouldStripReasoningAfterClientError reports whether a failed attempt earns one more
 // try with the request's replayed reasoning tokens removed.
 //
@@ -174,12 +178,20 @@ var reasoningConfigParams = []string{
 // modified": the strip drops those blocks. And a 400 that names a reasoning
 // configuration parameter (see reasoningConfigParams) but no replayed-token field:
 // the strip leaves the parameter in place.
+//
+// A thinking block "bound to a different conversation" is a third. Its signature is
+// valid, but the content before it changed since it was created. The client keeps the
+// block in its history, so the 400 returns next turn, and the 200 a stripped retry earns
+// carries a new block bound to a prefix with no thinking, which the client then replays
+// after the blocks it still holds. The caller gets the 400 and owns the fix: removing the
+// block from its history or sending thinking.block_binding.
+// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation
 func shouldStripReasoningAfterClientError(err *schemas.BifrostError) bool {
 	if err == nil || err.Error == nil || err.StatusCode == nil || *err.StatusCode != 400 {
 		return false
 	}
 	message := strings.ToLower(err.Error.Message)
-	if strings.Contains(message, "cannot be modified") {
+	if strings.Contains(message, "cannot be modified") || strings.Contains(message, thinkingPrefixBindingMismatchMarker) {
 		return false
 	}
 	if containsAnyMarker(message, reasoningConfigParams) && !namesEncryptedReasoningField(message) {
@@ -232,6 +244,11 @@ func isEncryptedReasoningRejection(err *schemas.BifrostError) bool {
 	// The strip drops the redacted block outright, so treating this as a fail-soft
 	// trigger would spend an upstream call to arrive at the same error, worse.
 	if strings.Contains(message, "cannot be modified") {
+		return false
+	}
+	// A prefix binding mismatch names the same signature, but the signature verified; the
+	// content before the block changed (see shouldStripReasoningAfterClientError).
+	if strings.Contains(message, thinkingPrefixBindingMismatchMarker) {
 		return false
 	}
 

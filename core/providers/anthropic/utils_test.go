@@ -899,13 +899,40 @@ func TestAddMissingBetaHeadersToContext_PerProvider(t *testing.T) {
 			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
 		},
 		{
-			name:     "Vertex skips thinking binding controls header",
+			name:     "Azure gets thinking binding controls header",
+			provider: schemas.Azure,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-sonnet-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Vertex gets thinking binding controls header",
 			provider: schemas.Vertex,
 			req: &AnthropicMessageRequest{
 				Model:    "claude-opus-5-5",
 				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
 			},
-			unexpectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Bedrock Mantle gets thinking binding controls header",
+			provider: schemas.BedrockMantle,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
+		},
+		{
+			name:     "Bedrock gets thinking binding controls header",
+			provider: schemas.Bedrock,
+			req: &AnthropicMessageRequest{
+				Model:    "claude-opus-5-5",
+				Thinking: &AnthropicThinking{Type: "adaptive", BlockBinding: &AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("drop_block")}},
+			},
+			expectHeaders: []string{AnthropicThinkingBindingControlsBetaHeader},
 		},
 		{
 			name:     "Anthropic skips thinking binding controls header when thinking is disabled",
@@ -4048,6 +4075,47 @@ func TestDiagnostics_ResponseRoundTrip(t *testing.T) {
 	}
 	if got := back.Diagnostics.CacheMissReason.CacheMissedInputTokens; got == nil || *got != 41850 {
 		t.Errorf("cache_missed_input_tokens not preserved: %+v", back.Diagnostics.CacheMissReason)
+	}
+}
+
+// input_transformations (thinking-binding-controls-2026-08-01) lists the thinking blocks the
+// API dropped or let through. It survives the typed round trip: entries as sent, an empty
+// array as an empty array (the API's "nothing dropped", which clients check for), and an
+// absent field stays absent.
+func TestInputTransformations_ResponseRoundTrip(t *testing.T) {
+	cases := map[string]string{
+		"entries": `[{"type":"thinking_dropped","path":"messages.3.content.0","reason":"prefix_binding_mismatch"}]`,
+		"empty":   `[]`,
+		"absent":  ``,
+	}
+	for name, field := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw := `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"hi"}]`
+			if field != "" {
+				raw += `,"input_transformations":` + field
+			}
+			raw += `}`
+			var resp AnthropicMessageResponse
+			if err := sonic.Unmarshal([]byte(raw), &resp); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			back := ToAnthropicResponsesResponse(ctx, resp.ToBifrostResponsesResponse(ctx))
+			out, err := sonic.Marshal(back)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			got := gjson.GetBytes(out, "input_transformations")
+			if field == "" {
+				if got.Exists() {
+					t.Fatalf("input_transformations = %s, want it absent; body=%s", got.Raw, out)
+				}
+				return
+			}
+			if got.Raw != field {
+				t.Fatalf("input_transformations = %q, want %q; body=%s", got.Raw, field, out)
+			}
+		})
 	}
 }
 
