@@ -56,3 +56,33 @@ func TestPassthroughForwardsClientAnthropicVersion(t *testing.T) {
 		})
 	}
 }
+
+// BenchmarkPassthroughAnthropicVersion measures unary passthrough with and without a
+// client-supplied anthropic-version.
+func BenchmarkPassthroughAnthropicVersion(b *testing.B) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	provider := newTruncationTestProvider(server.URL)
+	key := schemas.Key{Value: *schemas.NewSecretVar("test-key")}
+
+	for _, bc := range []struct{ name, sent string }{{"supplied", "2026-10-21"}, {"default", ""}} {
+		b.Run(bc.name, func(b *testing.B) {
+			headers := map[string]string{"Content-Type": "application/json"}
+			if bc.sent != "" {
+				headers["anthropic-version"] = bc.sent
+			}
+			req := &schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: "/v1/messages", Body: []byte(`{}`), SafeHeaders: headers}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				if _, err := provider.Passthrough(ctx, key, req); err != nil {
+					b.Fatal(err.Error)
+				}
+			}
+		})
+	}
+}
