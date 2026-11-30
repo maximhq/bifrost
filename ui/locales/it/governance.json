@@ -410,6 +410,10 @@
 		"unlockTitle": "Sblocca i progetti per circoscrivere accesso e spesa",
 		"unlockDescription": "Questa funzionalità fa parte della licenza Enterprise di Bifrost. Un progetto è un elemento a cui una richiesta sceglie di aderire: concede l'accesso in aggiunta a ciò di cui il chiamante già dispone e stabilisce su quale registro viene addebitata la spesa."
 	},
+	"risk": {
+		"unlockTitle": "Scopri quali persone, dispositivi, app e modelli sono a rischio",
+		"unlockDescription": "Questa funzionalità fa parte della licenza enterprise di Bifrost. I profili di rischio trasformano i verdetti dei guardrail e lo stato dei dispositivi in un punteggio per persona, dispositivo, app e modello, e avvisano sulle combinazioni a rischio."
+	},
 	"finops": {
 		"overview": {
 			"unlockTitle": "Visualizza la spesa IA di tutti i provider in un unico posto",

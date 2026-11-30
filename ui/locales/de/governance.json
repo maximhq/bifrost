@@ -410,6 +410,10 @@
 		"unlockTitle": "Projekte für bereichsbezogenen Zugriff und Ausgabenkontrolle freischalten",
 		"unlockDescription": "Diese Funktion ist Teil der Bifrost-Enterprise-Lizenz. Ein Projekt ist etwas, für das sich eine Anfrage entscheidet: Es gewährt Zugriff zusätzlich zu dem, was der Aufrufer bereits besitzt, und bestimmt, auf wessen Konto die Ausgaben verbucht werden."
 	},
+	"risk": {
+		"unlockTitle": "Sehen Sie, welche Personen, Geräte, Apps und Modelle riskant sind",
+		"unlockDescription": "Diese Funktion ist Teil der Bifrost-Enterprise-Lizenz. Risikoprofile fassen Guardrail-Ergebnisse und Gerätezustand zu einem Wert pro Person, Gerät, App und Modell zusammen und warnen bei riskanten Kombinationen."
+	},
 	"finops": {
 		"overview": {
 			"unlockTitle": "KI-Ausgaben aller Anbieter an einem Ort sehen",
