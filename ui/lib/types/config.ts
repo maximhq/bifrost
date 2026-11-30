@@ -959,6 +959,9 @@ export interface CoreConfig {
 	mcp_max_instructions_per_client: number;
 	mcp_max_instructions_total: number;
 	mcp_openapi_max_spec_mb: number;
+	memory_snapshots_enabled?: boolean;
+	memory_snapshot_interval_seconds?: number;
+	memory_snapshot_retention_days?: number;
 	bifrost_url?: SecretVar;
 	bifrost_mcp_allow_writes?: boolean;
 	mcp_code_mode_limits?: MCPCodeModeLimits;

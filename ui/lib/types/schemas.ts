@@ -1804,6 +1804,9 @@ export const coreConfigSchema = z.object({
 	mcp_max_instructions_per_client: z.number().int().min(0).default(0),
 	mcp_max_instructions_total: z.number().int().min(0).default(0),
 	mcp_openapi_max_spec_mb: z.number().int().min(0).max(256).default(0),
+	memory_snapshots_enabled: z.boolean().optional(),
+	memory_snapshot_interval_seconds: z.number().int().min(0).max(3600).optional(),
+	memory_snapshot_retention_days: z.number().int().min(0).max(30).optional(),
 	bifrost_url: bifrostUrlSchema.optional(),
 	bifrost_mcp_allow_writes: z.boolean().optional(),
 	mcp_code_mode_limits: z
