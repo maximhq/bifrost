@@ -172,6 +172,10 @@ type ServerCallbacks interface {
 	ReloadWebhookEndpoint(ctx context.Context, id string) error
 	RemoveWebhookEndpoint(ctx context.Context, id string) error
 	// MCP related callbacks
+	// IsMCPAllowedForUser reports whether the user may call the named MCP client.
+	IsMCPAllowedForUser(ctx context.Context, mcpClientName, userID string) bool
+	// IsMCPCredentialActionAllowedOnOthers reports whether the caller may take action on another user's credential.
+	IsMCPCredentialActionAllowedOnOthers(ctx *fasthttp.RequestCtx, action handlers.MCPCredentialAction) bool
 	AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig) error
 	RemoveMCPClient(ctx context.Context, id string) error
 	UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig) error
@@ -681,6 +685,24 @@ func (s *BifrostHTTPServer) RefreshPrompts(ctx context.Context, promptIDs []stri
 func (s *BifrostHTTPServer) getGovernancePlugin() (governance.BaseGovernancePlugin, error) {
 	// Use type-safe finder from Config
 	return lib.FindPluginAs[governance.BaseGovernancePlugin](s.Config, s.getGovernancePluginName())
+}
+
+// IsMCPAllowedForUser reports whether userID may call the named MCP client,
+// delegating to the governance plugin (which may impose per-user allow-lists).
+func (s *BifrostHTTPServer) IsMCPAllowedForUser(ctx context.Context, mcpClientName, userID string) bool {
+	plugin, err := s.getGovernancePlugin()
+	if err != nil || plugin == nil {
+		return false
+	}
+	return plugin.IsMCPAllowedForUser(ctx, mcpClientName, userID)
+}
+
+// IsMCPCredentialActionAllowedOnOthers reports whether the caller may act on
+// another user's MCP credential. OSS base returns true: without user authentication,
+// ownedByCaller is never true, so returning false would block every action.
+// Enterprise overrides this to enforce per-user ownership.
+func (s *BifrostHTTPServer) IsMCPCredentialActionAllowedOnOthers(_ *fasthttp.RequestCtx, _ handlers.MCPCredentialAction) bool {
+	return true
 }
 
 // liveStore returns the config's loaded live store, or an error before one is loaded.
@@ -3896,7 +3918,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		OAuth2Provider:     s.Config.OAuthProvider,
 		MCPHeadersProvider: s.Config.MCPHeadersProvider,
 		Logger:             logger,
-		SessionAffinity:    bifrost.NewSessionAffinity(s.Config.Shared.Sessions, logger),
+		SessionAffinity:    bifrost.NewSessionAffinity(s.Config.SharedTables.Sessions, logger),
 		ModelCatalog:       s.Config.ModelCatalog,
 
 		MCPSharedDiscoveryStore:  sharedDiscoveryStore,
