@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -61,6 +62,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	collectorpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/protobuf/proto"
 	"gorm.io/gorm"
 )
 
@@ -136,9 +139,8 @@ func assignedVirtualMCPs(t *testing.T, server *BifrostHTTPServer, gs *governance
 	t.Helper()
 	vk, ok := gs.GetVirtualKeyByID(context.Background(), id)
 	require.True(t, ok)
-	set, ok := server.Config.LiveStore.Collections.GrantSet(vk.Grants)
-	require.True(t, ok, "the key's grant set is held")
-	return set.VirtualMCPIDs
+	require.NotNil(t, vk.Grants, "the key holds its grant set")
+	return vk.Grants.VirtualMCPIDs
 }
 
 // storeTestVirtualKey writes an active key with this ID, name and value to the server's config
@@ -457,6 +459,72 @@ func (agentGatewayRouteLogger) SetLevel(schemas.LogLevel)              {}
 func (agentGatewayRouteLogger) SetOutputType(schemas.LoggerOutputType) {}
 func (agentGatewayRouteLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEventBuilder {
 	return schemas.NoopLogEvent
+}
+
+func TestBootstrapTracesInitialPushPrune(t *testing.T) {
+	// Bootstrap installs process-wide settings and starts background workers.
+	// Give the embedded server its own process and a fresh SQLite store.
+	const appDirEnv = "BIFROST_TEST_PUSH_PRUNE_APP_DIR"
+	if dir := os.Getenv(appDirEnv); dir != "" {
+		log := bifrost.NewNoOpLogger()
+		SetLogger(log)
+		lib.SetLogger(log)
+		handlers.SetLogger(log)
+		s := &BifrostHTTPServer{AppDir: dir}
+		require.NoError(t, s.Bootstrap(t.Context()))
+		// Wait for the relay to finish pruning and for its trace to reach the collector.
+		s.CloseAgentGateway()
+		s.TracingMiddleware.GetTracer().Stop()
+		return
+	}
+
+	var sawPrune atomic.Bool
+	collector := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+		var export collectorpb.ExportTraceServiceRequest
+		if !assert.NoError(t, proto.Unmarshal(body, &export)) {
+			return
+		}
+		for _, resource := range export.ResourceSpans {
+			for _, scope := range resource.ScopeSpans {
+				for _, span := range scope.Spans {
+					if span.Name == "a2a.push.maintenance.prune" {
+						sawPrune.Store(true)
+					}
+				}
+			}
+		}
+	}))
+	defer collector.Close()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "catalog.json"), []byte("{}"), 0o600))
+	config := fmt.Sprintf(`{
+		"$schema": "https://www.getbifrost.ai/schema",
+		"config_store": {"enabled": true, "type": "sqlite", "config": {"path": "config.db"}},
+		"logs_store": {"enabled": false},
+		"framework": {"pricing": {
+			"pricing_url": "file://./catalog.json",
+			"model_parameters_url": "file://./catalog.json",
+			"mcp_library_sync_interval": 0
+		}},
+		"plugins": [{
+			"name": "otel", "enabled": true,
+			"config": {"protocol": "http", "collector_url": %q}
+		}]
+	}`, collector.URL)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(config), 0o600))
+	testBinary, err := os.Executable()
+	require.NoError(t, err)
+	cmd := exec.CommandContext(t.Context(), testBinary, "-test.run=^"+t.Name()+"$", "-test.timeout=1m")
+	cmd.Dir = dir
+	cmd.Env = []string{appDirEnv + "=" + dir}
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	require.True(t, sawPrune.Load(), "expected the first push relay prune to export a trace")
 }
 
 func TestAgentGatewayRoutesRegisteredAfterStartupInitialization(t *testing.T) {
@@ -3771,6 +3839,10 @@ func (h *keyReadHold) install(t *testing.T, db *gorm.DB) {
 // TestOverlappingKeyReloadsKeepTheRotatedValue checks that a reload which read the key
 // before a rotation cannot install it after the rotation's own reload.
 func TestOverlappingKeyReloadsKeepTheRotatedValue(t *testing.T) {
+	handlers.SetLogger(noopTestLogger{})
+	previousLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = previousLogger })
 	single := func(ctx context.Context, server *BifrostHTTPServer) error {
 		_, err := server.ReloadVirtualKey(ctx, "vk-id")
 		return err
@@ -3913,4 +3985,65 @@ func TestRemoveProviderStoreErrors(t *testing.T) {
 			require.False(t, lib.IsSavedNotApplied(err))
 		})
 	}
+}
+
+// usageWriteConfigStore serves one persisted model config and records every
+// unguarded usage write a reload makes.
+type usageWriteConfigStore struct {
+	configstore.ConfigStore
+	mc          *configstoreTables.TableModelConfig
+	usageWrites atomic.Int32
+}
+
+// GetModelConfigByID returns a copy of the persisted model config.
+func (s *usageWriteConfigStore) GetModelConfigByID(context.Context, string) (*configstoreTables.TableModelConfig, error) {
+	mc := *s.mc
+	mc.Budgets = slices.Clone(s.mc.Budgets)
+	rateLimit := *s.mc.RateLimit
+	mc.RateLimit = &rateLimit
+	return &mc, nil
+}
+
+// UpdateBudgetUsage records an unguarded budget usage write.
+func (s *usageWriteConfigStore) UpdateBudgetUsage(context.Context, string, float64, ...*gorm.DB) error {
+	s.usageWrites.Add(1)
+	return nil
+}
+
+// UpdateRateLimitUsage records an unguarded rate-limit usage write.
+func (s *usageWriteConfigStore) UpdateRateLimitUsage(context.Context, string, int64, int64, ...*gorm.DB) error {
+	s.usageWrites.Add(1)
+	return nil
+}
+
+// TestReloadModelConfigLeavesUsagePersistenceToAccounting checks that a model
+// config reload never writes in-memory usage to the database. Those writes had
+// no last_reset guard, so a reload racing a reset could put the old window's
+// usage into the new window's row.
+func TestReloadModelConfigLeavesUsagePersistenceToAccounting(t *testing.T) {
+	ctx := context.Background()
+	store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), nil, livestoretest.New(t), nil)
+	require.NoError(t, err)
+	hour := "1h"
+	persisted := &configstoreTables.TableModelConfig{
+		ID:        "mc-id",
+		ModelName: "gpt-4o",
+		Budgets:   []configstoreTables.TableBudget{{ID: "budget", MaxLimit: 100, ResetDuration: "1M", LastReset: time.Now()}},
+		RateLimit: &configstoreTables.TableRateLimit{ID: "rate", TokenResetDuration: &hour, RequestResetDuration: &hour, TokenLastReset: time.Now(), RequestLastReset: time.Now()},
+	}
+	store.UpdateModelConfigInMemory(ctx, persisted)
+	require.NoError(t, store.BumpBudgetUsageBy(ctx, "budget", 5))
+	require.NoError(t, store.BumpRateLimitUsageBy(ctx, "rate", 7, 1))
+
+	db := &usageWriteConfigStore{mc: persisted}
+	config := &lib.Config{ConfigStore: db, ClientConfig: &configstore.ClientConfig{}}
+	plugins := []schemas.BasePlugin{&reloadVirtualKeyPlugin{store: store}}
+	config.BasePlugins.Store(&plugins)
+	server := &BifrostHTTPServer{Ctx: schemas.NewBifrostContext(ctx, schemas.NoDeadline), Config: config}
+
+	updated, err := server.ReloadModelConfig(ctx, persisted.ID)
+	require.NoError(t, err)
+	require.Equal(t, 5.0, updated.Budgets[0].CurrentUsage, "the reload keeps live usage in memory")
+	require.Equal(t, int64(7), updated.RateLimit.TokenCurrentUsage)
+	require.Zero(t, db.usageWrites.Load(), "the reload must not write usage to the database")
 }
