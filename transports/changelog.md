@@ -47,6 +47,7 @@
 
 ## 🐞 Fixed
 
+- **MCP Gateway Call Metadata** - A `tools/call` through `/mcp` or `/mcp/<slug>` forwards the caller's `params._meta` fields (for example `traceparent` or a tenant id) to the upstream MCP server instead of dropping them. `progressToken` and `io.modelcontextprotocol/` keys describe the caller's own connection to Bifrost and are not forwarded
 - **A2A Push Relay Startup** - The HTTP server initializes tracing before the relay's first cleanup, fixing a startup data race for programs that embed Bifrost
 - **Custom Provider Prefixes on Create** - A provider created through the API resolves by its `name/model` prefix as soon as its configuration is stored, so requests sent during the post-create reload and model discovery are no longer load balanced to another provider. A create that is rolled back also stops any workers such a request started
 - **Mid-Conversation System Reminders** - Claude Code's trailing system reminder now keeps one form (native or `<system-reminder>`) across turns, decided from the messages actually sent. On Bedrock InvokeModel the changing form had invalidated the prompt cache every turn, cutting cached input and raising cost. The `<system-reminder>` envelope also drops its trailing newline, and the cache breakpoint stays on the marked block. Native placement is now controlled by the `supports_native_mid_conversation_system` datasheet field

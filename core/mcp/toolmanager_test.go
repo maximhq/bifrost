@@ -1938,3 +1938,36 @@ func TestGetToolPerClient_AppOnlyToolsOfPerUserClients(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "only callable from an MCP App")
 }
+
+// A gateway caller's params._meta reaches the upstream on tools/call.
+func TestExecuteTool_ForwardsGatewayCallerMeta(t *testing.T) {
+	var seen atomic.Pointer[mcpgo.Meta]
+	s := server.NewMCPServer("meta-upstream", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("echo"), func(_ context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		seen.Store(req.Params.Meta)
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	ts := httptest.NewServer(server.NewStreamableHTTPServer(s))
+	t.Cleanup(ts.Close)
+	m := NewMCPManager(context.Background(), schemas.MCPConfig{}, newTestAccount(), nil, &MockLogger{}, nil)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	config := &schemas.MCPClientConfig{
+		ID: "meta-relay", Name: "upstream", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar(ts.URL), ToolsToExecute: []string{"*"},
+	}
+	accountOf(m).set(config)
+	require.NoError(t, m.connectToMCPClient(context.Background(), config))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	bfCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
+	bfCtx.SetValue(schemas.BifrostContextKeyMCPCallerMeta, map[string]any{"tenant_id": "acme", "traceparent": "00-abc-01"})
+	name := "upstream-echo"
+	_, bErr := m.ExecuteChatTool(bfCtx, &schemas.ChatAssistantMessageToolCall{
+		Function: schemas.ChatAssistantMessageToolCallFunction{Name: &name, Arguments: "{}"},
+	})
+	require.Nil(t, bErr)
+	require.NotNil(t, seen.Load(), "the upstream must receive _meta")
+	assert.Equal(t, "acme", seen.Load().AdditionalFields["tenant_id"])
+	assert.Equal(t, "00-abc-01", seen.Load().AdditionalFields["traceparent"])
+}
