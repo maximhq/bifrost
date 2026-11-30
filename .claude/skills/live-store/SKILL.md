@@ -124,6 +124,24 @@ Every owner of budgets and rate limits behaves alike (AGENTS.md "Limit owners be
 
 What `framework/livestore` offers, by type: when to use each and the contract its godoc on `dev` states. Read the godoc before relying on an edge case. `NumericID`, `ContentHasher` and `SealGrantSet` are in `framework/livestore/registry`; `RefreshRetry` in `transports/bifrost-http/lib`.
 
+### Which option
+
+Section 1 picks the structure; this picks among the options once the structure is chosen. Each row names the option to use and the one it is easily confused with.
+
+| You need | Use | Not |
+|---|---|---|
+| Many records hold equal copies of one part (a grant set, a discovery) | `Interns(pool, part)`: one shared copy per distinct value | `ShareIDs`, which shares only ID strings |
+| Records repeat the IDs of records of another kind | `ShareIDs(share)`: one string per ID | `Interns` |
+| Data derived from an interned part, shared by every holder | a memo table keyed by the value's ID (`WithGeneration`) | a memo keyed by the record's ID, which computes it once per holder |
+| A table's entries go when a record of a kind goes | `KeyedBy(kind)`: keys are that kind's IDs | `OwnedBy` |
+| Entries keyed by something else (a token, a ticket) that go when their caller goes, or entries more than one removal clears | `WithLabels(labels)` with `DeleteByLabel` on a table, `WithCacheLabels(labels)` with `EvictByLabel` on a cache | `EvictWhere`, a scan of every entry |
+| Every entry goes stale on one event (a config change) | `WithGeneration(gen)`, bumped on the event | `WithTTL` |
+| Entries go stale after a fixed time | `WithTTL(ttl)` or `PutWithTTL` | `WithGeneration` |
+| A table applies writes made on other nodes, in order | `WithWriteTimes()` with `PutIfNewer` and `DeleteIfNewer` | write times on a table only this node writes |
+| A lookup by another column, one record per key | `UniqueIndex` | `MultiIndex` |
+| A lookup by another column, several records per key | `MultiIndex` | a `Range` on the request path |
+| IDs that miss again and again on `Load` | `WithNegativeTTL(ttl)` | a cache of misses |
+
 ### Store and refresh
 
 - `New(opts ...StoreOption)`: a store with every collection and `Views` registered and nothing loaded; a build registers its own kinds on it before loading. `LimitOwners` is the option for a build's own holders of budgets and rate limits. Tests use `livestoretest.New(t)`, closed when the test ends.
@@ -210,6 +228,18 @@ Memory: the shared value once, one pointer per record, and one pool entry per di
 - `*MissingError{Refs}`: rows a `KeepMissing` refresh could not find. Their records stay as they were, unless the same refresh read their parent. `refreshRows` wraps it so it also matches `configstore.ErrNotFound`.
 - `ErrNoLiveStore`: what a component that needs the store wraps when it is given none, so every such refusal matches with `errors.Is` (`newSharedTables`).
 - Also: `ErrLoaded` (a registration or load after the load), `ErrNotLoaded` (a refresh or `Load` before it), `ErrNoDatabase` (a read on a store loaded from records), `ErrInSubscriber`.
+
+### Memory
+
+What each structure and option costs per entry, so a choice can be weighed before it lands. Interning's own cost is under Interning.
+
+- A collection holds one pointer per record in a sharded map, beside the record itself. A refresh swaps the pointer, so the old record is freed once no reader holds it.
+- Every index (`UniqueIndex`, `MultiIndex`, and the `ParentIndex` that `ChildOf` adds) holds one slot per key: a pointer to the record while one record has the key, and a map of records once several share it. An index costs memory per record, so declare only the indexes something reads.
+- A table entry that neither expires nor carries a stamp is stored as its value alone. A TTL (`WithTTL`, or `PutWithTTL` with a non-zero TTL), write times (`WithWriteTimes`) or a generation (`WithGeneration`) moves the entry into a second map whose entries carry two more 8-byte fields, the expiry and the stamp. Add them only when the table needs them.
+- `OwnedBy` adds one entry per owner of every table entry to the shard's owner index.
+- `WithNegativeTTL` keeps one expiring entry per missed ID until its TTL passes.
+- A cache keeps each value with its index key and a version, plus one index binding per entry filled with an index key; with a TTL its entries are expiring entries.
+- `ShareIDs` saves memory: every record naming an ID points at one string instead of its own copy.
 
 ## 8. Tests every change needs
 
