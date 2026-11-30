@@ -409,6 +409,10 @@
 		"unlockTitle": "解锁项目以限定访问与支出",
 		"unlockDescription": "此功能属于 Bifrost 企业版许可证。项目由请求主动选择：它在调用方已有权限之外再授予访问，并决定花费记入谁的账本。"
 	},
+	"risk": {
+		"unlockTitle": "查看哪些人员、设备、应用和模型存在风险",
+		"unlockDescription": "此功能属于 Bifrost 企业版许可。风险画像将护栏判定和设备状态汇总为每个人员、设备、应用和模型的评分，并对高风险组合发出告警。"
+	},
 	"finops": {
 		"overview": {
 			"unlockTitle": "在一处查看所有提供商的 AI 支出",

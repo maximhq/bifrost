@@ -52,6 +52,7 @@ export enum RbacResource {
 	Alerting = "Alerting",
 	Datasheet = "Datasheet",
 	FinOps = "FinOps",
+	RiskProfiles = "RiskProfiles",
 }
 
 // RBAC Operation Names (must match backend definitions)

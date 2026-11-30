@@ -409,6 +409,10 @@
 		"unlockTitle": "解鎖專案以限定存取與支出",
 		"unlockDescription": "此功能屬於 Bifrost 企業版許可證。專案由請求主動選擇：它在呼叫方已有許可權之外再授予存取，並決定花費記入誰的帳本。"
 	},
+	"risk": {
+		"unlockTitle": "查看哪些人員、裝置、應用程式和模型有風險",
+		"unlockDescription": "此功能屬於 Bifrost 企業版授權。風險檔案會將護欄判定和裝置狀態彙整為每位人員、裝置、應用程式和模型的評分，並對高風險組合發出警示。"
+	},
 	"finops": {
 		"overview": {
 			"unlockTitle": "在一處查看所有供應商的 AI 支出",

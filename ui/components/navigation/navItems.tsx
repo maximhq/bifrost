@@ -1,4 +1,5 @@
 import {
+	AppWindow,
 	BadgeCheck,
 	BadgeInfo,
 	BookOpenText,
@@ -18,6 +19,7 @@ import {
 	FileSpreadsheet,
 	Flag,
 	FolderGit,
+	Gauge,
 	Gavel,
 	GitCompareArrows,
 	Globe,
@@ -26,6 +28,7 @@ import {
 	House,
 	KeyRound,
 	Landmark,
+	Laptop,
 	LaptopMinimalCheck,
 	LayoutGrid,
 	Logs,
@@ -42,6 +45,7 @@ import {
 	Server,
 	Settings,
 	Settings2Icon,
+	ShieldAlert,
 	ShieldCheck,
 	Shuffle,
 	Siren,
@@ -170,6 +174,7 @@ export function useNavItems(): NavItem[] {
 	const hasAccessProfilesAccess = useRbac(RbacResource.AccessProfiles, RbacOperation.View);
 	const hasProjectsAccess = useRbac(RbacResource.Projects, RbacOperation.View);
 	const hasFinOpsAccess = useRbac(RbacResource.FinOps, RbacOperation.View);
+	const hasRiskAccess = useRbac(RbacResource.RiskProfiles, RbacOperation.View);
 	const hasAnyGovernanceAccess =
 		hasVirtualKeysAccess ||
 		hasTeamsAccess ||
@@ -632,6 +637,70 @@ export function useNavItems(): NavItem[] {
 						},
 					]
 				: []),
+			...(IS_ENTERPRISE
+				? [
+						{
+							id: "risk",
+							title: t("nav.risk"),
+							url: "/workspace/risk",
+							icon: ShieldAlert,
+							description: t("navDesc.risk"),
+							hasAccess: hasRiskAccess,
+							new: true,
+							subItems: [
+								{
+									id: "risk.overview",
+									title: t("nav.riskOverview"),
+									url: "/workspace/risk/overview",
+									icon: Gauge,
+									hasAccess: hasRiskAccess,
+								},
+								{
+									id: "risk.people",
+									title: t("nav.riskPeople"),
+									url: "/workspace/risk/people",
+									icon: Users,
+									hasAccess: hasRiskAccess,
+								},
+								{
+									id: "risk.devices",
+									title: t("nav.riskDevices"),
+									url: "/workspace/risk/devices",
+									icon: Laptop,
+									hasAccess: hasRiskAccess,
+								},
+								{
+									id: "risk.apps",
+									title: t("nav.riskApps"),
+									url: "/workspace/risk/apps",
+									icon: AppWindow,
+									hasAccess: hasRiskAccess,
+								},
+								{
+									id: "risk.models",
+									title: t("nav.riskModels"),
+									url: "/workspace/risk/models",
+									icon: Boxes,
+									hasAccess: hasRiskAccess,
+								},
+								{
+									id: "risk.combinations",
+									title: t("nav.riskCombinations"),
+									url: "/workspace/risk/combinations",
+									icon: Waypoints,
+									hasAccess: hasRiskAccess,
+								},
+								{
+									id: "risk.settings",
+									title: t("nav.riskSettings"),
+									url: "/workspace/risk/settings",
+									icon: Settings2Icon,
+									hasAccess: hasRiskAccess,
+								},
+							],
+						},
+					]
+				: []),
 			{
 				id: "guardrails",
 				title: t("nav.guardrails"),
@@ -965,6 +1034,7 @@ export function useNavItems(): NavItem[] {
 			hasAccessProfilesAccess,
 			hasProjectsAccess,
 			hasFinOpsAccess,
+			hasRiskAccess,
 			hasFeatureFlagsAccess,
 			isWarpEnabled,
 			hasWarpAccess,

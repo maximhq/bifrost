@@ -410,6 +410,10 @@
 		"unlockTitle": "Desbloquear projetos para acesso e despesa com âmbito",
 		"unlockDescription": "Esta funcionalidade faz parte da licença Enterprise do Bifrost. Um projeto é algo a que um pedido adere: concede acesso em conjunto com o que o autor da chamada já detém, e decide em que livro contabilístico recai o consumo."
 	},
+	"risk": {
+		"unlockTitle": "Veja quais pessoas, dispositivos, aplicativos e modelos são de risco",
+		"unlockDescription": "Este recurso faz parte da licença enterprise do Bifrost. Os perfis de risco transformam os vereditos dos guardrails e o estado dos dispositivos em uma pontuação por pessoa, dispositivo, aplicativo e modelo, e alertam sobre combinações de risco."
+	},
 	"finops": {
 		"overview": {
 			"unlockTitle": "Veja os gastos com IA de todos os fornecedores num só lugar",

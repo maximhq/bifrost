@@ -410,6 +410,10 @@
 		"unlockTitle": "Débloquez les projets pour un accès et des dépenses cadrés",
 		"unlockDescription": "Cette fonctionnalité fait partie de la licence Enterprise de Bifrost. Un projet est quelque chose qu’une requête choisit : il accorde un accès en plus de ce que l’appelant détient déjà, et décide sur quel ledger la dépense est imputée."
 	},
+	"risk": {
+		"unlockTitle": "Voyez quelles personnes, quels appareils, applications et modèles sont à risque",
+		"unlockDescription": "Cette fonctionnalité fait partie de la licence entreprise Bifrost. Les profils de risque transforment les verdicts des guardrails et l’état des appareils en un score par personne, appareil, application et modèle, et alertent sur les combinaisons à risque."
+	},
 	"finops": {
 		"overview": {
 			"unlockTitle": "Visualisez les dépenses d’IA de tous les fournisseurs au même endroit",

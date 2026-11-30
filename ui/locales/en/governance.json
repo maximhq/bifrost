@@ -410,6 +410,10 @@
 		"unlockTitle": "Unlock projects for scoped access and spend",
 		"unlockDescription": "This feature is a part of the Bifrost enterprise license. A project is something a request opts into: it grants access alongside what the caller already holds, and decides whose ledger the spend lands on."
 	},
+	"risk": {
+		"unlockTitle": "See which people, devices, apps and models are risky",
+		"unlockDescription": "This feature is a part of the Bifrost enterprise license. Risk profiles turn guardrail verdicts and device posture into one score per person, device, app and model, and alert on risky combinations."
+	},
 	"finops": {
 		"overview": {
 			"unlockTitle": "See AI spend across every provider in one place",

@@ -122,4 +122,38 @@ test.describe('Placeholder and Enterprise Pages', () => {
       await expect(page.getByTestId('sidebar-item-btn-finops')).toHaveCount(0)
     })
   })
+
+  test.describe('Risk', () => {
+    test('should redirect the risk base path to overview', async ({ page }) => {
+      await page.goto('/workspace/risk')
+      await expect(page).toHaveURL(/\/workspace\/risk\/overview(?:\?.*)?$/)
+      await expect(page.getByTestId('risk-overview-read-more')).toBeVisible()
+    })
+
+    const riskPages = ['overview', 'people', 'devices', 'apps', 'models', 'combinations', 'settings']
+
+    for (const path of riskPages) {
+      test(`should load risk ${path} placeholder`, async ({ page }) => {
+        await page.goto(`/workspace/risk/${path}`)
+        await page.waitForLoadState('networkidle')
+        await expect(page).toHaveURL(new RegExp(`/workspace/risk/${path}(?:\\?.*)?$`))
+        await expect(page.getByText('See which people, devices, apps and models are risky')).toBeVisible()
+        await expect(page.getByText(/part of the Bifrost enterprise license/i)).toBeVisible()
+        const readMore = page.getByTestId(`risk-${path}-read-more`)
+        await expect(readMore).toBeVisible()
+        const [popup] = await Promise.all([page.waitForEvent('popup'), readMore.click()])
+        await expect(popup).toHaveURL(/^https:\/\/docs\.getbifrost\.ai\/enterprise(\?|$)/)
+        await popup.close()
+      })
+    }
+
+    // The Risk nav group is gated on IS_ENTERPRISE; this runner boots OSS builds only,
+    // so enterprise visibility and RBAC denial belong to the enterprise e2e suite.
+    test('should not show risk in the OSS sidebar', async ({ page }) => {
+      await page.goto('/workspace/risk/overview')
+      await page.waitForLoadState('networkidle')
+      await expect(page.getByTestId('risk-overview-read-more')).toBeVisible()
+      await expect(page.getByTestId('sidebar-item-btn-risk')).toHaveCount(0)
+    })
+  })
 })

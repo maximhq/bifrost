@@ -410,6 +410,10 @@
 		"unlockTitle": "Desbloquear proyectos para el acceso y el gasto",
 		"unlockDescription": "Esta función forma parte de la licencia Enterprise de Bifrost. A project is something a request opts into: it grants access alongside what the caller already holds, and decides whose ledger the spend lands on."
 	},
+	"risk": {
+		"unlockTitle": "Vea qué personas, dispositivos, aplicaciones y modelos son de riesgo",
+		"unlockDescription": "Esta función forma parte de la licencia empresarial de Bifrost. Los perfiles de riesgo convierten los veredictos de guardrails y el estado de los dispositivos en una puntuación por persona, dispositivo, aplicación y modelo, y alertan sobre combinaciones de riesgo."
+	},
 	"finops": {
 		"overview": {
 			"unlockTitle": "Ve el gasto en IA de todos los proveedores en un solo lugar",
