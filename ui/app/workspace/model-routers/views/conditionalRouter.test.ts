@@ -1,4 +1,4 @@
-import type { ModelRouter } from "@/lib/types/complexityRouter";
+import type { ModelRouter } from "@/lib/types/modelRouters";
 import { describe, expect, it } from "vitest";
 import {
 	type ConditionalRouterCondition,
@@ -14,7 +14,7 @@ import { withSavedRouting } from "./routerSheet.utils";
 
 const t = ((key: string) => key) as never;
 
-// A router made from the routing rule "EU to Azure": team scope, a header
+// A conditional router "EU to Azure": team scope, a header
 // condition, two weighted targets with a key pin and a first-token deadline,
 // and a fallback chain on the router.
 const router: Pick<ModelRouter, "routing" | "targets" | "fallbacks"> = {

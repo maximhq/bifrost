@@ -2,7 +2,7 @@ import i18n from "@/lib/i18n";
 import type { ParseKeys } from "i18next";
 
 /**
- * CEL Operators Configuration for Routing Rules
+ * CEL Operators Configuration for routing conditions
  * Maps UI operators to CEL syntax
  */
 

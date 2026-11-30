@@ -1,14 +1,11 @@
 package routing
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/configstore"
-	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 )
 
@@ -43,11 +40,11 @@ func (p *RoutingPlugin) resolveGovernanceScope(ctx *schemas.BifrostContext) (rul
 
 // warnFallbacksOutsideAccess notes in the routing trail each fallback the request's access does
 // not allow. Governance refuses such a fallback before it reaches its provider, and once the chain
-// runs out the caller is answered with the primary's error, so without this a misconfigured rule
-// reads as a fallback that never ran (#3261). The chain is left as it was written: the refusal is
+// runs out the caller is answered with the primary's error, so without this a misconfigured router
+// reads as a fallback that never ran. The chain is left as it was written: the refusal is
 // governance's to make, per attempt. The warning is logged under engine and names who wrote the
-// chain, a routing rule ("Rule") or a model router ("Model router"), so an operator looks in the
-// right place. Only a matched rule or router target that names fallbacks pays for the check, and
+// chain (writer, e.g. "Model router"), so an operator looks in the right place. Only a matched
+// router target that names fallbacks pays for the check, and
 // the access it reads was already resolved for this request.
 func (p *RoutingPlugin) warnFallbacksOutsideAccess(ctx *schemas.BifrostContext, engine, writer, name string, fallbacks []schemas.Fallback) {
 	access, err := p.governance.ResolveAccess(ctx)
@@ -66,48 +63,6 @@ func (p *RoutingPlugin) warnFallbacksOutsideAccess(ctx *schemas.BifrostContext, 
 		}
 		ctx.AppendRoutingEngineLog(engine, schemas.LogLevelWarn, fmt.Sprintf("%s '%s': fallback %s/%s will be refused by governance: %s", writer, name, fb.Provider, fb.Model, reason))
 	}
-}
-
-// resolveAnalyzerConfigFromStoreOrArg prefers an explicitly configured analyzer config over
-// the persisted one. Returns nil when neither is usable, which leaves the analyzer on its
-// built-in defaults.
-func resolveAnalyzerConfigFromStoreOrArg(
-	ctx context.Context,
-	logger schemas.Logger,
-	configStore configstore.ConfigStore,
-	override *complexity.AnalyzerConfig,
-) *complexity.AnalyzerConfig {
-	if override != nil {
-		// The config makes no phrase suggestions (see
-		// storeComplexityAnalyzerConfig), so a suggestions block written before
-		// they moved to model routers is not validated: one without a model
-		// would otherwise reject the whole override. The caller's copy keeps it.
-		checked := override
-		if override.Suggestions != nil {
-			withoutSuggestions := *override
-			withoutSuggestions.Suggestions = nil
-			checked = &withoutSuggestions
-		}
-		cfg, err := complexity.ValidateAndNormalize(checked)
-		if err != nil {
-			if logger != nil {
-				logger.Warn("invalid complexity analyzer config from routing config: %v", err)
-			}
-		} else if cfg != nil {
-			return cfg
-		}
-	}
-	if configStore != nil {
-		cfg, err := configStore.GetComplexityAnalyzerConfig(ctx)
-		if err != nil {
-			if logger != nil {
-				logger.Warn("failed to load complexity analyzer config from store: %v", err)
-			}
-		} else if cfg != nil {
-			return cfg
-		}
-	}
-	return nil
 }
 
 // maxLoggedExemplarChars bounds one operator-supplied tier phrase echoed into

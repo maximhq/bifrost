@@ -6861,7 +6861,7 @@ func TestMigrationRoutingRulesToModelRouters(t *testing.T) {
 	t.Run("rules become routers", func(t *testing.T) {
 		store, db := setupFullMigrationDB(t)
 		settings := testSessionAnalyzerConfig()
-		require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, settings))
+		storeComplexityAnalyzerConfig(t, db, settings)
 		existing := testModelRouterWithRouting("existing", "Existing", ModelRouterRouting{Enabled: true, Scope: "global", Priority: 1})
 		require.NoError(t, store.CreateModelRouter(ctx, existing))
 		require.NoError(t, store.SetModelRouterTargets(ctx, "existing", testModelRouterTargets()))
@@ -6893,8 +6893,8 @@ func TestMigrationRoutingRulesToModelRouters(t *testing.T) {
 		require.NoError(t, db.Preload("Targets").Order("id").Find(&stored).Error)
 		before, err := store.GetModelRouters(ctx)
 		require.NoError(t, err)
-		saved, err := store.GetComplexityAnalyzerConfig(ctx)
-		require.NoError(t, err)
+		saved := readStoredComplexityRouterSettings(t, db)
+		require.NotNil(t, saved)
 		want, err := ModelRoutersFromRoutingRules(stored, saved, before)
 		require.NoError(t, err)
 
@@ -7159,7 +7159,7 @@ func TestMigrationRoutingRulesToModelRoutersOnAnyRuleSet(t *testing.T) {
 				}
 				require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "routing_rules_to_model_routers").Error, at)
 
-				require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, testSessionAnalyzerConfig()), at)
+				storeComplexityAnalyzerConfig(t, db, testSessionAnalyzerConfig())
 				for _, existing := range []*ModelRouter{
 					testModelRouterWithRouting("rule-3", "Holds a rule's id", ModelRouterRouting{Enabled: true, Scope: "global", Priority: 2}),
 					testModelRouterWithRouting("existing", "Existing", ModelRouterRouting{Enabled: true, Scope: "team", ScopeID: bifrost.Ptr("team-1"), Priority: 0}),
@@ -7184,8 +7184,8 @@ func TestMigrationRoutingRulesToModelRoutersOnAnyRuleSet(t *testing.T) {
 				require.NoError(t, err, at)
 				before, err := store.GetModelRouters(ctx)
 				require.NoError(t, err, at)
-				saved, err := store.GetComplexityAnalyzerConfig(ctx)
-				require.NoError(t, err, at)
+				saved := readStoredComplexityRouterSettings(t, db)
+				require.NotNil(t, saved, at)
 				want, err := ModelRoutersFromRoutingRules(stored, saved, before)
 				require.NoError(t, err, at)
 

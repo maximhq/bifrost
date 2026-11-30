@@ -17,9 +17,8 @@ import (
 // ModelRouterRouting decides which requests a model router takes, and what
 // the walk does once it has.
 //
-// Routers are tried after the routing rules, on the request as the routing
-// rules left it. They are walked in the routing rules' scope order (virtual
-// key, user, team, customer, global) and by priority within a scope. An
+// Routers are walked in scope order (virtual key, user, team, customer,
+// global) and by priority within a scope. An
 // enabled router whose condition holds takes the request: a conditional
 // router applies one of its targets, and a classifier router classifies the
 // request and applies its target for that tier. A router that applies a
@@ -51,12 +50,10 @@ type ModelRouterRouting struct {
 }
 
 // ErrModelRouterPriorityTaken is returned when another router in the same
-// scope and scope ID already has the priority. It wraps ErrAlreadyExists, as
-// ErrRoutingRulePriorityTaken does.
+// scope and scope ID already has the priority. It wraps ErrAlreadyExists.
 var ErrModelRouterPriorityTaken = fmt.Errorf("%w", ErrAlreadyExists)
 
-// validModelRouterScopes are the scopes a router can take, the same as
-// routing rules'.
+// validModelRouterScopes are the scopes a router can take.
 var validModelRouterScopes = map[string]bool{
 	"global":      true,
 	"team":        true,
@@ -219,9 +216,9 @@ func checkModelRouterPriorityError(routing ModelRouterRouting) error {
 
 // defaultModelRouterRouting is the routing a router gets when it is created
 // without any: global, and after every other global router, so it is never
-// put ahead of a router already serving. A conditional router is on, as a
-// routing rule that did not say otherwise was; a classifier router is off
-// until it is turned on, since it would classify every request in its scope.
+// put ahead of a router already serving. A conditional router is on; a
+// classifier router is off until it is turned on, since it would classify
+// every request in its scope.
 func defaultModelRouterRouting(ctx context.Context, txDB *gorm.DB, mode string) (ModelRouterRouting, error) {
 	priority, err := nextModelRouterPriority(ctx, txDB, "global", nil)
 	if err != nil {
@@ -257,8 +254,7 @@ type ModelRouterRoutingChange struct {
 }
 
 // SetModelRouterRoutings replaces the routing of several saved routers in one
-// transaction, as SyncRoutingRules writes routing rules: each routing is
-// validated, the rows are written without the one-at-a-time priority check,
+// transaction: each routing is validated, the rows are written without the one-at-a-time priority check,
 // and the check runs once on the final state of every scope the batch writes
 // to, so routers can swap priorities. A duplicate in that final state is
 // ErrModelRouterPriorityTaken and a router that does not exist ErrNotFound;

@@ -396,7 +396,6 @@ import (
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	otelPlugin "github.com/maximhq/bifrost/plugins/otel"
-	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
@@ -1545,26 +1544,6 @@ func (m *MockConfigStore) UpdateConfig(ctx context.Context, config *tables.Table
 	return nil
 }
 
-func (m *MockConfigStore) GetComplexityAnalyzerConfig(ctx context.Context) (*configstore.ComplexityAnalyzerConfig, error) {
-	if m.governanceConfig == nil {
-		return nil, nil
-	}
-	return m.governanceConfig.ComplexityAnalyzerConfig, nil
-}
-
-func (m *MockConfigStore) UpdateComplexityAnalyzerConfig(ctx context.Context, config *configstore.ComplexityAnalyzerConfig, tx ...*gorm.DB) error {
-	if m.governanceConfig == nil {
-		m.governanceConfig = &configstore.GovernanceConfig{}
-	}
-	if config != nil && config.ConfigHashes.Empty() && m.governanceConfig.ComplexityAnalyzerConfig != nil {
-		copy := *config
-		copy.ConfigHashes = m.governanceConfig.ComplexityAnalyzerConfig.ConfigHashes
-		config = &copy
-	}
-	m.governanceConfig.ComplexityAnalyzerConfig = config
-	return nil
-}
-
 // Plugins
 func (m *MockConfigStore) GetPlugins(ctx context.Context) ([]*tables.TablePlugin, error) {
 	return m.plugins, nil
@@ -2057,43 +2036,6 @@ func (m *MockConfigStore) ReconcileMCPHeadersAfterMCPChange(ctx context.Context,
 	return nil
 }
 
-// Routing rules
-func (m *MockConfigStore) GetRoutingRules(ctx context.Context) ([]tables.TableRoutingRule, error) {
-	return nil, nil
-}
-
-func (m *MockConfigStore) GetRoutingRulesByScope(ctx context.Context, scope string, scopeID string) ([]tables.TableRoutingRule, error) {
-	return nil, nil
-}
-
-func (m *MockConfigStore) GetRoutingRule(ctx context.Context, id string) (*tables.TableRoutingRule, error) {
-	return nil, nil
-}
-
-func (m *MockConfigStore) GetRedactedRoutingRules(ctx context.Context, ids []string) ([]tables.TableRoutingRule, error) {
-	return nil, nil
-}
-
-func (m *MockConfigStore) GetRoutingRulesPaginated(ctx context.Context, params configstore.RoutingRulesQueryParams) ([]tables.TableRoutingRule, int64, error) {
-	return nil, 0, nil
-}
-
-func (m *MockConfigStore) CreateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error {
-	return nil
-}
-
-func (m *MockConfigStore) UpdateRoutingRule(ctx context.Context, rule *tables.TableRoutingRule, tx ...*gorm.DB) error {
-	return nil
-}
-
-func (m *MockConfigStore) DeleteRoutingRule(ctx context.Context, id string, tx ...*gorm.DB) error {
-	return nil
-}
-
-func (m *MockConfigStore) SyncRoutingRules(ctx context.Context, toAdd []tables.TableRoutingRule, toUpdate []tables.TableRoutingRule, tx ...*gorm.DB) error {
-	return nil
-}
-
 // Sidekiq
 func (m *MockConfigStore) CreateSidekiqJob(ctx context.Context, job *tables.TableSidekiqJob) error {
 	return nil
@@ -2272,431 +2214,6 @@ func TestMergeGovernanceConfig_ForceFileSyncPreservesBudgetRuntimeState(t *testi
 	assert.True(t, inMemory.LastReset.Equal(lastReset),
 		"in-memory snapshot must keep the persisted last_reset: got %s, want %s",
 		inMemory.LastReset.UTC(), lastReset)
-}
-
-func TestMergeGovernanceConfig_SyncsComplexityAnalyzerConfig(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	dbGovernance := &configstore.GovernanceConfig{}
-	config := &Config{
-		ConfigStore: store,
-		boot:        &bootConfig{governance: dbGovernance},
-	}
-	fileConfig := &configstore.ComplexityAnalyzerConfig{
-		TierBoundaries: configstore.ComplexityTierBoundaries{
-			SimpleMedium:  0.11,
-			MediumComplex: 0.33,
-		},
-		Keywords: configstore.ComplexityEditableKeywordConfig{
-			MediumKeywords:  []string{" Function ", "api", "API", "file-code-seed"},
-			ComplexKeywords: []string{"tradeoffs", "file-reason-seed"},
-			SimpleKeywords:  []string{"hello", "file-simple-seed"},
-		},
-	}
-	configData := &ConfigData{
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: fileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	defaults := complexity.DefaultAnalyzerConfig()
-	require.Equal(t, expectedMergedComplexityKeywords(defaults.Keywords.MediumKeywords, fileConfig.Keywords.MediumKeywords), stored.Keywords.MediumKeywords)
-	require.Equal(t, expectedMergedComplexityKeywords(defaults.Keywords.ComplexKeywords, fileConfig.Keywords.ComplexKeywords), stored.Keywords.ComplexKeywords)
-	require.Equal(t, expectedMergedComplexityKeywords(defaults.Keywords.SimpleKeywords, fileConfig.Keywords.SimpleKeywords), stored.Keywords.SimpleKeywords)
-	require.False(t, stored.ConfigHashes.Empty())
-	require.Equal(t, stored, config.ComplexitySettings())
-}
-
-func TestMergeGovernanceConfig_AppliesComplexityAnalyzerConfigWhenHashesAreEmpty(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.TierBoundaries.SimpleMedium = 0.12
-	dbConfig.Keywords.MediumKeywords = []string{"ui-code"}
-	dbConfig.ConfigHashes = configstore.ComplexityAnalyzerConfigHashes{}
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	config := &Config{
-		ConfigStore: store,
-		boot:        &bootConfig{governance: dbGovernance},
-	}
-	fileConfig := testFileComplexityAnalyzerConfig()
-	fileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(fileConfig)
-	require.NoError(t, err)
-	configData := &ConfigData{
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: fileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	require.Equal(t, fileConfig.TierBoundaries, stored.TierBoundaries)
-	require.ElementsMatch(t, []string{"file-code", "ui-code"}, stored.Keywords.MediumKeywords)
-	require.Equal(t, fileHashes, stored.ConfigHashes)
-}
-
-func expectedMergedComplexityKeywords(base, overlay []string) []string {
-	seen := make(map[string]struct{}, len(base)+len(overlay))
-	out := make([]string, 0, len(base)+len(overlay))
-	for _, value := range append(append([]string{}, base...), overlay...) {
-		normalized := strings.ToLower(strings.TrimSpace(value))
-		if normalized == "" {
-			continue
-		}
-		if _, ok := seen[normalized]; ok {
-			continue
-		}
-		seen[normalized] = struct{}{}
-		out = append(out, normalized)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func TestMergeGovernanceConfig_PreservesComplexityAnalyzerConfigWhenSectionHashesMatch(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	fileConfig := testFileComplexityAnalyzerConfig()
-	fileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(fileConfig)
-	require.NoError(t, err)
-
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.ConfigHashes = fileHashes
-	dbConfig.TierBoundaries.SimpleMedium = 0.21
-	dbConfig.Keywords.MediumKeywords = []string{"ui-code"}
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	config := &Config{
-		ConfigStore: store,
-		boot:        &bootConfig{governance: dbGovernance},
-	}
-	configData := &ConfigData{
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: fileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	require.Equal(t, 0.21, stored.TierBoundaries.SimpleMedium)
-	require.Equal(t, []string{"ui-code"}, stored.Keywords.MediumKeywords)
-	require.Equal(t, fileHashes, stored.ConfigHashes)
-}
-
-func TestMergeGovernanceConfig_MergesComplexityKeywordsWhenSectionHashesChange(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.ConfigHashes = configstore.ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  "old-tier-hash",
-		MediumKeywords:  "old-code-hash",
-		ComplexKeywords: "old-reason-hash",
-		SimpleKeywords:  "old-simple-hash",
-	}
-	dbConfig.Keywords.MediumKeywords = []string{"ui-code"}
-	dbConfig.Keywords.ComplexKeywords = []string{"ui-reason"}
-	dbConfig.Keywords.SimpleKeywords = []string{"ui-simple"}
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	config := &Config{
-		ConfigStore: store,
-		boot:        &bootConfig{governance: dbGovernance},
-	}
-	fileConfig := testFileComplexityAnalyzerConfig()
-	fileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(fileConfig)
-	require.NoError(t, err)
-	configData := &ConfigData{
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: fileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	require.Equal(t, fileConfig.TierBoundaries, stored.TierBoundaries)
-	require.ElementsMatch(t, []string{"file-code", "ui-code"}, stored.Keywords.MediumKeywords)
-	require.ElementsMatch(t, []string{"file-reason", "ui-reason"}, stored.Keywords.ComplexKeywords)
-	require.ElementsMatch(t, []string{"file-simple", "ui-simple"}, stored.Keywords.SimpleKeywords)
-	require.Equal(t, fileHashes, stored.ConfigHashes)
-}
-
-func TestMergeGovernanceConfig_OnlyChangedComplexitySectionsApply(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	oldFileConfig := testFileComplexityAnalyzerConfig()
-	oldFileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(oldFileConfig)
-	require.NoError(t, err)
-
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.ConfigHashes = oldFileHashes
-	dbConfig.TierBoundaries.SimpleMedium = 0.21
-	dbConfig.Keywords.MediumKeywords = []string{"ui-code"}
-	dbConfig.Keywords.ComplexKeywords = []string{"ui-reason"}
-	dbConfig.Keywords.SimpleKeywords = []string{"ui-simple"}
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	config := &Config{
-		ConfigStore: store,
-		boot:        &bootConfig{governance: dbGovernance},
-	}
-
-	newFileConfig := testFileComplexityAnalyzerConfig()
-	newFileConfig.Keywords.MediumKeywords = []string{"file-code", "file-code-new"}
-	newFileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(newFileConfig)
-	require.NoError(t, err)
-	configData := &ConfigData{
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: newFileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	require.Equal(t, 0.21, stored.TierBoundaries.SimpleMedium)
-	require.ElementsMatch(t, []string{"file-code", "file-code-new", "ui-code"}, stored.Keywords.MediumKeywords)
-	require.Equal(t, []string{"ui-reason"}, stored.Keywords.ComplexKeywords)
-	require.Equal(t, []string{"ui-simple"}, stored.Keywords.SimpleKeywords)
-	require.Equal(t, oldFileHashes.TierBoundaries, stored.ConfigHashes.TierBoundaries)
-	require.Equal(t, newFileHashes.MediumKeywords, stored.ConfigHashes.MediumKeywords)
-	require.Equal(t, oldFileHashes.ComplexKeywords, stored.ConfigHashes.ComplexKeywords)
-	require.Equal(t, oldFileHashes.SimpleKeywords, stored.ConfigHashes.SimpleKeywords)
-	require.Equal(t, oldFileHashes.ClassifierSettings, stored.ConfigHashes.ClassifierSettings)
-}
-
-// A config.json that says nothing about the classifier has no opinion on it, so a keyword edit
-// in the file must not reset the classifier the dashboard chose. The hashes and the merge decide
-// presence from the file as written; normalising it first would invent a default classifier and
-// then "apply" it.
-func TestMergeGovernanceConfig_FileWithoutClassifierKeepsDashboardClassifier(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	oldFileConfig := testFileComplexityAnalyzerConfig()
-	oldFileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(oldFileConfig)
-	require.NoError(t, err)
-
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.ConfigHashes = oldFileHashes
-	dbConfig.Classifier = configstore.ComplexityClassifierDecision
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	config := &Config{
-		ConfigStore: store,
-		boot:        &bootConfig{governance: dbGovernance},
-	}
-
-	newFileConfig := testFileComplexityAnalyzerConfig()
-	newFileConfig.Keywords.MediumKeywords = []string{"file-code", "file-code-new"}
-	configData := &ConfigData{
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: newFileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	require.Equal(t, configstore.ComplexityClassifierDecision, stored.Classifier)
-	require.Empty(t, stored.ConfigHashes.ClassifierSettings)
-}
-
-func TestMergeGovernanceConfig_SourceOfTruthConfigJSONUsesComplexityFileConfig(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.ConfigHashes = configstore.ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  "old-tier-hash",
-		MediumKeywords:  "old-code-hash",
-		ComplexKeywords: "old-reason-hash",
-		SimpleKeywords:  "old-simple-hash",
-	}
-	dbConfig.Keywords.MediumKeywords = []string{"ui-code"}
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	config := &Config{
-		ConfigStore: store,
-		boot:        &bootConfig{governance: dbGovernance},
-	}
-	fileConfig := testFileComplexityAnalyzerConfig()
-	fileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(fileConfig)
-	require.NoError(t, err)
-	configData := &ConfigData{
-		SourceOfTruth: SourceOfTruthConfigJSON,
-		Governance: &configstore.GovernanceConfig{
-			ComplexityAnalyzerConfig: fileConfig,
-		},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	stored, err := store.GetComplexityAnalyzerConfig(context.Background())
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	require.Equal(t, fileConfig.TierBoundaries, stored.TierBoundaries)
-	require.Equal(t, []string{"file-code"}, stored.Keywords.MediumKeywords)
-	require.Equal(t, fileHashes, stored.ConfigHashes)
-}
-
-// Split-mode startup compares the classifier as written in the file with the last file
-// hash. An omitted classifier is "no opinion" and never overrides the dashboard; only an
-// explicit file classifier whose hash changed is applied.
-func TestMergeGovernanceConfig_ReconcilesComplexityClassifier(t *testing.T) {
-	initTestLogger()
-
-	for _, tc := range []struct {
-		name               string
-		previousClassifier string
-		fileClassifier     string
-		omitAnalyzer       bool
-		wantClassifier     string
-	}{
-		{
-			name:           "omitted classifier with empty previous hash preserves dashboard decision",
-			wantClassifier: configstore.ComplexityClassifierDecision,
-		},
-		{
-			name:               "removing explicit decision from the file preserves dashboard decision",
-			previousClassifier: configstore.ComplexityClassifierDecision,
-			wantClassifier:     configstore.ComplexityClassifierDecision,
-		},
-		{
-			name:               "explicit semantic in file replaces dashboard decision",
-			previousClassifier: configstore.ComplexityClassifierDecision,
-			fileClassifier:     configstore.ComplexityClassifierSemantic,
-			wantClassifier:     configstore.ComplexityClassifierSemantic,
-		},
-		{
-			name:               "unchanged semantic file hash preserves dashboard decision",
-			previousClassifier: configstore.ComplexityClassifierSemantic,
-			wantClassifier:     configstore.ComplexityClassifierDecision,
-		},
-		{
-			name:               "explicit decision in file selects decision",
-			previousClassifier: configstore.ComplexityClassifierSemantic,
-			fileClassifier:     configstore.ComplexityClassifierDecision,
-			wantClassifier:     configstore.ComplexityClassifierDecision,
-		},
-		{
-			name:               "absent analyzer block preserves dashboard decision",
-			previousClassifier: configstore.ComplexityClassifierDecision,
-			omitAnalyzer:       true,
-			wantClassifier:     configstore.ComplexityClassifierDecision,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			store := createTestSQLiteConfigStore(t, t.TempDir())
-			previousFile := testFileComplexityAnalyzerConfig()
-			previousFile.Classifier = tc.previousClassifier
-			previousHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(previousFile)
-			require.NoError(t, err)
-
-			dbConfig := testRuntimeComplexityAnalyzerConfig()
-			dbConfig.Classifier = configstore.ComplexityClassifierDecision
-			dbConfig = schemas.Ptr(dbConfig.Normalized())
-			dbConfig.ConfigHashes = previousHashes
-			require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, dbConfig))
-			dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-			config := &Config{ConfigStore: store, boot: &bootConfig{governance: dbGovernance}}
-			fileConfig := testFileComplexityAnalyzerConfig()
-			fileConfig.Classifier = tc.fileClassifier
-			configData := &ConfigData{Governance: &configstore.GovernanceConfig{ComplexityAnalyzerConfig: fileConfig}}
-			if tc.omitAnalyzer {
-				configData.Governance.ComplexityAnalyzerConfig = nil
-			}
-
-			mergeGovernanceConfig(ctx, config, configData, dbGovernance)
-
-			stored, err := store.GetComplexityAnalyzerConfig(ctx)
-			require.NoError(t, err)
-			require.NotNil(t, stored)
-			require.Equal(t, tc.wantClassifier, stored.Classifier)
-			require.NotNil(t, stored.Decision, "switching classifiers retains decision settings")
-			require.Equal(t, tc.wantClassifier, config.ComplexitySettings().Classifier)
-			switch {
-			case tc.omitAnalyzer:
-				require.Equal(t, previousHashes, stored.ConfigHashes)
-			case tc.fileClassifier == "":
-				// No opinion in the file: the classifier hash is left as it was.
-				require.Equal(t, previousHashes.ClassifierSettings, stored.ConfigHashes.ClassifierSettings)
-			default:
-				fileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(fileConfig)
-				require.NoError(t, err)
-				require.Equal(t, fileHashes.ClassifierSettings, stored.ConfigHashes.ClassifierSettings)
-			}
-		})
-	}
-}
-
-func TestMergeGovernanceConfig_SourceOfTruthConfigJSONMissingComplexityLeavesDBConfig(t *testing.T) {
-	initTestLogger()
-
-	store := NewMockConfigStore()
-	dbConfig := testRuntimeComplexityAnalyzerConfig()
-	dbConfig.ConfigHashes = configstore.ComplexityAnalyzerConfigHashes{
-		TierBoundaries:  "old-tier-hash",
-		MediumKeywords:  "old-code-hash",
-		ComplexKeywords: "old-reason-hash",
-		SimpleKeywords:  "old-simple-hash",
-	}
-	dbGovernance := &configstore.GovernanceConfig{ComplexityAnalyzerConfig: dbConfig}
-	store.governanceConfig = dbGovernance
-	store.configEntries[tables.ConfigComplexityAnalyzerConfigKey] = "stored"
-	config := &Config{
-		ConfigStore: store,
-		boot:        &bootConfig{governance: dbGovernance},
-	}
-	configData := &ConfigData{
-		SourceOfTruth: SourceOfTruthConfigJSON,
-		Governance:    &configstore.GovernanceConfig{},
-	}
-
-	mergeGovernanceConfig(context.Background(), config, configData, dbGovernance)
-
-	require.Same(t, dbConfig, config.ComplexitySettings())
-	entry, err := store.GetConfig(context.Background(), tables.ConfigComplexityAnalyzerConfigKey)
-	require.NoError(t, err)
-	require.Equal(t, "stored", entry.Value)
-}
-
-func testRuntimeComplexityAnalyzerConfig() *configstore.ComplexityAnalyzerConfig {
-	return &configstore.ComplexityAnalyzerConfig{
-		TierBoundaries: configstore.ComplexityTierBoundaries{
-			SimpleMedium:  0.10,
-			MediumComplex: 0.30,
-		},
-		Keywords: configstore.ComplexityEditableKeywordConfig{
-			MediumKeywords:  []string{"runtime-code"},
-			ComplexKeywords: []string{"runtime-reason"},
-			SimpleKeywords:  []string{"runtime-simple"},
-		},
-	}
 }
 
 func testFileComplexityAnalyzerConfig() *configstore.ComplexityAnalyzerConfig {
@@ -17872,11 +17389,9 @@ func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) 
 			nil, nil, // customers
 			nil, nil, // teams
 			nil, nil, // virtual keys
-			nil, nil, nil, // routing rules (add, update, delete)
 			nil, nil, // pricing overrides
 			modelAdds, modelUpdates,
 			providerAdds, providerUpdates,
-			nil,
 			false,
 			nil,
 			nil,
@@ -20898,9 +20413,10 @@ func getSchemaTypeMappings() []schemaTypeMapping {
 		{"governance.virtual_keys.mcp_configs", reflect.TypeOf(tables.TableVirtualKeyMCPConfig{}), true},
 		{"governance.virtual_keys.agent_grants", reflect.TypeOf(tables.TableVirtualKeyAgentGrant{}), true},
 		{"governance.auth_config", reflect.TypeOf(configstore.AuthConfig{}), false},
-		{"governance.complexity_analyzer_config", reflect.TypeOf(configstore.ComplexityAnalyzerConfig{}), false},
-		{"governance.complexity_analyzer_config.tier_boundaries", reflect.TypeOf(configstore.ComplexityTierBoundaries{}), false},
-		{"governance.complexity_analyzer_config.keywords", reflect.TypeOf(configstore.ComplexityEditableKeywordConfig{}), false},
+		// A classifier model router's settings are ComplexityAnalyzerConfig's; the router's own
+		// fields are listed in excludedSchemaFields["model_routers"].
+		{"model_routers", reflect.TypeOf(configstore.ComplexityAnalyzerConfig{}), true},
+		{"model_routers.keywords", reflect.TypeOf(configstore.ComplexityEditableKeywordConfig{}), false},
 
 		// Plugins
 		{"plugins", reflect.TypeOf(schemas.PluginConfig{}), true},
@@ -20945,15 +20461,17 @@ var excludedGoFields = map[string]map[string]bool{
 		"mcp_server_max_protocol_version": true,
 	},
 	"configstore.ProviderConfig": {"ConfigHash": true},
-	// Phrase suggestions are a model router's: the type is shared with
-	// model_routers entries, whose schema has suggestions, and the complexity
-	// analyzer config's schema refuses them.
-	"configstore.ComplexityAnalyzerConfig": {"suggestions": true},
+	// Score thresholds no classifier reads. The router API still accepts and returns them;
+	// config.json's schema does not declare them.
+	"configstore.ComplexityAnalyzerConfig": {"tier_boundaries": true},
 	// GovernanceConfig - some fields are internal/enterprise
 	"configstore.GovernanceConfig": {
 		"model_configs": true, // Internal
 		"providers":     true, // Internal
-		"routing_rules": true, // Internal
+		// Read only so the loader can refuse them at start-up: routing rules and the Complexity
+		// Router settings became model routers, and the schema no longer declares either key.
+		"routing_rules":              true,
+		"complexity_analyzer_config": true,
 	},
 	// Table types have DB-specific fields
 	"tables.TableBudget": {
@@ -21064,6 +20582,16 @@ var excludedGoFields = map[string]map[string]bool{
 
 // excludedSchemaFields are schema fields that don't exist in Go structs (schema-only documentation)
 var excludedSchemaFields = map[string]map[string]bool{
+	// A model router's own fields, beside the classifier settings ComplexityAnalyzerConfig maps.
+	"model_routers": {
+		"id":          true,
+		"name":        true,
+		"description": true,
+		"mode":        true,
+		"targets":     true,
+		"fallbacks":   true,
+		"routing":     true,
+	},
 	"client": {
 		"allowed_headers": true, // Not in ClientConfig
 	},
@@ -21071,9 +20599,6 @@ var excludedSchemaFields = map[string]map[string]bool{
 		"business_units": true, // Enterprise feature; not in OSS GovernanceConfig
 		"roles":          true, // Enterprise RBAC role bootstrap; not in OSS GovernanceConfig
 		"projects":       true, // Enterprise feature; not in OSS GovernanceConfig
-	},
-	"governance.complexity_analyzer_config.tier_boundaries": {
-		"complex_reasoning": true, // Retired boundary; accepted for backward-compatible config.json validation and ignored
 	},
 	"auth_config": {
 		"disable_auth_on_inference": true, // Deprecated and ignored; kept in schema for backward-compatible config.json validation. Use enforce_auth_on_inference.
@@ -26228,330 +25753,6 @@ func TestRegisterFeatureFlags_PhraseSuggestionsOffByDefault(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, store.IsEnabled(FeatureFlagPhraseSuggestions), "enterprise=%v: an operator can turn it on", isEnterprise)
 	}
-}
-
-// governanceWithRoutingFallbacks decodes routing rules the way config.json is read, so each
-// fallback goes through RoutingFallback.UnmarshalJSON.
-func governanceWithRoutingFallbacks(t *testing.T, fallbacksJSON string) *configstore.GovernanceConfig {
-	t.Helper()
-	var governance configstore.GovernanceConfig
-	require.NoError(t, json.Unmarshal([]byte(`{"routing_rules":[{"id":"rr-1","name":"rr","cel_expression":"true","scope":"global",`+
-		`"targets":[{"provider":"openai","weight":1}],"fallbacks":`+fallbacksJSON+`}]}`), &governance))
-	return &governance
-}
-
-// TestResolveGovernanceKeyReferences_RoutingFallbacks pins config.json provider_key_name resolution
-// for routing-rule fallbacks: a name resolves to that provider's key_id and the alias is dropped,
-// other entries are untouched, and every invalid combination fails the load.
-func TestResolveGovernanceKeyReferences_RoutingFallbacks(t *testing.T) {
-	initTestLogger()
-	ctx := context.Background()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-	// Key names are unique across providers; the lookup still checks the name belongs to the fallback's provider.
-	require.NoError(t, addProviderWithKeys(ctx, store, schemas.Anthropic, configstore.ProviderConfig{}, []schemas.Key{
-		{ID: "k-anthropic-prod", Name: "Anthropic Prod", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 1},
-	}))
-	require.NoError(t, addProviderWithKeys(ctx, store, schemas.Vertex, configstore.ProviderConfig{}, []schemas.Key{
-		{ID: "k-vertex-prod", Name: "Vertex Prod", Value: *schemas.NewSecretVar("sk-v"), Models: schemas.WhiteList{"*"}, Weight: 1},
-	}))
-	config := &Config{ConfigStore: store}
-
-	t.Run("resolves names per provider and leaves other entries alone", func(t *testing.T) {
-		governance := governanceWithRoutingFallbacks(t, `["openai/gpt-4o",`+
-			`{"provider":"vertex","model":"gemini-2.5-pro","provider_key_name":"Vertex Prod"},`+
-			`{"provider":"anthropic","provider_key_name":" Anthropic Prod "},`+
-			`{"provider":"anthropic","model":"claude-sonnet-4","key_id":"k-explicit"}]`)
-		require.NoError(t, resolveGovernanceKeyReferences(ctx, config, governance))
-
-		got := governance.RoutingRules[0].ParsedFallbacks
-		require.Len(t, got, 4)
-		want := []schemas.Fallback{
-			{Provider: schemas.OpenAI, Model: "gpt-4o"},
-			{Provider: schemas.Vertex, Model: "gemini-2.5-pro", KeyID: "k-vertex-prod"},
-			{Provider: schemas.Anthropic, KeyID: "k-anthropic-prod"},
-			{Provider: schemas.Anthropic, Model: "claude-sonnet-4", KeyID: "k-explicit"},
-		}
-		for i, fb := range got {
-			assert.Equal(t, want[i], fb.Resolved(), "fallback %d", i)
-			assert.Nil(t, fb.ProviderKeyName, "fallback %d kept its config-only alias", i)
-		}
-
-		// What gets stored: the resolved key_id, never the alias, and legacy strings untouched.
-		data, err := json.Marshal(got)
-		require.NoError(t, err)
-		assert.Equal(t, `["openai/gpt-4o",{"provider":"vertex","model":"gemini-2.5-pro","key_id":"k-vertex-prod"},`+
-			`{"provider":"anthropic","model":"","key_id":"k-anthropic-prod"},{"provider":"anthropic","model":"claude-sonnet-4","key_id":"k-explicit"}]`, string(data))
-	})
-
-	errorCases := []struct {
-		name      string
-		fallbacks string
-		wantErr   string
-	}{
-		{name: "unknown key name", fallbacks: `[{"provider":"vertex","provider_key_name":"Missing"}]`, wantErr: "fallback provider_key_name resolution failed"},
-		{name: "key name that belongs to another provider", fallbacks: `[{"provider":"anthropic","provider_key_name":"Vertex Prod"}]`, wantErr: "fallback provider_key_name resolution failed"},
-		{name: "key_id together with provider_key_name", fallbacks: `[{"provider":"vertex","key_id":"k","provider_key_name":"Vertex Prod"}]`, wantErr: "cannot set key_id together with provider_key_name"},
-		{name: "provider_key_name without a provider", fallbacks: `[{"provider_key_name":"Vertex Prod"}]`, wantErr: "requires provider to be set"},
-	}
-	for _, tc := range errorCases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := resolveGovernanceKeyReferences(ctx, config, governanceWithRoutingFallbacks(t, tc.fallbacks))
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), tc.wantErr)
-			assert.Contains(t, err.Error(), `"rr-1"`, "the error must name the rule")
-		})
-	}
-
-	t.Run("a name reference without a config store fails the load", func(t *testing.T) {
-		err := resolveGovernanceKeyReferences(ctx, &Config{}, governanceWithRoutingFallbacks(t, `[{"provider":"vertex","provider_key_name":"Vertex Prod"}]`))
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "require config store")
-	})
-
-	t.Run("rules without name references need no config store", func(t *testing.T) {
-		governance := governanceWithRoutingFallbacks(t, `["openai/gpt-4o",{"provider":"vertex","key_id":"k-explicit"}]`)
-		require.NoError(t, resolveGovernanceKeyReferences(ctx, &Config{}, governance))
-		assert.Equal(t, schemas.Fallback{Provider: schemas.Vertex, KeyID: "k-explicit"}, governance.RoutingRules[0].ParsedFallbacks[1].Resolved())
-	})
-}
-
-// configRoutingRule builds a config.json routing rule with one target. Every call returns fresh
-// slices, so a rule reused across simulated boots never shares state the merge wrote into.
-func configRoutingRule(id, name string, priority int, model string) tables.TableRoutingRule {
-	return tables.TableRoutingRule{
-		ID:            id,
-		Name:          name,
-		CelExpression: "true",
-		Scope:         "global",
-		Priority:      priority,
-		Targets:       []tables.TableRoutingTarget{{Provider: schemas.Ptr("openai"), Model: schemas.Ptr(model), Weight: 1}},
-	}
-}
-
-// bootRoutingRules runs the startup governance merge, as loadGovernanceConfig does, for a
-// config.json that declares only the given routing rules, and returns the stored rules by ID.
-func bootRoutingRules(t *testing.T, store configstore.ConfigStore, sourceOfTruth string, rules ...tables.TableRoutingRule) map[string]tables.TableRoutingRule {
-	t.Helper()
-	ctx := context.Background()
-	governanceConfig, err := store.GetGovernanceConfig(ctx)
-	require.NoError(t, err)
-	if governanceConfig == nil {
-		governanceConfig = &configstore.GovernanceConfig{}
-	}
-	config := &Config{ConfigStore: store, boot: &bootConfig{governance: governanceConfig}}
-	configData := &ConfigData{
-		SourceOfTruth: sourceOfTruth,
-		Governance:    &configstore.GovernanceConfig{RoutingRules: append([]tables.TableRoutingRule{}, rules...)},
-	}
-	mergeGovernanceConfig(ctx, config, configData, governanceConfig)
-	return storedRoutingRules(t, store)
-}
-
-func storedRoutingRules(t *testing.T, store configstore.ConfigStore) map[string]tables.TableRoutingRule {
-	t.Helper()
-	stored, err := store.GetRoutingRules(context.Background())
-	require.NoError(t, err)
-	byID := make(map[string]tables.TableRoutingRule, len(stored))
-	for _, rule := range stored {
-		byID[rule.ID] = rule
-	}
-	return byID
-}
-
-func storedRoutingRuleByName(t *testing.T, rules map[string]tables.TableRoutingRule, name string) tables.TableRoutingRule {
-	t.Helper()
-	var found []tables.TableRoutingRule
-	for _, rule := range rules {
-		if rule.Name == name {
-			found = append(found, rule)
-		}
-	}
-	require.Len(t, found, 1, "expected exactly one stored rule named %q", name)
-	return found[0]
-}
-
-func routingRuleModel(rule tables.TableRoutingRule) string {
-	if len(rule.Targets) == 0 || rule.Targets[0].Model == nil {
-		return ""
-	}
-	return *rule.Targets[0].Model
-}
-
-// Changing a rule's id in split mode leaves the old row in place at the same priority. That
-// used to fail the whole governance sync (and stop startup with "routing rule with priority 7
-// already exists for scope 'global'"); now only the conflicting rule is skipped.
-func TestMergeGovernanceConfig_RoutingRuleIDChangeSkipsPriorityConflict(t *testing.T) {
-	initTestLogger()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-
-	bootRoutingRules(t, store, "", configRoutingRule("rule-a", "primary", 7, "gpt-4o"))
-
-	rules := bootRoutingRules(t, store, "",
-		configRoutingRule("rule-b", "primary-renamed", 7, "gpt-4.1"),
-		configRoutingRule("rule-c", "secondary", 8, "gpt-4o-mini"),
-	)
-
-	require.Contains(t, rules, "rule-a", "the stored rule keeps its priority")
-	assert.Equal(t, "gpt-4o", routingRuleModel(rules["rule-a"]))
-	assert.NotContains(t, rules, "rule-b", "the rule whose priority is taken is skipped")
-	require.Contains(t, rules, "rule-c", "the rest of the sync still applies")
-	assert.Len(t, rules, 2)
-}
-
-// A rule without an id is inserted once and then matched by name on every later boot: same
-// ID, same config hash, no rewrite. Editing it updates the row in place.
-func TestMergeGovernanceConfig_IDLessRoutingRuleIsStableAcrossBoots(t *testing.T) {
-	initTestLogger()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-
-	rules := bootRoutingRules(t, store, "", configRoutingRule("", "primary", 7, "gpt-4o"))
-	first := storedRoutingRuleByName(t, rules, "primary")
-	require.NotEmpty(t, first.ID, "a rule without an id gets one")
-	wantHash, err := configstore.GenerateRoutingRuleHash(configRoutingRule("", "primary", 7, "gpt-4o"))
-	require.NoError(t, err)
-	assert.Equal(t, wantHash, first.ConfigHash, "the hash is taken over the rule as written, without the generated ID")
-
-	rules = bootRoutingRules(t, store, "", configRoutingRule("", "primary", 7, "gpt-4o"))
-	require.Len(t, rules, 1)
-	second := rules[first.ID]
-	assert.Equal(t, first.ConfigHash, second.ConfigHash)
-	assert.True(t, first.UpdatedAt.Equal(second.UpdatedAt), "an unchanged rule is not rewritten")
-
-	rules = bootRoutingRules(t, store, "", configRoutingRule("", "primary", 7, "gpt-4.1"))
-	require.Len(t, rules, 1, "editing a rule without an id must not add a second row")
-	assert.Equal(t, "gpt-4.1", routingRuleModel(rules[first.ID]))
-}
-
-// The match key is (name, scope, scope_id): the same name in another scope is another rule, and
-// a rule created outside config.json is adopted when the key matches.
-func TestMergeGovernanceConfig_IDLessRoutingRuleMatchesByNameAndScope(t *testing.T) {
-	initTestLogger()
-	ctx := context.Background()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-	require.NoError(t, store.CreateTeam(ctx, &tables.TableTeam{ID: "team-1", Name: "Team 1"}))
-
-	teamRule := configRoutingRule("ui-team-rule", "shared", 1, "gpt-4o")
-	teamRule.Scope = "team"
-	teamRule.ScopeID = schemas.Ptr("team-1")
-	require.NoError(t, store.SyncRoutingRules(ctx, []tables.TableRoutingRule{
-		configRoutingRule("ui-global-rule", "shared", 1, "gpt-4o"),
-		teamRule,
-	}, nil))
-
-	fileTeamRule := configRoutingRule("", "shared", 1, "gpt-4.1")
-	fileTeamRule.Scope = "team"
-	fileTeamRule.ScopeID = schemas.Ptr("team-1")
-	rules := bootRoutingRules(t, store, "", fileTeamRule)
-
-	require.Len(t, rules, 2)
-	assert.Equal(t, "gpt-4.1", routingRuleModel(rules["ui-team-rule"]), "the team rule with the same name is updated")
-	assert.Equal(t, "gpt-4o", routingRuleModel(rules["ui-global-rule"]), "the global rule with the same name is untouched")
-}
-
-// A rule without an id is skipped when its name does not identify one rule: two stored global
-// rules share it (NULL scope_id is not covered by the unique index), or the file repeats it.
-func TestMergeGovernanceConfig_IDLessRoutingRuleSkippedWhenNameIsAmbiguous(t *testing.T) {
-	initTestLogger()
-	ctx := context.Background()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-	require.NoError(t, store.SyncRoutingRules(ctx, []tables.TableRoutingRule{
-		configRoutingRule("dup-1", "dup", 1, "gpt-4o"),
-		configRoutingRule("dup-2", "dup", 2, "gpt-4o"),
-	}, nil))
-
-	rules := bootRoutingRules(t, store, "",
-		configRoutingRule("", "dup", 3, "gpt-4.1"),
-		configRoutingRule("", "repeated", 4, "gpt-4o"),
-		configRoutingRule("", "repeated", 5, "gpt-4.1"),
-	)
-
-	require.Len(t, rules, 3)
-	assert.Equal(t, "gpt-4o", routingRuleModel(rules["dup-1"]))
-	assert.Equal(t, "gpt-4o", routingRuleModel(rules["dup-2"]))
-	repeated := storedRoutingRuleByName(t, rules, "repeated")
-	assert.Equal(t, 4, repeated.Priority, "the first declaration of a repeated name wins")
-}
-
-// Priority conflicts among the rules config.json writes: the first declared wins. Rules that
-// swap priorities do not conflict, because the check runs on the state after the sync.
-func TestMergeGovernanceConfig_RoutingRulePriorityConflictsWithinFile(t *testing.T) {
-	initTestLogger()
-
-	t.Run("same priority keeps the first rule", func(t *testing.T) {
-		store := createTestSQLiteConfigStore(t, t.TempDir())
-		rules := bootRoutingRules(t, store, "",
-			configRoutingRule("first", "first", 1, "gpt-4o"),
-			configRoutingRule("second", "second", 1, "gpt-4o"),
-		)
-		require.Len(t, rules, 1)
-		assert.Contains(t, rules, "first")
-	})
-
-	t.Run("swapped priorities both apply", func(t *testing.T) {
-		store := createTestSQLiteConfigStore(t, t.TempDir())
-		bootRoutingRules(t, store, "",
-			configRoutingRule("x", "x", 1, "gpt-4o"),
-			configRoutingRule("y", "y", 2, "gpt-4o"),
-		)
-		rules := bootRoutingRules(t, store, "",
-			configRoutingRule("x", "x", 2, "gpt-4o"),
-			configRoutingRule("y", "y", 1, "gpt-4o"),
-		)
-		assert.Equal(t, 2, rules["x"].Priority)
-		assert.Equal(t, 1, rules["y"].Priority)
-	})
-
-	t.Run("skipped update keeps the stored version", func(t *testing.T) {
-		store := createTestSQLiteConfigStore(t, t.TempDir())
-		bootRoutingRules(t, store, "", configRoutingRule("x", "x", 1, "gpt-4o"))
-		require.NoError(t, store.SyncRoutingRules(context.Background(), []tables.TableRoutingRule{
-			configRoutingRule("ui-rule", "ui", 2, "gpt-4o"),
-		}, nil))
-		rules := bootRoutingRules(t, store, "", configRoutingRule("x", "x", 2, "gpt-4.1"))
-		require.Len(t, rules, 2)
-		assert.Equal(t, 1, rules["x"].Priority)
-		assert.Equal(t, "gpt-4o", routingRuleModel(rules["x"]))
-	})
-}
-
-// With source_of_truth=config.json the rule with the old id is pruned in the same transaction,
-// so changing an id needs no skip, and a rule without an id is never pruned as undeclared.
-func TestMergeGovernanceConfig_ConfigJSONModeRoutingRuleIDs(t *testing.T) {
-	initTestLogger()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-
-	bootRoutingRules(t, store, SourceOfTruthConfigJSON, configRoutingRule("rule-a", "primary", 7, "gpt-4o"))
-	rules := bootRoutingRules(t, store, SourceOfTruthConfigJSON, configRoutingRule("rule-b", "primary", 7, "gpt-4.1"))
-	require.Len(t, rules, 1)
-	assert.Contains(t, rules, "rule-b")
-
-	rules = bootRoutingRules(t, store, SourceOfTruthConfigJSON, configRoutingRule("", "primary", 7, "gpt-4.1"))
-	require.Len(t, rules, 1)
-	assert.Contains(t, rules, "rule-b", "a rule without an id adopts the stored rule with its name")
-
-	rules = bootRoutingRules(t, store, SourceOfTruthConfigJSON, configRoutingRule("", "primary", 7, "gpt-4.1"))
-	require.Len(t, rules, 1)
-	assert.Contains(t, rules, "rule-b")
-}
-
-// A row an earlier release stored with an empty primary key (a rule without an id, before ids
-// were resolved) is matched by name and, since its hash still matches, left alone.
-func TestMergeGovernanceConfig_LegacyEmptyIDRoutingRuleIsUntouched(t *testing.T) {
-	initTestLogger()
-	store := createTestSQLiteConfigStore(t, t.TempDir())
-
-	legacy := configRoutingRule("", "primary", 7, "gpt-4o")
-	hash, err := configstore.GenerateRoutingRuleHash(legacy)
-	require.NoError(t, err)
-	legacy.ConfigHash = hash
-	require.NoError(t, store.SyncRoutingRules(context.Background(), []tables.TableRoutingRule{legacy}, nil))
-	before := storedRoutingRules(t, store)
-	require.Contains(t, before, "")
-
-	rules := bootRoutingRules(t, store, "", configRoutingRule("", "primary", 7, "gpt-4o"))
-	require.Len(t, rules, 1)
-	require.Contains(t, rules, "")
-	assert.True(t, before[""].UpdatedAt.Equal(rules[""].UpdatedAt), "the legacy row is not rewritten")
 }
 
 // Reconciliation writes carry metadata_json forward inside UpdateClientConfig's transaction, so UI

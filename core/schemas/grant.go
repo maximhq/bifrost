@@ -56,7 +56,7 @@ type Grant interface {
 // It is settled in two steps by two layers. The transport records what was presented, which is all
 // it can know. Resolving the request's access then fills in what that resolves to: the key row, the
 // user it belongs to, and the teams, business units and customers above them. Everything downstream
-// that attributes the request, whether to a log row, a routing rule or a budget, reads it from here
+// that attributes the request, whether to a log row, a model router or a budget, reads it from here
 // rather than looking any of it up again.
 //
 // Teams, Customers and BusinessUnits are every one the identity reaches, for attribution that fans
@@ -310,7 +310,7 @@ type ProviderCandidate struct {
 //
 // Which requests a limit applies to is not recorded on it. It is settled by where the limit comes
 // from and by when it is gathered, since a request can fail over to another provider or have its
-// model re-resolved by a routing rule. So a limit that has been gathered for an attempt is one to
+// model re-resolved by a model router. So a limit that has been gathered for an attempt is one to
 // enforce; there is nothing further to match it against.
 type Limit struct {
 	ID string

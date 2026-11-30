@@ -560,8 +560,6 @@
 			"dashboard": "панели",
 			"custom pricing": "пользовательских цен",
 			"configuration": "конфигурации",
-			"complexity router": "маршрутизатора сложности",
-			"routing rules": "правил маршрутизации",
 			"relays": "релеи",
 			"Agent gateway configuration": "конфигурацию шлюза агентов",
 			"guardrail incidents": "инциденты ограничителей",

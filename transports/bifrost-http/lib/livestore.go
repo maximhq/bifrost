@@ -204,10 +204,9 @@ type bootConfig struct {
 	// stored one, or config.json's once applied. The proxy settings record without a config store.
 	proxy *configstoreTables.GlobalProxyConfig
 	// governance is loadGovernanceConfig's entity lists (keys, teams, customers, budgets, rate
-	// limits, model configs, provider governance, routing rules and pricing overrides) and its
-	// settings: the auth settings loadAuthConfig settles on and the complexity analyzer settings.
-	// The lists are loaded without a config store, routing rules excepted: those need one; the
-	// two settings become the auth and complexity settings records without a config store.
+	// limits, model configs, provider governance and pricing overrides) and its settings: the
+	// auth settings loadAuthConfig settles on. The lists are loaded without a config store; the
+	// auth settings become the auth settings record without a config store.
 	governance *configstore.GovernanceConfig
 	// webhooks is config.json's webhook endpoints, set by loadWebhooksConfig. Skipped without a
 	// config store.

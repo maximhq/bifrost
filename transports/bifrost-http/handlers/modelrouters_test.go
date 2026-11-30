@@ -315,10 +315,9 @@ func TestModelRouterTargetsEndpoint(t *testing.T) {
 	require.NoError(t, err, "the save repaired the router")
 }
 
-// TestModelRouterWarmupRetryEndpoint pins the retry answers, as
-// TestRetryComplexitySemanticWarmup does for the Complexity Router page: a
-// failed warmup restarts (202), any other state is refused (409), a router
-// that is not saved is 404 and one saved but not served is 503.
+// TestModelRouterWarmupRetryEndpoint pins the retry answers: a failed warmup
+// restarts (202), any other state is refused (409), a router that is not saved
+// is 404 and one saved but not served is 503.
 func TestModelRouterWarmupRetryEndpoint(t *testing.T) {
 	h, _, _ := modelRouterHandler(t)
 	for _, id := range []string{"failed", "ready", "unserved"} {
@@ -403,11 +402,11 @@ func TestModelRouterRoutingEndpoint(t *testing.T) {
 }
 
 // TestModelRouterRoutingEndpointUpdatesSentFields pins that a routing update
-// changes only the fields its body sends, as a routing rule update does, so a
-// switch that sends {"enabled": ...} never writes back a stale scope,
-// condition or priority. A condition sent without its builder state clears the
-// stored state, which described the old condition, and a misspelled field is
-// refused rather than dropped.
+// changes only the fields its body sends, so a switch that sends
+// {"enabled": ...} never writes back a stale scope, condition or priority. A
+// condition sent without its builder state clears the stored state, which
+// described the old condition, and a misspelled field is refused rather than
+// dropped.
 func TestModelRouterRoutingEndpointUpdatesSentFields(t *testing.T) {
 	h, _, _ := modelRouterHandler(t)
 	status, body := call(t, h.createModelRouter, routerBody("support", "Support"), nil)
@@ -538,12 +537,11 @@ func TestModelRouterListAcrossRouters(t *testing.T) {
 	}
 }
 
-// TestModelRouterListPages pins the routers list's paged form, as the routing rule list had:
-// limit and offset page the routers oldest first with the total count, search matches the name,
-// description or id ignoring case, include_keywords=false leaves the classifier keywords out of
-// either form while a router read by id keeps them, enabled lists only the routers on or off,
-// combined with search, and a search's % and _ match themselves, as the list's search did in the
-// browser.
+// TestModelRouterListPages pins the routers list's paged form: limit and offset page the routers
+// oldest first with the total count, search matches the name, description or id ignoring case,
+// include_keywords=false leaves the classifier keywords out of either form while a router read by
+// id keeps them, enabled lists only the routers on or off, combined with search, and a search's %
+// and _ match themselves.
 func TestModelRouterListPages(t *testing.T) {
 	h, _, _ := modelRouterHandler(t)
 	for _, id := range []string{"zulu", "mike", "alpha", "bravo"} {
@@ -823,9 +821,9 @@ func TestModelRouterCreateRefusals(t *testing.T) {
 }
 
 // TestModelRouterIDsAreDecodedFromThePath pins that a router's id may carry
-// characters a client has to encode in a path, as a routing rule's may, and
-// that every route that names a router decodes its id: the router matches the
-// path as it was sent and hands the id back still encoded.
+// characters a client has to encode in a path, and that every route that names
+// a router decodes its id: the router matches the path as it was sent and hands
+// the id back still encoded.
 func TestModelRouterIDsAreDecodedFromThePath(t *testing.T) {
 	h, _, store := modelRouterHandler(t)
 	ctx := context.Background()
@@ -908,10 +906,10 @@ func TestConditionalModelRouterEndpoints(t *testing.T) {
 }
 
 // TestConditionalModelRouterFallbacks pins a conditional router's fallback chain over the API. It
-// is one list on the router, as a routing rule's was, sent with the targets: a write that sends it
-// replaces it, one that leaves it out keeps it, and an empty list clears it. A target of the router
-// cannot carry its own, a classifier router has none on the router, and a refused write saves
-// neither the targets nor the chain. A create saves it with the router, as it saves targets.
+// is one list on the router, sent with the targets: a write that sends it replaces it, one that
+// leaves it out keeps it, and an empty list clears it. A target of the router cannot carry its own,
+// a classifier router has none on the router, and a refused write saves neither the targets nor the
+// chain. A create saves it with the router, as it saves targets.
 func TestConditionalModelRouterFallbacks(t *testing.T) {
 	h, _, store := modelRouterHandler(t)
 	ctx := context.Background()
@@ -968,10 +966,10 @@ func TestConditionalModelRouterFallbacks(t *testing.T) {
 }
 
 // TestModelRouterCreateSavesTargetsAndGeneratesID pins that a create body's
-// targets are saved with the router, as creating a routing rule saved its
-// targets, that a router sent without an id (or with a blank one) gets a
-// generated id, and that the manager is asked to serve the router under the
-// id it was stored with. Targets that cannot be saved create nothing.
+// targets are saved with the router, that a router sent without an id (or with
+// a blank one) gets a generated id, and that the manager is asked to serve the
+// router under the id it was stored with. Targets that cannot be saved create
+// nothing.
 func TestModelRouterCreateSavesTargetsAndGeneratesID(t *testing.T) {
 	h, manager, store := modelRouterHandler(t)
 	targets := `"targets":[{"tier":"SIMPLE","provider":"openai","model":"gpt-4o-mini","weight":1}]`
@@ -1012,9 +1010,9 @@ func TestModelRouterCreateSavesTargetsAndGeneratesID(t *testing.T) {
 }
 
 // TestConditionalModelRouterIsOnUnlessToldOtherwise pins what a router created without saying
-// whether it is on gets: a conditional router is on, as a routing rule that did not say otherwise
-// was, whether its body has routing or not; a classifier router is off until its routing turns it
-// on, since it would classify every request in its scope.
+// whether it is on gets: a conditional router is on, whether its body has routing or not; a
+// classifier router is off until its routing turns it on, since it would classify every request in
+// its scope.
 func TestConditionalModelRouterIsOnUnlessToldOtherwise(t *testing.T) {
 	h, _, _ := modelRouterHandler(t)
 	enabled := func(body map[string]any) any {
@@ -1411,11 +1409,10 @@ func TestModelRouterResetKeepsRouting(t *testing.T) {
 // TestModelRouterScopeEntityRemoved pins what the API answers for a router
 // whose scope names an entity that was deleted after the router was saved. The
 // router stays stored and is still read and listed with the removed entity's
-// id. As for a routing rule, an update that leaves the scope as stored does
-// not look the entity up again, so the router can still be turned off,
-// reordered and given another condition; an update that names the scope is
-// checked, so the removed entity is refused; and moving the router to global
-// is accepted.
+// id. An update that leaves the scope as stored does not look the entity up
+// again, so the router can still be turned off, reordered and given another
+// condition; an update that names the scope is checked, so the removed entity
+// is refused; and moving the router to global is accepted.
 func TestModelRouterScopeEntityRemoved(t *testing.T) {
 	h, manager, store := modelRouterHandler(t)
 	ctx := context.Background()
@@ -1558,11 +1555,10 @@ func (s routerLookupStore) GetModelRouter(context.Context, string) (*configstore
 
 // TestVisibleModelRouterFailsClosed pins how the router check answers each
 // lookup result. A router the store does not return is 404. Any other failed
-// lookup is 500 and never reaches the handler, as getRoutingRule answers it: a
-// read that failed cannot say whether the caller may see the router. A found
-// router, and one found but stored in a form this version cannot read, reach
-// the handler, which reports the latter itself (an unreadable router can still
-// be deleted).
+// lookup is 500 and never reaches the handler: a read that failed cannot say
+// whether the caller may see the router. A found router, and one found but
+// stored in a form this version cannot read, reach the handler, which reports
+// the latter itself (an unreadable router can still be deleted).
 func TestVisibleModelRouterFailsClosed(t *testing.T) {
 	SetLogger(&mockLogger{})
 	cases := []struct {

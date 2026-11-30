@@ -15,12 +15,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// decisionTestPlugin returns a plugin with the decision model as the primary classifier and the given executor.
-func decisionTestPlugin(decision *complexity.DecisionConfig, executor DecisionRequestExecutor) *RoutingPlugin {
+// decisionTestPlugin returns a plugin with the given decision executor, serving
+// one model router, classifyTestRouterID, whose primary classifier is the
+// decision model with the given block, and that router's runtime. The block is
+// installed as given, so a test can leave its fields unset.
+func decisionTestPlugin(t testing.TB, decision *complexity.DecisionConfig, executor DecisionRequestExecutor) (*RoutingPlugin, *modelRouterRuntime) {
+	t.Helper()
 	p := &RoutingPlugin{}
-	p.complexityConfig.Store(&complexity.AnalyzerConfig{Classifier: complexity.ClassifierDecision, Decision: decision})
 	p.SetDecisionRequestExecutor(executor)
-	return p
+	rt := serveTestRouter(t, p, classifyTestRouterID, &complexity.AnalyzerConfig{Classifier: complexity.ClassifierDecision, Decision: decision})
+	return p, rt
 }
 
 // decisionChoiceResponse builds a decision response carrying one complexity_tier answer.
@@ -107,7 +111,7 @@ func TestClassifyDecisionComplexityRequestShape(t *testing.T) {
 	count := 2
 	var captured *schemas.BifrostDecisionRequest
 	var remaining time.Duration
-	p := decisionTestPlugin(&complexity.DecisionConfig{PreviousMessageCount: &count, Timeout: 250 * time.Millisecond},
+	p, rt := decisionTestPlugin(t, &complexity.DecisionConfig{PreviousMessageCount: &count, Timeout: 250 * time.Millisecond},
 		func(ctx *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 			captured = req
 			deadline, ok := ctx.Deadline()
@@ -116,7 +120,7 @@ func TestClassifyDecisionComplexityRequestShape(t *testing.T) {
 			return decisionChoiceResponse("MEDIUM"), nil
 		})
 
-	proposal := p.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
+	proposal := p.classifyRouterDecision(decisionTestContext(t), decisionTestInput(), rt)
 
 	require.NotNil(t, captured)
 	assert.Equal(t, schemas.Typesafe, captured.Provider)
@@ -149,11 +153,11 @@ func TestClassifyDecisionComplexityRequestShape(t *testing.T) {
 func TestClassifyDecisionComplexityGuidance(t *testing.T) {
 	capture := func(decision *complexity.DecisionConfig) schemas.DecisionQuestion {
 		var captured *schemas.BifrostDecisionRequest
-		p := decisionTestPlugin(decision, func(_ *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+		p, rt := decisionTestPlugin(t, decision, func(_ *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 			captured = req
 			return decisionChoiceResponse("SIMPLE"), nil
 		})
-		p.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
+		p.classifyRouterDecision(decisionTestContext(t), decisionTestInput(), rt)
 		require.NotNil(t, captured)
 		return captured.Questions[0]
 	}
@@ -193,12 +197,12 @@ func TestClassifyDecisionComplexityGuidance(t *testing.T) {
 // Typesafe as the same role/content array its state has always been.
 func TestClassifyDecisionComplexityInputSerializesAsRoleContentArray(t *testing.T) {
 	var captured *schemas.BifrostDecisionRequest
-	p := decisionTestPlugin(nil, func(_ *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	p, rt := decisionTestPlugin(t, nil, func(_ *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 		captured = req
 		return decisionChoiceResponse("SIMPLE"), nil
 	})
 
-	p.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
+	p.classifyRouterDecision(decisionTestContext(t), decisionTestInput(), rt)
 
 	require.NotNil(t, captured)
 	data, err := json.Marshal(captured.Input)
@@ -217,7 +221,7 @@ func TestClassifyDecisionComplexityDefaultsWithoutDecisionBlock(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var captured *schemas.BifrostDecisionRequest
 			var remaining time.Duration
-			p := decisionTestPlugin(decision, func(ctx *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+			p, rt := decisionTestPlugin(t, decision, func(ctx *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 				captured = req
 				deadline, ok := ctx.Deadline()
 				require.True(t, ok)
@@ -225,7 +229,7 @@ func TestClassifyDecisionComplexityDefaultsWithoutDecisionBlock(t *testing.T) {
 				return decisionChoiceResponse("SIMPLE"), nil
 			})
 
-			p.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
+			p.classifyRouterDecision(decisionTestContext(t), decisionTestInput(), rt)
 
 			require.NotNil(t, captured)
 			assert.Len(t, captured.Input.Messages, configstore.DefaultComplexityDecisionPreviousMessageCount+1)
@@ -239,12 +243,12 @@ func TestClassifyDecisionComplexityDefaultsWithoutDecisionBlock(t *testing.T) {
 // role-preserving conversation (text completions): the current prompt alone is sent.
 func TestClassifyDecisionComplexityFallsBackToLastUserText(t *testing.T) {
 	var captured *schemas.BifrostDecisionRequest
-	p := decisionTestPlugin(nil, func(_ *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	p, rt := decisionTestPlugin(t, nil, func(_ *schemas.BifrostContext, req *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 		captured = req
 		return decisionChoiceResponse("SIMPLE"), nil
 	})
 
-	proposal := p.classifyDecisionComplexity(decisionTestContext(t), complexity.ComplexityInput{LastUserText: "complete this sentence"})
+	proposal := p.classifyRouterDecision(decisionTestContext(t), complexity.ComplexityInput{LastUserText: "complete this sentence"}, rt)
 
 	require.NotNil(t, captured)
 	assert.Equal(t, []complexity.ConversationMessage{{Role: "user", Content: "complete this sentence"}}, conversationOf(captured.Input))
@@ -255,14 +259,14 @@ func TestClassifyDecisionComplexityFallsBackToLastUserText(t *testing.T) {
 // called (and never billed) when there is no human-authored text to classify.
 func TestClassifyDecisionComplexitySkipsWithoutUserText(t *testing.T) {
 	called := false
-	p := decisionTestPlugin(nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	p, rt := decisionTestPlugin(t, nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 		called = true
 		return decisionChoiceResponse("SIMPLE"), nil
 	})
 
-	proposal := p.classifyDecisionComplexity(decisionTestContext(t), complexity.ComplexityInput{
+	proposal := p.classifyRouterDecision(decisionTestContext(t), complexity.ComplexityInput{
 		Conversation: []complexity.ConversationMessage{{Role: "assistant", Content: "only an assistant turn"}},
-	})
+	}, rt)
 
 	assert.False(t, called)
 	assert.Nil(t, proposal.Result)
@@ -272,9 +276,9 @@ func TestClassifyDecisionComplexitySkipsWithoutUserText(t *testing.T) {
 // TestClassifyDecisionComplexitySkipsWithoutExecutor covers a gateway where the
 // decision executor was never wired (the enterprise Bootstrap regression).
 func TestClassifyDecisionComplexitySkipsWithoutExecutor(t *testing.T) {
-	p := decisionTestPlugin(nil, nil)
+	p, rt := decisionTestPlugin(t, nil, nil)
 
-	proposal := p.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
+	proposal := p.classifyRouterDecision(decisionTestContext(t), decisionTestInput(), rt)
 
 	assert.Nil(t, proposal.Result)
 	assert.Equal(t, complexity.MechanismSkipped, proposal.Mechanism)
@@ -302,11 +306,11 @@ func TestClassifyDecisionComplexityParsesTierAnswers(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			p := decisionTestPlugin(nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+			p, rt := decisionTestPlugin(t, nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 				return decisionChoiceResponse(tc.value), nil
 			})
 
-			proposal := p.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
+			proposal := p.classifyRouterDecision(decisionTestContext(t), decisionTestInput(), rt)
 
 			if tc.want == "" {
 				assert.Nil(t, proposal.Result)
@@ -335,11 +339,11 @@ func TestClassifyDecisionComplexityRejectsMalformedResponses(t *testing.T) {
 	}
 	for name, response := range cases {
 		t.Run(name, func(t *testing.T) {
-			p := decisionTestPlugin(nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+			p, rt := decisionTestPlugin(t, nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 				return response, nil
 			})
 
-			proposal := p.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
+			proposal := p.classifyRouterDecision(decisionTestContext(t), decisionTestInput(), rt)
 
 			assert.Nil(t, proposal.Result)
 			assert.Equal(t, complexity.MechanismSkipped, proposal.Mechanism)
@@ -352,13 +356,13 @@ func TestClassifyDecisionComplexityRejectsMalformedResponses(t *testing.T) {
 // reaches the proposal, where session logs report it.
 func TestClassifyDecisionComplexityCarriesConfidence(t *testing.T) {
 	confidence := 0.87
-	p := decisionTestPlugin(nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	p, rt := decisionTestPlugin(t, nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 		response := decisionChoiceResponse("COMPLEX")
 		response.Answers[0].Confidence = &confidence
 		return response, nil
 	})
 
-	proposal := p.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
+	proposal := p.classifyRouterDecision(decisionTestContext(t), decisionTestInput(), rt)
 
 	require.NotNil(t, proposal.Confidence)
 	assert.InDelta(t, confidence, *proposal.Confidence, 1e-9)
@@ -368,14 +372,14 @@ func TestClassifyDecisionComplexityCarriesConfidence(t *testing.T) {
 // TestClassifyDecisionComplexityTimesOut checks that a slow decision-model call is cut at
 // the configured timeout and reported as a timeout, not a generic failure.
 func TestClassifyDecisionComplexityTimesOut(t *testing.T) {
-	p := decisionTestPlugin(&complexity.DecisionConfig{Timeout: 20 * time.Millisecond},
+	p, rt := decisionTestPlugin(t, &complexity.DecisionConfig{Timeout: 20 * time.Millisecond},
 		func(ctx *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 			<-ctx.Done()
 			return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "context deadline exceeded"}}
 		})
 
 	start := time.Now()
-	proposal := p.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
+	proposal := p.classifyRouterDecision(decisionTestContext(t), decisionTestInput(), rt)
 
 	assert.Less(t, time.Since(start), time.Second)
 	assert.Nil(t, proposal.Result)
@@ -387,11 +391,11 @@ func TestClassifyDecisionComplexityTimesOut(t *testing.T) {
 // TestClassifyDecisionComplexityProviderErrorPublishesNothing covers an upstream
 // failure (bad key, 5xx): no tier, and the cause is surfaced in the log.
 func TestClassifyDecisionComplexityProviderErrorPublishesNothing(t *testing.T) {
-	p := decisionTestPlugin(nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	p, rt := decisionTestPlugin(t, nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 		return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "invalid api key"}}
 	})
 
-	proposal := p.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
+	proposal := p.classifyRouterDecision(decisionTestContext(t), decisionTestInput(), rt)
 
 	assert.Nil(t, proposal.Result)
 	assert.Equal(t, complexity.MechanismSkipped, proposal.Mechanism)
@@ -407,7 +411,7 @@ func TestClassifyDecisionComplexityProviderErrorPublishesNothing(t *testing.T) {
 // the provider that served the call rather than the Typesafe default.
 func TestClassifyDecisionComplexityUsesConfiguredModel(t *testing.T) {
 	var captured *schemas.BifrostDecisionRequest
-	p := decisionTestPlugin(&complexity.DecisionConfig{Provider: "nimble", Model: "nimble-latest"}, func(_ *schemas.BifrostContext, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	p, rt := decisionTestPlugin(t, &complexity.DecisionConfig{Provider: "nimble", Model: "nimble-latest"}, func(_ *schemas.BifrostContext, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 		captured = request
 		response := decisionChoiceResponse("MEDIUM")
 		response.Model = "nimble-latest"
@@ -416,7 +420,7 @@ func TestClassifyDecisionComplexityUsesConfiguredModel(t *testing.T) {
 	})
 	ctx := decisionTestContext(t)
 
-	proposal := p.classifyDecisionComplexity(ctx, decisionTestInput())
+	proposal := p.classifyRouterDecision(ctx, decisionTestInput(), rt)
 
 	require.NotNil(t, captured)
 	assert.Equal(t, schemas.ModelProvider("nimble"), captured.Provider)
@@ -438,11 +442,11 @@ func TestClassifyDecisionComplexityUsesConfiguredModel(t *testing.T) {
 func TestClassifyDecisionComplexityNimbleCriteriaAsText(t *testing.T) {
 	capture := func(decision *complexity.DecisionConfig) map[string]interface{} {
 		var captured *schemas.BifrostDecisionRequest
-		p := decisionTestPlugin(decision, func(_ *schemas.BifrostContext, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+		p, rt := decisionTestPlugin(t, decision, func(_ *schemas.BifrostContext, request *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 			captured = request
 			return decisionChoiceResponse("SIMPLE"), nil
 		})
-		p.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
+		p.classifyRouterDecision(decisionTestContext(t), decisionTestInput(), rt)
 		require.NotNil(t, captured)
 		return choiceDescriptions(captured.Questions[0])
 	}
@@ -466,12 +470,12 @@ func TestClassifyDecisionComplexityNimbleCriteriaAsText(t *testing.T) {
 
 func TestClassifyDecisionComplexityRecordsUsage(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
-		p := decisionTestPlugin(nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+		p, rt := decisionTestPlugin(t, nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 			return decisionChoiceResponse("SIMPLE"), nil
 		})
 		ctx := decisionTestContext(t)
 
-		p.classifyDecisionComplexity(ctx, decisionTestInput())
+		p.classifyRouterDecision(ctx, decisionTestInput(), rt)
 
 		usage, ok := schemas.RoutingMetadataFromContext(ctx)
 		require.True(t, ok)
@@ -486,14 +490,14 @@ func TestClassifyDecisionComplexityRecordsUsage(t *testing.T) {
 	})
 
 	t.Run("billed failure", func(t *testing.T) {
-		p := decisionTestPlugin(nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+		p, rt := decisionTestPlugin(t, nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 			bifrostErr := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "upstream closed"}}
 			bifrostErr.ExtraFields.BilledUsage = &schemas.BifrostLLMUsage{PromptTokens: 12}
 			return nil, bifrostErr
 		})
 		ctx := decisionTestContext(t)
 
-		p.classifyDecisionComplexity(ctx, decisionTestInput())
+		p.classifyRouterDecision(ctx, decisionTestInput(), rt)
 
 		usage, ok := schemas.RoutingMetadataFromContext(ctx)
 		require.True(t, ok)
@@ -503,12 +507,12 @@ func TestClassifyDecisionComplexityRecordsUsage(t *testing.T) {
 	})
 
 	t.Run("unbilled failure", func(t *testing.T) {
-		p := decisionTestPlugin(nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+		p, rt := decisionTestPlugin(t, nil, func(_ *schemas.BifrostContext, _ *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 			return nil, &schemas.BifrostError{Error: &schemas.ErrorField{Message: "no keys found"}}
 		})
 		ctx := decisionTestContext(t)
 
-		p.classifyDecisionComplexity(ctx, decisionTestInput())
+		p.classifyRouterDecision(ctx, decisionTestInput(), rt)
 
 		if usage, ok := schemas.RoutingMetadataFromContext(ctx); ok {
 			assert.Empty(t, usage.Calls)
@@ -525,26 +529,29 @@ func TestClassifyComplexityInputDispatchesByClassifier(t *testing.T) {
 		calls++
 		return decisionChoiceResponse("COMPLEX"), nil
 	}
+	// semanticTestPlugin serves a router whose primary classifier is semantic,
+	// with the given semantic block and no embedding executor, so no phrase
+	// bank ever serves.
+	semanticTestPlugin := func(t *testing.T, semantic *complexity.SemanticConfig) (*RoutingPlugin, *modelRouterRuntime) {
+		p := &RoutingPlugin{}
+		p.SetDecisionRequestExecutor(executor)
+		return p, serveTestRouter(t, p, classifyTestRouterID, &complexity.AnalyzerConfig{Classifier: complexity.ClassifierSemantic, Semantic: semantic})
+	}
 
 	t.Run("decision primary", func(t *testing.T) {
 		calls = 0
-		p := decisionTestPlugin(nil, executor)
-		proposal := p.classifyComplexityInput(decisionTestContext(t), decisionTestInput())
+		p, rt := decisionTestPlugin(t, nil, executor)
+		proposal := p.classifyRouterInput(decisionTestContext(t), decisionTestInput(), rt)
 		assert.Equal(t, 1, calls)
 		assert.Equal(t, complexity.MechanismDecision, proposal.Mechanism)
 	})
 
-	t.Run("semantic unconfigured with decision fallback", func(t *testing.T) {
+	t.Run("semantic with no phrase bank and a decision fallback", func(t *testing.T) {
 		calls = 0
-		p := &RoutingPlugin{}
-		p.complexityConfig.Store(&complexity.AnalyzerConfig{
-			Classifier: complexity.ClassifierSemantic,
-			Semantic:   &complexity.SemanticConfig{Fallback: configstore.ComplexitySemanticFallbackDecision},
-		})
-		p.SetDecisionRequestExecutor(executor)
+		p, rt := semanticTestPlugin(t, &complexity.SemanticConfig{Fallback: configstore.ComplexitySemanticFallbackDecision})
 		ctx := decisionTestContext(t)
 
-		proposal := p.classifyComplexityInput(ctx, decisionTestInput())
+		proposal := p.classifyRouterInput(ctx, decisionTestInput(), rt)
 
 		assert.Equal(t, 1, calls)
 		assert.Equal(t, complexity.MechanismDecision, proposal.Mechanism)
@@ -553,11 +560,9 @@ func TestClassifyComplexityInputDispatchesByClassifier(t *testing.T) {
 
 	t.Run("semantic unconfigured without fallback", func(t *testing.T) {
 		calls = 0
-		p := &RoutingPlugin{}
-		p.complexityConfig.Store(&complexity.AnalyzerConfig{Classifier: complexity.ClassifierSemantic})
-		p.SetDecisionRequestExecutor(executor)
+		p, rt := semanticTestPlugin(t, nil)
 
-		proposal := p.classifyComplexityInput(decisionTestContext(t), decisionTestInput())
+		proposal := p.classifyRouterInput(decisionTestContext(t), decisionTestInput(), rt)
 
 		assert.Zero(t, calls, "a configured decision executor must not run unless the decision model is selected")
 		assert.Equal(t, complexity.MechanismSkipped, proposal.Mechanism)
@@ -615,10 +620,10 @@ func TestClassifyDecisionComplexityMinConfidence(t *testing.T) {
 					response.Answers[0].Probabilities = append(response.Answers[0].Probabilities, schemas.DecisionProbability{Value: schemas.DecisionScalar{Str: schemas.Ptr(tier)}, Probability: tt.probabilities[i]})
 				}
 			}
-			p := decisionTestPlugin(&complexity.DecisionConfig{MinConfidence: tt.minConfidence}, func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+			p, rt := decisionTestPlugin(t, &complexity.DecisionConfig{MinConfidence: tt.minConfidence}, func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 				return response, nil
 			})
-			proposal := p.classifyDecisionComplexity(decisionTestContext(t), decisionTestInput())
+			proposal := p.classifyRouterDecision(decisionTestContext(t), decisionTestInput(), rt)
 			if tt.wantTier {
 				require.NotNil(t, proposal.Result)
 				assert.Equal(t, complexity.TierComplex, proposal.Result.Tier)
@@ -681,11 +686,11 @@ func TestDecisionConfidenceFromProbabilities(t *testing.T) {
 func TestClassifyDecisionComplexityMinConfidenceKeepsUsage(t *testing.T) {
 	response := decisionChoiceResponse("COMPLEX")
 	response.Answers[0].Confidence = schemas.Ptr(0.1)
-	p := decisionTestPlugin(&complexity.DecisionConfig{MinConfidence: 0.8}, func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+	p, rt := decisionTestPlugin(t, &complexity.DecisionConfig{MinConfidence: 0.8}, func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 		return response, nil
 	})
 	ctx := decisionTestContext(t)
-	proposal := p.classifyDecisionComplexity(ctx, decisionTestInput())
+	proposal := p.classifyRouterDecision(ctx, decisionTestInput(), rt)
 	require.Nil(t, proposal.Result)
 	usage, ok := schemas.RoutingMetadataFromContext(ctx)
 	require.True(t, ok)
@@ -710,14 +715,14 @@ func BenchmarkClassifyDecisionComplexity(b *testing.B) {
 					response.Answers[0].Probabilities = append(response.Answers[0].Probabilities, schemas.DecisionProbability{Value: schemas.DecisionScalar{Str: schemas.Ptr(tier)}, Probability: 1.0 / 3})
 				}
 			}
-			p := decisionTestPlugin(&complexity.DecisionConfig{MinConfidence: bench.minConfidence}, func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
+			p, rt := decisionTestPlugin(b, &complexity.DecisionConfig{MinConfidence: bench.minConfidence}, func(*schemas.BifrostContext, *schemas.BifrostDecisionRequest) (*schemas.BifrostDecisionResponse, *schemas.BifrostError) {
 				return response, nil
 			})
 			input := decisionTestInput()
 			b.ReportAllocs()
 			for b.Loop() {
 				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-				p.classifyDecisionComplexity(ctx, input)
+				p.classifyRouterDecision(ctx, input, rt)
 				ctx.Cancel()
 			}
 		})
