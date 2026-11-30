@@ -95,18 +95,22 @@ func loggingPluginConfig(pluginConfig any, bifrostConfig *lib.Config) (*logging.
 	return loggingConfig, nil
 }
 
-// governancePluginConfig decodes the governance plugin config and attaches the getters that read the live client
-// config. A reload decodes the stored plugin config, which cannot carry them (they are json:"-").
+// governancePluginConfig decodes the governance plugin config into a copy, so the caller's config is left as it was,
+// and sets the fields that always come from the transport: the getters that read the live client config (a reload
+// decodes the stored plugin config, which cannot carry them since they are json:"-") and the log timestamp precision
+// of the transport's log store.
 func governancePluginConfig(pluginConfig any, bifrostConfig *lib.Config) (*governance.Config, error) {
-	governanceConfig, err := MarshalPluginConfig[governance.Config](pluginConfig)
+	decoded, err := MarshalPluginConfig[governance.Config](pluginConfig)
 	if err != nil {
 		return nil, err
 	}
-	if governanceConfig == nil {
-		governanceConfig = &governance.Config{}
+	var governanceConfig governance.Config
+	if decoded != nil {
+		governanceConfig = *decoded
 	}
 	governanceConfig.ExcludeCachedTokensFromRateLimits = bifrostConfig.ShouldExcludeCachedTokensFromRateLimits
-	return governanceConfig, nil
+	governanceConfig.LogTimestampPrecision = GovernanceLogTimestampPrecision(bifrostConfig)
+	return &governanceConfig, nil
 }
 
 // loadBuiltinPlugin instantiates a built-in plugin by name
@@ -141,7 +145,7 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 		return telemetry.Init(telConfig, bifrostConfig.ModelCatalog, logger)
 
 	case prompts.PluginName:
-		return prompts.Init(ctx, bifrostConfig.ConfigStore, logger)
+		return prompts.Init(ctx, bifrostConfig.ConfigStore, bifrostConfig.LiveStore, logger)
 
 	case logging.PluginName:
 		loggingConfig, err := loggingPluginConfig(pluginConfig, bifrostConfig)
@@ -156,10 +160,8 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal governance plugin config: %w", err)
 		}
-		inMemoryStore := &GovernanceInMemoryStore{Config: bifrostConfig}
 		governancePlugin, err := governance.Init(ctx, governanceConfig, logger, bifrostConfig.ConfigStore,
-			bifrostConfig.GovernanceConfig, bifrostConfig.ModelCatalog,
-			bifrostConfig.MCPCatalog, inMemoryStore)
+			bifrostConfig.LiveStore, bifrostConfig.ModelCatalog, bifrostConfig.MCPCatalog)
 		if err != nil {
 			return nil, err
 		}
@@ -174,17 +176,19 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 		if routingConfig == nil {
 			routingConfig = &routing.Config{}
 		}
-		// Session complexity state uses the same process-wide store as core
-		// session routing. The field is runtime-only and is never persisted in
-		// plugin configuration.
-		routingConfig.KVStore = bifrostConfig.KVStore
+		// Session complexity state uses the same shared session table as
+		// core session routing, and warm coordination its own shared table.
+		// Both fields are runtime-only and never persisted in plugin
+		// configuration.
+		routingConfig.Sessions = bifrostConfig.SharedTables.Sessions
+		routingConfig.Warm = bifrostConfig.SharedTables.Warm
 		// Routing rules read the virtual key and its live budget/rate-limit usage, so the
 		// governance plugin must already be registered when this runs.
 		governancePlugin, err := lib.FindPluginAs[governance.BaseGovernancePlugin](bifrostConfig, governancePluginNameFromContext(ctx))
 		if err != nil {
 			return nil, fmt.Errorf("routing plugin requires the governance plugin: %w", err)
 		}
-		return routing.Init(ctx, routingConfig, logger, bifrostConfig.ConfigStore, governancePlugin)
+		return routing.Init(ctx, routingConfig, logger, bifrostConfig.ConfigStore, bifrostConfig.LiveStore, governancePlugin)
 
 	case maxim.PluginName:
 		maximConfig, err := MarshalPluginConfig[maxim.Config](pluginConfig)
@@ -256,6 +260,12 @@ func (s *BifrostHTTPServer) getPluginConfig(name string) *schemas.PluginConfig {
 		}
 	}
 	return nil
+}
+
+// IsFixedBuiltinPlugin implements handlers.PluginsLoader: the built-in plugins Bifrost configures
+// itself, which the plugins API may not create, change or delete.
+func (s *BifrostHTTPServer) IsFixedBuiltinPlugin(name string) bool {
+	return lib.IsFixedBuiltinPlugin(name)
 }
 
 // loadBuiltinPlugins loads required built-in plugins in specific order
