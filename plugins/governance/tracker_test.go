@@ -17,10 +17,11 @@ import (
 
 func TestGovernancePlugin_StartResetWorkers(t *testing.T) {
 	logger := NewMockLogger()
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	pluginCtx, cancel := context.WithCancel(context.Background())
 	plugin := &GovernancePlugin{
@@ -53,13 +54,14 @@ func TestUsageTracker_FailedRequestWithUsage_IsBilled(t *testing.T) {
 	budget := buildBudgetWithUsage("budget1", 1000.0, 0.0, "1d")
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", budget)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	defer tracker.Cleanup()
 
@@ -95,13 +97,14 @@ func TestUsageTracker_FailedRequestNoUsage_IsSkipped(t *testing.T) {
 	budget := buildBudgetWithUsage("budget1", 1000.0, 0.0, "1d")
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", budget)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	defer tracker.Cleanup()
 
@@ -130,10 +133,11 @@ func TestUsageTracker_FailedRequestNoUsage_IsSkipped(t *testing.T) {
 func TestUsageTracker_UpdateUsage_VirtualKeyNotFound(t *testing.T) {
 	logger := NewMockLogger()
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	defer tracker.Cleanup()
 
@@ -158,13 +162,14 @@ func TestUsageTracker_UpdateUsage_StreamingOptimization(t *testing.T) {
 	rateLimit := buildRateLimitWithUsage("rl1", 10000, 0, 1000, 0)
 	vk := buildVirtualKeyWithRateLimit("vk1", "sk-bf-test", "Test VK", rateLimit)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		RateLimits:  []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	defer tracker.Cleanup()
 
@@ -225,13 +230,14 @@ func TestUsageTracker_Idempotency_SameAttemptBilledOnce(t *testing.T) {
 	budget := buildBudgetWithUsage("budget1", 1000.0, 0.0, "1d")
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", budget)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	defer tracker.Cleanup()
 
@@ -268,13 +274,14 @@ func TestUsageTracker_Idempotency_DifferentAttemptsBothBilled(t *testing.T) {
 	budget := buildBudgetWithUsage("budget1", 1000.0, 0.0, "1d")
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", budget)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	defer tracker.Cleanup()
 
@@ -311,13 +318,14 @@ func TestUsageTracker_Idempotency_ForgedRequestIDsBothBilled(t *testing.T) {
 	budget := buildBudgetWithUsage("budget1", 1000.0, 0.0, "1d")
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", budget)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	defer tracker.Cleanup()
 
@@ -359,13 +367,14 @@ func TestUsageTracker_Idempotency_ForgedRequestIDsCrossVKBothBilled(t *testing.T
 	vk1 := buildVirtualKeyWithBudget("vk1", "sk-bf-one", "VK One", budget1)
 	vk2 := buildVirtualKeyWithBudget("vk2", "sk-bf-two", "VK Two", budget2)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk1, *vk2},
 		Budgets:     []configstoreTables.TableBudget{*budget1, *budget2},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	defer tracker.Cleanup()
 
@@ -404,13 +413,14 @@ func TestUsageTracker_Idempotency_SameNonceSameAttemptBilledOnce(t *testing.T) {
 	budget := buildBudgetWithUsage("budget1", 1000.0, 0.0, "1d")
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", budget)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	defer tracker.Cleanup()
 
@@ -448,13 +458,14 @@ func TestUsageTracker_Idempotency_NestedCallsUnderOneNonceEachBilled(t *testing.
 	budget := buildBudgetWithUsage("budget1", 1000.0, 0.0, "1d")
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", budget)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	defer tracker.Cleanup()
 
@@ -490,13 +501,14 @@ func TestUsageTracker_Idempotency_ConcurrentForgedRequestIDsAllBilled(t *testing
 	budget := buildBudgetWithUsage("budget1", 1000.0, 0.0, "1d")
 	vk := buildVirtualKeyWithBudget("vk1", "sk-bf-test", "Test VK", budget)
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	defer tracker.Cleanup()
 
@@ -531,10 +543,11 @@ func TestUsageTracker_Idempotency_ConcurrentForgedRequestIDsAllBilled(t *testing
 // TestUsageTracker_Cleanup tests cleanup of the usage tracker
 func TestUsageTracker_Cleanup(t *testing.T) {
 	logger := NewMockLogger()
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 
 	// Should cleanup without error
@@ -550,7 +563,7 @@ type cleanupOrderingStore struct {
 	finalBeforeWorkerExit atomic.Bool
 }
 
-func (s *cleanupOrderingStore) ResetExpiredRateLimitsInMemory(context.Context, bool, ...string) []*configstoreTables.TableRateLimit {
+func (s *cleanupOrderingStore) ResetExpiredRateLimitsInMemory(context.Context, bool, ...string) []*RateLimitReset {
 	return nil
 }
 
@@ -558,7 +571,7 @@ func (s *cleanupOrderingStore) ResetExpiredBudgetsInMemory(context.Context, bool
 	return nil
 }
 
-func (s *cleanupOrderingStore) ResetExpiredRateLimits(context.Context, []*configstoreTables.TableRateLimit) error {
+func (s *cleanupOrderingStore) ResetExpiredRateLimits(context.Context, []*RateLimitReset) error {
 	return nil
 }
 

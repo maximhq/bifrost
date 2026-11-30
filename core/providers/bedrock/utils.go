@@ -427,6 +427,8 @@ func materializeBedrockDocument(
 	fileURL *string,
 	filename *string,
 	fileType *string,
+	fileContent json.RawMessage,
+	citations *schemas.Citations,
 	sourceRequirement bedrockDocumentSourceRequirement,
 ) (*BedrockDocumentSource, error) {
 	document := &BedrockDocumentSource{
@@ -434,8 +436,45 @@ func materializeBedrockDocument(
 		Format: "pdf",
 		Source: &BedrockDocumentSourceData{},
 	}
+	if citations != nil && citations.Enabled != nil {
+		document.Citations = &BedrockCitationsConfig{Enabled: *citations.Enabled}
+	}
 	if filename != nil {
 		document.Name = normalizeBedrockFilename(*filename)
+	}
+
+	if len(fileContent) > 0 {
+		if (fileData != nil && *fileData != "") || (fileURL != nil && *fileURL != "") {
+			return nil, providerUtils.InvalidRequestErrorf("document file_content cannot be combined with file_data or file_url")
+		}
+		if document.Citations == nil || !document.Citations.Enabled {
+			return nil, providerUtils.InvalidRequestErrorf("Bedrock custom document file_content requires citations.enabled=true")
+		}
+		content := bytes.TrimSpace(fileContent)
+		if len(content) > 0 && content[0] == '"' {
+			var text string
+			if err := sonic.Unmarshal(content, &text); err != nil {
+				return nil, providerUtils.InvalidRequestErrorf("invalid document file_content: %v", err)
+			}
+			document.Source.Content = []BedrockDocumentContentBlock{{Text: &text}}
+		} else {
+			var blocks []struct {
+				Type string  `json:"type"`
+				Text *string `json:"text"`
+			}
+			if err := sonic.Unmarshal(content, &blocks); err != nil || len(blocks) == 0 {
+				return nil, providerUtils.InvalidRequestErrorf("document file_content must be a string or a non-empty array of text blocks")
+			}
+			document.Source.Content = make([]BedrockDocumentContentBlock, 0, len(blocks))
+			for _, block := range blocks {
+				if block.Type != "text" || block.Text == nil {
+					return nil, providerUtils.InvalidRequestErrorf("Bedrock custom document file_content supports only text blocks")
+				}
+				document.Source.Content = append(document.Source.Content, BedrockDocumentContentBlock{Text: block.Text})
+			}
+		}
+		document.Format = ""
+		return document, nil
 	}
 
 	dataURLMediaType, dataURLPayload := "", ""
@@ -517,7 +556,7 @@ func materializeBedrockDocument(
 		if sourceRequirement == bedrockDocumentSourceOptional {
 			return document, nil
 		}
-		return nil, fmt.Errorf("bedrock document requires file_data or file_url")
+		return nil, providerUtils.InvalidRequestErrorf("bedrock document requires file_data, file_url or file_content")
 	}
 
 	if isDataURL {
@@ -2236,16 +2275,18 @@ func convertMessage(ctx context.Context, model string, msg schemas.ChatMessage, 
 		shape := converseReasoningShape(model)
 		for _, detail := range msg.ChatAssistantMessage.ReasoningDetails {
 			if shape == schemas.BedrockReasoningShapeRedacted {
-				// These models reject reasoningText in every form -- with a
-				// signature, without one, empty or not -- with an opaque 500. The
-				// encrypted blob is the only replayable detail, and dropping the
-				// rest beats sending a shape that cannot be accepted.
+				// The encrypted blob replays as redactedContent. A model that also
+				// verifies signatures (Grok) answers with signed reasoningText too, which
+				// takes the text path below; the rest replays nothing.
 				if detail.Type == schemas.BifrostReasoningDetailsTypeEncrypted && detail.Data != nil && isConverseBlob(*detail.Data) {
 					contentBlocks = append(contentBlocks, BedrockContentBlock{
 						ReasoningContent: &BedrockReasoningContent{RedactedContent: detail.Data},
 					})
+					continue
 				}
-				continue
+				if !converseRequiresSignedReasoning(model) {
+					continue
+				}
 			}
 			if detail.Type == schemas.BifrostReasoningDetailsTypeText {
 				// Claude verifies the signature on every thinking block it is
@@ -2544,6 +2585,8 @@ func convertContentBlock(ctx context.Context, model string, block schemas.ChatCo
 			block.File.FileURL,
 			block.File.Filename,
 			block.File.FileType,
+			block.File.FileContent,
+			block.Citations,
 			bedrockDocumentSourceOptional,
 		)
 		if err != nil {
@@ -3561,13 +3604,17 @@ func converseReasoningShape(model string) schemas.BedrockReasoningShape {
 
 // converseRequiresSignedReasoning reports whether the model verifies reasoning
 // signatures on Converse, in which case a reasoningText block with no signature
-// must be dropped from the replay rather than sent (#6624). Claude does; Nova,
-// MiniMax and DeepSeek accept an unsigned block with the field omitted.
+// must be dropped from the replay rather than sent (#6624). Claude does. Grok
+// (4.6, 4.7) verifies a signature when present, since it carries the encrypted
+// reasoning (a tampered one is a 400 "invalid encrypted reasoning"); unsigned text
+// adds nothing it can verify, so it is dropped as it always was. Nova, MiniMax and
+// DeepSeek accept an unsigned block with the field omitted, and Bedrock's OpenAI
+// models accept unsigned text.
 //
 // Same resolution as converseReasoningShape: the datasheet row wins when it
 // says anything, the model family answers otherwise.
 func converseRequiresSignedReasoning(model string) bool {
-	return schemas.ResolveModelCaps(schemas.Bedrock, model).BedrockRequiresSignedReasoning(schemas.IsAnthropicModel(model))
+	return schemas.ResolveModelCaps(schemas.Bedrock, model).BedrockRequiresSignedReasoning(schemas.IsAnthropicModel(model) || schemas.IsGrokModel(model))
 }
 
 // converseAcceptsStopSequences reports whether Converse accepts inferenceConfig.stopSequences for model
@@ -3977,6 +4024,11 @@ func convertToolConfigFromFiltered(ctx *schemas.BifrostContext, model string, ca
 					if parameters, err = anthropic.NormalizeAnthropicToolInputSchema(parameters); err != nil {
 						return nil, nil, err
 					}
+				} else {
+					// Nova answers 424 and Kimi K2.5 invents arguments for a root union that carries
+					// every parameter; a schema with root properties is sent as declared.
+					parameters = schemas.FlattenRootCompositionIf(parameters, parameters.Properties.Len() == 0 &&
+						!caps.SupportsRootSchemaComposition(schemas.ModelSupportsRootSchemaComposition(model)))
 				}
 				// ToolFunctionParameters.MarshalJSON handles all fields including
 				// properties, required, enum, additionalProperties, $defs, etc.

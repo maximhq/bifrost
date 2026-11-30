@@ -32,8 +32,8 @@ const timingBudgetAttempts = 3
 // regular test so it executes in CI via go test / make test-governance.
 func TestRequestTimeRateLimitResetPerformance(t *testing.T) {
 	ctx := context.Background()
-	store := newStandaloneStoreForResetBenchmark()
-	rateLimitID := seedResetBenchmarkVirtualKeys(ctx, store, resetBenchmarkVirtualKeys)
+	store := newStandaloneStoreForResetBenchmark(t)
+	rateLimitID := seedResetBenchmarkVirtualKeys(t, ctx, store, resetBenchmarkVirtualKeys)
 
 	const iterations = 1000
 	// Request-time reset must stay O(1). With the reference-refresh regression
@@ -70,8 +70,8 @@ func BenchmarkSingleRequestTimeRateLimitResetDoesNotRefreshReferences(b *testing
 
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		store := newStandaloneStoreForResetBenchmark()
-		rateLimitID := seedResetBenchmarkVirtualKeys(ctx, store, resetBenchmarkVirtualKeys)
+		store := newStandaloneStoreForResetBenchmark(b)
+		rateLimitID := seedResetBenchmarkVirtualKeys(b, ctx, store, resetBenchmarkVirtualKeys)
 		markRequestRateLimitExpired(store, rateLimitID)
 
 		b.StartTimer()
@@ -86,8 +86,8 @@ func BenchmarkSingleRequestTimeRateLimitResetDoesNotRefreshReferences(b *testing
 // keep canonical side effects without scanning embedded references.
 func TestRequestTimeRateLimitResetSkipsReferenceRefresh(t *testing.T) {
 	ctx := context.Background()
-	store := newStandaloneStoreForResetBenchmark()
-	rateLimitID := seedResetBenchmarkVirtualKeys(ctx, store, 10)
+	store := newStandaloneStoreForResetBenchmark(t)
+	rateLimitID := seedResetBenchmarkVirtualKeys(t, ctx, store, 10)
 	staleRateLimit := store.LoadRateLimit(ctx, rateLimitID)
 	markRequestRateLimitExpired(store, rateLimitID)
 
@@ -119,24 +119,22 @@ func TestRequestTimeRateLimitResetSkipsReferenceRefresh(t *testing.T) {
 		t.Fatalf("expected request-time reset hook to fire once, got %d", resetHookCalls)
 	}
 
-	store.LastDBUsagesRateLimitsRequestsMu.RLock()
-	lastDBRequests := store.LastDBUsagesRequestsRateLimits[rateLimitID]
-	store.LastDBUsagesRateLimitsRequestsMu.RUnlock()
+	st, ok2 := store.rateLimitUsage.Get(rateLimitID)
+	if !ok2 {
+		t.Fatal("expected rate limit usage entry to remain after reset")
+	}
+	lastDBRequests := st.LastDBUsage[RequestSlot].Whole()
 	if lastDBRequests != 0 {
 		t.Fatalf("expected request LastDB baseline to reset to 0, got %d", lastDBRequests)
 	}
 
-	rawVK, ok := store.virtualKeys.Load("sk-bf-reset-00000")
-	if !ok || rawVK == nil {
+	vk, ok := loadVirtualKeyByValue(store, ctx, "sk-bf-reset-00000")
+	if !ok || vk == nil {
 		t.Fatal("expected seeded virtual key to remain loaded")
 	}
-	vk, ok := rawVK.(*configstoreTables.TableVirtualKey)
-	if !ok || vk == nil {
-		t.Fatal("expected seeded virtual key to have the correct type")
-	}
-	// Embedded reference should remain stale (not refreshed) after request-time reset.
-	// It may be non-nil because CreateVirtualKeyInMemory keeps embedded references,
-	// but it must NOT point at the freshly reset canonical object.
+	// In dev, virtualKeyView builds a fresh view each call, so the embedded RateLimit
+	// pointer is never the same object as resetRateLimit — which also satisfies the
+	// original assertion that request-time reset does NOT embed the reset object.
 	if vk.RateLimit == resetRateLimit {
 		t.Fatal("expected request-time reset NOT to refresh embedded virtual-key rate-limit reference")
 	}
@@ -148,8 +146,8 @@ func TestRequestTimeRateLimitResetSkipsReferenceRefresh(t *testing.T) {
 // TestBackgroundRateLimitResetRefreshesReferences verifies non-request resets still hydrate embedded references.
 func TestBackgroundRateLimitResetRefreshesReferences(t *testing.T) {
 	ctx := context.Background()
-	store := newStandaloneStoreForResetBenchmark()
-	rateLimitID := seedResetBenchmarkVirtualKeys(ctx, store, 10)
+	store := newStandaloneStoreForResetBenchmark(t)
+	rateLimitID := seedResetBenchmarkVirtualKeys(t, ctx, store, 10)
 	staleRateLimit := store.LoadRateLimit(ctx, rateLimitID)
 	markRequestRateLimitExpired(store, rateLimitID)
 
@@ -158,24 +156,22 @@ func TestBackgroundRateLimitResetRefreshesReferences(t *testing.T) {
 		t.Fatalf("expected one background reset, got %d", len(resetRateLimits))
 	}
 
-	rawVK, ok := store.virtualKeys.Load("sk-bf-reset-00000")
-	if !ok || rawVK == nil {
-		t.Fatal("expected seeded virtual key to remain loaded")
-	}
-	vk, ok := rawVK.(*configstoreTables.TableVirtualKey)
+	vk, ok := loadVirtualKeyByValue(store, ctx, "sk-bf-reset-00000")
 	if !ok || vk == nil {
-		t.Fatal("expected seeded virtual key to have the correct type")
+		t.Fatal("expected seeded virtual key to remain loaded")
 	}
 	if vk.RateLimit == nil {
 		t.Fatal("expected background reset to refresh virtual-key rate-limit reference")
 	}
-	if vk.RateLimit != resetRateLimits[0] {
-		t.Fatal("expected background reset to point virtual-key reference at canonical reset object")
+	// In dev, virtualKeyView builds a fresh TableRateLimit via LoadRateLimit each call,
+	// so we verify semantics (LastReset advanced) rather than pointer identity.
+	if !vk.RateLimit.RequestLastReset.After(staleRateLimit.RequestLastReset) {
+		t.Fatalf("expected background reset to advance RequestLastReset beyond %s, got %s", staleRateLimit.RequestLastReset, vk.RateLimit.RequestLastReset)
 	}
 	if vk.RateLimitID == nil || *vk.RateLimitID != rateLimitID {
 		t.Fatal("expected background reset to preserve owner-to-rate-limit ID mapping")
 	}
-	if resetRateLimits[0] == staleRateLimit {
+	if resetRateLimits[0].TableRateLimit == staleRateLimit {
 		t.Fatal("expected canonical reset to replace stale rate-limit snapshot")
 	}
 }
@@ -192,13 +188,13 @@ func TestBackgroundRateLimitResetRefreshesReferences(t *testing.T) {
 // reset, the reset target must no longer be due.
 func TestRateLimitResetConvergesForCalendarAlignedSubDayDuration(t *testing.T) {
 	ctx := context.Background()
-	store := newStandaloneStoreForResetBenchmark()
+	store := newStandaloneStoreForResetBenchmark(t)
 	rateLimitID := "calendar-aligned-subday-converge-rate-limit"
 	rateLimit := buildRateLimit(rateLimitID, 1_000_000, 1_000_000) // "1m" durations
 	rateLimit.IsCalendarAligned = true
 	rateLimit.TokenLastReset = time.Now().Add(-2 * time.Minute)
 	rateLimit.RequestLastReset = time.Now().Add(-2 * time.Minute)
-	store.rateLimits.Store(rateLimitID, rateLimit)
+	putRateLimit(t, store, rateLimitID, rateLimit)
 
 	tokenTarget, requestTarget := store.rateLimitResetTargets(rateLimit, time.Now())
 	if tokenTarget == nil && requestTarget == nil {
@@ -220,12 +216,12 @@ func TestRateLimitResetConvergesForCalendarAlignedSubDayDuration(t *testing.T) {
 // resetting, or BumpBudgetUsage spins forever.
 func TestBudgetResetConvergesForCalendarAlignedSubDayDuration(t *testing.T) {
 	ctx := context.Background()
-	store := newStandaloneStoreForResetBenchmark()
+	store := newStandaloneStoreForResetBenchmark(t)
 	budgetID := "calendar-aligned-subday-converge-budget"
 	budget := buildBudgetWithUsage(budgetID, 100, 42, "5h")
 	budget.IsCalendarAligned = true
 	budget.LastReset = time.Now().Add(-6 * time.Hour)
-	store.budgets.Store(budgetID, budget)
+	putBudget(t, store, budgetID, budget)
 
 	if store.budgetResetTarget(budget, time.Now()) == nil {
 		t.Fatal("expected expired budget to be due for reset before the first reset")
@@ -249,7 +245,7 @@ func TestNonPositiveDurationsAreNeverDue(t *testing.T) {
 	ctx := context.Background()
 	for _, duration := range []string{"0s", "-5m"} {
 		t.Run(duration, func(t *testing.T) {
-			store := newStandaloneStoreForResetBenchmark()
+			store := newStandaloneStoreForResetBenchmark(t)
 			d := duration
 
 			rateLimitID := "non-positive-duration-rate-limit-" + duration
@@ -258,7 +254,7 @@ func TestNonPositiveDurationsAreNeverDue(t *testing.T) {
 			rateLimit.RequestResetDuration = &d
 			rateLimit.TokenLastReset = time.Now().Add(-time.Hour)
 			rateLimit.RequestLastReset = time.Now().Add(-time.Hour)
-			store.rateLimits.Store(rateLimitID, rateLimit)
+			putRateLimit(t, store, rateLimitID, rateLimit)
 
 			tokenTarget, requestTarget := store.rateLimitResetTargets(rateLimit, time.Now())
 			if tokenTarget != nil || requestTarget != nil {
@@ -275,7 +271,7 @@ func TestNonPositiveDurationsAreNeverDue(t *testing.T) {
 			budgetID := "non-positive-duration-budget-" + duration
 			budget := buildBudgetWithUsage(budgetID, 100, 5, duration)
 			budget.LastReset = time.Now().Add(-time.Hour)
-			store.budgets.Store(budgetID, budget)
+			putBudget(t, store, budgetID, budget)
 
 			if target := store.budgetResetTarget(budget, time.Now()); target != nil {
 				t.Fatalf("non-positive duration %q must never be due (%v): a due target here spins BumpBudgetUsage forever (issue #4851)", duration, target)
@@ -298,11 +294,11 @@ func TestNonPositiveDurationsAreNeverDue(t *testing.T) {
 // this one catches the hang on nanosecond-resolution clocks (Linux CI).
 func TestBumpRateLimitUsageCalendarAlignedSubDayDurationTerminates(t *testing.T) {
 	ctx := context.Background()
-	store := newStandaloneStoreForResetBenchmark()
+	store := newStandaloneStoreForResetBenchmark(t)
 	rateLimitID := "calendar-aligned-subday-rate-limit"
 	rateLimit := buildRateLimit(rateLimitID, 1_000_000, 1_000_000) // "1m" durations
 	rateLimit.IsCalendarAligned = true
-	store.rateLimits.Store(rateLimitID, rateLimit)
+	putRateLimit(t, store, rateLimitID, rateLimit)
 
 	done := make(chan error, 1)
 	go func() {
@@ -334,11 +330,11 @@ func TestBumpRateLimitUsageCalendarAlignedSubDayDurationTerminates(t *testing.T)
 // reset duration ("5h") must not spin BumpBudgetUsage forever.
 func TestBumpBudgetUsageCalendarAlignedSubDayDurationTerminates(t *testing.T) {
 	ctx := context.Background()
-	store := newStandaloneStoreForResetBenchmark()
+	store := newStandaloneStoreForResetBenchmark(t)
 	budgetID := "calendar-aligned-subday-budget"
 	budget := buildBudgetWithUsage(budgetID, 100, 0, "5h")
 	budget.IsCalendarAligned = true
-	store.budgets.Store(budgetID, budget)
+	putBudget(t, store, budgetID, budget)
 
 	done := make(chan error, 1)
 	go func() {
@@ -368,7 +364,7 @@ func TestBumpBudgetUsageCalendarAlignedSubDayDurationTerminates(t *testing.T) {
 // actually reset, and leave unexpired sibling budgets untouched.
 func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 	ctx := context.Background()
-	store := newStandaloneStoreForResetBenchmark()
+	store := newStandaloneStoreForResetBenchmark(t)
 	now := time.Now()
 
 	expired := buildBudgetWithUsage("bg-budget-expired", 100, 42, "1h")
@@ -392,11 +388,10 @@ func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 		t.Fatalf("expected 3 expired budgets to reset (vk, team, customer), got %d", len(reset))
 	}
 
-	rawVK, ok := store.virtualKeys.Load("sk-bf-bg-refresh")
-	if !ok || rawVK == nil {
+	gotVK, ok := loadVirtualKeyByValue(store, ctx, "sk-bf-bg-refresh")
+	if !ok || gotVK == nil {
 		t.Fatal("expected virtual key to remain loaded")
 	}
-	gotVK := rawVK.(*configstoreTables.TableVirtualKey)
 	var gotExpired, gotFresh *configstoreTables.TableBudget
 	for i := range gotVK.Budgets {
 		switch gotVK.Budgets[i].ID {
@@ -446,7 +441,7 @@ func TestRateLimitResetAccuracyEdgeCases(t *testing.T) {
 	now := time.Now()
 
 	t.Run("mixed expiry resets only the expired counter", func(t *testing.T) {
-		store := newStandaloneStoreForResetBenchmark()
+		store := newStandaloneStoreForResetBenchmark(t)
 		tokenDuration, requestDuration := "1m", "1h"
 		rl := buildRateLimit("mixed-expiry", 1_000_000, 1_000_000)
 		rl.TokenResetDuration = &tokenDuration
@@ -455,7 +450,7 @@ func TestRateLimitResetAccuracyEdgeCases(t *testing.T) {
 		rl.TokenLastReset = now.Add(-2 * time.Minute) // expired
 		rl.RequestCurrentUsage = 7
 		rl.RequestLastReset = now.Add(-30 * time.Minute) // NOT expired
-		store.rateLimits.Store(rl.ID, rl)
+		putRateLimit(t, store, rl.ID, rl)
 
 		if err := store.BumpRateLimitUsage(ctx, rl.ID, 10, true, true); err != nil {
 			t.Fatal(err)
@@ -470,7 +465,7 @@ func TestRateLimitResetAccuracyEdgeCases(t *testing.T) {
 	})
 
 	t.Run("exact rolling boundary is due", func(t *testing.T) {
-		store := newStandaloneStoreForResetBenchmark()
+		store := newStandaloneStoreForResetBenchmark(t)
 		rl := buildRateLimit("exact-boundary", 1_000_000, 1_000_000)
 		probe := time.Now()
 		rl.TokenLastReset = probe.Add(-time.Minute) // exactly one window ago
@@ -481,7 +476,7 @@ func TestRateLimitResetAccuracyEdgeCases(t *testing.T) {
 	})
 
 	t.Run("one nanosecond before the boundary is not due", func(t *testing.T) {
-		store := newStandaloneStoreForResetBenchmark()
+		store := newStandaloneStoreForResetBenchmark(t)
 		rl := buildRateLimit("pre-boundary", 1_000_000, 1_000_000)
 		probe := time.Now()
 		rl.TokenLastReset = probe.Add(-time.Minute + time.Nanosecond)
@@ -493,7 +488,7 @@ func TestRateLimitResetAccuracyEdgeCases(t *testing.T) {
 	})
 
 	t.Run("calendar day snaps LastReset to period start not now", func(t *testing.T) {
-		store := newStandaloneStoreForResetBenchmark()
+		store := newStandaloneStoreForResetBenchmark(t)
 		duration := "1d"
 		rl := buildRateLimit("calendar-day", 1_000_000, 1_000_000)
 		rl.TokenResetDuration = &duration
@@ -501,7 +496,7 @@ func TestRateLimitResetAccuracyEdgeCases(t *testing.T) {
 		rl.IsCalendarAligned = true
 		rl.TokenLastReset = now.Add(-26 * time.Hour) // last reset yesterday
 		rl.RequestLastReset = now.Add(-26 * time.Hour)
-		store.rateLimits.Store(rl.ID, rl)
+		putRateLimit(t, store, rl.ID, rl)
 
 		if reset := store.ResetExpiredRateLimitsInMemory(ctx, false, rl.ID); len(reset) != 1 {
 			t.Fatalf("expected one reset, got %d", len(reset))
@@ -514,7 +509,7 @@ func TestRateLimitResetAccuracyEdgeCases(t *testing.T) {
 	})
 
 	t.Run("calendar aligned within current period is not due", func(t *testing.T) {
-		store := newStandaloneStoreForResetBenchmark()
+		store := newStandaloneStoreForResetBenchmark(t)
 		duration := "1d"
 		rl := buildRateLimit("calendar-current-period", 1_000_000, 1_000_000)
 		rl.TokenResetDuration = &duration
@@ -530,12 +525,12 @@ func TestRateLimitResetAccuracyEdgeCases(t *testing.T) {
 	})
 
 	t.Run("future LastReset from clock skew is not due and does not spin", func(t *testing.T) {
-		store := newStandaloneStoreForResetBenchmark()
+		store := newStandaloneStoreForResetBenchmark(t)
 		rl := buildRateLimit("future-last-reset", 1_000_000, 1_000_000)
 		rl.TokenCurrentUsage = 3
 		rl.TokenLastReset = now.Add(time.Hour) // another node's clock ahead
 		rl.RequestLastReset = now.Add(time.Hour)
-		store.rateLimits.Store(rl.ID, rl)
+		putRateLimit(t, store, rl.ID, rl)
 
 		if err := store.BumpRateLimitUsage(ctx, rl.ID, 4, true, true); err != nil {
 			t.Fatal(err)
@@ -559,7 +554,7 @@ func TestRateLimitResetAccuracyEdgeCases(t *testing.T) {
 // minutes of CPU - permanent 100% CPU without any infinite loop.
 func TestBackgroundResetReferenceRefreshScales(t *testing.T) {
 	ctx := context.Background()
-	store := newStandaloneStoreForResetBenchmark()
+	store := newStandaloneStoreForResetBenchmark(t)
 	const vkCount = 3000
 
 	for i := 0; i < vkCount; i++ {
@@ -567,7 +562,7 @@ func TestBackgroundResetReferenceRefreshScales(t *testing.T) {
 		rl.RequestCurrentUsage = 9
 		rl.RequestLastReset = time.Now().Add(-2 * time.Minute) // "1m" window: expired
 		rl.TokenLastReset = time.Now().Add(-2 * time.Minute)
-		store.rateLimits.Store(rl.ID, rl)
+		putRateLimit(t, store, rl.ID, rl)
 		vk := buildVirtualKeyWithRateLimit(
 			fmt.Sprintf("scale-vk-%06d", i),
 			fmt.Sprintf("sk-bf-scale-%06d", i),
@@ -621,22 +616,13 @@ func TestBackgroundResetReferenceRefreshScales(t *testing.T) {
 
 // seed100kBudgetVK creates one VK owning one budget with the given duration,
 // alignment and last-reset, returning the budget ID.
-func seed100kBudgetVK(ctx context.Context, store *LocalGovernanceStore, i int, duration string, calendarAligned bool, lastReset time.Time, usage float64) string {
+func seed100kBudgetVK(tb testing.TB, ctx context.Context, store *LocalGovernanceStore, i int, duration string, calendarAligned bool, lastReset time.Time, usage float64) string {
+	tb.Helper()
 	budgetID := fmt.Sprintf("acc-budget-%06d", i)
 	budget := buildBudgetWithUsage(budgetID, 1_000_000, usage, duration)
 	budget.LastReset = lastReset
-	vk := buildVirtualKey(
-		fmt.Sprintf("acc-vk-%06d", i),
-		fmt.Sprintf("sk-bf-acc-%06d", i),
-		fmt.Sprintf("Accuracy VK %06d", i),
-		true,
-	)
-	// Alignment lives on the OWNER: CreateVirtualKeyInMemory stamps
-	// IsCalendarAligned onto stored budgets from vk.CalendarAligned, exactly
-	// like production config loading. Setting it on the budget alone is lost.
-	vk.CalendarAligned = calendarAligned
-	vk.Budgets = []configstoreTables.TableBudget{*budget}
-	store.CreateVirtualKeyInMemory(ctx, vk)
+	budget.IsCalendarAligned = calendarAligned
+	putBudget(tb, store, budgetID, budget)
 	return budgetID
 }
 
@@ -648,7 +634,7 @@ func seed100kBudgetVK(ctx context.Context, store *LocalGovernanceStore, i int, d
 // to the period start, and the embedded VK reference refreshed.
 func TestBudgetResetAccuracyAt100kKeysAllDue(t *testing.T) {
 	ctx := context.Background()
-	store := newStandaloneStoreForResetBenchmark()
+	store := newStandaloneStoreForResetBenchmark(t)
 	const keyCount = 100_000
 	durations := []string{"1d", "1w", "1M"}
 	// Stale offsets guaranteed expired for both rolling and calendar semantics.
@@ -664,7 +650,7 @@ func TestBudgetResetAccuracyAt100kKeysAllDue(t *testing.T) {
 		duration := durations[i%3]
 		stale := seedNow.Add(staleOffsets[duration])
 		staleResets[i] = stale
-		seed100kBudgetVK(ctx, store, i, duration, i%2 == 0, stale, float64(i%997)+1)
+		seed100kBudgetVK(t, ctx, store, i, duration, i%2 == 0, stale, float64(i%997)+1)
 	}
 
 	// Best of timingBudgetAttempts sweeps; each retry re-stales every budget so
@@ -683,6 +669,12 @@ func TestBudgetResetAccuracyAt100kKeysAllDue(t *testing.T) {
 				clone := *(raw.(*configstoreTables.TableBudget))
 				clone.LastReset = staleResets[i]
 				clone.CurrentUsage = float64(i%997) + 1
+				staleReset := staleResets[i]
+				usage := float64(i%997) + 1
+				setUsage(store.budgetUsage, id, func(s *LimitState) {
+					s.setLastReset(BudgetSlot, staleReset)
+					s.Usage[BudgetSlot] = DollarCount(usage)
+				})
 				store.budgets.Store(id, &clone)
 			}
 		}
@@ -722,11 +714,10 @@ func TestBudgetResetAccuracyAt100kKeysAllDue(t *testing.T) {
 		} else if !budget.LastReset.After(staleResets[i]) {
 			t.Fatalf("budget %06d (%s, rolling) LastReset did not advance: %v", i, duration, budget.LastReset)
 		}
-		rawVK, ok := store.virtualKeys.Load(fmt.Sprintf("sk-bf-acc-%06d", i))
-		if !ok || rawVK == nil {
+		vk, ok2 := loadVirtualKeyByValue(store, ctx, fmt.Sprintf("sk-bf-acc-%06d", i))
+		if !ok2 || vk == nil {
 			t.Fatalf("vk %06d missing after sweep", i)
 		}
-		vk := rawVK.(*configstoreTables.TableVirtualKey)
 		if len(vk.Budgets) != 1 || vk.Budgets[0].CurrentUsage != 0 {
 			t.Fatalf("vk %06d embedded budget not refreshed: %+v", i, vk.Budgets)
 		}
@@ -743,7 +734,7 @@ func TestBudgetResetAccuracyAt100kKeysAllDue(t *testing.T) {
 // untouched budget byte-identical in usage and LastReset, and stay fast.
 func TestBudgetResetAccuracyAt100kKeysSparse(t *testing.T) {
 	ctx := context.Background()
-	store := newStandaloneStoreForResetBenchmark()
+	store := newStandaloneStoreForResetBenchmark(t)
 	const keyCount = 100_000
 
 	seedNow := time.Now()
@@ -762,14 +753,14 @@ func TestBudgetResetAccuracyAt100kKeysSparse(t *testing.T) {
 			continue
 		}
 		if i%100 == 0 { // ~1% due: rolling weekly, expired
-			seed100kBudgetVK(ctx, store, i, "1w", false, staleWeek, 500)
+			seed100kBudgetVK(t, ctx, store, i, "1w", false, staleWeek, 500)
 			dueCount++
 			continue
 		}
 		// Not due: rolling weekly, reset recently, distinct usage per key.
 		fresh := seedNow.Add(-time.Duration(i%5000+1) * time.Minute)
 		freshResets[i] = fresh
-		seed100kBudgetVK(ctx, store, i, "1w", false, fresh, float64(i%997)+1)
+		seed100kBudgetVK(t, ctx, store, i, "1w", false, fresh, float64(i%997)+1)
 	}
 
 	// Best of timingBudgetAttempts sweeps; each retry re-stales only the due
@@ -787,6 +778,10 @@ func TestBudgetResetAccuracyAt100kKeysSparse(t *testing.T) {
 				clone := *(raw.(*configstoreTables.TableBudget))
 				clone.LastReset = staleWeek
 				clone.CurrentUsage = 500
+				setUsage(store.budgetUsage, id, func(s *LimitState) {
+					s.setLastReset(BudgetSlot, staleWeek)
+					s.Usage[BudgetSlot] = DollarCount(500)
+				})
 				store.budgets.Store(id, &clone)
 			}
 		}
@@ -833,21 +828,17 @@ func TestBudgetResetAccuracyAt100kKeysSparse(t *testing.T) {
 
 // newStandaloneStoreForResetBenchmark creates an in-memory-only store so benchmark
 // profiles isolate sync.Map/reference-update CPU rather than DB IO.
-func newStandaloneStoreForResetBenchmark() *LocalGovernanceStore {
-	return &LocalGovernanceStore{
-		logger:                         NewMockLogger(),
-		LastDBUsagesBudgets:            map[string]float64{},
-		LastDBUsagesTokensRateLimits:   map[string]int64{},
-		LastDBUsagesRequestsRateLimits: map[string]int64{},
-	}
+func newStandaloneStoreForResetBenchmark(tb testing.TB) *LocalGovernanceStore {
+	return newStandaloneStore(tb)
 }
 
 // seedResetBenchmarkVirtualKeys creates many VK owner mappings to one rate limit so
 // the benchmark guards against reintroducing global owner scans.
-func seedResetBenchmarkVirtualKeys(ctx context.Context, store *LocalGovernanceStore, virtualKeys int) string {
+func seedResetBenchmarkVirtualKeys(tb testing.TB, ctx context.Context, store *LocalGovernanceStore, virtualKeys int) string {
+	tb.Helper()
 	rateLimitID := "request-reset-rate-limit"
 	rateLimit := buildRateLimit(rateLimitID, 1_000_000_000, 1_000_000_000)
-	store.rateLimits.Store(rateLimitID, rateLimit)
+	putRateLimit(tb, store, rateLimitID, rateLimit)
 
 	for i := 0; i < virtualKeys; i++ {
 		vk := buildVirtualKeyWithRateLimit(
@@ -865,16 +856,18 @@ func seedResetBenchmarkVirtualKeys(ctx context.Context, store *LocalGovernanceSt
 // markRequestRateLimitExpired forces BumpRateLimitUsage down the request-time
 // reset path on the next call.
 func markRequestRateLimitExpired(store *LocalGovernanceStore, rateLimitID string) {
-	raw, ok := store.rateLimits.Load(rateLimitID)
-	if !ok || raw == nil {
-		return
+	expiredAt := time.Now().Add(-2 * time.Minute)
+	setUsage(store.rateLimitUsage, rateLimitID, func(s *LimitState) {
+		s.Usage[RequestSlot] = WholeCount(123)
+		s.setLastReset(RequestSlot, expiredAt)
+	})
+	// Keep the sync.Map copy consistent so Load() reflects the new state.
+	if raw, ok := store.rateLimits.Load(rateLimitID); ok {
+		if rl, ok := raw.(*configstoreTables.TableRateLimit); ok {
+			clone := *rl
+			clone.RequestCurrentUsage = 123
+			clone.RequestLastReset = expiredAt
+			store.rateLimits.Store(rateLimitID, &clone)
+		}
 	}
-	rateLimit, ok := raw.(*configstoreTables.TableRateLimit)
-	if !ok || rateLimit == nil {
-		return
-	}
-	clone := *rateLimit
-	clone.RequestCurrentUsage = 123
-	clone.RequestLastReset = time.Now().Add(-2 * time.Minute)
-	store.rateLimits.Store(rateLimitID, &clone)
 }

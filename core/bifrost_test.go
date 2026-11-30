@@ -141,6 +141,101 @@ func TestExecuteRequestWithRetries_SuccessScenarios(t *testing.T) {
 	})
 }
 
+// Selecting a provider key stamps its content-logging decision for the post-hooks, which run after
+// selection. The stamp is sticky: once a key that turned content off has been sent the request, a
+// retry onto a key that turns it on does not reopen content, and a request that fails outright keeps
+// the stamp although the selected key itself is cleared.
+func TestExecuteRequestWithRetries_StampsProviderKeyContentLogging(t *testing.T) {
+	logger := NewDefaultLogger(schemas.LogLevelError)
+	keyOff := schemas.Key{ID: "key-off", Name: "off", DisableContentLogging: Ptr(true)}
+	keyOn := schemas.Key{ID: "key-on", Name: "on", DisableContentLogging: Ptr(false)}
+	keyInherit := schemas.Key{ID: "key-inherit", Name: "inherit"}
+	inOrder := func(keys ...schemas.Key) func(map[string]bool, map[string]bool) (schemas.Key, error) {
+		return func(used, _ map[string]bool) (schemas.Key, error) {
+			for _, k := range keys {
+				if !used[k.ID] {
+					return k, nil
+				}
+			}
+			return keys[len(keys)-1], nil
+		}
+	}
+	// failFirst fails the first n attempts with status and records the key each attempt was sent on.
+	failFirst := func(n, status int, sent *[]string) func(schemas.Key) (string, *schemas.BifrostError) {
+		calls := 0
+		return func(key schemas.Key) (string, *schemas.BifrostError) {
+			*sent = append(*sent, key.Name)
+			calls++
+			if calls <= n {
+				return "", createBifrostError("upstream refused", Ptr(status), nil, false)
+			}
+			return "success", nil
+		}
+	}
+	for _, tc := range []struct {
+		name        string
+		keys        []schemas.Key
+		failures    int
+		status      int
+		maxRetries  int
+		wantKeys    []string
+		wantPresent bool
+		wantValue   bool
+	}{
+		{name: "a key that turns content off", keys: []schemas.Key{keyOff}, wantKeys: []string{"off"}, wantPresent: true, wantValue: true},
+		{name: "a key that turns content on", keys: []schemas.Key{keyOn}, wantKeys: []string{"on"}, wantPresent: true, wantValue: false},
+		{name: "a key that inherits stamps nothing", keys: []schemas.Key{keyInherit}, wantKeys: []string{"inherit"}},
+		// A rate limit is a per-key failure, so the retry rotates onto the on key.
+		{name: "off stays off after a retry onto an on key", keys: []schemas.Key{keyOff, keyOn}, failures: 1, status: 429, maxRetries: 2, wantKeys: []string{"off", "on"}, wantPresent: true, wantValue: true},
+		// A 5xx is transient: the retry stays on the same key, which keeps its own decision.
+		{name: "a transient retry stays on the same key", keys: []schemas.Key{keyOff, keyOn}, failures: 1, status: 503, maxRetries: 2, wantKeys: []string{"off", "off"}, wantPresent: true, wantValue: true},
+		{name: "a failed request keeps the stamp", keys: []schemas.Key{keyOff}, failures: 10, status: 503, maxRetries: 0, wantKeys: []string{"off"}, wantPresent: true, wantValue: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyTracer, &schemas.NoOpTracer{})
+			config := createTestConfig(tc.maxRetries, time.Millisecond, time.Millisecond)
+			var sent []string
+			_, _ = executeRequestWithRetries(ctx, config, failFirst(tc.failures, tc.status, &sent), inOrder(tc.keys...), schemas.ChatCompletionRequest, schemas.OpenAI, "gpt-4", nil, logger)
+			if !slices.Equal(sent, tc.wantKeys) {
+				t.Fatalf("attempts were sent on keys %v, want %v", sent, tc.wantKeys)
+			}
+			value, present := ctx.Value(schemas.BifrostContextKeyProviderKeyDisableContentLogging).(bool)
+			if present != tc.wantPresent || value != tc.wantValue {
+				t.Fatalf("provider key layer = (%v, present %v), want (%v, present %v)", value, present, tc.wantValue, tc.wantPresent)
+			}
+		})
+	}
+}
+
+// Realtime and WebSocket sessions pick their key here rather than through the retry executor, and
+// their turns are logged on the same context, so the key's content-logging decision is stamped at
+// this selection too.
+func TestSelectKeyForProviderRequestType_StampsProviderKeyContentLogging(t *testing.T) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 5, 1000)
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+		{ID: "key-off", Name: "Key Off", Value: *schemas.NewSecretVar("sk-off"), Models: schemas.WhiteList{"*"}, Weight: 1, DisableContentLogging: Ptr(true)},
+	})
+	bifrost, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError)})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	t.Cleanup(bifrost.Shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	key, err := bifrost.SelectKeyForProviderRequestType(ctx, schemas.RealtimeRequest, schemas.OpenAI, "gpt-4o-realtime-preview")
+	if err != nil {
+		t.Fatalf("SelectKeyForProviderRequestType: %v", err)
+	}
+	if key.ID != "key-off" {
+		t.Fatalf("selected %q, want key-off", key.ID)
+	}
+	if got, _ := ctx.Value(schemas.BifrostContextKeyProviderKeyDisableContentLogging).(bool); !got {
+		t.Fatalf("provider key layer = %v, want true", ctx.Value(schemas.BifrostContextKeyProviderKeyDisableContentLogging))
+	}
+}
+
 // Test executeRequestWithRetries - retry limits
 func TestExecuteRequestWithRetries_RetryLimits(t *testing.T) {
 	config := createTestConfig(2, 100*time.Millisecond, 1*time.Second)
@@ -909,9 +1004,10 @@ func BenchmarkIsRateLimitError(b *testing.B) {
 
 // Mock Account implementation for testing UpdateProvider
 type MockAccount struct {
-	mu      sync.RWMutex
-	configs map[schemas.ModelProvider]*schemas.ProviderConfig
-	keys    map[schemas.ModelProvider][]schemas.Key
+	mu         sync.RWMutex
+	configs    map[schemas.ModelProvider]*schemas.ProviderConfig
+	keys       map[schemas.ModelProvider][]schemas.Key
+	mcpClients []*schemas.MCPClientConfig // in the order they were added
 	// keyLookups counts GetKeysForProvider calls per provider
 	keyLookups sync.Map
 }
@@ -981,6 +1077,73 @@ func (ma *MockAccount) GetConfigForProvider(provider schemas.ModelProvider) (*sc
 		return &configCopy, nil
 	}
 	return nil, fmt.Errorf("provider %s not configured", provider)
+}
+
+// AddMCPClients configures MCP clients on the account, for ConnectConfiguredMCPClients to dial.
+func (ma *MockAccount) AddMCPClients(clients ...*schemas.MCPClientConfig) {
+	ma.mu.Lock()
+	defer ma.mu.Unlock()
+	ma.mcpClients = append(ma.mcpClients, clients...)
+}
+
+// SetMCPClient stores client as the record for its ID, replacing the record added with that ID or
+// adding it last. A record is read-only once stored: to edit a client, store a changed copy.
+func (ma *MockAccount) SetMCPClient(client *schemas.MCPClientConfig) {
+	ma.mu.Lock()
+	defer ma.mu.Unlock()
+	for i, existing := range ma.mcpClients {
+		if existing.ID == client.ID {
+			ma.mcpClients[i] = client
+			return
+		}
+	}
+	ma.mcpClients = append(ma.mcpClients, client)
+}
+
+// addMCPClient stores client on b's MockAccount and adds it, as a caller writes the client's
+// configuration and then adds the client by ID.
+func addMCPClient(ctx context.Context, b *Bifrost, client *schemas.MCPClientConfig) error {
+	account, ok := b.account.(*MockAccount)
+	if !ok {
+		return fmt.Errorf("addMCPClient: the Bifrost account is a %T, not a *MockAccount", b.account)
+	}
+	account.SetMCPClient(client)
+	return b.AddMCPClient(ctx, client.ID)
+}
+
+// GetConfiguredMCPClients lists the IDs of the MCP clients added with AddMCPClients.
+func (ma *MockAccount) GetConfiguredMCPClients() ([]string, error) {
+	ma.mu.RLock()
+	defer ma.mu.RUnlock()
+	ids := make([]string, 0, len(ma.mcpClients))
+	for _, client := range ma.mcpClients {
+		ids = append(ids, client.ID)
+	}
+	return ids, nil
+}
+
+// GetConfigForMCPClient returns the MCP client added with this ID.
+func (ma *MockAccount) GetConfigForMCPClient(clientID string) (*schemas.MCPClientConfig, error) {
+	ma.mu.RLock()
+	defer ma.mu.RUnlock()
+	for _, client := range ma.mcpClients {
+		if client.ID == clientID {
+			return client, nil
+		}
+	}
+	return nil, fmt.Errorf("MCP client %s not configured", clientID)
+}
+
+// GetConfigForMCPClientByName returns the MCP client added with this name.
+func (ma *MockAccount) GetConfigForMCPClientByName(name string) (*schemas.MCPClientConfig, error) {
+	ma.mu.RLock()
+	defer ma.mu.RUnlock()
+	for _, client := range ma.mcpClients {
+		if client.Name == name {
+			return client, nil
+		}
+	}
+	return nil, fmt.Errorf("MCP client %s not configured", name)
 }
 
 func (ma *MockAccount) GetKeysForProvider(ctx context.Context, provider schemas.ModelProvider) ([]schemas.Key, error) {
@@ -1310,62 +1473,61 @@ func TestRunStreamPreHooks_ReturnsPreHookRequest(t *testing.T) {
 	})
 }
 
-// mockKVStore implements schemas.KVStore for session stickiness tests.
+// mockKVStore implements SessionAffinityStore for session stickiness tests, keeping each
+// value with the TTL it was written with so tests can check both.
 type mockKVStore struct {
 	mu   sync.RWMutex
 	data map[string]struct {
-		value any
+		value string
 		ttl   time.Duration
 	}
 }
 
+// newMockKVStore returns an empty store.
 func newMockKVStore() *mockKVStore {
 	return &mockKVStore{data: make(map[string]struct {
-		value any
+		value string
 		ttl   time.Duration
 	})}
 }
 
-func (m *mockKVStore) Get(key string) (any, error) {
+// Get implements SessionAffinityStore.
+func (m *mockKVStore) Get(key string) (string, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if e, ok := m.data[key]; ok {
-		return e.value, nil
-	}
-	return nil, fmt.Errorf("key not found")
+	e, ok := m.data[key]
+	return e.value, ok
 }
 
-func (m *mockKVStore) SetWithTTL(key string, value any, ttl time.Duration) error {
+// PutWithTTL implements SessionAffinityStore.
+func (m *mockKVStore) PutWithTTL(key, value string, ttl time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.data[key] = struct {
-		value any
+		value string
 		ttl   time.Duration
 	}{value: value, ttl: ttl}
-	return nil
 }
 
-func (m *mockKVStore) SetNXWithTTL(key string, value any, ttl time.Duration) (bool, error) {
+// PutIfAbsent implements SessionAffinityStore.
+func (m *mockKVStore) PutIfAbsent(key, value string, ttl time.Duration) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.data[key]; ok {
-		return false, nil
+		return false
 	}
 	m.data[key] = struct {
-		value any
+		value string
 		ttl   time.Duration
 	}{value: value, ttl: ttl}
-	return true, nil
+	return true
 }
 
-func (m *mockKVStore) Delete(key string) (bool, error) {
+// Delete implements SessionAffinityStore.
+func (m *mockKVStore) Delete(key string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.data[key]; ok {
-		delete(m.data, key)
-		return true, nil
-	}
-	return false, nil
+	delete(m.data, key)
 }
 
 // Test selectKeyFromProviderForModelWithPool with session stickiness: nothing is bound until a
@@ -1388,10 +1550,10 @@ func TestSelectKeyFromProviderForModel_SessionStickiness(t *testing.T) {
 
 	ctx := context.Background()
 	bifrost, err := Init(ctx, schemas.BifrostConfig{
-		Account:     account,
-		Logger:      NewDefaultLogger(schemas.LogLevelError),
-		KVStore:     kvStore,
-		KeySelector: deterministicSelector,
+		Account:         account,
+		Logger:          NewDefaultLogger(schemas.LogLevelError),
+		SessionAffinity: storeAffinity(kvStore),
+		KeySelector:     deterministicSelector,
 	})
 	if err != nil {
 		t.Fatalf("Init failed: %v", err)
@@ -1413,7 +1575,7 @@ func TestSelectKeyFromProviderForModel_SessionStickiness(t *testing.T) {
 		t.Errorf("first call: the pool builder should not select, got %d keySelector calls", keySelectorCalls)
 	}
 	kvKey := SessionStateKey(bfCtx, SessionStateKindKey, string(schemas.OpenAI), "gpt-4")
-	if _, err := kvStore.Get(kvKey); err == nil {
+	if _, ok := kvStore.Get(kvKey); ok {
 		t.Error("session bound before anything served it")
 	}
 
@@ -1421,8 +1583,8 @@ func TestSelectKeyFromProviderForModel_SessionStickiness(t *testing.T) {
 	bfCtx.SetValue(schemas.BifrostContextKeySelectedKeyID, "key-a")
 	route := schemas.Route{Provider: schemas.OpenAI, Model: "gpt-4"}
 	bifrost.observeSessionOutcome(bfCtx, route, &route, false, false, nil)
-	if raw, err := kvStore.Get(kvKey); err != nil || raw != "key-a" {
-		t.Errorf("kvstore after the request served: expected key-a, got %v (err=%v)", raw, err)
+	if raw, ok := kvStore.Get(kvKey); !ok || raw != "key-a" {
+		t.Errorf("session store after the request served: expected key-a, got %q (found=%v)", raw, ok)
 	}
 
 	// Second request: the bound key comes first with the rest of the pool behind it, rotation off,
@@ -1460,10 +1622,10 @@ func TestSelectKeyFromProviderForModel_NoStickinessWithoutSessionID(t *testing.T
 
 	ctx := context.Background()
 	bifrost, err := Init(ctx, schemas.BifrostConfig{
-		Account:     account,
-		Logger:      NewDefaultLogger(schemas.LogLevelError),
-		KVStore:     kvStore,
-		KeySelector: deterministicSelector,
+		Account:         account,
+		Logger:          NewDefaultLogger(schemas.LogLevelError),
+		SessionAffinity: storeAffinity(kvStore),
+		KeySelector:     deterministicSelector,
 	})
 	if err != nil {
 		t.Fatalf("Init failed: %v", err)
@@ -1487,7 +1649,7 @@ func TestSelectKeyFromProviderForModel_NoStickinessWithoutSessionID(t *testing.T
 	if keySelectorCalls != 0 {
 		t.Errorf("expected 0 keySelector calls from pool building (no session id), got %d", keySelectorCalls)
 	}
-	// KVStore should not have a sticky entry for an empty session id
+	// The session store should not have a sticky entry for an empty session id
 	kvStore.mu.RLock()
 	entries := len(kvStore.data)
 	kvStore.mu.RUnlock()
@@ -1513,10 +1675,10 @@ func TestSelectKeyFromProviderForModel_SessionStickinessNoRotation(t *testing.T)
 
 	ctx := context.Background()
 	bifrost, err := Init(ctx, schemas.BifrostConfig{
-		Account:     account,
-		Logger:      NewDefaultLogger(schemas.LogLevelError),
-		KVStore:     kvStore,
-		KeySelector: deterministicSelector,
+		Account:         account,
+		Logger:          NewDefaultLogger(schemas.LogLevelError),
+		SessionAffinity: storeAffinity(kvStore),
+		KeySelector:     deterministicSelector,
 	})
 	if err != nil {
 		t.Fatalf("Init failed: %v", err)
@@ -3932,10 +4094,18 @@ func newAgentLoopClient(t *testing.T, account *MockAccount, plugins ...schemas.L
 	}
 	for _, state := range client.MCPManager.GetClients() {
 		if state.ExecutionConfig.ID == "bifrostInternal" {
-			state.ExecutionConfig.ToolsToAutoExecute = []string{"*"}
-			if err := client.MCPManager.UpdateClient(state.ExecutionConfig.ID, state.ExecutionConfig); err != nil {
+			// The reported configuration is the read-only record: edit a copy and store that.
+			edited := *state.ExecutionConfig
+			edited.ToolsToAutoExecute = []string{"*"}
+			account.SetMCPClient(&edited)
+			if err := client.MCPManager.UpdateClient(edited.ID); err != nil {
 				t.Fatalf("UpdateClient failed: %v", err)
 			}
+		}
+	}
+	for _, state := range client.MCPManager.GetClients() {
+		if state.ExecutionConfig.ID == "bifrostInternal" && !reflect.DeepEqual(state.ExecutionConfig.ToolsToAutoExecute, schemas.WhiteList{"*"}) {
+			t.Fatalf("the internal client's tools are not auto-executed after the edit (ToolsToAutoExecute = %v): core ignored its edited configuration", state.ExecutionConfig.ToolsToAutoExecute)
 		}
 	}
 	return client
@@ -5814,6 +5984,124 @@ func TestFallbackKeyPinMatrix(t *testing.T) {
 	}
 }
 
+// continuationProvider is a provider that places a continued turn.
+type continuationProvider struct {
+	schemas.Provider
+	calls int
+}
+
+func (p *continuationProvider) ContinuationKeys(_ *schemas.BifrostContext, _ *schemas.BifrostResponsesRequest, keys []schemas.Key) ([]schemas.Key, *schemas.BifrostError) {
+	p.calls++
+	return keys[1:], nil
+}
+
+// TestNarrowContinuationKeys pins that only a Responses request that continues a turn, with more than one
+// key, asks the provider where the turn is stored.
+func TestNarrowContinuationKeys(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	keys := []schemas.Key{{ID: "a"}, {ID: "b"}}
+	request := func(previous *string) *schemas.BifrostRequest {
+		return &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Params: &schemas.ResponsesParameters{PreviousResponseID: previous}}}
+	}
+	provider := &continuationProvider{}
+	if got, err := narrowContinuationKeys(ctx, provider, request(schemas.Ptr("v1_x")), keys); err != nil || len(got) != 1 || got[0].ID != "b" {
+		t.Errorf("got %v, want the key that reaches the turn", got)
+	}
+	narrow := func(provider schemas.Provider, req *schemas.BifrostRequest) []schemas.Key {
+		got, _ := narrowContinuationKeys(ctx, provider, req, keys)
+		return got
+	}
+	for name, got := range map[string][]schemas.Key{
+		"no previous turn": narrow(provider, request(nil)),
+		"empty id":         narrow(provider, request(schemas.Ptr(""))),
+		"no params":        narrow(provider, &schemas.BifrostRequest{ResponsesRequest: &schemas.BifrostResponsesRequest{}}),
+		"chat":             narrow(provider, &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest}),
+		"other provider":   narrow(struct{ schemas.Provider }{}, request(schemas.Ptr("v1_x"))),
+	} {
+		if len(got) != 2 {
+			t.Errorf("%s: got %v, want every key", name, got)
+		}
+	}
+	narrowContinuationKeys(ctx, provider, request(schemas.Ptr("v1_x")), keys[:1])
+	if provider.calls != 1 {
+		t.Errorf("the provider was asked %d times, want 1", provider.calls)
+	}
+}
+
+// BenchmarkNarrowContinuationKeys measures what a request that continues nothing pays.
+func BenchmarkNarrowContinuationKeys(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	keys := []schemas.Key{{ID: "a"}, {ID: "b"}}
+	req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{Params: &schemas.ResponsesParameters{}}}
+	provider := &continuationProvider{}
+	b.ReportAllocs()
+	for b.Loop() {
+		narrowContinuationKeys(ctx, provider, req, keys)
+	}
+}
+
+// TestVertexInteractionsLifecycleKeySelection pins that a call on a stored Vertex run, which names no
+// model to choose a key by, never picks a key whose region cannot serve Interactions while another can.
+// A pinned key and every other request keep the full pool.
+func TestVertexInteractionsLifecycleKeySelection(t *testing.T) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.Vertex, 5, 1000)
+	key := func(id, region string) schemas.Key {
+		return schemas.Key{ID: id, Name: id, Models: schemas.WhiteList{"*"}, Weight: 1, VertexKeyConfig: &schemas.VertexKeyConfig{
+			ProjectID: *schemas.NewSecretVar("p1"), Region: *schemas.NewSecretVar(region), AuthCredentials: *schemas.NewSecretVar("{}"),
+		}}
+	}
+	account.SetKeysForProvider(schemas.Vertex, []schemas.Key{key("regional", "us-central1"), key("global", "global"), key("eu", "eu")})
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError)})
+	if err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	t.Cleanup(client.Shutdown)
+	pool := func(ctx *schemas.BifrostContext, requestType schemas.RequestType, model string) []string {
+		t.Helper()
+		var keys []schemas.Key
+		var err error
+		if isResponsesLifecycleRequestType(requestType) {
+			// The worker walks these keys for a call that addresses a stored object by id.
+			if keys, err = client.getKeysForBatchAndFileOps(ctx, schemas.Vertex, schemas.Vertex, nil, false); err == nil {
+				keys = narrowVertexInteractionsKeys(ctx, schemas.Vertex, requestType, "", keys)
+			}
+		} else {
+			keys, _, err = client.selectKeyFromProviderForModelWithPool(ctx, requestType, schemas.Vertex, model, schemas.Vertex)
+		}
+		if err != nil {
+			t.Fatalf("select key: %v", err)
+		}
+		var ids []string
+		for _, k := range keys {
+			ids = append(ids, k.ID)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	newCtx := func() *schemas.BifrostContext {
+		return schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	}
+	for _, requestType := range []schemas.RequestType{schemas.ResponsesRetrieveRequest, schemas.ResponsesRetrieveStreamRequest, schemas.ResponsesCancelRequest, schemas.ResponsesDeleteRequest, schemas.ResponsesInputItemsRequest} {
+		if got := pool(newCtx(), requestType, ""); !slices.Equal(got, []string{"eu", "global"}) {
+			t.Errorf("%s: got %v, want the keys in locations that serve Interactions", requestType, got)
+		}
+	}
+	if got := pool(newCtx(), schemas.ResponsesRequest, "gemini-3.8-flash"); !slices.Equal(got, []string{"eu", "global", "regional"}) {
+		t.Errorf("a create keeps the full pool, got %v", got)
+	}
+	located := newCtx()
+	located.SetValue(schemas.BifrostContextKeyInteractionsLocation, "eu")
+	if got := pool(located, schemas.ResponsesRequest, "gemini-3.8-flash"); !slices.Equal(got, []string{"eu"}) {
+		t.Errorf("a create on a path naming a location: got %v, want that location's key", got)
+	}
+	pinned := newCtx()
+	pinned.SetValue(schemas.BifrostContextKeyAPIKeyName, "regional")
+	if got := pool(pinned, schemas.ResponsesRetrieveRequest, ""); !slices.Equal(got, []string{"regional"}) {
+		t.Errorf("a pinned key is used as asked, got %v", got)
+	}
+}
+
 // allowedKeysAccount mirrors the transport account: it offers only the keys a virtual key allows,
 // read from the per-attempt governance context value.
 type allowedKeysAccount struct {
@@ -6454,9 +6742,9 @@ func (r *scenarioRouter) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.
 
 // scenarioClient starts core over the account, with the router when given and session state in kv
 // when given.
-func scenarioClient(t *testing.T, account *MockAccount, router *scenarioRouter, kv schemas.KVStore) *Bifrost {
+func scenarioClient(t *testing.T, account *MockAccount, router *scenarioRouter, kv SessionAffinityStore) *Bifrost {
 	t.Helper()
-	config := schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), KVStore: kv}
+	config := schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), SessionAffinity: storeAffinity(kv)}
 	if router != nil {
 		config.LLMPlugins = []schemas.LLMPlugin{router}
 	}
@@ -7451,7 +7739,7 @@ func TestScenarioProviderPrefixedRequestUnderThePinnedRule(t *testing.T) {
 	u := newScenarioUpstream(t)
 	kv := newMockKVStore()
 	account := pinnedRuleAccount(u)
-	client, initErr := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), KVStore: kv, LLMPlugins: []schemas.LLMPlugin{providerRulePlugin{}}})
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError), SessionAffinity: storeAffinity(kv), LLMPlugins: []schemas.LLMPlugin{providerRulePlugin{}}})
 	if initErr != nil {
 		t.Fatalf("Init: %v", initErr)
 	}
@@ -7591,20 +7879,18 @@ func setMaxRetries(account *MockAccount, provider schemas.ModelProvider, n int) 
 
 // sessionState reads one of a session's bindings: its route for model (provider "") or its key on
 // provider for model.
-func sessionState(kv schemas.KVStore, session, kind string, provider schemas.ModelProvider, model string) (string, bool) {
+func sessionState(kv SessionAffinityStore, session, kind string, provider schemas.ModelProvider, model string) (string, bool) {
 	return SessionStateString(kv, SessionStateKey(sessionCtx(session), kind, string(provider), model))
 }
 
 // bindSession writes one of a session's bindings directly, as earlier turns would have left it.
-func bindSession(t *testing.T, kv schemas.KVStore, session, kind string, provider schemas.ModelProvider, model, value string) {
+func bindSession(t *testing.T, kv SessionAffinityStore, session, kind string, provider schemas.ModelProvider, model, value string) {
 	t.Helper()
-	if err := kv.SetWithTTL(SessionStateKey(sessionCtx(session), kind, string(provider), model), value, time.Hour); err != nil {
-		t.Fatalf("binding the session: %v", err)
-	}
+	kv.PutWithTTL(SessionStateKey(sessionCtx(session), kind, string(provider), model), value, time.Hour)
 }
 
 // requireSessionState fails the test unless the binding holds want, or is absent when want is "".
-func requireSessionState(t *testing.T, kv schemas.KVStore, session, kind string, provider schemas.ModelProvider, model, want string) {
+func requireSessionState(t *testing.T, kv SessionAffinityStore, session, kind string, provider schemas.ModelProvider, model, want string) {
 	t.Helper()
 	got, found := sessionState(kv, session, kind, provider, model)
 	if want == "" && found {
@@ -8866,15 +9152,16 @@ func TestSetMCPManager_ReceivesTheRegisteredFactory(t *testing.T) {
 	factory := func(context.Context, *schemas.MCPClientConfig, schemas.InProcessServerDeps) (*server.MCPServer, error) {
 		return server.NewMCPServer("stub-openapi", "1.0.0", server.WithToolCapabilities(false)), nil
 	}
-	b, err := Init(context.Background(), schemas.BifrostConfig{Account: NewMockAccount(), Logger: NewNoOpLogger()})
+	account := NewMockAccount()
+	b, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
 	if err != nil {
 		t.Fatalf("Init failed: %v", err)
 	}
 	defer b.Shutdown()
 	b.SetMCPInProcessServerFactory(factory)
-	injected := mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, NewNoOpLogger(), nil)
+	injected := mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, account, nil, NewNoOpLogger(), nil)
 	b.SetMCPManager(injected)
-	err = b.AddMCPClient(context.Background(), &schemas.MCPClientConfig{ID: "oa-id", Name: "oa", ConnectionType: schemas.MCPConnectionTypeOpenAPI, ToolsToExecute: schemas.WhiteList{"*"}, OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: "x"}})
+	err = addMCPClient(context.Background(), b, &schemas.MCPClientConfig{ID: "oa-id", Name: "oa", ConnectionType: schemas.MCPConnectionTypeOpenAPI, ToolsToExecute: schemas.WhiteList{"*"}, OpenAPIConfig: &schemas.MCPOpenAPIConfig{Spec: "x"}})
 	if err != nil {
 		t.Fatalf("the injected manager did not get the registered factory: %v", err)
 	}
@@ -8884,7 +9171,7 @@ func TestSetMCPManager_ReceivesTheRegisteredFactory(t *testing.T) {
 	go func() { defer wg.Done(); b.SetMCPInProcessServerFactory(factory) }()
 	go func() {
 		defer wg.Done()
-		b.SetMCPManager(mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, NewNoOpLogger(), nil))
+		b.SetMCPManager(mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, account, nil, NewNoOpLogger(), nil))
 	}()
 	wg.Wait()
 }
@@ -8904,7 +9191,7 @@ func TestLazyMCPManager_ConcurrentFirstCallersDoNotRace(t *testing.T) {
 		}
 		var wg sync.WaitGroup
 		wg.Add(3)
-		go func() { defer wg.Done(); _ = b.AddMCPClient(context.Background(), client("a")) }()
+		go func() { defer wg.Done(); _ = addMCPClient(context.Background(), b, client("a")) }()
 		go func() {
 			defer wg.Done()
 			_, _ = b.VerifyHeadersConnection(context.Background(), client("b"), map[string]string{"X-Key": "v"})
@@ -8917,14 +9204,15 @@ func TestLazyMCPManager_ConcurrentFirstCallersDoNotRace(t *testing.T) {
 		b.Shutdown()
 	}
 
-	b, err := Init(context.Background(), schemas.BifrostConfig{Account: NewMockAccount(), Logger: NewNoOpLogger()})
+	account := NewMockAccount()
+	b, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
 	if err != nil {
 		t.Fatalf("Init failed: %v", err)
 	}
 	defer b.Shutdown()
-	injected := mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, nil, NewNoOpLogger(), nil)
+	injected := mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, account, nil, NewNoOpLogger(), nil)
 	b.SetMCPManager(injected)
-	_ = b.AddMCPClient(context.Background(), client("d"))
+	_ = addMCPClient(context.Background(), b, client("d"))
 	if b.MCPManager != mcp.MCPManagerInterface(injected) {
 		t.Fatal("an injected MCP manager was replaced by the lazy one")
 	}
@@ -8975,7 +9263,7 @@ func TestSetMCPDiscoveryChangeCallback_ReachesLazyManager(t *testing.T) {
 		})
 		return s, nil
 	})
-	if err := b.AddMCPClient(context.Background(), &schemas.MCPClientConfig{
+	if err := addMCPClient(context.Background(), b, &schemas.MCPClientConfig{
 		ID:             "first-id",
 		Name:           "first",
 		ConnectionType: schemas.MCPConnectionTypeOpenAPI,
@@ -9089,10 +9377,10 @@ func TestSetMCPInProcessServerFactory_RacesLazyManagerCreation(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			_ = b.AddMCPClient(context.Background(), openAPIClient("first"))
+			_ = addMCPClient(context.Background(), b, openAPIClient("first"))
 		}()
 		wg.Wait()
-		if err := b.AddMCPClient(context.Background(), openAPIClient("second")); err != nil {
+		if err := addMCPClient(context.Background(), b, openAPIClient("second")); err != nil {
 			t.Fatalf("iteration %d: the manager lost the registered factory: %v", i, err)
 		}
 		b.Shutdown()
@@ -11643,4 +11931,267 @@ func TestNilContextLiveSessionContentDownloadCompletesAndCloses(t *testing.T) {
 		t.Fatal("early Body.Close blocked waiting on stalled upstream stream")
 	}
 	assert.Error(t, secondRootCtx.Err(), "early Body.Close must cancel owned nil-ctx watcher")
+}
+
+// keyServiceTierUpstream answers OpenAI chat completions, recording which API key each call
+// carried and the service_tier on its body; keys in rateLimited get a 429.
+type keyServiceTierUpstream struct {
+	mu          sync.Mutex
+	calls       []string // "<api key>:<service_tier>"
+	rateLimited map[string]bool
+}
+
+func (u *keyServiceTierUpstream) handler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		apiKey := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		u.mu.Lock()
+		u.calls = append(u.calls, apiKey+":"+gjson.GetBytes(body, "service_tier").String())
+		u.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if u.rateLimited[apiKey] {
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":{"message":"Resource exhausted. Please try again later.","type":"rate_limit_error"}}`)
+			return
+		}
+		fmt.Fprintf(w, `{"id":"c1","object":"chat.completion","created":1,"model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`, gjson.GetBytes(body, "model").String())
+	}
+}
+
+// TestKeyServiceTier pins the key and alias service_tier end to end on the wire: a weight-0
+// spare key with a tier serves only after the weighted key is rate limited, an alias tier
+// overrides its key's, a key or alias tier overrides the one the caller sends, and the
+// caller's tier passes through only when neither sets one.
+func TestKeyServiceTier(t *testing.T) {
+	priority := schemas.BifrostServiceTierPriority
+	flex := schemas.BifrostServiceTierFlex
+	standardKey := schemas.Key{ID: "standard", Value: *schemas.NewSecretVar("sk-standard"), Models: schemas.WhiteList{"*"}, Weight: 1}
+	priorityKey := schemas.Key{ID: "priority", Value: *schemas.NewSecretVar("sk-priority"), Models: schemas.WhiteList{"*"}, Weight: 0, ServiceTier: &priority}
+
+	run := func(t *testing.T, keys []schemas.Key, rateLimited map[string]bool, req *schemas.BifrostChatRequest) ([]string, *schemas.BifrostError) {
+		t.Helper()
+		upstream := &keyServiceTierUpstream{rateLimited: rateLimited}
+		server := httptest.NewServer(upstream.handler())
+		t.Cleanup(server.Close)
+		account := NewMockAccount()
+		account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, server.URL)
+		account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 1
+		account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffInitial = time.Millisecond
+		account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffMax = time.Millisecond
+		account.SetKeysForProvider(schemas.OpenAI, keys)
+		client := newStreamTestClient(t, account)
+		req.Provider = schemas.OpenAI
+		req.Input = []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}
+		_, bifrostErr := client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second)), req)
+		upstream.mu.Lock()
+		defer upstream.mu.Unlock()
+		return slices.Clone(upstream.calls), bifrostErr
+	}
+
+	t.Run("spare_key_serves_after_rate_limit", func(t *testing.T) {
+		calls, bifrostErr := run(t, []schemas.Key{standardKey, priorityKey}, map[string]bool{"sk-standard": true}, &schemas.BifrostChatRequest{Model: "gpt-4o-mini"})
+		if bifrostErr != nil {
+			t.Fatalf("expected the priority key to serve, got %s", bifrostErr.Error.Message)
+		}
+		if want := []string{"sk-standard:", "sk-priority:priority"}; !slices.Equal(calls, want) {
+			t.Fatalf("upstream calls = %v, want %v", calls, want)
+		}
+	})
+
+	t.Run("spare_key_idle_while_weighted_key_serves", func(t *testing.T) {
+		for range 5 {
+			calls, bifrostErr := run(t, []schemas.Key{standardKey, priorityKey}, nil, &schemas.BifrostChatRequest{Model: "gpt-4o-mini"})
+			if bifrostErr != nil {
+				t.Fatalf("unexpected error: %s", bifrostErr.Error.Message)
+			}
+			if want := []string{"sk-standard:"}; !slices.Equal(calls, want) {
+				t.Fatalf("upstream calls = %v, want %v", calls, want)
+			}
+		}
+	})
+
+	t.Run("alias_tier_overrides_key_tier", func(t *testing.T) {
+		key := priorityKey
+		key.Weight = 1
+		key.Aliases = schemas.KeyAliases{"flex-model": {ModelID: "gpt-4o-mini", ServiceTier: &flex}}
+		calls, bifrostErr := run(t, []schemas.Key{key}, nil, &schemas.BifrostChatRequest{Model: "flex-model"})
+		if bifrostErr != nil {
+			t.Fatalf("unexpected error: %s", bifrostErr.Error.Message)
+		}
+		if want := []string{"sk-priority:flex"}; !slices.Equal(calls, want) {
+			t.Fatalf("upstream calls = %v, want %v", calls, want)
+		}
+	})
+
+	t.Run("key_tier_overrides_request_tier", func(t *testing.T) {
+		key := priorityKey
+		key.Weight = 1
+		calls, bifrostErr := run(t, []schemas.Key{key}, nil, &schemas.BifrostChatRequest{Model: "gpt-4o-mini", Params: &schemas.ChatParameters{ServiceTier: &flex}})
+		if bifrostErr != nil {
+			t.Fatalf("unexpected error: %s", bifrostErr.Error.Message)
+		}
+		if want := []string{"sk-priority:priority"}; !slices.Equal(calls, want) {
+			t.Fatalf("upstream calls = %v, want %v", calls, want)
+		}
+	})
+
+	t.Run("alias_tier_overrides_request_tier", func(t *testing.T) {
+		key := priorityKey
+		key.Weight = 1
+		key.Aliases = schemas.KeyAliases{"flex-model": {ModelID: "gpt-4o-mini", ServiceTier: &flex}}
+		calls, bifrostErr := run(t, []schemas.Key{key}, nil, &schemas.BifrostChatRequest{Model: "flex-model", Params: &schemas.ChatParameters{ServiceTier: &priority}})
+		if bifrostErr != nil {
+			t.Fatalf("unexpected error: %s", bifrostErr.Error.Message)
+		}
+		if want := []string{"sk-priority:flex"}; !slices.Equal(calls, want) {
+			t.Fatalf("upstream calls = %v, want %v", calls, want)
+		}
+	})
+
+	t.Run("request_tier_passes_without_key_tier", func(t *testing.T) {
+		calls, bifrostErr := run(t, []schemas.Key{standardKey}, nil, &schemas.BifrostChatRequest{Model: "gpt-4o-mini", Params: &schemas.ChatParameters{ServiceTier: &flex}})
+		if bifrostErr != nil {
+			t.Fatalf("unexpected error: %s", bifrostErr.Error.Message)
+		}
+		if want := []string{"sk-standard:flex"}; !slices.Equal(calls, want) {
+			t.Fatalf("upstream calls = %v, want %v", calls, want)
+		}
+	})
+}
+
+// TestApplyKeyServiceTier pins the copy-on-write contract of the per-attempt tier fill: the
+// caller's request is never mutated, and a request that needs no change is returned as-is.
+func TestApplyKeyServiceTier(t *testing.T) {
+	priority := schemas.BifrostServiceTierPriority
+	flex := schemas.BifrostServiceTierFlex
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	tiered := schemas.Key{ServiceTier: &priority}
+
+	chat := &schemas.BifrostChatRequest{Model: "m", Params: &schemas.ChatParameters{Temperature: schemas.Ptr(0.5)}}
+	out := applyKeyServiceTierChat(ctx, &tiered, chat)
+	if out == chat || out.Params == chat.Params || out.Params.ServiceTier == nil || *out.Params.ServiceTier != priority {
+		t.Fatalf("expected a copy carrying the key tier, got %+v", out.Params)
+	}
+	if chat.Params.ServiceTier != nil || out.Params.Temperature == nil || *out.Params.Temperature != 0.5 {
+		t.Fatalf("caller request mutated or params lost: caller=%+v copy=%+v", chat.Params, out.Params)
+	}
+	if noParams := (&schemas.BifrostChatRequest{Model: "m"}); applyKeyServiceTierChat(ctx, &tiered, noParams).Params.ServiceTier == nil {
+		t.Fatal("a request without params must still get the key tier")
+	}
+	explicit := &schemas.BifrostChatRequest{Params: &schemas.ChatParameters{ServiceTier: &flex}}
+	if got := applyKeyServiceTierChat(ctx, &tiered, explicit); got == explicit || *got.Params.ServiceTier != priority || *explicit.Params.ServiceTier != flex {
+		t.Fatalf("the key tier must override the caller's on a copy, got %q, caller %q", *got.Params.ServiceTier, *explicit.Params.ServiceTier)
+	}
+	same := &schemas.BifrostChatRequest{Params: &schemas.ChatParameters{ServiceTier: &priority}}
+	if applyKeyServiceTierChat(ctx, &tiered, same) != same {
+		t.Fatal("a request already carrying the key tier must be returned unchanged")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { applyKeyServiceTierChat(ctx, &tiered, same) }); allocs != 0 {
+		t.Fatalf("a request already carrying the key tier must not allocate, got %v allocs", allocs)
+	}
+	if untiered := (&schemas.BifrostChatRequest{Params: &schemas.ChatParameters{ServiceTier: &flex}}); applyKeyServiceTierChat(ctx, &schemas.Key{}, untiered) != untiered {
+		t.Fatal("the caller's tier must pass through a key without one")
+	}
+	if applyKeyServiceTierChat(ctx, &schemas.Key{}, chat) != chat {
+		t.Fatal("a key without a tier must return the request unchanged")
+	}
+
+	responses := &schemas.BifrostResponsesRequest{Model: "m"}
+	if got := applyKeyServiceTierResponses(ctx, &tiered, responses); got == responses || got.Params == nil || *got.Params.ServiceTier != priority || responses.Params != nil {
+		t.Fatalf("responses: expected a copy carrying the key tier and an untouched caller request, got %+v", got.Params)
+	}
+	explicitResponses := &schemas.BifrostResponsesRequest{Model: "m", Params: &schemas.ResponsesParameters{ServiceTier: &flex}}
+	if got := applyKeyServiceTierResponses(ctx, &tiered, explicitResponses); *got.Params.ServiceTier != priority || *explicitResponses.Params.ServiceTier != flex {
+		t.Fatal("responses: the key tier must override the caller's on a copy")
+	}
+
+	// The resolved alias wins over the key, in both directions of set/unset.
+	aliasCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	aliasCtx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: "a", Config: &schemas.AliasConfig{ModelID: "m", ServiceTier: &flex}})
+	aliased := schemas.Key{ServiceTier: &priority, Aliases: schemas.KeyAliases{"a": {ModelID: "m", ServiceTier: &flex}}}
+	if got := applyKeyServiceTierChat(aliasCtx, &aliased, &schemas.BifrostChatRequest{Model: "m"}); *got.Params.ServiceTier != flex {
+		t.Fatalf("alias tier must override the key tier, got %q", *got.Params.ServiceTier)
+	}
+	aliasOnly := schemas.Key{Aliases: schemas.KeyAliases{"a": {ModelID: "m", ServiceTier: &flex}}}
+	if got := applyKeyServiceTierChat(aliasCtx, &aliasOnly, &schemas.BifrostChatRequest{Model: "m"}); got.Params == nil || *got.Params.ServiceTier != flex {
+		t.Fatal("an alias tier must apply when the key sets none")
+	}
+}
+
+// A key with no tier and no aliases, the common case, must add no allocations.
+func BenchmarkApplyKeyServiceTier_NoTier(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostChatRequest{Model: "m", Params: &schemas.ChatParameters{}}
+	key := schemas.Key{ID: "k"}
+	b.ReportAllocs()
+	for b.Loop() {
+		if applyKeyServiceTierChat(ctx, &key, req) != req {
+			b.Fatal("request must be returned unchanged")
+		}
+	}
+}
+
+// A key with a tier copies the request and its params once per attempt.
+func BenchmarkApplyKeyServiceTier_KeyTier(b *testing.B) {
+	priority := schemas.BifrostServiceTierPriority
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := &schemas.BifrostChatRequest{Model: "m", Params: &schemas.ChatParameters{}}
+	key := schemas.Key{ID: "k", ServiceTier: &priority}
+	b.ReportAllocs()
+	for b.Loop() {
+		if applyKeyServiceTierChat(ctx, &key, req) == req {
+			b.Fatal("request must be copied")
+		}
+	}
+}
+
+// TestResolveRawAdvisorToolAliases_AllocationScaling pins that resolving aliased advisor tool models
+// stays linear in the number of advisor tools instead of rewriting the whole body once per tool.
+func TestResolveRawAdvisorToolAliases_AllocationScaling(t *testing.T) {
+	aliases := schemas.KeyAliases{"advisor-alias": {ModelID: "claude-opus-4-8"}}
+	memtest.AssertAllocScaling(t, func(tools int) []byte {
+		var b strings.Builder
+		b.WriteString(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}],"tools":[`)
+		for i := range tools {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"type":"advisor_20260301","name":"advisor_%d","model":"advisor-alias","description":"%s"}`, i, strings.Repeat("x", 300))
+		}
+		b.WriteString(`]}`)
+		return []byte(b.String())
+	}, func(body []byte) {
+		if resolveRawAdvisorToolAliases(aliases, body) == nil {
+			t.Fatal("expected the advisor aliases to resolve")
+		}
+	})
+}
+
+// TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool pins that a request with no aliased
+// advisor tool pays nothing proportional to its tools array: nothing is built until a match is found.
+func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T) {
+	aliases := schemas.KeyAliases{"advisor-alias": {ModelID: "claude-opus-4-8"}}
+	build := func(tools int) []byte {
+		var b strings.Builder
+		b.WriteString(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}],"tools":[`)
+		for i := range tools {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"type":"function","name":"tool_%d","description":"%s","input_schema":{"type":"object"}}`, i, strings.Repeat("x", 200))
+		}
+		b.WriteString(`]}`)
+		return []byte(b.String())
+	}
+	allocs := func(body []byte) float64 {
+		return testing.AllocsPerRun(50, func() {
+			if resolveRawAdvisorToolAliases(aliases, body) != nil {
+				t.Fatal("no advisor alias matches, so the body must not be rewritten")
+			}
+		})
+	}
+	one, many := allocs(build(1)), allocs(build(200))
+	if many > one {
+		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
+	}
 }
