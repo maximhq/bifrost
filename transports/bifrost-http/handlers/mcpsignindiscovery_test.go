@@ -35,6 +35,12 @@ type signInMCPManager struct {
 	savedRefresh bool
 }
 
+// IsMCPCredentialActionAllowedOnOthers answers as the gateway does: every caller may act on any
+// credential.
+func (*signInMCPManager) IsMCPCredentialActionAllowedOnOthers(*fasthttp.RequestCtx, MCPCredentialAction) bool {
+	return true
+}
+
 func (m *signInMCPManager) VerifyPerUserOAuthConnection(ctx context.Context, config *schemas.MCPClientConfig, accessToken string) (*schemas.MCPDiscovery, error) {
 	m.mu.Lock()
 	m.tokens = append(m.tokens, accessToken)
