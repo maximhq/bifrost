@@ -44,6 +44,7 @@ export function clientCredentialsPayload(cc?: Partial<MCPClientCredentialsConfig
 		scopes: scopes.length > 0 ? scopes : undefined,
 		// The server tells "" (send no resource) from absent (send the server URL).
 		resource: cc?.omit_resource ? "" : cc?.resource?.trim() || undefined,
+		audience: cc?.audience?.trim() || undefined,
 	};
 }
 
@@ -61,6 +62,7 @@ export function clientCredentialsFormValues(cc?: MCPClientCredentialsConfig): Pa
 		scopes_text: (cc?.scopes ?? []).join(", "),
 		resource: cc?.resource,
 		omit_resource: cc?.resource === "",
+		audience: cc?.audience,
 		auth_mode: isSecretVarSet(cc?.private_key) ? "private_key" : "secret",
 	};
 }
@@ -75,7 +77,7 @@ interface ClientCredentialsFieldsProps {
 	redactNonEnvValue?: boolean;
 }
 
-/** Client ID, secret or private key, token URL, scopes and resource of a client_credentials server. */
+/** Client ID, secret or private key, token URL, scopes, resource and audience of a client_credentials server. */
 export function ClientCredentialsFields({ control, disabled, maskNonEnvValue, redactNonEnvValue }: ClientCredentialsFieldsProps) {
 	const { t } = useTranslation("mcp");
 	const omitResource = useWatch({ control, name: "client_credentials.omit_resource" }) === true;
@@ -195,6 +197,26 @@ export function ClientCredentialsFields({ control, disabled, maskNonEnvValue, re
 								disabled={disabled}
 							/>
 						</FormControl>
+					</FormItem>
+				)}
+			/>
+			<FormField
+				control={control}
+				name="client_credentials.audience"
+				render={({ field }) => (
+					<FormItem className="flex flex-col gap-2">
+						<FormLabel>{t("registry.clientCredentials.audience")}</FormLabel>
+						<FormControl>
+							<Input
+								{...field}
+								value={field.value ?? ""}
+								disabled={disabled}
+								placeholder={t("registry.clientCredentials.audiencePlaceholder")}
+								data-testid="client-credentials-audience-input"
+							/>
+						</FormControl>
+						<p className="text-muted-foreground text-xs">{t("registry.clientCredentials.audienceHelp")}</p>
+						<FormMessage />
 					</FormItem>
 				)}
 			/>

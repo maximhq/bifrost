@@ -2356,6 +2356,7 @@ export const mcpClientUpdateSchema = z
 				signing_algorithm: z.string().optional(),
 				assertion_audience: z.string().optional(),
 				resource: z.string().optional(),
+				audience: z.string().optional(),
 				auth_mode: z.enum(["secret", "private_key"]).optional(),
 				scopes_text: z.string().optional(),
 				omit_resource: z.boolean().optional(),

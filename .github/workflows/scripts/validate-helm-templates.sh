@@ -1004,6 +1004,12 @@ assert c.get("resource") == "", c' \
   "${CC_CLIENT[@]}" \
   --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret=env.CC_SECRET' \
   --set-string 'bifrost.mcp.clientConfigs[0].clientCredentials.resource='
+check_config "mcp clientCredentials: audience renders into audience" \
+  'c = cfg["mcp"]["client_configs"][0]["client_credentials"]
+assert c.get("audience") == "https://api.example.com/mcp", c' \
+  "${CC_CLIENT[@]}" \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.clientSecret=env.CC_SECRET' \
+  --set 'bifrost.mcp.clientConfigs[0].clientCredentials.audience=https://api.example.com/mcp'
 check_config "mcp clientCredentials: an omitted resource is left out" \
   'c = cfg["mcp"]["client_configs"][0]["client_credentials"]
 assert "resource" not in c, c' \

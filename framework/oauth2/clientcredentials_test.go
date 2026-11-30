@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -213,6 +214,7 @@ func TestMintClientCredentialsToken(t *testing.T) {
 		assert.Equal(t, "client_credentials", form.Get("grant_type"))
 		assert.Equal(t, "mcp:read", form.Get("scope"))
 		assert.Equal(t, serverURL, form.Get("resource"), "resource defaults to the MCP server URL")
+		assert.False(t, form.Has("audience"), "audience is sent only when configured")
 		assert.Empty(t, form.Get("client_secret"))
 	})
 	t.Run("post", func(t *testing.T) {
@@ -284,6 +286,17 @@ func TestGetClientCredentialsAccessToken(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, s.tokenRequests(), "a rotated secret never reuses the old token")
 
+	retargeted := edited
+	retargetedCfg := editedCfg
+	retargetedCfg.Audience = "https://api.example.com"
+	retargeted.ClientCredentials = &retargetedCfg
+	_, err = p.GetClientCredentialsAccessToken(context.Background(), &retargeted)
+	require.NoError(t, err)
+	assert.Equal(t, 4, s.tokenRequests(), "a token minted for one audience is never reused for another")
+	_, err = p.GetClientCredentialsAccessToken(context.Background(), &retargeted)
+	require.NoError(t, err)
+	assert.Equal(t, 4, s.tokenRequests(), "the new audience's token is cached")
+
 	s.mu.Lock()
 	s.reject = true
 	s.mu.Unlock()
@@ -293,7 +306,7 @@ func TestGetClientCredentialsAccessToken(t *testing.T) {
 	require.ErrorContains(t, err, "refused the client credentials of MCP client cc: invalid_client: unknown client")
 	_, err = p.GetClientCredentialsAccessToken(context.Background(), &rejected)
 	require.Error(t, err)
-	assert.Equal(t, 4, s.tokenRequests(), "a refused credential backs off instead of retrying on every call")
+	assert.Equal(t, 5, s.tokenRequests(), "a refused credential backs off instead of retrying on every call")
 }
 
 // BenchmarkGetClientCredentialsAccessToken measures a tool call's cost once the
@@ -403,6 +416,235 @@ func TestClientCredentialsErrorsHideUpstreamText(t *testing.T) {
 			_, err := PrepareClientCredentials(context.Background(), serverURL, false, ccSecretConfig())
 			require.Error(t, err)
 			assert.NotContains(t, err.Error(), "SECRET")
+		})
+	}
+}
+
+// wellKnownAS replicates how a widely deployed authorization server answers a
+// client_credentials request, per its public docs, so a request shape one of
+// them refuses fails here before a customer hits it.
+type wellKnownAS struct {
+	issuerPath string
+	tokenPath  string
+	// metadataPaths serve the metadata document; none serves no metadata.
+	metadataPaths []string
+	metadata      func(issuer, tokenURL string) map[string]any
+	// refuse returns the OAuth error for a request it rejects, else "".
+	refuse func(form url.Values, assertionAud, issuer, tokenURL string) (status int, code, description string)
+}
+
+const replicaAPIAudience = "https://api.example.com/mcp"
+
+var wellKnownASes = map[string]wellKnownAS{
+	// Auth0 picks the API from its own audience parameter; without the Resource
+	// Parameter Compatibility Profile it ignores resource on client_credentials.
+	"auth0": {
+		issuerPath: "/",
+		tokenPath:  "/oauth/token",
+		refuse: func(form url.Values, _, _, _ string) (int, string, string) {
+			switch aud := form.Get("audience"); aud {
+			case "":
+				return http.StatusForbidden, "access_denied", "No audience parameter was provided, and no default audience has been configured"
+			case replicaAPIAudience:
+				return 0, "", ""
+			default:
+				return http.StatusForbidden, "access_denied", "Service not found: " + aud
+			}
+		},
+	},
+	// Entra ID v2 publishes only OpenID metadata, without grant_types_supported,
+	// rejects resource, and needs one {App ID URI}/.default scope.
+	"entra": {
+		issuerPath:    "/tenant/v2.0",
+		tokenPath:     "/tenant/oauth2/v2.0/token",
+		metadataPaths: []string{"/tenant/v2.0/.well-known/openid-configuration"},
+		metadata: func(issuer, tokenURL string) map[string]any {
+			return map[string]any{"issuer": issuer, "token_endpoint": tokenURL,
+				"token_endpoint_auth_methods_supported": []string{"client_secret_post", "private_key_jwt", "client_secret_basic"}}
+		},
+		refuse: func(form url.Values, _, _, _ string) (int, string, string) {
+			if form.Has("resource") {
+				return http.StatusBadRequest, "invalid_request", "AADSTS901002: The 'resource' request parameter is not supported."
+			}
+			if scope := form.Get("scope"); strings.Contains(scope, " ") || !strings.HasSuffix(scope, "/.default") {
+				return http.StatusBadRequest, "invalid_scope", "AADSTS1002012: Client credential flows must have a scope value with /.default suffixed to the resource identifier."
+			}
+			return 0, "", ""
+		},
+	},
+	// An Okta custom authorization server needs a scope when it has no default
+	// one, and the client assertion aud must be its token endpoint.
+	"okta": {
+		issuerPath:    "/oauth2/default",
+		tokenPath:     "/oauth2/default/v1/token",
+		metadataPaths: []string{"/oauth2/default/.well-known/oauth-authorization-server", "/oauth2/default/.well-known/openid-configuration"},
+		metadata: func(issuer, tokenURL string) map[string]any {
+			return map[string]any{"issuer": issuer, "token_endpoint": tokenURL,
+				"grant_types_supported":                            []string{"authorization_code", "refresh_token", "client_credentials"},
+				"token_endpoint_auth_methods_supported":            []string{"client_secret_basic", "client_secret_post", "client_secret_jwt", "private_key_jwt"},
+				"token_endpoint_auth_signing_alg_values_supported": []string{"RS256", "ES256"}}
+		},
+		refuse: func(form url.Values, assertionAud, _, tokenURL string) (int, string, string) {
+			if form.Get("scope") == "" {
+				return http.StatusBadRequest, "invalid_scope", "The authorization server resource does not have any configured default scopes, 'scope' must be provided."
+			}
+			if assertionAud != "" && assertionAud != tokenURL {
+				return http.StatusUnauthorized, "invalid_client", "The audience claim for client_assertion must be the endpoint invoking the client_assertion."
+			}
+			return 0, "", ""
+		},
+	},
+	// Keycloak serves OpenID metadata under the realm and accepts its issuer or
+	// token endpoint as the client assertion aud.
+	"keycloak": {
+		issuerPath:    "/realms/mcp",
+		tokenPath:     "/realms/mcp/protocol/openid-connect/token",
+		metadataPaths: []string{"/realms/mcp/.well-known/openid-configuration"},
+		metadata: func(issuer, tokenURL string) map[string]any {
+			return map[string]any{"issuer": issuer, "token_endpoint": tokenURL,
+				"grant_types_supported":                 []string{"authorization_code", "client_credentials", "refresh_token"},
+				"token_endpoint_auth_methods_supported": []string{"private_key_jwt", "client_secret_basic", "client_secret_post", "client_secret_jwt"}}
+		},
+		refuse: func(_ url.Values, assertionAud, issuer, tokenURL string) (int, string, string) {
+			if assertionAud != "" && assertionAud != issuer && assertionAud != tokenURL {
+				return http.StatusBadRequest, "invalid_client", "Invalid token audience"
+			}
+			return 0, "", ""
+		},
+	},
+}
+
+// newWellKnownASServer serves an MCP server whose protected resource metadata
+// names as, and as itself, on one host.
+func newWellKnownASServer(t *testing.T, as wellKnownAS, key *rsa.PublicKey) *httptest.Server {
+	t.Helper()
+	var server *httptest.Server
+	mux := http.NewServeMux()
+	issuer := func() string { return server.URL + as.issuerPath }
+	tokenURL := func() string { return server.URL + as.tokenPath }
+	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+server.URL+`/prm"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	mux.HandleFunc("/prm", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"resource": server.URL + "/mcp", "authorization_servers": []string{issuer()}})
+	})
+	for _, path := range as.metadataPaths {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(as.metadata(issuer(), tokenURL()))
+		})
+	}
+	mux.HandleFunc(as.tokenPath, func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		w.Header().Set("Content-Type", "application/json")
+		fail := func(status int, code, description string) {
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": code, "error_description": description})
+		}
+		var assertionAud string
+		if assertion := r.PostForm.Get("client_assertion"); assertion != "" {
+			claims := jwt.MapClaims{}
+			if _, err := jwt.ParseWithClaims(assertion, claims, func(*jwt.Token) (any, error) { return key, nil }, jwt.WithoutClaimsValidation()); err != nil || claims["sub"] != "bifrost" {
+				fail(http.StatusUnauthorized, "invalid_client", "bad client assertion")
+				return
+			}
+			auds, _ := claims.GetAudience()
+			assertionAud = strings.Join(auds, " ")
+		} else if user, pass, ok := r.BasicAuth(); !(ok && user == "bifrost" && pass == "s3cret") &&
+			(r.PostForm.Get("client_id") != "bifrost" || r.PostForm.Get("client_secret") != "s3cret") {
+			fail(http.StatusUnauthorized, "invalid_client", "unknown client")
+			return
+		}
+		if r.PostForm.Get("grant_type") != "client_credentials" {
+			fail(http.StatusBadRequest, "unsupported_grant_type", "")
+			return
+		}
+		if status, code, description := as.refuse(r.PostForm, assertionAud, issuer(), tokenURL()); status != 0 {
+			fail(status, code, description)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "replica-token", "token_type": "Bearer", "expires_in": 3600})
+	})
+	server = httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
+// TestClientCredentialsAgainstWellKnownServers saves a client_credentials block
+// configured as the docs describe for each authorization server, and pins the
+// refusal a customer sees when the server-specific setting is missing.
+func TestClientCredentialsAgainstWellKnownServers(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	noResource := ""
+	cases := []struct {
+		name, as string
+		config   func(issuer, tokenURL string) *schemas.MCPClientCredentialsConfig
+		wantErr  string
+	}{
+		{"auth0 with audience", "auth0", func(_, tokenURL string) *schemas.MCPClientCredentialsConfig {
+			cfg := ccSecretConfig()
+			cfg.TokenURL, cfg.Audience = tokenURL, replicaAPIAudience
+			return cfg
+		}, ""},
+		{"auth0 without audience", "auth0", func(_, tokenURL string) *schemas.MCPClientCredentialsConfig {
+			cfg := ccSecretConfig()
+			cfg.TokenURL = tokenURL
+			return cfg
+		}, "access_denied: No audience parameter was provided, and no default audience has been configured"},
+		{"auth0 without the compatibility profile ignores resource", "auth0", func(_, tokenURL string) *schemas.MCPClientCredentialsConfig {
+			cfg := ccSecretConfig()
+			cfg.TokenURL, cfg.Resource = tokenURL, new(replicaAPIAudience)
+			return cfg
+		}, "No audience parameter was provided"},
+		{"entra with .default scope and no resource", "entra", func(_, tokenURL string) *schemas.MCPClientCredentialsConfig {
+			cfg := ccSecretConfig()
+			cfg.TokenURL, cfg.Scopes, cfg.Resource = tokenURL, []string{"api://mcp-server/.default"}, &noResource
+			return cfg
+		}, ""},
+		{"entra with resource", "entra", func(_, tokenURL string) *schemas.MCPClientCredentialsConfig {
+			cfg := ccSecretConfig()
+			cfg.TokenURL, cfg.Scopes = tokenURL, []string{"api://mcp-server/.default"}
+			return cfg
+		}, "AADSTS901002"},
+		{"entra with a plain scope", "entra", func(_, tokenURL string) *schemas.MCPClientCredentialsConfig {
+			cfg := ccSecretConfig()
+			cfg.TokenURL, cfg.Resource = tokenURL, &noResource
+			return cfg
+		}, "AADSTS1002012"},
+		{"entra without token_url", "entra", func(_, _ string) *schemas.MCPClientCredentialsConfig {
+			return ccSecretConfig()
+		}, "does not advertise the client_credentials grant"},
+		{"okta discovered, with a scope", "okta", func(_, _ string) *schemas.MCPClientCredentialsConfig {
+			return ccSecretConfig()
+		}, ""},
+		{"okta without a scope", "okta", func(_, _ string) *schemas.MCPClientCredentialsConfig {
+			cfg := ccSecretConfig()
+			cfg.Scopes = nil
+			return cfg
+		}, "invalid_scope"},
+		{"okta private key, default assertion aud", "okta", func(_, _ string) *schemas.MCPClientCredentialsConfig {
+			return &schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("bifrost"), PrivateKey: schemas.NewSecretVar(ccPEM(t, rsaKey)), Scopes: []string{"mcp:read"}}
+		}, ""},
+		{"keycloak discovered", "keycloak", func(_, _ string) *schemas.MCPClientCredentialsConfig {
+			return ccSecretConfig()
+		}, ""},
+		{"keycloak private key, issuer as assertion aud", "keycloak", func(issuer, _ string) *schemas.MCPClientCredentialsConfig {
+			return &schemas.MCPClientCredentialsConfig{ClientID: schemas.NewSecretVar("bifrost"), PrivateKey: schemas.NewSecretVar(ccPEM(t, rsaKey)), AssertionAudience: issuer}
+		}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			as := wellKnownASes[tc.as]
+			server := newWellKnownASServer(t, as, &rsaKey.PublicKey)
+			cfg := tc.config(server.URL+as.issuerPath, server.URL+as.tokenPath)
+			got, err := newCCProvider().ResolveClientCredentials(context.Background(), server.URL+"/mcp", false, cfg)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, server.URL+as.tokenPath, got.TokenURL)
 		})
 	}
 }
