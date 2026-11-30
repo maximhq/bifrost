@@ -310,10 +310,10 @@ func (gs *LocalGovernanceStore) createTables(ctx context.Context) error {
 	if gs.modelConfigKeyOf, err = gs.live.NewTable[string, string](ctx, modelConfigKeyOfTable); err != nil {
 		return err
 	}
-	if gs.budgetUsage, err = gs.live.RegisterState[LimitState](ctx, budgetUsageTable, livestore.KindBudget); err != nil {
+	if gs.budgetUsage, err = gs.live.NewTable[string, *LimitState](ctx, budgetUsageTable, livestore.KeyedBy(livestore.KindBudget)); err != nil {
 		return err
 	}
-	if gs.rateLimitUsage, err = gs.live.RegisterState[LimitState](ctx, rateLimitUsageTable, livestore.KindRateLimit); err != nil {
+	if gs.rateLimitUsage, err = gs.live.NewTable[string, *LimitState](ctx, rateLimitUsageTable, livestore.KeyedBy(livestore.KindRateLimit)); err != nil {
 		return err
 	}
 	if gs.permitViews, err = gs.live.NewTable[livestore.Hash, *permitView](ctx, permitViewsTable, livestore.WithGeneration(gs.permitGen.Load)); err != nil {
@@ -1507,8 +1507,8 @@ func (gs *LocalGovernanceStore) grantKeys(p *registry.ProviderGrant) []configsto
 // of their own: MCP configs carry no row ID, and agent and relay grants no creation time.
 func (gs *LocalGovernanceStore) virtualKeyView(ctx context.Context, k *registry.VirtualKey) *configstoreTables.TableVirtualKey {
 	active := k.Active
-	set, ok := gs.live.Collections.GrantSet(k.Grants)
-	if !ok {
+	set := k.Grants
+	if set == nil {
 		set = &registry.GrantSet{}
 	}
 	vk := &configstoreTables.TableVirtualKey{
