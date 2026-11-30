@@ -1204,11 +1204,17 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// would make polling consume a caller's request allowance for nothing. Charging what was measured
 	// keeps the two apart without this having to know one provider's route shapes from another's.
 	chargeablePassthrough := result != nil && result.PassthroughResponse != nil && result.PassthroughResponse.PassthroughUsage != nil
-	// Search and Fetch name no model either, and are charged on the same rule: what the provider
-	// reported. An empty Search reports nothing and is free, as the provider bills it.
+	// Search and Fetch are charged on the same rule: what the provider reported. An empty Search
+	// reports nothing and is free, as the provider bills it.
+	//
+	// A tools response is never admitted by the model name. A caller may name a model on a
+	// Search or Fetch request, which sets requestedModel even though the provider reports no
+	// usage for an empty answer. Admitting that would count a free call as a request while the
+	// same call with no model is not counted. A priced call is admitted through chargeableTools.
+	toolResponse := result != nil && (result.SearchResponse != nil || result.FetchResponse != nil)
 	chargeableTools := result != nil && ((result.SearchResponse != nil && result.SearchResponse.Usage != nil) ||
 		(result.FetchResponse != nil && result.FetchResponse.Usage != nil))
-	if requestedModel != "" || chargeablePassthrough || chargeableTools {
+	if (requestedModel != "" && !toolResponse) || chargeablePassthrough || chargeableTools {
 		// Collect the affected budget and rate-limit IDs synchronously (fast in-memory
 		// lookups) and attach them to the context. The logging plugin reads these keys
 		// when building the log entry, enabling ghost-node usage reconciliation to

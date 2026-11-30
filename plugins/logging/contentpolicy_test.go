@@ -5,9 +5,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func policyTestPlugin(disableContentLogging, retainContent *bool, objectStorageEnabled bool) *LoggerPlugin {
@@ -381,4 +383,61 @@ func TestRedactFetchURL_KeepsThePageDropsTheSecrets(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRawRequestForLogging_RedactsTheFetchURLAndNothingElse pins the stored raw request: the
+// URL loses its query, fragment and userinfo, every other field is kept, and no other request
+// type is touched. The body sent upstream is never passed through here.
+func TestRawRequestForLogging_RedactsTheFetchURLAndNothingElse(t *testing.T) {
+	const fullURL = "https://example.com/report?access_token=secret#part"
+
+	t.Run("map body loses the token and keeps its other fields", func(t *testing.T) {
+		body := map[string]any{"url": fullURL, "model": "deepseek-fetch"}
+		got, ok := rawRequestForLogging(schemas.FetchRequest, body).(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "https://example.com/report", got["url"])
+		assert.Equal(t, "deepseek-fetch", got["model"])
+		assert.Equal(t, fullURL, body["url"], "the caller's body is not mutated")
+	})
+
+	for _, tc := range []struct {
+		name string
+		body any
+	}{
+		{name: "json bytes", body: []byte(`{"url":"` + fullURL + `","model":"deepseek-fetch"}`)},
+		{name: "json string", body: `{"url":"` + fullURL + `","model":"deepseek-fetch"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The redacted body keeps the encoding it came in as.
+			var stored []byte
+			switch got := rawRequestForLogging(schemas.FetchRequest, tc.body).(type) {
+			case []byte:
+				stored = got
+			case string:
+				stored = []byte(got)
+			default:
+				require.Failf(t, "unexpected type", "%T", got)
+			}
+			var decoded map[string]any
+			require.NoError(t, sonic.Unmarshal(stored, &decoded))
+			assert.Equal(t, "https://example.com/report", decoded["url"])
+			assert.Equal(t, "deepseek-fetch", decoded["model"])
+		})
+	}
+
+	t.Run("a string body is redacted as JSON", func(t *testing.T) {
+		got, ok := rawRequestForLogging(schemas.FetchRequest, `{"url":"`+fullURL+`"}`).(string)
+		require.True(t, ok, "a string body stays a string")
+		assert.NotContains(t, got, "secret")
+		assert.Contains(t, got, "https://example.com/report")
+	})
+
+	t.Run("other request types are untouched", func(t *testing.T) {
+		body := map[string]any{"url": fullURL}
+		assert.Equal(t, body, rawRequestForLogging(schemas.SearchRequest, body))
+	})
+
+	t.Run("an unrecognised body is stored as it is", func(t *testing.T) {
+		assert.Equal(t, 42, rawRequestForLogging(schemas.FetchRequest, 42))
+	})
 }

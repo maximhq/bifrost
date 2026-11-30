@@ -1,4 +1,5 @@
 - [fix]: preserve upstream latency and stream timing in abandoned request traces [@G-XD](https://github.com/G-XD)
+- [fix]: a model-less Search or Fetch is served only by a key that allows every model (`models: ["*"]`, no blacklist), the same rule governance already applied to the request [@jimaldon](https://github.com/jimaldon)
 - [fix]: the SDK Fetch path trims the URL before validating and dispatching it [@jimaldon](https://github.com/jimaldon)
 - [fix]: a Fetch that returns no page content is not billed, matching Search's empty-result rule [@jimaldon](https://github.com/jimaldon)
 - [fix]: Fetch URLs are validated on the core SDK path too, and a null DeepSeek tools option counts as absent [@jimaldon](https://github.com/jimaldon)

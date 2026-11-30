@@ -5286,15 +5286,15 @@
           "name": "Cleanup",
           "item": [
             {
-              "id": "rt-alias-collision-both-keys-serve-cleanup-provider-self",
-              "name": "cleanup: delete provider [alias-collision-both-keys-serve]",
+              "id": "rt-alias-collision-both-keys-serve-cleanup-key-self-k1",
+              "name": "cleanup: delete key k1 self [alias-collision-both-keys-serve]",
               "event": [
                 {
                   "listen": "test",
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "pm.test(\"cleanup: delete provider [alias-collision-both-keys-serve]\", function () {",
+                      "pm.test(\"cleanup: delete key k1 self [alias-collision-both-keys-serve]\", function () {",
                       "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
                       "});"
                     ]
@@ -5305,14 +5305,50 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/openai",
+                  "raw": "{{base_url}}/api/providers/openai/keys/k1-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "openai"
+                    "openai",
+                    "keys",
+                    "k1-{{run_id}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-alias-collision-both-keys-serve-cleanup-key-self-k2",
+              "name": "cleanup: delete key k2 self [alias-collision-both-keys-serve]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete key k2 self [alias-collision-both-keys-serve]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/openai/keys/k2-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "openai",
+                    "keys",
+                    "k2-{{run_id}}"
                   ]
                 }
               }
@@ -6615,15 +6651,15 @@
           "name": "Cleanup",
           "item": [
             {
-              "id": "rt-route-azure-cleanup-provider-self",
-              "name": "cleanup: delete provider [route-azure]",
+              "id": "rt-route-azure-cleanup-key-self-kaz",
+              "name": "cleanup: delete key kaz self [route-azure]",
               "event": [
                 {
                   "listen": "test",
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "pm.test(\"cleanup: delete provider [route-azure]\", function () {",
+                      "pm.test(\"cleanup: delete key kaz self [route-azure]\", function () {",
                       "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
                       "});"
                     ]
@@ -6634,14 +6670,16 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/azure",
+                  "raw": "{{base_url}}/api/providers/azure/keys/kaz-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "azure"
+                    "azure",
+                    "keys",
+                    "kaz-{{run_id}}"
                   ]
                 }
               }
@@ -6899,15 +6937,15 @@
           "name": "Cleanup",
           "item": [
             {
-              "id": "rt-route-bedrock-cleanup-provider-self",
-              "name": "cleanup: delete provider [route-bedrock]",
+              "id": "rt-route-bedrock-cleanup-key-self-kbr",
+              "name": "cleanup: delete key kbr self [route-bedrock]",
               "event": [
                 {
                   "listen": "test",
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "pm.test(\"cleanup: delete provider [route-bedrock]\", function () {",
+                      "pm.test(\"cleanup: delete key kbr self [route-bedrock]\", function () {",
                       "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
                       "});"
                     ]
@@ -6918,14 +6956,16 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/bedrock",
+                  "raw": "{{base_url}}/api/providers/bedrock/keys/kbr-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "bedrock"
+                    "bedrock",
+                    "keys",
+                    "kbr-{{run_id}}"
                   ]
                 }
               }
@@ -7605,15 +7645,15 @@
               }
             },
             {
-              "id": "rt-cross-provider-same-model-openai-azure-cleanup-provider-az",
-              "name": "cleanup: delete provider az [cross-provider-same-model-openai-azure]",
+              "id": "rt-cross-provider-same-model-openai-azure-cleanup-key-az-kaz",
+              "name": "cleanup: delete key kaz az [cross-provider-same-model-openai-azure]",
               "event": [
                 {
                   "listen": "test",
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "pm.test(\"cleanup: delete provider az [cross-provider-same-model-openai-azure]\", function () {",
+                      "pm.test(\"cleanup: delete key kaz az [cross-provider-same-model-openai-azure]\", function () {",
                       "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
                       "});"
                     ]
@@ -7624,14 +7664,16 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/azure",
+                  "raw": "{{base_url}}/api/providers/azure/keys/kaz-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "azure"
+                    "azure",
+                    "keys",
+                    "kaz-{{run_id}}"
                   ]
                 }
               }
@@ -7888,15 +7930,15 @@
           "name": "Cleanup",
           "item": [
             {
-              "id": "rt-route-anthropic-cleanup-provider-self",
-              "name": "cleanup: delete provider [route-anthropic]",
+              "id": "rt-route-anthropic-cleanup-key-self-ka",
+              "name": "cleanup: delete key ka self [route-anthropic]",
               "event": [
                 {
                   "listen": "test",
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "pm.test(\"cleanup: delete provider [route-anthropic]\", function () {",
+                      "pm.test(\"cleanup: delete key ka self [route-anthropic]\", function () {",
                       "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
                       "});"
                     ]
@@ -7907,14 +7949,16 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/anthropic",
+                  "raw": "{{base_url}}/api/providers/anthropic/keys/ka-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "anthropic"
+                    "anthropic",
+                    "keys",
+                    "ka-{{run_id}}"
                   ]
                 }
               }
@@ -8171,15 +8215,15 @@
           "name": "Cleanup",
           "item": [
             {
-              "id": "rt-route-gemini-cleanup-provider-self",
-              "name": "cleanup: delete provider [route-gemini]",
+              "id": "rt-route-gemini-cleanup-key-self-kg",
+              "name": "cleanup: delete key kg self [route-gemini]",
               "event": [
                 {
                   "listen": "test",
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "pm.test(\"cleanup: delete provider [route-gemini]\", function () {",
+                      "pm.test(\"cleanup: delete key kg self [route-gemini]\", function () {",
                       "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
                       "});"
                     ]
@@ -8190,14 +8234,16 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/gemini",
+                  "raw": "{{base_url}}/api/providers/gemini/keys/kg-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "gemini"
+                    "gemini",
+                    "keys",
+                    "kg-{{run_id}}"
                   ]
                 }
               }
@@ -16227,15 +16273,15 @@
               }
             },
             {
-              "id": "rt-cross-provider-same-model-lb-cleanup-provider-vtx",
-              "name": "cleanup: delete provider vtx [cross-provider-same-model-lb]",
+              "id": "rt-cross-provider-same-model-lb-cleanup-key-vtx-kvx",
+              "name": "cleanup: delete key kvx vtx [cross-provider-same-model-lb]",
               "event": [
                 {
                   "listen": "test",
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "pm.test(\"cleanup: delete provider vtx [cross-provider-same-model-lb]\", function () {",
+                      "pm.test(\"cleanup: delete key kvx vtx [cross-provider-same-model-lb]\", function () {",
                       "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
                       "});"
                     ]
@@ -16246,28 +16292,30 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/vertex",
+                  "raw": "{{base_url}}/api/providers/vertex/keys/kvx-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "vertex"
+                    "vertex",
+                    "keys",
+                    "kvx-{{run_id}}"
                   ]
                 }
               }
             },
             {
-              "id": "rt-cross-provider-same-model-lb-cleanup-provider-bdr",
-              "name": "cleanup: delete provider bdr [cross-provider-same-model-lb]",
+              "id": "rt-cross-provider-same-model-lb-cleanup-key-bdr-kbd",
+              "name": "cleanup: delete key kbd bdr [cross-provider-same-model-lb]",
               "event": [
                 {
                   "listen": "test",
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "pm.test(\"cleanup: delete provider bdr [cross-provider-same-model-lb]\", function () {",
+                      "pm.test(\"cleanup: delete key kbd bdr [cross-provider-same-model-lb]\", function () {",
                       "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
                       "});"
                     ]
@@ -16278,14 +16326,16 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/bedrock",
+                  "raw": "{{base_url}}/api/providers/bedrock/keys/kbd-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "bedrock"
+                    "bedrock",
+                    "keys",
+                    "kbd-{{run_id}}"
                   ]
                 }
               }
@@ -21565,15 +21615,15 @@
           "name": "Cleanup",
           "item": [
             {
-              "id": "rt-standard-openai-route-cleanup-provider-self",
-              "name": "cleanup: delete provider [standard-openai-route]",
+              "id": "rt-standard-openai-route-cleanup-key-self-ko",
+              "name": "cleanup: delete key ko self [standard-openai-route]",
               "event": [
                 {
                   "listen": "test",
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "pm.test(\"cleanup: delete provider [standard-openai-route]\", function () {",
+                      "pm.test(\"cleanup: delete key ko self [standard-openai-route]\", function () {",
                       "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
                       "});"
                     ]
@@ -21584,14 +21634,16 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/openai",
+                  "raw": "{{base_url}}/api/providers/openai/keys/ko-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "openai"
+                    "openai",
+                    "keys",
+                    "ko-{{run_id}}"
                   ]
                 }
               }
@@ -22076,15 +22128,15 @@
               }
             },
             {
-              "id": "rt-standard-openai-vk-gate-cleanup-provider-self",
-              "name": "cleanup: delete provider [standard-openai-vk-gate]",
+              "id": "rt-standard-openai-vk-gate-cleanup-key-self-ko",
+              "name": "cleanup: delete key ko self [standard-openai-vk-gate]",
               "event": [
                 {
                   "listen": "test",
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "pm.test(\"cleanup: delete provider [standard-openai-vk-gate]\", function () {",
+                      "pm.test(\"cleanup: delete key ko self [standard-openai-vk-gate]\", function () {",
                       "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
                       "});"
                     ]
@@ -22095,14 +22147,16 @@
                 "method": "DELETE",
                 "header": [],
                 "url": {
-                  "raw": "{{base_url}}/api/providers/openai",
+                  "raw": "{{base_url}}/api/providers/openai/keys/ko-{{run_id}}",
                   "host": [
                     "{{base_url}}"
                   ],
                   "path": [
                     "api",
                     "providers",
-                    "openai"
+                    "openai",
+                    "keys",
+                    "ko-{{run_id}}"
                   ]
                 }
               }
@@ -27247,6 +27301,2309 @@
                     "api",
                     "providers",
                     "catwiring-rt-alias-vs-whitelist-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Search routes to a key that allows every model",
+      "description": "A model-less Search on a VK that allows every model, over a key whose Models is [\"*\"], routes and records that key in routing_info.",
+      "item": [
+        {
+          "id": "rt-tools-search-unrestricted-01-add-provider",
+          "name": "01. add provider [tools-search-unrestricted]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-unrestricted]\";",
+                  "pm.test(\"01. add provider [tools-search-unrestricted]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"deepseek\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-search-unrestricted-02-add-key",
+          "name": "02. add key k1 [tools-search-unrestricted]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-unrestricted]\";",
+                  "pm.test(\"02. add key k1 [tools-search-unrestricted]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/deepseek/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "deepseek",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-tools-search-unrestricted-k1-{{run_id}}\",\"models\":[\"*\"],\"enabled\":true,\"value\":\"env.DEEPSEEK_API_KEY\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-search-unrestricted-03-create-vk",
+          "name": "03. create vk [tools-search-unrestricted]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-unrestricted]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"03. create vk [tools-search-unrestricted]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_tools-search-unrestricted', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_tools-search-unrestricted', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_tools-search-unrestricted', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-tools-search-unrestricted-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"deepseek\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-search-unrestricted-04-await-catalog",
+          "name": "04. wait for the catalog to list the provider's models [tools-search-unrestricted]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-unrestricted]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"deepseek\";",
+                  "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. wait for the catalog to list the provider's models [tools-search-unrestricted]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. wait for the catalog to list the provider's models [tools-search-unrestricted]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=deepseek&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "deepseek"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-tools-search-unrestricted-05-tools-search",
+          "name": "05. unrestricted Search routes (routing_info.key) [tools-search-unrestricted]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-unrestricted]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('tools status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (!Array.isArray(body.results)) { throw new Error('no results in ' + pm.response.text()); }",
+                  "  var ri = (body.extra_fields || {}).routing_info || {};",
+                  "  var expectedKey = 'catwiring-rt-tools-search-unrestricted-k1-' + pm.variables.get('run_id');",
+                  "  if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"05. unrestricted Search routes (routing_info.key) [tools-search-unrestricted]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_tools-search-unrestricted}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/tools/search",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "tools",
+                "search"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"bifrost gateway\"}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-tools-search-unrestricted-cleanup-vk",
+              "name": "cleanup: delete vk [tools-search-unrestricted]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [tools-search-unrestricted]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_tools-search-unrestricted}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_tools-search-unrestricted}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-tools-search-unrestricted-cleanup-key-self-k1",
+              "name": "cleanup: delete key k1 self [tools-search-unrestricted]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete key k1 self [tools-search-unrestricted]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/deepseek/keys/k1-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "deepseek",
+                    "keys",
+                    "k1-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Fetch routes to a key that allows every model",
+      "description": "The same rule on the Fetch route: a model-less Fetch on an unrestricted access, over a key whose Models is [\"*\"], routes through that key.",
+      "item": [
+        {
+          "id": "rt-tools-fetch-unrestricted-01-add-provider",
+          "name": "01. add provider [tools-fetch-unrestricted]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-unrestricted]\";",
+                  "pm.test(\"01. add provider [tools-fetch-unrestricted]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"deepseek\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-fetch-unrestricted-02-add-key",
+          "name": "02. add key k1 [tools-fetch-unrestricted]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-unrestricted]\";",
+                  "pm.test(\"02. add key k1 [tools-fetch-unrestricted]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/deepseek/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "deepseek",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-tools-fetch-unrestricted-k1-{{run_id}}\",\"models\":[\"*\"],\"enabled\":true,\"value\":\"env.DEEPSEEK_API_KEY\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-fetch-unrestricted-03-create-vk",
+          "name": "03. create vk [tools-fetch-unrestricted]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-unrestricted]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"03. create vk [tools-fetch-unrestricted]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_tools-fetch-unrestricted', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_tools-fetch-unrestricted', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_tools-fetch-unrestricted', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-tools-fetch-unrestricted-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"deepseek\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-fetch-unrestricted-04-await-catalog",
+          "name": "04. wait for the catalog to list the provider's models [tools-fetch-unrestricted]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-unrestricted]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"deepseek\";",
+                  "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. wait for the catalog to list the provider's models [tools-fetch-unrestricted]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. wait for the catalog to list the provider's models [tools-fetch-unrestricted]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=deepseek&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "deepseek"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-tools-fetch-unrestricted-05-tools-fetch",
+          "name": "05. unrestricted Fetch routes (routing_info.key) [tools-fetch-unrestricted]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-unrestricted]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('tools status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  if (typeof body.content !== 'string') { throw new Error('no content in ' + pm.response.text()); }",
+                  "  var ri = (body.extra_fields || {}).routing_info || {};",
+                  "  var expectedKey = 'catwiring-rt-tools-fetch-unrestricted-k1-' + pm.variables.get('run_id');",
+                  "  if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"05. unrestricted Fetch routes (routing_info.key) [tools-fetch-unrestricted]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_tools-fetch-unrestricted}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/tools/fetch",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "tools",
+                "fetch"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"url\":\"https://example.com/\"}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-tools-fetch-unrestricted-cleanup-vk",
+              "name": "cleanup: delete vk [tools-fetch-unrestricted]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [tools-fetch-unrestricted]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_tools-fetch-unrestricted}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_tools-fetch-unrestricted}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-tools-fetch-unrestricted-cleanup-key-self-k1",
+              "name": "cleanup: delete key k1 self [tools-fetch-unrestricted]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete key k1 self [tools-fetch-unrestricted]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/deepseek/keys/k1-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "deepseek",
+                    "keys",
+                    "k1-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "A model-less Search is refused when the access restricts models",
+      "description": "The VK allows only one model, and a model-less Search names none to check. Governance refuses it with 403 model_blocked before any key is chosen, so a keyed allowance cannot be spent on a call it never permitted.",
+      "item": [
+        {
+          "id": "rt-tools-search-restricted-access-01-add-provider",
+          "name": "01. add provider [tools-search-restricted-access]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-restricted-access]\";",
+                  "pm.test(\"01. add provider [tools-search-restricted-access]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"deepseek\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-search-restricted-access-02-add-key",
+          "name": "02. add key k1 [tools-search-restricted-access]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-restricted-access]\";",
+                  "pm.test(\"02. add key k1 [tools-search-restricted-access]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/deepseek/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "deepseek",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-tools-search-restricted-access-k1-{{run_id}}\",\"models\":[\"*\"],\"enabled\":true,\"value\":\"env.DEEPSEEK_API_KEY\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-search-restricted-access-03-create-vk",
+          "name": "03. create vk [tools-search-restricted-access]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-restricted-access]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"03. create vk [tools-search-restricted-access]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_tools-search-restricted-access', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_tools-search-restricted-access', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_tools-search-restricted-access', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-tools-search-restricted-access-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"deepseek\",\"key_ids\":[\"*\"],\"allowed_models\":[\"deepseek-chat\"],\"blacklisted_models\":[],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-search-restricted-access-04-await-catalog",
+          "name": "04. wait for the catalog to list the provider's models [tools-search-restricted-access]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-restricted-access]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"deepseek\";",
+                  "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. wait for the catalog to list the provider's models [tools-search-restricted-access]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. wait for the catalog to list the provider's models [tools-search-restricted-access]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=deepseek&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "deepseek"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-tools-search-restricted-access-05-tools-search",
+          "name": "05. model-less Search on a restricted access refused (403 model_blocked) [tools-search-restricted-access]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-restricted-access]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 403) { throw new Error('expected status 403 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"requires a model\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  if (body.type !== \"model_blocked\") { throw new Error('error type=' + body.type + ' expected model_blocked'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"05. model-less Search on a restricted access refused (403 model_blocked) [tools-search-restricted-access]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_tools-search-restricted-access}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/tools/search",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "tools",
+                "search"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"bifrost gateway\"}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-tools-search-restricted-access-cleanup-vk",
+              "name": "cleanup: delete vk [tools-search-restricted-access]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [tools-search-restricted-access]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_tools-search-restricted-access}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_tools-search-restricted-access}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-tools-search-restricted-access-cleanup-key-self-k1",
+              "name": "cleanup: delete key k1 self [tools-search-restricted-access]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete key k1 self [tools-search-restricted-access]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/deepseek/keys/k1-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "deepseek",
+                    "keys",
+                    "k1-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "A model-less Fetch is refused when the access restricts models",
+      "description": "The Fetch half of the same gate: a VK that allows a single model refuses a model-less Fetch with 403 model_blocked.",
+      "item": [
+        {
+          "id": "rt-tools-fetch-restricted-access-01-add-provider",
+          "name": "01. add provider [tools-fetch-restricted-access]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-restricted-access]\";",
+                  "pm.test(\"01. add provider [tools-fetch-restricted-access]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"deepseek\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-fetch-restricted-access-02-add-key",
+          "name": "02. add key k1 [tools-fetch-restricted-access]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-restricted-access]\";",
+                  "pm.test(\"02. add key k1 [tools-fetch-restricted-access]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/deepseek/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "deepseek",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-tools-fetch-restricted-access-k1-{{run_id}}\",\"models\":[\"*\"],\"enabled\":true,\"value\":\"env.DEEPSEEK_API_KEY\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-fetch-restricted-access-03-create-vk",
+          "name": "03. create vk [tools-fetch-restricted-access]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-restricted-access]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"03. create vk [tools-fetch-restricted-access]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_tools-fetch-restricted-access', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_tools-fetch-restricted-access', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_tools-fetch-restricted-access', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-tools-fetch-restricted-access-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"deepseek\",\"key_ids\":[\"*\"],\"allowed_models\":[\"deepseek-chat\"],\"blacklisted_models\":[],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-fetch-restricted-access-04-await-catalog",
+          "name": "04. wait for the catalog to list the provider's models [tools-fetch-restricted-access]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-restricted-access]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"deepseek\";",
+                  "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. wait for the catalog to list the provider's models [tools-fetch-restricted-access]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. wait for the catalog to list the provider's models [tools-fetch-restricted-access]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=deepseek&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "deepseek"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-tools-fetch-restricted-access-05-tools-fetch",
+          "name": "05. model-less Fetch on a restricted access refused (403 model_blocked) [tools-fetch-restricted-access]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-restricted-access]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 403) { throw new Error('expected status 403 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"requires a model\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "  if (body.type !== \"model_blocked\") { throw new Error('error type=' + body.type + ' expected model_blocked'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"05. model-less Fetch on a restricted access refused (403 model_blocked) [tools-fetch-restricted-access]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_tools-fetch-restricted-access}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/tools/fetch",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "tools",
+                "fetch"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"url\":\"https://example.com/\"}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-tools-fetch-restricted-access-cleanup-vk",
+              "name": "cleanup: delete vk [tools-fetch-restricted-access]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [tools-fetch-restricted-access]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_tools-fetch-restricted-access}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_tools-fetch-restricted-access}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-tools-fetch-restricted-access-cleanup-key-self-k1",
+              "name": "cleanup: delete key k1 self [tools-fetch-restricted-access]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete key k1 self [tools-fetch-restricted-access]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/deepseek/keys/k1-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "deepseek",
+                    "keys",
+                    "k1-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "An unrestricted access cannot reach a key that gates models",
+      "description": "The access allows every model, so governance admits the model-less Fetch, but its only key lists a specific model. Key selection applies the access's own rule to the key and finds nothing that allows every model, so the call is refused with 400 rather than spending through a narrowed key.",
+      "item": [
+        {
+          "id": "rt-tools-fetch-key-gates-models-01-add-provider",
+          "name": "01. add provider [tools-fetch-key-gates-models]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-key-gates-models]\";",
+                  "pm.test(\"01. add provider [tools-fetch-key-gates-models]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"deepseek\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-fetch-key-gates-models-02-add-key",
+          "name": "02. add key k1 [tools-fetch-key-gates-models]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-key-gates-models]\";",
+                  "pm.test(\"02. add key k1 [tools-fetch-key-gates-models]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/deepseek/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "deepseek",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-tools-fetch-key-gates-models-k1-{{run_id}}\",\"models\":[\"deepseek-chat\"],\"enabled\":true,\"value\":\"env.DEEPSEEK_API_KEY\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-fetch-key-gates-models-03-create-vk",
+          "name": "03. create vk [tools-fetch-key-gates-models]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-key-gates-models]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"03. create vk [tools-fetch-key-gates-models]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_tools-fetch-key-gates-models', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_tools-fetch-key-gates-models', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_tools-fetch-key-gates-models', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-tools-fetch-key-gates-models-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"deepseek\",\"key_ids\":[\"*\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-fetch-key-gates-models-04-await-catalog",
+          "name": "04. wait for the catalog to list the provider's models [tools-fetch-key-gates-models]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-key-gates-models]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"deepseek\";",
+                  "  var expected = [\"deepseek-chat\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. wait for the catalog to list the provider's models [tools-fetch-key-gates-models]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"04. wait for the catalog to list the provider's models [tools-fetch-key-gates-models]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=deepseek&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "deepseek"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-tools-fetch-key-gates-models-05-tools-fetch",
+          "name": "05. a key that gates models cannot serve a model-less Fetch (400) [tools-fetch-key-gates-models]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [tools-fetch-key-gates-models]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"no keys found\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"05. a key that gates models cannot serve a model-less Fetch (400) [tools-fetch-key-gates-models]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_tools-fetch-key-gates-models}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/tools/fetch",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "tools",
+                "fetch"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"url\":\"https://example.com/\"}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-tools-fetch-key-gates-models-cleanup-vk",
+              "name": "cleanup: delete vk [tools-fetch-key-gates-models]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [tools-fetch-key-gates-models]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_tools-fetch-key-gates-models}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_tools-fetch-key-gates-models}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-tools-fetch-key-gates-models-cleanup-key-self-k1",
+              "name": "cleanup: delete key k1 self [tools-fetch-key-gates-models]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete key k1 self [tools-fetch-key-gates-models]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/deepseek/keys/k1-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "deepseek",
+                    "keys",
+                    "k1-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "An unrestricted access cannot reach a key that blacklists models",
+      "description": "The same key-selection rule on Search: a key whose blacklist names a model does not allow every model, so a model-less Search over an unrestricted access finds no usable key and is refused with 400.",
+      "item": [
+        {
+          "id": "rt-tools-search-key-gates-models-01-add-provider",
+          "name": "01. add provider [tools-search-key-gates-models]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-key-gates-models]\";",
+                  "pm.test(\"01. add provider [tools-search-key-gates-models]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"deepseek\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-search-key-gates-models-02-add-key",
+          "name": "02. add key k1 [tools-search-key-gates-models]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-key-gates-models]\";",
+                  "pm.test(\"02. add key k1 [tools-search-key-gates-models]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/deepseek/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "deepseek",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k1-{{run_id}}\",\"name\":\"catwiring-rt-tools-search-key-gates-models-k1-{{run_id}}\",\"models\":[\"*\"],\"enabled\":true,\"value\":\"env.DEEPSEEK_API_KEY\",\"blacklisted_models\":[\"deepseek-chat\"]}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-search-key-gates-models-03-add-key",
+          "name": "03. add key k2 [tools-search-key-gates-models]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-key-gates-models]\";",
+                  "pm.test(\"03. add key k2 [tools-search-key-gates-models]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/deepseek/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "deepseek",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"k2-{{run_id}}\",\"name\":\"catwiring-rt-tools-search-key-gates-models-k2-{{run_id}}\",\"models\":[\"*\"],\"enabled\":true,\"value\":\"env.DEEPSEEK_API_KEY\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-search-key-gates-models-04-create-vk",
+          "name": "04. create vk [tools-search-key-gates-models]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-key-gates-models]\";",
+                  "var ok = pm.response.code === 200 || pm.response.code === 201;",
+                  "pm.test(\"04. create vk [tools-search-key-gates-models]\", function () {",
+                  "  pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (ok) {",
+                  "  var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "  pm.collectionVariables.set('vkval_tools-search-key-gates-models', vk.value || '');",
+                  "  pm.collectionVariables.set('vkid_tools-search-key-gates-models', vk.id || '');",
+                  "  var pcIds = {};",
+                  "  (vk.provider_configs || []).forEach(function (pc) { pcIds[pc.provider] = pc.id; });",
+                  "  pm.collectionVariables.set('vkpc_tools-search-key-gates-models', JSON.stringify(pcIds));",
+                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/virtual-keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "virtual-keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rtvk-tools-search-key-gates-models-{{run_id}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"deepseek\",\"key_ids\":[\"k1-{{run_id}}\"],\"allowed_models\":[\"*\"],\"blacklisted_models\":[],\"weight\":1}]}"
+            }
+          }
+        },
+        {
+          "id": "rt-tools-search-key-gates-models-05-await-catalog",
+          "name": "05. wait for the catalog to list the provider's models [tools-search-key-gates-models]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-key-gates-models]\";",
+                  "function assertNow() {",
+                  "  var providerName = \"deepseek\";",
+                  "  var expected = [].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [tools-search-key-gates-models]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list the provider's models [tools-search-key-gates-models]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=deepseek&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "deepseek"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-tools-search-key-gates-models-06-tools-search",
+          "name": "06. VK pinned to a blacklisting key cannot serve a model-less Search (400) [tools-search-key-gates-models]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete vk [tools-search-key-gates-models]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 400) { throw new Error('expected status 400 got ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var body = pm.response.json();",
+                  "  var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+                  "  var expectedSubstr = pm.variables.replaceIn(\"no keys found\");",
+                  "  if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"06. VK pinned to a blacklisting key cannot serve a model-less Search (400) [tools-search-key-gates-models]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-vk",
+                "value": "{{vkval_tools-search-key-gates-models}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/tools/search",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "tools",
+                "search"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"bifrost gateway\"}"
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-tools-search-key-gates-models-cleanup-vk",
+              "name": "cleanup: delete vk [tools-search-key-gates-models]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete vk [tools-search-key-gates-models]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/virtual-keys/{{vkid_tools-search-key-gates-models}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "virtual-keys",
+                    "{{vkid_tools-search-key-gates-models}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-tools-search-key-gates-models-cleanup-key-self-k1",
+              "name": "cleanup: delete key k1 self [tools-search-key-gates-models]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete key k1 self [tools-search-key-gates-models]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/deepseek/keys/k1-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "deepseek",
+                    "keys",
+                    "k1-{{run_id}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-tools-search-key-gates-models-cleanup-key-self-k2",
+              "name": "cleanup: delete key k2 self [tools-search-key-gates-models]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete key k2 self [tools-search-key-gates-models]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/deepseek/keys/k2-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "deepseek",
+                    "keys",
+                    "k2-{{run_id}}"
                   ]
                 }
               }

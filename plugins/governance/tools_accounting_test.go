@@ -82,6 +82,44 @@ func TestAccounting_ModellessToolsCallsAreChargedWhenPriced(t *testing.T) {
 			}},
 			wantCharged: false,
 		},
+		// A caller may name a model on the request even though the provider reports no usage.
+		// Naming one must not charge a call the same request without a model leaves free.
+		{
+			name: "search naming a model with no results",
+			request: &schemas.BifrostRequest{RequestType: schemas.SearchRequest,
+				SearchRequest: &schemas.BifrostSearchRequest{Provider: schemas.DeepSeek, Model: "deepseek-search", Query: "q"}},
+			response: &schemas.BifrostResponse{SearchResponse: &schemas.BifrostSearchResponse{
+				Results: []schemas.BifrostSearchResult{},
+				ExtraFields: schemas.BifrostResponseExtraFields{
+					RequestType: schemas.SearchRequest, Provider: schemas.DeepSeek, OriginalModelRequested: "deepseek-search",
+				},
+			}},
+			wantCharged: false,
+		},
+		{
+			name: "fetch naming a model with no content",
+			request: &schemas.BifrostRequest{RequestType: schemas.FetchRequest,
+				FetchRequest: &schemas.BifrostFetchRequest{Provider: schemas.DeepSeek, Model: "deepseek-fetch", URL: "https://example.com"}},
+			response: &schemas.BifrostResponse{FetchResponse: &schemas.BifrostFetchResponse{
+				ExtraFields: schemas.BifrostResponseExtraFields{
+					RequestType: schemas.FetchRequest, Provider: schemas.DeepSeek, OriginalModelRequested: "deepseek-fetch",
+				},
+			}},
+			wantCharged: false,
+		},
+		{
+			name: "search naming a model with results",
+			request: &schemas.BifrostRequest{RequestType: schemas.SearchRequest,
+				SearchRequest: &schemas.BifrostSearchRequest{Provider: schemas.DeepSeek, Model: "deepseek-search", Query: "q"}},
+			response: &schemas.BifrostResponse{SearchResponse: &schemas.BifrostSearchResponse{
+				Results: []schemas.BifrostSearchResult{{URL: "https://example.com"}},
+				Usage:   toolsUsage(0.00075),
+				ExtraFields: schemas.BifrostResponseExtraFields{
+					RequestType: schemas.SearchRequest, Provider: schemas.DeepSeek, OriginalModelRequested: "deepseek-search",
+				},
+			}},
+			wantCharged: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			plugin, store := governedToolsFixture(t)

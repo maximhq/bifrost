@@ -1913,13 +1913,13 @@ func TestEmptySearchRepricesFree(t *testing.T) {
 	require.NotNil(t, entry.SearchResultCount)
 	require.Zero(t, *entry.SearchResultCount, "an empty result set is recorded as 0, not left NULL")
 
-	// The reprice job asks for the inputs it would need before pricing: an empty Search, like
-	// DeepSeek's, reports no usage at all, so the generic reprice leaves the row alone exactly
-	// as it did before — the risk this test guards is a row picking up the per-request fee, not
-	// how the job counts it.
-	if repriced, err := plugin.calculateCostForLog(entry); err == nil {
-		assert.Zero(t, repriced, "an empty Search must stay free on reprice, not pick up the per-request fee")
-	}
+	// An empty Search, like DeepSeek's, reports no usage at all, so the generic reprice refuses
+	// it with nothing to price from. Asserting that exact error keeps the test honest: a
+	// regression that turned the call into a different failure, or that quietly priced the
+	// per-request fee here, now fails instead of passing on the absence of an error.
+	repriced, err := plugin.calculateCostForLog(entry)
+	require.ErrorIs(t, err, errPricingInputsUnavailable)
+	assert.Zero(t, repriced, "an empty Search must stay free on reprice, not pick up the per-request fee")
 }
 
 // TestLegacySearchRowRepricesAsBefore pins what a row written before search_result_count existed

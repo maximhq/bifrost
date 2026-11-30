@@ -11758,6 +11758,12 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 	// Skip model check conditions
 	// We can improve these conditions in the future
 	skipModelCheck := (model == "" && (isFileRequestType(requestType) || isBatchRequestType(requestType) || isContainerRequestType(requestType) || isCachedContentRequestType(requestType) || isModellessVideoRequestType(requestType) || isPassthroughRequestType(requestType) || isToolsRequestType(requestType) || requestType == schemas.LiveRequest || requestType == schemas.LiveContentRequest)) || requestType == schemas.ListModelsRequest || isResponsesLifecycleRequestType(requestType)
+	// A model-less Search or Fetch names no model to check, so the check it gets instead is the
+	// one governance settled the request on: only an access that allows every model of the
+	// provider reaches a model-less tools call (resolver.go). A key that gates models would
+	// then spend outside that promise, so key selection holds model-less tools calls to the
+	// same rule the access answered — every model, or nothing.
+	modelLessTools := model == "" && isToolsRequestType(requestType)
 	if skipModelCheck {
 		// When skipping model check: just verify keys are enabled and have values
 		for _, key := range keys {
@@ -11767,6 +11773,9 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 			}
 			if err := validateKey(baseProviderType, &key); err != nil {
 				bifrost.logger.Warn("error validating key %s (%s) for provider %s: %s, skipping key", key.Name, key.ID, providerKey, err.Error())
+				continue
+			}
+			if modelLessTools && !keyAllowsEveryModel(&key) {
 				continue
 			}
 			if strings.TrimSpace(key.Value.GetValue()) != "" || keyValueMayBeEmpty(baseProviderType, &key) {
@@ -11877,6 +11886,14 @@ func (bifrost *Bifrost) selectKeyFromProviderForModelWithPool(ctx *schemas.Bifro
 
 	// Normal case: return the full filtered pool with rotation enabled.
 	return supportedKeys, true, nil
+}
+
+// keyAllowsEveryModel reports whether a key's model permission gates nothing: its allow list is
+// ["*"] and its blacklist is empty. It is what a model-less Search or Fetch asks of a key, since
+// the request names no model to check and governance admits it only on an access that allows
+// every model of the provider. An empty allow list allows no model and so fails the test.
+func keyAllowsEveryModel(key *schemas.Key) bool {
+	return key.Models.IsUnrestricted() && key.BlacklistedModels.IsEmpty()
 }
 
 // keySupportsModel reports whether a key's allow list, deny list and vLLM served model admit model.

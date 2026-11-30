@@ -2643,7 +2643,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		entry.ErrorDetailsParsed = sanitizeErrorForLogging(bifrostErr, contentLoggingEnabled, shouldStoreRaw)
 		if shouldStoreRaw && contentLoggingEnabled {
 			if bifrostErr.ExtraFields.RawRequest != nil {
-				rawReqBytes, err := sonic.Marshal(bifrostErr.ExtraFields.RawRequest)
+				rawReqBytes, err := sonic.Marshal(rawRequestForLogging(bifrostErr.ExtraFields.RequestType, bifrostErr.ExtraFields.RawRequest))
 				if err == nil {
 					entry.RawRequest = string(rawReqBytes)
 				}
@@ -2695,12 +2695,12 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 						case string:
 							entry.RawRequest = raw
 						default:
-							if rawReqBytes, err := sonic.Marshal(raw); err == nil {
+							if rawReqBytes, err := sonic.Marshal(rawRequestForLogging(requestType, raw)); err == nil {
 								entry.RawRequest = string(rawReqBytes)
 							}
 						}
 					} else if bifrostErr.ExtraFields.RawRequest != nil {
-						if rawReqBytes, err := sonic.Marshal(bifrostErr.ExtraFields.RawRequest); err == nil {
+						if rawReqBytes, err := sonic.Marshal(rawRequestForLogging(bifrostErr.ExtraFields.RequestType, bifrostErr.ExtraFields.RawRequest)); err == nil {
 							entry.RawRequest = string(rawReqBytes)
 						}
 					}

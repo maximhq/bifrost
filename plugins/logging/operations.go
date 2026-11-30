@@ -719,6 +719,49 @@ func rawResponseIsLoggable(requestType schemas.RequestType) bool {
 	return requestType != schemas.SearchRequest && requestType != schemas.FetchRequest
 }
 
+// rawRequestForLogging returns the request body to persist for a raw-storage row.
+//
+// A Fetch body carries its URL, and a caller can put a token in that URL's query string even
+// though the handler refuses userinfo. The URL kept in Params is already redacted, so storing
+// the body as captured would write the token to a column the caller can read back. Only the
+// stored copy is changed: the body the provider received still carries the full URL.
+func rawRequestForLogging(requestType schemas.RequestType, rawRequest any) any {
+	if requestType != schemas.FetchRequest {
+		return rawRequest
+	}
+	switch body := rawRequest.(type) {
+	case map[string]any:
+		if rawURL, ok := body["url"].(string); ok {
+			redacted := make(map[string]any, len(body))
+			for field, value := range body {
+				redacted[field] = value
+				if field == "url" {
+					redacted[field] = redactFetchURL(rawURL)
+				}
+			}
+			return redacted
+		}
+		return body
+	case []byte:
+		var decoded map[string]any
+		if err := sonic.Unmarshal(body, &decoded); err == nil {
+			if redacted, ok := rawRequestForLogging(requestType, decoded).(map[string]any); ok {
+				if encoded, err := sonic.Marshal(redacted); err == nil {
+					return encoded
+				}
+			}
+		}
+		return body
+	case string:
+		if redacted, ok := rawRequestForLogging(requestType, []byte(body)).([]byte); ok {
+			return string(redacted)
+		}
+		return body
+	default:
+		return rawRequest
+	}
+}
+
 func (p *LoggerPlugin) applyNonStreamingOutputToEntry(entry *logstore.Log, result *schemas.BifrostResponse, shouldStoreRaw bool, contentLoggingEnabled bool) {
 	defer applyRefusalLogOutcome(entry)
 	if result == nil {
@@ -752,7 +795,7 @@ func (p *LoggerPlugin) applyNonStreamingOutputToEntry(entry *logstore.Log, resul
 	if contentLoggingEnabled {
 		if shouldStoreRaw {
 			if extraFields.RawRequest != nil {
-				rawRequestBytes, err := sonic.Marshal(extraFields.RawRequest)
+				rawRequestBytes, err := sonic.Marshal(rawRequestForLogging(extraFields.RequestType, extraFields.RawRequest))
 				if err == nil {
 					entry.RawRequest = string(rawRequestBytes)
 				}

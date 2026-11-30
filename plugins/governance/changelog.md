@@ -1,3 +1,4 @@
+- [fix]: a Search or Fetch that names a model but reports no usage is not counted as a request, so a model-named empty call is free like the same call without a model [@jimaldon](https://github.com/jimaldon)
 - [fix]: a key that restricts models cannot call Search or Fetch without a model, which skipped the allowlist [@jimaldon](https://github.com/jimaldon)
 - [fix]: charge Search and Fetch calls that report a cost, which name no model and were never billed [@Radiergummi](https://github.com/Radiergummi)
 - [feat]: hold Search and Fetch to the model allowlist when they carry a routing model, and skip the model requirement when they do not [@jimaldon](https://github.com/jimaldon)

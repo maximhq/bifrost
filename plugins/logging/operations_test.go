@@ -2,6 +2,7 @@ package logging
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -7654,4 +7655,97 @@ func (a oneMCPClientAccount) GetConfigForMCPClientByName(name string) (*schemas.
 		return nil, fmt.Errorf("MCP client %s is not configured", name)
 	}
 	return a.client, nil
+}
+
+// TestPostLLMHookFetchRawRequestIsRedacted exercises what Greptile's review measured: a Fetch URL
+// with a token in its query string. The full URL goes upstream and stays in the Params column,
+// but the raw request the row persists — on a successful call and on a failed one — must carry
+// the page's identity without the token.
+func TestPostLLMHookFetchRawRequestIsRedacted(t *testing.T) {
+	const (
+		requestID = "req-fetch-raw-redacted"
+		fullURL   = "https://example.com/report?access_token=secret"
+	)
+	// The provider attaches the body it sent as the raw request, in either encoding the
+	// provider layer can hand over.
+	rawRequests := map[string]any{
+		"map body":  map[string]any{"url": fullURL},
+		"json body": []byte(`{"url":"` + fullURL + `"}`),
+	}
+
+	for name, rawRequest := range rawRequests {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name   string
+				status int
+			}{
+				{name: "successful call", status: 200},
+				{name: "failed call", status: 403},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					plugin := policyTestPlugin(nil, nil, false)
+					plugin.writeQueue = make(chan *writeQueueEntry, 1)
+
+					ctx := policyCtx(false, nil)
+					ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
+					ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, true)
+
+					request := &schemas.BifrostRequest{
+						RequestType:  schemas.FetchRequest,
+						FetchRequest: &schemas.BifrostFetchRequest{Provider: schemas.DeepSeek, URL: fullURL},
+					}
+					_, _, err := plugin.PreLLMHook(ctx, request)
+					require.NoError(t, err)
+
+					extraFields := schemas.BifrostResponseExtraFields{
+						RequestType: schemas.FetchRequest,
+						Provider:    schemas.DeepSeek,
+						RawRequest:  rawRequest,
+					}
+					if tc.status == 200 {
+						_, _, err = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{
+							FetchResponse: &schemas.BifrostFetchResponse{Title: "report", Content: "# page", ExtraFields: extraFields},
+						}, nil)
+					} else {
+						status := tc.status
+						_, _, err = plugin.PostLLMHook(ctx, nil, &schemas.BifrostError{
+							IsBifrostError: true,
+							StatusCode:     &status,
+							Error:          &schemas.ErrorField{Message: "fetch rejected"},
+							ExtraFields:    schemas.BifrostErrorExtraFields{RequestType: schemas.FetchRequest, Provider: schemas.DeepSeek, RawRequest: rawRequest},
+						})
+					}
+					require.NoError(t, err)
+
+					entry := (<-plugin.writeQueue).log
+					require.NotEmpty(t, entry.RawRequest, "raw storage is on, so the request body is kept")
+					// A JSON body is stored as its bytes, which the row carries base64'd.
+					stored := entry.RawRequest
+					if _, isBytes := rawRequest.([]byte); isBytes {
+						var encoded string
+						require.NoError(t, json.Unmarshal([]byte(entry.RawRequest), &encoded))
+						decoded, err := base64.StdEncoding.DecodeString(encoded)
+						require.NoError(t, err)
+						stored = string(decoded)
+					}
+					require.NotContains(t, stored, "secret", "the token in the URL must not reach a log column")
+					require.Contains(t, stored, "https://example.com/report", "the page the caller read is still identifiable")
+
+					// The body the provider was sent is untouched.
+					stillFull := func(vehicle any) bool {
+						switch body := vehicle.(type) {
+						case map[string]any:
+							return body["url"] == fullURL
+						case []byte:
+							return strings.Contains(string(body), "access_token=secret")
+						}
+						return false
+					}
+					if tc.status == 200 {
+						require.True(t, stillFull(rawRequest), "the upstream body keeps the full URL")
+					}
+				})
+			}
+		})
+	}
 }

@@ -10,6 +10,12 @@
 //   2. catalog/key — per-key models/blacklist/aliases. Rejects at key selection
 //                    with 400 "no keys found for provider: <p> and model: <m>".
 //
+// Search and Fetch (POST /v1/tools/{search,fetch}) run the same two gates, with one
+// difference that is theirs alone: the request names no model, so governance admits it
+// only on an access that allows every model of the provider (403 model_blocked), and key
+// selection then holds the keys to the same rule — only a key whose Models is ["*"] with
+// no blacklist serves it. Their steps are `toolsSearch` and `toolsFetch`.
+//
 // Verification:
 //   * sync — on success assert extra_fields.routing_info {provider, model, key,
 //     resolved_key_alias}; on rejection assert the error message (routing_info is
@@ -83,6 +89,9 @@ const PROVIDERS = {
     model: "gpt-4o-mini",
     keyConfig: { value: "env.AZURE_API_KEY", azure_key_config: { endpoint: "env.AZURE_ENDPOINT" } },
   },
+  // DeepSeek: standard-only, and the provider that serves Search and Fetch. Its tools
+  // routes take no model, so the key is gated on models like any other.
+  deepseek: { base: "deepseek", env: "DEEPSEEK_API_KEY", standardOnly: true, model: "deepseek-chat" },
   // Bedrock: standard-only; bedrock_key_config (IAM creds + region). Claude needs
   // the cross-region inference-profile id ("us.anthropic.…").
   bedrock: {
@@ -234,6 +243,47 @@ function routeAssertLines(sid, step, jsNameOf) {
     lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
   }
   return [...lines, ...routeHeaderLines(step, jsNameOf)];
+}
+
+// The tools routes answer in their own shape — Search with results[], Fetch with content —
+// and carry routing_info the same way chat does. A success is judged on that shape and, when
+// the step names one, on the key routing_info records; a rejection on its status, type and
+// message, as everywhere else.
+function toolsAssertLines(sid, step) {
+  if (step.expectStatus === 200) {
+    // Search answers with results[] (possibly empty: a no-match is a normal answer), Fetch
+    // with content.
+    const shape = step.type === "toolsSearch"
+      ? "if (!Array.isArray(body.results)) { throw new Error('no results in ' + pm.response.text()); }"
+      : "if (typeof body.content !== 'string') { throw new Error('no content in ' + pm.response.text()); }";
+    const lines = [
+      "if (pm.response.code !== 200) { throw new Error('tools status ' + pm.response.code + ' body ' + pm.response.text()); }",
+      "var body = pm.response.json();",
+      shape,
+      "var ri = (body.extra_fields || {}).routing_info || {};",
+    ];
+    if (step.expectKeyId != null) {
+      lines.push(`var expectedKey = ${jsKeyName(sid, step.expectKeyId)};`);
+      lines.push("if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }");
+    }
+    if (step.expectIsFallback != null) {
+      lines.push(`if (Boolean(ri.is_fallback) !== ${JSON.stringify(step.expectIsFallback)}) { throw new Error('is_fallback=' + ri.is_fallback); }`);
+    }
+    return lines;
+  }
+  const lines = [
+    `if (pm.response.code !== ${step.expectStatus}) { throw new Error('expected status ${step.expectStatus} got ' + pm.response.code + ' body ' + pm.response.text()); }`,
+    "var body = pm.response.json();",
+    "var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+  ];
+  if (step.expectErrorSubstr) {
+    lines.push(`var expectedSubstr = pm.variables.replaceIn(${JSON.stringify(step.expectErrorSubstr)});`);
+    lines.push("if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }");
+  }
+  if (step.expectErrorType) {
+    lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
+  }
+  return lines;
 }
 
 function logAssertLines(sid, step, jsNameOf) {
@@ -448,7 +498,7 @@ function expandScenario(sc) {
     }
     catalogPending = [];
   };
-  const inferenceSteps = new Set(["route", "keyDistribution", "providerDistribution"]);
+  const inferenceSteps = new Set(["route", "keyDistribution", "providerDistribution", "toolsSearch", "toolsFetch"]);
 
   for (const step of sc.steps) {
     if (inferenceSteps.has(step.type) && catalogPending.length) awaitCatalog();
@@ -531,6 +581,22 @@ function expandScenario(sc) {
         ] : null;
         items.push(item(nextId("route"), name, request("POST", url(path), body, headers),
           events(pre, singleTest(name, routeAssertLines(sid, step, jsNameOf), cleanupTarget))));
+        break;
+      }
+      // A model-less Search or Fetch. The body carries no model at all, which is the shape
+      // these two gates exist to judge; `model` names the provider (or a provider/model) the
+      // way the handler's routing field does. A step that does name one is a different case
+      // and keeps the allowlist gate ordinary model-bearing requests get.
+      case "toolsSearch":
+      case "toolsFetch": {
+        const operation = step.type === "toolsSearch" ? "search" : "fetch";
+        const name = uniq(step.label);
+        const headers = [];
+        if (step.useVk !== false) headers.push({ key: "x-bf-vk", value: `{{vkval_${sid}}}` });
+        const body = operation === "search" ? { query: step.query || "bifrost gateway" } : { url: step.url || "https://example.com/" };
+        if (step.model) body.model = step.bareModel ? step.model : `${nameOf(step.routeRef)}/${step.model}`;
+        items.push(item(nextId("tools-" + operation), name, request("POST", url(["v1", "tools", operation]), body, headers),
+          events(null, singleTest(name, toolsAssertLines(sid, step), cleanupTarget))));
         break;
       }
       case "updateKey": {
@@ -764,13 +830,32 @@ function expandScenario(sc) {
   }
   // Delete every provider the scenario created (the primary plus any extra refs).
   // The primary keeps the canonical cleanup name so failing-step jumps still hit it.
-  const refsToClean = providerRefs.length ? providerRefs : ["self"];
+  // A standard provider is a fixed, global name the instance may have configured for its
+  // own reasons, so a scenario that used one leaves it alone: deleting it would remove a
+  // provider this run did not create. Those scenarios remove the keys they added instead,
+  // after the VK that referenced them.
+  const refsToClean = (providerRefs.length ? providerRefs : ["self"]).filter((ref) => !(providerByRef[ref] || {}).std);
+  const standardKeyCleanup = [];
+  for (const step of sc.steps) {
+    if (step.type !== "addProvider") continue;
+    const ref = step.ref || "self";
+    if (!(providerByRef[ref] || {}).std) continue;
+    for (const k of step.keys || []) {
+      const cname = `cleanup: delete key ${k.id} ${ref} [${sid}]`;
+      standardKeyCleanup.push(item(`rt-${sid}-cleanup-key-${ref}-${k.id}`, cname,
+        request("DELETE", url(["api", "providers", nameOf(ref), "keys", keyId(k.id)]), null),
+        events(null, cleanupTest(cname))));
+    }
+  }
   for (const ref of refsToClean) {
     const cname = ref === "self" ? cleanupProvider : `cleanup: delete provider ${ref} [${sid}]`;
     cleanupItems.push(item(`rt-${sid}-cleanup-provider-${ref}`, cname,
       request("DELETE", url(["api", "providers", nameOf(ref)]), null),
       events(null, cleanupTest(cname))));
   }
+  // Keys go last among the created resources: once the VK and providers are gone, removing them
+  // leaves each standard provider exactly as the instance had it.
+  cleanupItems.push(...standardKeyCleanup);
 
   return {
     name: sc.title,
@@ -1320,6 +1405,78 @@ const SCENARIOS = [
       { type: "addProvider", keys: [key({ id: "k1", models: ["catwiring-alias-{{run_id}}"], aliases: { "catwiring-alias-{{run_id}}": MODEL_B } })] },
       { type: "createVK", providerConfigs: [vkProvider({ allowedModels: [MODEL_A] })] },
       { type: "route", model: "catwiring-alias-{{run_id}}", expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: "is not allowed", label: "alias of unlisted model refused (403 model_blocked)" },
+      { type: "cleanup" },
+    ],
+  },
+  // Search and Fetch name no model, so they answer to a rule of their own: governance admits one
+  // only on an access that allows every model of the provider, and key selection then excludes
+  // keys that gate models. Each scenario below pins down one half of that.
+  {
+    id: "tools-search-unrestricted",
+    title: "Search routes to a key that allows every model",
+    description: "A model-less Search on a VK that allows every model, over a key whose Models is [\"*\"], routes and records that key in routing_info.",
+    steps: [
+      { type: "addProvider", providerType: "deepseek", keys: [key({ id: "k1", models: ["*"] })] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["*"] })] },
+      { type: "toolsSearch", query: "bifrost gateway", expectStatus: 200, expectKeyId: "k1", label: "unrestricted Search routes (routing_info.key)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "tools-fetch-unrestricted",
+    title: "Fetch routes to a key that allows every model",
+    description: "The same rule on the Fetch route: a model-less Fetch on an unrestricted access, over a key whose Models is [\"*\"], routes through that key.",
+    steps: [
+      { type: "addProvider", providerType: "deepseek", keys: [key({ id: "k1", models: ["*"] })] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["*"] })] },
+      { type: "toolsFetch", url: "https://example.com/", expectStatus: 200, expectKeyId: "k1", label: "unrestricted Fetch routes (routing_info.key)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "tools-search-restricted-access",
+    title: "A model-less Search is refused when the access restricts models",
+    description: "The VK allows only one model, and a model-less Search names none to check. Governance refuses it with 403 model_blocked before any key is chosen, so a keyed allowance cannot be spent on a call it never permitted.",
+    steps: [
+      { type: "addProvider", providerType: "deepseek", keys: [key({ id: "k1", models: ["*"] })] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: [PROVIDERS.deepseek.model] })] },
+      { type: "toolsSearch", query: "bifrost gateway", expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: "requires a model", label: "model-less Search on a restricted access refused (403 model_blocked)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "tools-fetch-restricted-access",
+    title: "A model-less Fetch is refused when the access restricts models",
+    description: "The Fetch half of the same gate: a VK that allows a single model refuses a model-less Fetch with 403 model_blocked.",
+    steps: [
+      { type: "addProvider", providerType: "deepseek", keys: [key({ id: "k1", models: ["*"] })] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: [PROVIDERS.deepseek.model] })] },
+      { type: "toolsFetch", url: "https://example.com/", expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: "requires a model", label: "model-less Fetch on a restricted access refused (403 model_blocked)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "tools-fetch-key-gates-models",
+    title: "An unrestricted access cannot reach a key that gates models",
+    description: "The access allows every model, so governance admits the model-less Fetch, but its only key lists a specific model. Key selection applies the access's own rule to the key and finds nothing that allows every model, so the call is refused with 400 rather than spending through a narrowed key.",
+    steps: [
+      { type: "addProvider", providerType: "deepseek", keys: [key({ id: "k1", models: [PROVIDERS.deepseek.model] })] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["*"] })] },
+      { type: "toolsFetch", url: "https://example.com/", expectStatus: 400, expectErrorSubstr: "no keys found", label: "a key that gates models cannot serve a model-less Fetch (400)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "tools-search-key-gates-models",
+    title: "An unrestricted access cannot reach a key that blacklists models",
+    description: "The same key-selection rule on Search: a key whose blacklist names a model does not allow every model, so a model-less Search over an unrestricted access finds no usable key and is refused with 400.",
+    steps: [
+      { type: "addProvider", providerType: "deepseek", keys: [
+        key({ id: "k1", models: ["*"], blacklisted: [PROVIDERS.deepseek.model] }),
+        key({ id: "k2", models: ["*"] }),
+      ] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["*"], keyIds: ["k1"] })] },
+      { type: "toolsSearch", query: "bifrost gateway", expectStatus: 400, expectErrorSubstr: "no keys found", label: "VK pinned to a blacklisting key cannot serve a model-less Search (400)" },
       { type: "cleanup" },
     ],
   },

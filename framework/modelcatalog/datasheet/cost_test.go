@@ -7850,7 +7850,7 @@ func TestCalculateCostForUsage_LiveVoiceDuration(t *testing.T) {
 // Search and Fetch carry no model, so the catalog cannot price them. The provider reports the
 // flat fee on the response and the engine must take it before any pricing lookup.
 func TestCalculateCost_SearchUsesProviderReportedPerRequestCost(t *testing.T) {
-	s := testStoreWithPricing(nil)
+	s := testStoreWithPricing(t, nil)
 	resp := &schemas.BifrostResponse{
 		SearchResponse: &schemas.BifrostSearchResponse{
 			Usage: &schemas.BifrostLLMUsage{Cost: &schemas.BifrostCost{TotalCost: 0.00075}},
@@ -7865,7 +7865,7 @@ func TestCalculateCost_SearchUsesProviderReportedPerRequestCost(t *testing.T) {
 }
 
 func TestCalculateCost_FetchUsesProviderReportedPerRequestCost(t *testing.T) {
-	s := testStoreWithPricing(nil)
+	s := testStoreWithPricing(t, nil)
 	resp := &schemas.BifrostResponse{
 		FetchResponse: &schemas.BifrostFetchResponse{
 			Usage: &schemas.BifrostLLMUsage{Cost: &schemas.BifrostCost{TotalCost: 0.00075}},
@@ -7889,7 +7889,7 @@ func TestCalculateCost_SearchPricesFromCostPerRequestWithoutUsage(t *testing.T) 
 		Mode:           "search",
 		CostPerRequest: bifrost.Ptr(0.00075),
 	}
-	s := testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
 		makeKey(pricing.Model, pricing.Provider, pricing.Mode): pricing,
 	})
 	resp := &schemas.BifrostResponse{
@@ -7915,7 +7915,7 @@ func TestCalculateCost_EmptySearchStaysFreeWithCostPerRequestRow(t *testing.T) {
 		Mode:           "search",
 		CostPerRequest: bifrost.Ptr(0.00075),
 	}
-	s := testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
 		makeKey(pricing.Model, pricing.Provider, pricing.Mode): pricing,
 	})
 	resp := &schemas.BifrostResponse{
@@ -7941,7 +7941,7 @@ func TestCalculateCost_EmptyFetchStaysFreeWithCostPerRequestRow(t *testing.T) {
 		Mode:           "fetch",
 		CostPerRequest: bifrost.Ptr(0.00075),
 	}
-	s := testStoreWithPricing(map[string]configstoreTables.TableModelPricing{
+	s := testStoreWithPricing(t, map[string]configstoreTables.TableModelPricing{
 		makeKey(pricing.Model, pricing.Provider, pricing.Mode): pricing,
 	})
 	billed := &schemas.BifrostResponse{
