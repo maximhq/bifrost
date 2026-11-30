@@ -652,6 +652,43 @@ test.describe("Providers", () => {
       expect(saved, "saved key must be listed").toBeTruthy();
       expect(saved?.models).toEqual(["*"]);
     });
+
+    test("should add AssetFeed from the provider list and save a key", async ({
+      providersPage,
+      page,
+    }) => {
+      if (!(await providersPage.providerExists("assetfeed"))) {
+        await providersPage.addKnownProviderFromDropdown("assetfeed");
+        createdProviders.push("assetfeed");
+      }
+      await expect(providersPage.getProviderItem("assetfeed")).toBeVisible({
+        timeout: 15000,
+      });
+      await providersPage.selectProvider("assetfeed");
+
+      const keyData = createProviderKeyData({
+        name: `AssetFeed-Key-${Date.now()}`,
+        value: "af_e2e-assetfeed-key",
+        weight: 1.0,
+      });
+      createdKeys.push({ provider: "assetfeed", keyName: keyData.name });
+
+      await providersPage.addKey(keyData);
+      expect(await providersPage.keyExists(keyData.name)).toBe(true);
+
+      const keysResponse = await page.request.get("/api/providers/assetfeed/keys");
+      expect(keysResponse.ok()).toBe(true);
+      const provider = (await keysResponse.json()) as { keys: { name: string }[] };
+      expect(
+        provider.keys.some((k) => k.name === keyData.name),
+        "saved key must be listed",
+      ).toBe(true);
+
+      await page.reload();
+      await expect(providersPage.getProviderItem("assetfeed")).toBeVisible({
+        timeout: 15000,
+      });
+    });
   });
 
   test.describe("Custom Providers", () => {

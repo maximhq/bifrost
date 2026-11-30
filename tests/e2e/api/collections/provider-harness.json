@@ -352504,6 +352504,10 @@
               {
                 "key": "x-bf-passthrough-extra-params",
                 "value": "true"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
               }
             ],
             "url": {
@@ -352546,6 +352550,10 @@
               {
                 "key": "Content-Type",
                 "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
               }
             ],
             "url": {
