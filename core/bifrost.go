@@ -8828,7 +8828,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				bifrostError = recoveredErr
 				req.streamPostHooksRan = true
 			} else {
-				recovered.PopulateExtraFieldsWithRouting(req.RequestType, provider.GetProviderKey(), originalModelRequested, resolvedModel, attemptRoutingInfo)
+				recovered.PopulateExtraFields(req.RequestType, provider.GetProviderKey(), originalModelRequested, resolvedModel)
 				stream, bifrostError = newBifrostMessageChan(recovered), nil
 			}
 		}
