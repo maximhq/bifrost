@@ -26,8 +26,11 @@ type TableAgentRegistration struct {
 	ForwardAcceptedCredentialOverridesAuth bool                  `gorm:"column:forward_accepted_credential_overrides_auth;not null;default:false"`
 	DiscoveryAuth                          *schemas.UpstreamAuth `gorm:"serializer:json;type:text"`
 	CredentialOrigins                      []string              `gorm:"serializer:json;type:text"`
-	RequirePublicTarget                    bool                  `gorm:"not null;default:false"`
-	RuntimeAuth                            *schemas.UpstreamAuth `gorm:"serializer:json;type:text"`
+	// AllowedCallerHeaders is NULL on rows written before the column existed, which reads as ["*"].
+	AllowedCallerHeaders []string              `gorm:"serializer:json;type:text"`
+	DeniedCallerHeaders  []string              `gorm:"serializer:json;type:text"`
+	RequirePublicTarget  bool                  `gorm:"not null;default:false"`
+	RuntimeAuth          *schemas.UpstreamAuth `gorm:"serializer:json;type:text"`
 	// EncryptionStatus records whether the persisted secrets are ciphertext, so
 	// rows written before encryption was enabled remain readable.
 	EncryptionStatus string `gorm:"type:varchar(20);default:'plain_text'"`

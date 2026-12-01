@@ -6025,6 +6025,23 @@ func TestMigrationAddAgentDestinationPolicyColumns(t *testing.T) {
 	require.NoError(t, migrationAddAgentDestinationPolicyColumns(context.Background(), db, testMigrationLogger))
 }
 
+func TestMigrationAddAgentCallerHeaderLists(t *testing.T) {
+	db := setupTestDB(t)
+	require.NoError(t, db.Exec("CREATE TABLE config_agent_registrations (name TEXT PRIMARY KEY, agent_card_url TEXT NOT NULL)").Error)
+	require.NoError(t, db.Exec("INSERT INTO config_agent_registrations (name, agent_card_url) VALUES (?, ?)", "existing", "https://cards.example.com").Error)
+	require.NoError(t, migrationAddAgentCallerHeaderLists(context.Background(), db, testMigrationLogger))
+	require.True(t, db.Migrator().HasColumn(&tables.TableAgentRegistration{}, "allowed_caller_headers"))
+	require.True(t, db.Migrator().HasColumn(&tables.TableAgentRegistration{}, "denied_caller_headers"))
+	var row struct {
+		AllowedCallerHeaders *string
+		DeniedCallerHeaders  *string
+	}
+	require.NoError(t, db.Table("config_agent_registrations").Select("allowed_caller_headers, denied_caller_headers").First(&row).Error)
+	require.Nil(t, row.AllowedCallerHeaders, "existing rows keep NULL, which reads as the default")
+	require.Nil(t, row.DeniedCallerHeaders)
+	require.NoError(t, migrationAddAgentCallerHeaderLists(context.Background(), db, testMigrationLogger))
+}
+
 // TestDropAgentRegistrationOptions preserves registrations and protocol tenants during upgrade.
 func TestDropAgentRegistrationOptions(t *testing.T) {
 	db := setupTestDB(t)

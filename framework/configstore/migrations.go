@@ -630,6 +630,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"widen_batch_jobs_id_and_batch_id"}, run: migrationWidenProviderJobIDColumns},
 	{IDs: []string{"add_avatar_pricing_columns"}, run: migrationAddAvatarPricingColumns},
 	{IDs: []string{"add_raw_request_response_mode_column"}, run: migrationAddRawRequestResponseModeColumn},
+	{IDs: []string{"add_agent_caller_header_lists"}, run: migrationAddAgentCallerHeaderLists},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -17032,6 +17033,30 @@ func migrationAddAgentDestinationPolicyColumns(ctx context.Context, db *gorm.DB,
 		},
 		Rollback: func(*gorm.DB) error {
 			return fmt.Errorf("add_agent_destination_policy_columns is non-rollbackable: removing destination permissions would discard security policy")
+		},
+	})
+}
+
+// migrationAddAgentCallerHeaderLists adds the caller header allowlist and
+// denylist. Existing rows keep NULL, which reads as the defaults.
+func migrationAddAgentCallerHeaderLists(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	const migrationName = "add_agent_caller_header_lists"
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, column := range []string{"allowed_caller_headers", "denied_caller_headers"} {
+				if err := addColumnIfNotExists(tx, logger, &tables.TableAgentRegistration{}, column); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: removing the lists would forward caller headers an administrator blocked", migrationName)
 		},
 	})
 }

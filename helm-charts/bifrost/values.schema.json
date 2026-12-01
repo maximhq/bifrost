@@ -5868,6 +5868,17 @@
                 "items": { "type": "string", "pattern": "^https?://[^@/?#\\s]+$" },
                 "description": "Additional HTTP(S) origins permitted to receive runtime credentials and client certificates. The card origin is permitted automatically."
               },
+              "allowed_caller_headers": {
+                "type": "array",
+                "items": { "type": "string" },
+                "default": ["*"],
+                "description": "Caller-supplied headers forwarded to the upstream agent: header names or regex:<pattern> entries, [\"*\"] (the default) for all, [] for none. A plain cookie or proxy-authorization entry lifts Bifrost's default block on that header."
+              },
+              "denied_caller_headers": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Caller-supplied headers never forwarded to the upstream agent, even if allowed_caller_headers names them. [\"*\"] blocks every caller header. Defaults to empty."
+              },
               "virtual_key_ids": {
                 "type": "array",
                 "items": { "type": "string" },

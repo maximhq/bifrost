@@ -461,6 +461,8 @@ type AgentRegistrationFileConfig struct {
 	DiscoveryAuth                          *schemas.UpstreamAuth `json:"discovery_auth,omitempty"`
 	RuntimeAuth                            *schemas.UpstreamAuth `json:"runtime_auth,omitempty"`
 	CredentialOrigins                      []string              `json:"credential_origins,omitempty"`
+	AllowedCallerHeaders                   schemas.WhiteList     `json:"allowed_caller_headers"` // omitted means ["*"]
+	DeniedCallerHeaders                    schemas.BlackList     `json:"denied_caller_headers,omitempty"`
 	VirtualKeyIDs                          []string              `json:"virtual_key_ids,omitempty"`
 }
 
@@ -480,8 +482,10 @@ func (a *AgentRegistrationFileConfig) validate() error {
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
 		return errors.New("agent_card_url must be an absolute HTTP(S) URL without user info")
 	}
-	_, err = agent.ValidateCredentialOrigins(a.CredentialOrigins)
-	return err
+	if _, err = agent.ValidateCredentialOrigins(a.CredentialOrigins); err != nil {
+		return err
+	}
+	return agent.ValidateCallerHeaderLists(a.AllowedCallerHeaders, a.DeniedCallerHeaders)
 }
 
 // toRegistration converts a file declaration into the domain model the
@@ -495,6 +499,10 @@ func (a *AgentRegistrationFileConfig) toRegistration() *schemas.AgentRegistratio
 	ids := slices.Clone(a.VirtualKeyIDs)
 	sort.Strings(ids)
 	origins, _ := agent.ValidateCredentialOrigins(a.CredentialOrigins)
+	allowedCallerHeaders := slices.Clone(a.AllowedCallerHeaders)
+	if allowedCallerHeaders == nil {
+		allowedCallerHeaders = schemas.WhiteList{"*"}
+	}
 	now := time.Now().UTC()
 	return &schemas.AgentRegistration{
 		Name:                                   strings.TrimSpace(a.Name),
@@ -506,6 +514,8 @@ func (a *AgentRegistrationFileConfig) toRegistration() *schemas.AgentRegistratio
 		DiscoveryAuth:                          a.DiscoveryAuth,
 		RuntimeAuth:                            a.RuntimeAuth,
 		CredentialOrigins:                      origins,
+		AllowedCallerHeaders:                   allowedCallerHeaders,
+		DeniedCallerHeaders:                    slices.Clone(a.DeniedCallerHeaders),
 		VirtualKeyIDs:                          ids,
 		CreatedAt:                              now,
 		UpdatedAt:                              now,
