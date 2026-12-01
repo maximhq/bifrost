@@ -605,7 +605,7 @@ on a request the cache does not answer takes a provider-harness case as well, an
 hand-over includes its provider-harness command too.
 
 **Routing issues** take routing harness cases instead of provider-harness cases: anything
-about routing rules, model routers or the complexity router, the model catalog and key
+about model routers, conditional or classifier, the model catalog and key
 aliases, a model named without a provider, virtual key routing and governance load
 balancing, key selection, key pins or direct keys, session affinity, fallbacks and retries,
 or `routing_info` and the routing log. Plan the cases from
