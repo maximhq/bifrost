@@ -1172,3 +1172,36 @@ func BenchmarkResolveKeyWorkloadIdentityInlineWarm(b *testing.B) {
 		_ = provider.resolveKey(ctx, &k)
 	}
 }
+
+// The auth_scheme option must cost a request that does not use it nothing beyond a nil check:
+// the plain provider and a custom provider without the option build the same headers map as
+// before, and the bearer case builds a map of the same size.
+func BenchmarkAnthropicRequestHeaders(b *testing.B) {
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-ant-static")}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	custom := func(scheme schemas.CustomProviderAuthScheme) *AnthropicProvider {
+		return NewAnthropicProvider(&schemas.ProviderConfig{
+			NetworkConfig: schemas.NetworkConfig{BaseURL: "http://127.0.0.1:9", DefaultRequestTimeoutInSeconds: 30},
+			CustomProviderConfig: &schemas.CustomProviderConfig{
+				CustomProviderKey: "compatible-host",
+				BaseProviderType:  schemas.Anthropic,
+				AuthScheme:        scheme,
+			},
+		}, truncationTestLogger{})
+	}
+	for _, tc := range []struct {
+		name     string
+		provider *AnthropicProvider
+	}{
+		{"Standard", newWIFTestProvider("http://127.0.0.1:9")},
+		{"CustomDefault", custom(schemas.CustomProviderAuthSchemeDefault)},
+		{"CustomBearer", custom(schemas.CustomProviderAuthSchemeBearer)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = tc.provider.anthropicRequestHeaders(ctx, key)
+			}
+		})
+	}
+}

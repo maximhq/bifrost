@@ -4537,3 +4537,28 @@ func TestListKeys_NeverReturnsASecretValue(t *testing.T) {
 		})
 	}
 }
+
+// auth_scheme is accepted only as "bearer" on an Anthropic-type custom provider; an unknown
+// value, or the option on another base type, is refused so it cannot be stored and then ignored.
+func TestCustomProviderAuthSchemeError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		config  *schemas.CustomProviderConfig
+		wantErr string
+	}{
+		{name: "no custom provider config"},
+		{name: "scheme omitted", config: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI}},
+		{name: "bearer on anthropic", config: &schemas.CustomProviderConfig{BaseProviderType: schemas.Anthropic, AuthScheme: schemas.CustomProviderAuthSchemeBearer}},
+		{name: "unknown scheme", config: &schemas.CustomProviderConfig{BaseProviderType: schemas.Anthropic, AuthScheme: "basic"}, wantErr: "auth_scheme must be"},
+		{name: "bearer on openai", config: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, AuthScheme: schemas.CustomProviderAuthSchemeBearer}, wantErr: "base_provider_type is anthropic"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := customProviderAuthSchemeError(tc.config)
+			if tc.wantErr == "" {
+				require.Empty(t, got)
+				return
+			}
+			require.Contains(t, got, tc.wantErr)
+		})
+	}
+}

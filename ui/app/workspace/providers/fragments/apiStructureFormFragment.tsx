@@ -84,6 +84,8 @@ export function ApiStructureFormFragment({ provider }: Props) {
 				custom_provider_config: {
 					base_provider_type: data.base_provider_type as unknown as BaseProvider,
 					is_key_less: data.is_key_less ?? false,
+					// Not editable in this form; carried over so a save here does not clear it.
+					auth_scheme: provider.custom_provider_config?.auth_scheme,
 					does_not_send_done_marker: data.does_not_send_done_marker ?? false,
 					wait_for_usage: data.wait_for_usage ?? false,
 					allowed_requests: data.allowed_requests,
