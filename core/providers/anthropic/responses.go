@@ -4841,9 +4841,15 @@ func (req *AnthropicMessageRequest) ToBifrostResponsesRequest(ctx *schemas.Bifro
 					Summary:   summary,
 				}
 			} else if req.Thinking.BudgetTokens != nil {
-				// Fallback: convert budget_tokens to effort
+				// Fallback: convert budget_tokens to effort, measured against the
+				// request's max_tokens; the model's output ceiling stands in only
+				// when the request carries none.
+				budgetCeiling := req.MaxTokens
+				if budgetCeiling <= 0 {
+					budgetCeiling = providerUtils.GetMaxOutputTokensOrDefault(provider, model, AnthropicDefaultMaxTokens)
+				}
 				params.Reasoning = &schemas.ResponsesParametersReasoning{
-					Effort:    schemas.Ptr(providerUtils.GetReasoningEffortFromBudgetTokens(*req.Thinking.BudgetTokens, MinimumReasoningMaxTokens, providerUtils.GetMaxOutputTokensOrDefault(provider, model, AnthropicDefaultMaxTokens))),
+					Effort:    schemas.Ptr(providerUtils.GetReasoningEffortFromBudgetTokens(*req.Thinking.BudgetTokens, MinimumReasoningMaxTokens, budgetCeiling)),
 					MaxTokens: req.Thinking.BudgetTokens,
 					Summary:   summary,
 				}
