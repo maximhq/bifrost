@@ -407,6 +407,21 @@ func sendPayloadDecodeError(ctx *fasthttp.RequestCtx) {
 	SendError(ctx, fasthttp.StatusBadRequest, "Invalid request payload")
 }
 
+// customProviderAuthSchemeError returns a message when a custom provider config names an
+// auth scheme Bifrost does not know, or sets one on a base provider that does not read it.
+func customProviderAuthSchemeError(config *schemas.CustomProviderConfig) string {
+	if config == nil || config.AuthScheme == schemas.CustomProviderAuthSchemeDefault {
+		return ""
+	}
+	if config.AuthScheme != schemas.CustomProviderAuthSchemeBearer {
+		return "custom_provider_config.auth_scheme must be \"bearer\" or omitted"
+	}
+	if config.BaseProviderType != "" && config.BaseProviderType != schemas.Anthropic {
+		return "custom_provider_config.auth_scheme is only supported when base_provider_type is anthropic"
+	}
+	return ""
+}
+
 func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 	var payload providerCreatePayload
 	if err := sonic.Unmarshal(ctx.PostBody(), &payload); err != nil {
@@ -431,6 +446,10 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 		// check if base provider is a supported base provider
 		if !bifrost.IsSupportedBaseProvider(payload.CustomProviderConfig.BaseProviderType) {
 			SendError(ctx, fasthttp.StatusBadRequest, "BaseProviderType must be a standard provider")
+			return
+		}
+		if msg := customProviderAuthSchemeError(payload.CustomProviderConfig); msg != "" {
+			SendError(ctx, fasthttp.StatusBadRequest, msg)
 			return
 		}
 	}
@@ -615,6 +634,11 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	var bodyFields map[string]json.RawMessage
 	if err := sonic.Unmarshal(ctx.PostBody(), &bodyFields); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, "Invalid request payload")
+		return
+	}
+
+	if msg := customProviderAuthSchemeError(payload.CustomProviderConfig); msg != "" {
+		SendError(ctx, fasthttp.StatusBadRequest, msg)
 		return
 	}
 

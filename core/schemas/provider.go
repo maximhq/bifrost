@@ -618,15 +618,32 @@ func (ar *AllowedRequests) IsOperationAllowed(operation RequestType) bool {
 	}
 }
 
+// CustomProviderAuthScheme selects the header a custom provider's static key is sent in.
+type CustomProviderAuthScheme string
+
+const (
+	// CustomProviderAuthSchemeDefault keeps the base provider's own header (x-api-key for Anthropic).
+	CustomProviderAuthSchemeDefault CustomProviderAuthScheme = ""
+	// CustomProviderAuthSchemeBearer sends the key as "Authorization: Bearer <key>", for
+	// Anthropic-compatible hosts that do not accept x-api-key.
+	CustomProviderAuthSchemeBearer CustomProviderAuthScheme = "bearer"
+)
+
+// UsesBearerAuth reports whether a static key should go out as an Authorization bearer token.
+func (cpc *CustomProviderConfig) UsesBearerAuth() bool {
+	return cpc != nil && cpc.AuthScheme == CustomProviderAuthSchemeBearer
+}
+
 // CustomProviderConfig represent custom provider config
 type CustomProviderConfig struct {
-	CustomProviderKey     string                 `json:"-"`                                // Custom provider key, internally set by Bifrost
-	IsKeyLess             bool                   `json:"is_key_less"`                      // Whether the custom provider requires a key (not allowed for Bedrock)
-	BaseProviderType      ModelProvider          `json:"base_provider_type"`               // Base provider type
-	AllowedRequests       *AllowedRequests       `json:"allowed_requests,omitempty"`       // Allowed requests for the custom provider
-	RequestPathOverrides  map[RequestType]string `json:"request_path_overrides,omitempty"` // Mapping of request type to its custom path which will override the default path of the provider (not allowed for Bedrock)
-	DoesNotSendDoneMarker bool                   `json:"does_not_send_done_marker"`        // Upstream ends its SSE stream after finish_reason without sending data: [DONE]
-	WaitForUsage          bool                   `json:"wait_for_usage"`                   // With DoesNotSendDoneMarker, keep reading past finish_reason so the trailing usage-only chunk is not dropped (#7143). A silent upstream then ends on network_config.stream_idle_timeout_in_seconds
+	CustomProviderKey     string                   `json:"-"`                                // Custom provider key, internally set by Bifrost
+	IsKeyLess             bool                     `json:"is_key_less"`                      // Whether the custom provider requires a key (not allowed for Bedrock)
+	AuthScheme            CustomProviderAuthScheme `json:"auth_scheme,omitempty"`            // How a static key is sent upstream; empty keeps the base provider's default (only read by Anthropic-type providers)
+	BaseProviderType      ModelProvider            `json:"base_provider_type"`               // Base provider type
+	AllowedRequests       *AllowedRequests         `json:"allowed_requests,omitempty"`       // Allowed requests for the custom provider
+	RequestPathOverrides  map[RequestType]string   `json:"request_path_overrides,omitempty"` // Mapping of request type to its custom path which will override the default path of the provider (not allowed for Bedrock)
+	DoesNotSendDoneMarker bool                     `json:"does_not_send_done_marker"`        // Upstream ends its SSE stream after finish_reason without sending data: [DONE]
+	WaitForUsage          bool                     `json:"wait_for_usage"`                   // With DoesNotSendDoneMarker, keep reading past finish_reason so the trailing usage-only chunk is not dropped (#7143). A silent upstream then ends on network_config.stream_idle_timeout_in_seconds
 }
 
 // IsOperationAllowed checks if a specific operation is allowed for this custom provider
