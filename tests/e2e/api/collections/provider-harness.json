@@ -371650,6 +371650,238 @@
       ]
     },
     {
+      "name": "412. FastAPI detail error message propagation (fastapi-detail-error) (#10182)",
+      "description": "Local fixture regression, no live provider calls. Start tests/e2e/api/runners/provider-error-fixture.mjs, start an isolated gateway on tests/e2e/api/provider_config/provider-error-fixture.config.json, and run make run-provider-harness-test with PROVIDER_ERROR_FIXTURE=1 (or providerErrorFixture=1, or ENV_FILE=/path/to/env.json containing {\"values\":[{\"key\":\"providerErrorFixture\",\"value\":\"1\",\"enabled\":true}]}); every case is skipped otherwise. Sends chat completions and responses requests targeting openai/upstream-400-detail, which answers HTTP 400 {\"detail\": \"...\"}, and asserts error.message preserves the complete FastAPI detail string.",
+      "item": [
+        {
+          "name": "[EXPECT-400] 412.1 openai/upstream-400-detail POST /v1/chat/completions propagates FastAPI detail in error.message (fastapi-detail-error) - #10182",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "var expectedDetail = 'Error: 400 - Bad Request - {\"object\":\"error\",\"message\":\"The input exceeds context length.\",\"type\":\"BadRequestError\",\"code\":400}';",
+                  "pm.test('FastAPI detail error propagates completely into error.message', function () {",
+                  "  pm.expect(j.error, pm.response.text()).to.be.an('object');",
+                  "  pm.expect(j.error.message, pm.response.text()).to.be.a('string');",
+                  "  pm.expect(j.error.message.trim(), pm.response.text()).to.eql(expectedDetail);",
+                  "  pm.expect(j.error.message, pm.response.text()).to.not.include('provider API error');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-400-detail\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] 412.2 openai/upstream-400-detail POST /openai/v1/chat/completions propagates FastAPI detail in error.message (fastapi-detail-error) - #10182",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "var expectedDetail = 'Error: 400 - Bad Request - {\"object\":\"error\",\"message\":\"The input exceeds context length.\",\"type\":\"BadRequestError\",\"code\":400}';",
+                  "pm.test('FastAPI detail error propagates completely into error.message', function () {",
+                  "  pm.expect(j.error, pm.response.text()).to.be.an('object');",
+                  "  pm.expect(j.error.message, pm.response.text()).to.be.a('string');",
+                  "  pm.expect(j.error.message.trim(), pm.response.text()).to.eql(expectedDetail);",
+                  "  pm.expect(j.error.message, pm.response.text()).to.not.include('provider API error');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-400-detail\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] 412.3 openai/upstream-400-detail POST /v1/responses propagates FastAPI detail in error.message (fastapi-detail-error) - #10182",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var j = pm.response.json();",
+                  "var expectedDetail = 'Error: 400 - Bad Request - {\"object\":\"error\",\"message\":\"The input exceeds context length.\",\"type\":\"BadRequestError\",\"code\":400}';",
+                  "pm.test('FastAPI detail error propagates completely into error.message', function () {",
+                  "  pm.expect(j.error, pm.response.text()).to.be.an('object');",
+                  "  pm.expect(j.error.message, pm.response.text()).to.be.a('string');",
+                  "  pm.expect(j.error.message.trim(), pm.response.text()).to.eql(expectedDetail);",
+                  "  pm.expect(j.error.message, pm.response.text()).to.not.include('provider API error');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-400-detail\",\n  \"input\": \"hi\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "414. Repeated passthrough request headers (#10434)",
+      "description": "Regression coverage for #10434. The Anthropic passthrough request sends the computer-use and prompt-caching beta values as separate anthropic-beta header lines. Before the fix, the later value overwrote the computer-use beta and Anthropic rejected the computer_20251124 tool. After the fix, both values reach the provider in wire order. Run with FEATURE=\"repeated passthrough request headers\".",
+      "item": [
+        {
+          "name": "anthropic claude-sonnet-4-6 passthrough keeps both repeated anthropic-beta values - #10434",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "computer-use-2025-11-24"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "prompt-caching-2024-07-31"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"claude-sonnet-4-6\",\n  \"max_tokens\": 128,\n  \"tools\": [\n    {\n      \"type\": \"computer_20251124\",\n      \"name\": \"computer\",\n      \"display_width_px\": 1024,\n      \"display_height_px\": 768\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"any\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"Take a screenshot of the desktop.\",\n          \"cache_control\": {\n            \"type\": \"ephemeral\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic_passthrough/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic_passthrough",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('repeated beta headers reach Anthropic', function () { pm.expect(pm.response.code, pm.response.text().slice(0, 800)).to.equal(200); });",
+                  "var j = pm.response.json();",
+                  "pm.test('model answered with a computer tool_use', function () { var t = (j.content || []).filter(function (b) { return b.type === 'tool_use' && b.name === 'computer'; })[0]; pm.expect(t, 'no computer tool_use: ' + pm.response.text().slice(0, 800)).to.be.an('object'); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "394. Bedrock invoke routes carry Claude Code safeguards (bedrock invoke safeguards)",
       "description": "Claude Code in Bedrock mode (CLAUDE_CODE_USE_BEDROCK=1, ANTHROPIC_BEDROCK_BASE_URL=<bifrost>/bedrock) sends the auto-mode classifier request as a top-level `safeguards` array on /bedrock/model/{id}/invoke and /invoke-with-response-stream. Two gaps lost it: BedrockConverseRequest.ToBifrostResponsesRequest rebuilt ExtraParams from a fixed key list without `safeguards`, so it never reached InvokeModel; and the invoke egress (ToBedrockInvokeMessagesResponse, toAnthropicInvokeStreamBytes) never emitted `safeguard_results`. Bedrock answers a valid classifier_context with safeguard_results [{type: dangerous_tool_use, status: {type: available, ...}}] (top-level when unary, message_delta.delta when streamed) and rejects an invalid one with a ValidationException. A model gated off InvokeModel (Haiku 4.5) stays on Converse, which has no safeguards slot, so the Converse builders (Responses and chat) drop the field even with x-bf-passthrough-extra-params, where Bedrock would otherwise answer 400. Red before the fix: no safeguard_results on cases 1-2, the invalid payload returns 200 on case 3, and the /anthropic and /v1/chat/completions Haiku cases return 400 because safeguards reached Converse. The /bedrock invoke Haiku case pins that the new ingress forwarding cannot regress into a Converse 400. Go pins: TestInvokeIngress_UnsupportedModelDropsSafeguardsOnConverse, TestChatConverse_UnsupportedModelDropsSafeguards.",
       "item": [
