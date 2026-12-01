@@ -3,33 +3,14 @@ package handlers
 import (
 	"context"
 	"maps"
-	"sort"
 	"strings"
 
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 )
 
-// The sort_by values for the Budget and Rate Limits columns, which the handler orders itself.
-const (
-	virtualKeySortBudgetUsed        = "budget_used"
-	virtualKeySortBudgetSpent       = "budget_spent"
-	virtualKeySortRateLimitUsed     = "rate_limit_used"
-	virtualKeySortRateLimitTokens   = "rate_limit_tokens"
-	virtualKeySortRateLimitRequests = "rate_limit_requests"
-)
-
 // virtualKeyUsageSortBatch is how many key rows one read of a usage sort loads.
 const virtualKeyUsageSortBatch = 10000
-
-// isVirtualKeyUsageSort reports whether sortBy orders by budget or rate-limit usage.
-func isVirtualKeyUsageSort(sortBy string) bool {
-	switch sortBy {
-	case virtualKeySortBudgetUsed, virtualKeySortBudgetSpent, virtualKeySortRateLimitUsed, virtualKeySortRateLimitTokens, virtualKeySortRateLimitRequests:
-		return true
-	}
-	return false
-}
 
 // SetExternalGovernanceBatchResolver injects the batched governance resolver the usage sorts use.
 func (h *GovernanceHandler) SetExternalGovernanceBatchResolver(resolver ExternalGovernanceBatchResolver) {
@@ -111,10 +92,10 @@ func (h *GovernanceHandler) loadVirtualKeysForUsageSort(ctx context.Context, par
 // displayGovernanceForSort returns, per key id, the budgets and rate limit the list response
 // carries for it: its own, or the access-profile ones applyExternalBudgets swaps in. A resolver
 // error falls back to the per-key resolver, then to the key's own rows, as applyExternalBudgets does.
-func (h *GovernanceHandler) displayGovernanceForSort(ctx context.Context, vks []configstoreTables.TableVirtualKey) map[string]ExternalVKGovernance {
-	out := make(map[string]ExternalVKGovernance, len(vks))
+func (h *GovernanceHandler) displayGovernanceForSort(ctx context.Context, vks []configstoreTables.TableVirtualKey) map[string]ExternalGovernance {
+	out := make(map[string]ExternalGovernance, len(vks))
 	for i := range vks {
-		out[vks[i].ID] = ExternalVKGovernance{Budgets: vks[i].Budgets, RateLimit: vks[i].RateLimit}
+		out[vks[i].ID] = ExternalGovernance{Budgets: vks[i].Budgets, RateLimit: vks[i].RateLimit}
 	}
 	if h.externalGovernanceBatchResolver != nil {
 		external, err := h.externalGovernanceBatchResolver(ctx, virtualKeyPtrs(vks))
@@ -140,89 +121,15 @@ func (h *GovernanceHandler) displayGovernanceForSort(ctx context.Context, vks []
 		for j := range ext.Budgets {
 			budgets[j] = ext.Budgets[j].TableBudget
 		}
-		out[vks[i].ID] = ExternalVKGovernance{Budgets: budgets, RateLimit: ext.RateLimit}
+		out[vks[i].ID] = ExternalGovernance{Budgets: budgets, RateLimit: ext.RateLimit}
 	}
 	return out
 }
 
-// usageSortKey is one key's position in a usage sort: whether it has anything to compare, then a
-// primary and a secondary value.
-type usageSortKey struct {
-	present            bool
-	primary, secondary float64
-}
-
-// budgetUsage is how full a key's fullest budget is, against its limit with any active override,
-// and the most spent on any one budget.
-func budgetUsage(budgets []configstoreTables.TableBudget) (present bool, used, spent float64) {
-	for i := range budgets {
-		b := &budgets[i]
-		present = true
-		if limit := b.EffectiveMaxLimit(); limit > 0 {
-			used = max(used, b.CurrentUsage/limit)
-		}
-		spent = max(spent, b.CurrentUsage)
-	}
-	return present, used, spent
-}
-
-// rateLimitUsage is a rate limit's usage per dimension. A dimension counts only when it has a
-// positive max limit, the same rule the Rate Limits cell uses to draw a bar.
-func rateLimitUsage(rl *configstoreTables.TableRateLimit) (hasTokens, hasRequests bool, tokenShare, requestShare, tokens, requests float64) {
-	if rl == nil {
-		return
-	}
-	if rl.TokenMaxLimit != nil && *rl.TokenMaxLimit > 0 {
-		hasTokens = true
-		tokens = float64(rl.TokenCurrentUsage)
-		tokenShare = tokens / float64(*rl.TokenMaxLimit)
-	}
-	if rl.RequestMaxLimit != nil && *rl.RequestMaxLimit > 0 {
-		hasRequests = true
-		requests = float64(rl.RequestCurrentUsage)
-		requestShare = requests / float64(*rl.RequestMaxLimit)
-	}
-	return
-}
-
-// usageSortKeyFor builds a key's sort position for sortBy.
-func usageSortKeyFor(gov ExternalVKGovernance, sortBy string) usageSortKey {
-	switch sortBy {
-	case virtualKeySortBudgetUsed, virtualKeySortBudgetSpent:
-		present, used, spent := budgetUsage(gov.Budgets)
-		if sortBy == virtualKeySortBudgetSpent {
-			return usageSortKey{present, spent, used}
-		}
-		return usageSortKey{present, used, spent}
-	}
-	hasTokens, hasRequests, tokenShare, requestShare, tokens, requests := rateLimitUsage(gov.RateLimit)
-	switch sortBy {
-	case virtualKeySortRateLimitTokens:
-		return usageSortKey{hasTokens, tokens, tokenShare}
-	case virtualKeySortRateLimitRequests:
-		return usageSortKey{hasRequests, requests, requestShare}
-	}
-	return usageSortKey{hasTokens || hasRequests, max(tokenShare, requestShare), min(tokenShare, requestShare)}
-}
-
-// sortVirtualKeysByUsage orders keys by sortBy's primary value, then its secondary, then id. Keys
-// with nothing to compare go last in either direction.
-func sortVirtualKeysByUsage(vks []configstoreTables.TableVirtualKey, shown map[string]ExternalVKGovernance, sortBy string, desc bool) {
-	keys := make(map[string]usageSortKey, len(vks))
-	for i := range vks {
-		keys[vks[i].ID] = usageSortKeyFor(shown[vks[i].ID], sortBy)
-	}
-	sort.SliceStable(vks, func(i, j int) bool {
-		a, b := keys[vks[i].ID], keys[vks[j].ID]
-		if a.present != b.present {
-			return a.present
-		}
-		if a.primary != b.primary {
-			return (a.primary < b.primary) != desc
-		}
-		if a.secondary != b.secondary {
-			return (a.secondary < b.secondary) != desc
-		}
-		return vks[i].ID < vks[j].ID
-	})
+// sortVirtualKeysByUsage orders keys by the usage sortBy names, from what the list shows for each.
+func sortVirtualKeysByUsage(vks []configstoreTables.TableVirtualKey, shown map[string]ExternalGovernance, sortBy string, desc bool) {
+	SortListRows(vks, func(vk *configstoreTables.TableVirtualKey) ListSortKey {
+		gov := shown[vk.ID]
+		return UsageSortKey(gov.Budgets, []*configstoreTables.TableRateLimit{gov.RateLimit}, sortBy)
+	}, func(vk *configstoreTables.TableVirtualKey) string { return vk.ID }, desc)
 }

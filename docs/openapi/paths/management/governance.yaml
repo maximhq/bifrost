@@ -719,10 +719,11 @@ teams:
     description: |
       Returns a list of all teams.
 
-      **Pagination:** without `limit`, `offset` or `search`, the response holds every
-      team. Any of the three switches to the paged path: one page of at most 100 teams,
-      25 by default, ordered by `created_at` ascending. A `limit` above 100 is clamped
-      to 100 without an error. Page with `offset` until `offset >= total_count`.
+      **Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds
+      every team. Any of the four switches to the paged path: one page of at most 100
+      teams, 25 by default, ordered by `sort_by` when it is set and by `created_at`
+      ascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page
+      with `offset` until `offset >= total_count`.
     tags:
       - Governance
     parameters:
@@ -752,6 +753,23 @@ teams:
         description: Case-insensitive substring match against the team name
         schema:
           type: string
+      - name: sort_by
+        in: query
+        description: >-
+          Field to sort by. `member_count` and `customer_count` need Enterprise. `budget_used` is the fullest budget's share of its limit plus any active override,
+          `budget_spent` the most spent on one budget, `rate_limit_used` the fuller of the token and request
+          windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used. Usage sorts
+          compare an access profile's limits when one governs the team, and rows with nothing to compare
+          come last in either order. Each row still shows the team's own budgets and rate limit.
+        schema:
+          type: string
+          enum: [name, created_at, virtual_key_count, member_count, customer_count, budget_used, budget_spent, rate_limit_used, rate_limit_tokens, rate_limit_requests]
+      - name: order
+        in: query
+        description: Sort direction
+        schema:
+          type: string
+          enum: [asc, desc]
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -762,6 +780,8 @@ teams:
           application/json:
             schema:
               $ref: "../../schemas/management/governance.yaml#/ListTeamsResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
       '503':
@@ -968,10 +988,11 @@ customers:
     description: |
       Returns a list of all customers.
 
-      **Pagination:** without `limit`, `offset` or `search`, the response holds every
-      customer. Any of the three switches to the paged path: one page of at most 100
-      customers, 25 by default, ordered by `created_at` ascending. A `limit` above 100
-      is clamped to 100 without an error. Page with `offset` until `offset >= total_count`.
+      **Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds
+      every customer. Any of the four switches to the paged path: one page of at most 100
+      customers, 25 by default, ordered by `sort_by` when it is set and by `created_at`
+      ascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page
+      with `offset` until `offset >= total_count`.
     tags:
       - Governance
     parameters:
@@ -996,6 +1017,23 @@ customers:
         description: Case-insensitive substring match against the customer name
         schema:
           type: string
+      - name: sort_by
+        in: query
+        description: >-
+          Field to sort by. `budget_used` is the fullest budget's share of its limit plus any active override,
+          `budget_spent` the most spent on one budget, `rate_limit_used` the fuller of the token and request
+          windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used. Usage sorts
+          compare an access profile's limits when one governs the customer, and rows with nothing to compare
+          come last in either order. Each row still shows the customer's own budgets and rate limit.
+        schema:
+          type: string
+          enum: [name, created_at, team_count, virtual_key_count, budget_used, budget_spent, rate_limit_used, rate_limit_tokens, rate_limit_requests]
+      - name: order
+        in: query
+        description: Sort direction
+        schema:
+          type: string
+          enum: [asc, desc]
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []
@@ -1006,6 +1044,8 @@ customers:
           application/json:
             schema:
               $ref: "../../schemas/management/governance.yaml#/ListCustomersResponse"
+      "400":
+        $ref: "../../openapi.yaml#/components/responses/BadRequest"
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
       '503':
