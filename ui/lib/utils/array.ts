@@ -13,3 +13,34 @@ export const isArrayEqual = <T>(array1: T[], array2: T[]): boolean => {
 export const isArrayOverlapping = <T>(array1: T[], array2: T[]): boolean => {
 	return array1?.some((value) => array2.includes(value));
 };
+// parseListWithRegexEntriesFromText splits a comma-separated list whose entries may be
+// `regex:<pattern>`. A comma inside an open (), [] or {} of a regex entry belongs to the
+// pattern (as in `regex:x-[a,b]` or `regex:x-a{1,3}`), so it does not end the entry.
+export const parseListWithRegexEntriesFromText = (text?: string): string[] => {
+	if (!text) return [];
+	const entries: string[] = [];
+	let current = "";
+	let depth = 0;
+	let escaped = false;
+	for (const char of text) {
+		const inRegex = current.trimStart().startsWith("regex:");
+		if (char === "," && depth === 0) {
+			entries.push(current);
+			current = "";
+			continue;
+		}
+		current += char;
+		if (!inRegex) continue;
+		if (escaped) {
+			escaped = false;
+		} else if (char === "\\") {
+			escaped = true;
+		} else if (char === "(" || char === "[" || char === "{") {
+			depth++;
+		} else if ((char === ")" || char === "]" || char === "}") && depth > 0) {
+			depth--;
+		}
+	}
+	entries.push(current);
+	return entries.map((item) => item.trim()).filter((item) => item.length > 0);
+};

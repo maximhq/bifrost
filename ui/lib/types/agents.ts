@@ -112,6 +112,8 @@ export interface AgentRegistrationView {
 	discovery_auth?: AgentUpstreamAuth;
 	runtime_auth?: AgentUpstreamAuth;
 	credential_origins?: string[];
+	allowed_caller_headers: string[];
+	denied_caller_headers?: string[];
 	virtual_key_ids?: string[];
 	created_at: string;
 	updated_at: string;
@@ -161,10 +163,15 @@ export interface CreateAgentRequest {
 	runtime_auth?: AgentUpstreamAuth;
 	virtual_key_ids?: string[];
 	credential_origins?: string[];
+	// Caller headers forwarded upstream; defaults to ["*"] when omitted, [] forwards none.
+	allowed_caller_headers?: string[];
+	// Caller headers never forwarded, even when allowed.
+	denied_caller_headers?: string[];
 }
 
 // PUT is a full replacement. Every field, including empty collections, must be
-// sent or the stored value is removed.
+// sent or the stored value is removed. The exception is the caller header
+// lists: an omitted list keeps its stored value.
 export type UpdateAgentRequest = Omit<CreateAgentRequest, "name" | "enabled"> & {
 	agent_card_url: string;
 	enabled: boolean;

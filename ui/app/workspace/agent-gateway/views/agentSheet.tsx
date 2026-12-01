@@ -27,6 +27,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { AuthFields, TLSFields, authSummary, emptyAuth, emptySecret, hasTLS, normalizeAuth } from "./agentAuthFields";
 import { AgentCardPreview } from "@/components/agents/agentCardPreview";
 import { AgentEndpoints } from "./agentEndpoints";
+import { parseListWithRegexEntriesFromText } from "@/lib/utils/array";
 import { withBasePath } from "@/lib/utils/basePath";
 
 const AGENT_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -237,6 +238,15 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 		credentialOrigins.map((origin) => origin.value.trim()),
 	);
 	const [credentialOriginsOpen, setCredentialOriginsOpen] = useState((agent?.credential_origins?.length ?? 0) > 0);
+	const initialAllowedCallerHeadersText = (agent?.allowed_caller_headers ?? ["*"]).join(", ");
+	const initialDeniedCallerHeadersText = (agent?.denied_caller_headers ?? []).join(", ");
+	const [allowedCallerHeadersText, setAllowedCallerHeadersText] = useState(initialAllowedCallerHeadersText);
+	const [deniedCallerHeadersText, setDeniedCallerHeadersText] = useState(initialDeniedCallerHeadersText);
+	const allowedCallerHeaders = parseListWithRegexEntriesFromText(allowedCallerHeadersText);
+	const deniedCallerHeaders = parseListWithRegexEntriesFromText(deniedCallerHeadersText);
+	const callerHeadersRestricted = !(allowedCallerHeaders.length === 1 && allowedCallerHeaders[0] === "*") || deniedCallerHeaders.length > 0;
+	const [callerHeadersOpen, setCallerHeadersOpen] = useState(callerHeadersRestricted);
+	const liftsGlobalDenylist = allowedCallerHeaders.some((header) => ["cookie", "proxy-authorization"].includes(header.toLowerCase()));
 	const { data: vksData } = useGetVirtualKeysQuery({ limit: 1000 });
 	const vkById = new Map((vksData?.virtual_keys ?? []).map((virtualKey) => [virtualKey.id, virtualKey]));
 	const { data: coreConfig } = useGetCoreConfigQuery({ fromDB: true });
@@ -336,6 +346,10 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 			runtime_auth: normalizeAuth({ ...runtimeAuth, advanced: manualMode }),
 			virtual_key_ids: virtualKeyIds,
 			credential_origins: credentialOrigins.map((origin) => origin.value.trim()).filter(Boolean),
+			// An unchanged list is omitted on edit so the server keeps it as stored: the
+			// comma-separated text cannot round-trip a regex entry that contains a comma.
+			allowed_caller_headers: agent && allowedCallerHeadersText === initialAllowedCallerHeadersText ? undefined : allowedCallerHeaders,
+			denied_caller_headers: agent && deniedCallerHeadersText === initialDeniedCallerHeadersText ? undefined : deniedCallerHeaders,
 		};
 		try {
 			if (agent)
@@ -718,6 +732,42 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 								</>
 							)}
 						</SettingRow>
+						<OptionGroup
+							title={t("agentGateway.sheet.callerHeaders")}
+							tooltip={t("agentGateway.sheet.callerHeadersHelp")}
+							summary={callerHeadersRestricted ? t("agentGateway.sheet.callerHeadersRestricted") : t("agentGateway.sheet.callerHeadersAll")}
+							open={callerHeadersOpen}
+							onOpenChange={setCallerHeadersOpen}
+							testId="agent-caller-headers-toggle"
+						>
+							<div className="space-y-2">
+								<Label htmlFor="agent-allowed-caller-headers-input">{t("agentGateway.sheet.allowedCallerHeaders")}</Label>
+								<Input
+									id="agent-allowed-caller-headers-input"
+									value={allowedCallerHeadersText}
+									onChange={(event) => setAllowedCallerHeadersText(event.target.value)}
+									placeholder={t("agentGateway.sheet.allowedCallerHeadersPlaceholder")}
+									data-testid="agent-allowed-caller-headers-input"
+								/>
+								<p className="text-muted-foreground text-xs">{t("agentGateway.sheet.allowedCallerHeadersHelp")}</p>
+								{liftsGlobalDenylist && (
+									<p className="text-destructive text-xs" data-testid="agent-caller-headers-cookie-warning">
+										{t("agentGateway.sheet.callerHeadersCookieWarning")}
+									</p>
+								)}
+							</div>
+							<div className="space-y-2">
+								<Label htmlFor="agent-denied-caller-headers-input">{t("agentGateway.sheet.deniedCallerHeaders")}</Label>
+								<Input
+									id="agent-denied-caller-headers-input"
+									value={deniedCallerHeadersText}
+									onChange={(event) => setDeniedCallerHeadersText(event.target.value)}
+									placeholder={t("agentGateway.sheet.deniedCallerHeadersPlaceholder")}
+									data-testid="agent-denied-caller-headers-input"
+								/>
+								<p className="text-muted-foreground text-xs">{t("agentGateway.sheet.deniedCallerHeadersHelp")}</p>
+							</div>
+						</OptionGroup>
 						<SettingRow
 							label={t("agentGateway.sheet.manual")}
 							description={t("agentGateway.sheet.manualHelp")}
