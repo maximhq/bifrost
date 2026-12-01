@@ -81508,6 +81508,81 @@
         }
       }
     },
+    "/api/logs/app-icons": {
+      "get": {
+        "operationId": "listAppIcons",
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Dashboard:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "List custom app logos",
+        "description": "Returns the logo uploaded for each custom app label, without the\nmatching patterns, so dashboards can show logos to viewers who cannot\nread the mappings themselves.\n",
+        "tags": [
+          "Logging"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "icons"
+                  ],
+                  "properties": {
+                    "icons": {
+                      "type": "array",
+                      "description": "One logo per custom app label, taken from the oldest mapping that has one",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "app",
+                          "logo",
+                          "logo_mime"
+                        ],
+                        "properties": {
+                          "app": {
+                            "type": "string",
+                            "description": "App label the logo belongs to"
+                          },
+                          "logo": {
+                            "type": "string",
+                            "format": "byte",
+                            "description": "Base64-encoded logo image"
+                          },
+                          "logo_mime": {
+                            "type": "string",
+                            "description": "MIME type of `logo`, for example `image/png`"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/mcp-logs": {
       "get": {
         "operationId": "getMCPLogs",
