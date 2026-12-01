@@ -1376,6 +1376,10 @@ func buildCompleteLogEntryFromPending(pending *PendingLogData) *logstore.Log {
 		VideoEditInputParsed:        pending.InitialData.VideoEditInput,
 		PassthroughRequestBody:      pending.InitialData.PassthroughRequestBody,
 	}
+	// A stream's early chunks may already have named the response. Carrying the ID on every
+	// row built from the pending entry covers the terminal row and the partial row written
+	// when an idle entry is evicted, so a later cancellation still finds it on the row.
+	applyPendingProviderResponseID(entry, pending)
 	if pending.ParentRequestID != "" {
 		entry.ParentRequestID = &pending.ParentRequestID
 	}
@@ -1523,8 +1527,8 @@ func rememberStreamProviderResponseID(pending *PendingLogData, result *schemas.B
 	}
 }
 
-// applyPendingProviderResponseID records the ID kept from a stream's earlier chunks when the
-// terminal hook call did not supply one: an interrupted stream, or a final chunk without an ID.
+// applyPendingProviderResponseID copies the ID kept from a stream's earlier chunks onto a row
+// built from the pending entry. A final chunk that names an ID overwrites it afterwards.
 func applyPendingProviderResponseID(entry *logstore.Log, pending *PendingLogData) {
 	if entry == nil || pending == nil || entry.ProviderResponseID != nil || pending.ProviderResponseID == "" {
 		return

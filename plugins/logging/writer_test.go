@@ -2930,6 +2930,76 @@ func TestPostLLMHookInterruptedStreamKeepsProviderResponseID(t *testing.T) {
 	}
 }
 
+// TestEvictedStreamKeepsProviderResponseIDThroughCancellation covers a stream that idles past
+// pendingLogTTL after the provider named its response and is cancelled afterwards. The evicted
+// partial row must carry the ID, and the reconciling update from the terminal call, which runs
+// on a fresh pending entry with no ID, must leave it in place.
+func TestEvictedStreamKeepsProviderResponseIDThroughCancellation(t *testing.T) {
+	store := newTestStore(t)
+	disabled := true
+	plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	const requestID = "req-evicted-stream-response-id"
+	responseID := "resp_5f4e3d2c1b0a"
+
+	ctx := evictionRequestCtx(requestID)
+	if _, _, err := plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesStreamRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-5",
+			Params:   &schemas.ResponsesParameters{},
+		},
+	}); err != nil {
+		t.Fatalf("PreLLMHook() error = %v", err)
+	}
+	created := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Response:    &schemas.BifrostResponsesResponse{ID: &responseID, Model: "gpt-5"},
+		ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ResponsesStreamRequest, Provider: schemas.OpenAI},
+	}}
+	if _, _, err := plugin.PostLLMHook(ctx, created, nil); err != nil {
+		t.Fatalf("PostLLMHook(first chunk) error = %v", err)
+	}
+
+	pendingVal, ok := plugin.pendingLogsEntries.Load(requestID)
+	if !ok {
+		t.Fatal("expected pending entry after the first chunk")
+	}
+	pending := pendingVal.(*PendingLogData)
+	stale := time.Now().Add(-pendingLogTTL - time.Minute)
+	pending.CreatedAt = stale
+	pending.LastActivity.Store(stale.UnixNano())
+	plugin.cleanupStalePendingLogs()
+	if _, still := plugin.pendingLogsEntries.Load(requestID); still {
+		t.Fatal("expected the idle pending entry evicted")
+	}
+
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	cancelled := &schemas.BifrostError{
+		Error:       &schemas.ErrorField{Message: "context canceled"},
+		ExtraFields: schemas.BifrostErrorExtraFields{RequestType: schemas.ResponsesStreamRequest, Provider: schemas.OpenAI},
+	}
+	if _, _, err := plugin.PostLLMHook(ctx, nil, cancelled); err != nil {
+		t.Fatalf("PostLLMHook(terminal) error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), requestID)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status == "success" || row.Status == "processing" {
+		t.Fatalf("expected the cancellation reconciled onto the row, got status %q", row.Status)
+	}
+	if row.ProviderResponseID == nil || *row.ProviderResponseID != responseID {
+		t.Fatalf("provider_response_id = %v, want %q", row.ProviderResponseID, responseID)
+	}
+}
+
 // BenchmarkRememberStreamProviderResponseID records what a non-final stream chunk pays to keep
 // the first response ID: one accessor call until an ID is held, one comparison after, no allocation.
 func BenchmarkRememberStreamProviderResponseID(b *testing.B) {
