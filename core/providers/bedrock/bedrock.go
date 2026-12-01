@@ -101,21 +101,9 @@ func NewBedrockProvider(config *schemas.ProviderConfig, logger schemas.Logger) (
 	if logger != nil && !config.NetworkConfig.AllowPrivateNetwork {
 		providerName := providerUtils.GetProviderName(schemas.Bedrock, config.CustomProviderConfig)
 		var warned sync.Once
-		warnOnPrivateDial := func(transport *http.Transport) {
-			dial := transport.DialContext
-			transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				conn, err := dial(ctx, network, addr)
-				if blocked, ok := err.(*providerUtils.DialBlockedError); ok && blocked.Reason == providerUtils.DialBlockedPrivate {
-					warned.Do(func() {
-						logger.Warn("%s: upstream dial blocked: %v", providerName, blocked)
-					})
-				}
-				return conn, err
-			}
-		}
-		warnOnPrivateDial(transport)
+		warnOnPrivateDial(transport, providerName, logger, &warned)
 		if realtimeTransport != transport {
-			warnOnPrivateDial(realtimeTransport)
+			warnOnPrivateDial(realtimeTransport, providerName, logger, &warned)
 		}
 	}
 
@@ -168,6 +156,20 @@ func NewBedrockProvider(config *schemas.ProviderConfig, logger schemas.Logger) (
 		sendBackRawRequest:    config.SendBackRawRequest,
 		sendBackRawResponse:   config.SendBackRawResponse,
 	}, nil
+}
+
+func warnOnPrivateDial(transport *http.Transport, providerName schemas.ModelProvider, logger schemas.Logger, warned *sync.Once) {
+	dial := transport.DialContext
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		var blocked *providerUtils.DialBlockedError
+		if errors.As(err, &blocked) && blocked.Reason == providerUtils.DialBlockedPrivate {
+			warned.Do(func() {
+				logger.Warn("%s: upstream dial blocked: %v", providerName, blocked)
+			})
+		}
+		return conn, err
+	}
 }
 
 // newBedrockHTTPTransport returns an independent transport; enabling HTTP/2 mutates it and its TLS config.
