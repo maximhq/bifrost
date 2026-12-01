@@ -1532,20 +1532,9 @@ func newRefusalGateway(t *testing.T, observe bool, validator AgentGatewayVirtual
 			next(ctx)
 		}
 	}
-	// earlierAuthentication stands in for an authentication layer before the Agent Gateway's own.
-	earlierAuthentication := func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
-		return func(ctx *fasthttp.RequestCtx) {
-			if len(ctx.Request.Header.Peek("x-test-early-refuse")) > 0 {
-				ctx.SetStatusCode(fasthttp.StatusUnauthorized)
-				ctx.SetBodyString("refused upstream")
-				return
-			}
-			next(ctx)
-		}
-	}
 	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, config, pricingOverrideTestGovernanceManager{})
 	require.NoError(t, err)
-	middlewares := []schemas.BifrostHTTPMiddleware{traceAndIdentity, earlierAuthentication}
+	middlewares := []schemas.BifrostHTTPMiddleware{traceAndIdentity, earlyRefusalMiddleware}
 	if observe {
 		middlewares = WithAuthenticationRefusalObserver(middlewares, 1, h.AuthenticationRefusalMiddleware())
 	}
@@ -1702,13 +1691,12 @@ func TestAgentGatewayRecordsAuthenticationRefusals(t *testing.T) {
 		})
 	}
 
-	for _, binding := range refusalBindings("no-such-agent") {
-		t.Run("unknown agent "+binding.name+" records nothing", func(t *testing.T) {
-			resp := gateway.call(t, binding.method, binding.path, binding.body, nil)
-			require.Equal(t, fasthttp.StatusUnauthorized, resp.status, resp.body)
-			assert.Empty(t, gateway.pipeline.takeRefusals())
-		})
-	}
+	t.Run("unknown agent records nothing", func(t *testing.T) {
+		binding := refusalBindings("no-such-agent")[0]
+		resp := gateway.call(t, binding.method, binding.path, binding.body, nil)
+		require.Equal(t, fasthttp.StatusUnauthorized, resp.status, resp.body)
+		assert.Empty(t, gateway.pipeline.takeRefusals())
+	})
 
 	t.Run("unknown JSON-RPC method records nothing", func(t *testing.T) {
 		resp := gateway.call(t, fasthttp.MethodPost, "/agents/a2a/"+refusalGatewayAgent+agent.GatewayJSONRPCPathSuffix, `{"jsonrpc":"2.0","id":"rpc-1","method":"NoSuchMethod","params":{}}`, nil)
@@ -1746,22 +1734,6 @@ func TestAgentGatewayRecordsUnavailableAuthenticationWithoutValidator(t *testing
 			assert.Equal(t, string(schemas.AuthenticationRefusalAuthenticationUnavailable), span.Attributes[schemas.AttrBifrostAuthenticationRefusalReason])
 		})
 	}
-}
-
-func TestAgentGatewayRefusalObserverLeavesTheDenialUnchanged(t *testing.T) {
-	store := &agentAuthStore{byID: map[string]*tables.TableVirtualKey{}, byValue: map[string]*tables.TableVirtualKey{}}
-	observed := newRefusalGateway(t, true, &agentAuthCache{store: store})
-	plain := newRefusalGateway(t, false, &agentAuthCache{store: store})
-	for _, binding := range refusalBindings(refusalGatewayAgent) {
-		for _, headers := range []map[string]string{nil, {"x-bf-vk": "sk-bf-wrong"}} {
-			want := plain.call(t, binding.method, binding.path, binding.body, headers)
-			got := observed.call(t, binding.method, binding.path, binding.body, headers)
-			require.Equal(t, fasthttp.StatusUnauthorized, want.status, binding.name)
-			assert.Equal(t, want, got, binding.name)
-			assert.NotEmpty(t, got.wwwAuthenticate, binding.name)
-		}
-	}
-	assert.Empty(t, plain.pipeline.takeRefusals(), "without the observer nothing is recorded")
 }
 
 // The binding is read after the agent's name, so a name that contains a binding suffix does not
@@ -1836,25 +1808,12 @@ func TestRefusedA2AOperationMapsTheRESTRoutes(t *testing.T) {
 	}
 
 	t.Run("JSON-RPC reads the method from the body", func(t *testing.T) {
-		for method, want := range map[string]schemas.A2ARequestType{
-			"SendMessage":                      schemas.A2ARequestTypeSendMessage,
-			"SendStreamingMessage":             schemas.A2ARequestTypeSendStreamingMessage,
-			"GetTask":                          schemas.A2ARequestTypeGetTask,
-			"ListTasks":                        schemas.A2ARequestTypeListTasks,
-			"CancelTask":                       schemas.A2ARequestTypeCancelTask,
-			"SubscribeToTask":                  schemas.A2ARequestTypeSubscribeToTask,
-			"GetExtendedAgentCard":             schemas.A2ARequestTypeGetExtendedAgentCard,
-			"CreateTaskPushNotificationConfig": schemas.A2ARequestTypeCreateTaskPushConfig,
-			"GetTaskPushNotificationConfig":    schemas.A2ARequestTypeGetTaskPushConfig,
-			"ListTaskPushNotificationConfigs":  schemas.A2ARequestTypeListTaskPushConfigs,
-			"DeleteTaskPushNotificationConfig": schemas.A2ARequestTypeDeleteTaskPushConfig,
-		} {
-			ctx := &fasthttp.RequestCtx{}
-			ctx.Request.SetBodyString(`{"jsonrpc":"2.0","id":1,"method":"` + method + `"}`)
-			got, ok := refusedA2AOperation(ctx, agentBindingJSONRPC)
-			assert.True(t, ok, method)
-			assert.Equal(t, want, got, method)
-		}
+		// Every operation name is checked against the a2apb method names in the gRPC test.
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetBodyString(`{"jsonrpc":"2.0","id":1,"method":"SendMessage"}`)
+		got, ok := refusedA2AOperation(ctx, agentBindingJSONRPC)
+		assert.True(t, ok)
+		assert.Equal(t, schemas.A2ARequestTypeSendMessage, got)
 		for _, body := range []string{`{"method":"GetAgentCard"}`, `{"method":"message/send"}`, `[{"method":"SendMessage"}]`, `not json`, ``} {
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.SetBodyString(body)

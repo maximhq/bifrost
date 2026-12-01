@@ -321,7 +321,7 @@ func TestAgentGatewayGRPCRecordsAuthenticationRefusals(t *testing.T) {
 	t.Cleanup(tracer.Stop)
 	newServer := func(validator AgentGatewayVirtualKeyValidator) *AgentGatewayGRPCServer {
 		return &AgentGatewayGRPCServer{
-			manager:    gateway.manager,
+			runtime:    gateway.manager,
 			config:     gateway.config,
 			validator:  validator,
 			baseDomain: "a2a.example",
