@@ -321,6 +321,7 @@ type toolsListResult struct {
 type callParams struct {
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Meta      json.RawMessage `json:"_meta,omitempty"`
 }
 
 type contentBlock struct {
@@ -531,6 +532,7 @@ func (s *Server) handleToolsCall(req *request, identity string, f Faults) handle
 	}
 
 	s.counters.call(tool.Name, identity)
+	s.counters.callMeta(tool.Name, params.Meta)
 
 	// A per-tool fault has already replaced the server-wide set in f (see
 	// Server.callFaults), so one broken tool on an otherwise healthy server

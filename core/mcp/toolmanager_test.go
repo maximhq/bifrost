@@ -1971,3 +1971,50 @@ func TestExecuteTool_ForwardsGatewayCallerMeta(t *testing.T) {
 	assert.Equal(t, "acme", seen.Load().AdditionalFields["tenant_id"])
 	assert.Equal(t, "00-abc-01", seen.Load().AdditionalFields["traceparent"])
 }
+
+// Fields Bifrost sets on the upstream call's _meta win over the caller's.
+func TestWithCallerMeta_BifrostFieldsWin(t *testing.T) {
+	own := &mcpgo.Meta{ProgressToken: "bifrost-token", AdditionalFields: map[string]any{"trace": "bifrost"}}
+	got := withCallerMeta(own, map[string]any{"trace": "caller", "tenant_id": "acme"})
+	assert.Equal(t, "bifrost-token", got.ProgressToken)
+	assert.Equal(t, map[string]any{"trace": "bifrost", "tenant_id": "acme"}, got.AdditionalFields)
+	assert.Equal(t, map[string]any{"trace": "bifrost"}, own.AdditionalFields, "the call's own _meta is not modified")
+}
+
+// BenchmarkCallUpstreamTool measures one relayed tools/call to an in-process upstream with and without
+// caller _meta.
+func BenchmarkCallUpstreamTool(b *testing.B) {
+	s := server.NewMCPServer("bench-upstream", "1.0.0", server.WithToolCapabilities(true))
+	s.AddTool(mcpgo.NewTool("echo"), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("ok"), nil
+	})
+	ts := httptest.NewServer(server.NewStreamableHTTPServer(s))
+	defer ts.Close()
+	conn, err := client.NewStreamableHttpClient(ts.URL)
+	require.NoError(b, err)
+	defer conn.Close()
+	ctx := context.Background()
+	require.NoError(b, conn.Start(ctx))
+	_, err = conn.Initialize(ctx, mcpgo.InitializeRequest{})
+	require.NoError(b, err)
+
+	for _, bc := range []struct {
+		name string
+		meta map[string]any
+	}{{"no_caller_meta", nil}, {"caller_meta", map[string]any{"tenant_id": "acme", "traceparent": "00-abc-01"}}} {
+		b.Run(bc.name, func(b *testing.B) {
+			callCtx := ctx
+			if bc.meta != nil {
+				callCtx = context.WithValue(ctx, schemas.BifrostContextKeyMCPCallerMeta, bc.meta)
+			}
+			call := mcpgo.CallToolRequest{Request: mcpgo.Request{Method: string(mcpgo.MethodToolsCall)}, Params: mcpgo.CallToolParams{Name: "echo"}}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := CallUpstreamTool(callCtx, conn, call, true); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
