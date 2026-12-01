@@ -352,4 +352,4 @@ bifrost:
 
 Adding an origin does not grant private-network access, and adding a host to the network allowlist does not approve a different runtime origin. If the card or OAuth server is also private, include its destination in `a2aPrivateAllowlist` too. See [Agent Gateway authentication](/features/agent-gateway/authentication#additional-agent-endpoints) for credentials and TLS examples.
 
-Agent entries use the config.json field names unchanged, including `credential_origins`; the client value uses the chart's camelCase name. Registrations are reconciled at startup. See [source-of-truth behavior](/deployment-guides/config-json/source-of-truth) before managing the same agent through Helm and the dashboard.
+Agent entries use the config.json field names unchanged, including `credential_origins`, `allowed_caller_headers` and `denied_caller_headers`; the client value uses the chart's camelCase name. Registrations are reconciled at startup. See [source-of-truth behavior](/deployment-guides/config-json/source-of-truth) before managing the same agent through Helm and the dashboard.

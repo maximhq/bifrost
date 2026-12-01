@@ -254,6 +254,48 @@ For an agent that relies entirely on the forwarded credential, enable **Configur
 
 Once your agent reuses the caller's credential, [attach the correlation headers](./integrating-your-agent#attach-the-correlation-headers) to its model and tool calls too. These headers let you follow the calls from the agent's task in **Agent Logs**.
 
+## Choose which caller headers reach the agent
+
+Bifrost forwards the headers your application sends with a request, so the agent can read values such as a tenant ID or a trace header. Two lists on each registration choose which of those caller headers reach the agent:
+
+| Field | Default | Empty list | `["*"]` |
+| --- | --- | --- | --- |
+| `allowed_caller_headers` | `["*"]` | Forward no caller headers | Forward every caller header |
+| `denied_caller_headers` | `[]` | Block nothing | Block every caller header |
+
+Entries are header names, matched case-insensitively, or `regex:<pattern>` entries that match header names the pattern fully matches, as in MCP's allowed extra headers. A caller header is forwarded when all of these hold:
+
+1. It does not match `denied_caller_headers`. The denylist wins, so a header in both lists is blocked.
+2. It matches `allowed_caller_headers`.
+3. It is not `Cookie` or `Proxy-Authorization`, which Bifrost withholds by default, unless the allowlist names that header exactly. `*` and `regex:` entries never forward them.
+
+With the defaults, an agent forwards the same headers it always has.
+
+<Warning>
+Allowing `cookie` forwards the caller's whole `Cookie` header, including Bifrost session cookies, to the agent. Allow it only for an agent you trust with them.
+</Warning>
+
+Some headers are outside both lists:
+
+- Hop-by-hop headers (`Connection` and the headers it names, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`) and `x-bf-vk` are never forwarded as caller headers. The allowlist rejects them; to send the caller's credential, [forward Bifrost authentication](#forward-the-callers-bifrost-authentication).
+- `A2A-Extensions` is a protocol header and is forwarded under any list, so extension negotiation keeps working.
+- The credentials Bifrost sends itself (request authentication and the forwarded Bifrost authentication) are never filtered, even when a list names their header.
+
+In the registration form, expand **Caller headers** and enter comma-separated values in **Allowed headers** and **Blocked headers**. Leave **Allowed headers** empty to forward no caller headers.
+
+Through the API or `config.json`, set the fields on the registration:
+
+```json
+{
+  "allowed_caller_headers": ["x-tenant-id", "regex:^x-trace-.*$"],
+  "denied_caller_headers": ["x-trace-secret"]
+}
+```
+
+An update that omits a list keeps its stored value, unlike the registration's other fields. Send `[]` to clear the denylist, or `["*"]` to forward every caller header again.
+
+The lists apply to every binding (JSON-RPC, HTTP+JSON, gRPC) and every upstream transport, for unary and streaming calls.
+
 ## TLS and certificates
 
 Expand **TLS and certificates** for card authentication or request authentication. Each connection has its own settings.

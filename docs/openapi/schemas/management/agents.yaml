@@ -39,6 +39,27 @@ AgentCreateRequest:
         and optional port; paths, userinfo, queries, and fragments are forbidden.
         Private destinations also need permission in a2a_private_allowlist.
         Nonempty values require dashboard authentication.
+    allowed_caller_headers:
+      type: array
+      items:
+        type: string
+      description: >
+        Caller-supplied headers forwarded to the upstream agent. Entries match header
+        names case-insensitively; a regex:<pattern> entry matches names the pattern fully
+        matches. ["*"] forwards every caller header and [] forwards none. A plain cookie
+        or proxy-authorization entry lifts Bifrost's default block on that header;
+        "*" and regex entries never do. Hop-by-hop headers and x-bf-vk are rejected.
+        Neither list affects A2A-Extensions or the credentials Bifrost sends itself.
+        Defaults to ["*"] when omitted.
+    denied_caller_headers:
+      type: array
+      items:
+        type: string
+      description: >
+        Caller-supplied headers never forwarded to the upstream agent, even when
+        allowed_caller_headers names them. Same matching as allowed_caller_headers;
+        ["*"] blocks every caller header.
+        Defaults to [] when omitted.
     virtual_key_ids:
       type: array
       items:
@@ -147,6 +168,27 @@ AgentUpdateRequest:
         and optional port; paths, userinfo, queries, and fragments are forbidden.
         Private destinations also need permission in a2a_private_allowlist.
         Nonempty values require dashboard authentication. Omit or send [] to clear.
+    allowed_caller_headers:
+      type: array
+      items:
+        type: string
+      description: >
+        Caller-supplied headers forwarded to the upstream agent. Entries match header
+        names case-insensitively; a regex:<pattern> entry matches names the pattern fully
+        matches. ["*"] forwards every caller header and [] forwards none. A plain cookie
+        or proxy-authorization entry lifts Bifrost's default block on that header;
+        "*" and regex entries never do. Hop-by-hop headers and x-bf-vk are rejected.
+        Neither list affects A2A-Extensions or the credentials Bifrost sends itself.
+        Omit to keep the stored list.
+    denied_caller_headers:
+      type: array
+      items:
+        type: string
+      description: >
+        Caller-supplied headers never forwarded to the upstream agent, even when
+        allowed_caller_headers names them. Same matching as allowed_caller_headers;
+        ["*"] blocks every caller header.
+        Omit to keep the stored list; send [] to clear it.
     virtual_key_ids:
       type: array
       items:
@@ -155,7 +197,8 @@ AgentUpdateRequest:
   required:
   - agent_card_url
   - enabled
-  description: Full replacement. Omitted optional fields are cleared. Masked credential placeholders preserve
+  description: Full replacement. Omitted optional fields are cleared, except allowed_caller_headers and
+    denied_caller_headers, which keep their stored values when omitted. Masked credential placeholders preserve
     stored secrets.
 AgentInspectRequest:
   type: object
@@ -528,6 +571,25 @@ AgentRegistrationView:
       description: >
         Additional origins permitted for all runtime requests and their credentials.
         The card origin is permitted automatically.
+    allowed_caller_headers:
+      type: array
+      items:
+        type: string
+      description: >
+        Caller-supplied headers forwarded to the upstream agent. Entries match header
+        names case-insensitively; a regex:<pattern> entry matches names the pattern fully
+        matches. ["*"] forwards every caller header and [] forwards none. A plain cookie
+        or proxy-authorization entry lifts Bifrost's default block on that header;
+        "*" and regex entries never do. Hop-by-hop headers and x-bf-vk are rejected.
+        Neither list affects A2A-Extensions or the credentials Bifrost sends itself.
+    denied_caller_headers:
+      type: array
+      items:
+        type: string
+      description: >
+        Caller-supplied headers never forwarded to the upstream agent, even when
+        allowed_caller_headers names them. Same matching as allowed_caller_headers;
+        ["*"] blocks every caller header.
     virtual_key_ids:
       type: array
       items:
@@ -546,6 +608,7 @@ AgentRegistrationView:
   - allow_by_default
   - forward_accepted_credential
   - forward_accepted_credential_overrides_auth
+  - allowed_caller_headers
   - created_at
   - updated_at
   description: Persisted registration with upstream secret values redacted.

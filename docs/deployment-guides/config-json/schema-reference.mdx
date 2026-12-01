@@ -140,6 +140,8 @@ Declare A2A registrations in the top-level `agents` array. Registrations are rec
 | `enabled` | boolean | `true` | Enable the registration. |
 | `allow_by_default` | boolean | `false` | Allow identified callers without an explicit agent grant. |
 | `credential_origins` | array of strings | `[]` | Up to 32 unique additional runtime origins. Include scheme and optional port, without a path, userinfo, query, or fragment. The card origin is automatically permitted. |
+| `allowed_caller_headers` | array of strings | `["*"]` | Caller headers forwarded to the agent: header names or `regex:<pattern>` entries, `["*"]` for all, `[]` for none. See [caller headers](/features/agent-gateway/authentication#choose-which-caller-headers-reach-the-agent). |
+| `denied_caller_headers` | array of strings | `[]` | Caller headers never forwarded, even when allowed. `["*"]` blocks every caller header. |
 | `discovery_auth` | object | None | Authentication and TLS settings for card discovery. |
 | `runtime_auth` | object | None | Authentication and TLS settings for runtime requests. |
 | `forward_accepted_credential` | boolean | `false` | Forward the accepted caller credential to the agent. |
