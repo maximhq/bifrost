@@ -48239,6 +48239,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -49702,6 +49706,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -51176,6 +51184,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -52668,6 +52680,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -54033,6 +54049,10 @@
                       "resource": {
                         "type": "string",
                         "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                      },
+                      "audience": {
+                        "type": "string",
+                        "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                       }
                     },
                     "allOf": [
@@ -105720,7 +105740,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Dashboard:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Get model usage histogram",
-        "description": "Returns time-bucketed model usage with success/error breakdown.\n",
+        "description": "Returns time-bucketed model usage with success/error breakdown.\nSeries are keyed by wire model. With `group_by=model` they are keyed by\ncanonical model name, falling back to the wire model.\n",
         "tags": [
           "Logging"
         ],
@@ -106071,6 +106091,19 @@
             "description": "Exact lookup on a log ID (which is the request ID). Takes precedence over the time range — start_time/end_time/period are ignored when it is set. roots_only is ignored too, so an ID naming a fallback child returns that child rather than collapsing it into its root.",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "description": "How models are grouped. `model_provider` is the default grouping.\n`model` merges usage across providers by canonical model name (from the\nkey alias config), falling back to the wire model.\n",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "model_provider",
+                "model"
+              ],
+              "default": "model_provider"
             }
           }
         ],
@@ -110471,7 +110504,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Dashboard:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Get model usage rankings",
-        "description": "Returns models ranked by usage with trend percentages versus the previous\ncomparable period. Accepts the same filter parameters as the histogram\nendpoints.\n",
+        "description": "Returns models ranked by usage with trend percentages versus the previous\ncomparable period. Accepts the same filter parameters as the histogram\nendpoints.\n\nBy default there is one row per wire model and provider. With\n`group_by=model` there is one row per canonical model name (falling back\nto the wire model); each row lists its `providers` and leaves `provider`\nempty.\n",
         "tags": [
           "Logging"
         ],
@@ -110842,6 +110875,19 @@
               "type": "boolean",
               "default": false
             }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "description": "How models are grouped. `model_provider` is the default grouping.\n`model` merges usage across providers by canonical model name (from the\nkey alias config), falling back to the wire model.\n",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "model_provider",
+                "model"
+              ],
+              "default": "model_provider"
+            }
           }
         ],
         "security": [
@@ -110867,10 +110913,23 @@
                             "description": "Aggregated stats for a single model over the query period",
                             "properties": {
                               "model": {
-                                "type": "string"
+                                "type": "string",
+                                "description": "Wire model, or the canonical model name when `group_by=model`"
+                              },
+                              "canonical_model_name": {
+                                "type": "string",
+                                "description": "Canonical model name from the key alias config, when set"
                               },
                               "provider": {
-                                "type": "string"
+                                "type": "string",
+                                "description": "Empty when `group_by=model`"
+                              },
+                              "providers": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                },
+                                "description": "Sorted providers that served this model; set only when `group_by=model`"
                               },
                               "total_requests": {
                                 "type": "integer",
@@ -112170,6 +112229,19 @@
               "type": "boolean",
               "default": false
             }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "description": "How models are grouped. `model_provider` is the default grouping.\n`model` merges usage across providers by canonical model name (from the\nkey alias config), falling back to the wire model.\n",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "model_provider",
+                "model"
+              ],
+              "default": "model_provider"
+            }
           }
         ],
         "security": [
@@ -112608,10 +112680,23 @@
                                     "description": "Aggregated stats for a single model over the query period",
                                     "properties": {
                                       "model": {
-                                        "type": "string"
+                                        "type": "string",
+                                        "description": "Wire model, or the canonical model name when `group_by=model`"
+                                      },
+                                      "canonical_model_name": {
+                                        "type": "string",
+                                        "description": "Canonical model name from the key alias config, when set"
                                       },
                                       "provider": {
-                                        "type": "string"
+                                        "type": "string",
+                                        "description": "Empty when `group_by=model`"
+                                      },
+                                      "providers": {
+                                        "type": "array",
+                                        "items": {
+                                          "type": "string"
+                                        },
+                                        "description": "Sorted providers that served this model; set only when `group_by=model`"
                                       },
                                       "total_requests": {
                                         "type": "integer",
@@ -155765,6 +155850,10 @@
               "resource": {
                 "type": "string",
                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+              },
+              "audience": {
+                "type": "string",
+                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
               }
             },
             "allOf": [
