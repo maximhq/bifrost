@@ -3303,6 +3303,31 @@ func (bifrost *Bifrost) ExecuteChatMCPTool(ctx *schemas.BifrostContext, toolCall
 	return bifrost.MCPManager.ExecuteChatTool(ctx, toolCall)
 }
 
+// mcpAuthenticationRefusalRecorder is the optional MCPManagerInterface method
+// that records gateway authentication refusals. Optional so other
+// MCPManagerInterface implementations stay source compatible.
+type mcpAuthenticationRefusalRecorder interface {
+	RecordAuthenticationRefusal(ctx *schemas.BifrostContext, toolName string, refusal schemas.AuthenticationRefusal)
+}
+
+var _ mcpAuthenticationRefusalRecorder = (*mcp.MCPManager)(nil)
+
+// RecordMCPAuthenticationRefusal records a tool call the MCP gateway refused for
+// its credentials, as an MCP Logs row, operation span and metrics. ctx must
+// carry no identity, credentials, arguments or body. It does nothing when MCP
+// is not configured or the tool's client is unknown or disabled.
+func (bifrost *Bifrost) RecordMCPAuthenticationRefusal(ctx *schemas.BifrostContext, toolName string, refusal schemas.AuthenticationRefusal) {
+	if ctx == nil {
+		return
+	}
+	recorder, ok := bifrost.MCPManager.(mcpAuthenticationRefusalRecorder)
+	if !ok {
+		return
+	}
+	ensureMCPTracerContext(ctx, bifrost.getTracer())
+	recorder.RecordAuthenticationRefusal(ctx, toolName, refusal)
+}
+
 // ExecuteResponsesMCPTool executes an MCP tool call and returns the result as a responses
 // message. Thin delegator — see ExecuteChatMCPTool for the rationale.
 func (bifrost *Bifrost) ExecuteResponsesMCPTool(ctx *schemas.BifrostContext, toolCall *schemas.ResponsesToolMessage) (*schemas.ResponsesMessage, *schemas.BifrostError) {
