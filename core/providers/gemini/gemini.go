@@ -384,6 +384,9 @@ func (provider *GeminiProvider) ChatCompletion(ctx *schemas.BifrostContext, key 
 	if err != nil {
 		return nil, err
 	}
+	if request.Params != nil {
+		jsonData = setRawServiceTier(ctx, jsonData, request.Params.ServiceTier)
+	}
 
 	geminiResponse, rawResponse, latency, providerResponseHeaders, bifrostErr := provider.completeRequest(ctx, request.Model, key, jsonData, ":generateContent")
 	if providerResponseHeaders != nil {
@@ -470,6 +473,9 @@ func (provider *GeminiProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 		})
 	if err != nil {
 		return nil, err
+	}
+	if request.Params != nil {
+		jsonData = setRawServiceTier(ctx, jsonData, request.Params.ServiceTier)
 	}
 
 	// Prepare Gemini headers
@@ -775,6 +781,10 @@ func (provider *GeminiProvider) Responses(ctx *schemas.BifrostContext, key schem
 	if err := providerUtils.CheckOperationAllowed(schemas.Gemini, provider.customProviderConfig, schemas.ResponsesRequest); err != nil {
 		return nil, err
 	}
+	if ShouldUseGeminiInteractions(ctx, request) {
+		return InteractionsResponses(ctx, provider.interactionsTarget(ctx, key), request)
+	}
+	RecordGeminiClientToolSearch(ctx, request)
 
 	// Check for large payload streaming mode (enterprise-only feature)
 	// In large payload mode, the request body streams directly from the client — skip body conversion
@@ -814,6 +824,9 @@ func (provider *GeminiProvider) Responses(ctx *schemas.BifrostContext, key schem
 		if err != nil {
 			return nil, err
 		}
+		if request.Params != nil {
+			jsonData = setRawServiceTier(ctx, jsonData, request.Params.ServiceTier)
+		}
 	}
 
 	// Check if enterprise large response detection is enabled
@@ -847,6 +860,7 @@ func (provider *GeminiProvider) Responses(ctx *schemas.BifrostContext, key schem
 
 	// Create final response
 	bifrostResponse := geminiResponse.ToResponsesBifrostResponsesResponse()
+	MarkGeminiClientToolSearchCalls(ctx, bifrostResponse)
 
 	// Set ExtraFields
 	bifrostResponse.ExtraFields.Latency = latency.Milliseconds()
@@ -962,6 +976,7 @@ func (provider *GeminiProvider) responsesWithLargeResponseDetection(
 	}
 	ct, ch := providerUtils.StartResponseConvertorSpan(ctx)
 	bifrostResponse := geminiResponse.ToResponsesBifrostResponsesResponse()
+	MarkGeminiClientToolSearchCalls(ctx, bifrostResponse)
 	if ct != nil {
 		ct.EndSpan(ch, schemas.SpanStatusOk, "")
 	}
@@ -1003,6 +1018,10 @@ func (provider *GeminiProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 	if err := providerUtils.CheckOperationAllowed(schemas.Gemini, provider.customProviderConfig, schemas.ResponsesStreamRequest); err != nil {
 		return nil, err
 	}
+	if ShouldUseGeminiInteractions(ctx, request) {
+		return InteractionsResponsesStream(ctx, provider.interactionsTarget(ctx, key), postHookRunner, postHookSpanFinalizer, request)
+	}
+	RecordGeminiClientToolSearch(ctx, request)
 
 	jsonData, err := providerUtils.CheckContextAndGetRequestBody(
 		ctx,
@@ -1023,6 +1042,9 @@ func (provider *GeminiProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 		})
 	if err != nil {
 		return nil, err
+	}
+	if request.Params != nil {
+		jsonData = setRawServiceTier(ctx, jsonData, request.Params.ServiceTier)
 	}
 
 	// Prepare Gemini headers
@@ -1201,6 +1223,7 @@ func HandleGeminiResponsesStream(
 		// Initialize stream state for responses lifecycle management
 		streamState := acquireGeminiResponsesStreamState()
 		defer releaseGeminiResponsesStreamState(streamState)
+		streamState.ClientToolSearchName = geminiClientToolSearchFrom(ctx)
 
 		var lastUsageMetadata *GenerateContentResponseUsageMetadata
 
@@ -1410,7 +1433,7 @@ func (provider *GeminiProvider) Embedding(ctx *schemas.BifrostContext, key schem
 		ctx,
 		request,
 		func() (*GeminiBatchEmbeddingRequest, error) {
-			return ToGeminiEmbeddingRequest(request)
+			return ToGeminiEmbeddingRequest(ctx, request)
 		})
 	if err != nil {
 		return nil, err
