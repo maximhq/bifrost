@@ -81,7 +81,7 @@ import {
 	X,
 } from "lucide-react";
 import { useQueryState } from "nuqs";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useVirtualKeyUsage } from "../hooks/useVirtualKeyUsage";
 import { sharedBudgetNote, summarizeProfileBudgets } from "../hooks/useVirtualKeyUsage.utils";
@@ -527,16 +527,29 @@ function UsageSortHeader({
 	const { t } = useTranslation("models");
 	const active = modes.find((mode) => mode.column === sortBy);
 	const Icon = active ? (order === "desc" ? ArrowDown : ArrowUp) : ArrowUpDown;
+	// A menu opened by mouse does not hand focus back to the header, so no focus ring lingers on it.
+	const openedByPointer = useRef(false);
 	return (
 		<DropdownMenu>
 			<DropdownMenuTrigger asChild>
-				<Button variant="ghost" data-testid={testId} className="!px-0">
+				<Button
+					variant="ghost"
+					data-testid={testId}
+					className="!px-0"
+					onPointerDown={() => (openedByPointer.current = true)}
+					onKeyDown={() => (openedByPointer.current = false)}
+				>
 					{label}
 					{active && <span className="text-muted-foreground text-xs font-normal">{active.tag}</span>}
 					<Icon className={cn("h-4 w-4", active && "text-foreground")} />
 				</Button>
 			</DropdownMenuTrigger>
-			<DropdownMenuContent align="start">
+			<DropdownMenuContent
+				align="start"
+				onCloseAutoFocus={(e) => {
+					if (openedByPointer.current) e.preventDefault();
+				}}
+			>
 				<DropdownMenuLabel className="text-muted-foreground text-xs font-normal">{t("virtualKeys.usageSortBy")}</DropdownMenuLabel>
 				<DropdownMenuRadioGroup
 					value={active ? `${active.column}:${order || "asc"}` : ""}
