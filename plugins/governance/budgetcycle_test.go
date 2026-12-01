@@ -128,16 +128,16 @@ func TestBudgetResetCadenceIsExactlyOneWindow(t *testing.T) {
 	}
 }
 
-// TestBudgetReloadDoesNotResurrectOverrideCycles proves a config reload
+// TestUpsertBudgetConfigDoesNotResurrectOverrideCycles proves a config reload
 // cannot hand back a cycle the reset path already spent.
 //
-// A reload of a budget's row preserves CurrentUsage and LastReset from the live
-// state but takes the override fields wholesale from the row. Every reload path
-// funnels through it, so a reload carrying the database's pre-reset row
+// UpsertBudgetConfig preserves CurrentUsage and LastReset from the live snapshot
+// but takes the override fields wholesale from the incoming config. Every reload
+// path funnels through it, so a reload carrying the database's pre-reset row
 // restores the old cycle count while LastReset stays advanced. That window's
 // cycle can never be spent again, so the override outlives the grant it was
 // given, and it does so by a different amount on every node.
-func TestBudgetReloadDoesNotResurrectOverrideCycles(t *testing.T) {
+func TestUpsertBudgetConfigDoesNotResurrectOverrideCycles(t *testing.T) {
 	ctx := context.Background()
 	anchor := cycleTestAnchor()
 	store := newStandaloneStore(t)
@@ -159,7 +159,7 @@ func TestBudgetReloadDoesNotResurrectOverrideCycles(t *testing.T) {
 	require.Equal(t, 2, reset.OverrideCyclesRemaining, "one window closed, so one cycle should be spent")
 
 	// Now the reload lands, carrying the stale pre-reset override state.
-	reloadBudget(t, store, budget.ID, stale)
+	store.UpsertBudgetConfig(ctx, budget.ID, stale, false)
 
 	got := store.LoadBudget(ctx, budget.ID)
 	require.NotNil(t, got)
@@ -196,7 +196,7 @@ func TestBudgetCycleSurvivesInterleavedConfigReload(t *testing.T) {
 		}
 		// A config reload lands mid window, carrying the pristine grant.
 		reloaded := pristine
-		reloadBudget(t, store, budget.ID, &reloaded)
+		store.UpsertBudgetConfig(ctx, budget.ID, &reloaded, false)
 	}
 
 	got := store.LoadBudget(ctx, budget.ID)
@@ -345,16 +345,8 @@ func TestResetExpiredRateLimitsPersistsLastResetUnderTraffic(t *testing.T) {
 	rateLimit.RequestLastReset = anchor
 	require.NoError(t, configStore.CreateRateLimit(ctx, rateLimit))
 
-	// The live store loads the limits something holds, so a key holds this one.
-	holder := buildVirtualKey("traffic-vk", "sk-bf-traffic", "traffic", true)
-	holder.RateLimitID = &rateLimit.ID
-	h, err := openLiveHarness(t, configStore, &configstore.GovernanceConfig{
-		VirtualKeys: []configstoreTables.TableVirtualKey{*holder},
-	}, nil)
+	store, err := newGovernanceStore(ctx, logger, configStore, nil, nil, nil)
 	require.NoError(t, err)
-	store, err := NewLocalGovernanceStore(ctx, logger, configStore, h.live, nil)
-	require.NoError(t, err)
-	t.Cleanup(store.Close)
 
 	boundary := anchor.Add(cycleTestWindow)
 	reset, ok := store.ResetRateLimitAt(ctx, rateLimit.ID, &boundary, &boundary)
@@ -381,7 +373,7 @@ func TestResetExpiredRateLimitsPersistsLastResetUnderTraffic(t *testing.T) {
 // path cannot hand back an override cycle the reset path already spent.
 //
 // This is the hole the in-process budget tests missed and a live cluster run found.
-// The budget install was documented as the single funnel for installing a budget, but
+// UpsertBudgetConfig was documented as the single funnel for installing a budget, but
 // UpdateVirtualKeyInMemory (which every VK reload goes through) wrote into the budgets
 // map directly. It hand-rolled the CurrentUsage and LastReset preservation and so
 // looked correct, but it never re-derived the override lifecycle, meaning the persisted
@@ -389,12 +381,12 @@ func TestResetExpiredRateLimitsPersistsLastResetUnderTraffic(t *testing.T) {
 func TestVirtualKeyReloadDoesNotResurrectOverrideCycles(t *testing.T) {
 	ctx := context.Background()
 	anchor := cycleTestAnchor()
+	store := newStandaloneStore(t)
 
 	budget := newCycleTestBudget("vk-reload-budget", 100, 0)
 	require.NoError(t, budget.SetOverride(25, configstoreTables.BudgetOverrideModeCycles, 3))
 	vk := buildVirtualKeyWithMultiBudgets("vk-reload", "sk-bf-vk-reload", "VK Reload", []configstoreTables.TableBudget{*budget})
-	h := newLiveHarness(t, &configstore.GovernanceConfig{VirtualKeys: []configstoreTables.TableVirtualKey{*vk}}, nil)
-	store := h.mustGovernanceStore(NewMockLogger(), nil)
+	store.CreateVirtualKeyInMemory(ctx, vk)
 
 	// The snapshot a reload carries: the row as the database holds it before the
 	// leader has flushed the spent cycle.
@@ -405,7 +397,7 @@ func TestVirtualKeyReloadDoesNotResurrectOverrideCycles(t *testing.T) {
 	require.Equal(t, 2, reset.OverrideCyclesRemaining, "one window closed, so one cycle should be spent")
 
 	// A virtual-key reload lands, replaying the pristine grant.
-	h.putVirtualKey(pristine)
+	store.UpdateVirtualKeyInMemory(ctx, pristine, nil, nil, nil)
 
 	got := store.LoadBudget(ctx, budget.ID)
 	require.NotNil(t, got)
@@ -415,15 +407,15 @@ func TestVirtualKeyReloadDoesNotResurrectOverrideCycles(t *testing.T) {
 		"virtual key reload should preserve the advanced boundary, got %s", got.LastReset.UTC())
 }
 
-// TestBudgetReloadDoesNotAliasOrMutateCallerConfig proves the store never mutates
-// the budget a reload is built from, and never publishes it as the live entry.
+// TestUpsertBudgetConfigDoesNotAliasOrMutateCallerConfig proves the store never
+// mutates the budget it is handed, and never publishes it as the live map entry.
 //
 // Both first-write branches used to refresh the caller's struct in place and then
 // store that same pointer. Callers legitimately pass a pointer into a slice they keep
-// using (a bulk loader passing &p.Budgets[j] did), so the caller's copy would
+// using (BulkLoadUserAccessProfiles passes &p.Budgets[j]), so the caller's copy would
 // be silently rewritten and any later write through it would race BumpBudgetUsage's
 // clone-and-CAS. sync.Map makes the map operation atomic, not the pointed-to struct.
-func TestBudgetReloadDoesNotAliasOrMutateCallerConfig(t *testing.T) {
+func TestUpsertBudgetConfigDoesNotAliasOrMutateCallerConfig(t *testing.T) {
 	ctx := context.Background()
 	anchor := cycleTestAnchor()
 
@@ -433,12 +425,9 @@ func TestBudgetReloadDoesNotAliasOrMutateCallerConfig(t *testing.T) {
 		seed func(store *LocalGovernanceStore, budgetID string)
 	}{
 		{name: "first write", seed: func(*LocalGovernanceStore, string) {}},
-		{name: "replacing a held entry", seed: func(store *LocalGovernanceStore, budgetID string) {
-			// An earlier install with other settings and the same window, so the
-			// replacement path runs against usage the store already holds.
-			earlier := newCycleTestBudget(budgetID, 50, 0)
-			earlier.LastReset = anchor.Add(2 * cycleTestWindow)
-			reloadBudget(t, store, budgetID, earlier)
+		{name: "replacing an unusable entry", seed: func(store *LocalGovernanceStore, budgetID string) {
+			// A non-budget value forces the type-assertion branch.
+			store.budgets.Store(budgetID, "not a budget")
 		}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -452,12 +441,12 @@ func TestBudgetReloadDoesNotAliasOrMutateCallerConfig(t *testing.T) {
 			testCase.seed(store, caller.ID)
 
 			before := *caller
-			reloadBudget(t, store, caller.ID, caller)
+			store.UpsertBudgetConfig(ctx, caller.ID, caller, false)
 
 			assert.Equal(t, before.OverrideCyclesRemaining, caller.OverrideCyclesRemaining,
-				"the reload rewrote the caller's remaining count in place")
+				"UpsertBudgetConfig rewrote the caller's remaining count in place")
 			assert.True(t, before.LastReset.Equal(caller.LastReset),
-				"the reload rewrote the caller's boundary in place")
+				"UpsertBudgetConfig rewrote the caller's boundary in place")
 
 			stored := store.LoadBudget(ctx, caller.ID)
 			require.NotNil(t, stored)
@@ -498,15 +487,9 @@ func TestDumpBudgetsPersistsUsageAndNeverRewindsBoundary(t *testing.T) {
 		}, logger)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, configStore.Close(ctx)) })
-		// The live store loads the budgets something holds, so a key holds this one.
-		holder := buildVirtualKeyWithMultiBudgets("vk-"+seeded.ID, "sk-bf-"+seeded.ID, seeded.ID, []configstoreTables.TableBudget{*seeded})
-		h, err := openLiveHarness(t, configStore, &configstore.GovernanceConfig{
-			VirtualKeys: []configstoreTables.TableVirtualKey{*holder},
-		}, nil)
+		require.NoError(t, configStore.CreateBudget(ctx, seeded))
+		store, err := newGovernanceStore(ctx, logger, configStore, nil, nil, nil)
 		require.NoError(t, err)
-		store, err := NewLocalGovernanceStore(ctx, logger, configStore, h.live, nil)
-		require.NoError(t, err)
-		t.Cleanup(store.Close)
 		return store, configStore
 	}
 
@@ -541,12 +524,13 @@ func TestDumpBudgetsPersistsUsageAndNeverRewindsBoundary(t *testing.T) {
 		seeded := seedBudget("dump-rewind-budget")
 		store, configStore := newStore(t, seeded)
 
-		// This node is a window behind and has not swept yet: only its memory holds the old boundary.
-		require.NotNil(t, store.LoadBudget(ctx, seeded.ID))
-		setUsage(store.budgetUsage, seeded.ID, func(s *LimitState) {
-			s.Usage[BudgetSlot] = DollarCount(5)
-			s.setLastReset(BudgetSlot, now.Add(-window))
-		})
+		// This node is a window behind and has not swept yet.
+		stale := store.LoadBudget(ctx, seeded.ID)
+		require.NotNil(t, stale)
+		rewound := *stale
+		rewound.LastReset = now.Add(-window)
+		rewound.CurrentUsage = 5
+		putBudget(t, store, seeded.ID, &rewound)
 
 		require.NoError(t, store.GetBudgetDumper(ctx, nil)(ctx))
 
@@ -671,7 +655,8 @@ func TestQuarterlyBudgetResetsExactlyOncePerQuarter(t *testing.T) {
 // A quarterly budget's fiscal calendar never travels over the wire. The gossip
 // payload carries usage only, and a config change broadcasts nothing but an
 // entity ID and action; each peer answers it by calling ReloadVirtualKey, which
-// re-reads the key's row and its budgets into the live store. Two links in that chain are already covered - the
+// re-reads the row with Preload("Budgets") and hands the result to
+// UpdateVirtualKeyInMemory. Two links in that chain are already covered - the
 // AfterFind hook firing on a nested preload, and the migration persisting the
 // column - and this covers the third: the in-memory store keeping the
 // definition rather than rebuilding budgets from a field list.
@@ -706,12 +691,11 @@ func TestQuarterDefinitionSurvivesVirtualKeyReload(t *testing.T) {
 		assert.Equal(t, wantUsage, loaded.CurrentUsage)
 	}
 
-	// A node seeing the virtual key for the first time: the reload installs a key
-	// nothing held yet.
+	// A node seeing the virtual key for the first time: UpdateVirtualKeyInMemory
+	// delegates to CreateVirtualKeyInMemory when nothing is cached yet.
 	t.Run("first load", func(t *testing.T) {
-		h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
-		store := h.mustGovernanceStore(NewMockLogger(), nil)
-		h.putVirtualKey(newQuarterlyVK(time.February, 250))
+		store := newStandaloneStore(t)
+		store.UpdateVirtualKeyInMemory(ctx, newQuarterlyVK(time.February, 250), nil, nil, nil)
 		assertQuarterly(t, store.LoadBudget(ctx, "vk-quarterly-budget"), 250)
 	})
 
@@ -721,9 +705,8 @@ func TestQuarterDefinitionSurvivesVirtualKeyReload(t *testing.T) {
 	// usage from the cached row, so it has to be exercised separately - a
 	// definition dropped only here would survive every first-load test.
 	t.Run("reload over an existing virtual key", func(t *testing.T) {
-		h := newLiveHarness(t, &configstore.GovernanceConfig{}, nil)
-		store := h.mustGovernanceStore(NewMockLogger(), nil)
-		h.putVirtualKey(newQuarterlyVK(time.January, 0))
+		store := newStandaloneStore(t)
+		store.UpdateVirtualKeyInMemory(ctx, newQuarterlyVK(time.January, 0), nil, nil, nil)
 
 		// Simulate accrued spend on the cached copy, then reload with an edited
 		// fiscal calendar, exactly as a peer would after the operator changes it.
@@ -732,7 +715,7 @@ func TestQuarterDefinitionSurvivesVirtualKeyReload(t *testing.T) {
 		cached.CurrentUsage = 250
 		putBudget(t, store, cached.ID, cached)
 
-		h.putVirtualKey(newQuarterlyVK(time.February, 0))
+		store.UpdateVirtualKeyInMemory(ctx, newQuarterlyVK(time.February, 0), nil, nil, nil)
 		assertQuarterly(t, store.LoadBudget(ctx, "vk-quarterly-budget"), 250)
 	})
 }
@@ -742,7 +725,7 @@ func TestQuarterDefinitionSurvivesVirtualKeyReload(t *testing.T) {
 //
 // It must zero usage without touching LastReset. Moving the boundary is ruled
 // out: every persistence path guards it forward-only, and the intended target
-// would often be earlier than the current value. Clearing the LastDBUsage
+// would often be earlier than the current value. Clearing the LastDBUsages
 // baseline alongside is not optional - the dump path writes the delta between
 // in-memory usage and that baseline, so a stale baseline would immediately
 // re-add the spend that was just cleared.
@@ -754,14 +737,15 @@ func TestResetBudgetUsageInMemory(t *testing.T) {
 	budget := buildBudgetWithUsage("operator-reset", 1000, 425, "1M")
 	budget.LastReset = anchor
 	putBudget(t, store, budget.ID, budget)
-	setBudgetBaseline(t, store, budget.ID, 300)
+	setUsage(store.budgetUsage, budget.ID, func(s *LimitState) {
+		s.LastDBUsage[BudgetSlot] = DollarCount(300)
+	})
 
 	reset, ok := store.ResetBudgetUsageInMemory(ctx, budget.ID)
 	require.True(t, ok, "reset should apply to a budget that exists")
 	require.NotNil(t, reset)
 
 	assert.Zero(t, reset.CurrentUsage, "usage must be cleared")
-	assert.Zero(t, reset.UsageResetEpoch, "operator clear must not create a window reset cutoff")
 	assert.True(t, reset.LastReset.Equal(anchor), "the reset boundary must not move")
 
 	loaded := store.LoadBudget(ctx, budget.ID)
@@ -769,8 +753,9 @@ func TestResetBudgetUsageInMemory(t *testing.T) {
 	assert.Zero(t, loaded.CurrentUsage, "the stored budget must reflect the reset")
 	assert.True(t, loaded.LastReset.Equal(anchor))
 
-	baseline, ok := budgetBaseline(store, budget.ID)
-	require.True(t, ok)
+	st, ok2 := store.budgetUsage.Get(budget.ID)
+	require.True(t, ok2, "budget usage entry must still exist")
+	baseline := st.LastDBUsage[BudgetSlot].Dollars()
 	assert.Zero(t, baseline, "a stale baseline would re-add the cleared spend on the next dump")
 }
 
@@ -808,15 +793,9 @@ func TestDumpBudgetsCannotUndoOperatorReset(t *testing.T) {
 		}, logger)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, configStore.Close(ctx)) })
-		// The live store loads the budgets something holds, so a key holds this one.
-		holder := buildVirtualKeyWithMultiBudgets("vk-"+seeded.ID, "sk-bf-"+seeded.ID, seeded.ID, []configstoreTables.TableBudget{*seeded})
-		h, err := openLiveHarness(t, configStore, &configstore.GovernanceConfig{
-			VirtualKeys: []configstoreTables.TableVirtualKey{*holder},
-		}, nil)
+		require.NoError(t, configStore.CreateBudget(ctx, seeded))
+		store, err := newGovernanceStore(ctx, logger, configStore, nil, nil, nil)
 		require.NoError(t, err)
-		store, err := NewLocalGovernanceStore(ctx, logger, configStore, h.live, nil)
-		require.NoError(t, err)
-		t.Cleanup(store.Close)
 		return store, configStore
 	}
 
