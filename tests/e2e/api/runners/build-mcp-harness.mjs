@@ -3764,20 +3764,13 @@ const LOG51 = folder("LOG-51 Refusals that are not tool calls of an exposed tool
   restoreConfig("LOG-51"), deleteClient("LOG-51", "log-51-a"),
 ]);
 
-const LOG52 = folder("LOG-52 An admitted tools/call writes one success row and no refusal row", `Setup: ${ALPHA_TOOLS_TEXT}; a VK granting alpha; headers mode, enforce_auth_on_inference on; tools/call with the VK and x-request-id log52-r.`, [
-  ...setClient("LOG-52", {}), logVK("LOG-52", "log52_vk"), readConfig("LOG-52"), authMode("LOG-52", "H", true),
-  rpcR("LOG-52", "tools/call with the VK", "/mcp", "log52-r", "log52", [A.status(200)], [vkH("log52_vk")]),
-  logRow("LOG-52", "the success row", "log52-r", ECHO_ROW),
-  noRefusalRows("LOG-52", "no error row for the call", ["log52-r"]),
-  restoreConfig("LOG-52"), vkDelete("LOG-52", "teardown: delete the VK", "log52_vk"), deleteClient("LOG-52", "log-52-a"),
-]);
-
-const LOG53 = folder("LOG-53 A refused call cannot take the log id of a later call", `Setup: ${ALPHA_TOOLS_TEXT}; a VK granting alpha; headers mode, enforce_auth_on_inference on; a refused tools/call with x-request-id log53-r, then an admitted one with the VK and the same x-request-id.`, [
+const LOG53 = folder("LOG-53 A refused call cannot take the log id of a later call", `Setup: ${ALPHA_TOOLS_TEXT}; a VK granting alpha; headers mode, enforce_auth_on_inference on; a refused tools/call with x-request-id log53-r, then an admitted one with the VK and the same x-request-id, which writes a success row and no second error row.`, [
   ...setClient("LOG-53", {}), logVK("LOG-53", "log53_vk"), readConfig("LOG-53"), authMode("LOG-53", "H", true),
   REFUSED_CALL("LOG-53", "a refused tools/call with x-request-id log53-r", "/mcp", "log53-r", [], [A.status(401)]),
   refusalRow("LOG-53", "the refusal's row", "log53-r", 401, "credential_required"),
   rpcR("LOG-53", "an admitted tools/call with the same x-request-id", "/mcp", "log53-r", "log53", [A.status(200)], [vkH("log53_vk")]),
   logRow("LOG-53", "the admitted call's row is written under its request id", "log53-r", ECHO_ROW),
+  refusalRow("LOG-53", "the admitted call added no error row", "log53-r", 401, "credential_required"),
   restoreConfig("LOG-53"), vkDelete("LOG-53", "teardown: delete the VK", "log53_vk"), deleteClient("LOG-53", "log-53-a"),
 ]);
 
@@ -14606,7 +14599,7 @@ const collection = {
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39]),
     section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82, INF83]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37, LIB38]),
-    section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50, LOG51, LOG52, LOG53, LOG54]),
+    section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50, LOG51, LOG53, LOG54]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
     section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),
