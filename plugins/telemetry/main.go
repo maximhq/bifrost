@@ -219,12 +219,12 @@ type PrometheusPlugin struct {
 	KeyRotationEventsTotal         *prometheus.CounterVec
 	ActiveRequests                 *prometheus.GaugeVec
 	ProviderKeyUp                  *prometheus.GaugeVec
-	MCPToolDuration                *prometheus.HistogramVec
-	A2AOperationDuration           *prometheus.HistogramVec
-	RelayOperationDuration         *prometheus.HistogramVec
-	RelayUpstreamDuration          *prometheus.HistogramVec
-	RelayOverheadLatency           *prometheus.HistogramVec
-	RelayCostTotal                 *prometheus.CounterVec
+	MCPToolDuration                *groupHistogram
+	A2AOperationDuration           *groupHistogram
+	RelayOperationDuration         *groupHistogram
+	RelayUpstreamDuration          *groupHistogram
+	RelayOverheadLatency           *groupHistogram
+	RelayCostTotal                 *groupCounter
 	relayCustomLabels              []string // custom labels on the relay metrics, after the relay labels
 	customLabels                   []string
 
@@ -624,20 +624,20 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 	// Mirrors the OTel semconv metric mcp.client.operation.duration. _count gives
 	// tool-call volume and error_type the error rate, so no separate MCP counters.
 	defaultMCPLabels := append([]string(nil), defaultMCPLabelNames...)
-	bifrostMCPToolDuration := factory.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "bifrost_mcp_client_operation_duration_seconds",
-			Help:    "Duration of an MCP tool call as observed by Bifrost (the MCP client).",
-			Buckets: mcpOperationDurationBuckets,
-		},
-		append(defaultMCPLabels, filteredCustomLabels...),
+	mcpLabels := append(append([]string(nil), defaultMCPLabels...), filteredCustomLabels...)
+	mcpGroup := newMetricGroup(mcpLabels, len(mcpLabels), perKeyLabelNames...)
+	bifrostMCPToolDuration := factory.GroupHistogram(mcpGroup,
+		"bifrost_mcp_client_operation_duration_seconds",
+		"Duration of an MCP tool call as observed by Bifrost (the MCP client).",
+		mcpOperationDurationBuckets,
 	)
 
-	a2aDuration := factory.NewHistogramVec(prometheus.HistogramOpts{
-		Name:    "bifrost_a2a_client_operation_duration_seconds",
-		Help:    "Duration of an A2A operation as observed by Bifrost.",
-		Buckets: mcpOperationDurationBuckets,
-	}, a2aMetricLabelNames)
+	a2aGroup := newMetricGroup(a2aMetricLabelNames, len(a2aMetricLabelNames), perKeyLabelNames...)
+	a2aDuration := factory.GroupHistogram(a2aGroup,
+		"bifrost_a2a_client_operation_duration_seconds",
+		"Duration of an A2A operation as observed by Bifrost.",
+		mcpOperationDurationBuckets,
+	)
 
 	// Relay calls are plain HTTP round trips; _count gives volume and error_type the error rate.
 	// They carry the custom labels (x-bf-dim-* dimensions) as the LLM metrics do, except one that
@@ -651,25 +651,23 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 	relayLabels := append(append(make([]string, 0, len(relayMetricLabelNames)+len(relayCustomLabels)), relayMetricLabelNames...), relayCustomLabels...)
 	// The relay latency metrics use the LLM latency buckets, as a passthrough call's metrics do, so a
 	// long stream (a speech or a report) is not folded into a 300s top bucket.
-	relayDuration := factory.NewHistogramVec(prometheus.HistogramOpts{
-		Name:    "bifrost_relay_operation_duration_seconds",
-		Help:    "Duration of a relay call to a non-LLM upstream API as observed by Bifrost, from the gateway to the end of the reply.",
-		Buckets: upstreamLatencyBuckets,
-	}, relayLabels)
-	relayUpstreamDuration := factory.NewHistogramVec(prometheus.HistogramOpts{
-		Name:    "bifrost_relay_upstream_socket_duration_seconds",
-		Help:    "Time a relay call spent blocked on its upstream API's socket (the upstream half of the overhead split).",
-		Buckets: upstreamLatencyBuckets,
-	}, relayLabels)
-	relayOverhead := factory.NewHistogramVec(prometheus.HistogramOpts{
-		Name:    "bifrost_relay_overhead_latency_microseconds",
-		Help:    "Latency Bifrost added to a relay call, in microseconds: total call time minus time blocked on the upstream, as bifrost_overhead_latency_microseconds measures it for LLM calls.",
-		Buckets: overheadLatencyBuckets,
-	}, relayLabels)
-	relayCost := factory.NewCounterVec(prometheus.CounterOpts{
-		Name: "bifrost_relay_cost_total",
-		Help: "USD charged for relay calls.",
-	}, relayLabels)
+	relayGroup := newMetricGroup(relayLabels, len(relayLabels), perKeyLabelNames...)
+	relayDuration := factory.GroupHistogram(relayGroup,
+		"bifrost_relay_operation_duration_seconds",
+		"Duration of a relay call to a non-LLM upstream API as observed by Bifrost, from the gateway to the end of the reply.",
+		upstreamLatencyBuckets,
+	)
+	relayUpstreamDuration := factory.GroupHistogram(relayGroup,
+		"bifrost_relay_upstream_socket_duration_seconds",
+		"Time a relay call spent blocked on its upstream API's socket (the upstream half of the overhead split).",
+		upstreamLatencyBuckets,
+	)
+	relayOverhead := factory.GroupHistogram(relayGroup,
+		"bifrost_relay_overhead_latency_microseconds",
+		"Latency Bifrost added to a relay call, in microseconds: total call time minus time blocked on the upstream, as bifrost_overhead_latency_microseconds measures it for LLM calls.",
+		overheadLatencyBuckets,
+	)
+	relayCost := factory.GroupCounter(relayGroup, "bifrost_relay_cost_total", "USD charged for relay calls.")
 
 	plugin := &PrometheusPlugin{
 		logger:                         logger,
