@@ -817,6 +817,8 @@
               "if (code < 200 || code > 299) { return; }",
               "var vk = pm.response.json().virtual_key || {};",
               "var budget = (vk.budgets || [])[0] || {};",
+              "// Save the id first, so the teardown deletes a created key even when its value or budget id is missing.",
+              "if (vk.id) { pm.collectionVariables.set('sp_vk_id', vk.id); }",
               "// Same contract as the other setup items: missing ids would skip the case below instead of running it.",
               "pm.test('Created spent-cycles VK exposes its credentials and budget', function() {",
               "  pm.expect(vk.id, 'id in: ' + pm.response.text()).to.be.a('string').and.not.be.empty;",
@@ -824,7 +826,6 @@
               "  pm.expect(budget.id, 'budget in: ' + pm.response.text()).to.be.a('string').and.not.be.empty;",
               "});",
               "if (!vk.id || !vk.value || !budget.id) { return; }",
-              "pm.collectionVariables.set('sp_vk_id', vk.id);",
               "pm.collectionVariables.set('sp_vk_value', vk.value);",
               "pm.collectionVariables.set('sp_budget_id', String(budget.id));"
             ]
