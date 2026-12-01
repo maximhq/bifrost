@@ -1345,20 +1345,11 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 	return req
 }
 
-// samplingParamUnsupported reports whether the model rejects a sampling field
-// (top_p, temperature, top_logprobs, logprobs). The datasheet can mark it
-// unsupported outright, or conditionally via "when_effort_none" — accepted only
-// while reasoning is off. The fallback is name detection: OpenAI reasoning models
-// (o1/o3 series, GPT-6) reject it, except GPT-5.x while effort is "none". An
-// omitted effort counts as "none" only where that is the model's default: the
-// datasheet's default_reasoning_effort, else GPT-5.1 through 5.4 by name. The
-// -pro variants always reason, so they always strip.
-// Gated on the OpenAI-family name rather than caps.SupportsReasoning:
-// this asks whether the API rejects the field, which is not the same question for
-// xAI/Groq.
 // applySubqResponsesToolChoice rewrites tool_choice for Subq's Responses
-// contract: only "auto" and "none" are accepted. Forced/required choices become
-// "auto", matching Chat Completions' applySubqCompatibility.
+// contract: only "auto" and "none" are accepted, as plain strings. Forced and
+// required choices become "auto", matching Chat Completions'
+// applySubqCompatibility. An allowed_tools choice is a restriction rather than a
+// forcing, so its list is kept by sending only the allowed tools.
 func applySubqResponsesToolChoice(req *OpenAIResponsesRequest) {
 	if req == nil || req.ToolChoice == nil {
 		return
@@ -1381,11 +1372,55 @@ func applySubqResponsesToolChoice(req *OpenAIResponsesRequest) {
 		case s.Type == schemas.ResponsesToolChoiceTypeNone,
 			s.Mode != nil && *s.Mode == string(schemas.ResponsesToolChoiceTypeNone):
 			choice = schemas.ResponsesToolChoiceTypeNone
+		case s.Type == schemas.ResponsesToolChoiceTypeAllowedTools:
+			req.Tools = filterSubqAllowedTools(req.Tools, s.Tools)
+			if len(req.Tools) == 0 {
+				req.Tools = nil
+				choice = schemas.ResponsesToolChoiceTypeNone
+			}
 		}
 		req.ToolChoice = &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(choice))}
 	}
 }
 
+// filterSubqAllowedTools returns the tools an allowed_tools choice permits:
+// function and custom tools by name, MCP tools by server label, and other tool
+// types by type alone. It allocates only when allowed_tools is in use.
+func filterSubqAllowedTools(tools []schemas.ResponsesTool, allowed []schemas.ResponsesToolChoiceAllowedToolDef) []schemas.ResponsesTool {
+	kept := make([]schemas.ResponsesTool, 0, len(tools))
+	for _, tool := range tools {
+		for _, def := range allowed {
+			if def.Type != string(tool.Type) {
+				continue
+			}
+			switch {
+			case def.Name != nil:
+				if tool.Name == nil || *tool.Name != *def.Name {
+					continue
+				}
+			case def.ServerLabel != nil:
+				if tool.ResponsesToolMCP == nil || tool.ResponsesToolMCP.ServerLabel != *def.ServerLabel {
+					continue
+				}
+			}
+			kept = append(kept, tool)
+			break
+		}
+	}
+	return kept
+}
+
+// samplingParamUnsupported reports whether the model rejects a sampling field
+// (top_p, temperature, top_logprobs, logprobs). The datasheet can mark it
+// unsupported outright, or conditionally via "when_effort_none" — accepted only
+// while reasoning is off. The fallback is name detection: OpenAI reasoning models
+// (o1/o3 series, GPT-6) reject it, except GPT-5.x while effort is "none". An
+// omitted effort counts as "none" only where that is the model's default: the
+// datasheet's default_reasoning_effort, else GPT-5.1 through 5.4 by name. The
+// -pro variants always reason, so they always strip.
+// Gated on the OpenAI-family name rather than caps.SupportsReasoning:
+// this asks whether the API rejects the field, which is not the same question for
+// xAI/Groq.
 func samplingParamUnsupported(caps schemas.ModelCaps, field, model, effort string) bool {
 	effortIsNone := effort == schemas.ReasoningEffortNone || (effort == "" && !omittedEffortReasons(caps, model))
 	// An outright unsupported_fields entry outranks the conditional label: the

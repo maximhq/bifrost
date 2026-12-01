@@ -368,3 +368,61 @@ func TestSubqResponsesRejectsImageWithPreviousResponseID(t *testing.T) {
 		t.Fatal("request reached Subq")
 	}
 }
+
+func TestSubqFileUploadStreamsSourceWithExplicitContentType(t *testing.T) {
+	var gotContentType, gotBody string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		data, _ := io.ReadAll(file)
+		gotBody = string(data)
+		gotContentType = header.Header.Get("Content-Type")
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "file_test", "object": "file", "purpose": "assistants", "status": "processed"})
+	}))
+	defer server.Close()
+	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+	defer cancel()
+	_, bifrostErr := newTestSubqProvider(t, server.URL).FileUpload(ctx, schemas.Key{Value: *schemas.NewSecretVar("test-key")}, &schemas.BifrostFileUploadRequest{
+		FileSource:  schemas.NewBytesBodySource([]byte("%PDF-1.7")),
+		Filename:    "report",
+		ContentType: schemas.Ptr("application/pdf"),
+	})
+	if bifrostErr != nil {
+		t.Fatalf("upload failed: %v", bifrostErr.Error.Message)
+	}
+	if gotContentType != "application/pdf" {
+		t.Fatalf("expected explicit content type application/pdf, got %q", gotContentType)
+	}
+	if gotBody != "%PDF-1.7" {
+		t.Fatalf("expected streamed file bytes, got %q", gotBody)
+	}
+}
+
+func TestSubqResponsesRejectsLargePayload(t *testing.T) {
+	called := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true }))
+	defer server.Close()
+	provider := newTestSubqProvider(t, server.URL)
+	request := &schemas.BifrostResponsesRequest{Provider: schemas.Subq, Model: "subq-savant-1.4"}
+	key := schemas.Key{Value: *schemas.NewSecretVar("test-key")}
+	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, io.Reader(strings.NewReader(`{"input":[]}`)))
+	if _, bifrostErr := provider.Responses(ctx, key, request); bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 400 {
+		t.Fatalf("expected 400 on Responses, got %#v", bifrostErr)
+	}
+	if _, bifrostErr := provider.ResponsesStream(ctx, nil, nil, key, request); bifrostErr == nil || bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != 400 {
+		t.Fatalf("expected 400 on ResponsesStream, got %#v", bifrostErr)
+	}
+	if called {
+		t.Fatal("large payload reached Subq's Responses endpoint")
+	}
+}

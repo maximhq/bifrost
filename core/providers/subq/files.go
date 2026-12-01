@@ -1,10 +1,8 @@
 package subq
 
 import (
-	"bytes"
 	"fmt"
 	"mime"
-	"mime/multipart"
 	"net/http"
 	"net/url"
 	"path"
@@ -42,10 +40,15 @@ func mimeTypeForFilename(filename string) string {
 	}
 }
 
+// UploadsFileSource marks SubqProvider as streaming BifrostFileUploadRequest.FileSource
+// (schemas.FileSourceUploader), so Bifrost does not read the upload into memory first.
+func (provider *SubqProvider) UploadsFileSource() {}
+
 // FileUpload uploads a file to Subq. Purpose is forced to assistants, the only
-// value Subq accepts today, and the multipart part carries an explicit MIME type.
+// value Subq accepts today, and the multipart part carries an explicit MIME type:
+// the caller's content_type when set, otherwise one derived from the filename.
 func (provider *SubqProvider) FileUpload(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostFileUploadRequest) (*schemas.BifrostFileUploadResponse, *schemas.BifrostError) {
-	if len(request.File) == 0 {
+	if len(request.File) == 0 && request.FileSource == nil {
 		return nil, providerUtils.NewBifrostOperationError("file content is required", nil)
 	}
 
@@ -53,30 +56,23 @@ func (provider *SubqProvider) FileUpload(ctx *schemas.BifrostContext, key schema
 	if filename == "" {
 		filename = "file.txt"
 	}
-	contentType := mimeTypeForFilename(filename)
+	contentType := ""
+	if request.ContentType != nil {
+		if mediaType, _, err := mime.ParseMediaType(*request.ContentType); err == nil {
+			contentType = mediaType
+		}
+	}
+	if contentType == "" || contentType == "application/octet-stream" {
+		contentType = mimeTypeForFilename(filename)
+	}
 	if contentType == "application/octet-stream" {
-		return nil, providerUtils.NewBifrostOperationError("subq requires an explicit mime type; set a filename with a supported extension", nil)
+		return nil, providerUtils.NewBifrostOperationError("subq requires an explicit mime type; set content_type or a filename with a supported extension", nil)
 	}
 
-	var buf bytes.Buffer
-	writer := multipart.NewWriter(&buf)
-
-	if err := writer.WriteField("purpose", string(schemas.FilePurposeAssistants)); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to write purpose field", err)
-	}
-
-	part, err := writer.CreatePart(map[string][]string{
-		"Content-Disposition": {multipart.FileContentDisposition("file", filename)},
-		"Content-Type":        {contentType},
-	})
+	fields := []providerUtils.MultipartField{{Name: "purpose", Value: string(schemas.FilePurposeAssistants)}}
+	upload, err := providerUtils.NewMultipartFileUploadWithContentType(fields, "file", filename, contentType, providerUtils.FileUploadSource(request))
 	if err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to create form file", err)
-	}
-	if _, err := part.Write(request.File); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to write file content", err)
-	}
-	if err := writer.Close(); err != nil {
-		return nil, providerUtils.NewBifrostOperationError("failed to close multipart writer", err)
+		return nil, providerUtils.NewBifrostOperationError("failed to build multipart upload body", err)
 	}
 
 	req := fasthttp.AcquireRequest()
@@ -87,11 +83,12 @@ func (provider *SubqProvider) FileUpload(ctx *schemas.BifrostContext, key schema
 	providerUtils.SetExtraHeaders(ctx, req, provider.networkConfig.ExtraHeaders, nil)
 	req.SetRequestURI(provider.networkConfig.BaseURL + providerUtils.GetPathFromContext(ctx, "/v1/files"))
 	req.Header.SetMethod(http.MethodPost)
-	req.Header.SetContentType(writer.FormDataContentType())
+	req.Header.SetContentType(upload.ContentType)
 	for name, value := range openai.BearerAuthHeader(key) {
 		req.Header.Set(name, value)
 	}
-	req.SetBody(buf.Bytes())
+	// ReleaseRequest closes the body stream.
+	req.SetBodyStream(upload.Body, upload.Size)
 
 	latency, bifrostErr, wait := providerUtils.MakeRequestWithContext(ctx, provider.client, req, resp)
 	defer wait()

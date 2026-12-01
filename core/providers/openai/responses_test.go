@@ -5862,6 +5862,11 @@ func TestToOpenAIResponsesRequest_SubqDowngradesForcedToolChoice(t *testing.T) {
 		{"structured none", schemas.ResponsesToolChoiceStruct{Type: schemas.ResponsesToolChoiceTypeNone}, `"none"`},
 		{"structured auto", schemas.ResponsesToolChoiceStruct{Type: schemas.ResponsesToolChoiceTypeAuto}, `"auto"`},
 		{"mode-only required", schemas.ResponsesToolChoiceStruct{Mode: schemas.Ptr("required")}, `"auto"`},
+		{"allowed_tools with nothing allowed", schemas.ResponsesToolChoiceStruct{
+			Type:  schemas.ResponsesToolChoiceTypeAllowedTools,
+			Mode:  schemas.Ptr("auto"),
+			Tools: []schemas.ResponsesToolChoiceAllowedToolDef{{Type: "function", Name: schemas.Ptr("missing")}},
+		}, `"none"`},
 	} {
 		choice := tc.choice
 		out := ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
@@ -5877,6 +5882,29 @@ func TestToOpenAIResponsesRequest_SubqDowngradesForcedToolChoice(t *testing.T) {
 		require.NoError(t, err, tc.name)
 		require.Equal(t, tc.want, string(wire), tc.name)
 	}
+
+	functionTool := func(name string) schemas.ResponsesTool {
+		return schemas.ResponsesTool{Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr(name)}
+	}
+	restricted := ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Subq,
+		Model:    "subq-savant-1.4",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("ping")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{functionTool("read_file"), functionTool("delete_file")},
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+				Type:  schemas.ResponsesToolChoiceTypeAllowedTools,
+				Mode:  schemas.Ptr("auto"),
+				Tools: []schemas.ResponsesToolChoiceAllowedToolDef{{Type: "function", Name: schemas.Ptr("read_file")}},
+			}},
+		},
+	})
+	require.Len(t, restricted.Tools, 1, "allowed_tools must limit the outgoing tools")
+	require.Equal(t, "read_file", *restricted.Tools[0].Name)
+	require.Equal(t, string(schemas.ResponsesToolChoiceTypeAuto), *restricted.ToolChoice.ResponsesToolChoiceStr)
 }
 
 // Codex replays function_call items carrying encrypted_content, which decodes into the

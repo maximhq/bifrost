@@ -106,6 +106,13 @@ func checkImageFallback(request *schemas.BifrostResponsesRequest, requestType sc
 	return nil
 }
 
+// errSubqResponsesLargePayload refuses a large-payload Responses request: its body
+// streams past Bifrost unparsed, so inline images cannot be detected and would be
+// silently ignored by Subq's Responses endpoint.
+func errSubqResponsesLargePayload() *schemas.BifrostError {
+	return providerUtils.NewBifrostBadRequestError("large payload requests are not supported on subq's responses API, which ignores images; send a smaller body or use /v1/chat/completions")
+}
+
 // ListModels performs a list models request to Subq's API.
 func (provider *SubqProvider) ListModels(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
 	return openai.HandleOpenAIListModelsRequest(
@@ -179,6 +186,9 @@ func (provider *SubqProvider) ChatCompletionStream(ctx *schemas.BifrostContext, 
 // carries images, Subq's Responses endpoint ignores them, so the request falls
 // back to Chat Completions.
 func (provider *SubqProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	if providerUtils.IsLargePayloadPassthroughEnabled(ctx) {
+		return nil, errSubqResponsesLargePayload()
+	}
 	if responsesInputHasImage(request.Input) {
 		if bifrostErr := checkImageFallback(request, schemas.ResponsesRequest); bifrostErr != nil {
 			return nil, bifrostErr
@@ -208,6 +218,9 @@ func (provider *SubqProvider) Responses(ctx *schemas.BifrostContext, key schemas
 
 // ResponsesStream performs a streaming responses request to the Subq API.
 func (provider *SubqProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if providerUtils.IsLargePayloadPassthroughEnabled(ctx) {
+		return nil, errSubqResponsesLargePayload()
+	}
 	if responsesInputHasImage(request.Input) {
 		if bifrostErr := checkImageFallback(request, schemas.ResponsesStreamRequest); bifrostErr != nil {
 			return nil, bifrostErr
