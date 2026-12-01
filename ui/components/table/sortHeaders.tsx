@@ -25,12 +25,13 @@ export interface UsageSortMode {
 	asc: string;
 }
 
-/** The Budget column's modes: share of budget used, and amount spent. */
+/** The Budget column's modes: share of budget used, amount spent, and the budget limit. */
 export function useBudgetSortModes(): UsageSortMode[] {
 	const { t } = useTranslation("common");
 	return [
 		{ column: "budget_used", tag: t("listSort.usedTag"), desc: t("listSort.usedDesc"), asc: t("listSort.usedAsc") },
 		{ column: "budget_spent", tag: t("listSort.spentTag"), desc: t("listSort.spentDesc"), asc: t("listSort.spentAsc") },
+		{ column: "budget_limit", tag: t("listSort.limitTag"), desc: t("listSort.limitDesc"), asc: t("listSort.limitAsc") },
 	];
 }
 
@@ -98,12 +99,15 @@ export function UsageSortHeader({
 	const { t } = useTranslation("common");
 	const active = modes.find((mode) => mode.column === sortBy);
 	const Icon = active ? (order === "desc" ? ArrowDown : ArrowUp) : ArrowUpDown;
-	// A menu opened by mouse does not hand focus back to the header, so no focus ring lingers on it.
+	// A menu opened and closed by mouse hands focus back to the header without a focus ring; once a key is
+	// pressed, on the header or inside the menu, the ring stays so keyboard users can see where they are.
 	const openedByPointer = useRef(false);
+	const triggerRef = useRef<HTMLButtonElement>(null);
 	return (
 		<DropdownMenu>
 			<DropdownMenuTrigger asChild>
 				<Button
+					ref={triggerRef}
 					variant="ghost"
 					data-testid={testId}
 					className={cn("!px-0", className)}
@@ -117,8 +121,11 @@ export function UsageSortHeader({
 			</DropdownMenuTrigger>
 			<DropdownMenuContent
 				align="start"
+				onKeyDown={() => (openedByPointer.current = false)}
 				onCloseAutoFocus={(e) => {
-					if (openedByPointer.current) e.preventDefault();
+					if (!openedByPointer.current) return;
+					e.preventDefault();
+					triggerRef.current?.focus({ focusVisible: false } as FocusOptions);
 				}}
 			>
 				<DropdownMenuLabel className="text-muted-foreground text-xs font-normal">{t("listSort.sortBy")}</DropdownMenuLabel>
@@ -154,7 +161,7 @@ export function UsageSortHeader({
 	);
 }
 
-const USAGE_SORTS = new Set(["budget_used", "budget_spent", "rate_limit_used", "rate_limit_tokens", "rate_limit_requests"]);
+const USAGE_SORTS = new Set(["budget_used", "budget_spent", "budget_limit", "rate_limit_used", "rate_limit_tokens", "rate_limit_requests"]);
 
 /** Whether sortBy is one of the usage sorts the Budget and Rate Limits menus set. */
 export function isUsageSort(sortBy: string | undefined): boolean {

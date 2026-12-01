@@ -75,6 +75,9 @@ func TestGetCustomers_Sort(t *testing.T) {
 	ids, _, _ = listIDs(t, h.getCustomers, path, "customers", "sort_by=budget_spent&order=desc&limit=25")
 	require.Equal(t, []string{"c-b", "c-a", "c-d", "c-c"}, ids)
 
+	ids, _, _ = listIDs(t, h.getCustomers, path, "customers", "sort_by=budget_limit&order=desc&limit=25")
+	require.Equal(t, []string{"c-b", "c-a", "c-d", "c-c"}, ids, "the $100 limits (c-c's $10 plus its $90 override among them) order by amount spent")
+
 	ids, _, _ = listIDs(t, h.getCustomers, path, "customers", "sort_by=name&limit=25")
 	require.Equal(t, []string{"c-b", "c-a", "c-c", "c-d"}, ids, "names compare case-insensitively")
 
@@ -172,4 +175,26 @@ func BenchmarkGetCustomers_Sort(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestGetCustomers_SortByBudgetLimitCountsTheOverride(t *testing.T) {
+	store := newTestConfigStore(t)
+	h := &GovernanceHandler{configStore: store}
+	ctx := context.Background()
+	seed := func(id string, budget configstoreTables.TableBudget) {
+		require.NoError(t, store.CreateCustomer(ctx, &configstoreTables.TableCustomer{ID: id, Name: id}))
+		budget.CustomerID = &id
+		require.NoError(t, store.CreateBudget(ctx, &budget))
+	}
+	seed("c-fifty", configstoreTables.TableBudget{ID: "b-fifty", MaxLimit: 50, ResetDuration: "1M"})
+	// $10 on its own, but a $90 override lifts it to $100, above the $50 customer.
+	seed("c-lifted", configstoreTables.TableBudget{
+		ID: "b-lifted", MaxLimit: 10, ResetDuration: "1M",
+		OverrideAmount: 90, OverrideMode: configstoreTables.BudgetOverrideModeForever,
+	})
+
+	ids, _, _ := listIDs(t, h.getCustomers, "/api/governance/customers", "customers", "sort_by=budget_limit&order=desc&limit=25")
+	require.Equal(t, []string{"c-lifted", "c-fifty"}, ids)
+	ids, _, _ = listIDs(t, h.getCustomers, "/api/governance/customers", "customers", "sort_by=budget_limit&order=asc&limit=25")
+	require.Equal(t, []string{"c-fifty", "c-lifted"}, ids)
 }

@@ -13,6 +13,7 @@ import (
 const (
 	SortBudgetUsed        = "budget_used"
 	SortBudgetSpent       = "budget_spent"
+	SortBudgetLimit       = "budget_limit"
 	SortRateLimitUsed     = "rate_limit_used"
 	SortRateLimitTokens   = "rate_limit_tokens"
 	SortRateLimitRequests = "rate_limit_requests"
@@ -21,7 +22,7 @@ const (
 // IsUsageSort reports whether sortBy orders by budget or rate-limit usage.
 func IsUsageSort(sortBy string) bool {
 	switch sortBy {
-	case SortBudgetUsed, SortBudgetSpent, SortRateLimitUsed, SortRateLimitTokens, SortRateLimitRequests:
+	case SortBudgetUsed, SortBudgetSpent, SortBudgetLimit, SortRateLimitUsed, SortRateLimitTokens, SortRateLimitRequests:
 		return true
 	}
 	return false
@@ -90,25 +91,32 @@ func PageOf[T any](rows []T, offset, limit int) []T {
 
 // UsageSortKey is a row's position in a usage sort, from the budgets and rate limits it shows.
 // budget_used is the fullest budget's share of its limit plus any active override, then the most
-// spent; budget_spent swaps the two. rate_limit_used is the fullest window's share across every
+// spent; budget_spent swaps the two; budget_limit is the largest limit with its override, then the
+// most spent, comparing amounts across reset windows as they are. rate_limit_used is the fullest window's share across every
 // rate limit; rate_limit_tokens and rate_limit_requests are the most used in that dimension. A
 // dimension counts only with a positive max limit, the rule the Rate Limits cell draws bars by.
 func UsageSortKey(budgets []configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit, sortBy string) ListSortKey {
 	switch sortBy {
-	case SortBudgetUsed, SortBudgetSpent:
+	case SortBudgetUsed, SortBudgetSpent, SortBudgetLimit:
 		var key ListSortKey
-		var used, spent float64
+		var used, spent, largest float64
 		for i := range budgets {
 			b := &budgets[i]
 			key.Present = true
-			if limit := b.EffectiveMaxLimit(); limit > 0 {
+			limit := b.EffectiveMaxLimit()
+			if limit > 0 {
 				used = max(used, b.CurrentUsage/limit)
 			}
+			largest = max(largest, limit)
 			spent = max(spent, b.CurrentUsage)
 		}
-		key.Primary, key.Secondary = used, spent
-		if sortBy == SortBudgetSpent {
+		switch sortBy {
+		case SortBudgetSpent:
 			key.Primary, key.Secondary = spent, used
+		case SortBudgetLimit:
+			key.Primary, key.Secondary = largest, spent
+		default:
+			key.Primary, key.Secondary = used, spent
 		}
 		return key
 	}
@@ -180,4 +188,4 @@ func ListSortParams(ctx *fasthttp.RequestCtx, orderParam string, allowed ...stri
 }
 
 // UsageSortValues is the usage sort_by values, for a ListSortParams allow list.
-var UsageSortValues = []string{SortBudgetUsed, SortBudgetSpent, SortRateLimitUsed, SortRateLimitTokens, SortRateLimitRequests}
+var UsageSortValues = []string{SortBudgetUsed, SortBudgetSpent, SortBudgetLimit, SortRateLimitUsed, SortRateLimitTokens, SortRateLimitRequests}
