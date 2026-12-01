@@ -320,6 +320,31 @@ func TestResolveBatchAudioURLsLeavesBodyWithoutAudioUntouched(t *testing.T) {
 	require.Zero(t, fetches.Load())
 }
 
+// A Go caller may mix decoded JSON and typed messages in one []interface{}; the typed
+// message's URL-only audio must still be downloaded rather than reach the converter as
+// errUnresolvedAudioURL.
+func TestResolveBatchAudioURLsResolvesMixedShapeMessages(t *testing.T) {
+	fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+
+	body := map[string]interface{}{
+		"messages": []interface{}{
+			map[string]interface{}{"role": "system", "content": "be brief"},
+			schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{
+				Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{URL: "https://audio.example/sample.wav", Format: schemas.Ptr("wav")},
+			}}}},
+		},
+	}
+	resolved, err := ResolveBatchAudioURLs(context.Background(), body, NewAudioURLBudget())
+	require.NoError(t, err)
+	require.EqualValues(t, 1, fetches.Load())
+
+	req, err := ToGeminiBatchGenerateContentRequest(resolved)
+	require.NoError(t, err)
+	require.Len(t, req.Contents, 1)
+	require.NotNil(t, req.Contents[0].Parts[0].InlineData)
+	require.Equal(t, "YXVkaW8tYnl0ZXM=", req.Contents[0].Parts[0].InlineData.Data, "base64 of audio-bytes")
+}
+
 func TestResolveBatchAudioURLsResolvesIntoCopy(t *testing.T) {
 	stubAudioFetchBytes(t, []byte("audio-bytes"))
 
@@ -584,6 +609,19 @@ func TestBatchMessagesMayCarryInputAudio(t *testing.T) {
 			Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{URL: audioURL},
 		}}}}}, true},
 		{"unknown shape falls back", "raw", true},
+		{"decoded with typed text message falls back", []interface{}{
+			map[string]interface{}{"role": "user", "content": "hi"},
+			schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}},
+		}, true},
+		{"decoded with typed audio message", []interface{}{
+			map[string]interface{}{"role": "user", "content": "hi"},
+			schemas.ChatMessage{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{
+				Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{URL: audioURL},
+			}}}},
+		}, true},
+		{"decoded with typed content value", []interface{}{
+			map[string]interface{}{"role": "user", "content": &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}},
+		}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

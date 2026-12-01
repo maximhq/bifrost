@@ -125,9 +125,14 @@ func BatchMessagesMayCarryInputAudio(rawMessages interface{}) bool {
 }
 
 // rawJSONHasInputAudio walks decoded JSON for an "input_audio" key or type value.
-// Strings are only compared, never copied, so the walk does not allocate.
+// Strings are only compared, never copied, so the walk does not allocate. A nested value
+// that is not a decoded JSON shape (a typed schemas.ChatMessage inside []interface{}, a
+// pointer, a struct) returns true, so callers fall back to the serialized check rather than
+// skip audio they cannot see.
 func rawJSONHasInputAudio(value interface{}) bool {
 	switch v := value.(type) {
+	case nil, string, bool, float64, float32, int, int64, int32, uint, uint64, uint32:
+		return false
 	case []interface{}:
 		for _, item := range v {
 			if rawJSONHasInputAudio(item) {
@@ -146,6 +151,8 @@ func rawJSONHasInputAudio(value interface{}) bool {
 				return true
 			}
 		}
+	default:
+		return true
 	}
 	return false
 }
