@@ -372196,7 +372196,28 @@
                 "type": "text/javascript",
                 "exec": [
                   "// A fresh run id per seed: collection variables outlive a run in Postman. Only the key this run creates is deleted.",
-                  "pm.collectionVariables.set('vkQuotaEffRun', 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));"
+                  "pm.collectionVariables.set('vkQuotaEffRun', 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));",
+                  "// Values from an earlier run must not survive a seed whose response cannot be read: the rows below use only what this seed sets.",
+                  "pm.collectionVariables.unset('vkQuotaEffVkValue');",
+                  "pm.collectionVariables.unset('vkQuotaEffBudgetId');",
+                  "// A key an earlier run failed to delete is retained by its id; delete it before this run replaces the id.",
+                  "// Its id is the only reference to it, so it is cleared only once the delete is confirmed.",
+                  "var staleVkId = pm.collectionVariables.get('vkQuotaEffVkId');",
+                  "if (staleVkId) {",
+                  "  var headers = {};",
+                  "  var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "  if (managementToken) { headers.Authorization = 'Bearer ' + managementToken; }",
+                  "  pm.sendRequest({url: pm.variables.replaceIn('{{baseUrl}}') + '/api/governance/virtual-keys/' + staleVkId, method: 'DELETE', header: headers}, function (err, response) {",
+                  "    var deleted = !err && (response.code === 200 || response.code === 404);",
+                  "    pm.test('vk-quota-effective-limit seed: the key retained from an earlier run is deleted', function () {",
+                  "      pm.expect(err, 'stale key ' + staleVkId + ' delete errored: ' + err).to.equal(null);",
+                  "      pm.expect([200, 404], 'stale key ' + staleVkId + ' not deleted: ' + response.text()).to.include(response.code);",
+                  "    });",
+                  "    if (deleted) { pm.collectionVariables.unset('vkQuotaEffVkId'); return; }",
+                  "    // Keep the id so the cleanup row and the next run retry the delete.",
+                  "    pm.execution.skipRequest();",
+                  "  });",
+                  "}"
                 ]
               }
             },
@@ -372501,9 +372522,12 @@
                   "pm.test('vk-quota-effective-limit cleanup: delete succeeds', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
                   "});",
-                  "pm.collectionVariables.unset('vkQuotaEffVkId');",
-                  "pm.collectionVariables.unset('vkQuotaEffVkValue');",
-                  "pm.collectionVariables.unset('vkQuotaEffBudgetId');",
+                  "// Keep the id when the key is still there, so the next seed retries the delete.",
+                  "if (pm.response.code === 200 || pm.response.code === 404) {",
+                  "  pm.collectionVariables.unset('vkQuotaEffVkId');",
+                  "  pm.collectionVariables.unset('vkQuotaEffVkValue');",
+                  "  pm.collectionVariables.unset('vkQuotaEffBudgetId');",
+                  "}",
                   "pm.collectionVariables.unset('vkQuotaEffRun');"
                 ]
               }
