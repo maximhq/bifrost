@@ -13645,16 +13645,34 @@ const EP83 = folder("EP-83 Server max protocol version caps /mcp", `Setup: ${FLE
 // metaCall is a tools/call carrying custom _meta fields beside the caller-only progressToken and
 // io.modelcontextprotocol/ keys, which describe the caller's own hop and must stay at Bifrost.
 const metaCall = (name, tenant) => ({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { text: "hi" }, _meta: { tenant_id: tenant, traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", progressToken: "p1", "io.modelcontextprotocol/logLevel": "debug" } } });
-const upstreamMetaIs = (id, server, tool, tenant) => mockGet(id, server, `${server} received the caller's custom _meta (tenant ${tenant}) and none of its caller-only keys`, [A.custom(`call_meta[${tool}] carries tenant_id ${tenant} and traceparent, not progressToken or the caller's logLevel`, [
+const upstreamMetaIs = (id, server, tool, tenant) => mockGet(id, server, `${server} received the caller's custom _meta (tenant ${tenant}) and none of its caller-only keys`, [A.custom(`call_meta[${tool}] carries tenant_id ${tenant} and traceparent, not the caller's progressToken or logLevel`, [
   `var m = (pm.response.json().counters.call_meta || {})[${lit(tool)}];`,
   "pm.expect(m, 'body: ' + pm.response.text()).to.be.an('object');",
   `pm.expect(m.tenant_id, 'body: ' + pm.response.text()).to.equal(${lit(tenant)});`,
   "pm.expect(m.traceparent).to.equal('00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01');",
-  "pm.expect(m, 'progressToken stays at Bifrost').to.not.have.property('progressToken');",
+  "pm.expect(m.progressToken, 'the caller\\'s progressToken stays at Bifrost; Bifrost sends its own').to.not.equal('p1');",
   "pm.expect(m['io.modelcontextprotocol/logLevel'], 'the caller\\'s logLevel stays at Bifrost').to.not.equal('debug');",
 ])]);
-const EP85 = folder("EP-85 tools/call forwards the caller's params._meta to the upstream", `Setup: ${FLEET}; the full-access VK (${VKS.full.text}); ${TEAM_TEXT}. Each call sends a different tenant_id so a step cannot pass on an earlier call's _meta.`, [
+// modernMetaCall is metaCall on protocol 2026-07-28, where the caller's protocol keys share _meta with its own fields.
+const modernMetaCall = (name, tenant) => {
+  const m = modernMsg("tools/call", { name, arguments: { text: "hi" } });
+  Object.assign(m.params._meta, metaCall(name, tenant).params._meta);
+  return m;
+};
+// codeMetaCall is a code-mode script call carrying the same caller _meta as metaCall.
+const codeMetaCall = (code, tenant) => {
+  const m = execCode(code);
+  m.params._meta = metaCall("executeToolCode", tenant).params._meta;
+  return m;
+};
+const noUpstreamMeta = (id, server, tool) => mockGet(id, server, `${server} received ${tool} with no _meta`, [A.custom(`calls[${tool}] is 1 and call_meta has no ${tool}`, [
+  `pm.expect(pm.response.json().counters.calls[${lit(tool)}], 'body: ' + pm.response.text()).to.equal(1);`,
+  `pm.expect(pm.response.json().counters.call_meta || {}, 'body: ' + pm.response.text()).to.not.have.property(${lit(tool)});`,
+])]);
+const EP85 = folder("EP-85 tools/call forwards the caller's params._meta to the upstream", `Setup: ${FLEET}; the full-access VK (${VKS.full.text}); ${TEAM_TEXT}; gamma (echo) registered as code-mode client gamma. Each call sends a different tenant_id so a step cannot pass on an earlier call's _meta.`, [
   ...fleetSetup("EP-85"), createVK("EP-85", "full"), ...teamSetup("EP-85"),
+  ...freshServer("EP-85", "gamma", ["echo"]),
+  createClient("EP-85", httpClient("ep-85-gamma", "gamma", "gamma", { tools_to_execute: ["*"], allow_by_default: false, is_code_mode_client: true }), "setup: register gamma as a code-mode client"),
   rpc("EP-85", "tools/call alpha-echo on /mcp with _meta", metaCall("alpha-echo", "t-root"), { headers: [MCP_ACCEPT, vkHeader("EP-85", "full")], asserts: [A.status(200), rpcResult()] }),
   mockCalls("EP-85", "alpha", "echo", 1),
   upstreamMetaIs("EP-85", "alpha", "echo", "t-root"),
@@ -13664,6 +13682,16 @@ const EP85 = folder("EP-85 tools/call forwards the caller's params._meta to the 
   rpc("EP-85", "tools/call alpha-echo on the Virtual MCP /mcp/team with _meta", metaCall("alpha-echo", "t-team"), { path: "/mcp/team", headers: [MCP_ACCEPT, vkHeader("EP-85", "full")], asserts: [A.status(200), rpcResult()] }),
   mockCalls("EP-85", "alpha", "echo", 3),
   upstreamMetaIs("EP-85", "alpha", "echo", "t-team"),
+  rpc("EP-85", `tools/call alpha-echo on ${MODERN} with _meta`, modernMetaCall("alpha-echo", "t-modern"), { headers: modernHeaders("tools/call", "alpha-echo", [vkHeader("EP-85", "full")]), asserts: [A.status(200), rpcResult()] }),
+  mockCalls("EP-85", "alpha", "echo", 4),
+  upstreamMetaIs("EP-85", "alpha", "echo", "t-modern"),
+  mockGet("EP-85", "alpha", "alpha did not receive the caller's clientInfo", [A.custom("call_meta[echo] clientInfo is not the caller's", [
+    "var ci = ((pm.response.json().counters.call_meta || {}).echo || {})['io.modelcontextprotocol/clientInfo'];",
+    "pm.expect(ci && ci.name, 'body: ' + pm.response.text()).to.not.equal('harness');",
+  ])]),
+  rpc("EP-85", "executeToolCode on /mcp with _meta calls gamma's echo", codeMetaCall("result = gamma.echo(text=\"hi\")", "t-code"), { asserts: [A.status(200), scriptRan("echo:")] }),
+  noUpstreamMeta("EP-85", "gamma", "echo"),
+  deleteClient("EP-85", "ep-85-gamma"),
   teamTeardown("EP-85"), deleteVK("EP-85", "full"),
   ...fleetTeardown("EP-85"),
 ]);
