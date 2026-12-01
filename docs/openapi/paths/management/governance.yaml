@@ -95,10 +95,18 @@ virtual-keys:
           type: string
       - name: sort_by
         in: query
-        description: Field to sort by
+        description: >-
+          Field to sort by. `budget_used` orders by the share of budget used on the key's fullest
+          budget, against its limit plus any active override, then by amount spent. `budget_spent`
+          orders by the most spent on any one budget, then by share used. Both use the budgets the
+          response shows, so a key governed by an access profile sorts by the profile's budgets, and
+          keys with no budget come last in either order. `rate_limit_used` orders by the fuller of the
+          token and request windows, `rate_limit_tokens` and `rate_limit_requests` by the tokens or
+          requests used in the current window. They use the rate limit the response shows, and keys
+          with nothing to compare come last.
         schema:
           type: string
-          enum: [name, budget_spent, created_at, status]
+          enum: [name, budget_used, budget_spent, rate_limit_used, rate_limit_tokens, rate_limit_requests, created_at, status]
       - name: order
         in: query
         description: Sort order

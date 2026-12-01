@@ -27,7 +27,7 @@ func (testLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEventBuild
 	return schemas.NoopLogEvent
 }
 
-func newTestConfigStore(t *testing.T) configstore.ConfigStore {
+func newTestConfigStore(t testing.TB) configstore.ConfigStore {
 	t.Helper()
 	store, err := configstore.NewConfigStore(context.Background(), &configstore.Config{
 		Enabled: true,
