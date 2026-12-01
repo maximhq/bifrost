@@ -6,10 +6,8 @@ package agentgateway
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -137,41 +135,9 @@ func TestAuthenticationRefusalIsLogged(t *testing.T) {
 		t.Fatalf("SendMessage with an invalid key: HTTP %d, want 401: %s", status, respBody)
 	}
 
-	type refusalRow struct {
-		Operation    string `json:"operation"`
-		Status       string `json:"status"`
-		RequestID    string `json:"request_id"`
-		UserID       string `json:"user_id"`
-		VirtualKeyID string `json:"virtual_key_id"`
-		ErrorDetails *struct {
-			StatusCode int    `json:"status_code"`
-			Type       string `json:"type"`
-		} `json:"error_details"`
-	}
-	var rows []refusalRow
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		q := url.Values{"hydrate": {"true"}, "agent_name": {agent}, "limit": {"50"}, "record_kind": {"request"}}
-		status, history, err := gw.Do(ctx, http.MethodGet, "/api/agents/history?"+q.Encode(), nil, nil)
-		if err != nil || status != http.StatusOK {
-			t.Fatalf("agent history: HTTP %d: %v: %s", status, err, history)
-		}
-		var out struct {
-			Logs []refusalRow `json:"logs"`
-		}
-		if err := json.Unmarshal(history, &out); err != nil {
-			t.Fatal(err)
-		}
-		rows = rows[:0]
-		for _, row := range out.Logs {
-			if row.RequestID == requestID {
-				rows = append(rows, row)
-			}
-		}
-		if len(rows) > 0 || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
+	rows, err := gw.WaitForRequest(ctx, agent, requestID, 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if len(rows) != 1 {
 		t.Fatalf("rows for request %s: %d, want 1", requestID, len(rows))

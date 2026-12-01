@@ -164,7 +164,7 @@ func (s *AgentGatewayGRPCServer) recordAuthenticationRefusal(ctx context.Context
 	}
 	refusalCtx := authenticationRefusalContext(ctx)
 	refusalCtx.SetValue(schemas.BifrostContextKeyA2ADownstreamTransport, string(a2a.TransportProtocolGRPC))
-	s.manager.RecordAuthenticationRefusal(refusalCtx, agentName, requestType, schemas.AuthenticationRefusal{
+	s.runtime.RecordAuthenticationRefusal(refusalCtx, agentName, requestType, schemas.AuthenticationRefusal{
 		Status: fasthttp.StatusUnauthorized,
 		Reason: refusal.reason,
 	})

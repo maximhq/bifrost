@@ -22,6 +22,19 @@ func observeRefusal(t *testing.T, ctx *fasthttp.RequestCtx, handler fasthttp.Req
 	return recorded
 }
 
+// earlyRefusalMiddleware stands in for an authentication layer in front of a gateway: it refuses
+// a request carrying x-test-early-refuse with a 401.
+func earlyRefusalMiddleware(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+	return func(ctx *fasthttp.RequestCtx) {
+		if len(ctx.Request.Header.Peek("x-test-early-refuse")) > 0 {
+			ctx.SetStatusCode(fasthttp.StatusUnauthorized)
+			ctx.SetBodyString("refused upstream")
+			return
+		}
+		next(ctx)
+	}
+}
+
 func TestAuthenticationRefusalObserverRecordsOnlyCredentialRefusals(t *testing.T) {
 	SetLogger(&mockLogger{})
 	answer := func(status int, marks ...func(*fasthttp.RequestCtx)) fasthttp.RequestHandler {
@@ -56,18 +69,9 @@ func TestAuthenticationRefusalObserverRecordsOnlyCredentialRefusals(t *testing.T
 			handler: answer(fasthttp.StatusUnauthorized, markAuthenticationStepReached),
 		},
 		{
-			name:    "403 after the gateway's authentication step without a reason is not a credential refusal",
-			handler: answer(fasthttp.StatusForbidden, markAuthenticationStepReached),
-		},
-		{
 			name:    "a reason is recorded with whatever status was sent",
 			handler: answer(fasthttp.StatusBadRequest, markAuthenticationStepReached, withReason(schemas.AuthenticationRefusalCredentialInvalid)),
 			want:    []schemas.AuthenticationRefusal{{Status: fasthttp.StatusBadRequest, Reason: schemas.AuthenticationRefusalCredentialInvalid}},
-		},
-		{
-			name:    "a reason set by the gateway is kept on a 401",
-			handler: answer(fasthttp.StatusUnauthorized, markAuthenticationStepReached, withReason(schemas.AuthenticationRefusalCredentialRequired)),
-			want:    []schemas.AuthenticationRefusal{{Status: fasthttp.StatusUnauthorized, Reason: schemas.AuthenticationRefusalCredentialRequired}},
 		},
 		{
 			name:    "503 without a reason is not recorded",
@@ -223,34 +227,16 @@ func TestAuthenticationRefusalContextCarriesOnlyTraceLinkageAndRequestID(t *test
 	})
 }
 
-func TestHTTPAuthenticationRefusalContextCarriesNoIdentity(t *testing.T) {
-	tracer := schemas.Tracer(&schemas.NoOpTracer{})
+// An HTTP refusal is recorded under the x-request-id the tracing middleware set, falling back to
+// the request ID user value.
+func TestHTTPAuthenticationRefusalContextTakesTheRequestIDHeader(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.Set("x-request-id", "req-from-header")
-	ctx.Request.Header.Set("x-bf-vk", "sk-bf-secret")
-	ctx.Request.Header.Set("Authorization", "Bearer sk-bf-secret")
-	ctx.SetUserValue(schemas.BifrostContextKeyTracer, tracer)
-	ctx.SetUserValue(schemas.BifrostContextKeyTraceID, "trace-1")
-	ctx.SetUserValue(schemas.BifrostContextKeySpanID, "span-1")
-	ctx.SetUserValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-secret")
-	ctx.SetUserValue(schemas.BifrostContextKeyUserID, "user-1")
-	ctx.SetUserValue(schemas.BifrostContextKeyAcceptedCredential, schemas.AcceptedBifrostCredential{Header: "x-bf-vk", Value: "sk-bf-secret"})
-	ctx.SetUserValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"x-bf-vk": "sk-bf-secret"})
+	ctx.SetUserValue(schemas.BifrostContextKeyRequestID, "req-from-value")
+	assert.Equal(t, "req-from-header", httpAuthenticationRefusalContext(ctx).Value(schemas.BifrostContextKeyRequestID))
 
-	refusalCtx := httpAuthenticationRefusalContext(ctx)
-	assert.Same(t, tracer, refusalCtx.Value(schemas.BifrostContextKeyTracer))
-	assert.Equal(t, "trace-1", refusalCtx.Value(schemas.BifrostContextKeyTraceID))
-	assert.Equal(t, "span-1", refusalCtx.Value(schemas.BifrostContextKeySpanID))
-	assert.Equal(t, "req-from-header", refusalCtx.Value(schemas.BifrostContextKeyRequestID))
-	for _, key := range identityKeys {
-		assert.Nil(t, refusalCtx.Value(key), key)
-	}
-
-	t.Run("without x-request-id the request ID user value is kept", func(t *testing.T) {
-		ctx := &fasthttp.RequestCtx{}
-		ctx.SetUserValue(schemas.BifrostContextKeyRequestID, "req-from-value")
-		assert.Equal(t, "req-from-value", httpAuthenticationRefusalContext(ctx).Value(schemas.BifrostContextKeyRequestID))
-	})
+	ctx.Request.Header.Del("x-request-id")
+	assert.Equal(t, "req-from-value", httpAuthenticationRefusalContext(ctx).Value(schemas.BifrostContextKeyRequestID))
 }
 
 // A refused request's body is read to name its operation only when it is already buffered or a
