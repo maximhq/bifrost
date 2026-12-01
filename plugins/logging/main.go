@@ -1392,7 +1392,7 @@ type LoggerPlugin struct {
 	batchWriterDone              chan struct{}                  // Closed by batchWriter on exit; receiving from it transfers writeQueue ownership to Cleanup
 	recoveredBatch               []*writeQueueEntry             // batchWriter parks its in-memory batch here before exiting; safe to read after batchWriterDone closes (happens-before)
 	userAgentMappings            atomic.Value                   // []compiledUserAgentMapping, read from request hot paths
-	userAgentMappingMu           sync.Mutex                     // serializes user-agent mapping write+reload sequences to keep the cache consistent
+	userAgentMappingMu           sync.Mutex                     // serializes user-agent mapping reloads so the newest read stores last
 }
 
 // Init creates new logger plugin with given log store. batchStore is the
@@ -1482,6 +1482,9 @@ func Init(ctx context.Context, config *Config, logger schemas.Logger, logsStore 
 
 // ReloadUserAgentMappings refreshes the in-memory custom User-Agent mapping cache.
 func (p *LoggerPlugin) ReloadUserAgentMappings(ctx context.Context) error {
+	// Serialized so a reload that started after a later write always stores last.
+	p.userAgentMappingMu.Lock()
+	defer p.userAgentMappingMu.Unlock()
 	mappings, err := p.store.ListUserAgentMappings(ctx, true)
 	if err != nil {
 		return err
@@ -1495,7 +1498,7 @@ func (p *LoggerPlugin) ReloadUserAgentMappings(ctx context.Context) error {
 			App:       mapping.App,
 		}
 		if matchType == schemas.UserAgentMappingMatchTypeRegex {
-			re, err := regexp.Compile(mapping.Pattern)
+			re, err := regexp.Compile("(?i)" + mapping.Pattern)
 			if err != nil {
 				p.logger.Warn("skipping invalid user agent mapping regex %q: %v", mapping.Pattern, err)
 				continue

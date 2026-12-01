@@ -425,10 +425,36 @@ func TestCustomUserAgentMappingOverridesBuiltInDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUserAgentMapping() error = %v", err)
 	}
+	require.NoError(t, plugin.ReloadUserAgentMappings(context.Background()))
 
 	if got := plugin.detectAppFromUserAgent("claude-cli/2.1.168 (external, cli)"); got != "Internal Claude Wrapper" {
 		t.Fatalf("expected custom app mapping, got %q", got)
 	}
+	if got := plugin.detectAppFromUserAgent("Claude-CLI/2.1.168"); got != "Internal Claude Wrapper" {
+		t.Fatalf("expected regex mapping to ignore case, got %q", got)
+	}
+}
+
+// A mapping written by another node reaches this node's matcher only through a reload.
+func TestUserAgentMappingWriteNeedsReloadToTakeEffect(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close(context.Background())
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = plugin.Cleanup() })
+
+	require.NoError(t, store.CreateUserAgentMapping(context.Background(), &logstore.UserAgentMapping{
+		ID: "peer-mapping", Pattern: "phareos-lint", MatchType: string(schemas.UserAgentMappingMatchTypeContains),
+		App: "phareos lint", IsActive: true, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}))
+	require.Equal(t, schemas.UserAgentAppOther, plugin.detectAppFromUserAgent("phareos-lint/1.0"))
+
+	require.NoError(t, plugin.ReloadUserAgentMappings(context.Background()))
+	require.Equal(t, "phareos lint", plugin.detectAppFromUserAgent("phareos-lint/1.0"))
+
+	require.NoError(t, store.DeleteUserAgentMapping(context.Background(), "peer-mapping"))
+	require.NoError(t, plugin.ReloadUserAgentMappings(context.Background()))
+	require.Equal(t, schemas.UserAgentAppOther, plugin.detectAppFromUserAgent("phareos-lint/1.0"))
 }
 
 // Values longer than their columns (and the schema's maxLength) are a client
@@ -481,6 +507,7 @@ func TestPreLLMHookSetsAppContextFromCustomMapping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUserAgentMapping() error = %v", err)
 	}
+	require.NoError(t, plugin.ReloadUserAgentMappings(context.Background()))
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestID, "req-custom-app-context")
 	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{

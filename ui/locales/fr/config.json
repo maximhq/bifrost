@@ -560,7 +560,7 @@
 		"description": "Faites correspondre les chaînes User-Agent entrantes à des noms d’application et des logos facultatifs utilisés dans les journaux.",
 		"sheetAdd": "Ajouter une correspondance User-Agent",
 		"sheetEdit": "Modifier une correspondance User-Agent",
-		"sheetDescription": "Définissez comment une valeur User-Agent se mappe à un libellé d’application dans les journaux.",
+		"sheetDescription": "Définissez comment une valeur User-Agent se mappe à un libellé d’application dans les journaux. Les modifications s’appliquent aux nouvelles requêtes ; les journaux existants conservent leur libellé.",
 		"addMapping": "Ajouter une correspondance",
 		"pattern": "Motif",
 		"matchType": "Type de correspondance",

@@ -560,7 +560,7 @@
 		"description": "Map incoming User-Agent strings to app names and optional logos used in logs.",
 		"sheetAdd": "Add User Agent Mapping",
 		"sheetEdit": "Edit User Agent Mapping",
-		"sheetDescription": "Define how a User-Agent value maps to an app label in logs.",
+		"sheetDescription": "Define how a User-Agent value maps to an app label in logs. Changes apply to new requests; existing logs keep their label.",
 		"addMapping": "Add Mapping",
 		"pattern": "Pattern",
 		"matchType": "Match type",
