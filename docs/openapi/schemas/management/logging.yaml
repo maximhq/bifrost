@@ -1512,8 +1512,18 @@ ModelRankingEntry:
   properties:
     model:
       type: string
+      description: Wire model, or the canonical model name when `group_by=model`
+    canonical_model_name:
+      type: string
+      description: Canonical model name from the key alias config, when set
     provider:
       type: string
+      description: Empty when `group_by=model`
+    providers:
+      type: array
+      items:
+        type: string
+      description: Sorted providers that served this model; set only when `group_by=model`
     total_requests:
       type: integer
       format: int64

@@ -373876,6 +373876,131 @@
       ]
     },
     {
+      "name": "415. Model rankings group_by=model across providers (PR #10657)",
+      "description": "GET /api/logs/rankings takes group_by=model to merge model rows across providers by canonical_model_name, falling back to the wire model, and lists each row's providers. The first case sends one cheap openai/gpt-4o-mini chat completion (max_tokens 8), then polls the rankings until the merged gpt-4o-mini row appears. It pins that the row is unique, has an empty provider and a providers list holding openai, and that the default model_provider grouping still returns per-provider rows whose requests add up to the merged row. The second case pins the 400 for an unknown group_by value.",
+      "item": [
+        {
+          "name": "Rankings group_by=model merges openai gpt-4o-mini rows - PR #10657",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('chat completion succeeded', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200); });",
+                  "var BASE = pm.variables.replaceIn('{{baseUrl}}');",
+                  "function rankings(groupBy, cb) {",
+                  "  pm.sendRequest({ url: BASE + '/api/logs/rankings?period=1h&all=true&models=gpt-4o-mini&group_by=' + groupBy, method: 'GET' }, function (err, res) {",
+                  "    var j = null; if (!err && res.code === 200) { try { j = res.json(); } catch (e) { j = null; } }",
+                  "    cb(err, res, j);",
+                  "  });",
+                  "}",
+                  "// The log row is written by the batching writer, so poll until the merged row shows up.",
+                  "var tries = 0;",
+                  "(function poll() {",
+                  "  rankings('model', function (err, res, j) {",
+                  "    var rows = (j && j.rankings) || [];",
+                  "    var row = rows.filter(function (r) { return r.model === 'gpt-4o-mini'; })[0];",
+                  "    if (!row && tries++ < 15) { return setTimeout(poll, 1000); }",
+                  "    pm.test('group_by=model returns one gpt-4o-mini row', function () {",
+                  "      pm.expect(res && res.code, 'rankings failed: ' + (err ? String(err) : res.text())).to.eql(200);",
+                  "      pm.expect(row, 'no gpt-4o-mini row: ' + JSON.stringify(rows)).to.be.an('object');",
+                  "      pm.expect(rows.filter(function (r) { return r.model === 'gpt-4o-mini'; }).length).to.eql(1);",
+                  "    });",
+                  "    if (!row) { return; }",
+                  "    pm.test('the merged row lists its providers and leaves provider empty', function () {",
+                  "      pm.expect(row.provider, JSON.stringify(row)).to.eql('');",
+                  "      pm.expect(row.providers, JSON.stringify(row)).to.be.an('array').that.includes('openai');",
+                  "      pm.expect(row.total_requests, JSON.stringify(row)).to.be.at.least(1);",
+                  "    });",
+                  "    rankings('model_provider', function (err2, res2, j2) {",
+                  "      pm.test('the default grouping keeps one row per provider with no providers list', function () {",
+                  "        pm.expect(res2 && res2.code, 'rankings failed: ' + (err2 ? String(err2) : res2.text())).to.eql(200);",
+                  "        var mine = ((j2 && j2.rankings) || []).filter(function (r) { return r.model === 'gpt-4o-mini'; });",
+                  "        pm.expect(mine.length, JSON.stringify(j2)).to.be.at.least(1);",
+                  "        mine.forEach(function (r) { pm.expect(r.provider, JSON.stringify(r)).to.not.eql(''); pm.expect(r.providers, JSON.stringify(r)).to.be.undefined; });",
+                  "        var total = mine.reduce(function (s, r) { return s + r.total_requests; }, 0);",
+                  "        pm.expect(total, 'per-provider rows must add up to the merged row').to.eql(row.total_requests);",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "})();"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}],\"max_tokens\":8}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Rankings rejects an unknown group_by (openai gpt-4o-mini) [EXPECT-400] - PR #10657",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('unknown group_by is a 400', function () { pm.expect(pm.response.code, pm.response.text()).to.eql(400); });",
+                  "pm.test('the error names the param', function () { pm.expect(pm.response.text()).to.include('Invalid group_by'); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/logs/rankings?period=1h&models=gpt-4o-mini&group_by=provider",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "logs",
+                "rankings"
+              ],
+              "query": [
+                {
+                  "key": "period",
+                  "value": "1h"
+                },
+                {
+                  "key": "models",
+                  "value": "gpt-4o-mini"
+                },
+                {
+                  "key": "group_by",
+                  "value": "provider"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "411. Bedrock Converse flat reasoning effort (bedrock effort mock) - #10414",
       "description": "Real Bifrost -> local Bedrock TLS mock. Start bedrock-endpoint-fixture.mjs with a fresh app directory, then start Bifrost using that directory and set bedrockEndpointFixture=1. The fixture enables provider-level raw_request capture. Cases verify flat effort, omitted effort, explicit none with a budget, aliases named like OpenAI models, and streamed requests. Without the fixture flag these requests are skipped, so normal sweeps never send them to AWS. See the Bedrock fixture setup in tests/e2e/api/README.md; Node must provide node:zlib.crc32. GLM 5.3 validation is modeled for none/minimal. K2 Thinking effort is omitted until Bedrock support is verified.",
       "event": [

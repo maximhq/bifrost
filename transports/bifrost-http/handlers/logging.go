@@ -1839,7 +1839,7 @@ func (h *LoggingHandler) getLogsCostHistogram(ctx *fasthttp.RequestCtx) {
 // getLogsModelHistogram handles GET /api/logs/histogram/models - Get time-bucketed model usage with success/error breakdown
 func (h *LoggingHandler) getLogsModelHistogram(ctx *fasthttp.RequestCtx) {
 	filters := parseHistogramFilters(ctx)
-	if filters == nil {
+	if filters == nil || !ParseModelGroupBy(ctx, filters) {
 		return
 	}
 	bucketSizeSeconds := calculateBucketSize(filters.StartTime, filters.EndTime)
@@ -2098,13 +2098,29 @@ func ParseRankingLimit(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters
 	return true
 }
 
+// ParseModelGroupBy reads the group_by query param into filters.ModelGroupBy;
+// on an invalid value it writes a 400 and returns false.
+func ParseModelGroupBy(ctx *fasthttp.RequestCtx, filters *logstore.SearchFilters) bool {
+	switch groupBy := logstore.ModelGroupBy(ctx.QueryArgs().Peek("group_by")); groupBy {
+	case logstore.ModelGroupByModelProvider, logstore.ModelGroupByModel:
+		filters.ModelGroupBy = groupBy
+		return true
+	case "model_provider":
+		filters.ModelGroupBy = logstore.ModelGroupByModelProvider
+		return true
+	default:
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid group_by: %s. Expected model or model_provider", groupBy))
+		return false
+	}
+}
+
 // getModelRankings handles GET /api/logs/rankings - Get models ranked by usage with trends
 func (h *LoggingHandler) getModelRankings(ctx *fasthttp.RequestCtx) {
 	filters := parseHistogramFilters(ctx)
 	if filters == nil {
 		return
 	}
-	if !ParseRankingLimit(ctx, filters) {
+	if !ParseRankingLimit(ctx, filters) || !ParseModelGroupBy(ctx, filters) {
 		return
 	}
 
@@ -2334,7 +2350,7 @@ const dashboardMCPTopToolsLimit = 10
 // rankings endpoints (period OR start_time/end_time, providers, models, status,
 // virtual_key_ids, team_ids, etc., plus metadata_<key> filters) and the MCP
 // filter params (tool_names, server_labels), plus the ranking row-cap params
-// (limit, all). Filters are parsed once and the
+// (limit, all) and the model grouping param (group_by). Filters are parsed once and the
 // histogram bucket size is derived once from the resolved time range, so every
 // section is computed against an identical window. All sub-queries run
 // concurrently; if any fails the whole request fails, so consumers always get a
@@ -2344,7 +2360,7 @@ func (h *LoggingHandler) getDashboard(ctx *fasthttp.RequestCtx) {
 	if filters == nil {
 		return
 	}
-	if !ParseRankingLimit(ctx, filters) {
+	if !ParseRankingLimit(ctx, filters) || !ParseModelGroupBy(ctx, filters) {
 		return
 	}
 	bucketSizeSeconds := calculateBucketSize(filters.StartTime, filters.EndTime)
