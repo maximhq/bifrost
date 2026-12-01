@@ -2206,7 +2206,9 @@ type credentialTransport struct {
 	networkPolicy outboundPolicy
 	policyValid   func() bool
 	allowedOrigin func(*url.URL) bool
-	acceptAny2xx  bool
+	// acceptAny2xx is set only by the OAuth token client in fetchOAuthAccessToken;
+	// A2A clients must leave it false to keep the 200-only check.
+	acceptAny2xx bool
 }
 
 func (t *credentialTransport) acceptsStatus(code int) bool {

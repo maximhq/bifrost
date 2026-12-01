@@ -3138,15 +3138,20 @@ func (s staticStatusRoundTripper) RoundTrip(*http.Request) (*http.Response, erro
 }
 
 // BenchmarkCredentialTransportRoundTrip measures the outbound POST status-guard
-// path in credentialTransport.RoundTrip for 200 OK and 201 Created responses.
+// path in credentialTransport.RoundTrip for both the OAuth token client (any 2xx)
+// and the default A2A client (200 only).
 func BenchmarkCredentialTransportRoundTrip(b *testing.B) {
 	for _, tc := range []struct {
-		name       string
-		statusCode int
-		status     string
+		name         string
+		statusCode   int
+		status       string
+		acceptAny2xx bool
+		wantErr      bool
 	}{
-		{"StatusOK", http.StatusOK, "200 OK"},
-		{"StatusCreated", http.StatusCreated, "201 Created"},
+		{"TokenClient_StatusOK", http.StatusOK, "200 OK", true, false},
+		{"TokenClient_StatusCreated", http.StatusCreated, "201 Created", true, false},
+		{"A2ADefault_StatusOK", http.StatusOK, "200 OK", false, false},
+		{"A2ADefault_StatusCreated", http.StatusCreated, "201 Created", false, true},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			req, err := http.NewRequest(http.MethodPost, "http://agent.example/oauth2/token", nil)
@@ -3163,12 +3168,17 @@ func BenchmarkCredentialTransportRoundTrip(b *testing.B) {
 					},
 				},
 				headers:      http.Header{"Authorization": []string{"Bearer token"}},
-				acceptAny2xx: true,
+				acceptAny2xx: tc.acceptAny2xx,
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				if _, err := transport.RoundTrip(req); err != nil {
+				_, err := transport.RoundTrip(req)
+				if tc.wantErr {
+					if err == nil {
+						b.Fatal("expected error, got nil")
+					}
+				} else if err != nil {
 					b.Fatal(err)
 				}
 			}
