@@ -5408,11 +5408,13 @@ func (provider *OpenAIProvider) Compaction(ctx *schemas.BifrostContext, key sche
 		providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
 		providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse),
 		provider.GetProviderKey(),
+		nil,
 		provider.logger,
 	)
 }
 
 // HandleOpenAICompactionRequest handles a compaction request to OpenAI's /v1/responses/compact endpoint.
+// customErrorConverter parses a non-200 reply; nil uses ParseOpenAIError.
 func HandleOpenAICompactionRequest(
 	ctx *schemas.BifrostContext,
 	client *fasthttp.Client,
@@ -5423,6 +5425,7 @@ func HandleOpenAICompactionRequest(
 	sendBackRawRequest bool,
 	sendBackRawResponse bool,
 	providerName schemas.ModelProvider,
+	customErrorConverter ErrorConverter,
 	logger schemas.Logger,
 ) (*schemas.BifrostCompactionResponse, *schemas.BifrostError) {
 	req := fasthttp.AcquireRequest()
@@ -5486,6 +5489,9 @@ func HandleOpenAICompactionRequest(
 	if resp.StatusCode() != fasthttp.StatusOK {
 		providerUtils.MaterializeStreamErrorBody(ctx, resp)
 		logger.Debug("error from %s provider with status %d", providerName, resp.StatusCode())
+		if customErrorConverter != nil {
+			return nil, providerUtils.EnrichError(ctx, customErrorConverter(resp), jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
+		}
 		return nil, providerUtils.EnrichError(ctx, ParseOpenAIError(resp), jsonData, nil, sendBackRawRequest, sendBackRawResponse, latency)
 	}
 

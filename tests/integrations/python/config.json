@@ -281,7 +281,13 @@
             "gemini-3-flash-preview",
             "gemini-4-argon",
             "claude-opus-5-5",
-            "claude-sonnet-5-5"
+            "claude-sonnet-5-5",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra"
           ]
         },
         {
@@ -325,6 +331,23 @@
           "aliases": {
             "gemini-3.7-flash-tier-priority": { "model_id": "gemini-3.7-flash", "service_tier": "priority" }
           }
+        },
+        {
+          "name": "Vertex Global (OpenAI)",
+          "vertex_key_config": {
+            "project_id": "env.VERTEX_PROJECT_ID",
+            "region": "global",
+            "auth_credentials": "env.VERTEX_CREDENTIALS"
+          },
+          "weight": 1,
+          "models": [
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra"
+          ]
         }
       ],
       "network_config": {

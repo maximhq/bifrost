@@ -2777,6 +2777,71 @@ func TestToOpenAIResponsesRequest_CacheBreakpointGateReadsDatasheet(t *testing.T
 	})
 }
 
+// TestToOpenAIResponsesRequest_VertexCacheBreakpointDefaultsOff pins that GPT-6 on Vertex,
+// which rejects prompt_cache_breakpoint and prompt_cache_options, gets neither while its
+// datasheet says nothing: cache_control is stripped and the caller's prompt_cache_options is
+// dropped, while prompt_cache_key and prompt_cache_retention pass through. A datasheet true
+// turns both on.
+func TestToOpenAIResponsesRequest_VertexCacheBreakpointDefaultsOff(t *testing.T) {
+	cacheParams := func() *schemas.ResponsesParameters {
+		return &schemas.ResponsesParameters{
+			PromptCacheOptions:   &schemas.PromptCacheOptions{Mode: schemas.Ptr("implicit")},
+			PromptCacheKey:       schemas.Ptr("session-1"),
+			PromptCacheRetention: schemas.Ptr("24h"),
+		}
+	}
+
+	// The caller marks the second block with a breakpoint of its own.
+	callerBreakpoint := func(req *schemas.BifrostResponsesRequest) {
+		req.Input[0].Content.ContentBlocks[1].PromptCacheBreakpoint = &schemas.PromptCacheBreakpoint{Mode: schemas.Ptr(PromptCacheBreakpointModeExplicit)}
+	}
+
+	t.Run("no_row", func(t *testing.T) {
+		req := gpt56CacheReq(schemas.Vertex, "gpt-6.2-sol")
+		req.Params = cacheParams()
+		callerBreakpoint(req)
+		m, raw := marshalResponses(t, req)
+		if _, present := firstBlock(t, m, 1, raw)["prompt_cache_breakpoint"]; present {
+			t.Errorf("a caller's own prompt_cache_breakpoint must not reach Vertex; raw=%s", raw)
+		}
+		if req.Input[0].Content.ContentBlocks[1].PromptCacheBreakpoint == nil {
+			t.Errorf("the caller's request must be left as it was")
+		}
+		marked := firstBlock(t, m, 0, raw)
+		if _, present := marked["prompt_cache_breakpoint"]; present {
+			t.Errorf("Vertex must not receive prompt_cache_breakpoint; raw=%s", raw)
+		}
+		if _, present := marked["cache_control"]; present {
+			t.Errorf("cache_control must not reach Vertex; raw=%s", raw)
+		}
+		if _, present := m["prompt_cache_options"]; present {
+			t.Errorf("Vertex must not receive prompt_cache_options; raw=%s", raw)
+		}
+		if m["prompt_cache_key"] != "session-1" || m["prompt_cache_retention"] != "24h" {
+			t.Errorf("prompt_cache_key and prompt_cache_retention must pass through; raw=%s", raw)
+		}
+	})
+
+	t.Run("datasheet_true", func(t *testing.T) {
+		installProviderCapabilityRecords(t, "gpt-6.2-sol", map[schemas.ModelProvider]*schemas.ModelCapabilities{
+			schemas.Vertex: {SupportsPromptCacheBreakpoint: new(true)},
+		})
+		req := gpt56CacheReq(schemas.Vertex, "gpt-6.2-sol")
+		req.Params = cacheParams()
+		callerBreakpoint(req)
+		m, raw := marshalResponses(t, req)
+		if _, present := firstBlock(t, m, 0, raw)["prompt_cache_breakpoint"]; !present {
+			t.Errorf("datasheet true must enable the breakpoint on Vertex; raw=%s", raw)
+		}
+		if _, present := firstBlock(t, m, 1, raw)["prompt_cache_breakpoint"]; !present {
+			t.Errorf("datasheet true must keep the caller's own breakpoint on Vertex; raw=%s", raw)
+		}
+		if _, present := m["prompt_cache_options"]; !present {
+			t.Errorf("datasheet true must keep the caller's prompt_cache_options on Vertex; raw=%s", raw)
+		}
+	})
+}
+
 // TestToOpenAIResponsesRequest_GPT56RespectsCallerCacheOptions verifies Bifrost does
 // not overwrite a caller that already made a caching decision.
 func TestToOpenAIResponsesRequest_GPT56RespectsCallerCacheOptions(t *testing.T) {

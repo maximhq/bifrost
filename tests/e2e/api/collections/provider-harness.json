@@ -376102,6 +376102,3450 @@
       ]
     },
     {
+      "name": "385. Vertex serves GPT-6 on the openai publisher Responses endpoint (vertex openai responses)",
+      "description": "Pins Vertex routing of OpenAI GPT-6 models on the native Responses route (isOpenAIPublisherModel / openAIPublisherResponses in core/providers/vertex/openai.go).\n\nVertex serves GPT-6 (gpt-6.2-sol, gpt-6.2-astra, ...) only on the openai publisher's native Responses endpoint: POST /v1/projects/{p}/locations/global/publishers/openai/v1/responses with an unmodified OpenAI Responses body and the bare model name. Its /publishers/openai/v1/chat/completions answers 404 and a regional location answers 500.\n\nBefore: Vertex converted every non-Gemini, non-Claude Responses request to chat and sent it to /v1beta1/.../endpoints/openapi/chat/completions (the gpt-oss MaaS endpoint), which rejects these models. After: they go to the publisher Responses endpoint, and the OpenAI Responses converter drops temperature for these reasoning models as it does on OpenAI, Azure and Bedrock.\n\nCases: 385.1-385.3 pin the route itself (unary, streaming usage on response.completed, temperature dropped). 385.4 onward cover what users reach it with: Responses capabilities on /v1/responses (instructions and multi-turn, forced and parallel function calls, function_call_output round trip, streamed function calls, json_schema output, reasoning summary, verbosity and prompt_cache_key, image and PDF URLs which Bifrost downloads and inlines, previous_response_id against the stored response, and hosted tools such as web_search, which Vertex does not run, being dropped and listed in extra_fields.dropped_unsupported_tools); the other routes that become a Responses request (/openai/v1/responses, /litellm/v1/responses, /anthropic/v1/messages, /genai generateContent and streamGenerateContent); and /v1/chat/completions, which the compat plugin converts to Responses: today through force_reasoning_only_models_to_responses (on by default), because the datasheet marks these models as not supporting reasoning with tool calls; the datasheet does list a chat endpoint for them, so convert_chat_to_responses alone would not convert. 385.30-385.31 send deferred tools with no search tool: Vertex rejects hosted tools, so the gateway runs its own tool search and the model still reaches get_weather. 385.32-385.35 store a response, then retrieve, delete and retrieve it again (404) on the openai publisher, pinned to the global key with x-bf-api-key because these verbs name no model and would otherwise pick any Vertex key; Vertex has no retrieve stream, cancel or input_items. 385.36 compacts a conversation on /v1/responses/compact. 385.38 names the dropped web_search in tool_choice, which is cleared so the request still succeeds. 385.37 sends background: true, which Vertex rejects; the error keeps the OpenAI code and param. 385.39-385.43 cover hosted tools on the other routes: /genai googleSearch and the /anthropic web_search server tool become a hosted web_search that is dropped; /v1/chat/completions web_search_options never reaches Vertex (the chat-to-Responses conversion does not carry it) and the request still succeeds; a streamed request drops web_search and completes; allowed_tools loses the dropped entry. 385.44-385.46 pin unsupported_operation for streamed retrieve, cancel and input_items on a resp_ id, answered before any upstream call. 385.47-385.51 repeat the stored-response lifecycle and compact on the /openai SDK route prefix. 385.52-385.56 add streamed tool calls on /anthropic and /genai, streaming on /litellm, the /langchain route, and a function call on the /openai route. Needs a Vertex key named `Vertex Global (OpenAI)` at location global (385.32-385.35 pin it by that name with x-bf-api-key) whose project has the GPT-6 models enabled in Model Garden.",
+      "item": [
+        {
+          "name": "385.1 vertex/gpt-6.2-sol /v1/responses reaches the openai publisher Responses endpoint - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"input\":\"Reply with the single word pong and nothing else.\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":256}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol responses: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var text = (j.output || []).map(function (o) { return (o.content || []).map(function (c) { return c.text || ''; }).join(''); }).join('');",
+                  "pm.test('native Responses reply with text and usage - vertex openai responses', function () {",
+                  "  pm.expect(j.object, 'expected a Responses object: ' + pm.response.text().slice(0, 600)).to.equal('response');",
+                  "  pm.expect(text.toLowerCase(), 'no output text: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "  pm.expect((j.usage || {}).input_tokens, 'usage.input_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "  pm.expect((j.usage || {}).output_tokens, 'usage.output_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.2 vertex/gpt-6.2-sol /v1/responses streaming reaches the openai publisher Responses endpoint - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"input\":\"Reply with the single word pong and nothing else.\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":256,\"stream\":true}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol responses stream: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.text() || '';",
+                  "var events = [];",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var text = '', lastTextAt = -1, completedAt = -1, completed = null;",
+                  "events.forEach(function (e, i) {",
+                  "  if (e.type === 'response.output_text.delta') { text += e.delta || ''; lastTextAt = i; }",
+                  "  if (e.type === 'response.completed') { completedAt = i; completed = e.response || {}; }",
+                  "});",
+                  "pm.test('native Responses events with text and usage on response.completed - vertex openai responses', function () {",
+                  "  pm.expect(text.toLowerCase(), 'no output_text deltas: ' + body.slice(0, 600)).to.include('pong');",
+                  "  pm.expect(completed, 'no response.completed event: ' + body.slice(-600)).to.not.equal(null);",
+                  "  pm.expect(lastTextAt, 'text deltas must arrive before response.completed').to.be.below(completedAt);",
+                  "  pm.expect(((completed || {}).usage || {}).output_tokens, 'usage missing on response.completed: ' + JSON.stringify((completed || {}).usage)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.3 vertex/gpt-6.2-sol /v1/responses with temperature succeeds (temperature dropped for the reasoning model) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"input\":\"Reply with the single word pong and nothing else.\",\"reasoning\":{\"effort\":\"low\"},\"temperature\":0.7,\"max_output_tokens\":256}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol responses with temperature: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var text = (j.output || []).map(function (o) { return (o.content || []).map(function (c) { return c.text || ''; }).join(''); }).join('');",
+                  "pm.test('native Responses reply with text and usage - vertex openai responses', function () {",
+                  "  pm.expect(j.object, 'expected a Responses object: ' + pm.response.text().slice(0, 600)).to.equal('response');",
+                  "  pm.expect(text.toLowerCase(), 'no output text: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "  pm.expect((j.usage || {}).input_tokens, 'usage.input_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "  pm.expect((j.usage || {}).output_tokens, 'usage.output_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.4 vertex/gpt-6.2-sol /v1/responses instructions and multi-turn input - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"instructions\":\"Always answer in uppercase letters.\",\"input\":[{\"role\":\"user\",\"content\":\"My favourite colour is teal. Remember it.\"},{\"role\":\"assistant\",\"content\":\"Noted, teal.\"},{\"role\":\"user\",\"content\":\"What is my favourite colour? One word.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol instructions + multi-turn: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var out = j.output || [];",
+                  "var text = out.map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('earlier turns and instructions reach the model - vertex openai responses', function () {",
+                  "  pm.expect(text, 'no output text: ' + pm.response.text().slice(0, 600)).to.include('TEAL');",
+                  "  pm.expect((j.usage || {}).input_tokens, 'usage.input_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "  pm.expect((j.usage || {}).output_tokens, 'usage.output_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.5 vertex/gpt-6.2-sol /v1/responses function tool call with forced tool_choice - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true}],\"tool_choice\":{\"type\":\"function\",\"name\":\"get_weather\"},\"input\":\"What is the weather in Paris?\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol forced function call: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var out = j.output || [];",
+                  "var text = out.map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('function_call for get_weather with a city argument - vertex openai responses', function () {",
+                  "  pm.expect(calls.length, 'no function_call item: ' + pm.response.text().slice(0, 600)).to.be.above(0);",
+                  "  pm.expect(calls[0].name).to.equal('get_weather');",
+                  "  pm.expect(calls[0].call_id, 'call_id missing').to.be.a('string').and.not.empty;",
+                  "  pm.expect(JSON.parse(calls[0].arguments || '{}').city || '', 'city argument: ' + calls[0].arguments).to.match(/paris/i);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.6 vertex/gpt-6.2-sol /v1/responses function_call_output round trip - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true}],\"input\":[{\"role\":\"user\",\"content\":\"What is the weather in Paris?\"},{\"type\":\"function_call\",\"call_id\":\"call_harness_385\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_harness_385\",\"output\":\"{\\\"temp_c\\\":21,\\\"sky\\\":\\\"sunny\\\"}\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol tool result round trip: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var out = j.output || [];",
+                  "var text = out.map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('answer uses the tool output - vertex openai responses', function () {",
+                  "  pm.expect(text, 'no output text: ' + pm.response.text().slice(0, 600)).to.match(/21|sunny/i);",
+                  "  pm.expect((j.usage || {}).input_tokens, 'usage.input_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "  pm.expect((j.usage || {}).output_tokens, 'usage.output_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.7 vertex/gpt-6.2-sol /v1/responses streaming function call - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"stream\":true,\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true}],\"tool_choice\":\"required\",\"input\":\"What is the weather in Berlin?\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol streaming function call: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.text() || '';",
+                  "var events = [];",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var argDeltas = events.filter(function (e) { return e.type === 'response.function_call_arguments.delta'; });",
+                  "var doneItem = events.filter(function (e) { return e.type === 'response.output_item.done' && e.item && e.item.type === 'function_call'; })[0];",
+                  "var completed = events.filter(function (e) { return e.type === 'response.completed'; })[0];",
+                  "pm.test('argument deltas, a done function_call item and usage - vertex openai responses', function () {",
+                  "  pm.expect(argDeltas.length, 'no function_call_arguments.delta: ' + body.slice(0, 600)).to.be.above(0);",
+                  "  pm.expect(doneItem, 'no output_item.done for the function_call: ' + body.slice(-800)).to.exist;",
+                  "  pm.expect(doneItem.item.name).to.equal('get_weather');",
+                  "  pm.expect(JSON.parse(doneItem.item.arguments || '{}').city || '', 'city: ' + doneItem.item.arguments).to.match(/berlin/i);",
+                  "  pm.expect(((completed || {}).response || {}).usage, 'usage missing on response.completed').to.exist;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.8 vertex/gpt-6.2-sol /v1/responses parallel tool calls - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"parallel_tool_calls\":true,\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true}],\"input\":\"Get the weather in Paris and in London. Call the tool for both cities at once.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol parallel tool calls: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var out = j.output || [];",
+                  "var text = out.map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('each parallel call has its own call_id - vertex openai responses', function () {",
+                  "  var ids = calls.map(function (c) { return c.call_id; });",
+                  "  ids.forEach(function (id) { pm.expect(id, 'call_id: ' + JSON.stringify(ids)).to.be.a('string').and.not.empty; });",
+                  "  pm.expect(ids.filter(function (id, k) { return ids.indexOf(id) === k; }).length, 'call_ids must differ: ' + JSON.stringify(ids)).to.equal(ids.length);",
+                  "});",
+                  "pm.test('one get_weather call per city in one turn - vertex openai responses', function () {",
+                  "  pm.expect(calls.map(function (c) { return c.name; }), 'function calls: ' + pm.response.text().slice(0, 800)).to.deep.equal(['get_weather', 'get_weather']);",
+                  "  var cities = calls.map(function (c) { return (JSON.parse(c.arguments || '{}').city || '').split(',')[0].trim().toLowerCase(); }).sort();",
+                  "  pm.expect(cities, 'function calls: ' + pm.response.text().slice(0, 800)).to.deep.equal(['london', 'paris']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.9 vertex/gpt-6.2-sol /v1/responses structured output json_schema - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"input\":\"Give the capital of France.\",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"capital\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"country\":{\"type\":\"string\"},\"capital\":{\"type\":\"string\"}},\"required\":[\"country\",\"capital\"],\"additionalProperties\":false}}}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol json_schema: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var out = j.output || [];",
+                  "var text = out.map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('output text is JSON matching the schema - vertex openai responses', function () {",
+                  "  var parsed = null; try { parsed = JSON.parse(text); } catch (e) {}",
+                  "  pm.expect(parsed, 'output is not JSON: ' + text).to.be.an('object');",
+                  "  pm.expect(parsed.capital || '').to.match(/paris/i);",
+                  "  pm.expect(parsed).to.have.property('country');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.10 vertex/gpt-6.2-sol /v1/responses reasoning effort medium with summary auto - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"medium\",\"summary\":\"auto\"},\"max_output_tokens\":2048,\"input\":\"Is 8633 a prime number? Answer yes or no.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol reasoning summary: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var out = j.output || [];",
+                  "var text = out.map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
+                  "var reasoning = out.filter(function (o) { return o.type === 'reasoning'; });",
+                  "pm.test('reasoning item and reasoning tokens come back - vertex openai responses', function () {",
+                  "  pm.expect(reasoning.length, 'no reasoning item: ' + pm.response.text().slice(0, 800)).to.be.above(0);",
+                  "  pm.expect((((j.usage || {}).output_tokens_details) || {}).reasoning_tokens, 'reasoning_tokens: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "  pm.expect(text.toLowerCase(), 'no answer: ' + pm.response.text().slice(0, 600)).to.match(/yes|no/);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.11 vertex/gpt-6.2-sol /v1/responses text verbosity and prompt_cache_key accepted - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"text\":{\"verbosity\":\"low\"},\"prompt_cache_key\":\"harness-vertex-gpt6\",\"input\":\"Reply with the single word pong and nothing else.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol verbosity + prompt_cache_key: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var out = j.output || [];",
+                  "var text = out.map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('reply with text and usage - vertex openai responses', function () {",
+                  "  pm.expect(text.toLowerCase(), 'no output text: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "  pm.expect((j.usage || {}).input_tokens, 'usage.input_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "  pm.expect((j.usage || {}).output_tokens, 'usage.output_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.12 vertex/gpt-6.2-sol /v1/responses image input from a URL - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What food is in this image? One word.\"},{\"type\":\"input_image\",\"image_url\":\"https://storage.googleapis.com/generativeai-downloads/images/scones.jpg\"}]}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol image URL: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var out = j.output || [];",
+                  "var text = out.map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('the model names the food in the scones image - vertex openai responses', function () {",
+                  "  pm.expect(text, 'answer does not describe the image: ' + pm.response.text().slice(0, 600)).to.match(/scone|muffin|biscuit|pastr|bread|cake|bak/i);",
+                  "});",
+                  "pm.test('image tokens are counted - vertex openai responses', function () {",
+                  "  pm.expect((j.usage || {}).input_tokens, 'image tokens not counted: ' + JSON.stringify(j.usage)).to.be.above(200);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.13 vertex/gpt-6.2-sol /v1/responses PDF input_file from a URL - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What code word does this PDF contain? Reply with the code word only.\"},{\"type\":\"input_file\",\"file_url\":\"https://cdn.jsdelivr.net/gh/maximhq/bifrost@transports/v2.6.0/tests/e2e/api/fixtures/cowork-marker-inline.pdf\"}]}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol PDF URL: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var out = j.output || [];",
+                  "var text = out.map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('the PDF content reaches the model - vertex openai responses', function () {",
+                  "  pm.expect(text, 'answer does not come from the PDF: ' + pm.response.text().slice(0, 600)).to.match(/indigo-418/i);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.14 vertex/gpt-6.2-sol /v1/responses first turn for previous_response_id - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"input\":\"My code word is HERON. Reply OK.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol previous_response_id producer: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var out = j.output || [];",
+                  "var text = out.map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('stored response id - vertex openai responses', function () {",
+                  "  pm.expect(j.id, 'no response id: ' + pm.response.text().slice(0, 600)).to.match(/^resp_/);",
+                  "});",
+                  "pm.collectionVariables.set('vertexGpt6PrevResponseId', j.id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.15 vertex/gpt-6.2-sol /v1/responses previous_response_id continues the stored turn - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"previous_response_id\":\"{{vertexGpt6PrevResponseId}}\",\"input\":\"What is my code word? One word.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol previous_response_id: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var out = j.output || [];",
+                  "var text = out.map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('the earlier turn is recalled from the stored response - vertex openai responses', function () {",
+                  "  pm.expect(text, 'no output text: ' + pm.response.text().slice(0, 600)).to.match(/heron/i);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.16 vertex/gpt-6.2-sol /v1/responses hosted web_search is dropped and reported - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"tools\":[{\"type\":\"web_search\"}],\"input\":\"One headline from today.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol hosted web_search: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var dropped = (j.extra_fields || {}).dropped_unsupported_tools || [];",
+                  "var text = (j.output || []).map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "pm.test('the hosted tool is left out and listed in dropped_unsupported_tools - vertex openai responses', function () {",
+                  "  pm.expect(dropped, 'extra_fields: ' + JSON.stringify(j.extra_fields || {}).slice(0, 400)).to.include('web_search');",
+                  "  pm.expect(text, 'no answer: ' + pm.response.text().slice(0, 600)).to.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.17 vertex/gpt-6.2-sol /openai/v1/responses (OpenAI SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"input\":\"Reply with the single word pong and nothing else.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /openai/v1/responses: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var out = j.output || [];",
+                  "var text = out.map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('Responses reply with text and usage - vertex openai responses', function () {",
+                  "  pm.expect(j.object, 'expected a Responses object: ' + pm.response.text().slice(0, 600)).to.equal('response');",
+                  "  pm.expect(text.toLowerCase(), 'no output text: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "  pm.expect((j.usage || {}).input_tokens, 'usage.input_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "  pm.expect((j.usage || {}).output_tokens, 'usage.output_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.18 vertex/gpt-6.2-sol /openai/v1/responses streaming (OpenAI SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"stream\":true,\"input\":\"Reply with the single word pong and nothing else.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /openai/v1/responses stream: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.text() || '';",
+                  "var events = [];",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var text = '', lastTextAt = -1, completedAt = -1, completed = null;",
+                  "events.forEach(function (e, i) {",
+                  "  if (e.type === 'response.output_text.delta') { text += e.delta || ''; lastTextAt = i; }",
+                  "  if (e.type === 'response.completed') { completedAt = i; completed = e.response || {}; }",
+                  "});",
+                  "pm.test('Responses events with text and usage - vertex openai responses', function () {",
+                  "  pm.expect(text.toLowerCase(), 'no output_text deltas: ' + body.slice(0, 600)).to.include('pong');",
+                  "  pm.expect(lastTextAt, 'text deltas must arrive before response.completed').to.be.below(completedAt);",
+                  "  pm.expect(((completed || {}).usage || {}).output_tokens, 'usage missing on response.completed').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.19 vertex/gpt-6.2-sol /litellm/v1/responses (LiteLLM route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/litellm/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "litellm",
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"input\":\"Reply with the single word pong and nothing else.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /litellm/v1/responses: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var out = j.output || [];",
+                  "var text = out.map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "var calls = out.filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('Responses reply with text and usage - vertex openai responses', function () {",
+                  "  pm.expect(j.object, 'expected a Responses object: ' + pm.response.text().slice(0, 600)).to.equal('response');",
+                  "  pm.expect(text.toLowerCase(), 'no output text: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "  pm.expect((j.usage || {}).input_tokens, 'usage.input_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "  pm.expect((j.usage || {}).output_tokens, 'usage.output_tokens missing: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.20 vertex/gpt-6.2-sol /anthropic/v1/messages (Anthropic SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word pong and nothing else.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /anthropic/v1/messages: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var text = (j.content || []).map(function (b) { return b.text || ''; }).join('');",
+                  "pm.test('Anthropic Messages reply with text and usage - vertex openai responses', function () {",
+                  "  pm.expect(j.type, 'expected a message: ' + pm.response.text().slice(0, 600)).to.equal('message');",
+                  "  pm.expect(text.toLowerCase(), 'no text block: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "  pm.expect(j.stop_reason).to.equal('end_turn');",
+                  "  pm.expect((j.usage || {}).output_tokens, 'usage: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.21 vertex/gpt-6.2-sol /anthropic/v1/messages streaming (Anthropic SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"max_tokens\":512,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word pong and nothing else.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /anthropic/v1/messages stream: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.text() || '';",
+                  "var events = [];",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var text = events.filter(function (e) { return e.type === 'content_block_delta'; }).map(function (e) { return (e.delta || {}).text || ''; }).join('');",
+                  "var types = events.map(function (e) { return e.type; });",
+                  "var delta = events.filter(function (e) { return e.type === 'message_delta'; })[0] || {};",
+                  "pm.test('Anthropic stream events with text and usage - vertex openai responses', function () {",
+                  "  pm.expect(types, 'events: ' + body.slice(0, 600)).to.include.members(['message_start', 'content_block_delta', 'message_delta', 'message_stop']);",
+                  "  pm.expect(text.toLowerCase(), 'no text deltas: ' + body.slice(0, 600)).to.include('pong');",
+                  "  pm.expect((delta.usage || {}).output_tokens, 'usage on message_delta: ' + JSON.stringify(delta)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.22 vertex/gpt-6.2-sol /anthropic/v1/messages tool_use (Anthropic SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"max_tokens\":512,\"tools\":[{\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":{\"type\":\"any\"},\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Rome?\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /anthropic/v1/messages tool_use: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var uses = (j.content || []).filter(function (b) { return b.type === 'tool_use'; });",
+                  "pm.test('tool_use block with the city - vertex openai responses', function () {",
+                  "  pm.expect(uses.length, 'no tool_use: ' + pm.response.text().slice(0, 600)).to.be.above(0);",
+                  "  pm.expect(uses[0].name).to.equal('get_weather');",
+                  "  pm.expect((uses[0].input || {}).city || '').to.match(/rome/i);",
+                  "  pm.expect(j.stop_reason).to.equal('tool_use');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.23 vertex/gpt-6.2-sol /genai generateContent (GenAI SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gpt-6.2-sol:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "gpt-6.2-sol:generateContent"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Reply with the single word pong and nothing else.\"}]}],\"generationConfig\":{\"maxOutputTokens\":512}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /genai generateContent: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var parts = (((j.candidates || [])[0] || {}).content || {}).parts || [];",
+                  "var text = parts.map(function (p) { return p.text || ''; }).join('');",
+                  "pm.test('GenAI reply with text and usageMetadata - vertex openai responses', function () {",
+                  "  pm.expect(text.toLowerCase(), 'no text part: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "  pm.expect((j.usageMetadata || {}).totalTokenCount, 'usageMetadata: ' + JSON.stringify(j.usageMetadata)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.24 vertex/gpt-6.2-sol /genai streamGenerateContent (GenAI SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gpt-6.2-sol:streamGenerateContent?alt=sse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "gpt-6.2-sol:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Reply with the single word pong and nothing else.\"}]}],\"generationConfig\":{\"maxOutputTokens\":512}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /genai streamGenerateContent: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.text() || '';",
+                  "var events = [];",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var text = events.map(function (e) { return ((((e.candidates || [])[0] || {}).content || {}).parts || []).map(function (p) { return p.text || ''; }).join(''); }).join('');",
+                  "var last = events[events.length - 1] || {};",
+                  "pm.test('GenAI stream chunks with text and usageMetadata - vertex openai responses', function () {",
+                  "  pm.expect(text.toLowerCase(), 'no text parts: ' + body.slice(0, 600)).to.include('pong');",
+                  "  pm.expect((last.usageMetadata || {}).totalTokenCount, 'usageMetadata on the last chunk: ' + body.slice(-600)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.25 vertex/gpt-6.2-sol /genai generateContent function call (GenAI SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gpt-6.2-sol:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "gpt-6.2-sol:generateContent"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"What is the weather in Rome?\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\"}},\"generationConfig\":{\"maxOutputTokens\":512}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /genai function call: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var parts = (((j.candidates || [])[0] || {}).content || {}).parts || [];",
+                  "var fc = parts.filter(function (p) { return p.functionCall; }).map(function (p) { return p.functionCall; })[0];",
+                  "pm.test('functionCall part with the city - vertex openai responses', function () {",
+                  "  pm.expect(fc, 'no functionCall part: ' + pm.response.text().slice(0, 600)).to.exist;",
+                  "  pm.expect(fc.name).to.equal('get_weather');",
+                  "  pm.expect((fc.args || {}).city || '').to.match(/rome/i);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.26 vertex/gpt-6.2-sol /v1/chat/completions converted to Responses (compat) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_chat_to_responses\"]"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"max_completion_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word pong and nothing else.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol chat via Responses: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var msg = (((j.choices || [])[0]) || {}).message || {};",
+                  "pm.test('chat completion shape served through the Responses endpoint - vertex openai responses', function () {",
+                  "  pm.expect(j.object, 'expected chat.completion: ' + pm.response.text().slice(0, 600)).to.equal('chat.completion');",
+                  "  pm.expect((msg.content || '').toLowerCase()).to.include('pong');",
+                  "  pm.expect(j.choices[0].finish_reason).to.equal('stop');",
+                  "  pm.expect((j.extra_fields || {}).converted_request_type, 'not converted: ' + JSON.stringify(j.extra_fields || {}).slice(0, 400)).to.equal('responses');",
+                  "  pm.expect((j.usage || {}).total_tokens, 'usage: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.27 vertex/gpt-6.2-sol /v1/chat/completions streaming converted to Responses (compat) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_chat_to_responses\"]"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"max_completion_tokens\":512,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word pong and nothing else.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol chat stream via Responses: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.text() || '';",
+                  "var events = [];",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var text = events.map(function (e) { return ((((e.choices || [])[0]) || {}).delta || {}).content || ''; }).join('');",
+                  "var roles = events.map(function (e) { return ((((e.choices || [])[0]) || {}).delta || {}).role; }).filter(Boolean);",
+                  "var finish = events.map(function (e) { return (((e.choices || [])[0]) || {}).finish_reason; }).filter(Boolean);",
+                  "var usage = events.filter(function (e) { return e.usage; }).map(function (e) { return e.usage; })[0];",
+                  "pm.test('chat chunks with one assistant role, text, finish and usage - vertex openai responses', function () {",
+                  "  pm.expect(events.length, 'no chunks: ' + body.slice(0, 600)).to.be.above(0);",
+                  "  pm.expect(events[0].object).to.equal('chat.completion.chunk');",
+                  "  pm.expect(roles, 'roles').to.deep.equal(['assistant']);",
+                  "  pm.expect(text.toLowerCase(), 'no content deltas: ' + body.slice(0, 600)).to.include('pong');",
+                  "  pm.expect(finish).to.include('stop');",
+                  "  pm.expect((usage || {}).total_tokens, 'usage chunk: ' + body.slice(-600)).to.be.above(0);",
+                  "  pm.expect(body.indexOf('data: [DONE]'), 'no [DONE]').to.be.above(-1);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.28 vertex/gpt-6.2-sol /v1/chat/completions tool call converted to Responses (compat) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_chat_to_responses\"]"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"max_completion_tokens\":512,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}],\"tool_choice\":\"required\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Oslo?\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol chat tool call via Responses: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var choice = (j.choices || [])[0] || {};",
+                  "var tc = ((choice.message || {}).tool_calls || [])[0];",
+                  "pm.test('chat tool_calls with the city - vertex openai responses', function () {",
+                  "  pm.expect(tc, 'no tool_calls: ' + pm.response.text().slice(0, 600)).to.exist;",
+                  "  pm.expect(tc.function.name).to.equal('get_weather');",
+                  "  pm.expect(JSON.parse(tc.function.arguments || '{}').city || '').to.match(/oslo/i);",
+                  "  pm.expect(choice.finish_reason).to.equal('tool_calls');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.29 vertex/gpt-6.2-sol /v1/chat/completions streaming tool call converted to Responses (compat) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_chat_to_responses\"]"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"max_completion_tokens\":512,\"stream\":true,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}],\"tool_choice\":\"required\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Oslo?\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol chat tool stream via Responses: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.text() || '';",
+                  "var events = [];",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var tcs = []; events.forEach(function (e) { (((((e.choices || [])[0]) || {}).delta || {}).tool_calls || []).forEach(function (t) { tcs.push(t); }); });",
+                  "var name = tcs.map(function (t) { return (t.function || {}).name || ''; }).join('');",
+                  "var args = tcs.map(function (t) { return (t.function || {}).arguments || ''; }).join('');",
+                  "var finish = events.map(function (e) { return (((e.choices || [])[0]) || {}).finish_reason; }).filter(Boolean);",
+                  "pm.test('streamed tool_call deltas assemble into one call - vertex openai responses', function () {",
+                  "  pm.expect(name, 'no tool_call name: ' + body.slice(0, 800)).to.equal('get_weather');",
+                  "  pm.expect(JSON.parse(args || '{}').city || '', 'arguments: ' + args).to.match(/oslo/i);",
+                  "  pm.expect(tcs.map(function (t) { return t.index; }).filter(function (i, k, a) { return a.indexOf(i) === k; })).to.deep.equal([0]);",
+                  "  pm.expect(finish).to.include('tool_calls');",
+                  "  pm.expect(body.indexOf('data: [DONE]'), 'no [DONE]: ' + body.slice(-300)).to.be.above(-1);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.30 vertex/gpt-6.2-sol /v1/responses deferred tools use the gateway tool search - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":800,\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true,\"defer_loading\":true},{\"type\":\"function\",\"name\":\"get_population\",\"description\":\"Get the population of a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true,\"defer_loading\":true},{\"type\":\"function\",\"name\":\"get_time\",\"description\":\"Get the local time in a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true}],\"input\":\"What is the weather in Paris? Use the tools.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol deferred tools: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var calls = (j.output || []).filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('deferred tool is found and called, with no hosted tool_search sent to Vertex - vertex openai responses', function () {",
+                  "  pm.expect(calls.map(function (c) { return c.name; }), 'output: ' + pm.response.text().slice(0, 800)).to.include('get_weather');",
+                  "  var weather = calls.filter(function (c) { return c.name === 'get_weather'; })[0];",
+                  "  pm.expect(JSON.parse(weather.arguments || '{}').city || '').to.match(/paris/i);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.31 vertex/gpt-6.2-sol /v1/responses streaming deferred tools use the gateway tool search - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":800,\"stream\":true,\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true,\"defer_loading\":true},{\"type\":\"function\",\"name\":\"get_population\",\"description\":\"Get the population of a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true,\"defer_loading\":true},{\"type\":\"function\",\"name\":\"get_time\",\"description\":\"Get the local time in a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true}],\"input\":\"What is the weather in Paris? Use the tools.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol streaming deferred tools: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.text() || '';",
+                  "var events = [];",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var failed = events.filter(function (e) { return e.type === 'error' || e.type === 'response.failed'; });",
+                  "var names = events.filter(function (e) { return e.type === 'response.output_item.done' && e.item && e.item.type === 'function_call'; }).map(function (e) { return e.item.name; });",
+                  "var completed = events.filter(function (e) { return e.type === 'response.completed'; });",
+                  "var weatherAt = -1, completedAt = -1, weatherItem = {};",
+                  "events.forEach(function (e, i) {",
+                  "  if (weatherAt < 0 && e.type === 'response.output_item.done' && e.item && e.item.type === 'function_call' && e.item.name === 'get_weather') { weatherAt = i; weatherItem = e.item; }",
+                  "  if (e.type === 'response.completed') { completedAt = i; }",
+                  "});",
+                  "pm.test('stream completes with a get_weather function call and no error event - vertex openai responses', function () {",
+                  "  pm.expect(failed, 'error events: ' + JSON.stringify(failed).slice(0, 600)).to.be.empty;",
+                  "  pm.expect(names, 'function calls: ' + body.slice(-800)).to.include('get_weather');",
+                  "  pm.expect(completed.length, 'no response.completed event: ' + body.slice(-800)).to.equal(1);",
+                  "  pm.expect(weatherAt, 'get_weather must finish before response.completed').to.be.below(completedAt);",
+                  "  var args = {}; try { args = JSON.parse(weatherItem.arguments || '{}'); } catch (e) {}",
+                  "  pm.expect(args.city || '', 'get_weather arguments: ' + weatherItem.arguments).to.match(/paris/i);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.32 vertex/gpt-6.2-sol /v1/responses stored response for retrieve and delete - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (OpenAI)"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":800,\"input\":\"Reply with the single word pong and nothing else.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol lifecycle producer: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "pm.test('stored response id - vertex openai responses', function () {",
+                  "  pm.expect(j.id, 'no response id: ' + pm.response.text().slice(0, 600)).to.match(/^resp_/);",
+                  "});",
+                  "pm.collectionVariables.set('vertexGpt6StoredResponseId', j.id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.33 vertex GET /v1/responses/{id} retrieves the stored gpt-6.2-sol response - vertex openai responses",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (OpenAI)"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/{{vertexGpt6StoredResponseId}}?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "{{vertexGpt6StoredResponseId}}"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex responses retrieve: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var text = (j.output || []).map(function (o) { return (o.content || []).map(function (c) { return c.text || ''; }).join(''); }).join('');",
+                  "pm.test('the stored response comes back from the openai publisher - vertex openai responses', function () {",
+                  "  pm.expect(j.id).to.equal(pm.collectionVariables.get('vertexGpt6StoredResponseId'));",
+                  "  pm.expect(j.object).to.equal('response');",
+                  "  pm.expect(j.status).to.equal('completed');",
+                  "  pm.expect(text.toLowerCase(), 'no output text: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.34 vertex DELETE /v1/responses/{id} deletes the stored gpt-6.2-sol response - vertex openai responses",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (OpenAI)"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/{{vertexGpt6StoredResponseId}}?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "{{vertexGpt6StoredResponseId}}"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex responses delete: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "pm.test('response.deleted for the stored id - vertex openai responses', function () {",
+                  "  pm.expect(j.id).to.equal(pm.collectionVariables.get('vertexGpt6StoredResponseId'));",
+                  "  pm.expect(j.object).to.equal('response.deleted');",
+                  "  pm.expect(j.deleted).to.equal(true);",
+                  "});",
+                  "// Publish the created id, not the echoed one, so the 404 check proves that response is gone.",
+                  "pm.collectionVariables.set('vertexGpt6DeletedResponseId', pm.collectionVariables.get('vertexGpt6StoredResponseId'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[EXPECT-404] 385.35 vertex GET /v1/responses/{id} after delete is not found - vertex openai responses",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (OpenAI)"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/{{vertexGpt6DeletedResponseId}}?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "{{vertexGpt6DeletedResponseId}}"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex responses retrieve after delete: 404 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(404);",
+                  "});",
+                  "if (pm.response.code !== 404) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "pm.test('Vertex reports the deleted response as not found - vertex openai responses', function () {",
+                  "  pm.expect(((j.error || {}).message || ''), 'error: ' + pm.response.text().slice(0, 600)).to.match(/not found/i);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.36 vertex/gpt-6.2-sol /v1/responses/compact on the openai publisher - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/compact",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "compact"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"input\":[{\"role\":\"user\",\"content\":\"My name is Ada and I live in Lisbon.\"},{\"role\":\"assistant\",\"content\":\"Nice to meet you, Ada.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol compact: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var compaction = (j.output || []).filter(function (o) { return o.type === 'compaction'; })[0] || {};",
+                  "pm.test('response.compaction with encrypted compaction content and usage - vertex openai responses', function () {",
+                  "  pm.expect(j.object, 'object: ' + pm.response.text().slice(0, 600)).to.equal('response.compaction');",
+                  "  pm.expect(compaction.encrypted_content, 'compaction item: ' + JSON.stringify(compaction).slice(0, 300)).to.be.a('string').and.not.empty;",
+                  "  pm.expect((j.usage || {}).input_tokens, 'usage: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[EXPECT-400] 385.37 vertex/gpt-6.2-sol /v1/responses background mode error keeps code and param - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"background\":true,\"max_output_tokens\":64,\"input\":\"hi\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol background rejected upstream: 400 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(400);",
+                  "});",
+                  "if (pm.response.code !== 400) { return; }",
+                  "var e = (pm.response.json() || {}).error || {};",
+                  "pm.test('the OpenAI-shaped Vertex error keeps type, code and param - vertex openai responses', function () {",
+                  "  pm.expect(e.type, 'error: ' + pm.response.text().slice(0, 600)).to.equal('invalid_request_error');",
+                  "  pm.expect(e.code, 'error: ' + pm.response.text().slice(0, 600)).to.equal('unsupported_feature');",
+                  "  pm.expect(e.param, 'error: ' + pm.response.text().slice(0, 600)).to.equal('background');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.38 vertex/gpt-6.2-sol /v1/responses tool_choice naming a dropped hosted tool is cleared - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true}],\"tool_choice\":{\"type\":\"web_search\"},\"input\":\"What is the weather in Paris? Use a tool.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol tool_choice on a dropped tool: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var dropped = (j.extra_fields || {}).dropped_unsupported_tools || [];",
+                  "var answered = (j.output || []).some(function (o) { return o.type === 'function_call' || (o.type === 'message' && (o.content || []).some(function (b) { return (b.text || '') !== ''; })); });",
+                  "pm.test('web_search is dropped, its tool_choice cleared, and the model answers - vertex openai responses', function () {",
+                  "  pm.expect(dropped, 'extra_fields: ' + JSON.stringify(j.extra_fields || {}).slice(0, 400)).to.include('web_search');",
+                  "  pm.expect(((j.extra_fields || {}).raw_request || {}).tool_choice, 'tool_choice sent upstream').to.equal(undefined);",
+                  "  pm.expect(answered, 'no text or tool call: ' + pm.response.text().slice(0, 600)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.39 vertex/gpt-6.2-sol /genai generateContent with googleSearch drops the hosted search (GenAI SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gpt-6.2-sol:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "gpt-6.2-sol:generateContent"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Reply with the single word pong and nothing else.\"}]}],\"tools\":[{\"googleSearch\":{}}],\"generationConfig\":{\"maxOutputTokens\":512}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /genai googleSearch: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var text = ((((j.candidates || [])[0] || {}).content || {}).parts || []).map(function (p) { return p.text || ''; }).join('');",
+                  "pm.test('googleSearch becomes a hosted web_search, which Vertex would reject, so it is dropped and the model answers - vertex openai responses', function () {",
+                  "  pm.expect(text.toLowerCase(), 'no text part: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.40 vertex/gpt-6.2-sol /anthropic/v1/messages with the web_search server tool drops it (Anthropic SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"max_tokens\":512,\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\",\"max_uses\":1}],\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word pong and nothing else.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /anthropic web_search: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var text = (j.content || []).map(function (b) { return b.text || ''; }).join('');",
+                  "pm.test('the web_search server tool becomes a hosted web_search, which is dropped, and the model answers - vertex openai responses', function () {",
+                  "  pm.expect(j.type, 'expected a message: ' + pm.response.text().slice(0, 600)).to.equal('message');",
+                  "  pm.expect(text.toLowerCase(), 'no text block: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "  pm.expect(j.stop_reason).to.equal('end_turn');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.41 vertex/gpt-6.2-sol /v1/chat/completions with web_search_options still succeeds (compat) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_chat_to_responses\"]"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"max_completion_tokens\":512,\"web_search_options\":{},\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word pong and nothing else.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol chat web_search_options: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var msg = (((j.choices || [])[0]) || {}).message || {};",
+                  "pm.test('web_search_options does not reach Vertex and the chat answer comes back - vertex openai responses', function () {",
+                  "  pm.expect(j.object, 'expected chat.completion: ' + pm.response.text().slice(0, 600)).to.equal('chat.completion');",
+                  "  pm.expect((msg.content || '').toLowerCase()).to.include('pong');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.42 vertex/gpt-6.2-sol /v1/responses streaming with a hosted web_search drops it - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":600,\"stream\":true,\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true}],\"input\":\"What is the weather in Paris? Use a tool.\",\"tool_choice\":{\"type\":\"function\",\"name\":\"get_weather\"}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol streaming hosted web_search: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.text() || '';",
+                  "var events = [];",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var failed = events.filter(function (e) { return e.type === 'error' || e.type === 'response.failed'; });",
+                  "var calls = events.filter(function (e) { return e.type === 'response.output_item.done' && e.item && e.item.type === 'function_call'; }).map(function (e) { return e.item.name; });",
+                  "pm.test('the stream completes with the function call and no error - vertex openai responses', function () {",
+                  "  pm.expect(failed, 'error events: ' + JSON.stringify(failed).slice(0, 600)).to.be.empty;",
+                  "  pm.expect(calls, 'function calls: ' + body.slice(-800)).to.include('get_weather');",
+                  "  pm.expect(events.filter(function (e) { return e.type === 'response.completed'; }).length, 'no response.completed: ' + body.slice(-600)).to.equal(1);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.43 vertex/gpt-6.2-sol /v1/responses allowed_tools loses the dropped hosted tool - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true}],\"tool_choice\":{\"type\":\"allowed_tools\",\"mode\":\"required\",\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"name\":\"get_weather\"}]},\"input\":\"What is the weather in Paris?\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol allowed_tools with a dropped tool: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var dropped = (j.extra_fields || {}).dropped_unsupported_tools || [];",
+                  "var calls = (j.output || []).filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('the tool_choice sent to Vertex is the pruned allowed_tools set - vertex openai responses', function () {",
+                  "  var sent = (((j.extra_fields || {}).raw_request) || {}).tool_choice || {};",
+                  "  pm.expect(sent.type, 'raw_request.tool_choice: ' + JSON.stringify(sent)).to.equal('allowed_tools');",
+                  "  pm.expect((sent.tools || []).map(function (t) { return t.type + ':' + (t.name || ''); })).to.deep.equal(['function:get_weather']);",
+                  "});",
+                  "pm.test('web_search is dropped from tools and allowed_tools, and the required function is called - vertex openai responses', function () {",
+                  "  pm.expect(dropped, 'extra_fields: ' + JSON.stringify(j.extra_fields || {}).slice(0, 400)).to.include('web_search');",
+                  "  pm.expect(calls.map(function (c) { return c.name; }), 'output: ' + pm.response.text().slice(0, 600)).to.include('get_weather');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[EXPECT-400] 385.44 vertex GET /v1/responses/{id}?stream=true is unsupported for openai publisher responses - vertex openai responses",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (OpenAI)"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/resp_bifrost_harness_unsupported?provider=vertex&stream=true",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "resp_bifrost_harness_unsupported"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                },
+                {
+                  "key": "stream",
+                  "value": "true"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex responses retrieve stream: 400 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(400);",
+                  "});",
+                  "if (pm.response.code !== 400) { return; }",
+                  "var e = (pm.response.json() || {}).error || {};",
+                  "pm.test('unsupported_operation for responses_retrieve_stream - vertex openai responses', function () {",
+                  "  pm.expect(e.code, 'error: ' + pm.response.text().slice(0, 600)).to.equal('unsupported_operation');",
+                  "  pm.expect(e.message || '').to.include('responses_retrieve_stream');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[EXPECT-400] 385.45 vertex POST /v1/responses/{id}/cancel is unsupported for openai publisher responses - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (OpenAI)"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/resp_bifrost_harness_unsupported/cancel?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "resp_bifrost_harness_unsupported",
+                "cancel"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex responses cancel: 400 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(400);",
+                  "});",
+                  "if (pm.response.code !== 400) { return; }",
+                  "var e = (pm.response.json() || {}).error || {};",
+                  "pm.test('unsupported_operation for responses_cancel - vertex openai responses', function () {",
+                  "  pm.expect(e.code, 'error: ' + pm.response.text().slice(0, 600)).to.equal('unsupported_operation');",
+                  "  pm.expect(e.message || '').to.include('responses_cancel');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[EXPECT-400] 385.46 vertex GET /v1/responses/{id}/input_items is unsupported for openai publisher responses - vertex openai responses",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (OpenAI)"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/resp_bifrost_harness_unsupported/input_items?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "resp_bifrost_harness_unsupported",
+                "input_items"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex responses input items: 400 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(400);",
+                  "});",
+                  "if (pm.response.code !== 400) { return; }",
+                  "var e = (pm.response.json() || {}).error || {};",
+                  "pm.test('unsupported_operation for responses_input_items - vertex openai responses', function () {",
+                  "  pm.expect(e.code, 'error: ' + pm.response.text().slice(0, 600)).to.equal('unsupported_operation');",
+                  "  pm.expect(e.message || '').to.include('responses_input_items');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.47 vertex/gpt-6.2-sol /openai/v1/responses stored response for the SDK-route lifecycle - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (OpenAI)"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"input\":\"Reply with the single word pong and nothing else.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /openai lifecycle producer: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "pm.test('stored response id - vertex openai responses', function () {",
+                  "  pm.expect(j.id, 'no response id: ' + pm.response.text().slice(0, 600)).to.match(/^resp_/);",
+                  "});",
+                  "pm.collectionVariables.set('vertexGpt6SdkStoredResponseId', j.id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.48 vertex GET /openai/v1/responses/{id} retrieves the stored gpt-6.2-sol response (OpenAI SDK route) - vertex openai responses",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (OpenAI)"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses/{{vertexGpt6SdkStoredResponseId}}?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses",
+                "{{vertexGpt6SdkStoredResponseId}}"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex /openai responses retrieve: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var text = (j.output || []).map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "pm.test('the stored response comes back - vertex openai responses', function () {",
+                  "  pm.expect(j.id).to.equal(pm.collectionVariables.get('vertexGpt6SdkStoredResponseId'));",
+                  "  pm.expect(j.object).to.equal('response');",
+                  "  pm.expect(text.toLowerCase(), 'no output text: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.49 vertex DELETE /openai/v1/responses/{id} deletes the stored gpt-6.2-sol response (OpenAI SDK route) - vertex openai responses",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (OpenAI)"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses/{{vertexGpt6SdkStoredResponseId}}?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses",
+                "{{vertexGpt6SdkStoredResponseId}}"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex /openai responses delete: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "pm.test('response.deleted for the stored id - vertex openai responses', function () {",
+                  "  pm.expect(j.id).to.equal(pm.collectionVariables.get('vertexGpt6SdkStoredResponseId'));",
+                  "  pm.expect(j.object).to.equal('response.deleted');",
+                  "  pm.expect(j.deleted).to.equal(true);",
+                  "});",
+                  "// Publish the created id, not the echoed one, so the 404 check proves that response is gone.",
+                  "pm.collectionVariables.set('vertexGpt6SdkDeletedResponseId', pm.collectionVariables.get('vertexGpt6SdkStoredResponseId'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[EXPECT-404] 385.50 vertex GET /openai/v1/responses/{id} after delete is not found (OpenAI SDK route) - vertex openai responses",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-api-key",
+                "value": "Vertex Global (OpenAI)"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses/{{vertexGpt6SdkDeletedResponseId}}?provider=vertex",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses",
+                "{{vertexGpt6SdkDeletedResponseId}}"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "vertex"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex /openai responses retrieve after delete: 404 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(404);",
+                  "});",
+                  "if (pm.response.code !== 404) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "pm.test('Vertex reports the deleted response as not found - vertex openai responses', function () {",
+                  "  pm.expect(((j.error || {}).message || ''), 'error: ' + pm.response.text().slice(0, 600)).to.match(/not found/i);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.51 vertex/gpt-6.2-sol /openai/v1/responses/compact on the openai publisher (OpenAI SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses/compact",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses",
+                "compact"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"input\":[{\"role\":\"user\",\"content\":\"My name is Ada and I live in Lisbon.\"},{\"role\":\"assistant\",\"content\":\"Nice to meet you, Ada.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /openai compact: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var compaction = (j.output || []).filter(function (o) { return o.type === 'compaction'; })[0] || {};",
+                  "pm.test('response.compaction with encrypted compaction content - vertex openai responses', function () {",
+                  "  pm.expect(j.object, 'object: ' + pm.response.text().slice(0, 600)).to.equal('response.compaction');",
+                  "  pm.expect(compaction.encrypted_content, 'compaction item: ' + JSON.stringify(compaction).slice(0, 300)).to.be.a('string').and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.52 vertex/gpt-6.2-sol /anthropic/v1/messages streaming tool_use (Anthropic SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"max_tokens\":512,\"stream\":true,\"tools\":[{\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"tool_choice\":{\"type\":\"any\"},\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Rome?\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /anthropic streaming tool_use: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.text() || '';",
+                  "var events = [];",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var starts = events.filter(function (e) { return e.type === 'content_block_start' && e.content_block && e.content_block.type === 'tool_use'; });",
+                  "var json = events.filter(function (e) { return e.type === 'content_block_delta' && e.delta && e.delta.type === 'input_json_delta'; }).map(function (e) { return e.delta.partial_json || ''; }).join('');",
+                  "var delta = events.filter(function (e) { return e.type === 'message_delta'; })[0] || {};",
+                  "pm.test('a streamed tool_use block with the city and a tool_use stop - vertex openai responses', function () {",
+                  "  pm.expect(starts.length, 'no tool_use block: ' + body.slice(0, 800)).to.be.above(0);",
+                  "  pm.expect(starts[0].content_block.name).to.equal('get_weather');",
+                  "  var input = {}; try { input = JSON.parse(json || '{}'); } catch (e) {}",
+                  "  pm.expect(input.city || '', 'input json: ' + json).to.match(/rome/i);",
+                  "  pm.expect((delta.delta || {}).stop_reason).to.equal('tool_use');",
+                  "  pm.expect(events.map(function (e) { return e.type; })).to.include('message_stop');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.53 vertex/gpt-6.2-sol /genai streamGenerateContent function call (GenAI SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gpt-6.2-sol:streamGenerateContent?alt=sse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex",
+                "gpt-6.2-sol:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"What is the weather in Rome?\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\"}},\"generationConfig\":{\"maxOutputTokens\":512}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /genai streaming function call: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.text() || '';",
+                  "var events = [];",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var calls = []; events.forEach(function (e) { ((((e.candidates || [])[0] || {}).content || {}).parts || []).forEach(function (p) { if (p.functionCall) { calls.push(p.functionCall); } }); });",
+                  "var last = events[events.length - 1] || {};",
+                  "pm.test('a streamed functionCall with the city and usage on the last chunk - vertex openai responses', function () {",
+                  "  pm.expect(calls.length, 'no functionCall: ' + body.slice(0, 800)).to.be.above(0);",
+                  "  pm.expect(calls[0].name).to.equal('get_weather');",
+                  "  pm.expect((calls[0].args || {}).city || '').to.match(/rome/i);",
+                  "  pm.expect((last.usageMetadata || {}).totalTokenCount, 'usageMetadata: ' + body.slice(-600)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.54 vertex/gpt-6.2-sol /litellm/v1/responses streaming (LiteLLM route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/litellm/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "litellm",
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"stream\":true,\"input\":\"Reply with the single word pong and nothing else.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /litellm stream: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.text() || '';",
+                  "var events = [];",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var text = '', lastTextAt = -1, completedAt = -1, completed = null;",
+                  "events.forEach(function (e, i) {",
+                  "  if (e.type === 'response.output_text.delta') { text += e.delta || ''; lastTextAt = i; }",
+                  "  if (e.type === 'response.completed') { completedAt = i; completed = e.response || {}; }",
+                  "});",
+                  "pm.test('Responses events with text before response.completed and usage - vertex openai responses', function () {",
+                  "  pm.expect(text.toLowerCase(), 'no output_text deltas: ' + body.slice(0, 600)).to.include('pong');",
+                  "  pm.expect(lastTextAt, 'text deltas must arrive before response.completed').to.be.below(completedAt);",
+                  "  pm.expect(((completed || {}).usage || {}).output_tokens, 'usage missing on response.completed').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.55 vertex/gpt-6.2-sol /langchain/v1/responses (LangChain route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/langchain/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "langchain",
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"input\":\"Reply with the single word pong and nothing else.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /langchain/v1/responses: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var text = (j.output || []).map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "pm.test('Responses reply with text and usage - vertex openai responses', function () {",
+                  "  pm.expect(j.object, 'expected a Responses object: ' + pm.response.text().slice(0, 600)).to.equal('response');",
+                  "  pm.expect(text.toLowerCase(), 'no output text: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "  pm.expect((j.usage || {}).output_tokens, 'usage: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.56 vertex/gpt-6.2-sol /openai/v1/responses function tool call (OpenAI SDK route) - vertex openai responses",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false},\"strict\":true}],\"tool_choice\":{\"type\":\"function\",\"name\":\"get_weather\"},\"input\":\"What is the weather in Paris?\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /openai function call: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var calls = (j.output || []).filter(function (o) { return o.type === 'function_call'; });",
+                  "pm.test('function_call for get_weather with the city - vertex openai responses', function () {",
+                  "  pm.expect(calls.length, 'no function_call: ' + pm.response.text().slice(0, 600)).to.be.above(0);",
+                  "  pm.expect(calls[0].name).to.equal('get_weather');",
+                  "  pm.expect(JSON.parse(calls[0].arguments || '{}').city || '').to.match(/paris/i);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "385.57 vertex/gpt-6.2-sol /anthropic/v1/messages with cache_control blocks (Claude Code shape, Anthropic SDK route) - vertex openai responses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /anthropic cache_control: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var text = (j.content || []).filter(function (b) { return b.type === 'text'; }).map(function (b) { return b.text || ''; }).join('');",
+                  "pm.test('cache_control is not turned into a prompt_cache_breakpoint Vertex rejects - vertex openai responses', function () {",
+                  "  pm.expect(j.type, 'expected a message: ' + pm.response.text().slice(0, 600)).to.equal('message');",
+                  "  pm.expect(text.toLowerCase(), 'no text: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "  pm.expect((j.usage || {}).output_tokens, 'usage: ' + JSON.stringify(j.usage)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"max_tokens\":512,\"system\":[{\"type\":\"text\",\"text\":\"You are a terse assistant. Answer with one word when you can.\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Reply with the single word pong and nothing else.\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "385.58 vertex/gpt-6.2-sol /anthropic/v1/messages streaming with cache_control blocks (Claude Code shape, Anthropic SDK route) - vertex openai responses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol /anthropic stream cache_control: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.text() || '';",
+                  "var events = [];",
+                  "body.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (!data || data === '[DONE]') { return; }",
+                  "  try { events.push(JSON.parse(data)); } catch (e) {}",
+                  "});",
+                  "var types = events.map(function (e) { return e.type; });",
+                  "var text = events.filter(function (e) { return e.type === 'content_block_delta'; }).map(function (e) { return (e.delta || {}).text || ''; }).join('');",
+                  "pm.test('the stream completes without an error event - vertex openai responses', function () {",
+                  "  pm.expect(types, 'error event: ' + body.slice(0, 600)).to.not.include('error');",
+                  "  pm.expect(types, 'events: ' + body.slice(0, 600)).to.include.members(['message_start', 'content_block_delta', 'message_stop']);",
+                  "  pm.expect(text.toLowerCase(), 'no text deltas: ' + body.slice(0, 600)).to.include('pong');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"max_tokens\":512,\"stream\":true,\"system\":[{\"type\":\"text\",\"text\":\"You are a terse assistant. Answer with one word when you can.\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Reply with the single word pong and nothing else.\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "385.59 vertex/gpt-6.2-sol /v1/responses drops prompt_cache_options and keeps prompt_cache_key and prompt_cache_retention - vertex openai responses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol prompt_cache_options: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var sent = (j.extra_fields || {}).raw_request || {};",
+                  "var text = (j.output || []).map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "pm.test('prompt_cache_options is not sent; key and retention are - vertex openai responses', function () {",
+                  "  pm.expect(sent.prompt_cache_options, 'raw_request: ' + JSON.stringify(sent).slice(0, 400)).to.equal(undefined);",
+                  "  pm.expect(sent.prompt_cache_key, 'raw_request: ' + JSON.stringify(sent).slice(0, 400)).to.equal('harness-vertex-gpt6-cache');",
+                  "  pm.expect(sent.prompt_cache_retention, 'raw_request: ' + JSON.stringify(sent).slice(0, 400)).to.equal('24h');",
+                  "  pm.expect(text.toLowerCase(), 'no output text: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"prompt_cache_key\":\"harness-vertex-gpt6-cache\",\"prompt_cache_retention\":\"24h\",\"prompt_cache_options\":{\"mode\":\"implicit\"},\"input\":\"Reply with the single word pong and nothing else.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "385.60 vertex/gpt-6.2-sol /v1/chat/completions with cache_control content blocks converted to Responses (compat) - vertex openai responses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol chat cache_control: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var msg = (((j.choices || [])[0]) || {}).message || {};",
+                  "pm.test('cache_control on chat content does not reach Vertex as a breakpoint - vertex openai responses', function () {",
+                  "  pm.expect((msg.content || '').toLowerCase(), 'no reply: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "  pm.expect((j.extra_fields || {}).converted_request_type, 'not converted: ' + JSON.stringify(j.extra_fields || {}).slice(0, 400)).to.equal('responses');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_chat_to_responses\"]"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"max_completion_tokens\":512,\"messages\":[{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"You are a terse assistant.\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Reply with the single word pong and nothing else.\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "385.61 vertex/gpt-6.2-sol /v1/responses drops a caller prompt_cache_breakpoint Vertex rejects - vertex openai responses",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vertex gpt-6.2-sol caller prompt_cache_breakpoint: 200 - vertex openai responses', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 600)).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var j = pm.response.json() || {};",
+                  "var sent = (j.extra_fields || {}).raw_request;",
+                  "var text = (j.output || []).map(function (o) { return o.type === 'message' ? (o.content || []).map(function (c) { return c.text || ''; }).join('') : ''; }).join('');",
+                  "pm.test('the breakpoint is not sent and the model answers - vertex openai responses', function () {",
+                  "  pm.expect(sent, 'raw_request missing; send_back_raw_request must be on: ' + pm.response.text().slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(sent.input || []), 'raw_request.input: ' + JSON.stringify(sent.input || []).slice(0, 400)).to.not.include('prompt_cache_breakpoint');",
+                  "  pm.expect(text.toLowerCase(), 'no output text: ' + pm.response.text().slice(0, 600)).to.include('pong');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"},\"max_output_tokens\":512,\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"You are a terse assistant.\",\"prompt_cache_breakpoint\":{\"mode\":\"explicit\"}},{\"type\":\"input_text\",\"text\":\"Reply with the single word pong and nothing else.\"}]}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "411. Bedrock Converse flat reasoning effort (bedrock effort mock) - #10414",
       "description": "Real Bifrost -> local Bedrock TLS mock. Start bedrock-endpoint-fixture.mjs with a fresh app directory, then start Bifrost using that directory and set bedrockEndpointFixture=1. The fixture enables provider-level raw_request capture. Cases verify flat effort, omitted effort, explicit none with a budget, aliases named like OpenAI models, and streamed requests. Without the fixture flag these requests are skipped, so normal sweeps never send them to AWS. See the Bedrock fixture setup in tests/e2e/api/README.md; Node must provide node:zlib.crc32. GLM 5.3 validation is modeled for none/minimal. K2 Thinking effort is omitted until Bedrock support is verified.",
       "event": [
