@@ -270668,7 +270668,50 @@
                   "});",
                   "pm.test('232.39 exactly one tool_use streams back (forced choice)', function () {",
                   "  pm.expect(n, 'parallel tool use was not disabled: ' + text.slice(0, 1500)).to.equal(1);",
-                  "});"
+                  "});",
+                  "var reqId = pm.response.headers.get('x-bifrost-request-id');",
+                  "pm.test('232.39 x-bifrost-request-id echoed', function () {",
+                  "  pm.expect(reqId, 'x-bifrost-request-id header').to.be.a('string').and.not.empty;",
+                  "});",
+                  "function rawOf(j) {",
+                  "  var rr = j.raw_request;",
+                  "  for (var i = 0; i < 2 && typeof rr === 'string'; i++) {",
+                  "    try { rr = JSON.parse(rr); } catch (e) { rr = null; }",
+                  "  }",
+                  "  return rr;",
+                  "}",
+                  "function compatDroppedParallelToolCalls(j) {",
+                  "  var pl = j.plugin_logs;",
+                  "  if (typeof pl === 'string') {",
+                  "    try { pl = JSON.parse(pl); } catch (e) { pl = null; }",
+                  "  }",
+                  "  var entries = (pl && Array.isArray(pl.compat)) ? pl.compat : [];",
+                  "  return entries.some(function (entry) {",
+                  "    var msg = String((entry && entry.message) || '');",
+                  "    return msg.indexOf('dropped') !== -1 && msg.indexOf('parallel_tool_calls') !== -1;",
+                  "  });",
+                  "}",
+                  "function checkLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var row = (!err && res.code === 200) ? res.json() : null;",
+                  "    var rr = row ? rawOf(row) : null;",
+                  "    if (rr && typeof rr === 'object') {",
+                  "      pm.test('232.39 compat dropped parallel_tool_calls before restore', function () {",
+                  "        pm.expect(compatDroppedParallelToolCalls(row), 'compat drop missing from plugin_logs: ' + JSON.stringify(row.plugin_logs || null).slice(0, 800)).to.equal(true);",
+                  "      });",
+                  "      pm.test('232.39 streaming raw_request tool_choice carries the flag', function () {",
+                  "        pm.expect(rr.stream, 'raw_request is not streaming: ' + JSON.stringify(rr).slice(0, 500)).to.equal(true);",
+                  "        pm.expect(rr.tool_choice, 'tool_choice: ' + JSON.stringify(rr).slice(0, 1500)).to.eql({ type: 'tool', name: 'get_weather', disable_parallel_tool_use: true });",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 10) { setTimeout(function () { checkLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('232.39 log row carries streaming raw_request', function () {",
+                  "      pm.expect.fail('log ' + reqId + ' never carried a parseable raw_request: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 500))));",
+                  "    });",
+                  "  });",
+                  "}",
+                  "if (reqId) { checkLog(0); }"
                 ]
               }
             }
@@ -270683,6 +270726,10 @@
               {
                 "key": "x-bf-compat",
                 "value": "[\"should_drop_params\"]"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
               }
             ],
             "body": {
