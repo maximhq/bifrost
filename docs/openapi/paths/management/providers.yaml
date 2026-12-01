@@ -153,7 +153,7 @@ providers-by-name:
       Updates a provider's configuration. network_config and concurrency_and_buffer_size
       are required and always replaced as a whole: send every field, including unchanged
       ones, because an omitted field is reset. concurrency and buffer_size must be greater
-      than 0, and concurrency must not exceed buffer_size (400 otherwise). Every other
+      than 0, and buffer_size may be smaller than concurrency. Every other
       field is optional: an omitted field keeps its stored value, and proxy_config,
       custom_provider_config, openai_config, prompt_cache or injected_tools sent as null
       clears that block. A supplied block replaces the stored one entirely. Keys are
