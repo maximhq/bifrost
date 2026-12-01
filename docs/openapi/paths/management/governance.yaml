@@ -17,7 +17,7 @@ virtual-keys:
       Returns a list of all virtual keys with their configurations.
 
       **Pagination:** with none of `limit`, `offset`, `search`, `export`, `sort_by` or a
-      filter parameter, the response holds every virtual key, including each key's `value`.
+      filter parameter, the response holds every virtual key, including each key's `value` (see `redact_values`).
       Any of those parameters switches to the paged path: one page of at most 100 keys,
       25 by default, ordered by `created_at` ascending unless `sort_by` says otherwise. A
       `limit` above 100 is clamped to 100 without an error, so `?limit=1000` returns the
@@ -41,6 +41,15 @@ virtual-keys:
           If true, returns virtual keys from in-memory cache instead of database.
           Filtering, sorting and pagination parameters are not applied in this mode;
           combining it with user_id is rejected with a 400.
+        schema:
+          type: boolean
+          default: false
+      - name: redact_values
+        in: query
+        description: >-
+          If true, each virtual key's `value` is masked to its first and last 4
+          characters (for example `sk-b************************1234`). Works with
+          every other parameter, including `from_memory`.
         schema:
           type: boolean
           default: false
@@ -295,6 +304,15 @@ virtual-keys-by-id:
       - name: from_memory
         in: query
         description: If true, returns virtual key from in-memory cache instead of database
+        schema:
+          type: boolean
+          default: false
+      - name: redact_values
+        in: query
+        description: >-
+          If true, each virtual key's `value` is masked to its first and last 4
+          characters (for example `sk-b************************1234`). Works with
+          every other parameter, including `from_memory`.
         schema:
           type: boolean
           default: false

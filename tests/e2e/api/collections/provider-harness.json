@@ -375411,6 +375411,187 @@
       ]
     },
     {
+      "name": "419. Masked virtual key values on the management API (redact-values)",
+      "description": "GET /api/governance/virtual-keys and GET /api/governance/virtual-keys/{vk_id} accept redact_values=true, which masks each key's value to its first and last 4 characters with 24 asterisks between them (SecretVar.Redacted). Without the parameter the value comes back in full, as before. The seed creates one key named with the run id so the list reads can search for exactly that key on a shared gateway; every later row depends on the seed through {{redactValuesRun}} / {{redactValuesVkId}} / {{redactValuesVkValue}}, which keeps the folder in one newman process. The from_memory row also re-reads the key without the parameter afterwards, so a handler that masked the cached key in place fails it. Red before the change: every redact_values=true read returns the full value. The folder only deletes the key it created; a key left by an aborted run is named harness-redact-values-run-<ms>-<rand> for manual cleanup. Management calls only, no provider traffic; attributed to the openai fork by name.",
+      "item": [
+        {
+          "name": "openai redact-values seed: create a virtual key",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('redactValuesRun', 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('redact-values seed: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "if (vk.id) { pm.collectionVariables.set('redactValuesVkId', vk.id); } else { pm.collectionVariables.unset('redactValuesVkId'); }",
+                  "if (vk.value) { pm.collectionVariables.set('redactValuesVkValue', vk.value); } else { pm.collectionVariables.unset('redactValuesVkValue'); }",
+                  "pm.test('redact-values seed: the created key returns a value long enough to mask', function () {",
+                  "  pm.expect(String(vk.value || '').length, 'virtual_key: ' + pm.response.text()).to.be.above(8);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-redact-values-{{redactValuesRun}}\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "openai redact-values: list with redact_values=true masks the value",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function masked(v) { return v.slice(0, 4) + '************************' + v.slice(-4); }",
+                  "var value = pm.collectionVariables.get('redactValuesVkValue');",
+                  "var vks = (pm.response.json() || {}).virtual_keys || [];",
+                  "pm.test('redact-values list: masked list responds with the seeded key', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(vks.map(function (v) { return v.id; }), 'keys: ' + pm.response.text()).to.eql([pm.collectionVariables.get('redactValuesVkId')]);",
+                  "});",
+                  "pm.test('redact-values list: value is masked to its first and last 4 characters', function () {",
+                  "  pm.expect(vks[0].value, 'virtual_keys: ' + pm.response.text()).to.equal(masked(value));",
+                  "  pm.expect(pm.response.text(), 'full value leaked').to.not.include(value);",
+                  "});",
+                  "pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/governance/virtual-keys?search=harness-redact-values-' + pm.collectionVariables.get('redactValuesRun') + '&limit=10', method: 'GET' }, function (err, res) {",
+                  "  pm.test('redact-values list: omitting redact_values still returns the full value', function () {",
+                  "    pm.expect(err, 'list error').to.equal(null);",
+                  "    pm.expect(res.code, 'failed: ' + res.text()).to.equal(200);",
+                  "    pm.expect(((res.json().virtual_keys || [])[0] || {}).value, 'virtual_keys: ' + res.text()).to.equal(value);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys?search=harness-redact-values-{{redactValuesRun}}&limit=10&redact_values=true"
+          }
+        },
+        {
+          "name": "openai redact-values: get by id with redact_values=true masks the value",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function masked(v) { return v.slice(0, 4) + '************************' + v.slice(-4); }",
+                  "var value = pm.collectionVariables.get('redactValuesVkValue');",
+                  "pm.test('redact-values get: value is masked', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(((pm.response.json() || {}).virtual_key || {}).value, 'virtual_key: ' + pm.response.text()).to.equal(masked(value));",
+                  "  pm.expect(pm.response.text(), 'full value leaked').to.not.include(value);",
+                  "});",
+                  "pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/governance/virtual-keys/' + pm.collectionVariables.get('redactValuesVkId'), method: 'GET' }, function (err, res) {",
+                  "  pm.test('redact-values get: omitting redact_values still returns the full value', function () {",
+                  "    pm.expect(err, 'get error').to.equal(null);",
+                  "    pm.expect(res.code, 'failed: ' + res.text()).to.equal(200);",
+                  "    pm.expect((res.json().virtual_key || {}).value, 'virtual_key: ' + res.text()).to.equal(value);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{redactValuesVkId}}?redact_values=true"
+          }
+        },
+        {
+          "name": "openai redact-values: from_memory list masks the value and leaves the cached key intact",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "function masked(v) { return v.slice(0, 4) + '************************' + v.slice(-4); }",
+                  "var value = pm.collectionVariables.get('redactValuesVkValue');",
+                  "var id = pm.collectionVariables.get('redactValuesVkId');",
+                  "var vk = ((pm.response.json() || {}).virtual_keys || []).filter(function (v) { return v.id === id; })[0] || {};",
+                  "pm.test('redact-values from_memory: the seeded key is masked', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "  pm.expect(vk.value, 'seeded key missing or unmasked').to.equal(masked(value));",
+                  "});",
+                  "pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/governance/virtual-keys/' + id + '?from_memory=true', method: 'GET' }, function (err, res) {",
+                  "  pm.test('redact-values from_memory: the cached key still holds the full value', function () {",
+                  "    pm.expect(err, 'get error').to.equal(null);",
+                  "    pm.expect(res.code, 'failed: ' + res.text()).to.equal(200);",
+                  "    pm.expect((res.json().virtual_key || {}).value, 'virtual_key: ' + res.text()).to.equal(value);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys?from_memory=true&redact_values=true"
+          }
+        },
+        {
+          "name": "openai redact-values cleanup: delete the seeded virtual key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('redact-values cleanup: delete succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.collectionVariables.unset('redactValuesVkId');",
+                  "pm.collectionVariables.unset('redactValuesVkValue');",
+                  "pm.collectionVariables.unset('redactValuesRun');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{redactValuesVkId}}"
+          }
+        }
+      ]
+    },
+    {
       "name": "411. Bedrock Converse flat reasoning effort (bedrock effort mock) - #10414",
       "description": "Real Bifrost -> local Bedrock TLS mock. Start bedrock-endpoint-fixture.mjs with a fresh app directory, then start Bifrost using that directory and set bedrockEndpointFixture=1. The fixture enables provider-level raw_request capture. Cases verify flat effort, omitted effort, explicit none with a budget, aliases named like OpenAI models, and streamed requests. Without the fixture flag these requests are skipped, so normal sweeps never send them to AWS. See the Bedrock fixture setup in tests/e2e/api/README.md; Node must provide node:zlib.crc32. GLM 5.3 validation is modeled for none/minimal. K2 Thinking effort is omitted until Bedrock support is verified.",
       "event": [
