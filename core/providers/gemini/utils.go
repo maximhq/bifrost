@@ -2437,6 +2437,10 @@ func chatMessageHasAudioURL(msg schemas.ChatMessage) bool {
 	if msg.Role == schemas.ChatMessageRoleTool && msg.ChatToolMessage != nil {
 		return false
 	}
+	// System and developer messages keep only their text, so their audio is dropped too.
+	if msg.Role == schemas.ChatMessageRoleSystem || msg.Role == schemas.ChatMessageRoleDeveloper {
+		return false
+	}
 	for i := range msg.Content.ContentBlocks {
 		if audio := msg.Content.ContentBlocks[i].InputAudio; audio != nil && audio.Data == "" && audio.URL != "" {
 			return true

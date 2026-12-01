@@ -148,6 +148,31 @@ func TestResolveChatAudioURLsSkipsToolResultAudio(t *testing.T) {
 	require.Zero(t, fetches.Load())
 }
 
+func TestResolveChatAudioURLsSkipsSystemMessageAudio(t *testing.T) {
+	for _, role := range []schemas.ChatMessageRole{schemas.ChatMessageRoleSystem, schemas.ChatMessageRoleDeveloper} {
+		t.Run(string(role), func(t *testing.T) {
+			fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+
+			request := chatAudioURLRequest("https://audio.example/gone.wav")
+			request.Input[0].Role = role
+			request.Input[0].Content.ContentBlocks = append([]schemas.ChatContentBlock{{
+				Type: schemas.ChatContentBlockTypeText,
+				Text: schemas.Ptr("be brief"),
+			}}, request.Input[0].Content.ContentBlocks...)
+			request.Input = append(request.Input, schemas.ChatMessage{
+				Role:    schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")},
+			})
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resolved, err := ResolveChatAudioURLs(ctx, request)
+			require.NoError(t, err, "system and developer audio is dropped by the converter, so its URL must not be fetched")
+			require.Same(t, request, resolved)
+			require.Zero(t, fetches.Load())
+		})
+	}
+}
+
 // A refused URL goes through the real fetcher (core/network SSRF dialer) and must come back as
 // a caller error naming the block, not a conversion fault.
 // The CGNAT and IPv6-transition cases are the ones a stdlib-predicate guard lets through.
