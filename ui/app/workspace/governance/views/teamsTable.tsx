@@ -387,7 +387,7 @@ export default function TeamsTable({
 																					/>
 																				</div>
 																			</TooltipTrigger>
-																			<TooltipContent>
+																			<TooltipContent className="pointer-events-none">
 																				<p className="font-medium">
 																					{formatCurrency(b.current_usage)} / {formatCurrency(limit)}
 																				</p>
@@ -432,7 +432,7 @@ export default function TeamsTable({
 																				/>
 																			</div>
 																		</TooltipTrigger>
-																		<TooltipContent>
+																		<TooltipContent className="pointer-events-none">
 																			<p className="font-medium">
 																				{t("usage.tokenTooltip", {
 																					used: team.rate_limit.token_current_usage.toLocaleString(getLocale()),
@@ -471,7 +471,7 @@ export default function TeamsTable({
 																				/>
 																			</div>
 																		</TooltipTrigger>
-																		<TooltipContent>
+																		<TooltipContent className="pointer-events-none">
 																			<p className="font-medium">
 																				{t("usage.requestTooltip", {
 																					used: team.rate_limit.request_current_usage.toLocaleString(getLocale()),
