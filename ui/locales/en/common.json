@@ -511,6 +511,22 @@
 		"stopJob": "Stop job",
 		"keep": "Keep"
 	},
+	"listSort": {
+		"sortBy": "Sort by",
+		"usedDesc": "% used, high to low",
+		"usedAsc": "% used, low to high",
+		"usedTag": "% used",
+		"spentDesc": "Amount spent, high to low",
+		"spentAsc": "Amount spent, low to high",
+		"spentTag": "spent",
+		"tokensDesc": "Tokens used, high to low",
+		"tokensAsc": "Tokens used, low to high",
+		"tokensTag": "tokens",
+		"requestsDesc": "Requests used, high to low",
+		"requestsAsc": "Requests used, low to high",
+		"requestsTag": "requests",
+		"clear": "Clear sort"
+	},
 	"tableColumns": {
 		"configAria": "Column configuration",
 		"toggle": "Toggle Columns",
