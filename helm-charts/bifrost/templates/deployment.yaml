@@ -146,6 +146,14 @@ spec:
                   name: {{ .Values.vectorStore.redis.external.existingSecret }}
                   key: {{ .Values.vectorStore.redis.external.passwordKey | default "password" }}
             {{- end }}
+            {{- /* pgvector password from existing secret, for its external database */ -}}
+            {{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "pgvector") (dig "pgvector" "external" "enabled" false .Values.vectorStore) (dig "pgvector" "external" "existingSecret" "" .Values.vectorStore) }}
+            - name: BIFROST_PGVECTOR_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.vectorStore.pgvector.external.existingSecret }}
+                  key: {{ .Values.vectorStore.pgvector.external.passwordKey | default "password" }}
+            {{- end }}
             {{- /* Weaviate API key from existing secret */ -}}
             {{- if and .Values.vectorStore.enabled (eq .Values.vectorStore.type "weaviate") .Values.vectorStore.weaviate.external.enabled .Values.vectorStore.weaviate.external.existingSecret }}
             - name: BIFROST_WEAVIATE_API_KEY
