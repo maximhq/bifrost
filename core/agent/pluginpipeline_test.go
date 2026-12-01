@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"errors"
-	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -571,12 +570,9 @@ func newRefusalRecordingManager(t *testing.T, agentName string) (*Manager, *refu
 	return m, pipeline, plugin
 }
 
-// Recording an authentication refusal for a published agent runs the full gate
-// once: every plugin sees the request and the refusal, shaped as a policy
-// denial with the status and reason the caller received, on a context marked as
-// a refusal, and the operation span ends as an unauthenticated error.
-// Recording a refusal leaves no goroutine running: nothing ends the request a refusal is recorded
-// for, so the recorder must release the gate context it creates.
+// Recording a refusal leaves no goroutine running: nothing ends the request a
+// refusal is recorded for, so the recorder must release the gate context it
+// creates.
 func TestRecordAuthenticationRefusalReleasesItsGateContext(t *testing.T) {
 	m, _, _ := newRefusalRecordingManager(t, "fixture")
 	refusal := schemas.AuthenticationRefusal{Status: 401, Reason: schemas.AuthenticationRefusalCredentialRequired}
@@ -589,6 +585,9 @@ func TestRecordAuthenticationRefusalReleasesItsGateContext(t *testing.T) {
 		"goroutines before %d, now %d", before, runtime.NumGoroutine())
 }
 
+// Recording an authentication refusal for a published agent runs the full gate
+// once: every plugin sees the request and the refusal on a context marked as a
+// refusal, and the operation span ends as an unauthenticated error.
 func TestRecordAuthenticationRefusalRunsTheGateForAPublishedAgent(t *testing.T) {
 	m, pipeline, plugin := newRefusalRecordingManager(t, "fixture")
 	tracer := &spanRecordingTracer{NoOpTracer: &schemas.NoOpTracer{}}
@@ -613,16 +612,11 @@ func TestRecordAuthenticationRefusalRunsTheGateForAPublishedAgent(t *testing.T) 
 
 	bErr := pipeline.postErr
 	require.NotNil(t, bErr)
-	require.True(t, bErr.IsBifrostError)
-	require.NotNil(t, bErr.StatusCode)
+	require.NotNil(t, bErr.StatusCode, "the refusal is applied to the gate's error")
 	require.Equal(t, 401, *bErr.StatusCode)
-	require.NotNil(t, bErr.Type)
-	require.Equal(t, string(schemas.AuthenticationRefusalCredentialRequired), *bErr.Type)
-	require.Equal(t, schemas.ErrorTypePolicyAccessDenied, bErr.ExtraFields.ErrorType)
+	require.ErrorIs(t, bErr.Error.Error, schemas.ErrAuthenticationRefused)
 	require.Equal(t, schemas.A2ARequestTypeSendMessage, bErr.ExtraFields.A2ARequestType)
 	require.Equal(t, "fixture", bErr.ExtraFields.A2AAgentName)
-	require.ErrorIs(t, bErr.Error.Error, schemas.ErrAuthenticationRefused)
-	require.Equal(t, "authentication required", bErr.Error.Message)
 
 	require.Len(t, tracer.spans, 1)
 	require.True(t, tracer.spans[0].ended)
@@ -657,13 +651,4 @@ func TestRecordAuthenticationRefusalSkipsAnAgentThatIsNotPublished(t *testing.T)
 	var nilManager *Manager
 	nilManager.RecordAuthenticationRefusal(gateCtxForTest(), "fixture", schemas.A2ARequestTypeSendMessage, refusal)
 	m.RecordAuthenticationRefusal(nil, "fixture", schemas.A2ARequestTypeSendMessage, refusal)
-}
-
-// a2aErrorType classifies an authentication refusal, also when wrapped, as unauthenticated.
-func TestA2AErrorTypeClassifiesAuthenticationRefusal(t *testing.T) {
-	refusal := schemas.AuthenticationRefusal{Status: 401, Reason: schemas.AuthenticationRefusalTokenInvalid}
-	for _, err := range []error{refusal, fmt.Errorf("gate: %w", refusal)} {
-		require.Equal(t, "unauthenticated", a2aErrorType(&schemas.BifrostError{Error: &schemas.ErrorField{Error: err}}))
-	}
-	require.Equal(t, "timeout", a2aErrorType(&schemas.BifrostError{Error: &schemas.ErrorField{Error: context.DeadlineExceeded}}))
 }

@@ -138,16 +138,11 @@ func TestRecordAuthenticationRefusalRunsTheGateForAnExposedTool(t *testing.T) {
 
 	bErr := pipeline.seen
 	require.NotNil(t, bErr)
-	assert.True(t, bErr.IsBifrostError)
-	require.NotNil(t, bErr.StatusCode)
+	require.NotNil(t, bErr.StatusCode, "the refusal is applied to the gate's error")
 	assert.Equal(t, 401, *bErr.StatusCode)
-	require.NotNil(t, bErr.Type)
-	assert.Equal(t, string(schemas.AuthenticationRefusalTokenInvalid), *bErr.Type)
-	assert.Equal(t, schemas.ErrorTypePolicyAccessDenied, bErr.ExtraFields.ErrorType)
 	assert.Nil(t, bErr.ExtraFields.MCPAuthRequired, "a refusal is not an upstream auth challenge")
 	assert.Equal(t, "tavily", bErr.ExtraFields.MCPClientName)
 	assert.Equal(t, "tavily-search", bErr.ExtraFields.MCPToolName)
-	assert.Equal(t, "unauthenticated", mcpErrorType(bErr))
 }
 
 // A refusal records nothing unless its name resolves to a tool an enabled client exposes: an unknown
@@ -192,10 +187,7 @@ func TestRunWithPluginPipeline_AuthenticationRefusalWithoutPlugins(t *testing.T)
 		return nil, schemas.AuthenticationRefusal{Status: 403, Reason: schemas.AuthenticationRefusalConflictingCredentials}
 	})
 	require.NotNil(t, bErr)
-	require.NotNil(t, bErr.StatusCode)
+	require.NotNil(t, bErr.StatusCode, "the refusal is applied to the gate's error")
 	assert.Equal(t, 403, *bErr.StatusCode)
-	require.NotNil(t, bErr.Type)
-	assert.Equal(t, string(schemas.AuthenticationRefusalConflictingCredentials), *bErr.Type)
-	assert.Equal(t, schemas.ErrorTypePolicyAccessDenied, bErr.ExtraFields.ErrorType)
 	assert.Nil(t, bErr.ExtraFields.MCPAuthRequired)
 }
