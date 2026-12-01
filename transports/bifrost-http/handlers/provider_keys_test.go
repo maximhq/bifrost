@@ -2392,8 +2392,17 @@ func TestRapidMLXProviderResponsesRedactURLCredentials(t *testing.T) {
 							requireNoSecret(t, requireSingleAuditChange(t, ctx, "provider_key.deleted"), secret)
 						}
 					}
-					if original.URL.GetValue() != raw {
-						t.Fatal("live URL was modified")
+					if route.name != "delete" {
+						keys := store.GetProviderKeys(schemas.RapidMLX)
+						if len(keys) != 1 {
+							t.Fatalf("got %d live keys, want 1", len(keys))
+						}
+						if keys[0].RapidMLXKeyConfig == nil {
+							t.Fatal("live key is missing Rapid-MLX configuration")
+						}
+						if keys[0].RapidMLXKeyConfig.URL.GetValue() != raw {
+							t.Fatal("live URL was modified")
+						}
 					}
 				})
 			}
