@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -607,4 +608,80 @@ func TestDropUnsupportedParams_RecordsDroppedParallelToolCallsValue(t *testing.T
 			t.Fatalf("expected dropped parallel_tool_calls cleared on fallback attempt, got %v", v)
 		}
 	})
+}
+
+// BenchmarkCompatPreLLMHook_ParallelToolCalls measures the real CompatPlugin.PreLLMHook
+// across three states: compat param-dropping disabled (off, measuring the per-attempt
+// context clear), parallel_tool_calls allowed by the catalog (kept), and
+// parallel_tool_calls stripped and recorded in context (dropped).
+func BenchmarkCompatPreLLMHook_ParallelToolCalls(b *testing.B) {
+	ds := testDatasheet(b, nil)
+	ds.SetSupportedParamsForTest(map[string][]string{
+		"claude-sonnet-4-6": {"tools", "tool_choice", "parallel_tool_calls", "max_tokens", "temperature"},
+		"claude-sonnet-5":   {"tools", "tool_choice", "max_tokens", "temperature"},
+	})
+	catalog := catalogWithDatasheetForTest(b, ds)
+
+	tools := []schemas.ResponsesTool{
+		{
+			Type:        schemas.ResponsesToolTypeFunction,
+			Name:        schemas.Ptr("get_weather"),
+			Description: schemas.Ptr("Get weather"),
+		},
+		{
+			Type:        schemas.ResponsesToolTypeFunction,
+			Name:        schemas.Ptr("other_tool"),
+			Description: schemas.Ptr("Other tool"),
+		},
+	}
+
+	cases := []struct {
+		name       string
+		shouldDrop bool
+		model      string
+		wantDrop   bool
+	}{
+		{name: "off", shouldDrop: false, model: "claude-sonnet-5", wantDrop: false},
+		{name: "kept", shouldDrop: true, model: "claude-sonnet-4-6", wantDrop: false},
+		{name: "dropped", shouldDrop: true, model: "claude-sonnet-5", wantDrop: true},
+	}
+
+	for _, bc := range cases {
+		p, err := Init(Config{ShouldDropParams: bc.shouldDrop}, bifrost.NewNoOpLogger(), catalog)
+		if err != nil {
+			b.Fatalf("Init: %v", err)
+		}
+		req := newResponsesRequest(schemas.Anthropic, bc.model, &schemas.ResponsesParameters{
+			MaxOutputTokens: schemas.Ptr(256),
+			Tools:           tools,
+			ToolChoice: &schemas.ResponsesToolChoice{
+				ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+					Type: schemas.ResponsesToolChoiceTypeFunction,
+					Name: schemas.Ptr("get_weather"),
+				},
+			},
+			ParallelToolCalls: schemas.Ptr(false),
+		})
+
+		// Sanity-check the branch behavior once outside the timed loop.
+		checkCtx := newTestContext()
+		outReq, _, checkErr := p.PreLLMHook(checkCtx, req)
+		if checkErr != nil {
+			b.Fatalf("PreLLMHook sanity check: %v", checkErr)
+		}
+		gotDropped := outReq.ResponsesRequest.Params.ParallelToolCalls == nil
+		if gotDropped != bc.wantDrop {
+			b.Fatalf("%s: ParallelToolCalls dropped = %v, want %v", bc.name, gotDropped, bc.wantDrop)
+		}
+
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := newTestContext()
+				if _, _, err := p.PreLLMHook(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
