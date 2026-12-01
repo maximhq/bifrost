@@ -112,3 +112,75 @@ func TestOpenAIFileResponsesCarryExpiresAt(t *testing.T) {
 	require.NotNil(t, listed.Data[0].ExpiresAt, "list entry dropped expires_at")
 	assert.Equal(t, int64(1700003600), *listed.Data[0].ExpiresAt)
 }
+
+// FileUpload and BatchCreate treat every 2xx status as success, since an upstream may answer a
+// successful create with 201 Created instead of 200.
+func TestOpenAIFileUploadAndBatchCreateAcceptSuccessStatuses(t *testing.T) {
+	const (
+		fileJSON  = `{"id":"file-abc","object":"file","bytes":1,"created_at":1700000000,"filename":"batch.jsonl","purpose":"batch"}`
+		batchJSON = `{"id":"batch_abc","object":"batch","endpoint":"/v1/chat/completions","input_file_id":"file-abc","completion_window":"24h","status":"validating","created_at":1700000000}`
+	)
+	for _, status := range []int{http.StatusOK, http.StatusCreated, http.StatusAccepted} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				if r.URL.Path == "/v1/batches" {
+					_, _ = w.Write([]byte(batchJSON))
+					return
+				}
+				_, _ = w.Write([]byte(fileJSON))
+			}))
+			t.Cleanup(upstream.Close)
+			provider := NewOpenAIProvider(&schemas.ProviderConfig{
+				NetworkConfig: schemas.NetworkConfig{BaseURL: upstream.URL, DefaultRequestTimeoutInSeconds: 30, AllowPrivateNetwork: true},
+			}, testNoopLogger{})
+			key := schemas.Key{Value: *schemas.NewSecretVar("sk-test"), Models: []string{"*"}}
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+
+			t.Run("FileUpload", func(t *testing.T) {
+				uploaded, bErr := provider.FileUpload(ctx, key, &schemas.BifrostFileUploadRequest{
+					Provider: schemas.OpenAI, File: []byte("{}"), Filename: "batch.jsonl", Purpose: "batch",
+				})
+				require.Nil(t, bErr)
+				assert.Equal(t, "file-abc", uploaded.ID)
+			})
+			t.Run("BatchCreate", func(t *testing.T) {
+				batch, bErr := provider.BatchCreate(ctx, key, &schemas.BifrostBatchCreateRequest{
+					Provider: schemas.OpenAI, InputFileID: "file-abc", Endpoint: schemas.BatchEndpointChatCompletions,
+				})
+				require.Nil(t, bErr)
+				assert.Equal(t, "batch_abc", batch.ID)
+			})
+		})
+	}
+}
+
+// A non-2xx status is still an error for both calls.
+func TestOpenAIFileUploadAndBatchCreateRejectErrorStatuses(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"bad request","type":"invalid_request_error"}}`))
+	}))
+	t.Cleanup(upstream.Close)
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: upstream.URL, DefaultRequestTimeoutInSeconds: 30, AllowPrivateNetwork: true},
+	}, testNoopLogger{})
+	key := schemas.Key{Value: *schemas.NewSecretVar("sk-test"), Models: []string{"*"}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+
+	_, bErr := provider.FileUpload(ctx, key, &schemas.BifrostFileUploadRequest{
+		Provider: schemas.OpenAI, File: []byte("{}"), Filename: "batch.jsonl", Purpose: "batch",
+	})
+	require.NotNil(t, bErr)
+
+	_, bErr = provider.BatchCreate(ctx, key, &schemas.BifrostBatchCreateRequest{
+		Provider: schemas.OpenAI, InputFileID: "file-abc", Endpoint: schemas.BatchEndpointChatCompletions,
+	})
+	require.NotNil(t, bErr)
+}
