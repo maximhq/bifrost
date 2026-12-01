@@ -108,10 +108,10 @@ func TestPopulateRoutingInfoLeavesUnchangedFieldsUnwritten(t *testing.T) {
 	wg.Wait()
 }
 
-func TestPopulateExtraFieldsWithRoutingLeavesUnchangedFieldsUnwritten(t *testing.T) {
+func fallbackAliasRoutingFixture() RoutingInfo {
 	primaryProvider := OpenAI
 	primaryModel := "gpt-6"
-	info := RoutingInfo{
+	return RoutingInfo{
 		Provider:        Anthropic,
 		Model:           "fallback-alias",
 		IsFallback:      true,
@@ -121,6 +121,10 @@ func TestPopulateExtraFieldsWithRoutingLeavesUnchangedFieldsUnwritten(t *testing
 			ModelID: "claude-sonnet-4",
 		},
 	}
+}
+
+func TestPopulateExtraFieldsWithRoutingLeavesUnchangedFieldsUnwritten(t *testing.T) {
+	info := fallbackAliasRoutingFixture()
 
 	resp := &BifrostResponse{ChatResponse: &BifrostChatResponse{}}
 	resp.PopulateExtraFieldsWithRouting(ChatCompletionRequest, Anthropic, "fallback-alias", "fallback-alias", info)
@@ -187,4 +191,28 @@ func TestPopulateRoutingInfoOverwritesChangedFields(t *testing.T) {
 	if ef.Provider != Anthropic || ef.OriginalModelRequested != "sonnet" || ef.ResolvedModelUsed != "claude-sonnet-4" {
 		t.Fatalf("deprecated fields not synced: %+v", ef)
 	}
+}
+
+// BenchmarkPopulateExtraFieldsWithRoutingUnchanged measures the post-hook repopulation
+// path when ExtraFields and RoutingInfo already match the pre-hook pass.
+func BenchmarkPopulateExtraFieldsWithRoutingUnchanged(b *testing.B) {
+	info := fallbackAliasRoutingFixture()
+
+	b.Run("Response", func(b *testing.B) {
+		resp := &BifrostResponse{ChatResponse: &BifrostChatResponse{}}
+		resp.PopulateExtraFieldsWithRouting(ChatCompletionRequest, Anthropic, "fallback-alias", "fallback-alias", info)
+		b.ReportAllocs()
+		for b.Loop() {
+			resp.PopulateExtraFieldsWithRouting(ChatCompletionRequest, Anthropic, "fallback-alias", "fallback-alias", info)
+		}
+	})
+
+	b.Run("Error", func(b *testing.B) {
+		bifrostErr := &BifrostError{}
+		bifrostErr.PopulateExtraFieldsWithRouting(ChatCompletionRequest, Anthropic, "fallback-alias", "fallback-alias", info)
+		b.ReportAllocs()
+		for b.Loop() {
+			bifrostErr.PopulateExtraFieldsWithRouting(ChatCompletionRequest, Anthropic, "fallback-alias", "fallback-alias", info)
+		}
+	})
 }
