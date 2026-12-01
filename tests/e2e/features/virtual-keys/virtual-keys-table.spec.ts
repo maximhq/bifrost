@@ -166,6 +166,28 @@ test.describe('Virtual Keys Table', () => {
     }, () => deleteEach('virtual key', [created.virtual_key.id], (id) => virtualKeysApi.delete(request, id)))
   })
 
+  test('a budget tooltip over the header does not swallow the header click', async ({ page, request }) => {
+    // The first row's budget tooltip opens above its cell, over the Budget header. A click on the
+    // header there must reach the header, not the tooltip and through it the row's sheet.
+    const name = `E2E VK Tooltip ${Date.now()}`
+    const created = (await virtualKeysApi.create(request, {
+      name,
+      is_active: true,
+      budgets: [{ max_limit: 50, reset_duration: '1M' }],
+    })) as { virtual_key: { id: string } }
+    await withCleanup(async () => {
+      await page.goto(`/workspace/governance/virtual-keys?search=${encodeURIComponent(name)}`)
+      await page.getByTestId(`vk-row-${name}`).getByText('$50.00').hover()
+      await expect(page.locator('[data-slot="tooltip-content"]').first()).toBeVisible()
+      const box = (await page.getByTestId('vk-sort-budget').boundingBox())!
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 10 })
+      await page.mouse.down()
+      await page.mouse.up()
+      await expect(page.getByRole('menu')).toBeVisible()
+      await expect(page).not.toHaveURL(/selected_vk=/)
+    }, () => deleteEach('virtual key', [created.virtual_key.id], (id) => virtualKeysApi.delete(request, id)))
+  })
+
   test('should show the load error instead of the empty state when virtual keys fail to load', async ({ page }) => {
     await expectListLoadError(page, '/api/governance/virtual-keys', 'virtual-keys-load-error', 'virtual-keys-empty-state')
   })
