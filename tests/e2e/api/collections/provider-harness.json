@@ -384669,6 +384669,204 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "428. Forced Anthropic server tool choice on the Responses wire (#9021) (forced-server-tool-choice)",
+      "description": "Regression for #9021. On /anthropic/v1/messages a tool_choice of {\"type\":\"tool\",\"name\":\"web_search\"} that names a web_search_* server tool was always converted to a function choice, so an OpenAI Responses target rejected it with 400 \"Tool choice 'function' not found in 'tools'\" even though the tool itself converted to the hosted web_search tool. The converter now pins a forced web search server tool as {\"type\":\"allowed_tools\",\"mode\":\"required\",\"tools\":[{\"type\":\"web_search\"}]}, and the Anthropic egress turns that set back into {\"type\":\"tool\",\"name\":\"web_search\"} with every declaration kept. Cases: (1) /anthropic/v1/messages to openai/gpt-4o-mini - red pre-fix (400), green post-fix with the allowed_tools choice on the wire and a server_tool_use web_search block in the reply; (2) the same request to anthropic/claude-haiku-4-5 - the forced choice and both tools must reach Anthropic unchanged (green before and after, pins the round trip); (3) /v1/responses to anthropic/claude-haiku-4-5 with a required allowed_tools set of only web_search - red pre-fix (tool_choice any, client function dropped), green post-fix (tool_choice tool web_search, both tools kept). A forced web_fetch server tool keeps the function choice: OpenAI has no hosted web_fetch and the Responses serializer drops the tool, so there is no choice to pin there. Bedrock, Vertex and Azure Claude share the Anthropic egress converter covered by Go tests. Run with FEATURE=forced-server-tool-choice.",
+      "item": [
+        {
+          "name": "openai/gpt-4o-mini /anthropic/v1/messages: forced web_search tool_choice becomes an allowed_tools choice - forced-server-tool-choice - #9021",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('415.1: 200 (pre-fix: 400 Tool choice function not found in tools)', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('415.1 outbound body captured', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "});",
+                  "pm.test('415.1 tool_choice pins the hosted web_search tool through allowed_tools - #9021', function () {",
+                  "  pm.expect(rr.tool_choice, 'tool_choice on the wire: ' + wire.slice(0, 700)).to.deep.equal({ type: 'allowed_tools', mode: 'required', tools: [{ type: 'web_search' }] });",
+                  "});",
+                  "pm.test('415.1 the hosted web_search tool is sent beside the client function', function () {",
+                  "  var types = [];",
+                  "  var tools = rr.tools || [];",
+                  "  for (var i = 0; i < tools.length; i++) { types.push(tools[i].type); }",
+                  "  pm.expect(types, 'tools on the wire: ' + wire.slice(0, 700)).to.include('web_search');",
+                  "  pm.expect(types, 'tools on the wire: ' + wire.slice(0, 700)).to.include('function');",
+                  "});",
+                  "pm.test('415.1 the model ran the forced web search', function () {",
+                  "  var content = body.content || [];",
+                  "  var searched = false;",
+                  "  for (var i = 0; i < content.length; i++) { if (content[i].type === 'server_tool_use' && content[i].name === 'web_search') { searched = true; } }",
+                  "  pm.expect(searched, 'no server_tool_use web_search block: ' + txt.slice(0, 600)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"max_tokens\": 256,\n  \"tools\": [\n    {\n      \"name\": \"get_weather\",\n      \"description\": \"Get the weather for a city\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    },\n    {\n      \"type\": \"web_search_20250305\",\n      \"name\": \"web_search\",\n      \"max_uses\": 1\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"tool\",\n    \"name\": \"web_search\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the latest stable Go release? One sentence.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-haiku-4-5 /anthropic/v1/messages: forced web_search tool_choice reaches Anthropic unchanged - forced-server-tool-choice - #9021",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('415.2: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('415.2 outbound body captured', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "});",
+                  "pm.test('415.2 tool_choice still forces the web_search server tool - #9021', function () {",
+                  "  pm.expect(rr.tool_choice, 'tool_choice on the wire: ' + wire.slice(0, 700)).to.deep.equal({ type: 'tool', name: 'web_search' });",
+                  "});",
+                  "pm.test('415.2 every declared tool reaches Anthropic', function () {",
+                  "  var names = [];",
+                  "  var tools = (rr || {}).tools || [];",
+                  "  for (var i = 0; i < tools.length; i++) { names.push(tools[i].name || tools[i].type); }",
+                  "  pm.expect(names, 'tools on the wire: ' + wire.slice(0, 700)).to.deep.equal(['get_weather', 'web_search']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_tokens\": 256,\n  \"tools\": [\n    {\n      \"name\": \"get_weather\",\n      \"description\": \"Get the weather for a city\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    },\n    {\n      \"type\": \"web_search_20250305\",\n      \"name\": \"web_search\",\n      \"max_uses\": 1\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"tool\",\n    \"name\": \"web_search\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the latest stable Go release? One sentence.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-haiku-4-5 /v1/responses: allowed_tools required with only web_search forces Anthropic web search - forced-server-tool-choice - #9021",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('415.3: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 600)).to.equal(200);",
+                  "});",
+                  "pm.test('415.3 outbound body captured', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "});",
+                  "pm.test('415.3 tool_choice forces the web_search server tool (pre-fix: any) - #9021', function () {",
+                  "  pm.expect(rr.tool_choice, 'tool_choice on the wire: ' + wire.slice(0, 700)).to.deep.equal({ type: 'tool', name: 'web_search' });",
+                  "});",
+                  "pm.test('415.3 the client function is still declared (pre-fix: dropped)', function () {",
+                  "  var names = [];",
+                  "  var tools = (rr || {}).tools || [];",
+                  "  for (var i = 0; i < tools.length; i++) { names.push(tools[i].name || tools[i].type); }",
+                  "  pm.expect(names, 'tools on the wire: ' + wire.slice(0, 700)).to.deep.equal(['get_weather', 'web_search']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"anthropic/claude-haiku-4-5\",\n  \"max_output_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Get the weather for a city\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    },\n    {\n      \"type\": \"web_search\"\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"allowed_tools\",\n    \"mode\": \"required\",\n    \"tools\": [\n      {\n        \"type\": \"web_search\"\n      }\n    ]\n  },\n  \"input\": \"What is the latest stable Go release? One sentence.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
