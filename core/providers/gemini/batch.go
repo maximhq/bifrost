@@ -64,7 +64,7 @@ func ToGeminiBatchGenerateContentRequest(body map[string]interface{}) (GeminiBat
 // with no URL-only audio comes back as the same map, unchanged.
 func ResolveBatchAudioURLs(ctx context.Context, body map[string]interface{}, budget *AudioURLBudget) (map[string]interface{}, error) {
 	rawMessages, ok := body["messages"]
-	if !ok {
+	if !ok || !BatchMessagesMayCarryInputAudio(rawMessages) {
 		return body, nil
 	}
 
@@ -94,6 +94,60 @@ func ResolveBatchAudioURLs(ctx context.Context, body map[string]interface{}, bud
 	}
 	resolvedBody["messages"] = resolvedMessages
 	return resolvedBody, nil
+}
+
+// BatchMessagesMayCarryInputAudio reports whether the raw "messages" value of an inline
+// batch body could hold an input_audio block, without serializing it, so text-only items
+// skip the marshal in ResolveBatchAudioURLs and the Vertex gs:// pass at no allocation.
+// Decoded JSON ([]interface{} of map[string]interface{}) and typed []schemas.ChatMessage
+// are walked in place; any other shape returns true and callers fall back to the
+// serialized check.
+func BatchMessagesMayCarryInputAudio(rawMessages interface{}) bool {
+	switch messages := rawMessages.(type) {
+	case nil:
+		return false
+	case []schemas.ChatMessage:
+		for i := range messages {
+			if content := messages[i].Content; content != nil {
+				for bi := range content.ContentBlocks {
+					if content.ContentBlocks[bi].InputAudio != nil {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	case []interface{}:
+		return rawJSONHasInputAudio(messages)
+	default:
+		return true
+	}
+}
+
+// rawJSONHasInputAudio walks decoded JSON for an "input_audio" key or type value.
+// Strings are only compared, never copied, so the walk does not allocate.
+func rawJSONHasInputAudio(value interface{}) bool {
+	switch v := value.(type) {
+	case []interface{}:
+		for _, item := range v {
+			if rawJSONHasInputAudio(item) {
+				return true
+			}
+		}
+	case map[string]interface{}:
+		if _, ok := v["input_audio"]; ok {
+			return true
+		}
+		if blockType, ok := v["type"].(string); ok && blockType == string(schemas.ChatContentBlockTypeInputAudio) {
+			return true
+		}
+		for _, item := range v {
+			if rawJSONHasInputAudio(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // BatchAudioURLError reports a ResolveBatchAudioURLs failure for one batch item. A caller

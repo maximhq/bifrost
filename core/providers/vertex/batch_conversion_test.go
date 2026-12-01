@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bytedance/sonic"
+	"github.com/maximhq/bifrost/core/providers/gemini"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
@@ -591,4 +592,52 @@ func TestVertexBatchGCSAudioURLForwardedAsFileURI(t *testing.T) {
 		require.Nil(t, bifrostErr)
 		assert.Equal(t, requests, resolved)
 	})
+}
+
+// textOnlyBatchBody is a decoded inline batch item with no audio, the common case.
+func textOnlyBatchBody() map[string]interface{} {
+	return map[string]interface{}{
+		"messages": []interface{}{
+			map[string]interface{}{"role": "system", "content": "You are a helpful assistant."},
+			map[string]interface{}{
+				"role": "user",
+				"content": []interface{}{
+					map[string]interface{}{"type": "text", "text": "Summarize the attached notes in three bullet points."},
+				},
+			},
+		},
+	}
+}
+
+// Text-only inline batch items must pass both audio passes without serializing messages.
+func TestVertexBatchAudioPassesTextOnlyItemWithoutAllocating(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	body := textOnlyBatchBody()
+	budget := gemini.NewAudioURLBudget()
+	allocs := testing.AllocsPerRun(100, func() {
+		forwarded, err := forwardGCSAudioBatchBody(body, false)
+		require.NoError(t, err)
+		_, err = gemini.ResolveBatchAudioURLs(ctx, forwarded, budget)
+		require.NoError(t, err)
+	})
+	require.Zero(t, allocs)
+}
+
+// BenchmarkVertexBatchAudioTextOnlyItem measures the per-item cost of the gs:// forward and
+// http(s) resolve passes on an inline batch item that carries no audio.
+func BenchmarkVertexBatchAudioTextOnlyItem(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	body := textOnlyBatchBody()
+	budget := gemini.NewAudioURLBudget()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		forwarded, err := forwardGCSAudioBatchBody(body, false)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := gemini.ResolveBatchAudioURLs(ctx, forwarded, budget); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

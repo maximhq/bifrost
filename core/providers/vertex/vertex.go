@@ -687,7 +687,7 @@ func forwardGCSAudioChatMessages(input []schemas.ChatMessage, isAnthropicFamily 
 // copy otherwise.
 func forwardGCSAudioBatchBody(body map[string]interface{}, isAnthropicFamily bool) (map[string]interface{}, error) {
 	rawMessages, ok := body["messages"]
-	if !ok {
+	if !ok || !gemini.BatchMessagesMayCarryInputAudio(rawMessages) {
 		return body, nil
 	}
 	messagesBytes, err := providerUtils.MarshalSorted(rawMessages)

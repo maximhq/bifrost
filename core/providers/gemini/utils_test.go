@@ -562,3 +562,32 @@ func TestRawBodyServiceTier(t *testing.T) {
 		}
 	})
 }
+
+func TestBatchMessagesMayCarryInputAudio(t *testing.T) {
+	audioURL := "https://audio.example/a.wav"
+	cases := []struct {
+		name     string
+		messages interface{}
+		want     bool
+	}{
+		{"nil", nil, false},
+		{"decoded text only", []interface{}{
+			map[string]interface{}{"role": "user", "content": "hi"},
+			map[string]interface{}{"role": "user", "content": []interface{}{map[string]interface{}{"type": "text", "text": "input_audio"}}},
+		}, false},
+		{"decoded input_audio key", batchAudioBody(audioURL)["messages"], true},
+		{"decoded input_audio type only", []interface{}{
+			map[string]interface{}{"role": "user", "content": []interface{}{map[string]interface{}{"type": "input_audio"}}},
+		}, true},
+		{"typed text only", []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}, false},
+		{"typed audio", []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{
+			Type: schemas.ChatContentBlockTypeInputAudio, InputAudio: &schemas.ChatInputAudio{URL: audioURL},
+		}}}}}, true},
+		{"unknown shape falls back", "raw", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, BatchMessagesMayCarryInputAudio(tc.messages))
+		})
+	}
+}
