@@ -10,12 +10,23 @@
     }
   },
   "providers": {
+    "custom-openai-fixture": {
+      "custom_provider_config": {
+        "base_provider_type": "openai"
+      },
+      "keys": [{ "name": "fixture", "value": "test-key", "models": ["upstream-blank-message"], "weight": 1 }],
+      "network_config": {
+        "base_url": "http://127.0.0.1:8791",
+        "max_retries": 0
+      }
+    },
     "openai": {
       "keys": [
         {
           "name": "local-error-fixture",
           "value": "test-key",
           "models": [
+            "upstream-400-detail",
             "upstream-503",
             "upstream-429",
             "upstream-429-ms",
@@ -23,6 +34,7 @@
             "upstream-fixed-length-short",
             "upstream-fixed-length-ok",
             "upstream-extra-content",
+            "upstream-zero-cost",
             "upstream-transcribe-empty",
             "upstream-transcribe-newline",
             "gpt-5-pro"

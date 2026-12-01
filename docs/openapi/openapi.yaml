@@ -488,6 +488,12 @@ paths:
   # Rank (Vertex AI)
   /genai/v1/rank:
     $ref: "./paths/integrations/genai/rank.yaml#/rank"
+  /genai/v1beta/interactions:
+    $ref: "./paths/integrations/genai/interactions.yaml#/collection"
+  /genai/v1beta/interactions/{interaction_id}:
+    $ref: "./paths/integrations/genai/interactions.yaml#/item"
+  /genai/v1beta/interactions/{interaction_id}/cancel:
+    $ref: "./paths/integrations/genai/interactions.yaml#/cancel"
 
   # Long-running video operation polling
   /genai/v1beta/models/{model}/operations/{operation_id}:
@@ -777,6 +783,8 @@ paths:
     $ref: "./paths/management/governanceextensions.yaml#/user-vk-creation-policy"
   /api/governance/users/{user_id}/role:
     $ref: "./paths/management/users.yaml#/users-role"
+  /api/governance/users/{user_id}/content-logging:
+    $ref: "./paths/management/users.yaml#/users-content-logging"
   /api/governance/users/{user_id}/teams:
     $ref: "./paths/management/users.yaml#/users-teams"
   /api/governance/users/{user_id}/virtual-keys:
@@ -885,6 +893,8 @@ paths:
   # MCP — per-user sessions (OAuth tokens + headers credentials + pending flows)
   /api/mcp/sessions:
     $ref: "./paths/management/mcp.yaml#/sessions"
+  /api/mcp/sessions/connect:
+    $ref: "./paths/management/mcp.yaml#/session-connect"
   /api/mcp/sessions/{id}:
     $ref: "./paths/management/mcp.yaml#/session-by-id"
   /api/mcp/sessions/{id}/reauth:
@@ -1986,6 +1996,8 @@ components:
       $ref: "./schemas/inference/text.yaml#/TextCompletionResponse"
 
     # ==================== Responses API ====================
+    AccessPrograms:
+      $ref: "./schemas/inference/responses.yaml#/AccessPrograms"
     ContextManagement:
       $ref: "./schemas/inference/responses.yaml#/ContextManagement"
     ResponsesRequest:
