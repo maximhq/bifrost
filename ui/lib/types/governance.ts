@@ -381,6 +381,7 @@ export type VirtualKeySortBy =
 	| "name"
 	| "budget_used"
 	| "budget_spent"
+	| "budget_limit"
 	| "rate_limit_used"
 	| "rate_limit_tokens"
 	| "rate_limit_requests"

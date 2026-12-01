@@ -374313,6 +374313,497 @@
       ]
     },
     {
+      "name": "417. Governance lists sorted by budget limit on the management API (budget-limit-sort)",
+      "description": "GET /api/governance/virtual-keys and /api/governance/teams take sort_by=budget_limit: rows order by their largest budget limit (with any active override), then by the most spent, and a row without a budget goes last in either direction. The seed creates three keys and three teams under a run-scoped name: b with no budget, a with a $50 budget, c with a $10 budget, so the order is exact without any spend: a, c, b descending and c, a, b ascending. Red before the change: budget_limit is not an accepted sort_by, so the team list answers 400 and the key list ignores it and returns creation order (b, a, c). The folder only deletes what it created in this run. Management calls only, no provider traffic; attributed to the openai fork by name.",
+      "item": [
+        {
+          "name": "openai budget-limit-sort seed: create virtual key b",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('budgetLimitSortRun', 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort seed vk b: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var made = (pm.response.json() || {}).virtual_key || {};",
+                  "if (made.id) { pm.collectionVariables.set('budgetLimitSort_vk_b', made.id); } else { pm.collectionVariables.unset('budgetLimitSort_vk_b'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-budget-limit-sort-{{budgetLimitSortRun}} vk b\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort seed: create virtual key a",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort seed vk a: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var made = (pm.response.json() || {}).virtual_key || {};",
+                  "if (made.id) { pm.collectionVariables.set('budgetLimitSort_vk_a', made.id); } else { pm.collectionVariables.unset('budgetLimitSort_vk_a'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-budget-limit-sort-{{budgetLimitSortRun}} vk a\",\"budgets\":[{\"max_limit\":50,\"reset_duration\":\"1M\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort seed: create virtual key c",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort seed vk c: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var made = (pm.response.json() || {}).virtual_key || {};",
+                  "if (made.id) { pm.collectionVariables.set('budgetLimitSort_vk_c', made.id); } else { pm.collectionVariables.unset('budgetLimitSort_vk_c'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-budget-limit-sort-{{budgetLimitSortRun}} vk c\",\"budgets\":[{\"max_limit\":10,\"reset_duration\":\"1M\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort seed: create team b",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort seed team b: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var made = (pm.response.json() || {}).team || {};",
+                  "if (made.id) { pm.collectionVariables.set('budgetLimitSort_team_b', made.id); } else { pm.collectionVariables.unset('budgetLimitSort_team_b'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/teams",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-budget-limit-sort-{{budgetLimitSortRun}} team b\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort seed: create team a",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort seed team a: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var made = (pm.response.json() || {}).team || {};",
+                  "if (made.id) { pm.collectionVariables.set('budgetLimitSort_team_a', made.id); } else { pm.collectionVariables.unset('budgetLimitSort_team_a'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/teams",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-budget-limit-sort-{{budgetLimitSortRun}} team a\",\"budgets\":[{\"max_limit\":50,\"reset_duration\":\"1M\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort seed: create team c",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort seed team c: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var made = (pm.response.json() || {}).team || {};",
+                  "if (made.id) { pm.collectionVariables.set('budgetLimitSort_team_c', made.id); } else { pm.collectionVariables.unset('budgetLimitSort_team_c'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/teams",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-budget-limit-sort-{{budgetLimitSortRun}} team c\",\"budgets\":[{\"max_limit\":10,\"reset_duration\":\"1M\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort: virtual key list budget_limit desc orders by the largest budget limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort vk desc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.virtual_keys || []).map(function (r) { return r.id; });",
+                  "var want = [pm.collectionVariables.get('budgetLimitSort_vk_a'), pm.collectionVariables.get('budgetLimitSort_vk_c'), pm.collectionVariables.get('budgetLimitSort_vk_b')];",
+                  "pm.test('budget-limit-sort vk desc: a, c, b, the row without a budget last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids, pm.response.text()).to.eql(want);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys?search=harness-budget-limit-sort-{{budgetLimitSortRun}}&sort_by=budget_limit&order=desc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort: virtual key list budget_limit asc orders by the largest budget limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort vk asc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.virtual_keys || []).map(function (r) { return r.id; });",
+                  "var want = [pm.collectionVariables.get('budgetLimitSort_vk_c'), pm.collectionVariables.get('budgetLimitSort_vk_a'), pm.collectionVariables.get('budgetLimitSort_vk_b')];",
+                  "pm.test('budget-limit-sort vk asc: c, a, b, the row without a budget last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids, pm.response.text()).to.eql(want);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys?search=harness-budget-limit-sort-{{budgetLimitSortRun}}&sort_by=budget_limit&order=asc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort: team list budget_limit desc orders by the largest budget limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort team desc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.teams || []).map(function (r) { return r.id; });",
+                  "var want = [pm.collectionVariables.get('budgetLimitSort_team_a'), pm.collectionVariables.get('budgetLimitSort_team_c'), pm.collectionVariables.get('budgetLimitSort_team_b')];",
+                  "pm.test('budget-limit-sort team desc: a, c, b, the row without a budget last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids, pm.response.text()).to.eql(want);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams?search=harness-budget-limit-sort-{{budgetLimitSortRun}}&sort_by=budget_limit&order=desc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort: team list budget_limit asc orders by the largest budget limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort team asc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.teams || []).map(function (r) { return r.id; });",
+                  "var want = [pm.collectionVariables.get('budgetLimitSort_team_c'), pm.collectionVariables.get('budgetLimitSort_team_a'), pm.collectionVariables.get('budgetLimitSort_team_b')];",
+                  "pm.test('budget-limit-sort team asc: c, a, b, the row without a budget last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids, pm.response.text()).to.eql(want);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams?search=harness-budget-limit-sort-{{budgetLimitSortRun}}&sort_by=budget_limit&order=asc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort cleanup: delete virtual key a",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort cleanup: virtual key a deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{budgetLimitSort_vk_a}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort cleanup: delete virtual key b",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort cleanup: virtual key b deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{budgetLimitSort_vk_b}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort cleanup: delete virtual key c",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort cleanup: virtual key c deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{budgetLimitSort_vk_c}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort cleanup: delete team a",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort cleanup: team a deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams/{{budgetLimitSort_team_a}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort cleanup: delete team b",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort cleanup: team b deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams/{{budgetLimitSort_team_b}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai budget-limit-sort cleanup: delete team c",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('budget-limit-sort cleanup: team c deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams/{{budgetLimitSort_team_c}}"
+          },
+          "response": []
+        }
+      ]
+    },
+    {
       "name": "411. Bedrock Converse flat reasoning effort (bedrock effort mock) - #10414",
       "description": "Real Bifrost -> local Bedrock TLS mock. Start bedrock-endpoint-fixture.mjs with a fresh app directory, then start Bifrost using that directory and set bedrockEndpointFixture=1. The fixture enables provider-level raw_request capture. Cases verify flat effort, omitted effort, explicit none with a budget, aliases named like OpenAI models, and streamed requests. Without the fixture flag these requests are skipped, so normal sweeps never send them to AWS. See the Bedrock fixture setup in tests/e2e/api/README.md; Node must provide node:zlib.crc32. GLM 5.3 validation is modeled for none/minimal. K2 Thinking effort is omitted until Bedrock support is verified.",
       "event": [

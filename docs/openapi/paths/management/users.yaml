@@ -46,13 +46,13 @@ users:
         in: query
         description: >-
           Field to sort by. `name`, `email` and `role` sort A to Z by default and `created_at` newest first. `budget_used` is the fullest budget's share of its limit plus any active override,
-          `budget_spent` the most spent on one budget, `rate_limit_used` the fuller of the token and request
+          `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request
           windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used. Usage sorts
           read the limits the row shows (an access profile's when one governs it), and rows with nothing to
           compare come last in either order.
         schema:
           type: string
-          enum: [name, email, role, created_at, budget_used, budget_spent, rate_limit_used, rate_limit_tokens, rate_limit_requests]
+          enum: [name, email, role, created_at, budget_used, budget_spent, budget_limit, rate_limit_used, rate_limit_tokens, rate_limit_requests]
       - name: sort_order
         in: query
         description: Sort direction
