@@ -172,6 +172,34 @@ test.describe("Provider Settings", () => {
       }
     });
 
+    test("should reject zero concurrency and zero buffer size", async ({
+      providerSettingsPage,
+      providersPage,
+    }) => {
+      await providerSettingsPage.selectConfigTab("performance");
+      const concurrency = providerSettingsPage.getConcurrencyInput();
+      const buffer = providerSettingsPage.getBufferSizeInput();
+      const save = providerSettingsPage.getConfigSaveBtn("performance");
+      const originalConcurrency = await concurrency.inputValue();
+      const originalBuffer = await buffer.inputValue();
+
+      await providerSettingsPage.fillNumberInput(concurrency, "0");
+      await providerSettingsPage.fillNumberInput(buffer, "0");
+      await save.click();
+
+      await expect(
+        providerSettingsPage.page.getByText("Concurrency must be greater than 0"),
+      ).toBeVisible();
+      await expect(
+        providerSettingsPage.page.getByText("Buffer size must be greater than 0"),
+      ).toBeVisible();
+      await providerSettingsPage.page.reload();
+      await providersPage.selectProvider("openai");
+      await providerSettingsPage.selectConfigTab("performance");
+      await expect(concurrency).toHaveValue(originalConcurrency);
+      await expect(buffer).toHaveValue(originalBuffer);
+    });
+
     test("should toggle and save raw request/response", async ({
       providerSettingsPage,
     }) => {
