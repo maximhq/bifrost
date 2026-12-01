@@ -76,13 +76,19 @@ func newTestHeadersProvider(t testing.TB, store configstore.ConfigStore, logger 
 	return p
 }
 
-// newTestPerUserDiscovery returns a per-user discovery store over store with its cache in a live
-// store of its own.
+// newTestPerUserDiscovery returns a per-user discovery store over store, with a live store of its
+// own loaded from store's database, as a process loads it at boot.
 func newTestPerUserDiscovery(t testing.TB, store configstore.ConfigStore, logger schemas.Logger) *mcpdiscovery.PerUserStore {
 	t.Helper()
-	s, err := mcpdiscovery.NewPerUserStore(store, newTestProviderLiveStore(t), logger)
+	live := newTestProviderLiveStore(t)
+	s, err := mcpdiscovery.NewPerUserStore(store, live, logger)
 	if err != nil {
 		t.Fatalf("per-user discovery store: %v", err)
+	}
+	if store != nil {
+		if err := live.LoadAll(context.Background(), store.DB()); err != nil {
+			t.Fatalf("load the live store: %v", err)
+		}
 	}
 	return s
 }
@@ -759,6 +765,73 @@ func TestDeleteMCPClient_RefusesWhenItsGrantsCannotBeRead(t *testing.T) {
 	_, err := store.GetMCPClientByID(ctx, "mcp-delete-unread")
 	assert.NoError(t, err, "the client is still stored")
 	assert.Empty(t, mgr.removed, "the runtime client is untouched")
+}
+
+// TestUpdateMCPClient_VKConfigsReloadTheAffectedKeysOnce pins that an update with vk_configs reloads
+// every key it affects (those granting the client before and those granting it after) in one batch,
+// after the assignments are saved, and answers from that batch alone. It used to reload the keys
+// already assigned first and then the whole set again, keeping the first batch's error, so an update
+// whose full reload succeeded could still answer 500.
+func TestUpdateMCPClient_VKConfigsReloadTheAffectedKeysOnce(t *testing.T) {
+	ctx := context.Background()
+	h, mgr := newOpenAPITestHandler(t)
+	createBody, _ := json.Marshal(map[string]any{
+		"name": "petstore", "connection_type": "openapi", "auth_type": "none",
+		"tools_to_execute": []string{"listPets"},
+		"openapi_config":   map[string]any{"spec": petstoreSpecJSON, "base_url": "https://petstore.example.com/v1/"},
+	})
+	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(createBody), "", false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	existing := mgr.added[0]
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, existing.ID)
+	require.NoError(t, err)
+	active := true
+	for _, id := range []string{"vk-keep", "vk-drop", "vk-add"} {
+		require.NoError(t, h.store.ConfigStore.CreateVirtualKey(ctx, &configtables.TableVirtualKey{ID: id, Name: id, Value: *schemas.NewSecretVar("sk-bf-" + id), IsActive: &active}))
+	}
+	for _, id := range []string{"vk-keep", "vk-drop"} {
+		require.NoError(t, h.store.ConfigStore.CreateVirtualKeyMCPConfig(ctx, &configtables.TableVirtualKeyMCPConfig{VirtualKeyID: id, MCPClientID: row.ID, ToolsToExecute: []string{"*"}}))
+	}
+	governance := &reloadCountingGovernanceManager{}
+	h.governanceManager = governance
+	h.mcpCredentialCacheManager = &evictionLog{}
+
+	update := `{"name":"petstore_renamed","vk_configs":[{"virtual_key_id":"vk-keep","tools_to_execute":["*"]},{"virtual_key_id":"vk-add","tools_to_execute":["listPets"]}]}`
+	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, update, existing.ID, false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	assert.Equal(t, [][]string{{"vk-add", "vk-drop", "vk-keep"}}, governance.reloadedBatches, "one batch, holding every key the update affects")
+	assert.Empty(t, governance.reloaded, "no per-key reloads")
+	granting, err := h.store.ConfigStore.GetVirtualKeyMCPConfigsByMCPClientID(ctx, row.ID)
+	require.NoError(t, err)
+	var grantingIDs []string
+	for _, g := range granting {
+		grantingIDs = append(grantingIDs, g.VirtualKeyID)
+	}
+	sort.Strings(grantingIDs)
+	assert.Equal(t, []string{"vk-add", "vk-keep"}, grantingIDs, "the assignments were saved before the reload")
+
+	// A batch that fails still answers 500: the update is saved but the keys are stale.
+	governance.batchErr = errors.New("database unreachable")
+	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"vk_configs":[{"virtual_key_id":"vk-keep","tools_to_execute":["*"]}]}`, existing.ID, false)
+	assert.Equal(t, fasthttp.StatusInternalServerError, status, respBody)
+	assert.Contains(t, respBody, "failed to reload in-memory state")
+
+	// When the assignments cannot be saved, the keys still assigned the client reload to see its
+	// saved row before the 500, as after an update without vk_configs.
+	governance.batchErr, governance.reloadedBatches = nil, nil
+	h.store.ConfigStore = vkAssignmentFailingStore{h.store.ConfigStore}
+	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"vk_configs":[{"virtual_key_id":"vk-keep","tools_to_execute":["*"]},{"virtual_key_id":"vk-drop","tools_to_execute":["*"]}]}`, existing.ID, false)
+	assert.Equal(t, fasthttp.StatusInternalServerError, status, respBody)
+	assert.Contains(t, respBody, "VK assignment update failed")
+	assert.Equal(t, [][]string{{"vk-keep"}}, governance.reloadedBatches, "the keys still assigned the client reload once")
+}
+
+// vkAssignmentFailingStore is a config store that cannot create a virtual key's MCP assignment.
+type vkAssignmentFailingStore struct{ configstore.ConfigStore }
+
+// CreateVirtualKeyMCPConfig always fails.
+func (vkAssignmentFailingStore) CreateVirtualKeyMCPConfig(context.Context, *configtables.TableVirtualKeyMCPConfig, ...*gorm.DB) error {
+	return errors.New("database unavailable")
 }
 
 // =============================================================================
@@ -1813,6 +1886,295 @@ func TestAddMCPClient_UnknownAuthTypeIs400(t *testing.T) {
 	assert.Empty(t, mgr.added, "the runtime is not asked to connect")
 	_, err := h.store.ConfigStore.GetMCPClientByName(context.Background(), "bogus_auth")
 	assert.ErrorIs(t, err, configstore.ErrNotFound, "no row is stored")
+}
+
+// clientCredentialsUpstream is an MCP server whose authorization server issues
+// client_credentials tokens to client "bifrost" with secret "good".
+func clientCredentialsUpstream(t *testing.T) *httptest.Server {
+	t.Helper()
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+srv.URL+`/prm"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	mux.HandleFunc("/prm", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"resource": srv.URL + "/mcp", "authorization_servers": []string{srv.URL}})
+	})
+	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"issuer": srv.URL, "token_endpoint": srv.URL + "/token", "grant_types_supported": []string{"client_credentials"}})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if user, pass, ok := r.BasicAuth(); !ok || user != "bifrost" || pass != "good" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_client"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "cc-token", "expires_in": 3600})
+	})
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestAddMCPClient_ClientCredentials pins create for client_credentials: the
+// token endpoint is discovered and stored, credentials the server refuses fail
+// the create with nothing stored, and the block is refused on other auth types.
+func TestAddMCPClient_ClientCredentials(t *testing.T) {
+	upstream := clientCredentialsUpstream(t)
+	body := func(name, secret string) string {
+		return `{"name":"` + name + `","connection_type":"http","connection_string":"` + upstream.URL + `/mcp","auth_type":"client_credentials",` +
+			`"client_credentials":{"client_id":"bifrost","client_secret":"` + secret + `"}}`
+	}
+
+	t.Run("discovers and stores the token endpoint", func(t *testing.T) {
+		h, mgr := newOpenAPITestHandler(t)
+		p, err := oauth2.NewOAuth2Provider(h.store.ConfigStore, h.store.LiveStore, nil)
+		require.NoError(t, err)
+		h.store.OAuthProvider = p
+		status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, body("cc_ok", "good"), "", false)
+		require.Equal(t, fasthttp.StatusOK, status, respBody)
+		require.Len(t, mgr.added, 1)
+		require.NotNil(t, mgr.added[0].ClientCredentials)
+		assert.Equal(t, upstream.URL+"/token", mgr.added[0].ClientCredentials.TokenURL)
+		stored, err := h.store.ConfigStore.GetMCPClientByName(context.Background(), "cc_ok")
+		require.NoError(t, err)
+		require.NotNil(t, stored.ClientCredentials)
+		assert.Equal(t, upstream.URL+"/token", stored.ClientCredentials.TokenURL)
+		assert.Equal(t, schemas.ClientSecretBasic, stored.ClientCredentials.AuthMethod)
+	})
+	t.Run("refused credentials fail the create", func(t *testing.T) {
+		h, mgr := newOpenAPITestHandler(t)
+		p, err := oauth2.NewOAuth2Provider(h.store.ConfigStore, h.store.LiveStore, nil)
+		require.NoError(t, err)
+		h.store.OAuthProvider = p
+		status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, body("cc_bad", "wrong"), "", false)
+		require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
+		assert.Contains(t, respBody, "the token endpoint refused the client credentials: invalid_client")
+		assert.Empty(t, mgr.added)
+		_, lookupErr := h.store.ConfigStore.GetMCPClientByName(context.Background(), "cc_bad")
+		assert.ErrorIs(t, lookupErr, configstore.ErrNotFound)
+	})
+	t.Run("the block is refused on another auth type", func(t *testing.T) {
+		h, _ := newOpenAPITestHandler(t)
+		status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost,
+			`{"name":"hdr","connection_type":"http","connection_string":"`+upstream.URL+`/mcp","auth_type":"headers","client_credentials":{"client_id":"x","client_secret":"y"}}`, "", false)
+		require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
+		assert.Contains(t, respBody, "client_credentials can only be set for client_credentials clients")
+	})
+}
+
+// TestAddMCPClient_ClientCredentialsBlockRefusedBeforeOAuth pins that an OAuth
+// create carrying a client_credentials block is refused before the OAuth flow
+// starts, instead of storing a pending OAuth config that ignores the block.
+func TestAddMCPClient_ClientCredentialsBlockRefusedBeforeOAuth(t *testing.T) {
+	for _, authType := range []string{"oauth", "per_user_oauth"} {
+		t.Run(authType, func(t *testing.T) {
+			h, _, server := newLoopbackOAuthMCPHandler(t)
+			body := func(name, extra string) string {
+				return `{"name":"` + name + `","connection_type":"http","connection_string":"` + server.URL + `/mcp","auth_type":"` + authType + `","oauth_config":{}` + extra + `}`
+			}
+			status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, body("with_block", `,"client_credentials":{"client_id":"x","client_secret":"y"}`), "", false)
+			require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
+			assert.Contains(t, respBody, "client_credentials can only be set for client_credentials clients")
+			assert.NotContains(t, respBody, "pending_oauth")
+
+			status, respBody = doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, body("without_block", ""), "", false)
+			require.Equal(t, fasthttp.StatusOK, status, respBody)
+			assert.Contains(t, respBody, "pending_oauth", "the same create without the block starts OAuth")
+		})
+	}
+}
+
+// TestUpdateMCPClient_ClientCredentials pins update for client_credentials: a
+// masked round trip keeps the stored secret, a cleared token_url cannot carry a
+// masked secret to a newly discovered endpoint, a new secret is checked against
+// the token endpoint before it is stored, and an unauthenticated edit cannot
+// reach a private token endpoint.
+func TestUpdateMCPClient_ClientCredentials(t *testing.T) {
+	upstream := clientCredentialsUpstream(t)
+	h, mgr := newOpenAPITestHandler(t)
+	p, err := oauth2.NewOAuth2Provider(h.store.ConfigStore, h.store.LiveStore, nil)
+	require.NoError(t, err)
+	h.store.OAuthProvider = p
+	ctx := context.Background()
+	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost,
+		`{"name":"cc_upd","connection_type":"http","connection_string":"`+upstream.URL+`/mcp","auth_type":"client_credentials","client_credentials":{"client_id":"bifrost","client_secret":"good"}}`, "", false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	require.Len(t, mgr.added, 1)
+	id := mgr.added[0].ID
+	loadMCPClient(t, h, id)
+	masked := schemas.NewSecretVar("good").Redacted().GetValue()
+	update := func(block string) (int, string) {
+		return doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"client_credentials":`+block+`}`, id, false)
+	}
+	storedSecret := func() string {
+		row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
+		require.NoError(t, err)
+		return row.ClientCredentials.ClientSecret.GetValue()
+	}
+
+	status, respBody = update(`{"token_url":"` + upstream.URL + `/token","client_id":"bifrost","client_secret":"` + masked + `","auth_method":"client_secret_basic"}`)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	assert.Equal(t, "good", storedSecret(), "a masked secret keeps the stored one")
+
+	status, respBody = update(`{"client_id":"bifrost","client_secret":"` + masked + `"}`)
+	require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
+	assert.Contains(t, respBody, "must be resent explicitly")
+
+	status, respBody = update(`{"token_url":"` + upstream.URL + `/token","client_id":"bifrost","client_secret":"wrong"}`)
+	require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
+	assert.Contains(t, respBody, "refused the client credentials")
+	assert.Equal(t, "good", storedSecret(), "a refused secret is not stored")
+
+	// With the real dialer and loopback allowlisted, an admin-created client edited
+	// with no credential check is resolved public-only, so the endpoint is not reached.
+	oauth2.SetDiscoveryDialContextForTests(nil)
+	t.Cleanup(func() {
+		oauth2.SetDiscoveryDialContextForTests((&net.Dialer{}).DialContext)
+		require.NoError(t, lib.ApplyMCPOAuthPrivateAllowlist(nil))
+	})
+	require.NoError(t, lib.ApplyMCPOAuthPrivateAllowlist([]string{"127.0.0.1"}))
+	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut,
+		`{"client_credentials":{"token_url":"`+upstream.URL+`/token","client_id":"bifrost","client_secret":"good","scopes":["read"]}}`, id, true)
+	require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
+	assert.Contains(t, respBody, "could not obtain a token")
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
+	require.NoError(t, err)
+	assert.Empty(t, row.ClientCredentials.Scopes, "the refused block is not stored")
+}
+
+// TestAddMCPClient_AWSSigV4 pins create for aws_sigv4: the block is stored and
+// handed to the manager, and an invalid or misplaced block, a header the signer
+// owns, STDIO, or a caller with no credential check is refused with nothing stored.
+func TestAddMCPClient_AWSSigV4(t *testing.T) {
+	const gateway = "https://gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"
+	body := func(name, extra string) string {
+		return `{"name":"` + name + `","connection_type":"http","connection_string":"` + gateway + `","auth_type":"aws_sigv4"` + extra + `}`
+	}
+
+	t.Run("stores the block", func(t *testing.T) {
+		h, mgr := newOpenAPITestHandler(t)
+		status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost,
+			body("sigv4_ok", `,"aws_sigv4":{"region":"us-east-1","role_arn":"arn:aws:iam::123456789012:role/gateway","external_id":"ext"}`), "", false)
+		require.Equal(t, fasthttp.StatusOK, status, respBody)
+		require.Len(t, mgr.added, 1)
+		require.NotNil(t, mgr.added[0].AWSSigV4)
+		assert.Equal(t, "us-east-1", mgr.added[0].AWSSigV4.Region.GetValue())
+		stored, err := h.store.ConfigStore.GetMCPClientByName(context.Background(), "sigv4_ok")
+		require.NoError(t, err)
+		require.NotNil(t, stored.AWSSigV4)
+		assert.Equal(t, "arn:aws:iam::123456789012:role/gateway", stored.AWSSigV4.RoleARN.GetValue())
+		assert.Equal(t, "ext", stored.AWSSigV4.ExternalID.GetValue())
+	})
+	for name, tc := range map[string]struct {
+		body, want string
+	}{
+		"missing block":                 {body("sigv4_none", ""), "aws_sigv4 is required for aws_sigv4 auth type"},
+		"service outside the allowlist": {body("sigv4_s3", `,"aws_sigv4":{"region":"us-east-1","service":"s3"}`), "aws_sigv4.service must be one of"},
+		"bad region":                    {body("sigv4_region", `,"aws_sigv4":{"region":"east"}`), "aws_sigv4.region must be an AWS region"},
+		"authorization header":          {body("sigv4_hdr", `,"aws_sigv4":{"region":"us-east-1"},"headers":{"Authorization":"Bearer x"}`), "is set by the SigV4 signer and cannot be configured"},
+		"forwarded x-amz header":        {body("sigv4_extra", `,"aws_sigv4":{"region":"us-east-1"},"allowed_extra_headers":["X-Amz-Target"]`), "it is set by the SigV4 signer"},
+		"block on another type":         {`{"name":"hdr","connection_type":"http","connection_string":"` + gateway + `","auth_type":"headers","aws_sigv4":{"region":"us-east-1"}}`, "aws_sigv4 can only be set for aws_sigv4 clients"},
+		"block on a per-user type":      {`{"name":"puh","connection_type":"http","connection_string":"` + gateway + `","auth_type":"per_user_headers","per_user_header_keys":["x-key"],"user_headers":{"x-key":"v"},"aws_sigv4":{"region":"us-east-1"}}`, "aws_sigv4 can only be set for aws_sigv4 clients"},
+		"stdio":                         {`{"name":"sigv4_stdio","connection_type":"stdio","stdio_config":{"command":"server"},"auth_type":"aws_sigv4","aws_sigv4":{"region":"us-east-1"}}`, "is not supported for connection_type 'stdio'"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, mgr := newOpenAPITestHandler(t)
+			status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, tc.body, "", false)
+			require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
+			assert.Contains(t, respBody, tc.want)
+			assert.Empty(t, mgr.added)
+		})
+	}
+	t.Run("a caller with no credential check is refused", func(t *testing.T) {
+		h, mgr := newOpenAPITestHandler(t)
+		status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, body("sigv4_open", `,"aws_sigv4":{"region":"us-east-1"}`), "", true)
+		require.Equal(t, fasthttp.StatusForbidden, status, respBody)
+		assert.Contains(t, respBody, "requires an authenticated admin session")
+		assert.Empty(t, mgr.added)
+	})
+}
+
+// TestUpdateMCPClient_AWSSigV4 pins update for aws_sigv4: a changed block is
+// stored, a masked secret reference keeps the stored one, the signer's headers
+// cannot be added later, the block is refused on other clients, and a caller with
+// no credential check cannot change it.
+func TestUpdateMCPClient_AWSSigV4(t *testing.T) {
+	t.Setenv("SIGV4_TEST_ROLE", "arn:aws:iam::123456789012:role/from-env")
+	h, mgr := newOpenAPITestHandler(t)
+	ctx := context.Background()
+	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost,
+		`{"name":"sigv4_upd","connection_type":"http","connection_string":"https://gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp","auth_type":"aws_sigv4","aws_sigv4":{"region":"us-east-1","role_arn":"env.SIGV4_TEST_ROLE"}}`, "", false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	status, respBody = doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost,
+		`{"name":"plain_hdr","connection_type":"http","connection_string":"https://mcp.example.com/mcp","auth_type":"headers"}`, "", false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	require.Len(t, mgr.added, 2)
+	id, otherID := mgr.added[0].ID, mgr.added[1].ID
+	loadMCPClient(t, h, id)
+	loadMCPClient(t, h, otherID)
+	stored := func() *schemas.MCPAWSSigV4Config {
+		row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
+		require.NoError(t, err)
+		return row.AWSSigV4
+	}
+	update := func(body string, bypassed bool) (int, string) {
+		return doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, body, id, bypassed)
+	}
+	masked := stored().RoleARN.Redacted().GetValue()
+
+	status, respBody = update(`{"aws_sigv4":{"region":"us-west-2","role_arn":"`+masked+`"}}`, false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	assert.Equal(t, "us-west-2", stored().Region.GetValue())
+	assert.True(t, stored().RoleARN.IsFromEnv(), "a masked role_arn keeps the stored env reference")
+	require.Len(t, mgr.reconnected, 1, "a changed block reconnects the live client")
+	require.NotNil(t, mgr.reconnected[0].AWSSigV4)
+	assert.Equal(t, "us-west-2", mgr.reconnected[0].AWSSigV4.Region.GetValue())
+
+	// Reload the live store so the update handler sees the now-stored region.
+	loadMCPClient(t, h, id)
+	status, respBody = update(`{"aws_sigv4":{"region":"us-west-2","role_arn":"`+masked+`"}}`, false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	assert.Len(t, mgr.reconnected, 1, "an unchanged block does not reconnect")
+
+	// A header the live connection sends is applied by reconnecting, without the unsigned pre-flight.
+	status, respBody = update(`{"headers":{"X-Api-Key":"new"}}`, false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	require.Len(t, mgr.reconnected, 2, "a header edit reconnects the live client")
+	apiKey := mgr.reconnected[1].Headers["X-Api-Key"]
+	assert.Equal(t, "new", apiKey.GetValue())
+	loadMCPClient(t, h, id)
+	status, respBody = update(`{"headers":{"X-Api-Key":"new"}}`, false)
+	require.Equal(t, fasthttp.StatusOK, status, respBody)
+	assert.Len(t, mgr.reconnected, 2, "unchanged headers do not reconnect")
+
+	status, respBody = update(`{"aws_sigv4":{"region":"us-west-2","service":"s3"}}`, false)
+	require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
+	assert.Contains(t, respBody, "aws_sigv4.service must be one of")
+
+	status, respBody = update(`{"headers":{"X-Amz-Security-Token":"forged"}}`, false)
+	require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
+	assert.Contains(t, respBody, "X-Amz-Security-Token")
+	assert.Contains(t, respBody, "is set by the SigV4 signer and cannot be configured")
+
+	status, respBody = update(`{"aws_sigv4":{"region":"eu-west-1"}}`, true)
+	require.Equal(t, fasthttp.StatusForbidden, status, respBody)
+	assert.Equal(t, "us-west-2", stored().Region.GetValue(), "a refused update changes nothing")
+
+	status, respBody = update(`{"tls_config":{"insecure_skip_verify":true}}`, true)
+	require.Equal(t, fasthttp.StatusForbidden, status, "a caller with no credential check cannot weaken TLS: "+respBody)
+	assert.Contains(t, respBody, "Changing the TLS settings of an aws_sigv4 MCP client")
+	row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
+	require.NoError(t, err)
+	assert.Nil(t, row.TLSConfig, "a refused TLS edit changes nothing")
+	status, respBody = update(`{"tls_config":{"insecure_skip_verify":true}}`, false)
+	require.Equal(t, fasthttp.StatusOK, status, "an admin may change it: "+respBody)
+
+	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"aws_sigv4":{"region":"us-east-1"}}`, otherID, false)
+	require.Equal(t, fasthttp.StatusBadRequest, status, respBody)
+	assert.Contains(t, respBody, "aws_sigv4 can only be set for aws_sigv4 clients")
 }
 
 // TestAddMCPClient_OmittedAuthTypeRunsAsStored pins that a client created
@@ -3186,6 +3548,7 @@ func TestAdminVerification_ARecordNotReloadedStillActivatesTheClient(t *testing.
 
 				assert.Equal(t, fasthttp.StatusInternalServerError, status, body)
 				assert.Contains(t, body, "failed to reload in-memory state", "the failed reload is reported, not a retry that can no longer run")
+				requireSingleAuditChange(t, rctx, map[string]string{"verify-headers": "mcp_client.headers_verified", "verify-exchange": "mcp_client.exchange_verified"}[route])
 				stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, client.ID)
 				require.NoError(t, err)
 				assert.False(t, stored.PendingVerification, "the step is recorded")
@@ -3197,6 +3560,33 @@ func TestAdminVerification_ARecordNotReloadedStillActivatesTheClient(t *testing.
 			})
 		}
 	}
+}
+
+// TestAdminVerification_AFailedRecordStillAuditsTheStoredTools: with per_user_discovery on, a
+// failed verification record answers 500, but the tools write before it is saved, so the
+// verification is still recorded in the audit log.
+func TestAdminVerification_AFailedRecordStillAuditsTheStoredTools(t *testing.T) {
+	ctx := context.Background()
+	client := &schemas.MCPClientConfig{
+		ID: "client-notes", Name: "notes", ConnectionType: schemas.MCPConnectionTypeHTTP,
+		ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: schemas.MCPAuthTypePerUserHeaders,
+		PerUserHeaderKeys: []string{"x-api-key"}, ToolsToExecute: []string{"*"}, PendingVerification: true, PerUserDiscovery: schemas.Ptr(true),
+	}
+	h, _ := newVerificationHandler(t, newVerificationRuntime(t, client))
+	require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
+	h.store.ConfigStore = recordFailingStore{ConfigStore: h.store.ConfigStore}
+
+	var req fasthttp.Request
+	req.Header.SetMethod(fasthttp.MethodPost)
+	req.Header.SetContentType("application/json")
+	req.SetBodyString(`{"user_headers":{"x-api-key":"sample"}}`)
+	rctx := initCtx(&req)
+	rctx.SetUserValue("id", client.ID)
+	h.verifyMCPClientHeaders(rctx)
+
+	assert.Equal(t, fasthttp.StatusInternalServerError, rctx.Response.StatusCode(), string(rctx.Response.Body()))
+	assert.Contains(t, string(rctx.Response.Body()), "recording the verification failed")
+	requireSingleAuditChange(t, rctx, "mcp_client.headers_verified")
 }
 
 // toolsReloadFailingStore is the real store with every read of the MCP client rows failing once a
@@ -3280,6 +3670,7 @@ func TestAdminVerification_ToolsNotReloadedStillActivatesTheClient(t *testing.T)
 
 			assert.Equal(t, fasthttp.StatusInternalServerError, status, body)
 			assert.Contains(t, body, "failed to reload in-memory state", "the failed reload is reported, not a retry that can no longer run")
+			requireSingleAuditChange(t, rctx, map[string]string{"verify-headers": "mcp_client.headers_verified", "verify-exchange": "mcp_client.exchange_verified"}[route])
 			stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, client.ID)
 			require.NoError(t, err)
 			assert.False(t, stored.PendingVerification, "the stored tools record the step")
@@ -3443,7 +3834,14 @@ func TestCompleteMCPClientOAuth_AnAdminRepairNotReloadedStillHandsTheRuntimeItsD
 			}))
 			h.store.ConfigStore = reloadFailingToolListStore{ConfigStore: h.store.ConfigStore, readsFail: readsFail}
 
-			status, body := doMCPRequest(t, h.completeMCPClientOAuth, fasthttp.MethodPost, "", "oauth-wiki", false)
+			var req fasthttp.Request
+			req.Header.SetMethod(fasthttp.MethodPost)
+			req.Header.SetContentType("application/json")
+			rctx := initCtx(&req)
+			rctx.SetUserValue("id", "oauth-wiki")
+			h.completeMCPClientOAuth(rctx)
+			status, body := rctx.Response.StatusCode(), string(rctx.Response.Body())
+			requireSingleAuditChange(t, rctx, "mcp_client.oauth_completed")
 			failedRead := !tc.failOnce || !readsFail.Load()
 			readsFail.Store(false)
 			require.True(t, failedRead, "the reload's first read failed")
@@ -3565,4 +3963,183 @@ func TestAddMCPClient_WithPerUserDiscoveryKeepsNothingFromVerification(t *testin
 		assert.Contains(t, body, "per_user_discovery is only valid for per-user auth types")
 		assert.Empty(t, recorder.added)
 	})
+}
+
+// oauthLinkReadFailingStore links a client to its OAuth config, then fails every read after it,
+// as a database that drops out right after that commit.
+type oauthLinkReadFailingStore struct {
+	configstore.ConfigStore
+	readsFail *atomic.Bool
+}
+
+func (s oauthLinkReadFailingStore) UpdateMCPClientOAuthConfigID(ctx context.Context, id string, oauthConfigID *string) error {
+	if err := s.ConfigStore.UpdateMCPClientOAuthConfigID(ctx, id, oauthConfigID); err != nil {
+		return err
+	}
+	s.readsFail.Store(true)
+	return nil
+}
+
+// TestInitiateMCPClientVerification_RecordedWhenTheReloadAfterTheLinkFails: a bootstrapped
+// client's verification links it to a new OAuth config; when the read back into memory then
+// fails, the route answers 500 and the saved link is still recorded.
+func TestInitiateMCPClientVerification_RecordedWhenTheReloadAfterTheLinkFails(t *testing.T) {
+	f := newReregisterFixture(t)
+	ctx := context.Background()
+	stash, err := json.Marshal(&schemas.OAuth2Config{
+		AuthorizeURL:    f.as.server.URL + "/authorize",
+		TokenURL:        f.as.server.URL + "/token",
+		RegistrationURL: bifrost.Ptr(f.as.server.URL + "/register"),
+		RedirectURI:     "http://localhost:8080/api/oauth/callback",
+		ServerURL:       f.as.server.URL,
+		Scopes:          []string{"openid"},
+	})
+	require.NoError(t, err)
+	row, err := f.store.GetMCPClientByID(ctx, reregisterMCPClientID)
+	require.NoError(t, err)
+	require.NoError(t, f.store.DB().Model(row).Updates(map[string]any{"pending_oauth_config_json": string(stash), "pending_verification": true}).Error)
+	f.handler.store = libtest.FromStore(t, f.handler.store)
+	f.handler.oauthHandler = NewOAuthHandler(f.handler.store.OAuthProvider, nil, f.handler.store, nil)
+	readsFail := &atomic.Bool{}
+	failReadsWhile(t, f.store.DB(), readsFail)
+	f.handler.store.ConfigStore = oauthLinkReadFailingStore{ConfigStore: f.store, readsFail: readsFail}
+
+	status, _, raw := f.call(t, f.handler.initiateMCPClientVerification)
+	linked := readsFail.Load()
+	readsFail.Store(false)
+
+	require.True(t, linked, "fixture check: the link was written: %s", raw)
+	require.Equal(t, fasthttp.StatusInternalServerError, status, raw)
+	requireSingleAuditChange(t, f.lastCtx, "mcp_client.verification_initiated")
+}
+
+// TestCompleteMCPClientOAuth_BootstrapCompletionRecordedWhenALaterStepFails: completing the
+// admin sign-in of a client bootstrapped from config.json saves the verification, then clears
+// the bootstrap record and reads the client back. Either step failing answers 500 with the
+// completion still recorded once; bootstrap_verified is claimed only when the clear committed.
+func TestCompleteMCPClientOAuth_BootstrapCompletionRecordedWhenALaterStepFails(t *testing.T) {
+	for _, authType := range []schemas.MCPAuthType{schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeOauth} {
+		for _, tc := range []struct {
+			step    string
+			outcome string
+		}{
+			{step: "clear", outcome: "credentials_updated"},
+			{step: "read after clear", outcome: "bootstrap_verified"},
+		} {
+			t.Run(fmt.Sprintf("%s/%s fails", authType, tc.step), func(t *testing.T) {
+				ctx := context.Background()
+				h, _ := newVerificationHandler(t, newVerificationRuntime(t))
+				require.NoError(t, h.store.ConfigStore.CreateOauthConfig(ctx, &configtables.TableOauthConfig{
+					ID: "oauth-wiki", ClientID: schemas.NewSecretVar("bifrost"), TokenURL: "https://idp.invalid/token",
+					AuthorizeURL: "https://idp.invalid/authorize", RedirectURI: "http://localhost/api/oauth/callback", Status: "authorized",
+				}))
+				require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+					ID: "client-wiki", Name: "wiki", ConnectionType: schemas.MCPConnectionTypeHTTP,
+					ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: authType,
+					OauthConfigID: schemas.Ptr("oauth-wiki"), PendingOAuthConfig: &schemas.OAuth2Config{}, ToolsToExecute: []string{"*"},
+					PendingVerification: true, PerUserDiscovery: schemas.Ptr(false),
+				}))
+				require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
+					ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
+				}))
+				readsFail := &atomic.Bool{}
+				if tc.step == "clear" {
+					h.store.ConfigStore = recordFailingStore{h.store.ConfigStore}
+				} else {
+					failReadsWhile(t, h.store.ConfigStore.DB(), readsFail)
+					h.store.ConfigStore = reloadFailingRecordStore{ConfigStore: h.store.ConfigStore, readsFail: readsFail}
+				}
+
+				var req fasthttp.Request
+				req.Header.SetMethod(fasthttp.MethodPost)
+				rctx := initCtx(&req)
+				rctx.SetUserValue("id", "oauth-wiki")
+				h.completeMCPClientOAuth(rctx)
+				readsFail.Store(false)
+
+				require.Equal(t, fasthttp.StatusInternalServerError, rctx.Response.StatusCode(), string(rctx.Response.Body()))
+				if tc.step == "clear" {
+					assert.Contains(t, string(rctx.Response.Body()), "clearing the pending bootstrap config failed")
+				} else {
+					assert.Contains(t, string(rctx.Response.Body()), "failed to reload in-memory state")
+				}
+				change := requireSingleAuditChange(t, rctx, "mcp_client.oauth_completed")
+				var after map[string]any
+				require.NoError(t, json.Unmarshal(change.After, &after))
+				assert.Equal(t, tc.outcome, after["outcome"], string(change.After))
+			})
+		}
+	}
+}
+
+// runtimeUpdateFailingManager fails every runtime update of an MCP client and sets failed, so a
+// store can refuse the rollback that follows.
+type runtimeUpdateFailingManager struct {
+	*verificationRecorder
+	failed *atomic.Bool
+}
+
+func (m runtimeUpdateFailingManager) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig) error {
+	m.failed.Store(true)
+	return errors.New("runtime refused the update")
+}
+
+func (m runtimeUpdateFailingManager) UpdateMCPClientCredentials(context.Context, string, *schemas.MCPClientConfig) error {
+	m.failed.Store(true)
+	return errors.New("runtime refused the update")
+}
+
+// rollbackFailingStore is the real store whose MCP client writes fail once the runtime update failed.
+type rollbackFailingStore struct {
+	configstore.ConfigStore
+	failed *atomic.Bool
+}
+
+func (s rollbackFailingStore) UpdateMCPClientConfig(ctx context.Context, id string, client *configtables.TableMCPClient) error {
+	if s.failed.Load() {
+		return errors.New("database is locked")
+	}
+	return s.ConfigStore.UpdateMCPClientConfig(ctx, id, client)
+}
+
+// TestCompleteMCPClientOAuth_BootstrapRollbackFailureIsNotRecordedAsBootstrapVerified: when the
+// runtime refuses a bootstrapped client's update and the rollback of the saved row fails too, the
+// update stays saved and is recorded, but the bootstrap record was never cleared, so the event
+// must not claim bootstrap_verified.
+func TestCompleteMCPClientOAuth_BootstrapRollbackFailureIsNotRecordedAsBootstrapVerified(t *testing.T) {
+	for _, authType := range []schemas.MCPAuthType{schemas.MCPAuthTypePerUserOauth, schemas.MCPAuthTypeOauth} {
+		t.Run(string(authType), func(t *testing.T) {
+			ctx := context.Background()
+			h, recorder := newVerificationHandler(t, newVerificationRuntime(t))
+			require.NoError(t, h.store.ConfigStore.CreateOauthConfig(ctx, &configtables.TableOauthConfig{
+				ID: "oauth-wiki", ClientID: schemas.NewSecretVar("bifrost"), TokenURL: "https://idp.invalid/token",
+				AuthorizeURL: "https://idp.invalid/authorize", RedirectURI: "http://localhost/api/oauth/callback", Status: "authorized",
+			}))
+			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, &schemas.MCPClientConfig{
+				ID: "client-wiki", Name: "wiki", ConnectionType: schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: authType,
+				OauthConfigID: schemas.Ptr("oauth-wiki"), PendingOAuthConfig: &schemas.OAuth2Config{}, ToolsToExecute: []string{"*"},
+				PendingVerification: true, PerUserDiscovery: schemas.Ptr(false),
+			}))
+			require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
+				ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
+			}))
+			failed := &atomic.Bool{}
+			h.mcpManager = runtimeUpdateFailingManager{verificationRecorder: recorder, failed: failed}
+			h.store.ConfigStore = rollbackFailingStore{ConfigStore: h.store.ConfigStore, failed: failed}
+
+			var req fasthttp.Request
+			req.Header.SetMethod(fasthttp.MethodPost)
+			rctx := initCtx(&req)
+			rctx.SetUserValue("id", "oauth-wiki")
+			h.completeMCPClientOAuth(rctx)
+
+			require.True(t, failed.Load(), "fixture check: the runtime update ran and failed: %s", rctx.Response.Body())
+			require.Equal(t, fasthttp.StatusInternalServerError, rctx.Response.StatusCode(), string(rctx.Response.Body()))
+			change := requireSingleAuditChange(t, rctx, "mcp_client.oauth_completed")
+			var after map[string]any
+			require.NoError(t, json.Unmarshal(change.After, &after))
+			assert.Equal(t, "credentials_updated", after["outcome"], string(change.After))
+		})
+	}
 }
