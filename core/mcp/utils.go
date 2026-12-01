@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -1012,6 +1014,166 @@ func upstreamContext(ctx context.Context, conn *client.Client, relayed mcp.Clien
 	return client.WithRequestClientCapabilities(ctx, answerable), answerable, hasCaller
 }
 
+// clearParamHeaders removes any stale Mcp-Param-* headers from req.Header and
+// restores Request.Method to MethodToolsCall when it was cleared for a prior
+// modern-protocol attempt (so a legacy retry sends a clean tools/call request).
+func clearParamHeaders(req *mcp.CallToolRequest) {
+	if req.Request.Method == "" {
+		req.Request.Method = string(mcp.MethodToolsCall)
+	}
+	if len(req.Header) == 0 {
+		return
+	}
+	for name := range req.Header {
+		if strings.HasPrefix(strings.ToLower(name), "mcp-param-") {
+			delete(req.Header, name)
+		}
+	}
+}
+
+const (
+	maxSafeParamHeaderInt = 1<<53 - 1
+	minSafeParamHeaderInt = -(1<<53 - 1)
+)
+
+// ApplyParamHeaders attaches SEP-2243 Mcp-Param-* headers derived from tool's
+// validated x-mcp-header input schema bindings when conn speaks a modern protocol
+// revision (2026-07-28+). mcp-go's Client only mirrors those headers when the
+// same Client instance ran tools/list; per-call ephemeral connections, reconnects,
+// and discovery-cached tools skip tools/list on the executing Client.
+//
+// Request.Method is cleared when outbound headers are attached because mcp-go's
+// outboundHeader drops Request.Header whenever Request.Method is non-empty
+// (callToolOnce passes MethodToolsCall directly).
+func ApplyParamHeaders(conn *client.Client, req *mcp.CallToolRequest, tool *schemas.ChatTool) {
+	if conn == nil || req == nil || tool == nil {
+		return
+	}
+	// Check protocol version before any schema inspection so legacy connections
+	// pay only the cheap version check and header cleanup.
+	if !mcp.IsModernProtocol(conn.ProtocolVersion()) {
+		clearParamHeaders(req)
+		return
+	}
+	var bindings []mcp.ParamHeaderBinding
+	if tool.MCP != nil && tool.MCP.HasParamHeaders != nil {
+		if !*tool.MCP.HasParamHeaders {
+			clearParamHeaders(req)
+			return
+		}
+		bindings = tool.MCP.ParamHeaderBindings
+		if len(bindings) == 0 {
+			bindings = schemas.ExtractChatToolParamHeaderBindings(tool)
+		}
+	} else {
+		// Legacy persisted record where HasParamHeaders has not yet been backfilled.
+		bindings = schemas.ExtractChatToolParamHeaderBindings(tool)
+	}
+	if len(bindings) == 0 {
+		clearParamHeaders(req)
+		return
+	}
+	argsMap, ok := paramHeaderArgumentsMap(req.Params.Arguments)
+	if !ok {
+		clearParamHeaders(req)
+		return
+	}
+	clearParamHeaders(req)
+	attached := 0
+	for _, binding := range bindings {
+		rawVal, found := lookupParamHeaderValue(argsMap, binding.Path)
+		if !found || rawVal == nil {
+			continue
+		}
+		prim := normalizeParamHeaderPrimitive(rawVal)
+		if prim == nil {
+			continue
+		}
+		encoded, ok := mcp.EncodeHeaderValue(prim)
+		if !ok {
+			continue
+		}
+		if req.Header == nil {
+			req.Header = make(http.Header, len(bindings))
+		}
+		req.Header.Set(binding.HeaderName(), encoded)
+		attached++
+	}
+	if attached > 0 {
+		req.Request.Method = ""
+	}
+}
+
+func paramHeaderArgumentsMap(args any) (map[string]any, bool) {
+	if args == nil {
+		return nil, false
+	}
+	if m, ok := args.(map[string]any); ok {
+		return m, true
+	}
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return nil, false
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return nil, false
+	}
+	return decoded, true
+}
+
+func lookupParamHeaderValue(args map[string]any, path []string) (any, bool) {
+	if len(path) == 0 || len(args) == 0 {
+		return nil, false
+	}
+	cur := any(args)
+	for _, key := range path {
+		m, ok := cur.(map[string]any)
+		if !ok || m == nil {
+			return nil, false
+		}
+		cur, ok = m[key]
+		if !ok {
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+func normalizeParamHeaderPrimitive(value any) any {
+	switch v := value.(type) {
+	case string, bool, int64, int:
+		return v
+	case int32:
+		return int64(v)
+	case uint:
+		if v <= maxSafeParamHeaderInt {
+			return int64(v)
+		}
+		return nil
+	case uint64:
+		if v <= maxSafeParamHeaderInt {
+			return int64(v)
+		}
+		return nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v != math.Trunc(v) {
+			return nil
+		}
+		if v < minSafeParamHeaderInt || v > maxSafeParamHeaderInt {
+			return nil
+		}
+		return int64(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n >= minSafeParamHeaderInt && n <= maxSafeParamHeaderInt {
+			return n
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
 // CallUpstreamTool sends call on conn. With relay, a gateway caller gets an upstream's input_required
 // result back unchanged when it can answer every request in it, or when the upstream only asks it to
 // retry later, and its retry's answers and requestState are sent upstream. Anyone else gets an
@@ -1724,8 +1886,15 @@ func fixBranchArraySchemas(branch map[string]any, logger schemas.Logger) {
 	}
 }
 
-// toolMetadata is the title, icons and output schema mcpTool declares, or nil when it declares none.
+// toolMetadata returns the title, icons, output schema and validated parameter-header bindings
+// mcpTool declares. It always records HasParamHeaders (false included) so modern tool calls
+// avoid re-walking unannotated schemas at runtime.
 func toolMetadata(mcpTool *mcp.Tool) *schemas.MCPToolMetadata {
+	if mcpTool == nil {
+		return nil
+	}
+	bindings := schemas.ExtractMCPParamHeaderBindings(mcpTool)
+	hasParamHeaders := len(bindings) > 0
 	outputSchema := mcpTool.RawOutputSchema
 	if outputSchema == nil && declaresOutputSchema(mcpTool.OutputSchema) {
 		outputSchema, _ = json.Marshal(mcpTool.OutputSchema)
@@ -1738,10 +1907,14 @@ func toolMetadata(mcpTool *mcp.Tool) *schemas.MCPToolMetadata {
 	if mcpTool.Meta != nil && (mcpTool.Meta.ProgressToken != nil || len(mcpTool.Meta.AdditionalFields) > 0) {
 		meta, _ = json.Marshal(mcpTool.Meta)
 	}
-	if mcpTool.Title == "" && len(mcpTool.Icons) == 0 && outputSchema == nil && meta == nil {
-		return nil
+	metadata := &schemas.MCPToolMetadata{
+		Title:               mcpTool.Title,
+		Icons:               mcpTool.Icons,
+		OutputSchema:        outputSchema,
+		Meta:                meta,
+		HasParamHeaders:     schemas.Ptr(hasParamHeaders),
+		ParamHeaderBindings: bindings,
 	}
-	metadata := &schemas.MCPToolMetadata{Title: mcpTool.Title, Icons: mcpTool.Icons, OutputSchema: outputSchema, Meta: meta}
 	if meta != nil {
 		metadata.UIResourceURI, metadata.Visibility = appsUIMeta(meta)
 	}
