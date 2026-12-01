@@ -2985,6 +2985,76 @@ func TestGeminiInteractionsFunctionResultNameFromPreviousTurn(t *testing.T) {
 	})
 }
 
+// TestGeminiInteractionsFunctionResultNameWithAudioURL pins that a continued turn carrying an unnamed
+// function result and URL-only user audio has the audio downloaded before the naming step's
+// conversion check, unary and streamed, instead of failing with "input_audio block has no data". The
+// audio is fetched once per request: the body build reuses the resolved request.
+func TestGeminiInteractionsFunctionResultNameWithAudioURL(t *testing.T) {
+	const stored = `{"id":"v1_prev","status":"requires_action","steps":[{"type":"function_call","id":"call_1","name":"get_weather","arguments":{}}]}`
+	encoded := base64.StdEncoding.EncodeToString([]byte("audio-bytes"))
+	request := func() *schemas.BifrostResponsesRequest {
+		audio := responsesAudioURLRequest("https://audio.example/sample.wav").Input[0]
+		return &schemas.BifrostResponsesRequest{
+			Provider: schemas.Gemini, Model: "gemini-3.8-flash",
+			Input:  []schemas.ResponsesMessage{interactionsFunctionOutput("call_1", "31C"), audio},
+			Params: &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("v1_prev")},
+		}
+	}
+	var mu sync.Mutex
+	var created string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, stored)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		created = string(raw)
+		mu.Unlock()
+		if r.URL.Query().Get("alt") == "sse" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"v1_n\",\"status\":\"in_progress\"}}\n\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"v1_n\",\"status\":\"completed\"}}\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"v1_next","status":"completed","model":"gemini-3.8-flash","steps":[{"type":"model_output","content":[{"type":"text","text":"ok"}]}]}`)
+	}))
+	t.Cleanup(server.Close)
+	assertBody := func(t *testing.T) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, "get_weather", gjson.Get(created, "input.0.name").String(), created)
+		assert.Contains(t, created, `"data":"`+encoded+`"`, created)
+	}
+
+	t.Run("unary", func(t *testing.T) {
+		fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+		provider, key, ctx := interactionsTestProvider(server)
+		req := request()
+		_, bifrostErr := provider.Responses(ctx, key, req)
+		require.Nil(t, bifrostErr)
+		assertBody(t)
+		assert.Equal(t, int32(1), fetches.Load())
+		assert.Empty(t, req.Input[1].Content.ContentBlocks[0].Audio.Data, "the caller's request is not modified")
+	})
+	t.Run("stream", func(t *testing.T) {
+		fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+		provider, key, ctx := interactionsTestProvider(server)
+		passthrough := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			return result, err
+		}
+		stream, bifrostErr := provider.ResponsesStream(ctx, passthrough, nil, key, request())
+		require.Nil(t, bifrostErr)
+		for chunk := range stream {
+			require.Nil(t, chunk.BifrostError)
+		}
+		assertBody(t)
+		assert.Equal(t, int32(1), fetches.Load())
+	})
+}
+
 // TestGeminiInteractionsCustomAgent pins that an agent Google hosts under a name of the caller's own
 // runs as an agent: from the typed route's body, and from /v1/responses when its agent field repeats
 // the model. The name sent is always the request's model, the one governance checked.
