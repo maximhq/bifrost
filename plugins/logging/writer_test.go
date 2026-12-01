@@ -2802,7 +2802,8 @@ func TestApplyProviderResponseID(t *testing.T) {
 // response, so its ID must reach the row. Content logging is off: the ID is not content.
 func TestPostLLMHookStreamRecordsProviderResponseIDWithoutTracer(t *testing.T) {
 	store := newTestStore(t)
-	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	disabled := true
+	plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
 	}
@@ -2846,6 +2847,9 @@ func TestPostLLMHookStreamRecordsProviderResponseIDWithoutTracer(t *testing.T) {
 	}
 	if logEntry.Status != "success" {
 		t.Fatalf("expected success status, got %q", logEntry.Status)
+	}
+	if !logEntry.ContentHidden {
+		t.Fatal("expected content_hidden with content logging disabled")
 	}
 	if logEntry.ProviderResponseID == nil || *logEntry.ProviderResponseID != responseID {
 		t.Fatalf("provider_response_id = %v, want %q", logEntry.ProviderResponseID, responseID)
