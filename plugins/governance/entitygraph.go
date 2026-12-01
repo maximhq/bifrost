@@ -121,3 +121,12 @@ func (p *GovernancePlugin) EntityTypeDepth(entityType string) (int, bool) {
 	}
 	return g.Depth(entityType), true
 }
+
+// StampVirtualKeyOrganization puts the team and customer a key sits under on ctx, the way resolution
+// stamps them, for paths that look a key up outside resolution.
+func (gs *LocalGovernanceStore) StampVirtualKeyOrganization(ctx *schemas.BifrostContext, vk *registry.VirtualKey) {
+	if ctx == nil || vk == nil {
+		return
+	}
+	keyOrganizationOf(gs.live, vk).stamp(ctx)
+}
