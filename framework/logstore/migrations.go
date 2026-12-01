@@ -5331,16 +5331,28 @@ func migrationAddBillingFidelityColumns(ctx context.Context, db *gorm.DB, logger
 //
 // It needs a real column because the identifier otherwise survives only inside logged
 // response content, which is blank whenever content logging is off. There is no backfill:
-// earlier rows never captured it outside that content. As agent_logs_init does, Postgres
-// takes its index from performanceIndexes instead.
+// earlier rows never captured it outside that content. As logs_add_session_id does, Postgres
+// takes its index from performanceIndexes and other dialects create it here.
 func migrationAddProviderResponseIDColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "logs_add_provider_response_id_column"
 	logger.Info("[logstore] starting migration %s", migrationName)
 	defer logger.Info("[logstore] finished migration %s", migrationName)
-	const indexName = "idx_logs_provider_response_id"
 	opts := *migrator.DefaultOptions
 	opts.UseTransaction = true
-	m := migrator.New(db, &opts, []*migrator.Migration{{
+	m := migrator.New(db, &opts, []*migrator.Migration{providerResponseIDColumnMigration(ctx, logger)})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while adding provider_response_id column: %s", err.Error())
+	}
+	return nil
+}
+
+// providerResponseIDColumnMigration refuses its rollback while provider_response_id holds a value:
+// with content logging off the column is the only place the identifier was recorded, and a
+// re-run of the migration cannot restore it.
+func providerResponseIDColumnMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	const migrationName = "logs_add_provider_response_id_column"
+	const indexName = "idx_logs_provider_response_id"
+	return &migrator.Migration{
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
@@ -5361,16 +5373,15 @@ func migrationAddProviderResponseIDColumn(ctx context.Context, db *gorm.DB, logg
 		},
 		Rollback: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
+			if err := refuseRollbackWhileRecorded(tx, migrationName, []any{&Log{}}, "provider_response_id"); err != nil {
+				return err
+			}
 			if err := boundDDLLockWait(tx); err != nil {
 				return err
 			}
 			return dropColumnIfExists(tx, logger, &Log{}, "provider_response_id")
 		},
-	}})
-	if err := m.Migrate(); err != nil {
-		return fmt.Errorf("error while adding provider_response_id column: %s", err.Error())
 	}
-	return nil
 }
 
 // migrationAddVideoEditInputColumn adds the video_edit_input column to the logs table.
