@@ -357,8 +357,8 @@ github.com/maximhq/bifrost/plugins/telemetry v1.9.9 h1:kAIilFiSjESI5OoB2NsILsVB6
 github.com/maximhq/bifrost/plugins/telemetry v1.9.9/go.mod h1:3h9jjNFh1t0S8i0CYF6ml0vV4djxTrdcHCcxa1wezXA=
 github.com/maximhq/maxim-go v0.2.1 h1:hCp8dQ4HsyyNC+y5HCUuY/HFD0sOnGkjL5MdYCHkgEQ=
 github.com/maximhq/maxim-go v0.2.1/go.mod h1:nwFznXy0Dn4mxXGU4X+BCnE3VP68L+FPEaW0yUgk96o=
-github.com/maximhq/mcp-go v0.0.0-20261102181017-b7da3bc145a1 h1:vn9eGk7ghkI0Z+YQir35oMFVfqNXZ1KLRuHtDAC30zk=
-github.com/maximhq/mcp-go v0.0.0-20261102181017-b7da3bc145a1/go.mod h1:6L8eBboqlAMnYrvl8rpbUeV2qE/SJh52aVGrXIomVb0=
+github.com/maximhq/mcp-go v0.0.0-20261201222051-03f9d89f8289 h1:AB3XpkJpksJYqT5Ebc+WfFFM3xhMBPvM4wPnybjKsPc=
+github.com/maximhq/mcp-go v0.0.0-20261201222051-03f9d89f8289/go.mod h1:6L8eBboqlAMnYrvl8rpbUeV2qE/SJh52aVGrXIomVb0=
 github.com/molecule-man/go-brrr v1.0.1 h1:cEjgx8hgNw6UGdhQ94SPDbPkKuRbkUcxBO3IzbGpA/o=
 github.com/molecule-man/go-brrr v1.0.1/go.mod h1:7ybW6/7gA3oKY45jOfVNjSJDtrr6ea4tzbsTkjmQDC4=
 github.com/montanaflynn/stats v0.0.0-20171201202039-1bf9dbcd8cbe/go.mod h1:wL8QJuTMNUDYhXwkmfOly8iTdp5TEcJFWZD2D7SIkUc=
