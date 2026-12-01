@@ -371820,6 +371820,43 @@
               ]
             }
           }
+        },
+        {
+          "name": "[EXPECT-400] 412.4 custom-openai-fixture preserves detail with a blank nested message (fastapi-detail-error) - #10182",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": ["if (pm.variables.get('providerErrorFixture') !== '1') pm.execution.skipRequest();"]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Custom OpenAI-compatible provider preserves the upstream detail', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(400);",
+                  "  pm.expect(pm.response.json().error.message, pm.response.text()).to.eql('context length exceeded');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"custom-openai-fixture/upstream-blank-message\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "chat", "completions"]
+            }
+          }
         }
       ]
     },
