@@ -3000,8 +3000,61 @@ func TestEvictedStreamKeepsProviderResponseIDThroughCancellation(t *testing.T) {
 	}
 }
 
+// TestConcurrentEvictionAndStreamChunkShareProviderResponseID runs the stale sweep while stream
+// chunks that name the response arrive for the same entries. The sweep reads the kept ID to build
+// each partial row as the hook stores it, so under -race this pins the synchronization; without
+// it, every row that was written holds either no ID or the exact one its stream named.
+func TestConcurrentEvictionAndStreamChunkShareProviderResponseID(t *testing.T) {
+	store := newTestStore(t)
+	plugin, err := Init(context.Background(), &Config{}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	const n = 300
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("stream-race-%d", i)
+		plugin.pendingLogsEntries.Store(id, evictablePending(id, "input-"+id))
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		plugin.cleanupStalePendingLogs()
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < n; i++ {
+			id := fmt.Sprintf("stream-race-%d", i)
+			chunk := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+				ID:          "chatcmpl-" + id,
+				ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ChatCompletionStreamRequest, Provider: schemas.OpenAI},
+			}}
+			if _, _, err := plugin.PostLLMHook(evictionRequestCtx(id), chunk, nil); err != nil {
+				t.Errorf("PostLLMHook(%s) error = %v", id, err)
+			}
+		}
+	}()
+	wg.Wait()
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("stream-race-%d", i)
+		row, err := store.FindByID(context.Background(), id)
+		if err != nil {
+			continue // not evicted: the chunk refreshed the entry before the sweep reached it
+		}
+		if row.ProviderResponseID != nil && *row.ProviderResponseID != "chatcmpl-"+id {
+			t.Fatalf("%s: provider_response_id = %q, want empty or %q", id, *row.ProviderResponseID, "chatcmpl-"+id)
+		}
+	}
+}
+
 // BenchmarkRememberStreamProviderResponseID records what a non-final stream chunk pays to keep
-// the first response ID: one accessor call until an ID is held, one comparison after, no allocation.
+// the first response ID: one atomic load once an ID is held, and one allocation when it is first stored.
 func BenchmarkRememberStreamProviderResponseID(b *testing.B) {
 	id := "resp_0a1b2c3d4e5f"
 	withID := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
@@ -3009,7 +3062,8 @@ func BenchmarkRememberStreamProviderResponseID(b *testing.B) {
 	}}
 	withoutID := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}
 	b.Run("id_already_held", func(b *testing.B) {
-		pending := &PendingLogData{ProviderResponseID: id}
+		pending := &PendingLogData{}
+		pending.ProviderResponseID.Store(&id)
 		b.ReportAllocs()
 		for b.Loop() {
 			rememberStreamProviderResponseID(pending, withID)
@@ -3026,7 +3080,7 @@ func BenchmarkRememberStreamProviderResponseID(b *testing.B) {
 		pending := &PendingLogData{}
 		b.ReportAllocs()
 		for b.Loop() {
-			pending.ProviderResponseID = ""
+			pending.ProviderResponseID.Store(nil)
 			rememberStreamProviderResponseID(pending, withID)
 		}
 	})
