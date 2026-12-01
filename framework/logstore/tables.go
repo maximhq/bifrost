@@ -179,7 +179,22 @@ type SearchFilters struct {
 	// "use the store default" (defaultMaxRankingsLimit); a value <= 0 means
 	// "return every ranked entity", which is what the dashboard export uses.
 	RankingLimit *int `json:"ranking_limit,omitempty"`
+	// ModelGroupBy picks how GetModelRankings and GetModelHistogram group rows.
+	ModelGroupBy ModelGroupBy `json:"model_group_by,omitempty"`
 }
+
+// ModelGroupBy is the grouping for model rankings and the model histogram.
+type ModelGroupBy string
+
+const (
+	// ModelGroupByModelProvider groups by wire model and provider (the default).
+	ModelGroupByModelProvider ModelGroupBy = ""
+	// ModelGroupByModel groups by canonical model name, falling back to the wire model, across providers.
+	ModelGroupByModel ModelGroupBy = "model"
+)
+
+// modelGroupKeyExpr is the SQL grouping key for ModelGroupByModel; it works on logs and mv_logs_hourly.
+const modelGroupKeyExpr = "COALESCE(NULLIF(canonical_model_name, ''), model)"
 
 // MaxMetadataFilterValuesPerKey caps the accepted values for one metadata key. Each value is one
 // OR term in the search, and SQLite fails a query whose expression tree is deeper than 1000.
@@ -3015,11 +3030,13 @@ type ModelRankingEntry struct {
 	Model              string  `json:"model"`
 	CanonicalModelName *string `json:"canonical_model_name,omitempty"`
 	Provider           string  `json:"provider"`
-	TotalRequests      int64   `json:"total_requests"`
-	SuccessCount       int64   `json:"success_count"`
-	SuccessRate        float64 `json:"success_rate"`
-	TotalTokens        int64   `json:"total_tokens"`
-	TotalCost          float64 `json:"total_cost"`
+	// Providers lists every provider in a ModelGroupByModel row, sorted; Provider is empty then.
+	Providers     []string `json:"providers,omitempty"`
+	TotalRequests int64    `json:"total_requests"`
+	SuccessCount  int64    `json:"success_count"`
+	SuccessRate   float64  `json:"success_rate"`
+	TotalTokens   int64    `json:"total_tokens"`
+	TotalCost     float64  `json:"total_cost"`
 	// Per-category cost split; sums to TotalCost. AdditionalCost holds internal
 	// sidecar costs with no input/output token category (guardrail, MCP).
 	InputCost      float64 `json:"input_cost"`
