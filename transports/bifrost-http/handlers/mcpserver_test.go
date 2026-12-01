@@ -3227,7 +3227,7 @@ func TestMCPGateway_RecordsAuthenticationRefusedToolCalls(t *testing.T) {
 	})
 
 	t.Run("the refusal is answered as it is without the observer", func(t *testing.T) {
-		newHandler := func(tm MCPToolManager) *MCPServerHandler {
+		newHandler := func(tm MCPToolExecutor) *MCPServerHandler {
 			h, err := NewMCPServerHandler(context.Background(), newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeBoth, true), tm, nil, nil)
 			require.NoError(t, err)
 			return h
@@ -3257,7 +3257,7 @@ func TestMCPGateway_RecordsAuthenticationRefusedToolCalls(t *testing.T) {
 // BenchmarkMCPRefusalObserverAdmitted measures what refusal recording adds to an admitted /mcp
 // request: an answer alone, against the marks the gateway sets, the answer and the observer.
 func BenchmarkMCPRefusalObserverAdmitted(b *testing.B) {
-	h := &MCPServerHandler{toolManager: &refusalRecordingToolManager{}}
+	h := &MCPServerHandler{toolExecutor: &refusalRecordingToolManager{}}
 	served := func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusOK) }
 	admitted := func(ctx *fasthttp.RequestCtx) {
 		markAuthenticationStepReached(ctx)

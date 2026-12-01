@@ -849,7 +849,7 @@ type MCPAuthenticationRefusalRecorder interface {
 // initialize is the normal start of OAuth discovery.
 func (h *MCPServerHandler) AuthenticationRefusalMiddleware() schemas.BifrostHTTPMiddleware {
 	return authenticationRefusalObserver(func(ctx *fasthttp.RequestCtx, refusal schemas.AuthenticationRefusal) {
-		recorder, ok := h.toolManager.(MCPAuthenticationRefusalRecorder)
+		recorder, ok := h.toolExecutor.(MCPAuthenticationRefusalRecorder)
 		if !ok {
 			return
 		}

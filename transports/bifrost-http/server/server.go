@@ -2935,7 +2935,7 @@ func (s *BifrostHTTPServer) RegisterInferenceRoutes(ctx context.Context, middlew
 		h.RegisterRoutes(s.Router, middlewares...)
 	}
 	if h, ok := CreateHandler(handlers.NewMCPInferenceHandler(s.Client, s.Config)); ok {
-		h.RegisterRoutes(s.Router, middlewares...)
+		h.RegisterRoutes(s.Router, handlers.WithAuthenticationRefusalObserver(middlewares, s.InferenceAuthStart, h.AuthenticationRefusalMiddleware())...)
 	}
 	// Serve by-ID virtual key lookups on the /mcp JWT auth path from the
 	// governance in-memory store (avoiding a per-request DB read). Best-effort:
