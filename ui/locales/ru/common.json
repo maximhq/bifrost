@@ -325,6 +325,12 @@
 		"requestsDesc": "Использовано запросов, по убыванию",
 		"requestsAsc": "Использовано запросов, по возрастанию",
 		"requestsTag": "запросы",
+		"tokenLimitDesc": "Лимит токенов, по убыванию",
+		"tokenLimitAsc": "Лимит токенов, по возрастанию",
+		"tokenLimitTag": "лимит токенов",
+		"requestLimitDesc": "Лимит запросов, по убыванию",
+		"requestLimitAsc": "Лимит запросов, по возрастанию",
+		"requestLimitTag": "лимит запросов",
 		"clear": "Сбросить сортировку"
 	},
 	"tableColumns": {

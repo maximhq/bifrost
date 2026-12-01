@@ -374804,6 +374804,613 @@
       ]
     },
     {
+      "name": "418. Governance lists sorted by token and request limit on the management API (rate-limit-max-sort)",
+      "description": "GET /api/governance/virtual-keys and /api/governance/teams take sort_by=rate_limit_token_limit and rate_limit_request_limit: rows order by their largest token or request max limit, then by the most used, and a row without that limit goes last in either direction. The seed creates three keys and three teams under a run-scoped name: b with no rate limit, a with 5000 tokens and 10 requests, c with 1000 tokens and 100 requests, so the two sorts run in opposite orders without any traffic, which pins that each reads its own limit rather than usage or the other dimension. Red before the change: neither value is an accepted sort_by, so the team list answers 400 and the key list ignores it and returns creation order (b, a, c). The folder only deletes what it created in this run. Management calls only, no provider traffic; attributed to the openai fork by name.",
+      "item": [
+        {
+          "name": "openai rate-limit-max-sort seed: create virtual key b",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('rateLimitMaxSortRun', 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort seed vk b: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var made = (pm.response.json() || {}).virtual_key || {};",
+                  "if (made.id) { pm.collectionVariables.set('rateLimitMaxSort_vk_b', made.id); } else { pm.collectionVariables.unset('rateLimitMaxSort_vk_b'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-rate-limit-max-sort-{{rateLimitMaxSortRun}} vk b\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort seed: create virtual key a",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort seed vk a: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var made = (pm.response.json() || {}).virtual_key || {};",
+                  "if (made.id) { pm.collectionVariables.set('rateLimitMaxSort_vk_a', made.id); } else { pm.collectionVariables.unset('rateLimitMaxSort_vk_a'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-rate-limit-max-sort-{{rateLimitMaxSortRun}} vk a\",\"rate_limit\":{\"token_max_limit\":5000,\"token_reset_duration\":\"1h\",\"request_max_limit\":10,\"request_reset_duration\":\"1h\"}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort seed: create virtual key c",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort seed vk c: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var made = (pm.response.json() || {}).virtual_key || {};",
+                  "if (made.id) { pm.collectionVariables.set('rateLimitMaxSort_vk_c', made.id); } else { pm.collectionVariables.unset('rateLimitMaxSort_vk_c'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-rate-limit-max-sort-{{rateLimitMaxSortRun}} vk c\",\"rate_limit\":{\"token_max_limit\":1000,\"token_reset_duration\":\"1h\",\"request_max_limit\":100,\"request_reset_duration\":\"1h\"}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort seed: create team b",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort seed team b: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var made = (pm.response.json() || {}).team || {};",
+                  "if (made.id) { pm.collectionVariables.set('rateLimitMaxSort_team_b', made.id); } else { pm.collectionVariables.unset('rateLimitMaxSort_team_b'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/teams",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-rate-limit-max-sort-{{rateLimitMaxSortRun}} team b\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort seed: create team a",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort seed team a: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var made = (pm.response.json() || {}).team || {};",
+                  "if (made.id) { pm.collectionVariables.set('rateLimitMaxSort_team_a', made.id); } else { pm.collectionVariables.unset('rateLimitMaxSort_team_a'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/teams",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-rate-limit-max-sort-{{rateLimitMaxSortRun}} team a\",\"rate_limit\":{\"token_max_limit\":5000,\"token_reset_duration\":\"1h\",\"request_max_limit\":10,\"request_reset_duration\":\"1h\"}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort seed: create team c",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort seed team c: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var made = (pm.response.json() || {}).team || {};",
+                  "if (made.id) { pm.collectionVariables.set('rateLimitMaxSort_team_c', made.id); } else { pm.collectionVariables.unset('rateLimitMaxSort_team_c'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/teams",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-rate-limit-max-sort-{{rateLimitMaxSortRun}} team c\",\"rate_limit\":{\"token_max_limit\":1000,\"token_reset_duration\":\"1h\",\"request_max_limit\":100,\"request_reset_duration\":\"1h\"}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort: virtual key list rate_limit_token_limit desc orders by the largest limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort vk rate_limit_token_limit desc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.virtual_keys || []).map(function (r) { return r.id; });",
+                  "var want = [pm.collectionVariables.get('rateLimitMaxSort_vk_a'), pm.collectionVariables.get('rateLimitMaxSort_vk_c'), pm.collectionVariables.get('rateLimitMaxSort_vk_b')];",
+                  "pm.test('rate-limit-max-sort vk rate_limit_token_limit desc: a, c, b, the row without a rate limit last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids, pm.response.text()).to.eql(want);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_token_limit&order=desc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort: virtual key list rate_limit_token_limit asc orders by the largest limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort vk rate_limit_token_limit asc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.virtual_keys || []).map(function (r) { return r.id; });",
+                  "var want = [pm.collectionVariables.get('rateLimitMaxSort_vk_c'), pm.collectionVariables.get('rateLimitMaxSort_vk_a'), pm.collectionVariables.get('rateLimitMaxSort_vk_b')];",
+                  "pm.test('rate-limit-max-sort vk rate_limit_token_limit asc: c, a, b, the row without a rate limit last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids, pm.response.text()).to.eql(want);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_token_limit&order=asc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort: virtual key list rate_limit_request_limit desc orders by the largest limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort vk rate_limit_request_limit desc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.virtual_keys || []).map(function (r) { return r.id; });",
+                  "var want = [pm.collectionVariables.get('rateLimitMaxSort_vk_c'), pm.collectionVariables.get('rateLimitMaxSort_vk_a'), pm.collectionVariables.get('rateLimitMaxSort_vk_b')];",
+                  "pm.test('rate-limit-max-sort vk rate_limit_request_limit desc: c, a, b, the row without a rate limit last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids, pm.response.text()).to.eql(want);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_request_limit&order=desc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort: virtual key list rate_limit_request_limit asc orders by the largest limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort vk rate_limit_request_limit asc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.virtual_keys || []).map(function (r) { return r.id; });",
+                  "var want = [pm.collectionVariables.get('rateLimitMaxSort_vk_a'), pm.collectionVariables.get('rateLimitMaxSort_vk_c'), pm.collectionVariables.get('rateLimitMaxSort_vk_b')];",
+                  "pm.test('rate-limit-max-sort vk rate_limit_request_limit asc: a, c, b, the row without a rate limit last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids, pm.response.text()).to.eql(want);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_request_limit&order=asc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort: team list rate_limit_token_limit desc orders by the largest limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort team rate_limit_token_limit desc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.teams || []).map(function (r) { return r.id; });",
+                  "var want = [pm.collectionVariables.get('rateLimitMaxSort_team_a'), pm.collectionVariables.get('rateLimitMaxSort_team_c'), pm.collectionVariables.get('rateLimitMaxSort_team_b')];",
+                  "pm.test('rate-limit-max-sort team rate_limit_token_limit desc: a, c, b, the row without a rate limit last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids, pm.response.text()).to.eql(want);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_token_limit&order=desc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort: team list rate_limit_token_limit asc orders by the largest limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort team rate_limit_token_limit asc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.teams || []).map(function (r) { return r.id; });",
+                  "var want = [pm.collectionVariables.get('rateLimitMaxSort_team_c'), pm.collectionVariables.get('rateLimitMaxSort_team_a'), pm.collectionVariables.get('rateLimitMaxSort_team_b')];",
+                  "pm.test('rate-limit-max-sort team rate_limit_token_limit asc: c, a, b, the row without a rate limit last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids, pm.response.text()).to.eql(want);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_token_limit&order=asc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort: team list rate_limit_request_limit desc orders by the largest limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort team rate_limit_request_limit desc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.teams || []).map(function (r) { return r.id; });",
+                  "var want = [pm.collectionVariables.get('rateLimitMaxSort_team_c'), pm.collectionVariables.get('rateLimitMaxSort_team_a'), pm.collectionVariables.get('rateLimitMaxSort_team_b')];",
+                  "pm.test('rate-limit-max-sort team rate_limit_request_limit desc: c, a, b, the row without a rate limit last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids, pm.response.text()).to.eql(want);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_request_limit&order=desc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort: team list rate_limit_request_limit asc orders by the largest limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort team rate_limit_request_limit asc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.teams || []).map(function (r) { return r.id; });",
+                  "var want = [pm.collectionVariables.get('rateLimitMaxSort_team_a'), pm.collectionVariables.get('rateLimitMaxSort_team_c'), pm.collectionVariables.get('rateLimitMaxSort_team_b')];",
+                  "pm.test('rate-limit-max-sort team rate_limit_request_limit asc: a, c, b, the row without a rate limit last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids, pm.response.text()).to.eql(want);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams?search=harness-rate-limit-max-sort-{{rateLimitMaxSortRun}}&sort_by=rate_limit_request_limit&order=asc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort cleanup: delete virtual key a",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort cleanup: virtual key a deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{rateLimitMaxSort_vk_a}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort cleanup: delete virtual key b",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort cleanup: virtual key b deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{rateLimitMaxSort_vk_b}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort cleanup: delete virtual key c",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort cleanup: virtual key c deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{rateLimitMaxSort_vk_c}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort cleanup: delete team a",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort cleanup: team a deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams/{{rateLimitMaxSort_team_a}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort cleanup: delete team b",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort cleanup: team b deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams/{{rateLimitMaxSort_team_b}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai rate-limit-max-sort cleanup: delete team c",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('rate-limit-max-sort cleanup: team c deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/teams/{{rateLimitMaxSort_team_c}}"
+          },
+          "response": []
+        }
+      ]
+    },
+    {
       "name": "411. Bedrock Converse flat reasoning effort (bedrock effort mock) - #10414",
       "description": "Real Bifrost -> local Bedrock TLS mock. Start bedrock-endpoint-fixture.mjs with a fresh app directory, then start Bifrost using that directory and set bedrockEndpointFixture=1. The fixture enables provider-level raw_request capture. Cases verify flat effort, omitted effort, explicit none with a budget, aliases named like OpenAI models, and streamed requests. Without the fixture flag these requests are skipped, so normal sweeps never send them to AWS. See the Bedrock fixture setup in tests/e2e/api/README.md; Node must provide node:zlib.crc32. GLM 5.3 validation is modeled for none/minimal. K2 Thinking effort is omitted until Bedrock support is verified.",
       "event": [

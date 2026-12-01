@@ -385,6 +385,8 @@ export type VirtualKeySortBy =
 	| "rate_limit_used"
 	| "rate_limit_tokens"
 	| "rate_limit_requests"
+	| "rate_limit_token_limit"
+	| "rate_limit_request_limit"
 	| "created_at"
 	| "status";
 

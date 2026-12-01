@@ -307,6 +307,12 @@
 		"requestsDesc": "已用请求从多到少",
 		"requestsAsc": "已用请求从少到多",
 		"requestsTag": "请求",
+		"tokenLimitDesc": "令牌上限从高到低",
+		"tokenLimitAsc": "令牌上限从低到高",
+		"tokenLimitTag": "令牌上限",
+		"requestLimitDesc": "请求上限从高到低",
+		"requestLimitAsc": "请求上限从低到高",
+		"requestLimitTag": "请求上限",
 		"clear": "清除排序"
 	},
 	"tableColumns": {

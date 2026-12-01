@@ -234,6 +234,12 @@ func TestGetVirtualKeys_SortByRateLimitUsesShownRateLimit(t *testing.T) {
 	ids, _ = listVKIDsSorted(t, h, "sort_by=rate_limit_tokens&order=desc")
 	require.Equal(t, []string{"vk-b", "vk-a", "vk-c", "vk-d", "vk-e"}, ids, "keys without a token limit go last")
 
+	ids, _ = listVKIDsSorted(t, h, "sort_by=rate_limit_token_limit&order=desc")
+	require.Equal(t, []string{"vk-b", "vk-a", "vk-c", "vk-d", "vk-e"}, ids, "largest token limit first; keys without one, vk-e's profile included, last")
+
+	ids, _ = listVKIDsSorted(t, h, "sort_by=rate_limit_request_limit&order=asc")
+	require.Equal(t, []string{"vk-c", "vk-b", "vk-e", "vk-a", "vk-d"}, ids, "equal request limits order by requests used")
+
 	ids, _ = listVKIDsSorted(t, h, "sort_by=rate_limit_requests&order=desc")
 	require.Equal(t, []string{"vk-e", "vk-b", "vk-c", "vk-a", "vk-d"}, ids, "keys without a request limit go last")
 }
@@ -252,4 +258,33 @@ func TestGetVirtualKeys_SortByBudgetLimitCountsTheOverride(t *testing.T) {
 	require.Equal(t, []string{"vk-lifted", "vk-fifty"}, ids)
 	ids, _ = listVKIDsSorted(t, h, "sort_by=budget_limit&order=asc")
 	require.Equal(t, []string{"vk-fifty", "vk-lifted"}, ids)
+}
+
+func TestGetVirtualKeys_SortByRateLimitMaxIgnoresUsageOrder(t *testing.T) {
+	store := newTestConfigStore(t)
+	h := &GovernanceHandler{configStore: store}
+
+	// Limit order and usage order disagree in both dimensions: the largest limit is the least used.
+	big := tokenLimit("rl-big", 10, 100000)
+	big.RequestMaxLimit, big.RequestResetDuration, big.RequestCurrentUsage = new(int64(1000)), new("1m"), 1
+	seedRateLimitSortVK(t, h, "vk-big", big)
+	mid := tokenLimit("rl-mid", 500, 5000)
+	mid.RequestMaxLimit, mid.RequestResetDuration, mid.RequestCurrentUsage = new(int64(500)), new("1m"), 40
+	seedRateLimitSortVK(t, h, "vk-mid", mid)
+	small := tokenLimit("rl-small", 900, 1000)
+	small.RequestMaxLimit, small.RequestResetDuration, small.RequestCurrentUsage = new(int64(100)), new("1m"), 90
+	seedRateLimitSortVK(t, h, "vk-small", small)
+
+	ids, _ := listVKIDsSorted(t, h, "sort_by=rate_limit_tokens&order=desc")
+	require.Equal(t, []string{"vk-small", "vk-mid", "vk-big"}, ids, "the usage sort runs the other way")
+
+	ids, _ = listVKIDsSorted(t, h, "sort_by=rate_limit_token_limit&order=desc")
+	require.Equal(t, []string{"vk-big", "vk-mid", "vk-small"}, ids)
+	ids, _ = listVKIDsSorted(t, h, "sort_by=rate_limit_token_limit&order=asc")
+	require.Equal(t, []string{"vk-small", "vk-mid", "vk-big"}, ids)
+
+	ids, _ = listVKIDsSorted(t, h, "sort_by=rate_limit_request_limit&order=desc")
+	require.Equal(t, []string{"vk-big", "vk-mid", "vk-small"}, ids)
+	ids, _ = listVKIDsSorted(t, h, "sort_by=rate_limit_request_limit&order=asc")
+	require.Equal(t, []string{"vk-small", "vk-mid", "vk-big"}, ids)
 }

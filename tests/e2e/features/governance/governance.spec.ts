@@ -15,7 +15,8 @@ import { createCustomerData, createTeamData } from './governance.data'
 
 /**
  * Seeds three entities under one prefix, created in the order b, a, c: b with no limits and two
- * virtual keys, a with a $50 budget and one key, c with a $10 budget, a token rate limit and no keys.
+ * virtual keys, a with a $50 budget, a 5000-token rate limit and one key, c with a $10 budget, a
+ * 1000-token rate limit and no keys.
  * Runs body over them, then deletes everything it created, including after a failed create.
  */
 async function withSortRows(
@@ -42,7 +43,11 @@ async function withSortRows(
   await withCleanup(
     async () => {
       const b = await createEntity({ name: `${prefix} b` })
-      const a = await createEntity({ name: `${prefix} a`, budgets: [{ max_limit: 50, reset_duration: '1M' }] })
+      const a = await createEntity({
+        name: `${prefix} a`,
+        budgets: [{ max_limit: 50, reset_duration: '1M' }],
+        rate_limit: { token_max_limit: 5000, token_reset_duration: '1h' },
+      })
       await createEntity({
         name: `${prefix} c`,
         budgets: [{ max_limit: 10, reset_duration: '1M' }],
@@ -97,9 +102,20 @@ async function checkEntitySortHeaders(page: Page, kind: 'team' | 'customer', pre
   await expect(page.getByTestId(`${header}-budget`)).toContainText('limit')
   await expectRowOrder(page, rowId, prefix, names('a', 'c', 'b'))
 
+  // From a, c, b: the token limits (c 1000, a 5000) reverse the first two.
+  expect((await pickUsageSort(page, `${header}-rate-limit`, path, 'rate_limit_token_limit', 'asc')).ok()).toBe(true)
+  await expect(page.getByTestId(`${header}-rate-limit`)).toContainText('token limit')
+  await expectRowOrder(page, rowId, prefix, names('c', 'a', 'b'))
+
+  // Back to the default order, b first, so the token usage sort has to move b to the end.
+  await openSortMenu(page, `${header}-rate-limit`)
+  await page.getByTestId(`${header}-rate-limit-clear`).click()
+  await expect(page).not.toHaveURL(/sort_by=/)
+  await expectRowOrder(page, rowId, prefix, names('b', 'a', 'c'))
+
   expect((await pickUsageSort(page, `${header}-rate-limit`, path, 'rate_limit_tokens', 'desc')).ok()).toBe(true)
   await expect(page.getByTestId(`${header}-rate-limit`)).toContainText('tokens')
-  await expect.poll(async () => (await rowNames(page, rowId, prefix))[0]).toBe(`${prefix} c`)
+  await expect.poll(async () => (await rowNames(page, rowId, prefix)).at(-1)).toBe(`${prefix} b`)
 
   await openSortMenu(page, `${header}-rate-limit`)
   await page.getByTestId(`${header}-rate-limit-clear`).click()
