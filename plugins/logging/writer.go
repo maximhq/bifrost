@@ -73,6 +73,10 @@ type PendingLogData struct {
 	ContentPolicy    *contentPolicy // Content policy resolved in PreLLMHook; nil means the global policy
 	EvictionAttempts int            // Sweeps that could not queue this entry's partial row
 	EvictedPartial   bool           // PostLLMHook stub for an already-evicted request; reconciles by UPDATE
+	// ProviderResponseID is the first response ID a stream's chunks carried, kept so a stream
+	// that fails or is cancelled after the provider named its response still records it.
+	// Written only by the request's own stream goroutine, one chunk at a time.
+	ProviderResponseID string
 }
 
 // pendingInjectEntries wraps a slice of log entries so it can be used with sync.Map.
@@ -1503,6 +1507,29 @@ func applyProviderResponseID(entry *logstore.Log, result *schemas.BifrostRespons
 	// Copy into a variable declared here so only a recorded ID reaches the heap; taking
 	// the address of id would allocate on every call, including the ones that record nothing.
 	recorded := id
+	entry.ProviderResponseID = &recorded
+}
+
+// rememberStreamProviderResponseID keeps the first response ID seen on a stream's non-final
+// chunks. Providers name the response on an early chunk, so the ID outlives a stream that later
+// fails or is cancelled and ends in a hook call with no response. One comparison per chunk once
+// an ID is held, and no allocation.
+func rememberStreamProviderResponseID(pending *PendingLogData, result *schemas.BifrostResponse) {
+	if pending == nil || pending.ProviderResponseID != "" {
+		return
+	}
+	if id := result.ProviderResponseID(); id != "" && len(id) <= maxPersistedProviderResponseIDLen {
+		pending.ProviderResponseID = id
+	}
+}
+
+// applyPendingProviderResponseID records the ID kept from a stream's earlier chunks when the
+// terminal hook call did not supply one: an interrupted stream, or a final chunk without an ID.
+func applyPendingProviderResponseID(entry *logstore.Log, pending *PendingLogData) {
+	if entry == nil || pending == nil || entry.ProviderResponseID != nil || pending.ProviderResponseID == "" {
+		return
+	}
+	recorded := pending.ProviderResponseID
 	entry.ProviderResponseID = &recorded
 }
 

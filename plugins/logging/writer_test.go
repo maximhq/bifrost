@@ -2856,6 +2856,112 @@ func TestPostLLMHookStreamRecordsProviderResponseIDWithoutTracer(t *testing.T) {
 	}
 }
 
+// TestPostLLMHookInterruptedStreamKeepsProviderResponseID drives a stream whose early chunk names
+// the response and which then fails or is cancelled. The terminal hook call carries no response,
+// so the row must take the ID from the earlier chunk. Content logging is off, which leaves the
+// column as the only place the ID is recorded.
+func TestPostLLMHookInterruptedStreamKeepsProviderResponseID(t *testing.T) {
+	responseID := "resp_0a1b2c3d4e5f"
+	for _, tc := range []struct {
+		name      string
+		requestID string
+		terminal  func() *schemas.BifrostResponse
+	}{
+		{name: "terminal call without a response", requestID: "req-interrupted-stream-nil", terminal: func() *schemas.BifrostResponse { return nil }},
+		{name: "terminal error chunk without an ID", requestID: "req-interrupted-stream-chunk", terminal: func() *schemas.BifrostResponse {
+			return &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ResponsesStreamRequest, Provider: schemas.OpenAI},
+			}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t)
+			disabled := true
+			plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+			if err != nil {
+				t.Fatalf("Init() error = %v", err)
+			}
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyRequestID, tc.requestID)
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ResponsesStreamRequest,
+				ResponsesRequest: &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI,
+					Model:    "gpt-5",
+					Params:   &schemas.ResponsesParameters{},
+				},
+			}
+			if _, _, err = plugin.PreLLMHook(ctx, req); err != nil {
+				t.Fatalf("PreLLMHook() error = %v", err)
+			}
+
+			created := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+				Response:    &schemas.BifrostResponsesResponse{ID: &responseID, Model: "gpt-5"},
+				ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ResponsesStreamRequest, Provider: schemas.OpenAI},
+			}}
+			if _, _, err = plugin.PostLLMHook(ctx, created, nil); err != nil {
+				t.Fatalf("PostLLMHook(first chunk) error = %v", err)
+			}
+
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			cancelled := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "context canceled"}}
+			if _, _, err = plugin.PostLLMHook(ctx, tc.terminal(), cancelled); err != nil {
+				t.Fatalf("PostLLMHook(terminal) error = %v", err)
+			}
+			if err := plugin.Cleanup(); err != nil {
+				t.Fatalf("Cleanup() error = %v", err)
+			}
+
+			logEntry, err := store.FindByID(context.Background(), tc.requestID)
+			if err != nil {
+				t.Fatalf("FindByID() error = %v", err)
+			}
+			if logEntry.Status == "success" {
+				t.Fatalf("expected a non-success status for an interrupted stream, got %q", logEntry.Status)
+			}
+			if !logEntry.ContentHidden {
+				t.Fatal("expected content_hidden with content logging disabled")
+			}
+			if logEntry.ProviderResponseID == nil || *logEntry.ProviderResponseID != responseID {
+				t.Fatalf("provider_response_id = %v, want %q", logEntry.ProviderResponseID, responseID)
+			}
+		})
+	}
+}
+
+// BenchmarkRememberStreamProviderResponseID records what a non-final stream chunk pays to keep
+// the first response ID: one accessor call until an ID is held, one comparison after, no allocation.
+func BenchmarkRememberStreamProviderResponseID(b *testing.B) {
+	id := "resp_0a1b2c3d4e5f"
+	withID := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Response: &schemas.BifrostResponsesResponse{ID: &id},
+	}}
+	withoutID := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{}}
+	b.Run("id_already_held", func(b *testing.B) {
+		pending := &PendingLogData{ProviderResponseID: id}
+		b.ReportAllocs()
+		for b.Loop() {
+			rememberStreamProviderResponseID(pending, withID)
+		}
+	})
+	b.Run("chunk_without_id", func(b *testing.B) {
+		pending := &PendingLogData{}
+		b.ReportAllocs()
+		for b.Loop() {
+			rememberStreamProviderResponseID(pending, withoutID)
+		}
+	})
+	b.Run("first_chunk_with_id", func(b *testing.B) {
+		pending := &PendingLogData{}
+		b.ReportAllocs()
+		for b.Loop() {
+			pending.ProviderResponseID = ""
+			rememberStreamProviderResponseID(pending, withID)
+		}
+	})
+}
+
 // BenchmarkApplyProviderResponseID records the per-request cost of capturing the provider's
 // response ID: one small allocation for a response that carries an ID, none otherwise.
 func BenchmarkApplyProviderResponseID(b *testing.B) {
