@@ -103,6 +103,9 @@ func TestGetVirtualKeys_SortByBudgetUsesShownBudgets(t *testing.T) {
 	ids, _ = listVKIDsSorted(t, h, "sort_by=budget_spent&order=asc&limit=25")
 	require.Equal(t, []string{"vk-f", "vk-c", "vk-e", "vk-a", "vk-b", "vk-d"}, ids)
 
+	ids, _ = listVKIDsSorted(t, h, "sort_by=budget_limit&order=desc&limit=25")
+	require.Equal(t, []string{"vk-b", "vk-f", "vk-a", "vk-e", "vk-c", "vk-d"}, ids, "largest limit with its override, then most spent")
+
 	ids, total = listVKIDsSorted(t, h, "sort_by=budget_used&order=desc&limit=25&search=vk-a")
 	require.Equal(t, 1, total)
 	require.Equal(t, []string{"vk-a"}, ids)
@@ -164,7 +167,7 @@ func BenchmarkGetVirtualKeys_UsageSort(b *testing.B) {
 		id := fmt.Sprintf("vk-%04d", i)
 		seedBudgetSortVK(b, h, id, configstoreTables.TableBudget{ID: "b-" + id, MaxLimit: 100, CurrentUsage: float64(i % 100), ResetDuration: "1M"})
 	}
-	for _, sortBy := range []string{"budget_used", "name"} {
+	for _, sortBy := range []string{"budget_used", "budget_limit", "name"} {
 		b.Run(sortBy, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
@@ -233,4 +236,20 @@ func TestGetVirtualKeys_SortByRateLimitUsesShownRateLimit(t *testing.T) {
 
 	ids, _ = listVKIDsSorted(t, h, "sort_by=rate_limit_requests&order=desc")
 	require.Equal(t, []string{"vk-e", "vk-b", "vk-c", "vk-a", "vk-d"}, ids, "keys without a request limit go last")
+}
+
+func TestGetVirtualKeys_SortByBudgetLimitCountsTheOverride(t *testing.T) {
+	store := newTestConfigStore(t)
+	h := &GovernanceHandler{configStore: store}
+	seedBudgetSortVK(t, h, "vk-fifty", configstoreTables.TableBudget{ID: "b-fifty", MaxLimit: 50, ResetDuration: "1M"})
+	// $10 on its own, but a $90 override lifts it to $100, above the $50 key.
+	seedBudgetSortVK(t, h, "vk-lifted", configstoreTables.TableBudget{
+		ID: "b-lifted", MaxLimit: 10, ResetDuration: "1M",
+		OverrideAmount: 90, OverrideMode: configstoreTables.BudgetOverrideModeForever,
+	})
+
+	ids, _ := listVKIDsSorted(t, h, "sort_by=budget_limit&order=desc")
+	require.Equal(t, []string{"vk-lifted", "vk-fifty"}, ids)
+	ids, _ = listVKIDsSorted(t, h, "sort_by=budget_limit&order=asc")
+	require.Equal(t, []string{"vk-fifty", "vk-lifted"}, ids)
 }
