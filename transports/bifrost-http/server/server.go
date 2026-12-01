@@ -345,6 +345,9 @@ type BifrostHTTPServer struct {
 	// ExternalGovernanceBatchResolver answers ExternalQuotaBudgetResolver for many keys at once,
 	// for the key list's usage sorts. Optional; nil on OSS builds.
 	ExternalGovernanceBatchResolver handlers.ExternalGovernanceBatchResolver
+	// ExternalEntityGovernanceResolver supplies the entity access profile limits the team and
+	// customer usage sorts order by. Optional; nil on OSS builds.
+	ExternalEntityGovernanceResolver handlers.ExternalEntityGovernanceResolver
 	// VirtualKeyAssigneeResolver supplies the user each VK is assigned to, batched
 	// per page. Optional; wired at server init when available, otherwise left nil
 	// so the VK read paths report no assignee (OSS has no user directory).
@@ -3152,6 +3155,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 			return fmt.Errorf("failed to initialize governance handler: %v", err)
 		}
 		governanceHandler.SetExternalGovernanceBatchResolver(s.ExternalGovernanceBatchResolver)
+		governanceHandler.SetExternalEntityGovernanceResolver(s.ExternalEntityGovernanceResolver)
 		// Register the expired-key cleanup job before the dispatcher starts, since
 		// any node may claim it.
 		if s.SidekiqRunner != nil && s.Config != nil && s.Config.ConfigStore != nil {
