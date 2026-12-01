@@ -4217,4 +4217,32 @@ func TestToOpenAIChatRequest_SubqCompatibility(t *testing.T) {
 			t.Fatalf("expected structured %s serialized as a string, got %s", choice, wire)
 		}
 	}
+
+	bifrostReq.Params.Tools = []schemas.ChatTool{
+		{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "read_file"}},
+		{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{Name: "delete_file"}},
+	}
+	allowedChoice := func(names ...string) *schemas.ChatToolChoice {
+		tools := make([]schemas.ChatToolChoiceAllowedToolsTool, 0, len(names))
+		for _, name := range names {
+			tools = append(tools, schemas.ChatToolChoiceAllowedToolsTool{Type: "function", Function: schemas.ChatToolChoiceFunction{Name: name}})
+		}
+		return &schemas.ChatToolChoice{ChatToolChoiceStruct: &schemas.ChatToolChoiceStruct{
+			Type:         schemas.ChatToolChoiceTypeAllowedTools,
+			AllowedTools: &schemas.ChatToolChoiceAllowedTools{Mode: "auto", Tools: tools},
+		}}
+	}
+	bifrostReq.Params.ToolChoice = allowedChoice("read_file")
+	restricted := ToOpenAIChatRequest(ctx, bifrostReq)
+	if len(restricted.Tools) != 1 || restricted.Tools[0].Function.Name != "read_file" {
+		t.Fatalf("expected only read_file to be sent, got %#v", restricted.Tools)
+	}
+	if *restricted.ToolChoice.ChatToolChoiceStr != string(schemas.ChatToolChoiceTypeAuto) {
+		t.Fatalf("expected auto for allowed_tools, got %s", *restricted.ToolChoice.ChatToolChoiceStr)
+	}
+	bifrostReq.Params.ToolChoice = allowedChoice("missing")
+	empty := ToOpenAIChatRequest(ctx, bifrostReq)
+	if empty.Tools != nil || *empty.ToolChoice.ChatToolChoiceStr != string(schemas.ChatToolChoiceTypeNone) {
+		t.Fatalf("expected no tools and none when nothing is allowed, got %#v / %s", empty.Tools, *empty.ToolChoice.ChatToolChoiceStr)
+	}
 }

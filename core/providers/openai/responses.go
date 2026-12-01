@@ -1373,7 +1373,7 @@ func applySubqResponsesToolChoice(req *OpenAIResponsesRequest) {
 			s.Mode != nil && *s.Mode == string(schemas.ResponsesToolChoiceTypeNone):
 			choice = schemas.ResponsesToolChoiceTypeNone
 		case s.Type == schemas.ResponsesToolChoiceTypeAllowedTools:
-			req.Tools = filterSubqAllowedTools(req.Tools, s.Tools)
+			req.Tools = FilterAllowedResponsesTools(req.Tools, s.Tools)
 			if len(req.Tools) == 0 {
 				req.Tools = nil
 				choice = schemas.ResponsesToolChoiceTypeNone
@@ -1383,10 +1383,10 @@ func applySubqResponsesToolChoice(req *OpenAIResponsesRequest) {
 	}
 }
 
-// filterSubqAllowedTools returns the tools an allowed_tools choice permits:
+// FilterAllowedResponsesTools returns the tools an allowed_tools choice permits:
 // function and custom tools by name, MCP tools by server label, and other tool
 // types by type alone. It allocates only when allowed_tools is in use.
-func filterSubqAllowedTools(tools []schemas.ResponsesTool, allowed []schemas.ResponsesToolChoiceAllowedToolDef) []schemas.ResponsesTool {
+func FilterAllowedResponsesTools(tools []schemas.ResponsesTool, allowed []schemas.ResponsesToolChoiceAllowedToolDef) []schemas.ResponsesTool {
 	kept := make([]schemas.ResponsesTool, 0, len(tools))
 	for _, tool := range tools {
 		for _, def := range allowed {

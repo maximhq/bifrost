@@ -106,6 +106,28 @@ func checkImageFallback(request *schemas.BifrostResponsesRequest, requestType sc
 	return nil
 }
 
+// toSubqChatFallbackRequest converts a Responses request for the image fallback.
+// The shared conversion drops an allowed_tools choice, which would hand Subq every
+// tool, so the tools are narrowed to the allowed set first and the choice becomes
+// the auto/none string Subq accepts. The caller's request is not modified.
+func toSubqChatFallbackRequest(request *schemas.BifrostResponsesRequest) *schemas.BifrostChatRequest {
+	if request.Params == nil || request.Params.ToolChoice == nil || request.Params.ToolChoice.ResponsesToolChoiceStruct == nil ||
+		request.Params.ToolChoice.ResponsesToolChoiceStruct.Type != schemas.ResponsesToolChoiceTypeAllowedTools {
+		return request.ToChatRequest()
+	}
+	narrowed := *request
+	params := *request.Params
+	params.Tools = openai.FilterAllowedResponsesTools(params.Tools, params.ToolChoice.ResponsesToolChoiceStruct.Tools)
+	choice := schemas.ResponsesToolChoiceTypeAuto
+	if len(params.Tools) == 0 {
+		params.Tools = nil
+		choice = schemas.ResponsesToolChoiceTypeNone
+	}
+	params.ToolChoice = &schemas.ResponsesToolChoice{ResponsesToolChoiceStr: schemas.Ptr(string(choice))}
+	narrowed.Params = &params
+	return narrowed.ToChatRequest()
+}
+
 // errSubqResponsesLargePayload refuses a large-payload Responses request: its body
 // streams past Bifrost unparsed, so inline images cannot be detected and would be
 // silently ignored by Subq's Responses endpoint.
@@ -193,7 +215,7 @@ func (provider *SubqProvider) Responses(ctx *schemas.BifrostContext, key schemas
 		if bifrostErr := checkImageFallback(request, schemas.ResponsesRequest); bifrostErr != nil {
 			return nil, bifrostErr
 		}
-		chatResponse, err := provider.ChatCompletion(ctx, key, request.ToChatRequest())
+		chatResponse, err := provider.ChatCompletion(ctx, key, toSubqChatFallbackRequest(request))
 		if err != nil {
 			return nil, err
 		}
@@ -226,7 +248,7 @@ func (provider *SubqProvider) ResponsesStream(ctx *schemas.BifrostContext, postH
 			return nil, bifrostErr
 		}
 		ctx.SetValue(schemas.BifrostContextKeyIsResponsesToChatCompletionFallback, true)
-		return provider.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, request.ToChatRequest())
+		return provider.ChatCompletionStream(ctx, postHookRunner, postHookSpanFinalizer, key, toSubqChatFallbackRequest(request))
 	}
 	return openai.HandleOpenAIResponsesStreaming(
 		ctx,

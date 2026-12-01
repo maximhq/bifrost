@@ -583,13 +583,44 @@ func (req *OpenAIChatRequest) applySubqCompatibility() {
 			return
 		}
 	}
-	if req.ToolChoice.ChatToolChoiceStruct != nil {
+	if s := req.ToolChoice.ChatToolChoiceStruct; s != nil {
 		choice := schemas.ChatToolChoiceTypeAuto
-		if req.ToolChoice.ChatToolChoiceStruct.Type == schemas.ChatToolChoiceTypeNone {
+		switch s.Type {
+		case schemas.ChatToolChoiceTypeNone:
 			choice = schemas.ChatToolChoiceTypeNone
+		case schemas.ChatToolChoiceTypeAllowedTools:
+			// allowed_tools is a restriction, not a forcing: keep it by sending only the allowed tools.
+			var allowed []schemas.ChatToolChoiceAllowedToolsTool
+			if s.AllowedTools != nil {
+				allowed = s.AllowedTools.Tools
+			}
+			req.Tools = filterSubqAllowedChatTools(req.Tools, allowed)
+			if len(req.Tools) == 0 {
+				req.Tools = nil
+				choice = schemas.ChatToolChoiceTypeNone
+			}
 		}
 		req.ToolChoice = &schemas.ChatToolChoice{ChatToolChoiceStr: schemas.Ptr(string(choice))}
 	}
+}
+
+// filterSubqAllowedChatTools returns the chat tools an allowed_tools choice
+// permits, matched by type and function or custom tool name.
+func filterSubqAllowedChatTools(tools []schemas.ChatTool, allowed []schemas.ChatToolChoiceAllowedToolsTool) []schemas.ChatTool {
+	kept := make([]schemas.ChatTool, 0, len(tools))
+	for _, tool := range tools {
+		for _, def := range allowed {
+			if def.Type != string(tool.Type) {
+				continue
+			}
+			if tool.Function != nil && def.Function.Name == tool.Function.Name ||
+				tool.Custom != nil && def.Custom != nil && def.Custom.Name == tool.Custom.Name {
+				kept = append(kept, tool)
+				break
+			}
+		}
+	}
+	return kept
 }
 
 // clampBasetenResponsesEffort fits an effort to the minimal..high range Baseten's

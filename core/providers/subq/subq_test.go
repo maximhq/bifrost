@@ -426,3 +426,40 @@ func TestSubqResponsesRejectsLargePayload(t *testing.T) {
 		t.Fatal("large payload reached Subq's Responses endpoint")
 	}
 }
+
+func TestSubqResponsesImageFallbackKeepsAllowedTools(t *testing.T) {
+	var gotBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "chatcmpl_1", "object": "chat.completion", "model": "subq-savant-1.4",
+			"choices": []map[string]any{{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "ok"}}},
+		})
+	}))
+	defer server.Close()
+	tool := func(name string) schemas.ResponsesTool {
+		return schemas.ResponsesTool{
+			Type: schemas.ResponsesToolTypeFunction, Name: schemas.Ptr(name),
+			ResponsesToolFunction: &schemas.ResponsesToolFunction{},
+		}
+	}
+	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+	defer cancel()
+	_, bifrostErr := newTestSubqProvider(t, server.URL).Responses(ctx, schemas.Key{Value: *schemas.NewSecretVar("test-key")}, &schemas.BifrostResponsesRequest{
+		Provider: schemas.Subq, Model: "subq-savant-1.4", Input: toolOutputImageInput(),
+		Params: &schemas.ResponsesParameters{
+			Tools: []schemas.ResponsesTool{tool("read_file"), tool("delete_file")},
+			ToolChoice: &schemas.ResponsesToolChoice{ResponsesToolChoiceStruct: &schemas.ResponsesToolChoiceStruct{
+				Type:  schemas.ResponsesToolChoiceTypeAllowedTools,
+				Mode:  schemas.Ptr("auto"),
+				Tools: []schemas.ResponsesToolChoiceAllowedToolDef{{Type: "function", Name: schemas.Ptr("read_file")}},
+			}},
+		},
+	})
+	if bifrostErr != nil {
+		t.Fatalf("responses failed: %v", bifrostErr.Error.Message)
+	}
+	if !strings.Contains(string(gotBody), `"read_file"`) || strings.Contains(string(gotBody), `"delete_file"`) {
+		t.Fatalf("expected only read_file in the chat fallback, got %s", gotBody)
+	}
+}

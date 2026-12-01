@@ -288,6 +288,7 @@ func (p *CompatPlugin) markForConversion(ctx *schemas.BifrostContext, provider s
 // typesafe/ models, Clef on Cloudflare, deciders on Perplexity, System One
 // models on Ollama, Microsoft's decision models and gpt-6-luna on Azure,
 // ai_decide and System One models on Databricks, decision-models/ on Baseten,
+// Snap models on Subq,
 // Gemini Decision models on Gemini). gpt-6-luna is native by name only on OpenAI and
 // Azure (its /openai/v1/decisions route): another provider hosting it
 // (OpenRouter's gpt-6-luna chat models) serves it as a chat model, so it is
@@ -308,6 +309,7 @@ func (p *CompatPlugin) markDecisionForEmulation(ctx *schemas.BifrostContext, pro
 		(provider == schemas.Azure && (schemas.IsMicrosoftDecisionModel(model) || schemas.DefaultSupportsDecisions(model))) ||
 		(provider == schemas.Databricks && schemas.IsDatabricksDecisionModel(model)) ||
 		(provider == schemas.Baseten && schemas.IsBasetenDecisionModel(model)) ||
+		(provider == schemas.Subq && schemas.IsSubqDecisionModel(model)) ||
 		(provider == schemas.Gemini && schemas.IsGeminiDecisionModel(model))
 	if schemas.ResolveModelCaps(provider, model).SupportsDecisions(fallback) {
 		return
