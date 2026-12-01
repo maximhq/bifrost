@@ -142,6 +142,10 @@
 			"noData": "该时间段内暂无{{dimension}}用量数据。",
 			"attributedTooltipShort": "归因：一条请求会计入其所属的每个{{dimension}}，因此可能超过实际请求数。",
 			"attributedTooltipLong": "一条请求会计入其所属的每个{{dimension}}，因此可能超过总请求数。",
+			"groupBy": "分组方式",
+			"groupByModel": "模型",
+			"groupByModelProvider": "模型 + 提供商",
+			"servedBy": "服务提供商：{{providers}}",
 			"newBadge": "新增",
 			"requestsCount_other": "{{formattedCount}} 个请求"
 		},

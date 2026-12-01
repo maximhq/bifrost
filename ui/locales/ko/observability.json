@@ -142,6 +142,10 @@
 			"noData": "이 기간 동안 사용할 수 있는 {{dimension}} 사용 데이터가 없어요.",
 			"attributedTooltipShort": "기여됨 - 요청은 자신이 속한 각 {{dimension}}에 포함되므로 실제 요청 수를 초과할 수 있어요.",
 			"attributedTooltipLong": "요청은 자신이 속한 각 {{dimension}}에 포함되므로 총 요청 수를 초과할 수 있어요.",
+			"groupBy": "그룹 기준",
+			"groupByModel": "모델",
+			"groupByModelProvider": "모델 + 공급자",
+			"servedBy": "제공: {{providers}}",
 			"newBadge": "신규",
 			"requestsCount_other": "{{formattedCount}}개 요청"
 		},
