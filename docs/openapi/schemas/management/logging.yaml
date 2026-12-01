@@ -1996,6 +1996,32 @@ UserAgentMappingList:
       items:
         $ref: '#/UserAgentMapping'
 
+AppIconList:
+  type: object
+  required:
+    - icons
+  properties:
+    icons:
+      type: array
+      description: One logo per custom app label, taken from the oldest mapping that has one
+      items:
+        type: object
+        required:
+          - app
+          - logo
+          - logo_mime
+        properties:
+          app:
+            type: string
+            description: App label the logo belongs to
+          logo:
+            type: string
+            format: byte
+            description: Base64-encoded logo image
+          logo_mime:
+            type: string
+            description: MIME type of `logo`, for example `image/png`
+
 RequestTrace:
   type: object
   description: The causal chain behind one request, ordered by fallback index

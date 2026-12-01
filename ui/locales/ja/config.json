@@ -560,7 +560,7 @@
 		"description": "受信 User-Agent 文字列をログ用のアプリ名と任意ロゴに対応付けます。",
 		"sheetAdd": "User-Agent マッピングを追加",
 		"sheetEdit": "User-Agent マッピングを編集",
-		"sheetDescription": "User-Agent 値をログ上のアプリラベルへどう対応付けるかを定義します。",
+		"sheetDescription": "User-Agent 値をログ上のアプリラベルへどう対応付けるかを定義します。 変更は新しいリクエストに適用され、既存のログのラベルは変わりません。",
 		"addMapping": "マッピングを追加",
 		"pattern": "パターン",
 		"matchType": "一致タイプ",

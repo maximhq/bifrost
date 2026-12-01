@@ -1622,6 +1622,38 @@ logs-user-agent-mappings:
       "500":
         $ref: "../../openapi.yaml#/components/responses/InternalError"
 
+logs-app-icons:
+  get:
+    operationId: listAppIcons
+    x-mint:
+      content: |
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `Dashboard:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: List custom app logos
+    description: |
+      Returns the logo uploaded for each custom app label, without the
+      matching patterns, so dashboards can show logos to viewers who cannot
+      read the mappings themselves.
+    tags:
+      - Logging
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      "200":
+        description: Successful response
+        content:
+          application/json:
+            schema:
+              $ref: "../../schemas/management/logging.yaml#/AppIconList"
+      "500":
+        $ref: "../../openapi.yaml#/components/responses/InternalError"
+
 logs-user-agent-mappings-by-id:
   put:
     operationId: updateUserAgentMapping

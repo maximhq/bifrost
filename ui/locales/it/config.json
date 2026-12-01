@@ -560,7 +560,7 @@
 		"description": "Mappa le stringhe User-Agent in entrata a nomi di app e loghi opzionali usati nei log.",
 		"sheetAdd": "Aggiungi mappatura User Agent",
 		"sheetEdit": "Modifica mappatura User Agent",
-		"sheetDescription": "Definisci come un valore User-Agent viene mappato a un'etichetta dell'app nei log.",
+		"sheetDescription": "Definisci come un valore User-Agent viene mappato a un'etichetta dell'app nei log. Le modifiche si applicano alle nuove richieste; i log esistenti mantengono la loro etichetta.",
 		"addMapping": "Aggiungi mappatura",
 		"pattern": "Pattern",
 		"matchType": "Tipo di corrispondenza",

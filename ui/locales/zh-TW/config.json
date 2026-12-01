@@ -560,7 +560,7 @@
 		"description": "將傳入的 User-Agent 字串對映為日誌中使用的應用名稱與可選標誌。",
 		"sheetAdd": "新增 User-Agent 對映",
 		"sheetEdit": "編輯 User-Agent 對映",
-		"sheetDescription": "定義 User-Agent 值如何對映為日誌中的應用標籤。",
+		"sheetDescription": "定義 User-Agent 值如何對映為日誌中的應用標籤。變更僅適用於新請求，現有日誌保留原有標籤。",
 		"addMapping": "新增對映",
 		"pattern": "模式",
 		"matchType": "匹配型別",

@@ -1342,6 +1342,8 @@ paths:
     $ref: "./paths/management/logging.yaml#/logs-user-agent-mappings"
   /api/logs/user-agent-mappings/{id}:
     $ref: "./paths/management/logging.yaml#/logs-user-agent-mappings-by-id"
+  /api/logs/app-icons:
+    $ref: "./paths/management/logging.yaml#/logs-app-icons"
 
   # MCP Logs
   /api/mcp-logs:

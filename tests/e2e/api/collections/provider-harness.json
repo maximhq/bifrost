@@ -375592,6 +375592,218 @@
       ]
     },
     {
+      "name": "420. Custom user agent mappings label traffic and expose logos (ua-mapping) (PR #10701)",
+      "description": "A custom user agent mapping saved through POST /api/logs/user-agent-mappings must apply to the next request right away, and GET /api/logs/app-icons must return its logo without the mapping pattern. The seed creates a contains mapping with a 1x1 PNG logo, using a pattern and an app label that are unique per run and do not contain each other. The second case sends one cheap openai/gpt-4o-mini chat completion whose User-Agent matches the pattern (uppercased, to pin case-insensitive matching), then polls the logs by session id until the row's app equals the custom label. The third case pins the app-icons shape: one entry for the label with logo and logo_mime, and no pattern anywhere in the body. Cleanup deletes the seeded log and the mapping.",
+      "item": [
+        {
+          "name": "openai ua-mapping seed: create a mapping with a logo - PR #10701",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var run = Date.now() + '-' + Math.floor(Math.random() * 1e9);",
+                  "pm.collectionVariables.set('uaMappingPattern', 'uapattern-' + run);",
+                  "pm.collectionVariables.set('uaMappingApp', 'UA Harness ' + run);",
+                  "pm.collectionVariables.set('uaMappingSession', 'harness-ua-mapping-' + run);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('ua-mapping seed: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var made = pm.response.json() || {};",
+                  "pm.test('ua-mapping seed: the mapping is stored as sent', function () {",
+                  "  pm.expect(made.id, JSON.stringify(made)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(made.app).to.eql(pm.collectionVariables.get('uaMappingApp'));",
+                  "  pm.expect(made.is_active).to.eql(true);",
+                  "});",
+                  "if (made.id) { pm.collectionVariables.set('uaMappingId', made.id); } else { pm.collectionVariables.unset('uaMappingId'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/logs/user-agent-mappings",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"pattern\":\"{{uaMappingPattern}}\",\"match_type\":\"contains\",\"app\":\"{{uaMappingApp}}\",\"logo\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==\",\"logo_mime\":\"image/png\",\"is_active\":true}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "openai gpt-4o-mini ua-mapping: a matching User-Agent is logged with the custom app - PR #10701",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.request.headers.upsert({ key: 'User-Agent', value: 'Harness-Client ' + pm.collectionVariables.get('uaMappingPattern').toUpperCase() + '/1.0' });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('chat completion succeeded', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200); });",
+                  "var BASE = pm.variables.replaceIn('{{baseUrl}}');",
+                  "var session = pm.collectionVariables.get('uaMappingSession');",
+                  "var app = pm.collectionVariables.get('uaMappingApp');",
+                  "// The batching writer persists the row asynchronously, so poll until it shows up.",
+                  "var tries = 0;",
+                  "(function poll() {",
+                  "  pm.sendRequest({ url: BASE + '/api/logs?session_id=' + encodeURIComponent(session) + '&limit=10', method: 'GET' }, function (err, res) {",
+                  "    var logs = (!err && res.code === 200) ? ((res.json() || {}).logs || []) : [];",
+                  "    if (!logs.length && tries++ < 15) { return setTimeout(poll, 1000); }",
+                  "    pm.test('ua-mapping: the request is logged with the custom app label', function () {",
+                  "      pm.expect(res && res.code, 'logs failed: ' + (err ? String(err) : res.text())).to.eql(200);",
+                  "      pm.expect(logs.length, 'no log row for session ' + session).to.eql(1);",
+                  "      pm.expect(logs[0].app, JSON.stringify(logs[0].app) + ' / ' + logs[0].user_agent).to.eql(app);",
+                  "    });",
+                  "    if (logs.length) { pm.collectionVariables.set('uaMappingLogId', logs[0].id); }",
+                  "  });",
+                  "})();"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "Harness-Client {{uaMappingPattern}}/1.0"
+              },
+              {
+                "key": "x-bf-session-id",
+                "value": "{{uaMappingSession}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/chat/completions",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}],\"max_tokens\":8}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "openai ua-mapping: app-icons lists the logo without the pattern - PR #10701",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('app-icons succeeds', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200); });",
+                  "var body = pm.response.json() || {};",
+                  "var app = pm.collectionVariables.get('uaMappingApp');",
+                  "var mine = (body.icons || []).filter(function (i) { return i.app === app; });",
+                  "pm.test('app-icons returns one entry for the custom app with its logo', function () {",
+                  "  pm.expect(mine.length, JSON.stringify(body.icons)).to.eql(1);",
+                  "  pm.expect(mine[0].logo).to.be.a('string').and.not.empty;",
+                  "  pm.expect(mine[0].logo_mime).to.eql('image/png');",
+                  "  pm.expect(mine[0]).to.not.have.property('pattern');",
+                  "});",
+                  "pm.test('app-icons never exposes the mapping pattern', function () {",
+                  "  pm.expect(pm.response.text()).to.not.include(pm.collectionVariables.get('uaMappingPattern'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/logs/app-icons"
+          }
+        },
+        {
+          "name": "openai ua-mapping cleanup: delete the seeded log - PR #10701",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('ua-mapping cleanup: log delete succeeds', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/logs",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"ids\":[\"{{uaMappingLogId}}\"]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "openai ua-mapping cleanup: delete the mapping - PR #10701",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('ua-mapping cleanup: mapping delete succeeds', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200); });",
+                  "pm.collectionVariables.unset('uaMappingId');",
+                  "pm.collectionVariables.unset('uaMappingLogId');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/logs/user-agent-mappings/{{uaMappingId}}"
+          }
+        }
+      ]
+    },
+    {
       "name": "411. Bedrock Converse flat reasoning effort (bedrock effort mock) - #10414",
       "description": "Real Bifrost -> local Bedrock TLS mock. Start bedrock-endpoint-fixture.mjs with a fresh app directory, then start Bifrost using that directory and set bedrockEndpointFixture=1. The fixture enables provider-level raw_request capture. Cases verify flat effort, omitted effort, explicit none with a budget, aliases named like OpenAI models, and streamed requests. Without the fixture flag these requests are skipped, so normal sweeps never send them to AWS. See the Bedrock fixture setup in tests/e2e/api/README.md; Node must provide node:zlib.crc32. GLM 5.3 validation is modeled for none/minimal. K2 Thinking effort is omitted until Bedrock support is verified.",
       "event": [

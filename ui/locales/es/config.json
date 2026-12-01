@@ -560,7 +560,7 @@
 		"description": "Mapa entrando cadenas User-Agent a los nombres de aplicaciones y logotipos opcionales utilizados en los registros.",
 		"sheetAdd": "Agregar agente de usuario Mapping",
 		"sheetEdit": "Editar el agente de usuario Mapping",
-		"sheetDescription": "Defina cómo un mapa de valor de usuario-agente a una etiqueta de aplicación en los registros.",
+		"sheetDescription": "Defina cómo un mapa de valor de usuario-agente a una etiqueta de aplicación en los registros. Los cambios se aplican a las solicitudes nuevas; los registros existentes conservan su etiqueta.",
 		"addMapping": "Añadir Mapping",
 		"pattern": "Patrón",
 		"matchType": "Tipo de partido",

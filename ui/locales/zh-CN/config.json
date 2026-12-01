@@ -560,7 +560,7 @@
 		"description": "将传入的 User-Agent 字符串映射为日志中使用的应用名称与可选标志。",
 		"sheetAdd": "添加 User-Agent 映射",
 		"sheetEdit": "编辑 User-Agent 映射",
-		"sheetDescription": "定义 User-Agent 值如何映射为日志中的应用标签。",
+		"sheetDescription": "定义 User-Agent 值如何映射为日志中的应用标签。更改仅适用于新请求，现有日志保留原有标签。",
 		"addMapping": "添加映射",
 		"pattern": "模式",
 		"matchType": "匹配类型",

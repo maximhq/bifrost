@@ -560,7 +560,7 @@
 		"description": "Eingehende User-Agent-Strings App-Namen und optionalen Logos zuordnen, die in Protokollen verwendet werden.",
 		"sheetAdd": "User-Agent-Zuordnung hinzufügen",
 		"sheetEdit": "User-Agent-Zuordnung bearbeiten",
-		"sheetDescription": "Definiere, wie ein User-Agent-Wert einem App-Label in Protokollen zugeordnet wird.",
+		"sheetDescription": "Definiere, wie ein User-Agent-Wert einem App-Label in Protokollen zugeordnet wird. Änderungen gelten für neue Anfragen; vorhandene Protokolle behalten ihr Label.",
 		"addMapping": "Zuordnung hinzufügen",
 		"pattern": "Muster",
 		"matchType": "Übereinstimmungstyp",

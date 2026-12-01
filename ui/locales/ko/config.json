@@ -560,7 +560,7 @@
 		"description": "수신되는 사용자 에이전트 문자열을 로그에 사용되는 앱 이름 및 선택적 로고에 매핑해요.",
 		"sheetAdd": "사용자 에이전트 매핑 추가",
 		"sheetEdit": "사용자 에이전트 매핑 편집",
-		"sheetDescription": "User-Agent 값이 로그의 앱 라벨에 매핑되는 방식을 정의해요.",
+		"sheetDescription": "User-Agent 값이 로그의 앱 라벨에 매핑되는 방식을 정의해요. 변경 사항은 새 요청에 적용되며, 기존 로그의 라벨은 그대로 유지돼요.",
 		"addMapping": "매핑 추가",
 		"pattern": "패턴",
 		"matchType": "일치 유형",

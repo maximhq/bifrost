@@ -90,6 +90,7 @@ type Managers interface {
 	handlers.ProviderManager
 	handlers.RelayManager
 	handlers.RoutingManager
+	handlers.UserAgentMappingReloader
 	handlers.WebhookEndpointManager
 }
 
@@ -516,6 +517,24 @@ func governancePluginNameFromContext(ctx context.Context) string {
 		}
 	}
 	return governance.PluginName
+}
+
+type userAgentMappingReloadable interface {
+	ReloadUserAgentMappings(ctx context.Context) error
+}
+
+// ReloadUserAgentMappings re-reads custom User-Agent mappings into the logging plugin's matcher; no-op without the plugin.
+func (s *BifrostHTTPServer) ReloadUserAgentMappings(ctx context.Context) error {
+	plugin, err := lib.FindPluginAs[schemas.BasePlugin](s.Config, logging.PluginName)
+	if err != nil || plugin == nil {
+		return nil
+	}
+	reloader, ok := plugin.(userAgentMappingReloadable)
+	if !ok {
+		logger.Warn("plugin %s does not support user agent mapping reload", logging.PluginName)
+		return nil
+	}
+	return reloader.ReloadUserAgentMappings(ctx)
 }
 
 // RefreshPrompts brings the named prompts, with their versions, into memory after a write, or drops
@@ -3084,7 +3103,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, managers Mana
 	loggerPlugin, _ := lib.FindPluginAs[*logging.LoggerPlugin](s.Config, logging.PluginName)
 	var govLogManager logging.LogManager
 	if loggerPlugin != nil {
-		if h, ok := CreateHandler(handlers.NewLoggingHandler(loggerPlugin.GetPluginLogManager(), s, s.Config)); ok {
+		if h, ok := CreateHandler(handlers.NewLoggingHandler(loggerPlugin.GetPluginLogManager(), s, managers, s.Config)); ok {
 			loggingHandler = h
 			if resolverProvider, ok := managers.(LogRedactionMappingResolverProvider); ok {
 				h.SetLogRedactionMappingResolver(resolverProvider.GetLogRedactionMappingResolver())
