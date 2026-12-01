@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -710,6 +711,194 @@ func TestResponsesStream_GatewayToolSearch(t *testing.T) {
 	require.NotNil(t, final)
 	require.NotNil(t, final.Usage)
 	assert.Equal(t, 30, final.Usage.InputTokens, "usage summed across turns")
+}
+
+// An Anthropic-shaped upstream (here DeepSeek's Anthropic endpoint, which has no tool
+// search of its own) reports its stop reason in a message_delta before message_stop.
+// Through the gateway search the client's function call is held until the turn ends,
+// so the message_delta must wait too: on the Anthropic wire every content block closes
+// before the stop reason arrives.
+func TestResponsesStream_GatewayToolSearchAnthropicStopReasonFollowsClientCall(t *testing.T) {
+	events := []struct{ typ, data string }{
+		{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"deepseek-chat","usage":{"input_tokens":10,"output_tokens":1}}}`},
+		{"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"lookup_city","input":{}}}`},
+		{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"Tokyo\"}"}}`},
+		{"content_block_stop", `{"type":"content_block_stop","index":0}`},
+		{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":5}}`},
+		{"message_stop", `{"type":"message_stop"}`},
+	}
+	recorder := &recordingServer{}
+	recorder.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		recorder.record(string(body))
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl, _ := w.(http.Flusher)
+		for _, e := range events {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e.typ, e.data)
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+	}))
+	defer recorder.Close()
+
+	account := NewMockAccount()
+	configureUpstream(account, schemas.DeepSeek, "deepseek-key", recorder.URL, 0)
+	account.SetKeysForProvider(schemas.DeepSeek, []schemas.Key{{
+		ID: "deepseek-key", Value: *schemas.NewSecretVar("sk-deepseek-key"), Models: schemas.WhiteList{"*"}, Weight: 100,
+		UseAnthropicEndpoints: schemas.Ptr(true),
+	}})
+	client := newStreamTestClient(t, account)
+
+	req := deferredToolsResponsesRequest(schemas.DeepSeek, "deepseek-chat").ResponsesRequest
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+	ctx.SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
+	stream, bifrostErr := client.ResponsesStreamRequest(ctx, req)
+	require.Nil(t, bifrostErr)
+
+	var wire []string
+	var stopReason string
+	for chunk := range stream {
+		require.Nil(t, chunk.BifrostError, "unexpected stream error")
+		if chunk.BifrostResponsesStreamResponse == nil {
+			continue
+		}
+		for _, ev := range anthropic.ToAnthropicResponsesStreamResponse(ctx, chunk.BifrostResponsesStreamResponse) {
+			wire = append(wire, string(ev.Type))
+			if ev.Type == anthropic.AnthropicStreamEventTypeMessageDelta && ev.Delta != nil && ev.Delta.StopReason != nil {
+				stopReason = string(*ev.Delta.StopReason)
+			}
+		}
+	}
+
+	bodies := recorder.snapshot()
+	require.Len(t, bodies, 1, "the model answered without searching")
+	assert.True(t, gjson.Get(bodies[0], `tools.#(name=="bifrost_tool_search")`).Exists(), "the request went through the gateway search")
+
+	assert.Equal(t, []string{
+		"message_start",
+		"content_block_start", "content_block_delta", "content_block_stop",
+		"message_delta", "message_stop",
+	}, wire, "the tool_use block closes before the stop reason")
+	assert.Equal(t, "tool_use", stopReason)
+}
+
+// A turn that ends in an injected call is re-asked, so its message_delta never reaches
+// the client: the stop reason the client sees is the last turn's, after its items.
+func TestInjectedResponsesStream_MessageDeltaWaitsForTurnEnd(t *testing.T) {
+	messageDelta := func(r *responsesEvents, stop string) *schemas.BifrostResponsesStreamResponse {
+		e := r.ev("message_delta")
+		e.Response = &schemas.BifrostResponsesResponse{StopReason: schemas.Ptr(stop)}
+		return e
+	}
+	s := newInjectedResponsesStream(testInjectedSet(t))
+	t1 := &responsesEvents{respID: "resp_1"}
+	turn1 := feedResponses(s,
+		t1.created(),
+		t1.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, responsesFunctionCall("c1", "web_search")),
+		t1.argsDelta(0, "fc_c1", `{"query":"q"}`),
+		t1.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, responsesFunctionCall("c1", "web_search")),
+		messageDelta(t1, "tool_calls"),
+		t1.completed(10),
+	)
+	require.True(t, s.continues())
+	s.endTurn()
+
+	t2 := &responsesEvents{respID: "resp_2"}
+	turn2 := feedResponses(s,
+		t2.created(),
+		t2.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, responsesFunctionCall("c2", "get_weather")),
+		t2.argsDelta(0, "fc_c2", `{}`),
+		t2.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, responsesFunctionCall("c2", "get_weather")),
+		messageDelta(t2, "tool_calls"),
+		t2.completed(20),
+	)
+	assert.False(t, s.continues())
+
+	var types []schemas.ResponsesStreamResponseType
+	for i, e := range append(turn1, turn2...) {
+		assert.Equal(t, i, e.event.SequenceNumber, "sequence numbers run across turns without gaps")
+		types = append(types, e.event.Type)
+	}
+	assert.Equal(t, []schemas.ResponsesStreamResponseType{
+		schemas.ResponsesStreamResponseTypeCreated,
+		schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
+		schemas.ResponsesStreamResponseTypeOutputItemDone,
+		"message_delta",
+		schemas.ResponsesStreamResponseTypeCompleted,
+	}, types, "one message_delta, after the released client call and before completion")
+}
+
+// TestInjectedResponsesStream_EveryMessageDeltaOfTurnFollowsItems checks that a turn with
+// several message_delta events sends each of them, in order and with its own usage, after
+// the items the turn releases.
+func TestInjectedResponsesStream_EveryMessageDeltaOfTurnFollowsItems(t *testing.T) {
+	messageDelta := func(r *responsesEvents, inputTokens, outputTokens int, stop *string) *schemas.BifrostResponsesStreamResponse {
+		e := r.ev("message_delta")
+		e.Response = &schemas.BifrostResponsesResponse{
+			StopReason: stop,
+			Usage:      &schemas.ResponsesResponseUsage{InputTokens: inputTokens, OutputTokens: outputTokens},
+		}
+		return e
+	}
+	s := newInjectedResponsesStream(testInjectedSet(t))
+	r := &responsesEvents{respID: "resp_1"}
+	emits := feedResponses(s,
+		r.created(),
+		r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, responsesFunctionCall("c1", "get_weather")),
+		r.argsDelta(0, "fc_c1", `{}`),
+		r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, responsesFunctionCall("c1", "get_weather")),
+		messageDelta(r, 120, 0, nil),
+		messageDelta(r, 0, 5, schemas.Ptr("tool_calls")),
+		r.completed(10),
+	)
+	assert.False(t, s.continues())
+
+	var types []schemas.ResponsesStreamResponseType
+	var usages [][2]int
+	for _, e := range emits {
+		types = append(types, e.event.Type)
+		if e.event.Type == "message_delta" {
+			usages = append(usages, [2]int{e.event.Response.Usage.InputTokens, e.event.Response.Usage.OutputTokens})
+		}
+	}
+	assert.Equal(t, []schemas.ResponsesStreamResponseType{
+		schemas.ResponsesStreamResponseTypeCreated,
+		schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
+		schemas.ResponsesStreamResponseTypeOutputItemDone,
+		"message_delta",
+		"message_delta",
+		schemas.ResponsesStreamResponseTypeCompleted,
+	}, types, "both message_delta events follow the released client call")
+	assert.Equal(t, [][2]int{{120, 0}, {0, 5}}, usages, "each message_delta keeps its own usage, in upstream order")
+}
+
+// BenchmarkInjectedResponsesStream_ClientCallTurn measures one Anthropic-shaped turn
+// whose client call and message_delta are held until the turn ends.
+func BenchmarkInjectedResponsesStream_ClientCallTurn(b *testing.B) {
+	src := fakeInjectedToolSource{tools: map[string]schemas.ChatTool{"tavily-search": tavilySearchTool()}, maxDepth: 4}
+	set := resolveInjectedTools(context.Background(), src, webSearchConfig(), schemas.ResponsesStreamRequest, nil)
+	r := &responsesEvents{respID: "resp_1"}
+	delta := r.ev("message_delta")
+	delta.Response = &schemas.BifrostResponsesResponse{StopReason: schemas.Ptr("tool_calls")}
+	events := []*schemas.BifrostResponsesStreamResponse{
+		r.created(),
+		r.item(schemas.ResponsesStreamResponseTypeOutputItemAdded, 0, responsesFunctionCall("c1", "get_weather")),
+		r.argsDelta(0, "fc_c1", `{}`),
+		r.item(schemas.ResponsesStreamResponseTypeOutputItemDone, 0, responsesFunctionCall("c1", "get_weather")),
+		delta,
+		r.completed(5),
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s := newInjectedResponsesStream(set)
+		for j, e := range events {
+			s.onEvent(e, j == len(events)-1)
+		}
+	}
 }
 
 // The streaming loop sends its last allowed turn without the search, as the
