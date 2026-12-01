@@ -108,6 +108,8 @@ We opened our research agent's `SendMessage` operation. The summary shows its st
 
 An ID may be absent because the operation never had it. A card fetch has no task; an authentication failure may happen before the agent creates a context.
 
+A request refused for its credentials is recorded as an error row with the status the caller received and a refusal reason, but with no caller identity or payload. See [When authentication fails](./authentication#when-authentication-fails).
+
 Agent operation timing measures the agent-facing work. Tokens and model cost belong to the correlated LLM logs; they are not separate token charges on the A2A operation itself.
 
 ### Inspect streaming work
