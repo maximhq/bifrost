@@ -1380,6 +1380,9 @@ type PermanentOAuthError struct {
 }
 
 func (e *PermanentOAuthError) Error() string {
+	if is2xxStatus(e.StatusCode) {
+		return fmt.Sprintf("permanent oauth error (status %d): %s", e.StatusCode, sanitizeTokenExchangeRejection(e.Body))
+	}
 	return fmt.Sprintf("permanent oauth error (status %d): %s", e.StatusCode, e.Body)
 }
 

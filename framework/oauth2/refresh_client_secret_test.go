@@ -205,3 +205,36 @@ func TestRefresh_2xxWithUndecodableTokenBodyDoesNotLeakIt(t *testing.T) {
 		})
 	}
 }
+
+// TestPermanentOAuthError2xxHidesBody pins that a 2xx rejection whose body
+// carries both an OAuth error code (so classifyTokenRejection returns
+// rejectionGrant or rejectionClient) and an undecodable access_token never
+// prints the raw body through PermanentOAuthError.Error().
+func TestPermanentOAuthError2xxHidesBody(t *testing.T) {
+	// Form-encoded body carries both error=invalid_grant (decoded by url.ParseQuery
+	// inside parseOAuthErrorBody when JSON fails) and access_token=SECRET-TOKEN-VALUE,
+	// or a form body where expires_in is non-numeric or access_token is empty while
+	// refresh_token/other secret fields are present:
+	for _, raw := range []string{
+		"error=invalid_grant&error_description=revoked&other_secret=SECRET-TOKEN-VALUE",
+		`{"error":"invalid_grant","access_token":"SECRET-TOKEN-VALUE","expires_in":"100% bad"}`,
+	} {
+		for _, status := range []int{http.StatusOK, http.StatusCreated} {
+			err := &PermanentOAuthError{StatusCode: status, Body: raw}
+			assert.NotContains(t, err.Error(), "SECRET-TOKEN-VALUE", "status %d", status)
+			assert.Contains(t, err.Error(), "permanent oauth error", "status %d", status)
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(raw))
+			}))
+			provider := newCachingProvider(t, newTestConfigStore(), bifrost.NewDefaultLogger(schemas.LogLevelError))
+			provider.retryBaseDelay = time.Millisecond
+			_, cErr := provider.exchangeCodeForTokensWithPKCE(context.Background(), server.URL+"/token", "code-1", "cid", "csec", "http://localhost/cb", "verifier", "")
+			server.Close()
+			require.Error(t, cErr)
+			assert.NotContains(t, cErr.Error(), "SECRET-TOKEN-VALUE", "exchangeCodeForTokensWithPKCE error for status %d", status)
+		}
+	}
+}
