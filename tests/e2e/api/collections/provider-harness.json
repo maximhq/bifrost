@@ -375804,6 +375804,304 @@
       ]
     },
     {
+      "name": "421. Gemini Responses stream sends a tool call's arguments in one delta (gemini tool call delta)",
+      "description": "Gemini returns each functionCall whole. The Responses stream converter (core/providers/gemini/responses.go, processGeminiFunctionCallPart) sends its arguments in one response.function_call_arguments.delta, and every event of the function_call item names it by a short fc_ item id. The thought signature rides only on call_id, which a replay hands back to Gemini.\n\nBefore the change the arguments were cut into 8-character deltas and each one carried the call_id (with the base64 thought signature appended) as item_id, so one tool call could reach hundreds of MB of SSE.\n\nCases: the streamed call on /v1/responses (also the producer of the replay history), on /openai/v1/responses, and on Vertex, which shares the Gemini converter; then a replay of the /v1/responses call proving the signature still round-trips through call_id.",
+      "item": [
+        {
+          "name": "gemini/gemini-3.7-flash native /v1/responses streamed tool call - gemini tool call delta",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tool call arguments arrive in one delta under a short fc_ item id', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error' || e.type === 'response.failed' || (e.response && e.response.error); });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var added = events.filter(function (e) { return e.type === 'response.output_item.added' && e.item && e.item.type === 'function_call'; });",
+                  "  pm.expect(added, 'want exactly one function_call item; got ' + added.length).to.have.lengthOf(1);",
+                  "  var item = added[0].item;",
+                  "  var itemId = item.id;",
+                  "  pm.expect(itemId, 'function_call item id').to.be.a('string');",
+                  "  pm.expect(itemId.indexOf('fc_'), 'item id must be an fc_ id, got ' + itemId.slice(0, 80)).to.equal(0);",
+                  "  pm.expect(itemId.length, 'item id is ' + itemId.length + ' chars: ' + itemId.slice(0, 80)).to.be.at.most(64);",
+                  "  pm.expect(itemId.indexOf('_ts_'), 'item id carries the thought signature: ' + itemId.slice(0, 80)).to.equal(-1);",
+                  "  pm.expect(item.call_id, 'call_id must carry the thought signature (_ts_) so a replay can return it').to.include('_ts_');",
+                  "  var outputIndex = added[0].output_index;",
+                  "  events.forEach(function (e) {",
+                  "    if (e.output_index === outputIndex && e.item_id !== undefined) {",
+                  "      pm.expect(e.item_id, e.type + ' item_id differs from output_item.added').to.equal(itemId);",
+                  "    }",
+                  "  });",
+                  "  var deltas = events.filter(function (e) { return e.type === 'response.function_call_arguments.delta' && e.output_index === outputIndex; });",
+                  "  pm.expect(deltas.length, 'want the whole arguments in one delta; got ' + deltas.length + ' deltas').to.equal(1);",
+                  "  var done = events.filter(function (e) { return e.type === 'response.function_call_arguments.done' && e.output_index === outputIndex; });",
+                  "  pm.expect(done, 'want one function_call_arguments.done').to.have.lengthOf(1);",
+                  "  pm.expect(deltas[0].delta, 'delta must equal the done arguments').to.equal(done[0].arguments);",
+                  "  var args = JSON.parse(done[0].arguments);",
+                  "  pm.expect(args.content, 'content argument').to.be.a('string');",
+                  "  pm.expect(args.content.length, 'content argument too short to tell one delta from many').to.be.at.least(200);",
+                  "  var itemDone = events.filter(function (e) { return e.type === 'response.output_item.done' && e.output_index === outputIndex; });",
+                  "  pm.expect(itemDone, 'want one output_item.done').to.have.lengthOf(1);",
+                  "  pm.expect(itemDone[0].item.id, 'output_item.done id').to.equal(itemId);",
+                  "  pm.expect(itemDone[0].item.call_id, 'output_item.done call_id').to.equal(item.call_id);",
+                  "  pm.expect(itemDone[0].item.arguments, 'output_item.done arguments').to.equal(done[0].arguments);",
+                  "  var history = [",
+                  "    { type: 'message', role: 'user', content: 'Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.' },",
+                  "    { type: 'function_call', id: itemId, call_id: item.call_id, name: item.name, arguments: done[0].arguments },",
+                  "    { type: 'function_call_output', call_id: item.call_id, output: '{\"ok\":true,\"bytes_written\":' + args.content.length + '}' }",
+                  "  ];",
+                  "  pm.collectionVariables.set('geminiToolCallDeltaHistory', JSON.stringify(history));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini/gemini-3.7-flash\",\"store\":false,\"stream\":true,\"max_output_tokens\":4096,\"reasoning\":{\"effort\":\"low\"},\"tools\":[{\"type\":\"function\",\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}],\"tool_choice\":{\"type\":\"function\",\"name\":\"write_file\"},\"input\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "gemini/gemini-3.7-flash /openai/v1/responses streamed tool call - gemini tool call delta",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tool call arguments arrive in one delta under a short fc_ item id', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error' || e.type === 'response.failed' || (e.response && e.response.error); });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var added = events.filter(function (e) { return e.type === 'response.output_item.added' && e.item && e.item.type === 'function_call'; });",
+                  "  pm.expect(added, 'want exactly one function_call item; got ' + added.length).to.have.lengthOf(1);",
+                  "  var item = added[0].item;",
+                  "  var itemId = item.id;",
+                  "  pm.expect(itemId, 'function_call item id').to.be.a('string');",
+                  "  pm.expect(itemId.indexOf('fc_'), 'item id must be an fc_ id, got ' + itemId.slice(0, 80)).to.equal(0);",
+                  "  pm.expect(itemId.length, 'item id is ' + itemId.length + ' chars: ' + itemId.slice(0, 80)).to.be.at.most(64);",
+                  "  pm.expect(itemId.indexOf('_ts_'), 'item id carries the thought signature: ' + itemId.slice(0, 80)).to.equal(-1);",
+                  "  pm.expect(item.call_id, 'call_id must carry the thought signature (_ts_) so a replay can return it').to.include('_ts_');",
+                  "  var outputIndex = added[0].output_index;",
+                  "  events.forEach(function (e) {",
+                  "    if (e.output_index === outputIndex && e.item_id !== undefined) {",
+                  "      pm.expect(e.item_id, e.type + ' item_id differs from output_item.added').to.equal(itemId);",
+                  "    }",
+                  "  });",
+                  "  var deltas = events.filter(function (e) { return e.type === 'response.function_call_arguments.delta' && e.output_index === outputIndex; });",
+                  "  pm.expect(deltas.length, 'want the whole arguments in one delta; got ' + deltas.length + ' deltas').to.equal(1);",
+                  "  var done = events.filter(function (e) { return e.type === 'response.function_call_arguments.done' && e.output_index === outputIndex; });",
+                  "  pm.expect(done, 'want one function_call_arguments.done').to.have.lengthOf(1);",
+                  "  pm.expect(deltas[0].delta, 'delta must equal the done arguments').to.equal(done[0].arguments);",
+                  "  var args = JSON.parse(done[0].arguments);",
+                  "  pm.expect(args.content, 'content argument').to.be.a('string');",
+                  "  pm.expect(args.content.length, 'content argument too short to tell one delta from many').to.be.at.least(200);",
+                  "  var itemDone = events.filter(function (e) { return e.type === 'response.output_item.done' && e.output_index === outputIndex; });",
+                  "  pm.expect(itemDone, 'want one output_item.done').to.have.lengthOf(1);",
+                  "  pm.expect(itemDone[0].item.id, 'output_item.done id').to.equal(itemId);",
+                  "  pm.expect(itemDone[0].item.call_id, 'output_item.done call_id').to.equal(item.call_id);",
+                  "  pm.expect(itemDone[0].item.arguments, 'output_item.done arguments').to.equal(done[0].arguments);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini/gemini-3.7-flash\",\"store\":false,\"stream\":true,\"max_output_tokens\":4096,\"reasoning\":{\"effort\":\"low\"},\"tools\":[{\"type\":\"function\",\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}],\"tool_choice\":{\"type\":\"function\",\"name\":\"write_file\"},\"input\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash native /v1/responses streamed tool call - gemini tool call delta",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tool call arguments arrive in one delta under a short fc_ item id', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error' || e.type === 'response.failed' || (e.response && e.response.error); });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var added = events.filter(function (e) { return e.type === 'response.output_item.added' && e.item && e.item.type === 'function_call'; });",
+                  "  pm.expect(added, 'want exactly one function_call item; got ' + added.length).to.have.lengthOf(1);",
+                  "  var item = added[0].item;",
+                  "  var itemId = item.id;",
+                  "  pm.expect(itemId, 'function_call item id').to.be.a('string');",
+                  "  pm.expect(itemId.indexOf('fc_'), 'item id must be an fc_ id, got ' + itemId.slice(0, 80)).to.equal(0);",
+                  "  pm.expect(itemId.length, 'item id is ' + itemId.length + ' chars: ' + itemId.slice(0, 80)).to.be.at.most(64);",
+                  "  pm.expect(itemId.indexOf('_ts_'), 'item id carries the thought signature: ' + itemId.slice(0, 80)).to.equal(-1);",
+                  "  pm.expect(item.call_id, 'call_id must carry the thought signature (_ts_) so a replay can return it').to.include('_ts_');",
+                  "  var outputIndex = added[0].output_index;",
+                  "  events.forEach(function (e) {",
+                  "    if (e.output_index === outputIndex && e.item_id !== undefined) {",
+                  "      pm.expect(e.item_id, e.type + ' item_id differs from output_item.added').to.equal(itemId);",
+                  "    }",
+                  "  });",
+                  "  var deltas = events.filter(function (e) { return e.type === 'response.function_call_arguments.delta' && e.output_index === outputIndex; });",
+                  "  pm.expect(deltas.length, 'want the whole arguments in one delta; got ' + deltas.length + ' deltas').to.equal(1);",
+                  "  var done = events.filter(function (e) { return e.type === 'response.function_call_arguments.done' && e.output_index === outputIndex; });",
+                  "  pm.expect(done, 'want one function_call_arguments.done').to.have.lengthOf(1);",
+                  "  pm.expect(deltas[0].delta, 'delta must equal the done arguments').to.equal(done[0].arguments);",
+                  "  var args = JSON.parse(done[0].arguments);",
+                  "  pm.expect(args.content, 'content argument').to.be.a('string');",
+                  "  pm.expect(args.content.length, 'content argument too short to tell one delta from many').to.be.at.least(200);",
+                  "  var itemDone = events.filter(function (e) { return e.type === 'response.output_item.done' && e.output_index === outputIndex; });",
+                  "  pm.expect(itemDone, 'want one output_item.done').to.have.lengthOf(1);",
+                  "  pm.expect(itemDone[0].item.id, 'output_item.done id').to.equal(itemId);",
+                  "  pm.expect(itemDone[0].item.call_id, 'output_item.done call_id').to.equal(item.call_id);",
+                  "  pm.expect(itemDone[0].item.arguments, 'output_item.done arguments').to.equal(done[0].arguments);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-3.7-flash\",\"store\":false,\"stream\":true,\"max_output_tokens\":4096,\"reasoning\":{\"effort\":\"low\"},\"tools\":[{\"type\":\"function\",\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}],\"tool_choice\":{\"type\":\"function\",\"name\":\"write_file\"},\"input\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "gemini/gemini-3.7-flash native /v1/responses replay of the streamed tool call - gemini tool call delta",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('replaying the streamed tool call returns its thought signature to Gemini', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'replay failed (a lost thought signature is a 400 on Gemini 3): ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var json = pm.response.json();",
+                  "  pm.expect(json.status, 'response status: ' + body.slice(0, 2000)).to.equal('completed');",
+                  "  var text = (json.output || []).filter(function (o) { return o.type === 'message'; }).map(function (o) {",
+                  "    return (o.content || []).map(function (c) { return c.text || ''; }).join('');",
+                  "  }).join('');",
+                  "  pm.expect(text, 'no assistant text after the tool result: ' + body.slice(0, 2000)).to.be.a('string').and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"gemini/gemini-3.7-flash\",\"store\":false,\"max_output_tokens\":2048,\"reasoning\":{\"effort\":\"low\"},\"tools\":[{\"type\":\"function\",\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}],\"tool_choice\":\"none\",\"input\":{{geminiToolCallDeltaHistory}}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "411. Bedrock Converse flat reasoning effort (bedrock effort mock) - #10414",
       "description": "Real Bifrost -> local Bedrock TLS mock. Start bedrock-endpoint-fixture.mjs with a fresh app directory, then start Bifrost using that directory and set bedrockEndpointFixture=1. The fixture enables provider-level raw_request capture. Cases verify flat effort, omitted effort, explicit none with a budget, aliases named like OpenAI models, and streamed requests. Without the fixture flag these requests are skipped, so normal sweeps never send them to AWS. See the Bedrock fixture setup in tests/e2e/api/README.md; Node must provide node:zlib.crc32. GLM 5.3 validation is modeled for none/minimal. K2 Thinking effort is omitted until Bedrock support is verified.",
       "event": [

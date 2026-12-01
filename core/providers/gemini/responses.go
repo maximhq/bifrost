@@ -2140,7 +2140,9 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 		toolUseID = part.FunctionCall.Name // Fallback to name as ID
 	}
 
-	state.ItemIDs[outputIndex] = toolUseID
+	// The item id stays short; the thought signature rides only on call_id.
+	itemID := "fc_" + schemas.GetRandomString(50)
+	state.ItemIDs[outputIndex] = itemID
 	state.ToolCallIDs[outputIndex] = toolUseID
 	state.ToolCallNames[outputIndex] = part.FunctionCall.Name
 
@@ -2163,9 +2165,9 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 		Type:           schemas.ResponsesStreamResponseTypeOutputItemAdded,
 		SequenceNumber: sequenceNumber + len(responses),
 		OutputIndex:    &outputIndex,
-		ItemID:         &toolUseID,
+		ItemID:         &itemID,
 		Item: &schemas.ResponsesMessage{
-			ID:     &toolUseID,
+			ID:     &itemID,
 			Type:   schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
 			Status: &status,
 			ResponsesToolMessage: &schemas.ResponsesToolMessage{
@@ -2185,7 +2187,7 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 		addedEvent.Item.Arguments = nil
 		args := argsJSON
 		doneItem := &schemas.ResponsesMessage{
-			ID:                   &toolUseID,
+			ID:                   &itemID,
 			Type:                 schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
 			Status:               schemas.Ptr("completed"),
 			ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: &toolUseID, Name: &part.FunctionCall.Name, Arguments: &args},
@@ -2195,7 +2197,7 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 			Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
 			SequenceNumber: sequenceNumber + len(responses),
 			OutputIndex:    &outputIndex,
-			ItemID:         &toolUseID,
+			ItemID:         &itemID,
 			Item:           doneItem,
 		})
 		delete(state.ToolArgumentBuffers, outputIndex)
@@ -2203,23 +2205,22 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 		return responses
 	}
 
-	// Generate synthetic argument deltas to simulate streaming behavior
+	// Gemini sends each function call whole, so its arguments go out in one delta.
 	if argsJSON != "" {
-		deltaEvents := generateSyntheticFunctionCallArgumentDeltas(
-			argsJSON,
-			&outputIndex,
-			&toolUseID,
-			sequenceNumber+len(responses),
-		)
-		responses = append(responses, deltaEvents...)
+		responses = append(responses, &schemas.BifrostResponsesStreamResponse{
+			Type:           schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
+			SequenceNumber: sequenceNumber + len(responses),
+			OutputIndex:    &outputIndex,
+			ItemID:         &itemID,
+			Delta:          &argsJSON,
+		})
 	}
 
-	// Gemini sends complete function calls, so emit done event after synthetic deltas
 	doneEvent := &schemas.BifrostResponsesStreamResponse{
 		Type:           schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone,
 		SequenceNumber: sequenceNumber + len(responses),
 		OutputIndex:    &outputIndex,
-		ItemID:         &toolUseID,
+		ItemID:         &itemID,
 		Arguments:      &argsJSON,
 	}
 
@@ -2229,9 +2230,9 @@ func processGeminiFunctionCallPart(part *Part, state *GeminiResponsesStreamState
 		Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
 		SequenceNumber: sequenceNumber + len(responses),
 		OutputIndex:    &outputIndex,
-		ItemID:         &toolUseID,
+		ItemID:         &itemID,
 		Item: &schemas.ResponsesMessage{
-			ID:     &toolUseID,
+			ID:     &itemID,
 			Type:   schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall),
 			Status: schemas.Ptr("completed"),
 			ResponsesToolMessage: &schemas.ResponsesToolMessage{
@@ -6189,31 +6190,4 @@ func emitAnnotationsFromGroundingSupports(
 	}
 
 	return responses
-}
-
-// generateSyntheticFunctionCallArgumentDeltas creates synthetic FunctionCallArgumentsDelta events
-// from complete JSON arguments to simulate streaming behavior for providers that don't natively stream
-func generateSyntheticFunctionCallArgumentDeltas(argumentsJSON string, outputIndex *int, itemID *string, baseSequenceNumber int) []*schemas.BifrostResponsesStreamResponse {
-	var events []*schemas.BifrostResponsesStreamResponse
-
-	// Chunk size for synthetic streaming (matching realistic streaming patterns)
-	chunkSize := 8 // Small chunks to simulate realistic streaming
-
-	// Break the JSON into chunks
-	runes := []rune(argumentsJSON)
-	for i := 0; i < len(runes); i += chunkSize {
-		end := min(i+chunkSize, len(runes))
-
-		chunk := string(runes[i:end])
-		deltaEvent := &schemas.BifrostResponsesStreamResponse{
-			Type:           schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
-			SequenceNumber: baseSequenceNumber + len(events),
-			OutputIndex:    outputIndex,
-			ItemID:         itemID,
-			Delta:          &chunk,
-		}
-		events = append(events, deltaEvent)
-	}
-
-	return events
 }
