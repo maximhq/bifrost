@@ -862,15 +862,13 @@ func (h *MCPServerHandler) AuthenticationRefusalMiddleware() schemas.BifrostHTTP
 }
 
 // refusedMCPToolCall returns the tool a refused /mcp request called, or "" unless the request
-// is a POST of a single JSON-RPC tools/call message. Only the method and tool name are read.
+// is a POST of a single JSON-RPC tools/call message (a batch has no top-level method). Only the
+// method and tool name are read.
 func refusedMCPToolCall(ctx *fasthttp.RequestCtx) string {
 	if !ctx.IsPost() {
 		return ""
 	}
 	body := refusalBody(ctx)
-	if trimmed := bytes.TrimLeft(body, " \t\r\n"); len(trimmed) == 0 || trimmed[0] != '{' {
-		return ""
-	}
 	if gjson.GetBytes(body, "method").Str != string(mcp.MethodToolsCall) {
 		return ""
 	}
