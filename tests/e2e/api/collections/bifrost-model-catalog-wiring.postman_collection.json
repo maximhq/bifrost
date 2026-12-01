@@ -342,7 +342,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [openai-add-provider-and-key]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -730,7 +730,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [openai-update-key-models]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -1260,7 +1260,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [openai-disable-reenable-key]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -1684,7 +1684,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [openai-delete-key-sibling-survives]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -2061,7 +2061,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [openai-delete-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -2357,7 +2357,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [openai-alias-resolution]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -2733,7 +2733,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [openai-blacklist-regate]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -3024,7 +3024,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [openai-multi-key-union]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -3271,7 +3271,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [openai-model-details-gating]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -3623,7 +3623,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [openai-base-models-stable]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -3869,7 +3869,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [anthropic-add-provider-and-key]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -4257,7 +4257,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [anthropic-update-key-models]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -4787,7 +4787,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [anthropic-disable-reenable-key]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -5211,7 +5211,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [anthropic-delete-key-sibling-survives]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -5588,7 +5588,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [anthropic-delete-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -5884,7 +5884,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [anthropic-alias-resolution]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -6260,7 +6260,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [anthropic-blacklist-regate]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -6551,7 +6551,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [anthropic-multi-key-union]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -6798,7 +6798,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [anthropic-model-details-gating]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -7150,7 +7150,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [anthropic-base-models-stable]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -7396,7 +7396,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [gemini-add-provider-and-key]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -7784,7 +7784,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [gemini-update-key-models]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -8314,7 +8314,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [gemini-disable-reenable-key]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -8738,7 +8738,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [gemini-delete-key-sibling-survives]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -9115,7 +9115,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [gemini-delete-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -9411,7 +9411,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [gemini-alias-resolution]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -9787,7 +9787,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [gemini-blacklist-regate]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -10078,7 +10078,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [gemini-multi-key-union]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -10325,7 +10325,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [gemini-model-details-gating]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -10677,7 +10677,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [gemini-base-models-stable]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -10945,7 +10945,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [keyless-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -11191,7 +11191,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [list-models-failing]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -11578,7 +11578,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [list-models-disabled]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }

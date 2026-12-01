@@ -10,6 +10,7 @@ import assert from "node:assert";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { MAX_POLL_ATTEMPTS } from "../runners/lib/collection-builder.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const collection = JSON.parse(
@@ -78,7 +79,10 @@ function sandbox({ responseBody = "", responseCode = 200, variables = {} } = {})
         delete vars[key];
       },
     },
-    variables: { get: (key) => (key in vars ? vars[key] : undefined) },
+    variables: {
+      get: (key) => (key in vars ? vars[key] : undefined),
+      replaceIn: (value) => value.replace(/\{\{([^{}]+)\}\}/g, (match, key) => Object.hasOwn(vars, key) ? String(vars[key]) : match),
+    },
     response: {
       code: responseCode,
       text: () => responseBody,
@@ -545,13 +549,13 @@ function statusGateSource() {
 }
 const gateSource = statusGateSource();
 
-// The sliced region asserts exactly once, as `pm.expect(pass).to.be.true`.
-function gateExpect(value) {
+// Runs the boolean assertion used by the status gate and the bounded polls.
+function booleanExpect(value, message) {
   return {
     to: {
       be: {
         get true() {
-          assert.strictEqual(value, true, "gate rejected the response");
+          assert.strictEqual(value, true, message);
           return true;
         },
       },
@@ -572,7 +576,7 @@ function runGate({ requestName, code, body = "", variables = {} }) {
       json: () => JSON.parse(body),
     },
     variables: { get: (key) => variables[key] },
-    expect: gateExpect,
+    expect: booleanExpect,
     test: (name, fn) => {
       try {
         fn();
@@ -1075,6 +1079,282 @@ function requestsIn(title) {
   assert.ok(folder, `no routing-wiring scenario named ${title}`);
   return folder.item.filter((item) => !item.item);
 }
+
+for (const [title, path, ruleSelected] of [
+  ["Stream fallback with an unconfigured primary", "v1/chat/completions", false],
+  ["A routing rule rewrites the primary model before a streamed fallback", "v1/chat/completions", true],
+  ["A routing rule rewrites the primary model before a streamed fallback", "openai/v1/chat/completions", true],
+  ["A routing rule rewrites the primary model before a streamed fallback", "v1/responses", true],
+]) {
+  test(`routing-wiring: ${title} on /${path} checks the routing headers and every SSE chunk`, () => checkStreamedFallback(title, path, ruleSelected));
+}
+
+function checkStreamedFallback(title, path, ruleSelected) {
+  const requests = requestsIn(title);
+  const request = requests.find((item) => item.request.url.path.join("/") === path);
+  assert.ok(request, "missing /" + path);
+  const body = JSON.parse(request.request.body.raw);
+  assert.equal(body.stream, true);
+  const responses = path === "v1/responses";
+  if (responses) {
+    assert.equal(typeof body.input, "string");
+    assert.ok(body.max_output_tokens >= 16);
+    assert.equal(body.messages, undefined);
+  }
+  const runId = "test";
+  const expand = (s) => s.replaceAll("{{run_id}}", runId);
+  const [requestedProvider, requestedModel] = expand(body.model).split("/");
+  let primaryProvider = requestedProvider, primaryModel = requestedModel, fallbacks = body.fallbacks;
+  if (ruleSelected) {
+    assert.equal(fallbacks, undefined, "only the rule supplies the fallback");
+    const rule = JSON.parse(expand(requests.find((item) => item.request.method === "POST" && item.request.url.path.at(-1) === "routing-rules").request.body.raw));
+    assert.equal(rule.cel_expression, `model == '${requestedModel}'`);
+    ({ provider: primaryProvider, model: primaryModel } = rule.targets[0]);
+    assert.notEqual(primaryModel, requestedModel);
+    fallbacks = rule.fallbacks;
+  } else {
+    assert.equal(body.model, "anthropic/claude-haiku-4-5");
+  }
+  const [fallbackProvider, fallbackModel] = expand(fallbacks[0]).split("/");
+  assert.notEqual(primaryProvider, fallbackProvider);
+  assert.notEqual(primaryModel, fallbackModel);
+  const keyRequest = requests.find((item) => item.request.method === "POST" && item.request.url.path.at(-1) === "keys");
+  const keyName = expand(JSON.parse(keyRequest.request.body.raw).name);
+  const routingInfo = {
+    provider: fallbackProvider,
+    model: fallbackModel,
+    key: keyName,
+    requested_provider: requestedProvider,
+    requested_model: requestedModel,
+    primary_provider: primaryProvider,
+    primary_model: primaryModel,
+    is_fallback: true,
+  };
+  const headers = Object.fromEntries(Object.entries(routingInfo).map(([field, value]) =>
+    ["x-bifrost-routing-info-" + field.replaceAll("_", "-"), String(value)]
+  ));
+  headers["content-type"] = "text/event-stream";
+  const responseEvent = (type, payload, route = routingInfo, originalModel = routingInfo.primary_model) =>
+    `event: ${type}\r\ndata: ${JSON.stringify({ type, ...payload, extra_fields: { routing_info: route, original_model_requested: originalModel } })}\r\n\r\n`;
+  const frame = (route, originalModel = routingInfo.primary_model) => responses
+    ? responseEvent("response.output_text.delta", { delta: "ok" }, route, originalModel)
+    : `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }], extra_fields: { routing_info: route, original_model_requested: originalModel } })}\r\n\r\n`;
+  const chatFrame = (fields) => "data: " + JSON.stringify({ ...fields, extra_fields: { routing_info: routingInfo, original_model_requested: routingInfo.primary_model } }) + "\r\n\r\n";
+  const chunk = frame(routingInfo);
+  const done = responses ? responseEvent("response.completed", { response: { status: "completed" } }) : "data: [DONE]\r\n\r\n";
+  const cleanupName = ruleSelected ? "cleanup: find routing rule [stream-rule-fallback]" : "cleanup: delete provider [stream-fallback-unconfigured-primary]";
+  const source = listenScript(request, "test");
+  for (const tc of [
+    { body: chunk + done },
+    { body: chunk + done, headers: { ...headers, "content-type": "Text/Event-Stream; charset=utf-8" } },
+    { body: chunk + done, headers: { ...headers, "content-type": "text/plain" }, failure: /content-type/i },
+    { body: chunk + done, headers: { ...headers, "content-type": undefined }, failure: /content-type/i },
+    { body: (chunk + done).replaceAll("\r\n", "\n") },
+    { body: (chunk + done).replaceAll("\r\n", "\r") },
+    { body: ": keepalive\r\n\r\n" + chunk.replace(',"extra_fields"', ',\r\ndata: "extra_fields"') + done },
+    { body: chunk + done.trimEnd(), failure: /incomplete SSE event/ },
+    { body: chunk + done.trimEnd() + "\r\n", failure: /incomplete SSE event/ },
+    { body: chunk + done + "data: extra", failure: /incomplete SSE event/ },
+    { body: chunk + done + "data\n: keepalive\n", failure: /incomplete SSE event/ },
+    { body: chunk + done, status: 502, failure: /route status 502/ },
+    {
+      body: chunk + done,
+      headers: { ...headers, "x-bifrost-routing-info-primary-provider": "openai" },
+      failure: /primary-provider=.*disagrees with chunk/,
+    },
+    { body: chunk + frame({ ...routingInfo, primary_provider: undefined }) + done, failure: /primary_provider=/ },
+    { body: chunk + frame({ ...routingInfo, primary_model: fallbackModel }) + done, failure: /primary_model=/ },
+    { body: chunk + frame({ ...routingInfo, key: undefined }) + done, failure: /routing_info.key=/ },
+    { body: chunk + frame({ ...routingInfo, key: "other" }) + done, failure: /routing_info.key=/ },
+    { body: chunk + done, headers: { ...headers, "x-bifrost-routing-info-key": "wrong" }, failure: /routing-info-key=.*disagrees/ },
+    { body: chunk + frame({ ...routingInfo, requested_model: fallbackModel }) + done, failure: /requested_model=/ },
+    { body: chunk + frame(routingInfo, "edited") + done, failure: /original_model_requested disagrees/ },
+    { body: chunk + frame({ ...routingInfo, is_fallback: "true" }) + done, failure: /is_fallback=/ },
+    { body: chunk + 'event: error\r\ndata: {"error":"upstream failure"}\r\n\r\n' + done, failure: /SSE error/ },
+    { body: chunk, failure: responses ? /response.completed/ : /followed by \[DONE\]/ },
+    ...(responses ? [
+      { body: chunk + done.replace("event: response.completed", "event: response.created"), failure: /event type/ },
+      { body: chunk + responseEvent("response.failed", { response: { status: "failed" } }) + done, failure: /response.failed/ },
+      { body: chunk + responseEvent("response.incomplete", { response: { status: "incomplete" } }) + done, failure: /response.incomplete/ },
+      { body: chunk + responseEvent("response.completed", { response: { status: "incomplete" } }), failure: /status/ },
+      { body: chunk + done + chunk, failure: /after response.completed/ },
+      { body: chunk + responseEvent("response.completed", { response: { status: "completed" } }, { ...routingInfo, key: "wrong" }), failure: /routing_info.key=/ },
+      { body: chunk + "data: [DONE]\r\n\r\n", failure: /unexpected \[DONE\]/ },
+    ] : [
+      { body: chunk + "event: error\r\n" + done, failure: /SSE error/ },
+      { body: chunk + chatFrame({ usage: {}, choices: [] }) + done },
+      { body: chatFrame({ usage: {}, choices: [] }) + done, failure: /no choices/ },
+      { body: chunk + chatFrame({}) + done, failure: /choices must be an array/ },
+      { body: chunk + chatFrame({ choices: {} }) + done, failure: /choices must be an array/ },
+    ]),
+  ]) {
+    const { pm, state } = sandbox({ responseBody: tc.body, responseCode: tc.status, variables: { run_id: runId } });
+    pm.response.headers = { get: (name) => (tc.headers || headers)[name] };
+    pm.execution.setNextRequest = (name) => { state.nextRequest = name; };
+    new Function("pm", source)(pm);
+    assert.equal(state.tests.length, 1);
+    if (tc.failure) {
+      assert.equal(state.tests[0].passed, false);
+      assert.match(state.tests[0].err.message, tc.failure);
+      assert.equal(state.nextRequest, cleanupName);
+    } else {
+      assert.equal(state.tests[0].passed, true, state.tests[0].err?.message);
+      assert.equal(state.nextRequest, undefined);
+    }
+  }
+}
+
+test("routing-wiring: each rule-selected stream checks its own fallback log before the next request", () => {
+  const requests = requestsIn("A routing rule rewrites the primary model before a streamed fallback");
+  const routes = requests.filter((item) => item.request.body && JSON.parse(item.request.body.raw).stream);
+  assert.equal(routes.length, 3);
+  const ids = new Set();
+  for (const route of routes) {
+    const { pm, vars } = sandbox({ variables: { run_id: "log-test" } });
+    let header;
+    pm.request.headers = { upsert: (value) => { header = value; } };
+    new Function("pm", listenScript(route, "prerequest"))(pm);
+    const log = requests[requests.indexOf(route) + 1];
+    assert.equal(log.request.url.path.join("/"), "api/logs");
+    const filter = log.request.url.query.find((p) => p.key === "parent_request_id");
+    assert.ok(filter);
+    const id = pm.variables.replaceIn(filter.value);
+    assert.equal(id, vars["reqid_stream-rule-fallback"]);
+    assert.deepEqual(header, { key: "x-request-id", value: id });
+    ids.add(id);
+    const row = { provider: "catwiring-rt-stream-rule-fallback-b-log-test", model: "gpt-4o-mini", status: "success", fallback_index: 1, selected_key_name: "catwiring-rt-stream-rule-fallback-kgood-log-test" };
+    for (const override of [{}, { provider: "primary" }, { model: "wrong" }, { status: "error" }, { fallback_index: 0 }, { selected_key_name: "wrong" }, { selected_key_name: undefined }]) {
+      const { pm, state } = sandbox({ responseBody: JSON.stringify({ logs: [{ ...row, ...override }] }),
+        variables: { run_id: "log-test", ["__poll_" + log.name]: String(MAX_POLL_ATTEMPTS) } });
+      pm.info = { requestName: log.name };
+      pm.expect = booleanExpect;
+      pm.execution.setNextRequest = (name) => { state.nextRequest = name; };
+      new Function("pm", listenScript(log, "test"))(pm);
+      assert.equal(state.tests.length, 1);
+      const ready = Object.keys(override).length === 0;
+      assert.equal(state.tests[0].passed, ready, state.tests[0].err?.message);
+      assert.equal(state.nextRequest, ready ? undefined : "cleanup: find routing rule [stream-rule-fallback]");
+    }
+  }
+  assert.equal(ids.size, routes.length);
+});
+
+test("routing-wiring: cleanup can recover a saved rule by its exact run-scoped name", () => {
+  const folder = routingWiring.item.find((item) => item.name === "A routing rule rewrites the primary model before a streamed fallback");
+  const create = folder.item.find((item) => item.request?.method === "POST" && item.request.url.path.at(-1) === "routing-rules");
+  const [find, remove, next] = folder.item.at(-1).item;
+  const name = JSON.parse(create.request.body.raw).name.replace("{{run_id}}", "cleanup-test");
+  const id = "ruleid_stream-rule-fallback";
+  assert.equal(find.request.method, "GET");
+  assert.equal(find.request.url.path.join("/"), "api/governance/routing-rules");
+  assert.equal(remove.request.method, "DELETE");
+  assert.equal(remove.request.url.path.at(-1), "{{" + id + "}}");
+  assert.match(next.name, /^cleanup: delete provider/);
+  const runStep = (item, listen, status, body, variables = {}) => {
+    const { pm, state, vars } = sandbox({ responseCode: status, responseBody: JSON.stringify(body), variables: { run_id: "cleanup-test", ...variables } });
+    pm.execution.setNextRequest = (name) => { state.nextRequest = name; };
+    new Function("pm", listenScript(item, listen))(pm);
+    return { state, vars };
+  };
+  assert.equal(runStep(folder.item[0], "prerequest", 0, {}, { [id]: "old-id" }).vars[id], undefined);
+  const saved = runStep(create, "test", 201, { rule: { id: "saved-id" } });
+  assert.deepEqual(saved.state.tests, [{ name: create.name, passed: true }]);
+  assert.equal(saved.vars[id], "saved-id");
+  assert.equal(runStep(find, "prerequest", 0, {}, saved.vars).state.skipped, true);
+  for (const [status, body] of [[500, { error: "reload failed" }], [201, { rule: {} }]]) {
+    const failed = runStep(create, "test", status, body);
+    assert.equal(failed.state.tests.length, 1);
+    assert.equal(failed.state.tests[0].passed, false);
+    assert.equal(failed.state.nextRequest, find.name);
+    assert.equal(runStep(find, "prerequest", 0, {}, failed.vars).state.skipped, false);
+  }
+  for (const found of [true, false]) {
+    const rules = [{ name: name + "-other", id: "another-run" }];
+    if (found) rules.push({ name, id: "saved-id" });
+    const lookup = runStep(find, "test", 200, { rules });
+    assert.deepEqual(lookup.state.tests, [{ name: find.name, passed: true }]);
+    assert.equal(lookup.vars[id], found ? "saved-id" : undefined);
+    assert.equal(lookup.state.nextRequest, undefined);
+    assert.equal(runStep(remove, "prerequest", 0, {}, lookup.vars).state.skipped, !found);
+  }
+  const lookupFailure = runStep(find, "test", 503, { error: "database unavailable" });
+  assert.equal(lookupFailure.state.tests.length, 1);
+  assert.equal(lookupFailure.state.tests[0].passed, false);
+  assert.match(lookupFailure.state.tests[0].err.message, /503.*database unavailable/);
+});
+
+test("routing-wiring: fallback catalog and log polls distinguish ready, incomplete and failed reads", () => {
+  const requests = requestsIn("Stream fallback with an unconfigured primary");
+  const runId = "poll-test";
+  const catalog = requests.find((item) => item.request.url.path.join("/") === "api/models");
+  const provider = catalog.request.url.query.find((param) => param.key === "provider").value.replace("{{run_id}}", runId);
+  const model = "gpt-4o-mini";
+  for (const path of ["api/models", "api/logs"]) {
+    const item = requests.find((request) => request.request.url.path.join("/") === path);
+    const script = listenScript(item, "test");
+    const catalogRead = path === "api/models";
+    const ready = catalogRead
+      ? { models: [{ provider, name: model }] }
+      : { logs: [{ provider, model, fallback_index: 1, status: "success", selected_key_name: "catwiring-rt-stream-fallback-unconfigured-primary-kgood-" + runId }] };
+    const incomplete = catalogRead
+      ? { models: [{ provider, name: "other" }, { provider: "other", name: model }] }
+      : { logs: [{ provider, model, fallback_index: 0, status: "success" }] };
+    const key = "__poll_" + item.name;
+    const check = (status, body, attempt = 0) => {
+      const { pm, state, vars } = sandbox({ responseCode: status, responseBody: body, variables: { run_id: runId, [key]: String(attempt) } });
+      pm.info = { requestName: item.name };
+      pm.expect = booleanExpect;
+      pm.execution.setNextRequest = (name) => { state.nextRequest = name; };
+      new Function("pm", script)(pm);
+      return { ...state, attempt: vars[key] };
+    };
+    const success = check(200, JSON.stringify(ready), 1);
+    assert.deepEqual(success.tests, [{ name: item.name, passed: true }], path);
+    assert.equal(success.nextRequest, undefined);
+    assert.equal(success.attempt, "0");
+    if (!catalogRead) {
+      for (const selected_key_name of [undefined, "wrong"]) {
+        const body = { logs: [{ ...ready.logs[0], selected_key_name }] };
+        const failure = check(200, JSON.stringify(body), MAX_POLL_ATTEMPTS);
+        assert.equal(failure.tests[0].passed, false);
+        assert.match(failure.tests[0].err.message, /selected_key_name=/);
+        assert.equal(failure.nextRequest, "cleanup: delete provider [stream-fallback-unconfigured-primary]");
+      }
+    }
+    const retry = check(200, JSON.stringify(incomplete));
+    assert.deepEqual(retry.tests, []);
+    assert.equal(retry.nextRequest, item.name);
+    assert.equal(retry.attempt, "1");
+    const exhausted = check(200, JSON.stringify(incomplete), MAX_POLL_ATTEMPTS);
+    assert.equal(exhausted.tests.length, 1);
+    assert.equal(exhausted.tests[0].passed, false);
+    assert.match(exhausted.tests[0].err.message, catalogRead ? /catalog does not list gpt-4o-mini/ : /no fallback attempt/);
+    assert.equal(exhausted.nextRequest, "cleanup: delete provider [stream-fallback-unconfigured-primary]");
+    for (const status of [401, 429, 500]) {
+      const failure = check(status, "upstream read failed");
+      assert.equal(failure.tests.length, 1);
+      assert.equal(failure.tests[0].passed, false);
+      assert.match(failure.tests[0].err.message, new RegExp(`HTTP ${status}: upstream read failed`));
+      assert.equal(failure.nextRequest, "cleanup: delete provider [stream-fallback-unconfigured-primary]");
+    }
+  }
+});
+
+test("routing-wiring: cleanup reports the gateway response for unexpected statuses", () => {
+  const source = scriptFor("Stream fallback with an unconfigured primary / Cleanup / cleanup: delete provider [stream-fallback-unconfigured-primary]", "test", routingWiring);
+  for (const status of [200, 204, 404, 503]) {
+    const { pm, state } = sandbox({ responseCode: status, responseBody: "database unavailable" });
+    pm.expect = (actual, message) => ({ to: { include: (expected) => assert.ok(actual.includes(expected), message) } });
+    new Function("pm", source)(pm);
+    assert.equal(state.tests.length, 1);
+    if (status === 503) {
+      assert.equal(state.tests[0].passed, false);
+      assert.match(state.tests[0].err.message, /503.*database unavailable/);
+    } else {
+      assert.equal(state.tests[0].passed, true);
+    }
+  }
+});
 
 // Each key's alias target is checked on a request pinned to that key: an unpinned request picks its
 // key at random, so a check that needs both keys to serve fails whenever every sample lands on one.

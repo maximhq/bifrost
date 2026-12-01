@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
@@ -4592,6 +4593,8 @@ func TestReleaseChannelMessage_ClearsPooledReferences_Streaming(t *testing.T) {
 	if msg.ResponseStream == nil {
 		t.Fatal("getChannelMessage should allocate ResponseStream for stream request types")
 	}
+	msg.streamForwarding = &sdkStreamForwarding{BifrostContext: msg.Context}
+	msg.fallbackPrimary = &schemas.Route{Provider: schemas.Anthropic, Model: "primary-model"}
 
 	// Simulate an undelivered stream handoff sitting in the channel.
 	streamCh := msg.ResponseStream
@@ -4607,6 +4610,9 @@ func TestReleaseChannelMessage_ClearsPooledReferences_Streaming(t *testing.T) {
 	}
 	if msg.ResponseStream != nil {
 		t.Error("releaseChannelMessage should clear the ResponseStream reference")
+	}
+	if msg.streamForwarding != nil || msg.fallbackPrimary != nil {
+		t.Error("releaseChannelMessage should clear the stream's forwarding state and fallback primary")
 	}
 	select {
 	case <-streamCh:
@@ -11441,5 +11447,2472 @@ func TestResolveRawAdvisorToolAliases_NoMatchDoesNotAllocatePerTool(t *testing.T
 	one, many := allocs(build(1)), allocs(build(200))
 	if many > one {
 		t.Fatalf("no-match allocations grew with the tools array: %.0f allocs for 1 tool, %.0f for 200", one, many)
+	}
+}
+
+type requestContextRecorder struct {
+	streamHookRecorder
+	first *schemas.BifrostContext
+}
+
+// PreLLMHook records the request root so stream tests can verify context ownership and lifetime.
+func (p *requestContextRecorder) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pre == 0 {
+		p.first = ctx.Root()
+	}
+	p.pre++
+	return req, nil, nil
+}
+
+// requestContext returns the root observed by the request's single pre-hook invocation.
+func (p *requestContextRecorder) requestContext(t *testing.T) *schemas.BifrostContext {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	require.Equal(t, 1, p.pre, "expected exactly one pre-hook invocation")
+	require.NotNil(t, p.first, "pre-hook recorded a nil request context")
+	return p.first
+}
+
+// TestLiveSessionContentRequestContext verifies that a recording stays readable
+// after the SDK returns and that closing it releases only an SDK-owned context.
+func TestLiveSessionContentRequestContext(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		explicit      bool
+		upstreamError bool
+	}{
+		{name: "sdk_context"},
+		{name: "caller_context", explicit: true},
+		{name: "upstream_error", upstreamError: true},
+		{name: "caller_upstream_error", explicit: true, upstreamError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeTail := make(chan struct{})
+			release := sync.OnceFunc(func() { close(writeTail) })
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/live/sessions/live_recording/content" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if tc.upstreamError {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"error":{"message":"recording not found"}}`)
+					return
+				}
+				w.Header().Set("Content-Type", "audio/wav")
+				_, _ = io.WriteString(w, "RIFF")
+				w.(http.Flusher).Flush()
+				select {
+				case <-writeTail:
+					_, _ = io.WriteString(w, "WAVE")
+				case <-r.Context().Done():
+				}
+			}))
+			t.Cleanup(func() {
+				release()
+				server.Close()
+			})
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, server.URL)
+			account.keys[schemas.OpenAI][0].Models = schemas.WhiteList{"*"}
+			account.configs[schemas.OpenAI].NetworkConfig.StreamIdleTimeoutInSeconds = 5
+			plugin := &requestContextRecorder{}
+			client := newStreamTestClient(t, account, plugin)
+
+			var callerCtx *schemas.BifrostContext
+			if tc.explicit {
+				callerCtx = schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+				t.Cleanup(callerCtx.Cancel)
+			}
+			recording, bifrostErr := client.LiveSessionContentRequest(callerCtx, &schemas.BifrostLiveContentRequest{
+				Provider: schemas.OpenAI, SessionID: "live_recording",
+			})
+			closed := false
+			defer func() {
+				release()
+				if !closed && recording != nil && recording.Body != nil {
+					_ = recording.Body.Close()
+				}
+			}()
+			requestCtx := plugin.requestContext(t)
+			if callerCtx == nil {
+				require.NotSame(t, client.ctx, requestCtx, "a recording needs its own request context")
+			} else {
+				require.Same(t, callerCtx, requestCtx)
+			}
+			if tc.upstreamError {
+				require.Nil(t, recording)
+				require.NotNil(t, bifrostErr)
+				require.Equal(t, new(http.StatusNotFound), bifrostErr.StatusCode)
+			} else {
+				require.Nil(t, bifrostErr)
+				require.NotNil(t, recording)
+				require.NotNil(t, recording.Body)
+				require.NoError(t, requestCtx.Err(), "the recording context ended before the body was read")
+
+				first := make([]byte, 4)
+				_, err := io.ReadFull(recording.Body, first)
+				require.NoError(t, err)
+				require.Equal(t, "RIFF", string(first))
+				release()
+				tail, err := io.ReadAll(recording.Body)
+				require.NoError(t, err)
+				require.Equal(t, "WAVE", string(tail))
+				require.NoError(t, requestCtx.Err(), "the recording context must live through EOF until Close")
+
+				err = recording.Body.Close()
+				closed = true
+				require.NoError(t, err)
+			}
+			require.NoError(t, client.ctx.Err(), "recording cleanup must leave the SDK instance active")
+			if tc.explicit {
+				require.NoError(t, callerCtx.Err(), "the caller still owns its context")
+			} else {
+				require.ErrorIs(t, requestCtx.Err(), context.Canceled)
+			}
+		})
+	}
+}
+
+type liveContentBenchmarkPlugin struct {
+	fakeRoutingPlugin
+}
+
+func (*liveContentBenchmarkPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, &schemas.LLMPluginShortCircuit{Response: &schemas.BifrostResponse{
+		LiveContentResponse: &schemas.LiveContentResponse{Body: io.NopCloser(strings.NewReader("RIFFWAVE"))},
+	}}, nil
+}
+
+// BenchmarkLiveSessionContentRequestContext isolates SDK context ownership from provider I/O.
+func BenchmarkLiveSessionContentRequestContext(b *testing.B) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 1)
+	client, err := Init(context.Background(), schemas.BifrostConfig{
+		Account: account, Logger: NewDefaultLogger(schemas.LogLevelError),
+		LLMPlugins: []schemas.LLMPlugin{&liveContentBenchmarkPlugin{fakeRoutingPlugin{name: "live-content-benchmark"}}},
+	})
+	require.NoError(b, err)
+	b.Cleanup(client.Shutdown)
+	req := &schemas.BifrostLiveContentRequest{Provider: schemas.OpenAI, SessionID: "live_recording"}
+	b.ReportAllocs()
+	for b.Loop() {
+		content, bifrostErr := client.LiveSessionContentRequest(nil, req)
+		if bifrostErr != nil {
+			b.Fatal(bifrostErr)
+		}
+		if err := content.Body.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// TestNilContextStreamLifetime checks that an owned context follows stream production, even if the caller pauses reading.
+func TestNilContextStreamLifetime(t *testing.T) {
+	for _, mode := range []string{"complete", "paused_reader", "shutdown", "caller_context"} {
+		t.Run(mode, func(t *testing.T) {
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"id\":\"nil-context\",\"object\":\"chat.completion.chunk\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n")
+				w.(http.Flusher).Flush()
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				if mode == "paused_reader" {
+					fmt.Fprint(w, "data: {\"id\":\"nil-context\",\"object\":\"chat.completion.chunk\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"}}]}\n\n")
+				}
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			t.Cleanup(server.Close)
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, server.URL)
+			account.keys[schemas.OpenAI][0].Models = schemas.WhiteList{"*"}
+			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+			plugin := &requestContextRecorder{}
+			client := newStreamTestClient(t, account, plugin)
+			t.Cleanup(unblock)
+			var callerCtx *schemas.BifrostContext
+			if mode == "caller_context" {
+				callerCtx = schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+				defer callerCtx.Cancel()
+			}
+			stream, err := client.ChatCompletionStreamRequest(callerCtx, &schemas.BifrostChatRequest{
+				Provider: schemas.OpenAI, Model: "test-model",
+				Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("test")}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			require.NotNil(t, stream)
+			ctx := plugin.requestContext(t)
+			if ctx.Err() != nil {
+				t.Fatal("context cancelled before stream consumption")
+			}
+			if callerCtx == nil {
+				require.NotSame(t, client.ctx, ctx, "a stream needs its own request context")
+			} else {
+				require.Same(t, callerCtx, ctx)
+			}
+			select {
+			case chunk, ok := <-stream:
+				if !ok || chunk == nil || chunk.BifrostError != nil {
+					t.Fatalf("lost first chunk: %v", chunk)
+				}
+				require.NotNil(t, chunk.BifrostChatResponse)
+				require.Len(t, chunk.BifrostChatResponse.Choices, 1)
+				choice := chunk.BifrostChatResponse.Choices[0].ChatStreamResponseChoice
+				require.NotNil(t, choice)
+				require.NotNil(t, choice.Delta)
+				require.Equal(t, new("hello"), choice.Delta.Content)
+			case <-time.After(5 * time.Second):
+				t.Fatal("first chunk not delivered")
+			}
+			if mode == "shutdown" {
+				client.ctx.Cancel()
+			} else {
+				unblock()
+			}
+			if mode == "paused_reader" {
+				// The provider can finish within its existing buffer. The caller
+				// reads nothing further until the owned context is released.
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Second):
+					t.Fatal("finished stream retained its context while the caller stopped reading")
+				}
+			}
+			var remaining strings.Builder
+			var terminalErr *schemas.BifrostError
+			deadline := time.After(5 * time.Second)
+		drain:
+			for {
+				select {
+				case chunk, ok := <-stream:
+					if !ok {
+						break drain
+					}
+					require.NotNil(t, chunk, "stream delivered a nil chunk before EOF")
+					require.Nil(t, terminalErr, "EOF must follow the terminal error immediately")
+					if chunk.BifrostError != nil {
+						terminalErr = chunk.BifrostError
+					} else if chat := chunk.BifrostChatResponse; chat != nil {
+						for _, choice := range chat.Choices {
+							if choice.ChatStreamResponseChoice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+								remaining.WriteString(*choice.Delta.Content)
+							}
+						}
+					}
+				case <-deadline:
+					t.Fatal("stream did not close")
+				}
+			}
+			if mode == "paused_reader" {
+				require.Equal(t, " world", remaining.String(), "buffered data must survive context cleanup")
+			}
+			if callerCtx != nil {
+				require.NoError(t, callerCtx.Err(), "caller-owned context cancelled")
+			} else {
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Second):
+					t.Fatal("stream context was not released")
+				}
+			}
+			if mode == "shutdown" {
+				require.NotNil(t, terminalErr, "shutdown after partial data must deliver a terminal error")
+				require.Equal(t, new(499), terminalErr.StatusCode)
+				require.NotNil(t, terminalErr.Error)
+				require.Equal(t, new(schemas.RequestCancelled), terminalErr.Error.Type)
+			} else {
+				require.Nil(t, terminalErr, "normal completion must end without a terminal error")
+				require.NoError(t, client.ctx.Err(), "stream cleanup must leave the SDK instance active")
+			}
+		})
+	}
+}
+
+// TestNilContextStreamShutdownAtEOF checks which event ends a relay waiting after the last successful send.
+func TestNilContextStreamShutdownAtEOF(t *testing.T) {
+	for _, eofFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("eof_first=%t", eofFirst), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				instance, shutdown := context.WithCancel(t.Context())
+				defer shutdown()
+				ctx := schemas.NewBifrostContext(instance, schemas.NoDeadline)
+				source := make(chan *schemas.BifrostStreamChunk)
+				closeSource := sync.OnceFunc(func() { close(source) })
+				defer closeSource()
+				stream := streamWithContextCleanup(ctx, source, &sdkStreamForwarding{BifrostContext: ctx})
+				last := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "last"}}
+				source <- last
+				require.Same(t, last, <-stream)
+				synctest.Wait() // The last chunk was delivered and the relay is waiting on its source.
+
+				if eofFirst {
+					closeSource()
+					shutdown()
+				} else {
+					shutdown()
+					<-ctx.Done()
+					closeSource()
+					chunk, ok := <-stream
+					require.True(t, ok)
+					require.NotNil(t, chunk)
+					require.NotNil(t, chunk.BifrostError)
+					require.NotNil(t, chunk.BifrostError.Error)
+					require.Equal(t, new(schemas.RequestCancelled), chunk.BifrostError.Error.Type)
+				}
+				chunk, ok := <-stream
+				require.False(t, ok, "expected EOF, got %+v", chunk)
+			})
+		})
+	}
+}
+
+// TestNilContextStreamShutdownWithClosedSource checks whether the last buffered send completed before shutdown.
+func TestNilContextStreamShutdownWithClosedSource(t *testing.T) {
+	for _, delivered := range []bool{true, false} {
+		t.Run(fmt.Sprintf("last_delivered=%t", delivered), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				instance, shutdown := context.WithCancel(t.Context())
+				defer shutdown()
+				ctx := schemas.NewBifrostContext(instance, schemas.NoDeadline)
+				source := make(chan *schemas.BifrostStreamChunk, 1)
+				closeSource := sync.OnceFunc(func() { close(source) })
+				defer closeSource()
+				first := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "first"}}
+				final := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "last"}}
+				source <- first
+				forwarding := &sdkStreamForwarding{BifrostContext: ctx}
+				wrapped, drained := checkedProviderRelay(t, forwarding, source, false)
+				stream := streamWithContextCleanup(ctx, wrapped, forwarding)
+				source <- final
+				synctest.Wait()
+				require.Empty(t, wrapped, "the SDK relay must hold the final chunk")
+				require.Len(t, stream, cap(stream), "the first chunk must fill the output")
+				closeSource()
+				<-drained // Both upstream sends succeeded and the provider reported EOF.
+				if delivered {
+					require.Same(t, first, <-stream) // Frees the slot for the waiting send.
+					require.Len(t, stream, 1, "the final chunk must occupy the slot before shutdown")
+				}
+				shutdown()
+				synctest.Wait()
+
+				last, ok := <-stream
+				require.True(t, ok)
+				require.NotNil(t, last)
+				if delivered {
+					require.Same(t, final, last)
+				} else {
+					require.NotNil(t, last.BifrostError)
+					require.NotNil(t, last.BifrostError.Error)
+					require.Equal(t, new(schemas.RequestCancelled), last.BifrostError.Error.Type)
+				}
+				_, ok = <-stream
+				require.False(t, ok)
+			})
+		})
+	}
+}
+
+// TestNilContextStreamTimeoutKeepsAvailableFailure checks the consumer timeout with a full buffer and a live request.
+func TestNilContextStreamTimeoutKeepsAvailableFailure(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		for _, closed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("queued=%t/closed=%t", queued, closed), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+					defer ctx.Cancel()
+					source := make(chan *schemas.BifrostStreamChunk, 1)
+					closeSource := sync.OnceFunc(func() { close(source) })
+					defer closeSource()
+					output := streamWithContextCleanup(ctx, source, &sdkStreamForwarding{BifrostContext: ctx})
+					data := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "data"}}
+					source <- data
+					synctest.Wait()
+					require.Len(t, output, 1)
+					failure := geminiBlockedStreamChunk(t)
+					wantGemini := *failure.BifrostResponsesStreamResponse.Response.Error
+					var wantErrorJSON string
+					if queued {
+						source <- data
+						synctest.Wait()
+						failure = &schemas.BifrostStreamChunk{BifrostError: createBifrostError("upstream failed", new(503), nil, false)}
+						wantErrorJSON = failure.BifrostError.String()
+					}
+					source <- failure
+					synctest.Wait()
+					if queued {
+						require.Len(t, source, 1, "the upstream failure must be queued behind the blocked send")
+					} else {
+						require.Empty(t, source, "the relay must be holding the upstream failure")
+					}
+					if closed {
+						closeSource()
+					}
+					require.NoError(t, ctx.Err())
+					time.Sleep(nilContextStreamSendTimeout + time.Millisecond)
+					synctest.Wait()
+					chunks := closedSDKStreamChunks(t, output)
+					require.Len(t, chunks, 1)
+					got := chunks[0]
+					require.Same(t, failure, got, "preserve the complete upstream event")
+					if queued {
+						require.NotNil(t, got.BifrostError)
+						require.Equal(t, wantErrorJSON, got.BifrostError.String())
+					} else {
+						requireStreamFailureDetails(t, got, wantGemini)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestSDKReaderTimeoutWithProviderCancellation checks queued and undelivered provider errors after a stalled send.
+func TestSDKReaderTimeoutWithProviderCancellation(t *testing.T) {
+	for _, dropped := range []bool{false, true} {
+		for _, ending := range []string{"reader_timeout", "upstream_499", "shutdown"} {
+			t.Run(fmt.Sprintf("dropped=%t/%s", dropped, ending), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+					defer ctx.Cancel()
+					attempt, cancel := schemas.NewBifrostContextWithCancel(ctx)
+					defer cancel()
+					forwarding := &sdkStreamForwarding{BifrostContext: attempt}
+					forwarding.StartStreamForwarding()
+					endForwarding := sync.OnceFunc(func() { forwarding.EndStreamForwarding(false) })
+					defer endForwarding()
+					source := make(chan *schemas.BifrostStreamChunk, 1)
+					defer close(source)
+					stream := streamWithContextCleanup(ctx, source, forwarding)
+					data := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "data"}}
+					source <- data
+					source <- data
+					synctest.Wait()
+					require.Len(t, stream, 1)
+					require.Empty(t, source, "the SDK must be blocked on its second send")
+
+					// The registered relay either queues the final event or reports a blocked send.
+					providerOutput := source
+					if dropped {
+						providerOutput = make(chan *schemas.BifrostStreamChunk, 1)
+					}
+					failure := &schemas.BifrostStreamChunk{BifrostError: &schemas.BifrostError{
+						StatusCode: new(499), Error: &schemas.ErrorField{Type: new(schemas.RequestCancelled), Message: "provider cancelled its job"},
+					}}
+					if ending == "upstream_499" {
+						providerOutput <- failure
+					}
+					go func() {
+						defer endForwarding()
+						<-attempt.Done()
+						if ending != "upstream_499" {
+							providerUtils.HandleStreamCancellation(attempt, passthroughPostHookRunner, providerOutput, NewNoOpLogger(), nil, nil)
+						}
+						if dropped {
+							forwarding.StreamChunkDropped(<-providerOutput)
+						}
+					}()
+					if ending == "shutdown" {
+						ctx.Cancel()
+					} else {
+						time.Sleep(nilContextStreamSendTimeout + time.Millisecond)
+					}
+					synctest.Wait()
+					chunks := closedSDKStreamChunks(t, stream)
+					require.Len(t, chunks, 1)
+					last := chunks[0]
+					require.NotNil(t, last)
+					require.NotNil(t, last.BifrostError)
+					require.NotNil(t, last.BifrostError.StatusCode)
+					require.NotNil(t, last.BifrostError.Error)
+					switch ending {
+					case "upstream_499":
+						require.Same(t, failure, last)
+						require.Equal(t, 499, *last.BifrostError.StatusCode)
+						require.Equal(t, "provider cancelled its job", last.BifrostError.Error.Message)
+					case "shutdown":
+						require.Equal(t, 499, *last.BifrostError.StatusCode)
+						require.Equal(t, new(schemas.RequestCancelled), last.BifrostError.Error.Type)
+					case "reader_timeout":
+						require.Equal(t, 504, *last.BifrostError.StatusCode)
+						require.Equal(t, new(schemas.RequestTimedOut), last.BifrostError.Error.Type)
+						require.Equal(t, "stream consumer stopped reading", last.BifrostError.Error.Message)
+					}
+				})
+			})
+		}
+	}
+}
+
+// closedSDKStreamChunks collects the buffered result once the SDK relay is quiescent.
+func closedSDKStreamChunks(t *testing.T, stream <-chan *schemas.BifrostStreamChunk) []*schemas.BifrostStreamChunk {
+	t.Helper()
+	var chunks []*schemas.BifrostStreamChunk
+	for {
+		select {
+		case chunk, ok := <-stream:
+			if !ok {
+				return chunks
+			}
+			chunks = append(chunks, chunk)
+		default:
+			t.Fatal("SDK stream must close before the raw producer")
+		}
+	}
+}
+
+// BenchmarkProviderStreamCancellation measures reporting an ordinary disconnect through the provider post-hook.
+func BenchmarkProviderStreamCancellation(b *testing.B) {
+	ctx := schemas.NewBifrostContext(b.Context(), schemas.NoDeadline)
+	ctx.Cancel()
+	output := make(chan *schemas.BifrostStreamChunk, 1)
+	logger := NewNoOpLogger()
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx.ClearValue(schemas.BifrostContextKeyStreamEndIndicator)
+		providerUtils.HandleStreamCancellation(ctx, passthroughPostHookRunner, output, logger, nil, nil)
+		<-output
+	}
+}
+
+// TestSDKBufferedSourceTerminalOrder verifies that a large provider buffer
+// keeps its own capacity while the SDK can finish with its producer still open.
+func TestSDKBufferedSourceTerminalOrder(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resumed=%t", resume), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+				defer ctx.Cancel()
+				source := make(chan *schemas.BifrostStreamChunk, 8)
+				defer close(source)
+				output := streamWithContextCleanup(ctx, source, &sdkStreamForwarding{BifrostContext: ctx})
+				first := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "first"}}
+				second := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "second"}}
+				failure := &schemas.BifrostStreamChunk{BifrostError: createBifrostError("upstream unavailable", new(503), nil, false)}
+				source <- first
+				source <- second
+				source <- failure
+				synctest.Wait()
+				require.Equal(t, 2, cap(output))
+				require.Len(t, output, 2)
+				require.Empty(t, source, "the SDK must have taken the failure before shutdown")
+				if resume {
+					require.Same(t, first, <-output)
+				}
+				ctx.Cancel()
+				synctest.Wait()
+				chunks := closedSDKStreamChunks(t, output)
+				require.Len(t, chunks, 2)
+				require.Same(t, second, chunks[0])
+				require.Same(t, failure, chunks[1])
+			})
+		})
+	}
+}
+
+// TestSDKStreamTerminalKeepsFreedSlot orders each reader handoff between the
+// initial failed terminal send and its cleanup. A producer may reuse pointers.
+func TestSDKStreamTerminalKeepsFreedSlot(t *testing.T) {
+	first := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "first"}}
+	terminal := &schemas.BifrostStreamChunk{BifrostError: createBifrostError("terminal", new(503), nil, false)}
+	for _, second := range []*schemas.BifrostStreamChunk{first, {BifrostChatResponse: &schemas.BifrostChatResponse{ID: "second"}}} {
+		for reads := range 3 {
+			t.Run(fmt.Sprintf("same=%t/reads=%d", first == second, reads), func(t *testing.T) {
+				output := make(chan *schemas.BifrostStreamChunk, 2)
+				output <- first
+				output <- second
+				select {
+				case output <- terminal:
+					t.Fatal("terminal send must encounter a full buffer")
+				default:
+				}
+				if reads > 0 {
+					require.Same(t, first, <-output)
+				}
+				if reads == 2 {
+					require.Same(t, second, <-output)
+				}
+				sendTerminalAfterFullBuffer(output, second, terminal)
+				close(output)
+				chunks := closedSDKStreamChunks(t, output)
+				if reads < 2 {
+					require.Len(t, chunks, 2)
+					require.Same(t, second, chunks[0])
+				} else {
+					require.Len(t, chunks, 1)
+				}
+				require.Same(t, terminal, chunks[len(chunks)-1])
+			})
+		}
+	}
+}
+
+// requireStreamFailureDetails checks the delivered error against its value before handoff.
+func requireStreamFailureDetails(t *testing.T, chunk *schemas.BifrostStreamChunk, want schemas.ResponsesResponseError) {
+	t.Helper()
+	require.NotNil(t, chunk.BifrostResponsesStreamResponse)
+	require.Equal(t, schemas.ResponsesStreamResponseTypeFailed, chunk.BifrostResponsesStreamResponse.Type)
+	require.NotNil(t, chunk.BifrostResponsesStreamResponse.Response)
+	require.Equal(t, &want, chunk.BifrostResponsesStreamResponse.Response.Error)
+}
+
+// checkedProviderRelay starts the production ordinary or preamble forwarder for a test stream.
+func checkedProviderRelay(t *testing.T, ctx context.Context, source chan *schemas.BifrostStreamChunk, preamble bool) (chan *schemas.BifrostStreamChunk, <-chan struct{}) {
+	t.Helper()
+	var wrapped chan *schemas.BifrostStreamChunk
+	var drained <-chan struct{}
+	var err *schemas.BifrostError
+	if preamble {
+		wrapped, drained, err = providerUtils.CheckStreamPreambleForError(ctx, t.Name(), source, nil)
+	} else {
+		wrapped, drained, err = providerUtils.CheckFirstStreamChunkForError(ctx, source)
+	}
+	require.Nil(t, err)
+	require.NotNil(t, wrapped, "nonempty input must produce a stream")
+	require.NotNil(t, drained, "the provider relay must expose its completion channel")
+	return wrapped, drained
+}
+
+// TestNilContextStreamShutdownThroughProviderRelay exercises shutdown and reader timeout with both relays full.
+func TestNilContextStreamShutdownThroughProviderRelay(t *testing.T) {
+	blocked := geminiBlockedStreamChunk(t)
+	wantFailure := *blocked.BifrostResponsesStreamResponse.Response.Error
+	for _, preamble := range []bool{false, true} {
+		for _, ending := range []string{"eof", "interrupted", "response.failed", "reader_timeout", "reader_timeout_with_failure"} {
+			t.Run(fmt.Sprintf("preamble=%t/%s", preamble, ending), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					sdk := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+					defer sdk.Cancel()
+					upstream, stopUpstream := schemas.NewBifrostContextWithCancel(sdk)
+					defer stopUpstream()
+					forwarding := &sdkStreamForwarding{BifrostContext: upstream}
+					source := make(chan *schemas.BifrostStreamChunk, 1)
+					closeSource := sync.OnceFunc(func() { close(source) })
+					defer closeSource()
+					data := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "partial"}}
+					tail := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "last"}}
+					source <- data
+					wrapped, done := checkedProviderRelay(t, forwarding, source, preamble)
+					stream := streamWithContextCleanup(sdk, wrapped, forwarding)
+					require.Same(t, data, <-stream)
+
+					// One chunk fills each output and each relay holds one blocked send.
+					for range 3 {
+						source <- data
+					}
+					hasFailure := ending == "response.failed" || ending == "reader_timeout_with_failure"
+					readerTimeout := ending == "reader_timeout" || ending == "reader_timeout_with_failure"
+					if hasFailure {
+						source <- blocked
+					} else {
+						source <- tail
+					}
+					if !readerTimeout {
+						closeSource()
+					}
+					synctest.Wait()
+					require.Empty(t, source)
+					require.Len(t, wrapped, 1)
+					require.Len(t, stream, 1)
+					if ending == "eof" {
+						for range 3 {
+							require.Same(t, data, <-stream)
+						}
+						<-done
+						synctest.Wait() // The last chunk is in the SDK's output.
+						sdk.Cancel()
+						require.Same(t, tail, <-stream)
+						_, ok := <-stream
+						require.False(t, ok)
+						return
+					}
+					if readerTimeout {
+						// The provider holds the final event. Leave its producer open
+						// until the SDK has reported the outcome of the blocked send.
+						time.Sleep(nilContextStreamSendTimeout + time.Millisecond)
+						synctest.Wait()
+					} else {
+						// The SDK must learn the upstream close reason while its own context is live.
+						stopUpstream()
+						<-done
+					}
+					var received []*schemas.BifrostStreamChunk
+					if readerTimeout {
+						received = closedSDKStreamChunks(t, stream)
+					} else {
+						for chunk := range stream {
+							received = append(received, chunk)
+						}
+					}
+					require.NotEmpty(t, received)
+					last := received[len(received)-1]
+					require.NotNil(t, last)
+					for _, chunk := range received[:len(received)-1] {
+						require.Same(t, data, chunk)
+					}
+					if hasFailure {
+						require.Same(t, blocked, last)
+						requireStreamFailureDetails(t, last, wantFailure)
+						return
+					}
+					require.NotNil(t, last.BifrostError, "interrupted upstream forwarding must not end in clean EOF")
+					require.NotNil(t, last.BifrostError.Error)
+					if readerTimeout {
+						require.Equal(t, new(504), last.BifrostError.StatusCode)
+						require.Equal(t, new(schemas.RequestTimedOut), last.BifrostError.Error.Type)
+						return
+					}
+					require.Equal(t, new(499), last.BifrostError.StatusCode)
+					require.Equal(t, new(schemas.RequestCancelled), last.BifrostError.Error.Type)
+					require.ErrorIs(t, last.BifrostError.Error.Error, context.Canceled)
+				})
+			})
+		}
+	}
+}
+
+// pausedProviderRelay pauses one handoff while the SDK observes cancellation on the same context.
+type pausedProviderRelay struct {
+	*sdkStreamForwarding
+	phase  string
+	armed  atomic.Bool
+	paused chan struct{}
+	resume chan struct{}
+}
+
+// pauseAt blocks the selected handoff once, after the test has armed it.
+func (f *pausedProviderRelay) pauseAt(phase string) {
+	if f.phase == phase && f.armed.Swap(false) {
+		close(f.paused)
+		<-f.resume
+	}
+}
+
+// requirePaused checks that the relay reached the expected handoff inside the test bubble.
+func (f *pausedProviderRelay) requirePaused(t *testing.T) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case <-f.paused:
+	default:
+		t.Fatalf("provider relay did not pause at %q", f.phase)
+	}
+}
+
+// Done pauses evaluation of the send select after the relay has taken the raw event.
+func (f *pausedProviderRelay) Done() <-chan struct{} {
+	f.pauseAt("received")
+	return f.sdkStreamForwarding.Done()
+}
+
+// StreamChunkDropped pauses publication of a failed send.
+func (f *pausedProviderRelay) StreamChunkDropped(chunk *schemas.BifrostStreamChunk) {
+	f.pauseAt("dropped")
+	f.sdkStreamForwarding.StreamChunkDropped(chunk)
+}
+
+// EndStreamForwarding pauses after the raw EOF and before it reaches the SDK.
+func (f *pausedProviderRelay) EndStreamForwarding(eof bool) {
+	if eof {
+		f.pauseAt("eof")
+	}
+	f.sdkStreamForwarding.EndStreamForwarding(eof)
+}
+
+// TestNilContextStreamShutdownSharedContext orders shutdown against each provider handoff.
+func TestNilContextStreamShutdownSharedContext(t *testing.T) {
+	failed := geminiBlockedStreamChunk(t)
+	wantFailure := *failed.BifrostResponsesStreamResponse.Response.Error
+	for _, preamble := range []bool{false, true} {
+		for _, phase := range []string{"received", "dropped", "eof", "idle"} {
+			t.Run(fmt.Sprintf("preamble=%t/%s", preamble, phase), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+					defer ctx.Cancel()
+					forwarding := &sdkStreamForwarding{
+						BifrostContext: ctx,
+						requestType:    schemas.ResponsesStreamRequest,
+						routingInfo:    schemas.RoutingInfo{Provider: schemas.Gemini, Model: "served-model"},
+					}
+					observer := &pausedProviderRelay{sdkStreamForwarding: forwarding, phase: phase, paused: make(chan struct{}), resume: make(chan struct{})}
+					release := sync.OnceFunc(func() { close(observer.resume) })
+					defer release()
+					raw := make(chan *schemas.BifrostStreamChunk, 1)
+					closeRaw := sync.OnceFunc(func() { close(raw) })
+					defer closeRaw()
+					data := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "partial"}}
+					raw <- data
+					wrapped, drained := checkedProviderRelay(t, observer, raw, preamble)
+					stream := streamWithContextCleanup(ctx, wrapped, forwarding)
+					require.Same(t, data, <-stream)
+					synctest.Wait() // The provider is waiting for the next input.
+					observer.armed.Store(true)
+
+					switch phase {
+					case "received":
+						raw <- failed
+						observer.requirePaused(t)
+						require.Empty(t, raw, "the provider relay must already own the failure")
+					case "dropped":
+						for range 3 {
+							raw <- data
+						}
+						raw <- failed
+						synctest.Wait()
+						require.Empty(t, raw)
+						require.Len(t, wrapped, cap(wrapped))
+						require.Len(t, stream, cap(stream))
+					case "eof":
+						closeRaw()
+						observer.requirePaused(t)
+					}
+
+					ctx.Cancel()
+					if phase == "dropped" {
+						observer.requirePaused(t)
+					} else {
+						synctest.Wait()
+					}
+					release()
+					synctest.Wait()
+
+					if phase != "eof" {
+						select {
+						case last, ok := <-stream:
+							require.True(t, ok)
+							require.NotNil(t, last)
+							if phase == "idle" {
+								require.NotNil(t, last.BifrostError)
+								require.Equal(t, new(499), last.BifrostError.StatusCode)
+								require.Equal(t, forwarding.requestType, last.BifrostError.ExtraFields.RequestType)
+								require.Equal(t, forwarding.routingInfo, last.BifrostError.ExtraFields.RoutingInfo)
+							} else {
+								require.Same(t, failed, last)
+								requireStreamFailureDetails(t, last, wantFailure)
+							}
+						default:
+							t.Fatal("SDK waited for the raw producer to close")
+						}
+					}
+					select {
+					case _, ok := <-stream:
+						require.False(t, ok, "expected EOF after the last delivered chunk")
+					default:
+						t.Fatal("SDK output is still open")
+					}
+					if phase != "eof" {
+						select {
+						case <-drained:
+							t.Fatal("cleanup finished with the raw producer still open")
+						default:
+						}
+						closeRaw()
+					}
+					<-drained
+				})
+			})
+		}
+	}
+}
+
+// TestNilContextStreamShutdownDuringPreambleReplay preserves the event that committed the stream.
+func TestNilContextStreamShutdownDuringPreambleReplay(t *testing.T) {
+	failed := geminiBlockedStreamChunk(t)
+	wantFailure := *failed.BifrostResponsesStreamResponse.Response.Error
+	synctest.Test(t, func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+		defer ctx.Cancel()
+		forwarding := &sdkStreamForwarding{BifrostContext: ctx}
+		raw := make(chan *schemas.BifrostStreamChunk)
+		stopProducer := make(chan struct{})
+		defer close(stopProducer)
+		metadata := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "metadata"}}
+		go func() {
+			defer close(raw)
+			for _, event := range []*schemas.BifrostStreamChunk{metadata, metadata, failed} {
+				select {
+				case raw <- event:
+				case <-stopProducer:
+					return
+				}
+			}
+			// The SDK must finish while the raw producer is still open.
+			<-stopProducer
+		}()
+		wrapped, _, err := providerUtils.CheckStreamPreambleForError(forwarding, t.Name(), raw, func(chunk *schemas.BifrostStreamChunk) bool {
+			return chunk == metadata
+		})
+		require.Nil(t, err)
+		require.NotNil(t, wrapped, "the committing failure must produce a stream")
+		synctest.Wait()
+		require.Len(t, wrapped, 1, "the second preamble send must be blocked ahead of the failure")
+		ctx.Cancel()
+		synctest.Wait()
+		stream := streamWithContextCleanup(ctx, wrapped, forwarding)
+		synctest.Wait()
+		var last *schemas.BifrostStreamChunk
+		var failures int
+	drain:
+		for {
+			select {
+			case chunk, ok := <-stream:
+				if !ok {
+					break drain
+				}
+				last = chunk
+				if isSDKStreamError(chunk) {
+					failures++
+				}
+			default:
+				t.Fatal("SDK stream remained open while the preamble producer was still running")
+			}
+		}
+		require.Same(t, failed, last)
+		requireStreamFailureDetails(t, last, wantFailure)
+		require.Equal(t, 1, failures)
+	})
+}
+
+// pendingPluginResult short-circuits a request and can pause error recovery in its post-hook.
+type pendingPluginResult struct {
+	streamHookRecorder
+	raw          chan *schemas.BifrostStreamChunk
+	immediateErr *schemas.BifrostError
+	entered      chan struct{}
+	resume       chan struct{}
+}
+
+// PreLLMHook supplies the plugin's stream or its immediate error.
+func (p *pendingPluginResult) PreLLMHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return nil, &schemas.LLMPluginShortCircuit{Stream: p.raw, Error: p.immediateErr}, nil
+}
+
+// PostLLMHook holds a recoverable error until the test has observed SDK shutdown.
+func (p *pendingPluginResult) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if err != nil && p.entered != nil {
+		close(p.entered)
+		<-p.resume
+		return &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{ID: "recovered"}}, nil, nil
+	}
+	return resp, err, nil
+}
+
+// TestNilContextPluginStreamClosure holds the SDK's next read until the plugin has closed its output.
+func TestNilContextPluginStreamClosure(t *testing.T) {
+	t.Run("closed_before_next_receive", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+		defer ctx.Cancel()
+		forwarding := &sdkStreamForwarding{BifrostContext: ctx}
+		source := make(chan *schemas.BifrostStreamChunk, 1)
+		last := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "last"}}
+		source <- last
+		chunk, ok := forwarding.receivePluginChunk(source)
+		require.True(t, ok)
+		require.Same(t, last, chunk)
+		close(source)
+		ctx.Cancel()
+		_, ok = forwarding.receivePluginChunk(source)
+		require.False(t, ok)
+		failure, interrupted := forwarding.stop(true)
+		require.Nil(t, failure)
+		require.False(t, interrupted, "a ready plugin EOF must survive shutdown between receives")
+	})
+	for _, ending := range []string{"cancelled", "normal", "upstream_error"} {
+		t.Run(ending, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sdk := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+				defer sdk.Cancel()
+				ctx, cancelPlugin := schemas.NewBifrostContextWithCancel(sdk)
+				defer cancelPlugin()
+				forwarding := &sdkStreamForwarding{BifrostContext: ctx}
+				plugin := &pendingPluginResult{raw: make(chan *schemas.BifrostStreamChunk, 2)}
+				account := NewMockAccount()
+				account.AddProvider(schemas.OpenAI, 1, 1)
+				client := newStreamTestClient(t, account, plugin)
+				head := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "partial"}}
+				tail := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "next"}}
+				if ending == "upstream_error" {
+					tail = &schemas.BifrostStreamChunk{BifrostError: createBifrostError("upstream unavailable", new(503), nil, false)}
+				}
+				plugin.raw <- head
+				plugin.raw <- tail
+				finish := make(chan struct{})
+				go func() {
+					// On normal completion, close the source and cancel immediately, before
+					// the relay that was waiting for the next event needs to run again.
+					defer cancelPlugin()
+					defer close(plugin.raw)
+					select {
+					case <-ctx.Done():
+					case <-finish:
+					}
+				}()
+				wrapped, err := client.tryStreamRequest(ctx, &schemas.BifrostRequest{
+					RequestType: schemas.ChatCompletionStreamRequest,
+					ChatRequest: &schemas.BifrostChatRequest{
+						Provider: schemas.OpenAI, Model: "test-model",
+						Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("test")}}},
+					},
+				}, 0, forwarding, nil)
+				require.Nil(t, err)
+				require.NotNil(t, wrapped)
+				stream := streamWithContextCleanup(sdk, wrapped, forwarding)
+				synctest.Wait()
+				require.Len(t, stream, 1, "the partial chunk must fill the SDK output")
+
+				// Keep the SDK blocked sending the second chunk. It can learn why the
+				// plugin ended only from the relay's already-closed output on its next read.
+				if ending == "normal" {
+					close(finish)
+				} else {
+					cancelPlugin()
+				}
+				synctest.Wait()
+				select {
+				case _, open := <-wrapped:
+					require.False(t, open, "the plugin relay must have finished both sends")
+				default:
+					t.Fatal("plugin relay did not close its output")
+				}
+				first, ok := <-stream
+				require.True(t, ok)
+				require.NotNil(t, first)
+				require.Same(t, head.BifrostChatResponse, first.BifrostChatResponse)
+				synctest.Wait() // A terminal error may replace the unread second data chunk.
+				require.Len(t, stream, 1, "the SDK must have queued its final chunk")
+				last, ok := <-stream
+				require.True(t, ok)
+				require.NotNil(t, last)
+				switch ending {
+				case "normal":
+					require.Same(t, tail.BifrostChatResponse, last.BifrostChatResponse)
+				case "upstream_error":
+					require.Same(t, tail.BifrostError, last.BifrostError)
+				default:
+					require.NotNil(t, last.BifrostError, "plugin cancellation must reach the SDK before EOF")
+					require.NotNil(t, last.BifrostError.Error)
+					require.Equal(t, new(499), last.BifrostError.StatusCode)
+					require.Equal(t, new(schemas.RequestCancelled), last.BifrostError.Error.Type)
+					require.ErrorIs(t, last.BifrostError.Error.Error, context.Canceled)
+					require.Equal(t, first.BifrostChatResponse.ExtraFields.RoutingInfo, last.BifrostError.ExtraFields.RoutingInfo)
+					require.Equal(t, schemas.ChatCompletionStreamRequest, last.BifrostError.ExtraFields.RequestType)
+				}
+				select {
+				case _, ok = <-stream:
+					require.False(t, ok, "expected EOF after the final chunk")
+				default:
+					t.Fatal("SDK output remained open after the plugin relay closed")
+				}
+			})
+		})
+	}
+}
+
+// blockedStreamCloseTracer holds closure bookkeeping after the relay sees the source EOF.
+type blockedStreamCloseTracer struct {
+	schemas.NoOpTracer
+	closing chan struct{}
+	resume  chan struct{}
+}
+
+// CreateTrace makes the relay run the tracer's stream close bookkeeping.
+func (t *blockedStreamCloseTracer) CreateTrace(string, ...string) string { return "plugin-stream" }
+
+// GetAccumulatedChunks blocks the final trace lookup while the SDK shuts down.
+func (t *blockedStreamCloseTracer) GetAccumulatedChunks(string) (*schemas.BifrostResponse, int64, int) {
+	close(t.closing)
+	<-t.resume
+	return nil, 0, 0
+}
+
+// TestNilContextPluginStreamEOFBeforeTraceCleanup verifies completed delivery stays EOF
+// when shutdown arrives before close bookkeeping finishes.
+func TestNilContextPluginStreamEOFBeforeTraceCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plugin := &pendingPluginResult{raw: make(chan *schemas.BifrostStreamChunk, 1)}
+		tracer := &blockedStreamCloseTracer{closing: make(chan struct{}), resume: make(chan struct{})}
+		defer close(tracer.resume)
+		account := NewMockAccount()
+		account.AddProvider(schemas.OpenAI, 1, 1)
+		client := newStreamTestClient(t, account, plugin)
+		client.SetTracer(tracer)
+		head := &schemas.BifrostChatResponse{ID: "last"}
+		plugin.raw <- &schemas.BifrostStreamChunk{BifrostChatResponse: head}
+		close(plugin.raw)
+		stream, err := client.ChatCompletionStreamRequest(nil, &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI, Model: "test-model",
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("test")}}},
+		})
+		require.Nil(t, err)
+		require.NotNil(t, stream)
+		first, ok := <-stream
+		require.True(t, ok)
+		require.NotNil(t, first)
+		require.Same(t, head, first.BifrostChatResponse)
+		synctest.Wait()
+		select {
+		case <-tracer.closing:
+		default:
+			t.Fatal("plugin EOF did not reach trace cleanup")
+		}
+		client.ctx.Cancel()
+		synctest.Wait()
+		select {
+		case last, open := <-stream:
+			require.False(t, open, "completed stream should return EOF during shutdown, got %v", last)
+		default:
+			t.Fatal("SDK waited for trace cleanup instead of returning EOF")
+		}
+	})
+}
+
+// TestNilContextStreamShutdownDuringPluginHook checks cancellation before a plugin publishes a result.
+func TestNilContextStreamShutdownDuringPluginHook(t *testing.T) {
+	for _, serving := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic} {
+		t.Run(string(serving), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				plugin := &pendingPluginResult{raw: make(chan *schemas.BifrostStreamChunk), entered: make(chan struct{}), resume: make(chan struct{})}
+				defer close(plugin.raw)
+				defer close(plugin.resume)
+				account := NewMockAccount()
+				account.AddProvider(schemas.OpenAI, 1, 1)
+				req := &schemas.BifrostChatRequest{
+					Provider: schemas.OpenAI, Model: "test-model",
+					Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("test")}}},
+				}
+				wantRoute := schemas.RoutingInfo{Provider: serving, Model: "plugin-model", RequestedProvider: req.Provider, RequestedModel: req.Model}
+				var plugins []schemas.LLMPlugin
+				wantOriginal := wantRoute.Model
+				if serving != req.Provider {
+					account.AddProvider(serving, 1, 1)
+					req.Fallbacks = []schemas.Fallback{{Provider: serving, Model: "fallback-model"}}
+					plugins = append(plugins, &primaryRefusingPlugin{refuses: req.Provider})
+					wantRoute.IsFallback = true
+					wantRoute.PrimaryProvider, wantRoute.PrimaryModel = new(req.Provider), new(req.Model)
+					wantOriginal = req.Model
+				}
+				plugins = append(plugins, &fallbackModelRewritingPlugin{provider: serving, model: wantRoute.Model}, plugin)
+				client := newStreamTestClient(t, account, plugins...)
+				stream, err := client.ChatCompletionStreamRequest(nil, req)
+				require.Nil(t, err)
+				require.NotNil(t, stream)
+				plugin.raw <- &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "partial"}}
+				first, ok := <-stream
+				require.True(t, ok)
+				require.NotNil(t, first)
+				require.NotNil(t, first.BifrostChatResponse)
+				require.Equal(t, "partial", first.BifrostChatResponse.ID)
+				fields := first.BifrostChatResponse.ExtraFields
+				require.Equal(t, schemas.ChatCompletionStreamRequest, fields.RequestType)
+				require.Equal(t, wantRoute, fields.RoutingInfo)
+				require.Equal(t, serving, fields.Provider)
+				require.Equal(t, wantOriginal, fields.OriginalModelRequested)
+				require.Equal(t, wantRoute.Model, fields.ResolvedModelUsed)
+				plugin.raw <- &schemas.BifrostStreamChunk{BifrostError: createBifrostError("unprocessed", new(503), nil, false)}
+				synctest.Wait()
+				select {
+				case <-plugin.entered:
+				default:
+					t.Fatal("plugin post-hook did not receive the upstream error")
+				}
+				client.ctx.Cancel()
+				synctest.Wait()
+				select {
+				case last, ok := <-stream:
+					require.True(t, ok, "shutdown must deliver a terminal chunk before EOF")
+					require.NotNil(t, last)
+					require.NotNil(t, last.BifrostError)
+					require.Equal(t, new(499), last.BifrostError.StatusCode)
+					require.NotNil(t, last.BifrostError.Error)
+					require.Equal(t, new(schemas.RequestCancelled), last.BifrostError.Error.Type)
+					require.ErrorIs(t, last.BifrostError.Error.Error, context.Canceled)
+					require.Equal(t, fields.RequestType, last.BifrostError.ExtraFields.RequestType)
+					require.Equal(t, fields.RoutingInfo, last.BifrostError.ExtraFields.RoutingInfo)
+					require.Equal(t, fields.Provider, last.BifrostError.ExtraFields.Provider)
+					require.Equal(t, fields.OriginalModelRequested, last.BifrostError.ExtraFields.OriginalModelRequested)
+					require.Equal(t, fields.ResolvedModelUsed, last.BifrostError.ExtraFields.ResolvedModelUsed)
+				default:
+					t.Fatal("SDK waited for the plugin post-hook")
+				}
+				synctest.Wait()
+				select {
+				case extra, ok := <-stream:
+					require.False(t, ok, "expected EOF after the shutdown error, got %v", extra)
+				default:
+					t.Fatal("SDK waited for the plugin post-hook before closing the stream")
+				}
+			})
+		})
+	}
+}
+
+// copyingStreamModelRewriter returns a new chat request while leaving its input unchanged.
+type copyingStreamModelRewriter struct{ fallbackModelRewritingPlugin }
+
+func (p *copyingStreamModelRewriter) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	chat := *req.ChatRequest
+	return p.fallbackModelRewritingPlugin.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: req.RequestType, ChatRequest: &chat})
+}
+
+// editingFallbackChunkPlugin edits the first chunk's primary model through its route pointer.
+type editingFallbackChunkPlugin struct {
+	pendingPluginResult
+	seen []string
+}
+
+// PostLLMHook records what each chunk sees before changing the first one in place.
+func (p *editingFallbackChunkPlugin) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if resp != nil && resp.ChatResponse != nil {
+		if model := resp.ChatResponse.ExtraFields.RoutingInfo.PrimaryModel; model != nil {
+			p.seen = append(p.seen, *model)
+			if len(p.seen) == 1 {
+				*model = "hook edit"
+			}
+		}
+	}
+	return resp, err, nil
+}
+
+// TestPluginFallbackChunksOwnRoute checks the post-hook, client chunks and header snapshot independently.
+func TestPluginFallbackChunksOwnRoute(t *testing.T) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 1)
+	plugin := &editingFallbackChunkPlugin{}
+	plugin.raw = make(chan *schemas.BifrostStreamChunk, 2)
+	for _, id := range []string{"first", "second"} {
+		resp := &schemas.BifrostChatResponse{ID: id}
+		resp.ExtraFields.RoutingInfo.ServerSideFallbackModel = new("server-" + id)
+		plugin.raw <- &schemas.BifrostStreamChunk{BifrostChatResponse: resp}
+	}
+	close(plugin.raw)
+	client := newStreamTestClient(t, account, plugin)
+	ctx := schemas.NewBifrostContext(t.Context(), time.Now().Add(5*time.Second))
+	defer ctx.Cancel()
+	stream, err := client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{
+		Provider: schemas.Anthropic, Model: "primary", Fallbacks: []schemas.Fallback{{Provider: schemas.OpenAI, Model: "served"}},
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("test")}}},
+	})
+	require.Nil(t, err)
+	require.NotNil(t, stream)
+	var delivered []*string
+	for chunk := range stream {
+		require.NotNil(t, chunk)
+		require.NotNil(t, chunk.BifrostChatResponse)
+		fields := chunk.BifrostChatResponse.ExtraFields
+		require.Equal(t, new("primary"), fields.RoutingInfo.PrimaryModel)
+		require.Equal(t, "primary", fields.OriginalModelRequested)
+		require.Equal(t, new("server-"+chunk.BifrostChatResponse.ID), fields.RoutingInfo.ServerSideFallbackModel)
+		delivered = append(delivered, fields.RoutingInfo.PrimaryModel)
+	}
+	require.Equal(t, []string{"primary", "primary"}, plugin.seen)
+	require.Len(t, delivered, 2)
+	*delivered[0] = "client edit"
+	require.Equal(t, "primary", *delivered[1])
+	headers, ok := ctx.Value(schemas.BifrostContextKeyRoutingInfo).(schemas.RoutingInfo)
+	require.True(t, ok)
+	require.Equal(t, new("primary"), headers.PrimaryModel)
+}
+
+// TestPluginStreamPreservesUpstreamError checks how a rewritten plugin route fills missing error attribution.
+func TestPluginStreamPreservesUpstreamError(t *testing.T) {
+	for _, tc := range []struct {
+		attribution string
+		immediate   bool
+	}{
+		{"upstream", false}, {"legacy", false},
+		{"type_only", false}, {"type_only", true},
+		{"route_only", false}, {"route_only", true},
+		{"requested_only", false}, {"requested_only", true},
+		{"replacement", false}, {"replacement", true},
+	} {
+		t.Run(fmt.Sprintf("%s/immediate=%t", tc.attribution, tc.immediate), func(t *testing.T) {
+			account := NewMockAccount()
+			account.AddProvider(schemas.OpenAI, 1, 1)
+			plugin := &responseRouteRecorder{}
+			upstream := createBifrostError("upstream unavailable", new(503), new("upstream_unavailable"), false)
+			delivered := upstream
+			if tc.attribution == "upstream" || tc.attribution == "type_only" {
+				upstream.ExtraFields.RequestType = schemas.ResponsesStreamRequest
+			}
+			switch tc.attribution {
+			case "legacy":
+				upstream.ExtraFields.OriginalModelRequested = "upstream-model"
+			case "upstream", "route_only":
+				route := schemas.RoutingInfo{Provider: schemas.Gemini, Model: "upstream-model"}
+				if tc.attribution == "upstream" {
+					route.ResolvedKeyAlias = &schemas.ResolvedKeyAlias{ModelID: "wire-model", ModelName: new("catalog-model")}
+				}
+				upstream.PopulateRoutingInfo(route)
+			case "requested_only":
+				upstream.ExtraFields.RoutingInfo.RequestedModel = "upstream-request"
+				if tc.immediate {
+					upstream.ExtraFields.RoutingInfo.RequestedProvider = schemas.Vertex
+				}
+			case "replacement":
+				delivered = createBifrostError("upstream unavailable", new(503), new("upstream_unavailable"), false)
+				delivered.PopulateRoutingInfo(schemas.RoutingInfo{Provider: schemas.Gemini, Model: "replacement-model"})
+				if tc.immediate {
+					delivered.ExtraFields.RequestType = schemas.ResponsesStreamRequest
+				}
+				plugin.replacement = delivered
+			}
+			want := upstream.ExtraFields
+			want.RoutingInfo = want.RoutingInfo.Clone()
+			if want.RequestType == "" {
+				want.RequestType = schemas.ChatCompletionStreamRequest
+			}
+			if tc.attribution == "type_only" || tc.attribution == "requested_only" || tc.attribution == "replacement" {
+				want.RoutingInfo = schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "plugin-model", RequestedProvider: schemas.OpenAI, RequestedModel: "test-model"}
+				if tc.attribution == "requested_only" {
+					want.RoutingInfo.RequestedModel = "upstream-request"
+					want.RoutingInfo.RequestedProvider = upstream.ExtraFields.RoutingInfo.RequestedProvider
+				}
+				want.Provider, want.OriginalModelRequested, want.ResolvedModelUsed = schemas.OpenAI, "plugin-model", "plugin-model"
+			}
+			wantDelivered := want
+			wantDelivered.RetryAfter = 120
+			if plugin.replacement != nil {
+				wantDelivered = delivered.ExtraFields
+				if !tc.immediate {
+					wantDelivered.RequestType = schemas.ChatCompletionStreamRequest
+				}
+			}
+			if tc.immediate {
+				plugin.immediateErr = upstream
+			} else {
+				plugin.raw = make(chan *schemas.BifrostStreamChunk, 2)
+				plugin.raw <- &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "partial"}}
+				plugin.raw <- &schemas.BifrostStreamChunk{BifrostError: upstream}
+				close(plugin.raw)
+			}
+			client := newStreamTestClient(t, account, &copyingStreamModelRewriter{fallbackModelRewritingPlugin{provider: schemas.OpenAI, model: "plugin-model"}}, plugin)
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			stream, err := client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{
+				Provider: schemas.OpenAI, Model: "test-model",
+				Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("test")}}},
+			})
+			if tc.immediate {
+				require.Nil(t, stream)
+			} else {
+				require.Nil(t, err)
+				require.NotNil(t, stream)
+				chunk, ok := <-stream
+				require.True(t, ok)
+				require.NotNil(t, chunk)
+				require.NotNil(t, chunk.BifrostChatResponse)
+				require.Equal(t, "plugin-model", chunk.BifrostChatResponse.ExtraFields.RoutingInfo.Model)
+				chunk, ok = <-stream
+				require.True(t, ok)
+				require.NotNil(t, chunk)
+				err = chunk.BifrostError
+				_, ok = <-stream
+				require.False(t, ok)
+			}
+			require.Same(t, delivered, err)
+			require.Equal(t, new(503), err.StatusCode)
+			require.NotNil(t, err.Error)
+			require.Equal(t, new("upstream_unavailable"), err.Error.Type)
+			require.Equal(t, "upstream unavailable", err.Error.Message)
+			require.Equal(t, want, plugin.errorFields)
+			require.Equal(t, wantDelivered, err.ExtraFields)
+			if tc.attribution == "upstream" {
+				alias := err.ExtraFields.RoutingInfo.ResolvedKeyAlias
+				require.NotNil(t, alias)
+				require.Equal(t, "wire-model", alias.ModelID)
+				require.Equal(t, new("catalog-model"), alias.ModelName)
+			}
+		})
+	}
+}
+
+// responseRouteRecorder captures the metadata the post-hook sees before the client receives the event.
+type responseRouteRecorder struct {
+	pendingPluginResult
+	seen        schemas.BifrostResponseExtraFields
+	errorFields schemas.BifrostErrorExtraFields
+	replacement *schemas.BifrostError
+}
+
+// PostLLMHook records the incoming route and edits failure attribution before returning it.
+func (p *responseRouteRecorder) PostLLMHook(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if resp != nil && resp.ResponsesStreamResponse != nil {
+		p.seen = resp.ResponsesStreamResponse.ExtraFields
+		if isResponsesStreamFailure(resp.ResponsesStreamResponse) {
+			fields := &resp.ResponsesStreamResponse.ExtraFields
+			fields.RequestType, fields.Provider = schemas.EmbeddingRequest, schemas.Bedrock
+			fields.RoutingInfo.Provider, fields.RoutingInfo.Model = schemas.Bedrock, "post-hook"
+			fields.OriginalModelRequested, fields.ResolvedModelUsed = "changed", "changed"
+		}
+	}
+	if err != nil {
+		p.errorFields = err.ExtraFields
+		p.errorFields.RoutingInfo = p.errorFields.RoutingInfo.Clone()
+		err.ExtraFields.RequestType = schemas.EmbeddingRequest
+		if alias := err.ExtraFields.RoutingInfo.ResolvedKeyAlias; alias != nil {
+			alias.ModelID = "changed"
+			if alias.ModelName != nil {
+				*alias.ModelName = "changed"
+			}
+		} else {
+			err.ExtraFields.RoutingInfo = schemas.RoutingInfo{Provider: schemas.Bedrock, Model: "post-hook"}
+		}
+		err.ExtraFields.Provider, err.ExtraFields.OriginalModelRequested, err.ExtraFields.ResolvedModelUsed = schemas.Anthropic, "changed", "changed"
+		err.ExtraFields.RetryAfter = 120
+		if p.replacement != nil {
+			return nil, p.replacement, nil
+		}
+	}
+	return resp, err, nil
+}
+
+// TestPluginStreamResponsesFailureRouting covers terminal Responses events forwarded by a plugin.
+func TestPluginStreamResponsesFailureRouting(t *testing.T) {
+	for _, tc := range []struct {
+		event       schemas.ResponsesStreamResponseType
+		attribution string
+	}{
+		{schemas.ResponsesStreamResponseTypeFailed, "upstream"},
+		{schemas.ResponsesStreamResponseTypeFailed, "legacy"},
+		{schemas.ResponsesStreamResponseTypeFailed, "none"},
+		{schemas.ResponsesStreamResponseTypeFailed, "requested_only"},
+		{schemas.ResponsesStreamResponseTypeError, "upstream"},
+		{schemas.ResponsesStreamResponseTypeError, "legacy"},
+		{schemas.ResponsesStreamResponseTypeError, "none"},
+		{schemas.ResponsesStreamResponseTypeError, "requested_only"},
+		{schemas.ResponsesStreamResponseTypeCreated, "upstream"},
+	} {
+		t.Run(string(tc.event)+"/"+tc.attribution, func(t *testing.T) {
+			account := NewMockAccount()
+			account.AddProvider(schemas.OpenAI, 1, 1)
+			event := &schemas.BifrostResponsesStreamResponse{Type: tc.event}
+			var wantFailure schemas.ResponsesResponseError
+			switch tc.event {
+			case schemas.ResponsesStreamResponseTypeFailed:
+				event = geminiBlockedStreamChunk(t).BifrostResponsesStreamResponse
+				wantFailure = *event.Response.Error
+			case schemas.ResponsesStreamResponseTypeError:
+				event.Message = new("upstream overloaded")
+			}
+			switch tc.attribution {
+			case "upstream":
+				route := schemas.RoutingInfo{Provider: schemas.Gemini, Model: "upstream-model", Key: "upstream-key"}
+				event.ExtraFields = route.ToExtraFields(schemas.ChatCompletionStreamRequest)
+			case "legacy":
+				event.ExtraFields = schemas.BifrostResponseExtraFields{OriginalModelRequested: "upstream-model"}
+			case "requested_only":
+				event.ExtraFields.RoutingInfo.RequestedModel = "upstream-request"
+			default:
+				event.ExtraFields = schemas.BifrostResponseExtraFields{RequestType: schemas.ResponsesStreamRequest}
+			}
+			original := event.ExtraFields
+			if original.RequestType == "" {
+				original.RequestType = schemas.ResponsesStreamRequest
+			}
+			plugin := &responseRouteRecorder{pendingPluginResult: pendingPluginResult{raw: make(chan *schemas.BifrostStreamChunk, 1)}}
+			plugin.raw <- &schemas.BifrostStreamChunk{BifrostResponsesStreamResponse: event}
+			close(plugin.raw)
+			client := newStreamTestClient(t, account, &fallbackModelRewritingPlugin{provider: schemas.OpenAI, model: "plugin-model"}, plugin)
+			stream, err := client.ResponsesStreamRequest(nil, &schemas.BifrostResponsesRequest{
+				Provider: schemas.OpenAI, Model: "requested",
+				Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("test")}}},
+			})
+			require.Nil(t, err)
+			require.NotNil(t, stream)
+			chunk, ok := <-stream
+			require.True(t, ok)
+			require.NotNil(t, chunk)
+			require.Same(t, event, chunk.BifrostResponsesStreamResponse)
+			require.Equal(t, tc.event, chunk.BifrostResponsesStreamResponse.Type)
+			switch tc.event {
+			case schemas.ResponsesStreamResponseTypeError:
+				require.Equal(t, new("upstream overloaded"), chunk.BifrostResponsesStreamResponse.Message)
+			case schemas.ResponsesStreamResponseTypeFailed:
+				requireStreamFailureDetails(t, chunk, wantFailure)
+			}
+			require.Equal(t, plugin.seen, chunk.BifrostResponsesStreamResponse.ExtraFields)
+			if (tc.attribution == "upstream" || tc.attribution == "legacy") && tc.event != schemas.ResponsesStreamResponseTypeCreated {
+				require.Equal(t, original, chunk.BifrostResponsesStreamResponse.ExtraFields)
+			} else {
+				fields := chunk.BifrostResponsesStreamResponse.ExtraFields
+				require.Equal(t, schemas.ResponsesStreamRequest, fields.RequestType)
+				require.Equal(t, schemas.OpenAI, fields.RoutingInfo.Provider)
+				require.Equal(t, "plugin-model", fields.RoutingInfo.Model)
+				wantRequested := "requested"
+				if tc.attribution == "requested_only" {
+					wantRequested = "upstream-request"
+					require.Empty(t, fields.RoutingInfo.RequestedProvider, "the upstream requested a bare model")
+				}
+				require.Equal(t, wantRequested, fields.RoutingInfo.RequestedModel)
+				require.Equal(t, schemas.OpenAI, fields.Provider)
+				require.Equal(t, "plugin-model", fields.OriginalModelRequested)
+				require.Equal(t, "plugin-model", fields.ResolvedModelUsed)
+			}
+			_, ok = <-stream
+			require.False(t, ok)
+		})
+	}
+}
+
+// fixedStreamResponse supplies a single response from a pre-hook.
+type fixedStreamResponse struct {
+	fakeRoutingPlugin
+	response *schemas.BifrostResponse
+}
+
+// PreLLMHook answers the request before dispatch to a provider worker.
+func (p *fixedStreamResponse) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return req, &schemas.LLMPluginShortCircuit{Response: p.response}, nil
+}
+
+// TestPluginStreamPassthroughPayload covers the single-response and channel forms of a passthrough short circuit.
+func TestPluginStreamPassthroughPayload(t *testing.T) {
+	for _, channel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("channel=%t", channel), func(t *testing.T) {
+			data := &schemas.BifrostPassthroughResponse{ServedModel: "served-model"}
+			var plugin schemas.LLMPlugin = &fixedStreamResponse{fakeRoutingPlugin: fakeRoutingPlugin{name: "passthrough"}, response: &schemas.BifrostResponse{PassthroughResponse: data}}
+			if channel {
+				source := make(chan *schemas.BifrostStreamChunk, 1)
+				source <- &schemas.BifrostStreamChunk{BifrostPassthroughResponse: data}
+				close(source)
+				plugin = &pendingPluginResult{raw: source}
+			}
+			account := NewMockAccount()
+			account.AddProvider(schemas.OpenAI, 1, 1)
+			client := newStreamTestClient(t, account, plugin)
+			stream, err := client.PassthroughStream(nil, schemas.OpenAI, &schemas.BifrostPassthroughRequest{Method: http.MethodGet, Path: "/events", Model: "test-model"})
+			require.Nil(t, err)
+			require.NotNil(t, stream)
+			chunk, ok := <-stream
+			require.True(t, ok)
+			require.NotNil(t, chunk)
+			require.Same(t, data, chunk.BifrostPassthroughResponse)
+			require.Equal(t, "served-model", chunk.BifrostPassthroughResponse.ServedModel)
+			_, ok = <-stream
+			require.False(t, ok)
+		})
+	}
+}
+
+// emptyStreamPostHook drops its input unless the test supplies a recovery response.
+type emptyStreamPostHook struct {
+	fakeRoutingPlugin
+	inputErr *schemas.BifrostError
+	recovery *schemas.BifrostResponse
+}
+
+// PostLLMHook records the original error and returns the configured recovery outcome.
+func (p *emptyStreamPostHook) PostLLMHook(_ *schemas.BifrostContext, _ *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	p.inputErr = err
+	if p.recovery != nil {
+		return p.recovery, nil, nil
+	}
+	return nil, nil, io.ErrUnexpectedEOF
+}
+
+// TestPluginStreamShortCircuitPostHookResult exercises each outcome of a single-response short circuit.
+func TestPluginStreamShortCircuitPostHookResult(t *testing.T) {
+	const wantID, wantB64 = "image", "aW1hZ2U="
+	for _, direct := range []bool{true, false} {
+		t.Run(fmt.Sprintf("image/direct=%t", direct), func(t *testing.T) {
+			image := &schemas.BifrostImageGenerationStreamResponse{
+				ID: wantID, B64JSON: wantB64,
+				ExtraFields: schemas.BifrostResponseExtraFields{RawRequest: "request", RawResponse: "stored response"},
+			}
+			resp := &schemas.BifrostResponse{ImageGenerationStreamResponse: image}
+			plugins := []schemas.LLMPlugin{&fixedStreamResponse{fakeRoutingPlugin: fakeRoutingPlugin{name: "image-answer"}, response: resp}}
+			if !direct {
+				plugins = []schemas.LLMPlugin{
+					&emptyStreamPostHook{fakeRoutingPlugin: fakeRoutingPlugin{name: "image-recovery"}, recovery: resp},
+					&primaryRefusingPlugin{refuses: schemas.OpenAI},
+				}
+			}
+			account := NewMockAccount()
+			account.AddProvider(schemas.OpenAI, 1, 1)
+			client := newStreamTestClient(t, account, plugins...)
+			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			applyRawCaptureSignals(ctx, &schemas.ProviderConfig{StoreRawRequestResponse: true, SendBackRawRequest: true})
+			stream, err := client.ImageGenerationStreamRequest(ctx, &schemas.BifrostImageGenerationRequest{
+				Provider: schemas.OpenAI, Model: "image-model", Input: &schemas.ImageGenerationInput{Prompt: "test"},
+			})
+			require.Nil(t, err)
+			require.NotNil(t, stream)
+			require.Equal(t, 1, cap(stream))
+			chunk, ok := <-stream
+			require.True(t, ok)
+			require.NotNil(t, chunk)
+			got := chunk.BifrostImageGenerationStreamResponse
+			require.NotNil(t, got)
+			require.Equal(t, wantID, got.ID)
+			require.Equal(t, wantB64, got.B64JSON)
+			require.Equal(t, schemas.ImageGenerationStreamRequest, got.ExtraFields.RequestType)
+			require.Equal(t, "request", got.ExtraFields.RawRequest)
+			require.Nil(t, got.ExtraFields.RawResponse)
+			require.Equal(t, "request", image.ExtraFields.RawRequest)
+			require.Equal(t, "stored response", image.ExtraFields.RawResponse)
+			_, ok = <-stream
+			require.False(t, ok)
+		})
+	}
+	for _, outcome := range []string{"removed_response", "unrecovered_error", "recovered_response"} {
+		t.Run(outcome, func(t *testing.T) {
+			account := NewMockAccount()
+			account.AddProvider(schemas.OpenAI, 1, 1)
+			hook := &emptyStreamPostHook{fakeRoutingPlugin: fakeRoutingPlugin{name: "post-hook-result"}}
+			var answer schemas.LLMPlugin = &primaryRefusingPlugin{refuses: schemas.OpenAI}
+			switch outcome {
+			case "removed_response":
+				answer = &fallbackAnsweringPlugin{answers: schemas.OpenAI}
+			case "recovered_response":
+				hook.recovery = &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{ID: "recovered"}}
+			}
+			client := newStreamTestClient(t, account, hook, answer)
+			var stream chan *schemas.BifrostStreamChunk
+			var err *schemas.BifrostError
+			require.NotPanics(t, func() {
+				stream, err = client.ChatCompletionStreamRequest(nil, &schemas.BifrostChatRequest{
+					Provider: schemas.OpenAI, Model: "test-model",
+					Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("test")}}},
+				})
+			})
+			if hook.recovery != nil {
+				require.Nil(t, err)
+				require.NotNil(t, stream)
+				chunk, ok := <-stream
+				require.True(t, ok)
+				require.NotNil(t, chunk)
+				require.Same(t, hook.recovery.ChatResponse, chunk.BifrostChatResponse)
+				_, ok = <-stream
+				require.False(t, ok)
+				return
+			}
+			require.Nil(t, stream)
+			require.NotNil(t, err)
+			if outcome == "unrecovered_error" {
+				require.Same(t, hook.inputErr, err)
+				require.Equal(t, new(http.StatusForbidden), err.StatusCode)
+			} else {
+				require.Equal(t, new(http.StatusInternalServerError), err.StatusCode)
+				require.NotNil(t, err.Error)
+				require.Contains(t, err.Error.Message, "neither a response nor an error")
+			}
+			require.Equal(t, schemas.ChatCompletionStreamRequest, err.ExtraFields.RequestType)
+			require.Equal(t, schemas.OpenAI, err.ExtraFields.RoutingInfo.Provider)
+			require.Equal(t, "test-model", err.ExtraFields.RoutingInfo.Model)
+		})
+	}
+}
+
+// TestNilContextStreamShutdown checks which error reaches an SDK caller who stops reading before shutdown.
+func TestNilContextStreamShutdown(t *testing.T) {
+	data := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "partial"}}
+	providerError := &schemas.BifrostStreamChunk{BifrostError: createBifrostError("upstream overloaded", new(503), new("overloaded_error"), false)}
+	providerError.BifrostError.ExtraFields.RequestType = schemas.ResponsesStreamRequest
+	providerError.BifrostError.PopulateRoutingInfo(schemas.RoutingInfo{Provider: schemas.Gemini, Model: "upstream-model"})
+	statusOnly := &schemas.BifrostStreamChunk{BifrostError: &schemas.BifrostError{StatusCode: new(504)}}
+	upstreamCancelled := &schemas.BifrostStreamChunk{BifrostError: createBifrostError("cancelled upstream", new(499), new(schemas.RequestCancelled), false)}
+	blocked := geminiBlockedStreamChunk(t)
+	wantFailure := *blocked.BifrostResponsesStreamResponse.Response.Error
+	eventError := &schemas.BifrostStreamChunk{BifrostResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Type: schemas.ResponsesStreamResponseTypeError, Message: new("too many requests"),
+	}}
+	emptyError := &schemas.BifrostStreamChunk{BifrostError: &schemas.BifrostError{Error: &schemas.ErrorField{}}}
+	for _, tc := range []struct {
+		name              string
+		outputTail, held  *schemas.BifrostStreamChunk
+		queued, wantError *schemas.BifrostStreamChunk
+	}{
+		{"queued_error", data, data, providerError, providerError},
+		{"queued_status_only", data, data, statusOnly, statusOnly},
+		{"queued_upstream_cancel", data, data, upstreamCancelled, upstreamCancelled},
+		{"in_flight_error", data, providerError, nil, providerError},
+		{"forwarded_error", providerError, nil, nil, providerError},
+		{"in_flight_response_failed", data, blocked, nil, blocked},
+		{"queued_response_failed", data, data, blocked, blocked},
+		{"forwarded_response_failed", blocked, nil, nil, blocked},
+		{"in_flight_response_error", data, eventError, nil, eventError},
+		{"no_error", data, data, nil, nil},
+		{"empty_error", data, emptyError, nil, nil},
+		{"idle", nil, nil, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var wantErrorJSON string
+				if tc.wantError != nil && tc.wantError.BifrostError != nil {
+					wantErrorJSON = tc.wantError.BifrostError.String()
+				}
+				instance, shutdown := context.WithCancel(t.Context())
+				defer shutdown()
+				ctx := schemas.NewBifrostContext(instance, schemas.NoDeadline)
+				source := make(chan *schemas.BifrostStreamChunk, 2)
+				defer close(source) // The SDK must close its output before the producer exits.
+				stream := streamWithContextCleanup(ctx, source, &sdkStreamForwarding{
+					BifrostContext: ctx,
+					requestType:    schemas.ChatCompletionStreamRequest,
+					routingInfo:    schemas.RoutingInfo{Provider: schemas.OpenAI, Model: "sdk-model"},
+				})
+				source <- data
+				require.Same(t, data, <-stream)
+				if tc.outputTail != nil {
+					source <- data
+					source <- tc.outputTail
+					synctest.Wait()
+					require.Len(t, stream, cap(stream))
+				}
+				if tc.held != nil {
+					source <- tc.held
+					synctest.Wait()
+					require.Empty(t, source, "the relay must already hold the blocked chunk")
+				}
+				if tc.queued != nil {
+					source <- data
+					source <- tc.queued
+				}
+
+				shutdown()
+				synctest.Wait()
+				var received []*schemas.BifrostStreamChunk
+				for range len(stream) {
+					received = append(received, <-stream)
+				}
+				select {
+				case _, ok := <-stream:
+					require.False(t, ok, "shutdown must complete before the caller resumes reading")
+				default:
+					t.Fatal("SDK stream is still open after shutdown")
+				}
+				require.NotEmpty(t, received)
+				last := received[len(received)-1]
+				require.NotNil(t, last, "shutdown must deliver a terminal chunk")
+				for _, chunk := range received[:len(received)-1] {
+					require.Same(t, data, chunk, "only the last chunk may report an error")
+				}
+				if tc.wantError == nil {
+					require.NotNil(t, last.BifrostError)
+					require.NotNil(t, last.BifrostError.Error)
+					require.Equal(t, new(schemas.RequestCancelled), last.BifrostError.Error.Type)
+					require.Equal(t, new(499), last.BifrostError.StatusCode)
+					require.ErrorIs(t, last.BifrostError.Error.Error, context.Canceled)
+				} else {
+					require.Same(t, tc.wantError, last, "preserve the original chunk and all its metadata")
+					switch {
+					case wantErrorJSON != "":
+						require.NotNil(t, last.BifrostError)
+						require.JSONEq(t, wantErrorJSON, last.BifrostError.String())
+					case tc.wantError == blocked:
+						requireStreamFailureDetails(t, last, wantFailure)
+					case tc.wantError == eventError:
+						require.NotNil(t, last.BifrostResponsesStreamResponse)
+						require.Equal(t, schemas.ResponsesStreamResponseTypeError, last.BifrostResponsesStreamResponse.Type)
+						require.Equal(t, new("too many requests"), last.BifrostResponsesStreamResponse.Message)
+					}
+				}
+			})
+		})
+	}
+}
+
+type bufferedSDKStreamProvider struct {
+	schemas.Provider
+	finished  chan<- *schemas.BifrostContext
+	rejected  chan<- string
+	editAlias bool
+}
+
+func (p *bufferedSDKStreamProvider) ChatCompletionStream(ctx *schemas.BifrostContext, runner schemas.PostHookRunner, finalize func(context.Context), _ schemas.Key, req *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	if p.rejected != nil {
+		p.rejected <- req.Model
+		return nil, createBifrostError("primary unavailable", new(503), nil, false)
+	}
+	if p.editAlias {
+		route, _ := ctx.Value(schemas.BifrostContextKeyRoutingInfo).(schemas.RoutingInfo)
+		if route.ResolvedKeyAlias != nil {
+			route.ResolvedKeyAlias.ModelID = "provider-edit"
+		}
+	}
+	source := make(chan *schemas.BifrostStreamChunk, 2)
+	go func() {
+		defer func() {
+			close(source)
+			p.finished <- ctx
+		}()
+		defer finalize(ctx)
+		// The provider can finish before the first read, with more chunks pending
+		// than fit into the returned two-slot channel.
+		for i := range 5 {
+			resp := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{ID: fmt.Sprint(i)}}
+			providerUtils.ProcessAndSendResponse(ctx, runner, resp, source, finalize)
+		}
+	}()
+	return source, nil
+}
+
+// fallbackStreamRecovery answers the fallback's error and retains its context so the test can inspect the header snapshot.
+type fallbackStreamRecovery struct {
+	errorRecoveringPlugin
+	ctx *schemas.BifrostContext
+}
+
+// PostLLMHook recovers only the fallback so the failed primary reaches the real fallback loop.
+func (p *fallbackStreamRecovery) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if index, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); index == 1 && err != nil {
+		p.ctx = ctx
+		return &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{ID: "recovered"}}, nil, nil
+	}
+	return resp, err, nil
+}
+
+// TestStreamFallbackRecoveryBeforeDispatch checks the single recovered chunk and the route published for HTTP headers.
+func TestStreamFallbackRecoveryBeforeDispatch(t *testing.T) {
+	for _, sdkOwned := range []bool{false, true} {
+		for _, closedQueue := range []bool{false, true} {
+			t.Run(fmt.Sprintf("sdk=%t/closed_queue=%t", sdkOwned, closedQueue), func(t *testing.T) {
+				var hits atomic.Int32
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					hits.Add(1)
+					http.Error(w, "primary unavailable", http.StatusServiceUnavailable)
+				}))
+				t.Cleanup(upstream.Close)
+				account := NewMockAccount()
+				account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+				account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+				account.keys[schemas.OpenAI][0].Models = schemas.WhiteList{"*"}
+				account.keys[schemas.OpenAI][0].Aliases = schemas.KeyAliases{"primary": {ModelID: "primary-wire"}}
+				account.AddProviderWithBaseURL(schemas.Anthropic, 1, 1, upstream.URL)
+				account.SetKeysForProvider(schemas.Anthropic, nil)
+				plugin := &fallbackStreamRecovery{}
+				client := newStreamTestClient(t, account, &fallbackModelRewritingPlugin{provider: schemas.Anthropic, model: "rewritten"}, plugin)
+				if closedQueue {
+					q, err := client.getProviderQueue(schemas.Anthropic)
+					require.Nil(t, err)
+					q.signalClosing()
+				}
+				var ctx *schemas.BifrostContext
+				if !sdkOwned {
+					ctx = schemas.NewBifrostContext(t.Context(), time.Now().Add(5*time.Second))
+					defer ctx.Cancel()
+				}
+				stream, err := client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{
+					Provider: schemas.OpenAI, Model: "primary",
+					Input:     []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("test")}}},
+					Fallbacks: []schemas.Fallback{{Provider: schemas.Anthropic, Model: "backup"}},
+				})
+				require.Nil(t, err)
+				require.NotNil(t, stream)
+				require.NotNil(t, plugin.ctx)
+				want := schemas.RoutingInfo{Provider: schemas.Anthropic, Model: "rewritten", IsFallback: true,
+					PrimaryProvider: new(schemas.OpenAI), PrimaryModel: new("primary"), RequestedProvider: schemas.OpenAI, RequestedModel: "primary"}
+				header, ok := plugin.ctx.Value(schemas.BifrostContextKeyRoutingInfo).(schemas.RoutingInfo)
+				require.True(t, ok)
+				require.Equal(t, want, header)
+				header = header.Clone()
+				chunk, ok := <-stream
+				require.True(t, ok)
+				require.NotNil(t, chunk)
+				require.NotNil(t, chunk.BifrostChatResponse)
+				require.Equal(t, "recovered", chunk.BifrostChatResponse.ID)
+				fields := chunk.BifrostChatResponse.ExtraFields
+				require.Equal(t, header, fields.RoutingInfo)
+				require.Equal(t, schemas.ChatCompletionStreamRequest, fields.RequestType)
+				require.Equal(t, "primary", fields.OriginalModelRequested)
+				require.Equal(t, "rewritten", fields.ResolvedModelUsed)
+				_, ok = <-stream
+				require.False(t, ok)
+				require.EqualValues(t, 1, hits.Load())
+			})
+		}
+	}
+}
+
+// TestNilContextStreamLifetimeWithFullBuffer checks resumed delivery and attributed terminal errors.
+func TestNilContextStreamLifetimeWithFullBuffer(t *testing.T) {
+	for _, tc := range []struct {
+		ending  string
+		primary string
+	}{
+		{"resume", "serving"},
+		{"timeout", "serving"},
+		{"timeout", "unconfigured"},
+		{"shutdown", "unconfigured"},
+		{"timeout", "rewritten"},
+		{"shutdown", "rewritten"},
+	} {
+		t.Run(tc.ending+"/"+tc.primary, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				account := NewMockAccount()
+				client := newStreamTestClient(t, account, &fallbackModelRewritingPlugin{provider: schemas.Anthropic, model: "rewritten-primary"})
+				finished := make(chan *schemas.BifrostContext, 1)
+				rejected := make(chan string, 1)
+				names := []schemas.ModelProvider{schemas.OpenAI}
+				if tc.primary == "rewritten" {
+					names = append(names, schemas.Anthropic)
+				}
+				var providers []schemas.Provider
+				for _, name := range names {
+					account.AddProvider(name, 1, 1)
+					account.keys[name][0].Models = schemas.WhiteList{"*"}
+					config := account.configs[name]
+					config.NetworkConfig.MaxRetries = 0
+					base, err := client.createBaseProvider(name, config)
+					require.NoError(t, err)
+					upstream := &bufferedSDKStreamProvider{Provider: base, finished: finished, editAlias: tc.primary == "rewritten"}
+					if name == schemas.Anthropic {
+						upstream.rejected = rejected
+					}
+					providers = append(providers, upstream)
+					queue := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{})}
+					wg := &sync.WaitGroup{}
+					client.requestQueues.Store(name, queue)
+					client.waitGroups.Store(name, wg)
+					wg.Add(1)
+					go client.requestWorker(upstream, config, queue, wg)
+				}
+				client.providers.Store(&providers)
+				account.keys[schemas.OpenAI][0].Aliases = schemas.KeyAliases{"fallback-model": {
+					ModelID: "wire-model", ModelName: new("catalog-model"), ModelFamily: new(schemas.ModelFamilyOpenAI),
+				}}
+
+				request := &schemas.BifrostChatRequest{
+					Provider: schemas.OpenAI, Model: "test-model",
+					Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("test")}}},
+				}
+				fallback := tc.primary != "serving"
+				if fallback {
+					request.Provider, request.Model = schemas.Anthropic, "primary-model"
+					request.Fallbacks = []schemas.Fallback{{Provider: schemas.OpenAI, Model: "fallback-model"}}
+				}
+				stream, streamErr := client.ChatCompletionStreamRequest(nil, request)
+				require.Nil(t, streamErr)
+				require.NotNil(t, stream, "stream startup must return a channel")
+				if tc.primary == "rewritten" {
+					select {
+					case model := <-rejected:
+						require.Equal(t, "rewritten-primary", model)
+					default:
+						t.Fatal("the primary provider must reject the rewritten model")
+					}
+				}
+				// Let the provider close before reading even the first chunk.
+				var ctx *schemas.BifrostContext
+				select {
+				case ctx = <-finished:
+				case <-time.After(time.Second):
+					t.Fatal("provider did not finish before the first read")
+				}
+				first, ok := <-stream
+				require.True(t, ok, "the serving provider must deliver a chunk before EOF")
+				require.NotNil(t, first)
+				require.NotNil(t, first.BifrostChatResponse)
+				require.Equal(t, "0", first.BifrostChatResponse.ID)
+				if fallback {
+					primaryModel := first.BifrostChatResponse.ExtraFields.RoutingInfo.PrimaryModel
+					require.NotNil(t, primaryModel)
+					require.Equal(t, "primary-model", *primaryModel)
+				}
+				synctest.Wait()
+				require.Equal(t, cap(stream), len(stream), "the returned buffer must be full after one read")
+				require.NoError(t, ctx.Err(), "a full buffer alone must not end the stream")
+
+				if tc.ending != "resume" {
+					wantRoute := first.BifrostChatResponse.ExtraFields.RoutingInfo.Clone()
+					if fallback {
+						alias := first.BifrostChatResponse.ExtraFields.RoutingInfo.ResolvedKeyAlias
+						require.NotNil(t, alias)
+						require.NotNil(t, alias.ModelName)
+						require.NotNil(t, alias.ModelFamily)
+						if tc.primary == "rewritten" {
+							require.Equal(t, "provider-edit", alias.ModelID)
+							wantRoute.ResolvedKeyAlias.ModelID = "wire-model"
+						}
+						alias.ModelID = "caller-edit"
+						*alias.ModelName = "edited-name"
+						*alias.ModelFamily = schemas.ModelFamilyGemini
+						*first.BifrostChatResponse.ExtraFields.RoutingInfo.PrimaryModel = "caller-primary"
+						ctxRoute, ok := ctx.Value(schemas.BifrostContextKeyRoutingInfo).(schemas.RoutingInfo)
+						require.True(t, ok)
+						require.NotNil(t, ctxRoute.ResolvedKeyAlias)
+						ctxRoute.ResolvedKeyAlias.ModelID = "context-edit"
+					}
+					ctx.SetRoutingInfoSnapshot(schemas.RoutingInfo{Provider: schemas.Gemini, Model: "later-model"})
+					if tc.ending == "shutdown" {
+						client.ctx.Cancel()
+					} else {
+						time.Sleep(2*time.Minute - time.Second)
+						require.NoError(t, ctx.Err(), "the caller gets the full grace period")
+					}
+					select {
+					case <-ctx.Done():
+					case <-time.After(2 * time.Second):
+						t.Fatal("completed provider stream retained its context while the returned buffer was full")
+					}
+					synctest.Wait()
+					var terminal *schemas.BifrostStreamChunk
+					var failures int
+					// Snapshot the buffer before a read can give a blocked sender another slot.
+					for range len(stream) {
+						select {
+						case chunk := <-stream:
+							require.NotNil(t, chunk)
+							if isSDKStreamError(chunk) {
+								failures++
+							}
+							terminal = chunk
+						default:
+							t.Fatal("a buffered chunk was unavailable when the reader resumed")
+						}
+					}
+					select {
+					case extra, ok := <-stream:
+						require.False(t, ok, "SDK delivered an extra chunk after the reader resumed: %v", extra)
+					default:
+						t.Fatal("SDK stream was still open when the reader resumed")
+					}
+					require.Equal(t, 1, failures, "the stream must deliver exactly one terminal error")
+					require.NotNil(t, terminal)
+					require.NotNil(t, terminal.BifrostError)
+					require.NotNil(t, terminal.BifrostError.Error)
+					require.NotNil(t, terminal.BifrostError.Error.Type)
+					if tc.ending == "timeout" {
+						require.NoError(t, client.ctx.Err(), "cleanup must not cancel the instance")
+						require.Equal(t, new(504), terminal.BifrostError.StatusCode)
+						require.Equal(t, schemas.RequestTimedOut, *terminal.BifrostError.Error.Type)
+						require.Contains(t, terminal.BifrostError.GetErrorString(), "stream consumer stopped reading")
+					} else {
+						require.Equal(t, new(499), terminal.BifrostError.StatusCode)
+						require.Equal(t, schemas.RequestCancelled, *terminal.BifrostError.Error.Type)
+					}
+					fields := terminal.BifrostError.ExtraFields
+					require.Equal(t, schemas.ChatCompletionStreamRequest, fields.RequestType)
+					require.Equal(t, schemas.OpenAI, fields.Provider)
+					require.Equal(t, schemas.OpenAI, fields.RoutingInfo.Provider)
+					require.Equal(t, fallback, fields.RoutingInfo.IsFallback)
+					require.Equal(t, wantRoute, fields.RoutingInfo)
+					if fallback {
+						require.Equal(t, new(schemas.Anthropic), fields.RoutingInfo.PrimaryProvider)
+						require.Equal(t, "fallback-model", fields.RoutingInfo.Model)
+						require.NotNil(t, fields.RoutingInfo.ResolvedKeyAlias)
+						require.Equal(t, "wire-model", fields.RoutingInfo.ResolvedKeyAlias.ModelID)
+						require.Equal(t, "primary-model", fields.OriginalModelRequested)
+						require.Equal(t, "wire-model", fields.ResolvedModelUsed)
+					} else {
+						require.Equal(t, "test-model", fields.RoutingInfo.Model)
+						require.Equal(t, "test-model", fields.ResolvedModelUsed)
+					}
+					return
+				}
+
+				time.Sleep(time.Minute)
+				var remaining []string
+				for chunk := range stream {
+					require.NotNil(t, chunk)
+					require.Nil(t, chunk.BifrostError)
+					require.NotNil(t, chunk.BifrostChatResponse)
+					remaining = append(remaining, chunk.BifrostChatResponse.ID)
+				}
+				require.Equal(t, []string{"1", "2", "3", "4"}, remaining)
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Second):
+					t.Fatal("context was retained after the resumed reader drained the stream")
+				}
+			})
+		})
+	}
+}
+
+// An invalid request stops before dispatch, isolating the entrypoint's context cost.
+func BenchmarkNilContextEntrypoints(b *testing.B) {
+	client := &Bifrost{ctx: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)}
+	defer client.ctx.Cancel()
+	callerCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer callerCtx.Cancel()
+	for _, api := range []string{"chat", "responses"} {
+		for _, nilContext := range []bool{false, true} {
+			b.Run(fmt.Sprintf("%s/nil_%t", api, nilContext), func(b *testing.B) {
+				ctx := callerCtx
+				if nilContext {
+					ctx = nil
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					if api == "chat" {
+						_, _ = client.ChatCompletionRequest(ctx, nil)
+					} else {
+						_, _ = client.ResponsesRequest(ctx, nil)
+					}
+				}
+			})
+		}
+	}
+}
+
+// BenchmarkPluginStreamRouting measures 16 rewritten chunks on primary and fallback routes.
+func BenchmarkPluginStreamRouting(b *testing.B) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 1)
+	plugin := &pendingPluginResult{}
+	client, err := Init(b.Context(), schemas.BifrostConfig{
+		Account: account, Logger: NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{&fallbackModelRewritingPlugin{provider: schemas.OpenAI, model: "served"}, plugin},
+	})
+	require.NoError(b, err)
+	b.Cleanup(client.Shutdown)
+	input := []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("test")}}}
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic} {
+		b.Run(string(provider), func(b *testing.B) {
+			req := &schemas.BifrostChatRequest{Provider: provider, Model: "requested", Input: input}
+			if provider == schemas.Anthropic {
+				req.Fallbacks = []schemas.Fallback{{Provider: schemas.OpenAI, Model: "fallback"}}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				plugin.raw = make(chan *schemas.BifrostStreamChunk, 16)
+				for range cap(plugin.raw) {
+					plugin.raw <- &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "chunk"}}
+				}
+				close(plugin.raw)
+				stream, streamErr := client.ChatCompletionStreamRequest(nil, req)
+				if streamErr != nil || stream == nil {
+					b.Fatalf("stream startup returned channel %v and error %v", stream, streamErr)
+				}
+				count := 0
+				for chunk := range stream {
+					if chunk == nil || chunk.BifrostChatResponse == nil {
+						b.Fatal("missing plugin data chunk")
+					}
+					if model := chunk.BifrostChatResponse.ExtraFields.RoutingInfo.Model; model != "served" {
+						b.Fatalf("chunk %d routed to model %q, want served", count+1, model)
+					}
+					if provider == schemas.Anthropic {
+						primary := chunk.BifrostChatResponse.ExtraFields.RoutingInfo.PrimaryModel
+						if primary == nil || *primary != "requested" {
+							b.Fatal("missing primary model on fallback")
+						}
+					}
+					count++
+				}
+				if count != cap(plugin.raw) {
+					b.Fatalf("received %d plugin chunks, want %d", count, cap(plugin.raw))
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkPluginStreamErrorAttribution measures a plugin error with and without pointer-backed routing details.
+func BenchmarkPluginStreamErrorAttribution(b *testing.B) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 1)
+	failure := createBifrostError("upstream unavailable", new(503), nil, false)
+	client, err := Init(b.Context(), schemas.BifrostConfig{
+		Account: account, Logger: NewNoOpLogger(), LLMPlugins: []schemas.LLMPlugin{&pendingPluginResult{immediateErr: failure}},
+	})
+	require.NoError(b, err)
+	b.Cleanup(client.Shutdown)
+	req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "requested", Input: []schemas.ChatMessage{
+		{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("test")}},
+	}}
+	for _, name := range []string{"serving", "fallback_alias"} {
+		b.Run(name, func(b *testing.B) {
+			route := schemas.RoutingInfo{Provider: schemas.Gemini, Model: "served"}
+			if name == "fallback_alias" {
+				route.IsFallback, route.PrimaryProvider, route.PrimaryModel = true, new(schemas.OpenAI), new("primary")
+				route.ResolvedKeyAlias = &schemas.ResolvedKeyAlias{ModelID: "wire-model", ModelName: new("catalog-model")}
+			}
+			failure.PopulateRoutingInfo(route)
+			wantResolved := route.ToExtraFields(schemas.ChatCompletionStreamRequest).ResolvedModelUsed
+			b.ReportAllocs()
+			for b.Loop() {
+				failure.ExtraFields.RequestType = ""
+				stream, got := client.ChatCompletionStreamRequest(nil, req)
+				if got != failure || stream != nil || got.ExtraFields.RequestType != schemas.ChatCompletionStreamRequest || got.ExtraFields.RoutingInfo.Provider != route.Provider ||
+					got.ExtraFields.RoutingInfo.Model != route.Model || got.ExtraFields.ResolvedModelUsed != wantResolved {
+					b.Fatal("plugin error lost its request type or upstream route")
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkPluginStreamShortCircuitResponse measures the single response handed back after post-hooks.
+func BenchmarkPluginStreamShortCircuitResponse(b *testing.B) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 1)
+	client, err := Init(b.Context(), schemas.BifrostConfig{
+		Account: account, Logger: NewNoOpLogger(), LLMPlugins: []schemas.LLMPlugin{&fallbackAnsweringPlugin{answers: schemas.OpenAI}},
+	})
+	require.NoError(b, err)
+	b.Cleanup(client.Shutdown)
+	req := &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI, Model: "test-model",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("test")}}},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		stream, streamErr := client.ChatCompletionStreamRequest(nil, req)
+		if streamErr != nil || stream == nil {
+			b.Fatalf("stream startup returned channel %v and error %v", stream, streamErr)
+		}
+		if chunk, ok := <-stream; !ok || chunk == nil || chunk.BifrostChatResponse == nil {
+			b.Fatal("missing short-circuit response")
+		}
+		if _, ok := <-stream; ok {
+			b.Fatal("expected EOF after the short-circuit response")
+		}
+	}
+}
+
+// BenchmarkStreamPostHookRecovery measures a public SDK stream recovered from a key-selection error.
+func BenchmarkStreamPostHookRecovery(b *testing.B) {
+	account := NewMockAccount()
+	account.AddProvider(schemas.OpenAI, 1, 1)
+	account.SetKeysForProvider(schemas.OpenAI, nil)
+	client, err := Init(b.Context(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger(), LLMPlugins: []schemas.LLMPlugin{errorRecoveringPlugin{}}})
+	require.NoError(b, err)
+	b.Cleanup(client.Shutdown)
+	req := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "test",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		stream, bifrostErr := client.ChatCompletionStreamRequest(nil, req)
+		if bifrostErr != nil || stream == nil {
+			b.Fatalf("missing recovered stream: %v", bifrostErr)
+		}
+		if chunk, ok := <-stream; !ok || chunk == nil || chunk.BifrostChatResponse == nil {
+			b.Fatal("missing recovered response")
+		}
+		if _, ok := <-stream; ok {
+			b.Fatal("expected EOF after recovery")
+		}
+	}
+}
+
+// BenchmarkNilContextProviderStreamForwarding measures 64 chunks through both SDK-owned forwarding stages.
+func BenchmarkNilContextProviderStreamForwarding(b *testing.B) {
+	const chunksPerStream = 64
+	parent := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer parent.Cancel()
+	chunk := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "chunk"}}
+	metadata := &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{ID: "metadata"}}
+	isPreamble := func(chunk *schemas.BifrostStreamChunk) bool { return chunk == metadata }
+	for _, preamble := range []bool{false, true} {
+		b.Run(fmt.Sprintf("preamble=%t", preamble), func(b *testing.B) {
+			b.ReportAllocs()
+			var totalChunks int64
+			for b.Loop() {
+				ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+				forwarding := &sdkStreamForwarding{BifrostContext: ctx}
+				source := make(chan *schemas.BifrostStreamChunk, chunksPerStream)
+				if preamble {
+					source <- metadata
+				}
+				for len(source) < cap(source) {
+					source <- chunk
+				}
+				close(source)
+				var wrapped chan *schemas.BifrostStreamChunk
+				var startupErr *schemas.BifrostError
+				if preamble {
+					wrapped, _, startupErr = providerUtils.CheckStreamPreambleForError(forwarding, "bench", source, isPreamble)
+				} else {
+					wrapped, _, startupErr = providerUtils.CheckFirstStreamChunkForError(forwarding, source)
+				}
+				if startupErr != nil || wrapped == nil {
+					ctx.Cancel()
+					b.Fatalf("stream startup returned channel %v and error %v", wrapped, startupErr)
+				}
+				delivered := 0
+				for got := range streamWithContextCleanup(ctx, wrapped, forwarding) {
+					if got == nil || got.BifrostChatResponse == nil {
+						b.Fatal("missing forwarded chat chunk")
+					}
+					if preamble && delivered == 0 && got.BifrostChatResponse.ID != "metadata" {
+						b.Fatal("missing initial preamble metadata")
+					}
+					delivered++
+				}
+				if delivered != chunksPerStream {
+					b.Fatalf("forwarded chunk count = %d, want %d", delivered, chunksPerStream)
+				}
+				totalChunks += int64(delivered)
+			}
+			b.ReportMetric(float64(totalChunks)/float64(b.N), "chunks/op")
+		})
+	}
+}
+
+// BenchmarkNilContextStreamDelivery measures delivery of a completed one-chunk stream.
+func BenchmarkNilContextStreamDelivery(b *testing.B) {
+	parent := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer parent.Cancel()
+	chunk := &schemas.BifrostStreamChunk{}
+	for _, owned := range []bool{false, true} {
+		b.Run(fmt.Sprintf("owned_%t", owned), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				stream := make(chan *schemas.BifrostStreamChunk, 1)
+				stream <- chunk
+				close(stream)
+				if owned {
+					ctx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+					stream = streamWithContextCleanup(ctx, stream, &sdkStreamForwarding{BifrostContext: ctx})
+				}
+				if got, ok := <-stream; !ok || got != chunk {
+					b.Fatal("missing single stream chunk")
+				}
+				if _, ok := <-stream; ok {
+					b.Fatal("expected EOF after the single stream chunk")
+				}
+			}
+		})
+	}
+}
+
+type concurrentRootRecorder struct {
+	streamHookRecorder
+	entered chan *schemas.BifrostContext
+	release chan struct{}
+}
+
+// PreLLMHook holds concurrent requests at the same point before returning a local error.
+func (p *concurrentRootRecorder) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	p.entered <- ctx.Root()
+	<-p.release
+	return req, &schemas.LLMPluginShortCircuit{Error: createBifrostError("local fixture", new(400), nil, false)}, nil
+}
+
+// TestConcurrentNilSDKContexts verifies ownership through unary and streaming public entrypoints.
+func TestConcurrentNilSDKContexts(t *testing.T) {
+	for _, operation := range []string{"chat", "responses", "chat_stream", "responses_stream", "embedding"} {
+		t.Run(operation, func(t *testing.T) {
+			account := NewMockAccount()
+			account.AddProvider(schemas.OpenAI, 1, 1)
+			plugin := &concurrentRootRecorder{entered: make(chan *schemas.BifrostContext, 2), release: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(plugin.release) })
+			client := newStreamTestClient(t, account, plugin)
+			defer release()
+			results := make(chan *schemas.BifrostError, 2)
+			for range 2 {
+				go func() {
+					chat := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "model", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hello")}}}}
+					responses := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "model", Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hello")}}}}
+					var err *schemas.BifrostError
+					switch operation {
+					case "chat":
+						_, err = client.ChatCompletionRequest(nil, chat)
+					case "responses":
+						_, err = client.ResponsesRequest(nil, responses)
+					case "chat_stream":
+						_, err = client.ChatCompletionStreamRequest(nil, chat)
+					case "responses_stream":
+						_, err = client.ResponsesStreamRequest(nil, responses)
+					case "embedding":
+						_, err = client.EmbeddingRequest(nil, &schemas.BifrostEmbeddingRequest{Provider: schemas.OpenAI, Model: "model", Input: []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: new("hello")}}}}})
+					}
+					results <- err
+				}()
+			}
+			var roots [2]*schemas.BifrostContext
+			for i := range roots {
+				select {
+				case roots[i] = <-plugin.entered:
+				case err := <-results:
+					t.Fatalf("request returned before the pre-hook: %v", err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("concurrent request did not reach the pre-hook")
+				}
+				require.NotSame(t, client.ctx.Root(), roots[i])
+			}
+			require.NotSame(t, roots[0], roots[1])
+			release()
+			for range roots {
+				select {
+				case err := <-results:
+					require.NotNil(t, err)
+					require.Contains(t, err.GetErrorString(), "local fixture")
+				case <-time.After(5 * time.Second):
+					t.Fatal("request did not return")
+				}
+			}
+			for _, root := range roots {
+				require.ErrorIs(t, root.Err(), context.Canceled)
+			}
+			require.NoError(t, client.ctx.Err())
+		})
+	}
+}
+
+// TestPluginFallbackFailurePartialPrimary preserves explicit primary fields and completes the missing half.
+func TestPluginFallbackFailurePartialPrimary(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		for _, hasProvider := range []bool{false, true} {
+			t.Run(fmt.Sprintf("native=%t/has_provider=%t", native, hasProvider), func(t *testing.T) {
+				account := NewMockAccount()
+				account.AddProvider(schemas.OpenAI, 1, 1)
+				account.AddProvider(schemas.Anthropic, 1, 1)
+				wantProvider, wantModel := schemas.OpenAI, "primary"
+				partial := schemas.RoutingInfo{}
+				if hasProvider {
+					wantProvider = schemas.Vertex
+					partial.PrimaryProvider = new(wantProvider)
+				} else {
+					wantModel = "upstream primary"
+					partial.PrimaryModel = new(wantModel)
+				}
+				plugin := &pendingPluginResult{raw: make(chan *schemas.BifrostStreamChunk, 1)}
+				chunk := &schemas.BifrostStreamChunk{}
+				if native {
+					chunk = geminiBlockedStreamChunk(t)
+					chunk.BifrostResponsesStreamResponse.ExtraFields.RoutingInfo = partial
+				} else {
+					chunk.BifrostError = createBifrostError("upstream unavailable", new(503), nil, false)
+					chunk.BifrostError.ExtraFields.RoutingInfo = partial
+				}
+				plugin.raw <- chunk
+				close(plugin.raw)
+				client := newStreamTestClient(t, account, &primaryRefusingPlugin{refuses: schemas.OpenAI}, plugin)
+				stream, err := client.ResponsesStreamRequest(nil, &schemas.BifrostResponsesRequest{
+					Provider: schemas.OpenAI, Model: "primary", Fallbacks: []schemas.Fallback{{Provider: schemas.Anthropic, Model: "backup"}},
+					Input: []schemas.ResponsesMessage{{Role: new(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: new("hello")}}},
+				})
+				require.Nil(t, err)
+				require.NotNil(t, stream)
+				got, ok := <-stream
+				require.True(t, ok)
+				require.NotNil(t, got)
+				var route schemas.RoutingInfo
+				var original string
+				if native {
+					require.Same(t, chunk.BifrostResponsesStreamResponse, got.BifrostResponsesStreamResponse)
+					fields := got.BifrostResponsesStreamResponse.ExtraFields
+					route, original = fields.RoutingInfo, fields.OriginalModelRequested
+				} else {
+					require.Same(t, chunk.BifrostError, got.BifrostError)
+					fields := got.BifrostError.ExtraFields
+					route, original = fields.RoutingInfo, fields.OriginalModelRequested
+				}
+				require.True(t, route.IsFallback)
+				require.Equal(t, schemas.Anthropic, route.Provider)
+				require.Equal(t, "backup", route.Model)
+				require.Equal(t, &wantProvider, route.PrimaryProvider)
+				require.Equal(t, &wantModel, route.PrimaryModel)
+				require.Equal(t, wantModel, original)
+				_, ok = <-stream
+				require.False(t, ok)
+			})
+		}
 	}
 }

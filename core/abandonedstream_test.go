@@ -847,9 +847,24 @@ func (p *instantStreamProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 // BenchmarkRequestWorkerStreamAttempt drives one stream attempt through the real
 // requestWorker: dequeue, key selection, post-hook runner setup and stream handoff.
 func BenchmarkRequestWorkerStreamAttempt(b *testing.B) {
+	benchmarkRequestWorkerStreamAttempt(b, false, nil)
+}
+
+// BenchmarkSDKStreamAliasSnapshot measures a worker handoff with and without pointer-backed SDK routing details.
+func BenchmarkSDKStreamAliasSnapshot(b *testing.B) {
+	b.Run("plain", func(b *testing.B) { benchmarkRequestWorkerStreamAttempt(b, true, nil) })
+	b.Run("alias", func(b *testing.B) {
+		benchmarkRequestWorkerStreamAttempt(b, true, schemas.KeyAliases{"gpt-4o-mini": {
+			ModelID: "wire-model", ModelName: new("catalog-model"), ModelFamily: new(schemas.ModelFamilyOpenAI),
+		}})
+	})
+}
+
+// benchmarkRequestWorkerStreamAttempt exercises one worker with the requested stream ownership and key aliases.
+func benchmarkRequestWorkerStreamAttempt(b *testing.B, sdkOwned bool, aliases schemas.KeyAliases) {
 	account := NewMockAccount()
 	account.AddProvider(schemas.OpenAI, 1, 1)
-	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "k", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Weight: 100}})
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{ID: "k", Value: *schemas.NewSecretVar("sk-test"), Models: schemas.WhiteList{"*"}, Aliases: aliases, Weight: 100}})
 	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewNoOpLogger()})
 	if err != nil {
 		b.Fatalf("Init failed: %v", err)
@@ -862,6 +877,10 @@ func BenchmarkRequestWorkerStreamAttempt(b *testing.B) {
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go client.requestWorker(upstream, cfg, pq, &wg)
+	b.Cleanup(func() {
+		pq.signalClosing()
+		wg.Wait()
+	})
 	request := &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini",
 		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}}}
 	tracer := client.getTracer()
@@ -869,18 +888,28 @@ func BenchmarkRequestWorkerStreamAttempt(b *testing.B) {
 	for b.Loop() {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 		ctx.SetValue(schemas.BifrostContextKeyTracer, tracer)
+		request.Model = "gpt-4o-mini"
 		msg := client.getChannelMessage(schemas.BifrostRequest{RequestType: schemas.ChatCompletionStreamRequest, ChatRequest: request})
 		msg.Context = ctx
+		if sdkOwned {
+			msg.streamForwarding = &sdkStreamForwarding{BifrostContext: ctx}
+		}
 		pq.queue <- msg
 		select {
 		case stream := <-msg.ResponseStream:
+			if stream == nil {
+				b.Fatal("worker handed off a nil stream")
+			}
 			for range stream {
+			}
+			if aliases != nil {
+				if alias := msg.streamForwarding.routingInfo.ResolvedKeyAlias; alias == nil || alias.ModelID != "wire-model" {
+					b.Fatal("worker did not capture the selected key alias")
+				}
 			}
 		case e := <-msg.Err:
 			b.Fatalf("stream attempt failed: %+v", e.Error)
 		}
 		client.releaseChannelMessage(msg)
 	}
-	pq.signalClosing()
-	wg.Wait()
 }

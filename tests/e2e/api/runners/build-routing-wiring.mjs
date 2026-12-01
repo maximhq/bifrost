@@ -186,10 +186,8 @@ function routeAssertLines(sid, step, jsNameOf) {
     return [...lines, ...routeHeaderLines(step, jsNameOf)];
   }
   if (step.expectStatus === 200) {
+    const requestProvider = step.routeProvider == null ? jsNameOf(step.routeRef) : JSON.stringify(step.routeProvider);
     const lines = [
-      "if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
-      "var body = pm.response.json();",
-      "if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
       "var ri = (body.extra_fields || {}).routing_info || {};",
       ...routeHeaderLines(step, jsNameOf),
     ];
@@ -197,8 +195,11 @@ function routeAssertLines(sid, step, jsNameOf) {
       lines.push(`var allowedProviders = [${step.expectProviderOneOf.map((r) => jsNameOf(r)).join(", ")}];`);
       lines.push("if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }");
     } else {
-      lines.push(`var providerName = ${jsNameOf(step.routeRef)};`);
+      lines.push(`var providerName = ${requestProvider};`);
       lines.push("if (ri.provider !== providerName) { throw new Error('routing_info.provider=' + ri.provider + ' expected ' + providerName); }");
+    }
+    if (step.expectModel != null) {
+      lines.push(`if (ri.model !== ${JSON.stringify(step.expectModel)}) { throw new Error('routing_info.model=' + ri.model); }`);
     }
     if (step.expectKeyId != null) {
       lines.push(`var expectedKey = ${jsKeyName(sid, step.expectKeyId)};`);
@@ -210,16 +211,84 @@ function routeAssertLines(sid, step, jsNameOf) {
       );
     }
     if (step.expectIsFallback != null) {
-      lines.push(`if (Boolean(ri.is_fallback) !== ${JSON.stringify(step.expectIsFallback)}) { throw new Error('is_fallback=' + ri.is_fallback); }`);
+      const actual = step.stream ? "ri.is_fallback" : "Boolean(ri.is_fallback)";
+      lines.push(`if (${actual} !== ${JSON.stringify(step.expectIsFallback)}) { throw new Error('is_fallback=' + ri.is_fallback); }`);
     }
-    if (step.expectPrimaryProviderRef != null) {
-      lines.push(`var expectedPrimary = ${jsNameOf(step.expectPrimaryProviderRef)};`);
+    const primary = step.expectPrimaryProviderRef != null
+      ? jsNameOf(step.expectPrimaryProviderRef)
+      : step.expectPrimaryProvider != null ? JSON.stringify(step.expectPrimaryProvider) : undefined;
+    if (primary != null) {
+      lines.push(`var expectedPrimary = ${primary};`);
       lines.push("if (ri.primary_provider !== expectedPrimary) { throw new Error('primary_provider=' + ri.primary_provider + ' expected ' + expectedPrimary); }");
     }
     if (step.expectPrimaryModel != null) {
       lines.push(`if (ri.primary_model !== ${JSON.stringify(step.expectPrimaryModel)}) { throw new Error('primary_model=' + ri.primary_model); }`);
+      if (step.stream) {
+        lines.push("if (body.extra_fields.original_model_requested !== ri.primary_model) { throw new Error('original_model_requested disagrees with primary_model'); }");
+      }
     }
-    return lines;
+    const checkStatus = "if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }";
+    if (step.stream) {
+      const responses = step.endpoint === "responses";
+      return [
+        checkStatus,
+        "var mediaType = (pm.response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();",
+        "if (mediaType !== 'text/event-stream') { throw new Error('expected Content-Type text/event-stream, got ' + mediaType); }",
+        `var requestedProvider = ${step.bareModel ? '""' : requestProvider};`,
+        `var requestedModel = pm.variables.replaceIn(${JSON.stringify(step.model)});`,
+        "var events = pm.response.text().replace(/\\r\\n?/g, '\\n').split('\\n\\n');",
+        "if (/(^|\\n)data(?::|\\n|$)/.test(events.pop())) { throw new Error('incomplete SSE event'); }",
+        "var frames = [];",
+        "for (var event of events) {",
+        "  var data = [], name = '';",
+        "  for (var line of event.split('\\n')) {",
+        "    var field = line.split(':', 1)[0];",
+        "    var value = line.slice(field.length + 1).replace(/^ /, '');",
+        "    if (field === 'data') { data.push(value); }",
+        "    if (field === 'event') { name = value; }",
+        "  }",
+        "  if (data.length) { frames.push({ name: name, data: data.join('\\n') }); }",
+        "}",
+        ...(responses ? ["var completed = false;"] : [
+          "var last = frames.pop();",
+          "if (last && last.name === 'error') { throw new Error('SSE error: ' + last.data); }",
+          "if (!last || last.data !== '[DONE]' || frames.length === 0) { throw new Error('expected chat chunks followed by [DONE]: ' + pm.response.text()); }",
+          "var hasChoices = false;",
+        ]),
+        "for (var frame of frames) {",
+        "  if (frame.data === '[DONE]') { throw new Error('unexpected [DONE]'); }",
+        "  var body = JSON.parse(frame.data);",
+        "  if (body.error || frame.name === 'error') { throw new Error('SSE error: ' + frame.data); }",
+        ...(responses ? [
+          "  if (completed) { throw new Error('event after response.completed'); }",
+          "  if (!frame.name.startsWith('response.') || frame.name !== body.type) { throw new Error('unexpected Responses event type: ' + frame.name + ' / ' + body.type); }",
+          "  if (body.type === 'response.failed' || body.type === 'response.incomplete') { throw new Error(body.type + ': ' + frame.data); }",
+          "  if (body.type === 'response.completed') {",
+          "    if (!body.response || body.response.status !== 'completed') { throw new Error('unexpected response.completed status'); }",
+          "    completed = true;",
+          "  }",
+        ] : [
+          "  if (!Array.isArray(body.choices)) { throw new Error('chat frame choices must be an array'); }",
+          "  if (body.choices.length > 0) { hasChoices = true; }",
+        ]),
+        ...lines.map((line) => "  " + line),
+        "  if ((ri.requested_provider || '') !== requestedProvider) { throw new Error('requested_provider=' + ri.requested_provider); }",
+        "  if (ri.requested_model !== requestedModel) { throw new Error('requested_model=' + ri.requested_model); }",
+        "  for (var field of ['provider', 'model', 'key', 'requested_provider', 'requested_model', 'primary_provider', 'primary_model', 'is_fallback']) {",
+        "    var header = 'x-bifrost-routing-info-' + field.replace(/_/g, '-');",
+        "    var fromHeader = pm.response.headers.get(header) || '';",
+        "    if (fromHeader !== String(ri[field] || '')) { throw new Error(header + '=' + fromHeader + ' disagrees with chunk ' + field + '=' + ri[field]); }",
+        "  }",
+        "}",
+        responses ? "if (!completed) { throw new Error('missing response.completed'); }" : "if (!hasChoices) { throw new Error('no choices in the chat stream'); }",
+      ];
+    }
+    return [
+      checkStatus,
+      "var body = pm.response.json();",
+      "if (!body.choices || body.choices.length === 0) { throw new Error('no choices'); }",
+      ...lines,
+    ];
   }
   const lines = [
     `if (pm.response.code !== ${step.expectStatus}) { throw new Error('expected status ${step.expectStatus} got ' + pm.response.code + ' body ' + pm.response.text()); }`,
@@ -392,7 +461,11 @@ function expandScenario(sc) {
   const hasVkScenario = sc.steps.some((s) => s.type === "createVK");
   const hasRuleScenario = sc.steps.some((s) => s.type === "createRule");
   const cleanupRule = `cleanup: delete routing rule [${sid}]`;
-  const cleanupTarget = hasRuleScenario ? cleanupRule : hasVkScenario ? cleanupVk : cleanupProvider;
+  const findRule = `cleanup: find routing rule [${sid}]`;
+  const cleanupTarget = hasRuleScenario ? findRule : hasVkScenario ? cleanupVk : cleanupProvider;
+  const ruleName = `catwiring-rt-${sid}-{{run_id}}`;
+  const ruleIdVar = `ruleid_${sid}`;
+  const poll = (name, lines) => pollTest(name, lines, cleanupTarget, sc.expectedPollStatus);
   // A scenario may stand up more than one provider (e.g. governance LB across
   // providers). ref "self" is the scenario's primary provider; any other ref
   // gets its own run-scoped name. All created providers are torn down.
@@ -445,7 +518,7 @@ function expandScenario(sc) {
       const name = uniq(`wait for the catalog to list ${ref === "self" ? "the provider" : ref}'s models`);
       const query = [{ key: "provider", value: nameOf(ref) }, { key: "limit", value: "1000" }];
       items.push(item(nextId("await-catalog"), name, request("GET", url(["api", "models"], query), null),
-        events(pollPrerequest(0), pollTest(name, catalogReadyAssertLines(jsNameOf(ref), models), cleanupTarget))));
+        events(pollPrerequest(0), poll(name, catalogReadyAssertLines(jsNameOf(ref), models)))));
     }
     catalogPending = [];
   };
@@ -466,8 +539,9 @@ function expandScenario(sc) {
           body.custom_provider_config = { base_provider_type: prov.base, is_key_less: false };
         }
         const name = uniq("add provider" + plabel);
+        const initRule = hasRuleScenario && items.length === 0 ? [`pm.collectionVariables.unset('${ruleIdVar}');`] : null;
         items.push(item(nextId("add-provider"), name, request("POST", url(["api", "providers"]), body),
-          events(null, mutationTest(name, [200, 201], cleanupTarget))));
+          events(initRule, mutationTest(name, [200, 201], cleanupTarget))));
         for (const k of step.keys || []) {
           const kname = uniq("add key " + k.id + plabel);
           items.push(item(nextId("add-key"), kname,
@@ -507,22 +581,21 @@ function expandScenario(sc) {
         if (step.pinKey) {
           headers.push({ key: "x-bf-api-key-id", value: keyId(step.pinKey) });
         }
+        const prompt = "Reply with the single word: ok.";
         const body = {
           // bareModel routes without a provider prefix so an upstream routing
           // layer (governance LB) resolves the provider. routeRef targets a
           // specific provider in a multi-provider scenario (default: self).
-          model: step.bareModel ? step.model : `${nameOf(step.routeRef)}/${step.model}`,
-          messages: [{ role: "user", content: "Reply with the single word: ok." }],
-          max_tokens: 5,
+          model: step.bareModel ? step.model : `${step.routeProvider ?? nameOf(step.routeRef)}/${step.model}`,
+          ...(step.endpoint === "responses" ? { input: prompt, max_output_tokens: 32 } : { messages: [{ role: "user", content: prompt }], max_tokens: 5 }),
         };
+        if (step.stream) body.stream = true;
         // Request-level fallbacks. The /v1 OpenAI-compatible endpoint takes the
         // string "provider/model" form (not the {provider,model} object form).
         if (step.fallbacks) {
           body.fallbacks = step.fallbacks.map((f) => `${nameOf(f.providerRef)}/${f.model}`);
         }
-        // endpoint: "v1" (default) is /v1/chat/completions, "openai" the OpenAI drop-in route and
-        // "anthropic" the Anthropic Messages route (same body: model, messages, max_tokens).
-        const path = { v1: ["v1", "chat", "completions"], openai: ["openai", "v1", "chat", "completions"], anthropic: ["anthropic", "v1", "messages"] }[step.endpoint || "v1"];
+        const path = { v1: ["v1", "chat", "completions"], openai: ["openai", "v1", "chat", "completions"], responses: ["v1", "responses"], anthropic: ["anthropic", "v1", "messages"] }[step.endpoint || "v1"];
         // requestId sends a known x-request-id, kept as reqid_<sid>, so later steps can read this
         // request's own log row (its id) and its fallback attempts' rows (their parent_request_id).
         const pre = step.requestId ? [
@@ -564,7 +637,7 @@ function expandScenario(sc) {
           ] : []),
         ];
         items.push(item(nextId("alias-pricing"), name, request("GET", url(["api", "models", "details"], query), null),
-          events(pollPrerequest(0), pollTest(name, lines, cleanupTarget))));
+          events(pollPrerequest(0), poll(name, lines))));
         break;
       }
       case "assertFallbackRow": {
@@ -581,8 +654,12 @@ function expandScenario(sc) {
           `if (row.status !== ${JSON.stringify(step.expectStatus)}) { throw new Error('fallback attempt status=' + row.status); }`,
           ...(step.model ? [`if (row.model !== ${JSON.stringify(step.model)}) { throw new Error('fallback attempt model=' + row.model); }`] : []),
         ];
+        if (step.expectSelectedKeyId != null) {
+          lines.push(`var expectedKey = ${jsKeyName(sid, step.expectSelectedKeyId)};`);
+          lines.push("if (row.selected_key_name !== expectedKey) { throw new Error('selected_key_name=' + row.selected_key_name + ' expected ' + expectedKey); }");
+        }
         items.push(item(nextId("assert-fallback-row"), name, request("GET", url(["api", "logs"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, lines, cleanupTarget))));
+          events(pollPrerequest(step.waitSeconds), poll(name, lines))));
         break;
       }
       case "createRule": {
@@ -590,19 +667,18 @@ function expandScenario(sc) {
         // rule cannot route another scenario's requests. Targets and fallbacks name providers by ref.
         const name = uniq(step.label);
         const body = {
-          name: `catwiring-rt-${sid}-{{run_id}}`,
+          name: ruleName,
           cel_expression: step.cel,
           targets: step.targets.map((tg) => ({ provider: nameOf(tg.providerRef), model: tg.model, weight: tg.weight ?? 1 })),
           fallbacks: (step.fallbacks || []).map((f) => `${nameOf(f.providerRef)}/${f.model}`),
           scope: "global",
         };
-        const exec = [
-          `var cleanupReq = ${JSON.stringify(cleanupTarget)};`,
-          `pm.test(${JSON.stringify(name)}, function () { pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code); });`,
-          "if (pm.response.code === 200 || pm.response.code === 201) {",
-          `  pm.collectionVariables.set('ruleid_${sid}', ((pm.response.json() || {}).rule || {}).id || '');`,
-          "} else { pm.execution.setNextRequest(cleanupReq); }",
-        ];
+        const exec = singleTest(name, [
+          "if (![200, 201].includes(pm.response.code)) { throw new Error('create rule status ' + pm.response.code + ': ' + pm.response.text()); }",
+          "var rule = (pm.response.json() || {}).rule;",
+          "if (!rule || !rule.id) { throw new Error('created rule has no ID'); }",
+          `pm.collectionVariables.set('${ruleIdVar}', rule.id);`,
+        ], cleanupTarget);
         items.push(item(nextId("create-rule"), name, request("POST", url(["api", "governance", "routing-rules"]), body), events(null, exec)));
         break;
       }
@@ -642,7 +718,7 @@ function expandScenario(sc) {
           ? [{ key: "providers", value: nameOf(step.providerRef) }, { key: "limit", value: "10" }]
           : [{ key: "virtual_key_ids", value: `{{vkid_${sid}}}` }, { key: "limit", value: "10" }];
         items.push(item(nextId("assert-log"), name, request("GET", url(["api", "logs"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, logAssertLines(sid, step, jsNameOf), cleanupTarget))));
+          events(pollPrerequest(step.waitSeconds), poll(name, logAssertLines(sid, step, jsNameOf)))));
         break;
       }
       case "keyDistribution": {
@@ -722,7 +798,7 @@ function expandScenario(sc) {
             `pm.collectionVariables.set('logid_${sid}', logs[0].id);`,
           ];
           items.push(item(nextId("capture-log"), capName, request("GET", url(["api", "logs"], capQuery), null),
-            events(pollPrerequest(step.waitSeconds), pollTest(capName, capAssert, cleanupTarget))));
+            events(pollPrerequest(step.waitSeconds), poll(capName, capAssert))));
         }
         const logIdVar = step.fromRequest ? `reqid_${sid}` : `logid_${sid}`;
         // Step 2: fetch the log detail and assert the routing-engine decision trail.
@@ -742,7 +818,7 @@ function expandScenario(sc) {
         ];
         items.push(item(nextId("assert-trail"), trailName,
           request("GET", url(["api", "logs", `{{${logIdVar}}}`]), null),
-          events(step.fromRequest ? pollPrerequest(step.waitSeconds) : null, pollTest(trailName, trailAssert, cleanupTarget))));
+          events(step.fromRequest ? pollPrerequest(step.waitSeconds) : null, poll(trailName, trailAssert))));
         break;
       }
       case "cleanup":
@@ -754,9 +830,24 @@ function expandScenario(sc) {
 
   const cleanupItems = [];
   if (hasRuleScenario) {
+    // A reload can fail after the create commits. The list endpoint reads the database.
+    const find = [
+      `pm.test(${JSON.stringify(findRule)}, function () {`,
+      "  if (pm.response.code !== 200) { throw new Error('list rules status ' + pm.response.code + ': ' + pm.response.text()); }",
+      "  var rules = pm.response.json().rules;",
+      "  if (!Array.isArray(rules)) { throw new Error('missing routing rule list'); }",
+      `  var name = pm.variables.replaceIn(${JSON.stringify(ruleName)});`,
+      "  var rule = rules.find(function (r) { return r.name === name; });",
+      "  if (rule && !rule.id) { throw new Error('matching routing rule has no ID'); }",
+      `  if (rule) { pm.collectionVariables.set('${ruleIdVar}', rule.id); }`,
+      "});",
+    ];
+    cleanupItems.push(item(`rt-${sid}-find-rule`, findRule,
+      request("GET", url(["api", "governance", "routing-rules"], [{ key: "scope", value: "global" }]), null),
+      events([`if (pm.collectionVariables.get('${ruleIdVar}')) { pm.execution.skipRequest(); }`], find)));
     cleanupItems.push(item(`rt-${sid}-cleanup-rule`, cleanupRule,
-      request("DELETE", url(["api", "governance", "routing-rules", `{{ruleid_${sid}}}`]), null),
-      events(null, cleanupTest(cleanupRule))));
+      request("DELETE", url(["api", "governance", "routing-rules", `{{${ruleIdVar}}}`]), null),
+      events([`if (!pm.collectionVariables.get('${ruleIdVar}')) { pm.execution.skipRequest(); }`], cleanupTest(cleanupRule))));
   }
   if (hasVk) {
     cleanupItems.push(item(`rt-${sid}-cleanup-vk`, cleanupVk,
@@ -1093,6 +1184,41 @@ const SCENARIOS = [
       { type: "addProvider", ref: "self", keys: [key({ id: "kbad", models: [MODEL_B], badKey: true })] },
       { type: "addProvider", ref: "b", keys: [key({ id: "kgood", models: [MODEL_B] })] },
       { type: "route", model: MODEL_B, routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: MODEL_B }], expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, expectPrimaryProviderRef: "self", expectPrimaryModel: MODEL_B, label: "primary fails; request fallback serves (200, is_fallback)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "stream-fallback-unconfigured-primary",
+    expectedPollStatus: 200,
+    title: "Stream fallback with an unconfigured primary",
+    description: "POST /v1/chat/completions streams through a configured OpenAI fallback when the known Anthropic primary has no provider configuration. The response headers and every chat chunk identify the same serving route and original primary model.",
+    steps: [
+      { type: "addProvider", ref: "self", providerType: "openai", keys: [key({ id: "kgood", models: [MODEL_B] })] },
+      {
+        type: "route", routeProvider: "anthropic", model: PROVIDERS.anthropic.model, stream: true, useVk: false, requestId: true,
+        fallbacks: [{ providerRef: "self", model: MODEL_B }], expectStatus: 200, expectProviderOneOf: ["self"], expectModel: MODEL_B,
+        expectKeyId: "kgood", expectIsFallback: true, expectPrimaryProvider: "anthropic", expectPrimaryModel: PROVIDERS.anthropic.model,
+        label: "/v1/chat/completions SSE names the configured fallback and unconfigured primary",
+      },
+      { type: "assertFallbackRow", providerRef: "self", fallbackIndex: 1, expectStatus: "success", model: MODEL_B, expectSelectedKeyId: "kgood", waitSeconds: 2, label: "log: the configured provider served fallback 1" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "stream-rule-fallback",
+    expectedPollStatus: 200,
+    title: "A routing rule rewrites the primary model before a streamed fallback",
+    description: "The rule rewrites the caller's run-scoped model to a primary with no keys. Both Chat endpoints and the Responses stream identify the same fallback in their headers, events and request-specific log rows.",
+    steps: [
+      { type: "addProvider", ref: "self", keys: [] },
+      { type: "addProvider", ref: "b", keys: [key({ id: "kgood", models: [MODEL_B] })] },
+      { type: "createRule", cel: "model == 'catwiring-rule-stream-{{run_id}}'", targets: [{ providerRef: "self", model: MODEL_A }], fallbacks: [{ providerRef: "b", model: MODEL_B }], label: "rewrite the primary model and supply a fallback" },
+      ...["v1", "openai", "responses"].flatMap((endpoint) => [
+        { type: "route", endpoint, routeRef: "b", model: "catwiring-rule-stream-{{run_id}}", stream: true, useVk: false, requestId: true,
+          expectStatus: 200, expectProviderOneOf: ["b"], expectModel: MODEL_B, expectKeyId: "kgood", expectIsFallback: true,
+          expectPrimaryProviderRef: "self", expectPrimaryModel: MODEL_A, label: `${endpoint}: stream through the rule's fallback` },
+        { type: "assertFallbackRow", providerRef: "b", model: MODEL_B, expectStatus: "success", expectSelectedKeyId: "kgood", fallbackIndex: 1, waitSeconds: 2, label: `${endpoint}: log names the serving fallback` },
+      ]),
       { type: "cleanup" },
     ],
   },

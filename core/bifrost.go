@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -85,7 +87,9 @@ type ChannelMessage struct {
 	// handleStreamRequest decides it per attempt (never on the last one), so it
 	// travels on the message rather than on the context the attempts share.
 	firstTokenTimeout  time.Duration
-	streamPostHooksRan bool // the worker already ran this stream's error post-hooks
+	streamForwarding   *sdkStreamForwarding
+	fallbackPrimary    *schemas.Route // head of this stream's fallback chain, before per-attempt hooks
+	streamPostHooksRan bool           // the worker already ran this stream's error post-hooks
 	// handoff arbitrates who owns the terminal value (result, error or stream).
 	// Response/Err/ResponseStream are cap-1 channels drained on acquire, so the worker's send is
 	// always ready; once the caller's context ends, ctx.Done() is ready too and a
@@ -1072,9 +1076,10 @@ func (bifrost *Bifrost) makeChatCompletionRequest(ctx *schemas.BifrostContext, r
 
 // ChatCompletionRequest sends a chat completion request to the specified provider.
 func (bifrost *Bifrost) ChatCompletionRequest(ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
-	// If ctx is nil, use the bifrost context (defensive check for mcp agent mode)
+	// Keep request state local to this call, including subsequent MCP turns.
 	if ctx == nil {
-		ctx = bifrost.ctx
+		ctx = schemas.NewBifrostContext(bifrost.ctx, schemas.NoDeadline)
+		defer ctx.Cancel()
 	}
 
 	response, err := bifrost.makeChatCompletionRequest(ctx, req)
@@ -1174,9 +1179,10 @@ func (bifrost *Bifrost) makeResponsesRequest(ctx *schemas.BifrostContext, req *s
 
 // ResponsesRequest sends a responses request to the specified provider.
 func (bifrost *Bifrost) ResponsesRequest(ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
-	// If ctx is nil, use the bifrost context (defensive check for mcp agent mode)
+	// Keep request state local to this call, including subsequent MCP turns.
 	if ctx == nil {
-		ctx = bifrost.ctx
+		ctx = schemas.NewBifrostContext(bifrost.ctx, schemas.NoDeadline)
+		defer ctx.Cancel()
 	}
 
 	response, err := bifrost.makeResponsesRequest(ctx, req)
@@ -3666,8 +3672,20 @@ func (bifrost *Bifrost) ContainerFileRetrieveRequest(ctx *schemas.BifrostContext
 	return response.ContainerFileRetrieveResponse, nil
 }
 
+// liveContentBody releases the SDK-owned context after the upstream body is closed.
+type liveContentBody struct {
+	io.ReadCloser
+	ctx *schemas.BifrostContext
+}
+
+func (body *liveContentBody) Close() error {
+	defer body.ctx.Cancel()
+	return body.ReadCloser.Close()
+}
+
 // LiveSessionContentRequest downloads a stored GPT Live session's recording from the specified provider.
-func (bifrost *Bifrost) LiveSessionContentRequest(ctx *schemas.BifrostContext, req *schemas.BifrostLiveContentRequest) (*schemas.LiveContentResponse, *schemas.BifrostError) {
+// The caller must close the returned Body after reading it.
+func (bifrost *Bifrost) LiveSessionContentRequest(ctx *schemas.BifrostContext, req *schemas.BifrostLiveContentRequest) (content *schemas.LiveContentResponse, bifrostErr *schemas.BifrostError) {
 	if req == nil {
 		return nil, &schemas.BifrostError{
 			IsBifrostError: false,
@@ -3692,8 +3710,15 @@ func (bifrost *Bifrost) LiveSessionContentRequest(ctx *schemas.BifrostContext, r
 			},
 		}
 	}
-	if ctx == nil {
-		ctx = bifrost.ctx
+	if ctx == nil || ctx == bifrost.ctx {
+		ctx = schemas.NewBifrostContext(bifrost.ctx, schemas.NoDeadline)
+		defer func() {
+			if content != nil && content.Body != nil {
+				content.Body = &liveContentBody{ReadCloser: content.Body, ctx: ctx}
+			} else {
+				ctx.Cancel()
+			}
+		}()
 	}
 
 	bifrostReq := bifrost.getBifrostRequest()
@@ -6082,9 +6107,11 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	defer bifrost.releaseBifrostRequest(req)
 	provider, model, fallbacks := req.GetRequestFields()
 
-	// Handle nil context early to prevent blocking
-	if ctx == nil {
-		ctx = bifrost.ctx
+	// Some entrypoints substitute the instance context before dispatch. Keep
+	// request state separate from that shared context.
+	if ctx == nil || ctx == bifrost.ctx {
+		ctx = schemas.NewBifrostContext(bifrost.ctx, schemas.NoDeadline)
+		defer ctx.Cancel()
 	}
 
 	// What the caller asked for, before any hook rewrites it: the name under which a session
@@ -6107,7 +6134,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		stampRequestedRoute(ctx, requested)
 	}
 
-	// Reset first: bifrost.ctx is shared across every nil-ctx caller. A later agent turn
+	// Reset first: a caller may reuse its context. A later agent turn
 	// keeps turn 1's totals so earlier turns' provider time is not counted as overhead.
 	if continuation == nil {
 		ctx.ResetUpstreamLatency()
@@ -6329,6 +6356,350 @@ func (bifrost *Bifrost) continueOnServedRoute(ctx *schemas.BifrostContext, req *
 	return result, bifrostErr
 }
 
+const nilContextStreamSendTimeout = 2 * time.Minute
+
+// sdkStreamForwarding carries the first undelivered terminal event from the
+// committed provider or plugin relay to its owning SDK call.
+type sdkStreamForwarding struct {
+	*schemas.BifrostContext
+	mu sync.Mutex
+	// Provider EOF or plugin EOF before trace bookkeeping, once the relay has
+	// handed off the chunks. A gated plugin can still have queued deliveries.
+	sourceEOF   atomic.Bool
+	stopped     bool
+	interrupted bool
+	// The plugin relay publishes this flag by closing its output. Read it only after that EOF.
+	pluginCancelled bool
+	sending         sync.WaitGroup
+	terminal        *schemas.BifrostStreamChunk
+	// Finalized before the SDK receives the stream, independent of the pooled request.
+	requestType schemas.RequestType
+	routingInfo schemas.RoutingInfo
+}
+
+// StartStreamForwarding registers the committed provider relay before its output is returned to the SDK.
+func (f *sdkStreamForwarding) StartStreamForwarding() {
+	f.sending.Add(1)
+}
+
+// StreamChunkDropped records an interruption and preserves the first discarded upstream failure.
+func (f *sdkStreamForwarding) StreamChunkDropped(chunk *schemas.BifrostStreamChunk) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.interrupted = true
+	if f.terminal == nil && isSDKStreamError(chunk) {
+		f.terminal = chunk
+	}
+}
+
+// EndStreamForwarding publishes the provider's outcome before it starts draining its raw producer.
+func (f *sdkStreamForwarding) EndStreamForwarding(eof bool) {
+	if eof {
+		f.sourceEOF.Store(true)
+	}
+	f.sending.Done()
+}
+
+// receivePluginChunk records whether cancellation won the wait for the next plugin event.
+// A source close that wakes the relay keeps its EOF even if shutdown follows before it runs.
+func (f *sdkStreamForwarding) receivePluginChunk(source <-chan *schemas.BifrostStreamChunk) (*schemas.BifrostStreamChunk, bool) {
+	if f != nil && !f.pluginCancelled {
+		// A ready chunk or EOF needs no wait for shutdown to interrupt.
+		select {
+		case chunk, ok := <-source:
+			return chunk, ok
+		default:
+		}
+		select {
+		case chunk, ok := <-source:
+			return chunk, ok
+		case <-f.Done():
+			f.pluginCancelled = true
+		}
+	}
+	// The producer still owns the channel and can publish results until it closes.
+	chunk, ok := <-source
+	return chunk, ok
+}
+
+// sendPluginChunk registers a plugin result before constructing its client-visible chunk.
+// User post-hooks run before this handoff and may recover or replace the original error.
+func (f *sdkStreamForwarding) sendPluginChunk(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError, output chan *schemas.BifrostStreamChunk) bool {
+	if f != nil {
+		f.mu.Lock()
+		if f.stopped {
+			f.mu.Unlock()
+			return false
+		}
+		f.sending.Add(1)
+		f.mu.Unlock()
+		defer f.sending.Done()
+	}
+	chunk := providerUtils.BuildClientStreamChunk(ctx, resp, err)
+	sent := providerUtils.GateSendChunk(ctx, chunk, output)
+	if !sent && f != nil && ctx.Err() != nil {
+		f.StreamChunkDropped(chunk)
+	}
+	return sent
+}
+
+// stop waits for a cancellable provider forwarder or an admitted plugin send,
+// then returns its original failure and whether forwarding was interrupted.
+// Neither the producer's drain nor user post-hooks hold this wait. An observed
+// EOF synchronizes the plugin relay's close reason with this reader.
+func (f *sdkStreamForwarding) stop(sourceClosed bool) (failure *schemas.BifrostStreamChunk, interrupted bool) {
+	f.mu.Lock()
+	f.stopped = true
+	f.mu.Unlock()
+	f.sending.Wait()
+	return f.terminal, f.interrupted || (sourceClosed && f.pluginCancelled)
+}
+
+// errorChunk attributes an error created by the SDK relay to the attempt that supplied the stream.
+func (f *sdkStreamForwarding) errorChunk(err *schemas.BifrostError) *schemas.BifrostStreamChunk {
+	err.ExtraFields.RequestType = f.requestType
+	err.PopulateRoutingInfo(f.routingInfo)
+	return &schemas.BifrostStreamChunk{BifrostError: err}
+}
+
+// streamWithContextCleanup forwards an SDK stream that owns its context.
+// Sending to a full channel is the only signal available when the caller stops
+// reading. Bound that wait so the relay can release the stream and context.
+func streamWithContextCleanup(ctx *schemas.BifrostContext, source chan *schemas.BifrostStreamChunk, upstream *sdkStreamForwarding) chan *schemas.BifrostStreamChunk {
+	// The source already buffers provider events. Two delivery slots let a terminal
+	// send preserve the newest unread chunk when a reader concurrently takes the oldest.
+	output := make(chan *schemas.BifrostStreamChunk, min(max(cap(source), 1), 2))
+	go func() {
+		defer func() {
+			close(output)
+			ctx.Cancel()
+			// Let the existing relay and its provider finish after cancellation.
+			for range source {
+			}
+		}()
+		var timer *time.Timer
+		send := func(chunk *schemas.BifrostStreamChunk) bool {
+			select {
+			case output <- chunk:
+				return true
+			case <-ctx.Done():
+				return false
+			default:
+			}
+			if timer == nil {
+				timer = time.NewTimer(nilContextStreamSendTimeout)
+			} else {
+				timer.Reset(nilContextStreamSendTimeout)
+			}
+			select {
+			case output <- chunk:
+				timer.Stop()
+				return true
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+				// Give a reader that just freed a slot one more chance.
+				select {
+				case output <- chunk:
+					return true
+				default:
+				}
+			}
+			return false
+		}
+
+		var pending *schemas.BifrostStreamChunk
+		var lastSent *schemas.BifrostStreamChunk
+		var lastWasError bool
+		var sourceClosed bool
+		var sendInterrupted bool
+	forward:
+		for {
+			var ok bool
+			// Check a ready close before shutdown so completed streams keep EOF.
+			// If we have to wait for input, cancellation can interrupt that wait.
+			select {
+			case pending, ok = <-source:
+			default:
+				select {
+				case pending, ok = <-source:
+				case <-ctx.Done():
+					break forward
+				}
+			}
+			if !ok {
+				sourceClosed = true
+				break
+			}
+			isError := isSDKStreamError(pending)
+			if !send(pending) {
+				sendInterrupted = true
+				break
+			}
+			// Only a full two-slot buffer needs the tail identity during cleanup.
+			lastSent = nil
+			if len(output) == 2 {
+				lastSent = pending
+			}
+			lastWasError = isError
+			pending = nil
+		}
+
+		const readerTimeoutMessage = "stream consumer stopped reading"
+		readerTimedOut := sendInterrupted && ctx.Err() == nil && upstream.Err() == nil
+		if readerTimedOut {
+			// Wake the upstream relay with the reason before collecting its final event.
+			providerUtils.CancelStreamWithTimeout(ctx, readerTimeoutMessage)
+		}
+		terminal, interrupted := upstream.stop(sourceClosed)
+		// Upstream may finish before shutdown wakes this relay to observe EOF.
+		if terminal == nil && !interrupted && (sourceClosed || (upstream.sourceEOF.Load() && !sendInterrupted && len(source) == 0)) {
+			return
+		}
+		if failure := pendingSDKStreamError(pending, source); failure != nil {
+			terminal = failure
+		} else if lastWasError {
+			return
+		} else if terminal == nil {
+			switch {
+			case readerTimedOut:
+				terminal = upstream.errorChunk(providerUtils.NewBifrostTimeoutError(readerTimeoutMessage, nil))
+			case interrupted:
+				terminal = upstream.errorChunk(newBifrostCtxDoneError(upstream.BifrostContext, "during stream forwarding"))
+			default:
+				terminal = upstream.errorChunk(newBifrostCtxDoneError(ctx, "during stream delivery"))
+			}
+		}
+		select {
+		case output <- terminal:
+		default:
+			sendTerminalAfterFullBuffer(output, lastSent, terminal)
+		}
+	}()
+	return output
+}
+
+// sendTerminalAfterFullBuffer completes a failed send to the one- or two-slot SDK
+// output. If the reader took the oldest chunk first, the only chunk we can take
+// is the last one sent. Put it back ahead of the terminal. The relay is the sole
+// writer, so both sends then fit even if the reader stops again.
+func sendTerminalAfterFullBuffer(output chan *schemas.BifrostStreamChunk, lastSent, terminal *schemas.BifrostStreamChunk) {
+	select {
+	case oldest := <-output:
+		if cap(output) == 2 && oldest == lastSent && len(output) == 0 {
+			output <- oldest
+		}
+	default:
+		// The reader consumed everything after the failed send.
+	}
+	output <- terminal
+}
+
+// isSDKStreamError recognizes terminal Responses events and populated gateway or provider errors.
+func isSDKStreamError(chunk *schemas.BifrostStreamChunk) bool {
+	if chunk == nil {
+		return false
+	}
+	if isResponsesStreamFailure(chunk.BifrostResponsesStreamResponse) {
+		return true
+	}
+	if chunk.BifrostError == nil {
+		return false
+	}
+	err := chunk.BifrostError
+	if err.IsBifrostError || err.Type != nil || (err.StatusCode != nil && *err.StatusCode >= 400) {
+		return true
+	}
+	return err.Error != nil && (err.Error.Message != "" || err.Error.Type != nil || err.Error.Code != nil || err.Error.Error != nil)
+}
+
+// isResponsesStreamFailure recognizes a native failure event even without a BifrostError.
+func isResponsesStreamFailure(event *schemas.BifrostResponsesStreamResponse) bool {
+	return event != nil && (event.Type == schemas.ResponsesStreamResponseTypeFailed || event.Type == schemas.ResponsesStreamResponseTypeError)
+}
+
+// pluginFailureRoute fills missing serving attribution while preserving the caller's requested route.
+func pluginFailureRoute(info, serving schemas.RoutingInfo, provider schemas.ModelProvider, original, resolved string) (schemas.RoutingInfo, bool) {
+	if info.Provider != "" || info.Model != "" || provider != "" || original != "" || resolved != "" {
+		return info, false
+	}
+	info.Provider, info.Model = serving.Provider, serving.Model
+	// A bare requested model intentionally has no requested provider.
+	if info.RequestedProvider == "" && info.RequestedModel == "" {
+		info.RequestedProvider, info.RequestedModel = serving.RequestedProvider, serving.RequestedModel
+	}
+	info.IsFallback = info.IsFallback || serving.IsFallback
+	if info.PrimaryProvider == nil {
+		info.PrimaryProvider = serving.PrimaryProvider
+	}
+	if info.PrimaryModel == nil {
+		info.PrimaryModel = serving.PrimaryModel
+	}
+	return info, true
+}
+
+// sameStreamRoute compares the independently owned primary model and provider by
+// value. Ordinary fallback chunks can then use a struct comparison without reflection.
+func sameStreamRoute(got, want schemas.RoutingInfo) bool {
+	if got == want {
+		return true
+	}
+	if a, b := got.PrimaryProvider, want.PrimaryProvider; a != nil && b != nil && *a == *b {
+		got.PrimaryProvider = b
+	}
+	if a, b := got.PrimaryModel, want.PrimaryModel; a != nil && b != nil && *a == *b {
+		got.PrimaryModel = b
+	}
+	return got == want || reflect.DeepEqual(got, want)
+}
+
+// runWithStreamFailureAttribution protects routing fields while letting hooks replace or edit the failure payload.
+func runWithStreamFailureAttribution(
+	run func() (*schemas.BifrostResponse, *schemas.BifrostError),
+	route *schemas.RoutingInfo, requestType *schemas.RequestType, provider *schemas.ModelProvider, original, resolved *string,
+) (*schemas.BifrostResponse, *schemas.BifrostError) {
+	before := route.Clone()
+	operation, servingProvider, originalModel, resolvedModel := *requestType, *provider, *original, *resolved
+	resp, err := run()
+	// Hooks may retain the result. Only write fields whose values actually changed.
+	if !sameStreamRoute(*route, before) {
+		*route = before
+	}
+	if *requestType != operation {
+		*requestType = operation
+	}
+	if *provider != servingProvider {
+		*provider = servingProvider
+	}
+	if *original != originalModel {
+		*original = originalModel
+	}
+	if *resolved != resolvedModel {
+		*resolved = resolvedModel
+	}
+	return resp, err
+}
+
+// pendingSDKStreamError finds a failure already available when cancellation or reader timeout stops delivery.
+func pendingSDKStreamError(pending *schemas.BifrostStreamChunk, source <-chan *schemas.BifrostStreamChunk) *schemas.BifrostStreamChunk {
+	if isSDKStreamError(pending) {
+		return pending
+	}
+	// Snapshot the queue so a running producer cannot delay shutdown. With an empty
+	// or unbuffered channel, a sender may already be waiting on the first receive.
+	for range max(len(source), 1) {
+		select {
+		case chunk := <-source:
+			if isSDKStreamError(chunk) {
+				return chunk
+			}
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
 // handleStreamRequest handles the stream request to the provider based on the request type
 // It handles plugin hooks, request validation, response processing, and fallback providers.
 // If the primary provider fails, it will try each fallback provider in order until one succeeds.
@@ -6337,9 +6708,19 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	defer bifrost.releaseBifrostRequest(req)
 	provider, model, fallbacks := req.GetRequestFields()
 
-	// Handle nil context early to prevent blocking
-	if ctx == nil {
-		ctx = bifrost.ctx
+	// A nil-context stream owns its context until the stream closes, not merely
+	// until this method returns the channel. Caller-owned contexts stay untouched.
+	var forwarding *sdkStreamForwarding
+	if ctx == nil || ctx == bifrost.ctx {
+		ctx = schemas.NewBifrostContext(bifrost.ctx, schemas.NoDeadline)
+		forwarding = &sdkStreamForwarding{BifrostContext: ctx}
+		defer func() {
+			if stream == nil {
+				ctx.Cancel()
+			} else {
+				stream = streamWithContextCleanup(ctx, stream, forwarding)
+			}
+		}()
 	}
 
 	// What the caller asked for, before any hook rewrites it: the name under which a session
@@ -6406,7 +6787,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		return firstTokenTimeout
 	}
 
-	primaryResult, primaryErr := bifrost.tryStreamRequest(ctx, req, attemptFirstTokenTimeout(len(fallbacks) > 0))
+	primaryResult, primaryErr := bifrost.tryStreamRequest(ctx, req, attemptFirstTokenTimeout(len(fallbacks) > 0), forwarding, nil)
 	primaryHeaders, _ := ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string)
 	if primaryErr != nil {
 		// GetErrorString, not %v on the error itself: BifrostError.String marshals the
@@ -6438,6 +6819,8 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	// What became of each fallback, for the primary's error should the whole chain fail.
 	var fallbackAttempts []schemas.FallbackAttempt
 
+	// The chain head is the target selected by request routing, before any per-attempt hook.
+	fallbackPrimary := &schemas.Route{Provider: provider, Model: model}
 	// Try fallbacks in order
 	for i, fallback := range fallbacks {
 		ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, i+1)
@@ -6469,27 +6852,16 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		}
 
 		// Try the fallback provider
-		result, fallbackErr := bifrost.tryStreamRequest(ctx, fallbackReq, attemptFirstTokenTimeout(i < len(fallbacks)-1))
-		// Layer on Primary/IsFallback on errors. For the success case the
-		// result is a chan of stream chunks emitted asynchronously — those
-		// chunks already carry per-attempt RoutingInfo populated upstream,
-		// but Primary/IsFallback aren't reachable from here without wrapping
-		// the channel. See SetFallbackRoutingInfo doc.
+		result, fallbackErr := bifrost.tryStreamRequest(ctx, fallbackReq, attemptFirstTokenTimeout(i < len(fallbacks)-1), forwarding, fallbackPrimary)
+		// Provider chunks already carry the chain head in their per-attempt routing info.
 		fallbackErr.SetFallbackRoutingInfo(provider, model)
 		if fallbackErr == nil {
-			// Layer Primary/IsFallback onto the ctx-stashed RoutingInfo (mirrors
-			// SetFallbackRoutingInfo) — chunks can't carry it (see above), but the
-			// transport's pre-stream response headers can. Use SetRoutingInfoSnapshot
-			// (bypasses the restricted-writes guard) so this write isn't dropped when it
-			// races the streaming response's async per-chunk post-hooks.
-			if ri, ok := ctx.Value(schemas.BifrostContextKeyRoutingInfo).(schemas.RoutingInfo); ok {
-				ri.IsFallback = true
-				if provider != "" {
-					ri.PrimaryProvider = Ptr(provider)
-				}
-				if model != "" {
-					ri.PrimaryModel = Ptr(model)
-				}
+			// Publish the winning route even if a concurrent post-hook has blocked ordinary writes.
+			if forwarding != nil {
+				// The context is visible to hooks. The SDK keeps its own terminal-error route.
+				ctx.SetRoutingInfoSnapshot(forwarding.routingInfo.Clone())
+			} else if ri, ok := ctx.Value(schemas.BifrostContextKeyRoutingInfo).(schemas.RoutingInfo); ok {
+				layerFallbackIdentity(fallbackPrimary, &ri)
 				ctx.SetRoutingInfoSnapshot(ri)
 			}
 			bifrost.logger.Debug("successfully used fallback provider %s with model %s", fallback.Provider, fallback.Model)
@@ -6798,8 +7170,9 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 // tryStreamRequest is a generic function that handles common request processing logic
 // It consolidates queue setup, plugin pipeline execution, enqueue logic, and response handling
 //
-// firstTokenTimeout is this attempt's TTFT deadline; 0 disables it.
-func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, firstTokenTimeout time.Duration) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+// A zero firstTokenTimeout disables this attempt's TTFT deadline. On a fallback,
+// fallbackPrimary identifies the primary target selected by request routing.
+func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, firstTokenTimeout time.Duration, forwarding *sdkStreamForwarding, fallbackPrimary *schemas.Route) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 	// Each attempt gets its own log row; mark where its window begins.
 	ctx.MarkAttemptStart()
 	ctx.MarkStreamAttemptStart()
@@ -6856,77 +7229,125 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	// "pipeline-pre" overhead phase: the LLM pre-hook pipeline glue (loop + pool
 	// around the per-plugin spans that nest inside it), mirroring tryRequest.
 	prePipeSpan := bifrost.startCoreSpan(ctx, "pipeline-pre")
-	// RequestType, Provider, OriginalModelRequested, and ResolvedModelUsed are always
-	// overwritten around RunPostLLMHooks — plugin modifications to these 4 fields are
-	// no-ops by design; proper request metadata is preserved and tampering is discouraged.
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	bifrost.endCoreSpan(prePipeSpan)
+	var servingRoute schemas.RoutingInfo
+	requestType := req.RequestType
+	if forwarding != nil || shortCircuit != nil {
+		// A plugin can rewrite the target and answer without using a provider key.
+		// Snapshot it before the request returns to its pool and the stream starts.
+		target := preReq
+		if target == nil {
+			target = req
+		}
+		requestType = target.RequestType
+		servingRoute.Provider, servingRoute.Model, _ = target.GetRequestFields()
+		servingRoute.ApplyRequestRouting(ctx)
+		if shortCircuit != nil {
+			layerFallbackIdentity(fallbackPrimary, &servingRoute)
+		}
+		if forwarding != nil {
+			forwarding.requestType = requestType
+			forwarding.routingInfo = servingRoute
+		}
+	}
 	if shortCircuit != nil {
-		// A stream's headers are written from the routing info a provider worker records for each
-		// attempt, and a plugin's answer runs on no worker. On a fallback the previous attempt's
-		// record would still stand and the headers would name the provider that failed, so the
-		// answered attempt is recorded here. A primary the plugin answered keeps no record, as before.
-		// Not BuildRoutingInfo: it reads the resolved key alias, which on a fallback still holds the
-		// failed attempt's, and no provider key served this answer. The target is read from preReq,
-		// since a hook that ran before the answering plugin may have moved it.
-		if shortCircuit.Response != nil || shortCircuit.Stream != nil {
-			if fallbackIndex, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int); fallbackIndex > 0 {
-				answered := schemas.RoutingInfo{Provider: provider, Model: model}
-				if preReq != nil {
-					answered.Provider, answered.Model, _ = preReq.GetRequestFields()
+		// Only a plugin-supplied stream needs to capture the route after this call.
+		pluginRoute := servingRoute.Clone()
+		originalModel := pluginRoute.ToExtraFields(requestType).OriginalModelRequested
+		stampRoute := func(resp *schemas.BifrostResponse, err *schemas.BifrostError, ownRoute bool) {
+			if resp != nil {
+				fields := resp.GetExtraFields()
+				if isResponsesStreamFailure(resp.ResponsesStreamResponse) {
+					if fields.RequestType == "" {
+						fields.RequestType = requestType
+					}
+					if route, missing := pluginFailureRoute(fields.RoutingInfo, pluginRoute, fields.Provider, fields.OriginalModelRequested, fields.ResolvedModelUsed); missing {
+						resp.PopulateRoutingInfo(route.Clone())
+					}
+				} else {
+					resp.PopulateExtraFields(requestType, pluginRoute.Provider, originalModel, pluginRoute.Model)
+					route := pluginRoute
+					route.ServerSideFallbackModel = fields.RoutingInfo.ServerSideFallbackModel
+					// Hooks can edit pointer-backed fields or retain the chunk. Give
+					// each chunk its own route and only repair changed values afterward.
+					if ownRoute || !sameStreamRoute(fields.RoutingInfo, route) {
+						if owned := route.Clone(); fields.RoutingInfo != owned {
+							fields.RoutingInfo = owned
+						}
+					}
 				}
-				answered.ApplyRequestRouting(ctx)
-				layerFallbackIdentity(ctx, &answered)
-				ctx.SetRoutingInfoSnapshot(answered)
+			}
+			if err == nil {
+				return
+			}
+			// A plugin may relay an upstream error with only partial attribution.
+			fields := &err.ExtraFields
+			if fields.RequestType == "" {
+				fields.RequestType = requestType
+			}
+			if route, missing := pluginFailureRoute(fields.RoutingInfo, pluginRoute, fields.Provider, fields.OriginalModelRequested, fields.ResolvedModelUsed); missing {
+				err.PopulateRoutingInfo(route.Clone())
 			}
 		}
-		// Handle short-circuit with response (success case)
-		if shortCircuit.Response != nil {
-			shortCircuit.Response.PopulateExtraFields(req.RequestType, provider, model, model)
-			// Cache hit / short-circuit: upstream 0, overhead is the whole request.
-			// Stamp before post-hooks for logging.
-			populateLatencyExtraFields(ctx, shortCircuit.Response)
-			resp, bifrostErr := pipeline.RunPostLLMHooks(ctx, shortCircuit.Response, nil, preCount)
-			if bifrostErr != nil {
-				bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
-			} else if resp != nil {
-				resp.PopulateExtraFields(req.RequestType, provider, model, model)
+		runPostHooks := func(result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+			stampRoute(result, err, true)
+			run := func() (*schemas.BifrostResponse, *schemas.BifrostError) {
+				return pipeline.RunPostLLMHooks(ctx, result, err, preCount)
 			}
+			var resp *schemas.BifrostResponse
+			var bifrostErr *schemas.BifrostError
+			if err != nil {
+				fields := &err.ExtraFields
+				resp, bifrostErr = runWithStreamFailureAttribution(run, &fields.RoutingInfo, &fields.RequestType, &fields.Provider,
+					&fields.OriginalModelRequested, &fields.ResolvedModelUsed)
+			} else if result != nil && isResponsesStreamFailure(result.ResponsesStreamResponse) {
+				fields := &result.ResponsesStreamResponse.ExtraFields
+				resp, bifrostErr = runWithStreamFailureAttribution(run, &fields.RoutingInfo, &fields.RequestType, &fields.Provider,
+					&fields.OriginalModelRequested, &fields.ResolvedModelUsed)
+			} else {
+				resp, bifrostErr = run()
+			}
+			if bifrostErr != nil {
+				if bifrostErr != err {
+					stampRoute(nil, bifrostErr, false)
+				}
+				return nil, bifrostErr
+			}
+			stampRoute(resp, nil, resp != result)
+			return resp, nil
+		}
+		if fallbackPrimary != nil && (shortCircuit.Response != nil || shortCircuit.Stream != nil) {
+			ctx.SetRoutingInfoSnapshot(servingRoute.Clone())
+		}
+		// A plugin can answer with a single response or recover an error in its post-hook.
+		if shortCircuit.Response != nil || (shortCircuit.Stream == nil && shortCircuit.Error != nil) {
+			result, err := shortCircuit.Response, shortCircuit.Error
+			if result != nil {
+				err = nil
+				populateLatencyExtraFields(ctx, result)
+			}
+			resp, bifrostErr := runPostHooks(result, err)
 			drainAndAttachPluginLogs(ctx)
 			if bifrostErr != nil {
 				return nil, bifrostErr
 			}
-			return newBifrostMessageChan(resp), nil
+			if resp == nil {
+				if err == nil {
+					err = providerUtils.NewBifrostOperationError("stream post-hooks returned neither a response nor an error", nil)
+					err.StatusCode = schemas.Ptr(500)
+					stampRoute(nil, err, false)
+				}
+				return nil, err
+			}
+			if fallbackPrimary != nil && result == nil {
+				ctx.SetRoutingInfoSnapshot(servingRoute.Clone())
+			}
+			return newBifrostMessageChan(ctx, resp), nil
 		}
-		// Handle short-circuit with stream
 		if shortCircuit.Stream != nil {
 			outputStream := make(chan *schemas.BifrostStreamChunk)
 			releasePipeline = false // pipeline is released inside the goroutine after stream drains
-
-			// Snapshot RequestType before the closure. The *BifrostRequest is released
-			// back to bifrostRequestPool when handleStreamRequest returns (via defer);
-			// a concurrent request can reuse it and overwrite RequestType.
-			shortCircuitRequestType := req.RequestType
-			// Create a post hook runner cause pipeline object is put back in the pool on defer
-			pipelinePostHookRunner := func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
-				if result != nil {
-					result.PopulateExtraFields(shortCircuitRequestType, provider, model, model)
-				}
-				if err != nil {
-					err.PopulateExtraFields(shortCircuitRequestType, provider, model, model)
-				}
-				resp, bifrostErr := pipeline.RunPostLLMHooks(ctx, result, err, preCount)
-				if IsFinalChunk(ctx) {
-					drainAndAttachPluginLogs(ctx)
-				}
-				if bifrostErr != nil {
-					bifrostErr.PopulateExtraFields(shortCircuitRequestType, provider, model, model)
-					return nil, bifrostErr
-				} else if resp != nil {
-					resp.PopulateExtraFields(shortCircuitRequestType, provider, model, model)
-				}
-				return resp, nil
-			}
 
 			go func() {
 				defer func() {
@@ -6936,45 +7357,44 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 				}()
 				defer providerUtils.CloseStream(ctx, outputStream)
 
-				for streamMsg := range shortCircuit.Stream {
+				for {
+					streamMsg, ok := forwarding.receivePluginChunk(shortCircuit.Stream)
+					if !ok {
+						if forwarding != nil && !forwarding.pluginCancelled {
+							// For an ungated stream, every send has already reached the SDK.
+							// A paused stream may still have chunks held by the flusher.
+							if gated, _ := ctx.Value(schemas.BifrostContextKeyStreamGated).(bool); !gated {
+								forwarding.sourceEOF.Store(true)
+							}
+						}
+						return
+					}
 					if streamMsg == nil {
 						continue
 					}
 
-					bifrostResponse := &schemas.BifrostResponse{}
-					if streamMsg.BifrostTextCompletionResponse != nil {
-						bifrostResponse.TextCompletionResponse = streamMsg.BifrostTextCompletionResponse
-					}
-					if streamMsg.BifrostChatResponse != nil {
-						bifrostResponse.ChatResponse = streamMsg.BifrostChatResponse
-					}
-					if streamMsg.BifrostResponsesStreamResponse != nil {
-						bifrostResponse.ResponsesStreamResponse = streamMsg.BifrostResponsesStreamResponse
-					}
-					if streamMsg.BifrostSpeechStreamResponse != nil {
-						bifrostResponse.SpeechStreamResponse = streamMsg.BifrostSpeechStreamResponse
-					}
-					if streamMsg.BifrostTranscriptionStreamResponse != nil {
-						bifrostResponse.TranscriptionStreamResponse = streamMsg.BifrostTranscriptionStreamResponse
-					}
-					if streamMsg.BifrostImageGenerationStreamResponse != nil {
-						bifrostResponse.ImageGenerationStreamResponse = streamMsg.BifrostImageGenerationStreamResponse
+					bifrostResponse := &schemas.BifrostResponse{
+						TextCompletionResponse:        streamMsg.BifrostTextCompletionResponse,
+						ChatResponse:                  streamMsg.BifrostChatResponse,
+						ResponsesStreamResponse:       streamMsg.BifrostResponsesStreamResponse,
+						SpeechStreamResponse:          streamMsg.BifrostSpeechStreamResponse,
+						TranscriptionStreamResponse:   streamMsg.BifrostTranscriptionStreamResponse,
+						ImageGenerationStreamResponse: streamMsg.BifrostImageGenerationStreamResponse,
+						PassthroughResponse:           streamMsg.BifrostPassthroughResponse,
 					}
 
 					// Run post hooks on the stream message
-					processedResponse, processedError := pipelinePostHookRunner(ctx, bifrostResponse, streamMsg.BifrostError)
-
-					// Build the client-facing chunk via the shared helper, which strips raw
-					// request/response fields when in logging-only mode without mutating the
-					// shared processedResponse or processedError objects.
-					streamResponse := providerUtils.BuildClientStreamChunk(ctx, processedResponse, processedError)
+					processedResponse, processedError := runPostHooks(bifrostResponse, streamMsg.BifrostError)
+					if IsFinalChunk(ctx) {
+						drainAndAttachPluginLogs(ctx)
+					}
 
 					// Guarded send: if the consumer abandons outputStream (client
 					// disconnect, ctx cancel), drain the upstream shortCircuit.Stream
 					// so its producer can exit cleanly instead of blocking on its send.
 					// GateSendChunk routes through the pause/resume gate when a plugin
 					// has engaged it; otherwise it's a bare ctx-guarded channel send.
-					if !providerUtils.GateSendChunk(ctx, streamResponse, outputStream) {
+					if !forwarding.sendPluginChunk(ctx, processedResponse, processedError, outputStream) {
 						for range shortCircuit.Stream {
 						}
 						return
@@ -6985,21 +7405,6 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			}()
 
 			return outputStream, nil
-		}
-		// Handle short-circuit with error
-		if shortCircuit.Error != nil {
-			shortCircuit.Error.PopulateExtraFields(req.RequestType, provider, model, model)
-			resp, bifrostErr := pipeline.RunPostLLMHooks(ctx, nil, shortCircuit.Error, preCount)
-			if bifrostErr != nil {
-				bifrostErr.PopulateExtraFields(req.RequestType, provider, model, model)
-			} else if resp != nil {
-				resp.PopulateExtraFields(req.RequestType, provider, model, model)
-			}
-			drainAndAttachPluginLogs(ctx)
-			if bifrostErr != nil {
-				return nil, bifrostErr
-			}
-			return newBifrostMessageChan(resp), nil
 		}
 	}
 	if preReq == nil {
@@ -7015,7 +7420,35 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	msg := bifrost.getChannelMessage(*preReq)
 	msg.Context = ctx
 	msg.firstTokenTimeout = firstTokenTimeout
+	msg.streamForwarding = forwarding
+	msg.fallbackPrimary = fallbackPrimary
+	attemptRequestType := preReq.RequestType
 	bifrost.endCoreSpan(preEnqueueSpan)
+
+	// Recoveries run before dispatch as well as after a worker error. Only the
+	// latter can supply a selected key. The context may still name the primary.
+	recoverStream := func(resp *schemas.BifrostResponse, route schemas.RoutingInfo) chan *schemas.BifrostStreamChunk {
+		if route.Provider == "" {
+			route = schemas.RoutingInfo{Provider: provider, Model: model}
+		}
+		route.ApplyRequestRouting(ctx)
+		layerFallbackIdentity(fallbackPrimary, &route)
+		stream := newRecoveredStream(ctx, resp, attemptRequestType, &route)
+		if forwarding != nil {
+			forwarding.requestType = attemptRequestType
+			forwarding.routingInfo = route
+		}
+		return stream
+	}
+	reject := func(err *schemas.BifrostError) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		resp, recoveredErr := bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, attemptRequestType, provider, model, err)
+		pipeline.FinalizeStreamingPostHookSpans(ctx)
+		if recoveredErr != nil {
+			return nil, recoveredErr
+		}
+		return recoverStream(resp, schemas.RoutingInfo{}), nil
+	}
 
 	// Open the queue-wait span; the worker closes it when it dequeues the message.
 	startQueueWaitSpan(ctx, tracer, msg)
@@ -7035,7 +7468,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			}
 		}
 		if reroutedPq == nil {
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
+			return reject(newBifrostErrorFromMsg("provider is shutting down"))
 		}
 		pq = reroutedPq
 	}
@@ -7045,25 +7478,25 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	case pq.queue <- msg:
 		// Message was sent successfully
 	case <-pq.done:
-		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
+		return reject(newBifrostErrorFromMsg("provider is shutting down"))
 	case <-ctx.Done():
-		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
+		return reject(newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 	default:
 		if bifrost.dropExcessRequests.Load() {
 			bifrost.logger.Warn("request dropped: queue is full, please increase the queue size or set dropExcessRequests to false")
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostQueueFullError())
+			return reject(newBifrostQueueFullError())
 		}
 		// Re-check closing flag before blocking send (lock-free atomic check)
 		if pq.isClosing() {
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
+			return reject(newBifrostErrorFromMsg("provider is shutting down"))
 		}
 		select {
 		case pq.queue <- msg:
 			// Message was sent successfully
 		case <-pq.done:
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
+			return reject(newBifrostErrorFromMsg("provider is shutting down"))
 		case <-ctx.Done():
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
+			return reject(newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 		}
 	}
 
@@ -7085,11 +7518,10 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 		// Marking final chunk
 		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 		// On error we will complete post-hooks
+		route := bifrostErrVal.ExtraFields.RoutingInfo.Clone()
 		recoveredResp, recoveredErr := pipeline.RunPostLLMHooks(ctx, nil, &bifrostErrVal, len(*bifrost.llmPlugins.Load()))
 		if recoveredErr != nil {
 			recoveredErr.PopulateExtraFields(req.RequestType, provider, model, model)
-		} else if recoveredResp != nil {
-			recoveredResp.PopulateExtraFields(req.RequestType, provider, model, model)
 		}
 		drainAndAttachPluginLogs(ctx)
 		bifrost.releaseChannelMessage(msg)
@@ -7097,7 +7529,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			return nil, recoveredErr
 		}
 		if recoveredResp != nil {
-			return newBifrostMessageChan(recoveredResp), nil
+			return recoverStream(recoveredResp, route), nil
 		}
 		return nil, &bifrostErrVal
 	}
@@ -7326,6 +7758,7 @@ func executeRequestWithRetries[T any](
 	model string,
 	req *schemas.BifrostRequest,
 	logger schemas.Logger,
+	streamForwarding ...*sdkStreamForwarding,
 ) (result T, bifrostError *schemas.BifrostError) {
 	var attempts int
 	isStreamRequest := IsStreamRequestType(requestType)
@@ -7769,13 +8202,17 @@ func executeRequestWithRetries[T any](
 					drainDone     <-chan struct{}
 					firstChunkErr *schemas.BifrostError
 				)
+				var checkCtx context.Context = ctx
+				if len(streamForwarding) > 0 && streamForwarding[0] != nil {
+					checkCtx = streamForwarding[0]
+				}
 				if checkPreamble {
 					requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
 					checkedStream, drainDone, firstChunkErr = providerUtils.CheckStreamPreambleForError(
-						ctx, requestID, streamChan, azure.IsStreamPreamble,
+						checkCtx, requestID, streamChan, azure.IsStreamPreamble,
 					)
 				} else {
-					checkedStream, drainDone, firstChunkErr = providerUtils.CheckFirstStreamChunkForError(ctx, streamChan)
+					checkedStream, drainDone, firstChunkErr = providerUtils.CheckFirstStreamChunkForError(checkCtx, streamChan)
 				}
 				if firstChunkErr != nil {
 					<-drainDone
@@ -8652,22 +9089,18 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				// alias while this attempt's provider goroutine is still emitting chunks.
 				attemptResolvedModel := resolvedModel
 				attemptRoutingInfo = schemas.BuildRoutingInfo(req.Context, provider.GetProviderKey(), originalModelRequested, k)
-				// Layer fallback identity here — the reliable write point. The orchestrator's
-				// post-hand-off ctx write (handleStreamRequest) races the streaming response's
-				// async per-chunk post-hooks, so set IsFallback/Primary on the per-attempt
-				// RoutingInfo instead. This flows into BOTH the header snapshot below and the
-				// per-chunk RoutingInfo (perAttemptRoutingInfo), so headers and SSE body agree.
-				// fallback index > 0 ⟺ this attempt is a fallback; Primary comes from the
-				// previous attempt's snapshot (the primary, or the carried-through primary on a
-				// later fallback — clearCtxForFallback keeps BifrostContextKeyRoutingInfo).
-				layerFallbackIdentity(req.Context, &attemptRoutingInfo)
-				// Stash for the transport: streams carry RoutingInfo only on chunks, but
-				// response headers must be written before the first chunk arrives. Each
-				// retry overwrites, so the winning attempt's snapshot survives.
-				req.Context.SetValue(schemas.BifrostContextKeyRoutingInfo, attemptRoutingInfo)
-				// Per-attempt snapshot for the async postHookRunner closure (it must
-				// not capture the outer var by reference — a later retry would race).
+				// The chunks, headers, and SDK terminal errors all use the same chain head,
+				// including when the primary failed before it reached its worker.
+				layerFallbackIdentity(req.fallbackPrimary, &attemptRoutingInfo)
+				// Capture this attempt for its async hook runner before the next retry.
 				perAttemptRoutingInfo := attemptRoutingInfo
+				if req.streamForwarding != nil {
+					// Hooks and readers may edit a published alias before the stream handoff.
+					// Keep a private copy for any error the owning SDK relay later generates.
+					attemptRoutingInfo = attemptRoutingInfo.Clone()
+				}
+				// The transport needs the winning route for headers before its first chunk.
+				req.Context.SetValue(schemas.BifrostContextKeyRoutingInfo, perAttemptRoutingInfo)
 				// Snapshot RequestType before the closure. After tryStreamRequest receives
 				// the stream channel it releases the *ChannelMessage back to the pool;
 				// a concurrent request can then reuse it and overwrite RequestType.
@@ -8768,7 +9201,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					})
 				}
 				return streamCh, streamErr
-			}, keyProvider, req.RequestType, provider.GetProviderKey(), model, &req.BifrostRequest, bifrost.logger)
+			}, keyProvider, req.RequestType, provider.GetProviderKey(), model, &req.BifrostRequest, bifrost.logger, req.streamForwarding)
 		} else {
 			result, bifrostError = executeRequestWithRetries(req.Context, config, func(k schemas.Key) (*schemas.BifrostResponse, *schemas.BifrostError) {
 				if aliasConfig := k.Aliases.ResolveConfig(originalModelRequested); aliasConfig != nil {
@@ -8829,12 +9262,13 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		if IsStreamRequestType(req.RequestType) && bifrostError != nil && heldBackError.Load() {
 			bifrostError.PopulateExtraFields(req.RequestType, provider.GetProviderKey(), originalModelRequested, resolvedModel)
 			bifrostError.PopulateRoutingInfo(attemptRoutingInfo)
+			// The hook can edit the error or the route visible through its context.
+			attemptRoutingInfo = attemptRoutingInfo.Clone()
 			if recovered, recoveredErr := bifrost.runStreamErrorPostHooks(req.Context, bifrostError); recoveredErr != nil {
 				bifrostError = recoveredErr
 				req.streamPostHooksRan = true
 			} else {
-				recovered.PopulateExtraFields(req.RequestType, provider.GetProviderKey(), originalModelRequested, resolvedModel)
-				stream, bifrostError = newBifrostMessageChan(recovered), nil
+				stream, bifrostError = newRecoveredStream(req.Context, recovered, req.RequestType, &attemptRoutingInfo), nil
 			}
 		}
 
@@ -8887,6 +9321,11 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					bifrost.drainAbandonedStream(req.Context, stream)
 					bifrost.releaseChannelMessage(req)
 				} else {
+					if forwarding := req.streamForwarding; forwarding != nil {
+						// Hand off the winning key's route, including its resolved model alias.
+						forwarding.requestType = req.RequestType
+						forwarding.routingInfo = attemptRoutingInfo
+					}
 					// Claimed: req.ResponseStream is cap-1 and drained on acquire, so this never blocks (#7308).
 					req.ResponseStream <- stream
 				}
@@ -8945,16 +9384,16 @@ func (bifrost *Bifrost) rejectUnqueuedRequest(ctx *schemas.BifrostContext, pipel
 	return resp, recoveredErr
 }
 
-// rejectUnqueuedStreamRequest is rejectUnqueuedRequest for streams: it marks the stream
-// ended so plugins finalize, and wraps a recovered response in a one-chunk stream.
-func (bifrost *Bifrost) rejectUnqueuedStreamRequest(ctx *schemas.BifrostContext, pipeline *PluginPipeline, preCount int, msg *ChannelMessage, requestType schemas.RequestType, provider schemas.ModelProvider, model string, bifrostErr *schemas.BifrostError) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
-	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-	resp, recoveredErr := bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, requestType, provider, model, bifrostErr)
-	pipeline.FinalizeStreamingPostHookSpans(ctx)
-	if recoveredErr != nil {
-		return nil, recoveredErr
+// newRecoveredStream stamps a post-hook's one-chunk response and publishes the same route for headers.
+// The SDK's attempt, the header snapshot and the delivered chunk each own their optional routing details.
+func newRecoveredStream(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, requestType schemas.RequestType, route *schemas.RoutingInfo) chan *schemas.BifrostStreamChunk {
+	resp.PopulateExtraFields(requestType, route.Provider, route.Model, route.Model)
+	resp.PopulateRoutingInfo(*route)
+	if fields := resp.GetExtraFields(); fields != nil {
+		*route = fields.RoutingInfo.Clone()
+		ctx.SetRoutingInfoSnapshot(route.Clone())
 	}
-	return newBifrostMessageChan(resp), nil
+	return newBifrostMessageChan(ctx, resp)
 }
 
 // sendWorkerError hands an error the worker produced without a provider call
@@ -10238,6 +10677,7 @@ func (p *PluginPipeline) RunLLMPreHooks(ctx *schemas.BifrostContext, req *schema
 		}
 
 		pluginCtx := ctx.WithPluginScope(&pluginName)
+		input := req
 		req, shortCircuit, err = plugin.PreLLMHook(pluginCtx, req)
 		pluginCtx.ReleasePluginScope()
 
@@ -10258,6 +10698,11 @@ func (p *PluginPipeline) RunLLMPreHooks(ctx *schemas.BifrostContext, req *schema
 
 		p.executedPreHooks = i + 1
 		if shortCircuit != nil {
+			// An answering hook can omit its request. Its input may itself be a
+			// replacement returned by a previous hook.
+			if req == nil {
+				req = input
+			}
 			return req, shortCircuit, p.executedPreHooks // short-circuit: only plugins up to and including i ran
 		}
 	}
@@ -11415,6 +11860,8 @@ func (bifrost *Bifrost) releaseChannelMessage(msg *ChannelMessage) {
 	msg.Err = nil
 	msg.queueSpan = nil
 	msg.firstTokenTimeout = 0
+	msg.streamForwarding = nil
+	msg.fallbackPrimary = nil
 	msg.streamPostHooksRan = false
 	bifrost.channelMessagePool.Put(msg)
 }

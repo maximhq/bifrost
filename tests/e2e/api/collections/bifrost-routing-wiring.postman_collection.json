@@ -519,7 +519,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [vk-allows-model]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -552,7 +552,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [vk-allows-model]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -1020,7 +1020,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [vk-key-restriction]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -1053,7 +1053,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [vk-key-restriction]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -1433,7 +1433,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [vk-disabled-key]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -1466,7 +1466,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [vk-disabled-key]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -2954,7 +2954,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [multi-key-distribution]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -3595,7 +3595,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [weightless-vk-allowlist-via-logs]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -3628,7 +3628,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [weightless-vk-allowlist-via-logs]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -3660,7 +3660,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [weightless-vk-allowlist-via-logs]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -4301,7 +4301,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [governance-lb-distributes]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -4334,7 +4334,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [governance-lb-distributes]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -4366,7 +4366,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [governance-lb-distributes]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -4698,7 +4698,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [reverse-alias-gate]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -5295,7 +5295,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [alias-collision-both-keys-serve]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -5579,7 +5579,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [alias-case-insensitive-fallback]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -5861,7 +5861,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [alias-routing-no-vk]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -6141,7 +6141,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [blacklist-gate-no-vk]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -6341,7 +6341,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [disabled-key-gate-no-vk]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -6624,7 +6624,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [route-azure]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -6908,7 +6908,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [route-bedrock]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -7549,7 +7549,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [cross-provider-same-model-openai-azure]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -7582,7 +7582,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [cross-provider-same-model-openai-azure]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -7614,7 +7614,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider az [cross-provider-same-model-openai-azure]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -7897,7 +7897,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [route-anthropic]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -8180,7 +8180,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [route-gemini]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -8515,7 +8515,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [vk-explicit-allowed-key-cant-serve]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -8548,7 +8548,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [vk-explicit-allowed-key-cant-serve]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -9353,7 +9353,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [key-gate-beats-key-weight]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -10158,7 +10158,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [key-blacklist-intersection]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -11455,7 +11455,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [lb-partial-exclusion-3-providers]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -11488,7 +11488,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [lb-partial-exclusion-3-providers]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -11520,7 +11520,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [lb-partial-exclusion-3-providers]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -11552,7 +11552,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider c [lb-partial-exclusion-3-providers]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -12575,7 +12575,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [lb-skips-model-gated-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -12608,7 +12608,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [lb-skips-model-gated-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -12640,7 +12640,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [lb-skips-model-gated-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -13663,7 +13663,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [lb-skips-blacklisted-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -13696,7 +13696,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [lb-skips-blacklisted-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -13728,7 +13728,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [lb-skips-blacklisted-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -14671,7 +14671,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [lb-skips-disabled-key-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -14704,7 +14704,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [lb-skips-disabled-key-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -14736,7 +14736,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [lb-skips-disabled-key-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -15297,7 +15297,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [cross-provider-allowlist]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -15330,7 +15330,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [cross-provider-allowlist]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -15362,7 +15362,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [cross-provider-allowlist]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -16171,7 +16171,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [cross-provider-same-model-lb]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -16204,7 +16204,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [cross-provider-same-model-lb]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -16236,7 +16236,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider vtx [cross-provider-same-model-lb]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -16268,7 +16268,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider bdr [cross-provider-same-model-lb]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -16721,7 +16721,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [fallback-cross-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -16753,7 +16753,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [fallback-cross-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -16771,6 +16771,1472 @@
                     "api",
                     "providers",
                     "catwiring-rt-fallback-cross-provider-b-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Stream fallback with an unconfigured primary",
+      "description": "POST /v1/chat/completions streams through a configured OpenAI fallback when the known Anthropic primary has no provider configuration. The response headers and every chat chunk identify the same serving route and original primary model.",
+      "item": [
+        {
+          "id": "rt-stream-fallback-unconfigured-primary-01-add-provider",
+          "name": "01. add provider [stream-fallback-unconfigured-primary]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [stream-fallback-unconfigured-primary]\";",
+                  "pm.test(\"01. add provider [stream-fallback-unconfigured-primary]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-stream-fallback-unconfigured-primary-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+            }
+          }
+        },
+        {
+          "id": "rt-stream-fallback-unconfigured-primary-02-add-key",
+          "name": "02. add key kgood [stream-fallback-unconfigured-primary]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [stream-fallback-unconfigured-primary]\";",
+                  "pm.test(\"02. add key kgood [stream-fallback-unconfigured-primary]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-stream-fallback-unconfigured-primary-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-stream-fallback-unconfigured-primary-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kgood-{{run_id}}\",\"name\":\"catwiring-rt-stream-fallback-unconfigured-primary-kgood-{{run_id}}\",\"models\":[\"gpt-4o-mini\"],\"enabled\":true,\"value\":\"env.OPENAI_API_KEY\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-stream-fallback-unconfigured-primary-03-await-catalog",
+          "name": "03. wait for the catalog to list the provider's models [stream-fallback-unconfigured-primary]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [stream-fallback-unconfigured-primary]\";",
+                  "if (pm.response.code !== 200) {",
+                  "  pm.test(\"03. wait for the catalog to list the provider's models [stream-fallback-unconfigured-primary]\", function () { throw new Error('HTTP ' + pm.response.code + ': ' + pm.response.text()); });",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "  return;",
+                  "}",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-stream-fallback-unconfigured-primary-' + pm.variables.get('run_id');",
+                  "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"03. wait for the catalog to list the provider's models [stream-fallback-unconfigured-primary]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"03. wait for the catalog to list the provider's models [stream-fallback-unconfigured-primary]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-stream-fallback-unconfigured-primary-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-stream-fallback-unconfigured-primary-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-stream-fallback-unconfigured-primary-04-route",
+          "name": "04. /v1/chat/completions SSE names the configured fallback and unconfigured primary [stream-fallback-unconfigured-primary]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-stream-fallback-unconfigured-primary-04-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_stream-fallback-unconfigured-primary', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [stream-fallback-unconfigured-primary]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var mediaType = (pm.response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();",
+                  "  if (mediaType !== 'text/event-stream') { throw new Error('expected Content-Type text/event-stream, got ' + mediaType); }",
+                  "  var requestedProvider = \"anthropic\";",
+                  "  var requestedModel = pm.variables.replaceIn(\"claude-haiku-4-5\");",
+                  "  var events = pm.response.text().replace(/\\r\\n?/g, '\\n').split('\\n\\n');",
+                  "  if (/(^|\\n)data(?::|\\n|$)/.test(events.pop())) { throw new Error('incomplete SSE event'); }",
+                  "  var frames = [];",
+                  "  for (var event of events) {",
+                  "    var data = [], name = '';",
+                  "    for (var line of event.split('\\n')) {",
+                  "      var field = line.split(':', 1)[0];",
+                  "      var value = line.slice(field.length + 1).replace(/^ /, '');",
+                  "      if (field === 'data') { data.push(value); }",
+                  "      if (field === 'event') { name = value; }",
+                  "    }",
+                  "    if (data.length) { frames.push({ name: name, data: data.join('\\n') }); }",
+                  "  }",
+                  "  var last = frames.pop();",
+                  "  if (last && last.name === 'error') { throw new Error('SSE error: ' + last.data); }",
+                  "  if (!last || last.data !== '[DONE]' || frames.length === 0) { throw new Error('expected chat chunks followed by [DONE]: ' + pm.response.text()); }",
+                  "  var hasChoices = false;",
+                  "  for (var frame of frames) {",
+                  "    if (frame.data === '[DONE]') { throw new Error('unexpected [DONE]'); }",
+                  "    var body = JSON.parse(frame.data);",
+                  "    if (body.error || frame.name === 'error') { throw new Error('SSE error: ' + frame.data); }",
+                  "    if (!Array.isArray(body.choices)) { throw new Error('chat frame choices must be an array'); }",
+                  "    if (body.choices.length > 0) { hasChoices = true; }",
+                  "    var ri = (body.extra_fields || {}).routing_info || {};",
+                  "    var allowedProviders = ['catwiring-rt-stream-fallback-unconfigured-primary-' + pm.variables.get('run_id')];",
+                  "    if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "    if (ri.model !== \"gpt-4o-mini\") { throw new Error('routing_info.model=' + ri.model); }",
+                  "    var expectedKey = 'catwiring-rt-stream-fallback-unconfigured-primary-kgood-' + pm.variables.get('run_id');",
+                  "    if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
+                  "    if (ri.is_fallback !== true) { throw new Error('is_fallback=' + ri.is_fallback); }",
+                  "    var expectedPrimary = \"anthropic\";",
+                  "    if (ri.primary_provider !== expectedPrimary) { throw new Error('primary_provider=' + ri.primary_provider + ' expected ' + expectedPrimary); }",
+                  "    if (ri.primary_model !== \"claude-haiku-4-5\") { throw new Error('primary_model=' + ri.primary_model); }",
+                  "    if (body.extra_fields.original_model_requested !== ri.primary_model) { throw new Error('original_model_requested disagrees with primary_model'); }",
+                  "    if ((ri.requested_provider || '') !== requestedProvider) { throw new Error('requested_provider=' + ri.requested_provider); }",
+                  "    if (ri.requested_model !== requestedModel) { throw new Error('requested_model=' + ri.requested_model); }",
+                  "    for (var field of ['provider', 'model', 'key', 'requested_provider', 'requested_model', 'primary_provider', 'primary_model', 'is_fallback']) {",
+                  "      var header = 'x-bifrost-routing-info-' + field.replace(/_/g, '-');",
+                  "      var fromHeader = pm.response.headers.get(header) || '';",
+                  "      if (fromHeader !== String(ri[field] || '')) { throw new Error(header + '=' + fromHeader + ' disagrees with chunk ' + field + '=' + ri[field]); }",
+                  "    }",
+                  "  }",
+                  "  if (!hasChoices) { throw new Error('no choices in the chat stream'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"04. /v1/chat/completions SSE names the configured fallback and unconfigured primary [stream-fallback-unconfigured-primary]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-haiku-4-5\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"stream\":true,\"fallbacks\":[\"catwiring-rt-stream-fallback-unconfigured-primary-{{run_id}}/gpt-4o-mini\"]}"
+            }
+          }
+        },
+        {
+          "id": "rt-stream-fallback-unconfigured-primary-05-assert-fallback-row",
+          "name": "05. log: the configured provider served fallback 1 [stream-fallback-unconfigured-primary]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [stream-fallback-unconfigured-primary]\";",
+                  "if (pm.response.code !== 200) {",
+                  "  pm.test(\"05. log: the configured provider served fallback 1 [stream-fallback-unconfigured-primary]\", function () { throw new Error('HTTP ' + pm.response.code + ': ' + pm.response.text()); });",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "  return;",
+                  "}",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
+                  "  var logs = (pm.response.json() || {}).logs || [];",
+                  "  var providerName = 'catwiring-rt-stream-fallback-unconfigured-primary-' + pm.variables.get('run_id');",
+                  "  var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === 1; })[0];",
+                  "  if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index 1 among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }",
+                  "  if (row.status !== \"success\") { throw new Error('fallback attempt status=' + row.status); }",
+                  "  if (row.model !== \"gpt-4o-mini\") { throw new Error('fallback attempt model=' + row.model); }",
+                  "  var expectedKey = 'catwiring-rt-stream-fallback-unconfigured-primary-kgood-' + pm.variables.get('run_id');",
+                  "  if (row.selected_key_name !== expectedKey) { throw new Error('selected_key_name=' + row.selected_key_name + ' expected ' + expectedKey); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. log: the configured provider served fallback 1 [stream-fallback-unconfigured-primary]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. log: the configured provider served fallback 1 [stream-fallback-unconfigured-primary]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs?parent_request_id={{reqid_stream-fallback-unconfigured-primary}}&limit=10",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs"
+              ],
+              "query": [
+                {
+                  "key": "parent_request_id",
+                  "value": "{{reqid_stream-fallback-unconfigured-primary}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "10"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-stream-fallback-unconfigured-primary-cleanup-provider-self",
+              "name": "cleanup: delete provider [stream-fallback-unconfigured-primary]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [stream-fallback-unconfigured-primary]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-stream-fallback-unconfigured-primary-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-stream-fallback-unconfigured-primary-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "A routing rule rewrites the primary model before a streamed fallback",
+      "description": "The rule rewrites the caller's run-scoped model to a primary with no keys. Both Chat endpoints and the Responses stream identify the same fallback in their headers, events and request-specific log rows.",
+      "item": [
+        {
+          "id": "rt-stream-rule-fallback-01-add-provider",
+          "name": "01. add provider [stream-rule-fallback]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('ruleid_stream-rule-fallback');"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: find routing rule [stream-rule-fallback]\";",
+                  "pm.test(\"01. add provider [stream-rule-fallback]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-stream-rule-fallback-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+            }
+          }
+        },
+        {
+          "id": "rt-stream-rule-fallback-02-add-provider",
+          "name": "02. add provider (b) [stream-rule-fallback]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: find routing rule [stream-rule-fallback]\";",
+                  "pm.test(\"02. add provider (b) [stream-rule-fallback]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-stream-rule-fallback-b-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false}}"
+            }
+          }
+        },
+        {
+          "id": "rt-stream-rule-fallback-03-add-key",
+          "name": "03. add key kgood (b) [stream-rule-fallback]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: find routing rule [stream-rule-fallback]\";",
+                  "pm.test(\"03. add key kgood (b) [stream-rule-fallback]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-stream-rule-fallback-b-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-stream-rule-fallback-b-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"kgood-{{run_id}}\",\"name\":\"catwiring-rt-stream-rule-fallback-kgood-{{run_id}}\",\"models\":[\"gpt-4o-mini\"],\"enabled\":true,\"value\":\"env.OPENAI_API_KEY\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-stream-rule-fallback-04-create-rule",
+          "name": "04. rewrite the primary model and supply a fallback [stream-rule-fallback]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: find routing rule [stream-rule-fallback]\";",
+                  "function assertNow() {",
+                  "  if (![200, 201].includes(pm.response.code)) { throw new Error('create rule status ' + pm.response.code + ': ' + pm.response.text()); }",
+                  "  var rule = (pm.response.json() || {}).rule;",
+                  "  if (!rule || !rule.id) { throw new Error('created rule has no ID'); }",
+                  "  pm.collectionVariables.set('ruleid_stream-rule-fallback', rule.id);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"04. rewrite the primary model and supply a fallback [stream-rule-fallback]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/governance/routing-rules",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "governance",
+                "routing-rules"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"catwiring-rt-stream-rule-fallback-{{run_id}}\",\"cel_expression\":\"model == 'catwiring-rule-stream-{{run_id}}'\",\"targets\":[{\"provider\":\"catwiring-rt-stream-rule-fallback-{{run_id}}\",\"model\":\"gpt-4o\",\"weight\":1}],\"fallbacks\":[\"catwiring-rt-stream-rule-fallback-b-{{run_id}}/gpt-4o-mini\"],\"scope\":\"global\"}"
+            }
+          }
+        },
+        {
+          "id": "rt-stream-rule-fallback-05-await-catalog",
+          "name": "05. wait for the catalog to list b's models [stream-rule-fallback]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: find routing rule [stream-rule-fallback]\";",
+                  "if (pm.response.code !== 200) {",
+                  "  pm.test(\"05. wait for the catalog to list b's models [stream-rule-fallback]\", function () { throw new Error('HTTP ' + pm.response.code + ': ' + pm.response.text()); });",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "  return;",
+                  "}",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-stream-rule-fallback-b-' + pm.variables.get('run_id');",
+                  "  var expected = [\"gpt-4o-mini\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list b's models [stream-rule-fallback]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"05. wait for the catalog to list b's models [stream-rule-fallback]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-stream-rule-fallback-b-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-stream-rule-fallback-b-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-stream-rule-fallback-06-route",
+          "name": "06. v1: stream through the rule's fallback [stream-rule-fallback]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-stream-rule-fallback-06-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_stream-rule-fallback', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: find routing rule [stream-rule-fallback]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var mediaType = (pm.response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();",
+                  "  if (mediaType !== 'text/event-stream') { throw new Error('expected Content-Type text/event-stream, got ' + mediaType); }",
+                  "  var requestedProvider = 'catwiring-rt-stream-rule-fallback-b-' + pm.variables.get('run_id');",
+                  "  var requestedModel = pm.variables.replaceIn(\"catwiring-rule-stream-{{run_id}}\");",
+                  "  var events = pm.response.text().replace(/\\r\\n?/g, '\\n').split('\\n\\n');",
+                  "  if (/(^|\\n)data(?::|\\n|$)/.test(events.pop())) { throw new Error('incomplete SSE event'); }",
+                  "  var frames = [];",
+                  "  for (var event of events) {",
+                  "    var data = [], name = '';",
+                  "    for (var line of event.split('\\n')) {",
+                  "      var field = line.split(':', 1)[0];",
+                  "      var value = line.slice(field.length + 1).replace(/^ /, '');",
+                  "      if (field === 'data') { data.push(value); }",
+                  "      if (field === 'event') { name = value; }",
+                  "    }",
+                  "    if (data.length) { frames.push({ name: name, data: data.join('\\n') }); }",
+                  "  }",
+                  "  var last = frames.pop();",
+                  "  if (last && last.name === 'error') { throw new Error('SSE error: ' + last.data); }",
+                  "  if (!last || last.data !== '[DONE]' || frames.length === 0) { throw new Error('expected chat chunks followed by [DONE]: ' + pm.response.text()); }",
+                  "  var hasChoices = false;",
+                  "  for (var frame of frames) {",
+                  "    if (frame.data === '[DONE]') { throw new Error('unexpected [DONE]'); }",
+                  "    var body = JSON.parse(frame.data);",
+                  "    if (body.error || frame.name === 'error') { throw new Error('SSE error: ' + frame.data); }",
+                  "    if (!Array.isArray(body.choices)) { throw new Error('chat frame choices must be an array'); }",
+                  "    if (body.choices.length > 0) { hasChoices = true; }",
+                  "    var ri = (body.extra_fields || {}).routing_info || {};",
+                  "    var allowedProviders = ['catwiring-rt-stream-rule-fallback-b-' + pm.variables.get('run_id')];",
+                  "    if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "    if (ri.model !== \"gpt-4o-mini\") { throw new Error('routing_info.model=' + ri.model); }",
+                  "    var expectedKey = 'catwiring-rt-stream-rule-fallback-kgood-' + pm.variables.get('run_id');",
+                  "    if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
+                  "    if (ri.is_fallback !== true) { throw new Error('is_fallback=' + ri.is_fallback); }",
+                  "    var expectedPrimary = 'catwiring-rt-stream-rule-fallback-' + pm.variables.get('run_id');",
+                  "    if (ri.primary_provider !== expectedPrimary) { throw new Error('primary_provider=' + ri.primary_provider + ' expected ' + expectedPrimary); }",
+                  "    if (ri.primary_model !== \"gpt-4o\") { throw new Error('primary_model=' + ri.primary_model); }",
+                  "    if (body.extra_fields.original_model_requested !== ri.primary_model) { throw new Error('original_model_requested disagrees with primary_model'); }",
+                  "    if ((ri.requested_provider || '') !== requestedProvider) { throw new Error('requested_provider=' + ri.requested_provider); }",
+                  "    if (ri.requested_model !== requestedModel) { throw new Error('requested_model=' + ri.requested_model); }",
+                  "    for (var field of ['provider', 'model', 'key', 'requested_provider', 'requested_model', 'primary_provider', 'primary_model', 'is_fallback']) {",
+                  "      var header = 'x-bifrost-routing-info-' + field.replace(/_/g, '-');",
+                  "      var fromHeader = pm.response.headers.get(header) || '';",
+                  "      if (fromHeader !== String(ri[field] || '')) { throw new Error(header + '=' + fromHeader + ' disagrees with chunk ' + field + '=' + ri[field]); }",
+                  "    }",
+                  "  }",
+                  "  if (!hasChoices) { throw new Error('no choices in the chat stream'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"06. v1: stream through the rule's fallback [stream-rule-fallback]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-rt-stream-rule-fallback-b-{{run_id}}/catwiring-rule-stream-{{run_id}}\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-stream-rule-fallback-07-assert-fallback-row",
+          "name": "07. v1: log names the serving fallback [stream-rule-fallback]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: find routing rule [stream-rule-fallback]\";",
+                  "if (pm.response.code !== 200) {",
+                  "  pm.test(\"07. v1: log names the serving fallback [stream-rule-fallback]\", function () { throw new Error('HTTP ' + pm.response.code + ': ' + pm.response.text()); });",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "  return;",
+                  "}",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
+                  "  var logs = (pm.response.json() || {}).logs || [];",
+                  "  var providerName = 'catwiring-rt-stream-rule-fallback-b-' + pm.variables.get('run_id');",
+                  "  var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === 1; })[0];",
+                  "  if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index 1 among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }",
+                  "  if (row.status !== \"success\") { throw new Error('fallback attempt status=' + row.status); }",
+                  "  if (row.model !== \"gpt-4o-mini\") { throw new Error('fallback attempt model=' + row.model); }",
+                  "  var expectedKey = 'catwiring-rt-stream-rule-fallback-kgood-' + pm.variables.get('run_id');",
+                  "  if (row.selected_key_name !== expectedKey) { throw new Error('selected_key_name=' + row.selected_key_name + ' expected ' + expectedKey); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. v1: log names the serving fallback [stream-rule-fallback]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"07. v1: log names the serving fallback [stream-rule-fallback]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs?parent_request_id={{reqid_stream-rule-fallback}}&limit=10",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs"
+              ],
+              "query": [
+                {
+                  "key": "parent_request_id",
+                  "value": "{{reqid_stream-rule-fallback}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "10"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-stream-rule-fallback-08-route",
+          "name": "08. openai: stream through the rule's fallback [stream-rule-fallback]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-stream-rule-fallback-08-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_stream-rule-fallback', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: find routing rule [stream-rule-fallback]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var mediaType = (pm.response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();",
+                  "  if (mediaType !== 'text/event-stream') { throw new Error('expected Content-Type text/event-stream, got ' + mediaType); }",
+                  "  var requestedProvider = 'catwiring-rt-stream-rule-fallback-b-' + pm.variables.get('run_id');",
+                  "  var requestedModel = pm.variables.replaceIn(\"catwiring-rule-stream-{{run_id}}\");",
+                  "  var events = pm.response.text().replace(/\\r\\n?/g, '\\n').split('\\n\\n');",
+                  "  if (/(^|\\n)data(?::|\\n|$)/.test(events.pop())) { throw new Error('incomplete SSE event'); }",
+                  "  var frames = [];",
+                  "  for (var event of events) {",
+                  "    var data = [], name = '';",
+                  "    for (var line of event.split('\\n')) {",
+                  "      var field = line.split(':', 1)[0];",
+                  "      var value = line.slice(field.length + 1).replace(/^ /, '');",
+                  "      if (field === 'data') { data.push(value); }",
+                  "      if (field === 'event') { name = value; }",
+                  "    }",
+                  "    if (data.length) { frames.push({ name: name, data: data.join('\\n') }); }",
+                  "  }",
+                  "  var last = frames.pop();",
+                  "  if (last && last.name === 'error') { throw new Error('SSE error: ' + last.data); }",
+                  "  if (!last || last.data !== '[DONE]' || frames.length === 0) { throw new Error('expected chat chunks followed by [DONE]: ' + pm.response.text()); }",
+                  "  var hasChoices = false;",
+                  "  for (var frame of frames) {",
+                  "    if (frame.data === '[DONE]') { throw new Error('unexpected [DONE]'); }",
+                  "    var body = JSON.parse(frame.data);",
+                  "    if (body.error || frame.name === 'error') { throw new Error('SSE error: ' + frame.data); }",
+                  "    if (!Array.isArray(body.choices)) { throw new Error('chat frame choices must be an array'); }",
+                  "    if (body.choices.length > 0) { hasChoices = true; }",
+                  "    var ri = (body.extra_fields || {}).routing_info || {};",
+                  "    var allowedProviders = ['catwiring-rt-stream-rule-fallback-b-' + pm.variables.get('run_id')];",
+                  "    if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "    if (ri.model !== \"gpt-4o-mini\") { throw new Error('routing_info.model=' + ri.model); }",
+                  "    var expectedKey = 'catwiring-rt-stream-rule-fallback-kgood-' + pm.variables.get('run_id');",
+                  "    if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
+                  "    if (ri.is_fallback !== true) { throw new Error('is_fallback=' + ri.is_fallback); }",
+                  "    var expectedPrimary = 'catwiring-rt-stream-rule-fallback-' + pm.variables.get('run_id');",
+                  "    if (ri.primary_provider !== expectedPrimary) { throw new Error('primary_provider=' + ri.primary_provider + ' expected ' + expectedPrimary); }",
+                  "    if (ri.primary_model !== \"gpt-4o\") { throw new Error('primary_model=' + ri.primary_model); }",
+                  "    if (body.extra_fields.original_model_requested !== ri.primary_model) { throw new Error('original_model_requested disagrees with primary_model'); }",
+                  "    if ((ri.requested_provider || '') !== requestedProvider) { throw new Error('requested_provider=' + ri.requested_provider); }",
+                  "    if (ri.requested_model !== requestedModel) { throw new Error('requested_model=' + ri.requested_model); }",
+                  "    for (var field of ['provider', 'model', 'key', 'requested_provider', 'requested_model', 'primary_provider', 'primary_model', 'is_fallback']) {",
+                  "      var header = 'x-bifrost-routing-info-' + field.replace(/_/g, '-');",
+                  "      var fromHeader = pm.response.headers.get(header) || '';",
+                  "      if (fromHeader !== String(ri[field] || '')) { throw new Error(header + '=' + fromHeader + ' disagrees with chunk ' + field + '=' + ri[field]); }",
+                  "    }",
+                  "  }",
+                  "  if (!hasChoices) { throw new Error('no choices in the chat stream'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"08. openai: stream through the rule's fallback [stream-rule-fallback]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/openai/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-rt-stream-rule-fallback-b-{{run_id}}/catwiring-rule-stream-{{run_id}}\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-stream-rule-fallback-09-assert-fallback-row",
+          "name": "09. openai: log names the serving fallback [stream-rule-fallback]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: find routing rule [stream-rule-fallback]\";",
+                  "if (pm.response.code !== 200) {",
+                  "  pm.test(\"09. openai: log names the serving fallback [stream-rule-fallback]\", function () { throw new Error('HTTP ' + pm.response.code + ': ' + pm.response.text()); });",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "  return;",
+                  "}",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
+                  "  var logs = (pm.response.json() || {}).logs || [];",
+                  "  var providerName = 'catwiring-rt-stream-rule-fallback-b-' + pm.variables.get('run_id');",
+                  "  var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === 1; })[0];",
+                  "  if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index 1 among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }",
+                  "  if (row.status !== \"success\") { throw new Error('fallback attempt status=' + row.status); }",
+                  "  if (row.model !== \"gpt-4o-mini\") { throw new Error('fallback attempt model=' + row.model); }",
+                  "  var expectedKey = 'catwiring-rt-stream-rule-fallback-kgood-' + pm.variables.get('run_id');",
+                  "  if (row.selected_key_name !== expectedKey) { throw new Error('selected_key_name=' + row.selected_key_name + ' expected ' + expectedKey); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. openai: log names the serving fallback [stream-rule-fallback]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"09. openai: log names the serving fallback [stream-rule-fallback]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs?parent_request_id={{reqid_stream-rule-fallback}}&limit=10",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs"
+              ],
+              "query": [
+                {
+                  "key": "parent_request_id",
+                  "value": "{{reqid_stream-rule-fallback}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "10"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-stream-rule-fallback-10-route",
+          "name": "10. responses: stream through the rule's fallback [stream-rule-fallback]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var rid = 'rw-stream-rule-fallback-10-' + pm.variables.get('run_id');",
+                  "pm.collectionVariables.set('reqid_stream-rule-fallback', rid);",
+                  "pm.request.headers.upsert({ key: 'x-request-id', value: rid });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: find routing rule [stream-rule-fallback]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var mediaType = (pm.response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();",
+                  "  if (mediaType !== 'text/event-stream') { throw new Error('expected Content-Type text/event-stream, got ' + mediaType); }",
+                  "  var requestedProvider = 'catwiring-rt-stream-rule-fallback-b-' + pm.variables.get('run_id');",
+                  "  var requestedModel = pm.variables.replaceIn(\"catwiring-rule-stream-{{run_id}}\");",
+                  "  var events = pm.response.text().replace(/\\r\\n?/g, '\\n').split('\\n\\n');",
+                  "  if (/(^|\\n)data(?::|\\n|$)/.test(events.pop())) { throw new Error('incomplete SSE event'); }",
+                  "  var frames = [];",
+                  "  for (var event of events) {",
+                  "    var data = [], name = '';",
+                  "    for (var line of event.split('\\n')) {",
+                  "      var field = line.split(':', 1)[0];",
+                  "      var value = line.slice(field.length + 1).replace(/^ /, '');",
+                  "      if (field === 'data') { data.push(value); }",
+                  "      if (field === 'event') { name = value; }",
+                  "    }",
+                  "    if (data.length) { frames.push({ name: name, data: data.join('\\n') }); }",
+                  "  }",
+                  "  var completed = false;",
+                  "  for (var frame of frames) {",
+                  "    if (frame.data === '[DONE]') { throw new Error('unexpected [DONE]'); }",
+                  "    var body = JSON.parse(frame.data);",
+                  "    if (body.error || frame.name === 'error') { throw new Error('SSE error: ' + frame.data); }",
+                  "    if (completed) { throw new Error('event after response.completed'); }",
+                  "    if (!frame.name.startsWith('response.') || frame.name !== body.type) { throw new Error('unexpected Responses event type: ' + frame.name + ' / ' + body.type); }",
+                  "    if (body.type === 'response.failed' || body.type === 'response.incomplete') { throw new Error(body.type + ': ' + frame.data); }",
+                  "    if (body.type === 'response.completed') {",
+                  "      if (!body.response || body.response.status !== 'completed') { throw new Error('unexpected response.completed status'); }",
+                  "      completed = true;",
+                  "    }",
+                  "    var ri = (body.extra_fields || {}).routing_info || {};",
+                  "    var allowedProviders = ['catwiring-rt-stream-rule-fallback-b-' + pm.variables.get('run_id')];",
+                  "    if (allowedProviders.indexOf(ri.provider) < 0) { throw new Error('routing_info.provider=' + ri.provider + ' not in ' + JSON.stringify(allowedProviders)); }",
+                  "    if (ri.model !== \"gpt-4o-mini\") { throw new Error('routing_info.model=' + ri.model); }",
+                  "    var expectedKey = 'catwiring-rt-stream-rule-fallback-kgood-' + pm.variables.get('run_id');",
+                  "    if (ri.key !== expectedKey) { throw new Error('routing_info.key=' + ri.key + ' expected ' + expectedKey); }",
+                  "    if (ri.is_fallback !== true) { throw new Error('is_fallback=' + ri.is_fallback); }",
+                  "    var expectedPrimary = 'catwiring-rt-stream-rule-fallback-' + pm.variables.get('run_id');",
+                  "    if (ri.primary_provider !== expectedPrimary) { throw new Error('primary_provider=' + ri.primary_provider + ' expected ' + expectedPrimary); }",
+                  "    if (ri.primary_model !== \"gpt-4o\") { throw new Error('primary_model=' + ri.primary_model); }",
+                  "    if (body.extra_fields.original_model_requested !== ri.primary_model) { throw new Error('original_model_requested disagrees with primary_model'); }",
+                  "    if ((ri.requested_provider || '') !== requestedProvider) { throw new Error('requested_provider=' + ri.requested_provider); }",
+                  "    if (ri.requested_model !== requestedModel) { throw new Error('requested_model=' + ri.requested_model); }",
+                  "    for (var field of ['provider', 'model', 'key', 'requested_provider', 'requested_model', 'primary_provider', 'primary_model', 'is_fallback']) {",
+                  "      var header = 'x-bifrost-routing-info-' + field.replace(/_/g, '-');",
+                  "      var fromHeader = pm.response.headers.get(header) || '';",
+                  "      if (fromHeader !== String(ri[field] || '')) { throw new Error(header + '=' + fromHeader + ' disagrees with chunk ' + field + '=' + ri[field]); }",
+                  "    }",
+                  "  }",
+                  "  if (!completed) { throw new Error('missing response.completed'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"10. responses: stream through the rule's fallback [stream-rule-fallback]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/responses",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-rt-stream-rule-fallback-b-{{run_id}}/catwiring-rule-stream-{{run_id}}\",\"input\":\"Reply with the single word: ok.\",\"max_output_tokens\":32,\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-stream-rule-fallback-11-assert-fallback-row",
+          "name": "11. responses: log names the serving fallback [stream-rule-fallback]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));",
+                  "if (attempt === 0) { var __ws = Date.now(); while (Date.now() - __ws < 2000) {} }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: find routing rule [stream-rule-fallback]\";",
+                  "if (pm.response.code !== 200) {",
+                  "  pm.test(\"11. responses: log names the serving fallback [stream-rule-fallback]\", function () { throw new Error('HTTP ' + pm.response.code + ': ' + pm.response.text()); });",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "  return;",
+                  "}",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
+                  "  var logs = (pm.response.json() || {}).logs || [];",
+                  "  var providerName = 'catwiring-rt-stream-rule-fallback-b-' + pm.variables.get('run_id');",
+                  "  var row = logs.filter(function (l) { return l.provider === providerName && l.fallback_index === 1; })[0];",
+                  "  if (!row) { throw new Error('no fallback attempt on ' + providerName + ' at index 1 among ' + JSON.stringify(logs.map(function (l) { return [l.provider, l.fallback_index, l.status]; }))); }",
+                  "  if (row.status !== \"success\") { throw new Error('fallback attempt status=' + row.status); }",
+                  "  if (row.model !== \"gpt-4o-mini\") { throw new Error('fallback attempt model=' + row.model); }",
+                  "  var expectedKey = 'catwiring-rt-stream-rule-fallback-kgood-' + pm.variables.get('run_id');",
+                  "  if (row.selected_key_name !== expectedKey) { throw new Error('selected_key_name=' + row.selected_key_name + ' expected ' + expectedKey); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"11. responses: log names the serving fallback [stream-rule-fallback]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"11. responses: log names the serving fallback [stream-rule-fallback]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/logs?parent_request_id={{reqid_stream-rule-fallback}}&limit=10",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "logs"
+              ],
+              "query": [
+                {
+                  "key": "parent_request_id",
+                  "value": "{{reqid_stream-rule-fallback}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "10"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-stream-rule-fallback-find-rule",
+              "name": "cleanup: find routing rule [stream-rule-fallback]",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.collectionVariables.get('ruleid_stream-rule-fallback')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: find routing rule [stream-rule-fallback]\", function () {",
+                      "  if (pm.response.code !== 200) { throw new Error('list rules status ' + pm.response.code + ': ' + pm.response.text()); }",
+                      "  var rules = pm.response.json().rules;",
+                      "  if (!Array.isArray(rules)) { throw new Error('missing routing rule list'); }",
+                      "  var name = pm.variables.replaceIn(\"catwiring-rt-stream-rule-fallback-{{run_id}}\");",
+                      "  var rule = rules.find(function (r) { return r.name === name; });",
+                      "  if (rule && !rule.id) { throw new Error('matching routing rule has no ID'); }",
+                      "  if (rule) { pm.collectionVariables.set('ruleid_stream-rule-fallback', rule.id); }",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/routing-rules?scope=global",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "routing-rules"
+                  ],
+                  "query": [
+                    {
+                      "key": "scope",
+                      "value": "global"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-stream-rule-fallback-cleanup-rule",
+              "name": "cleanup: delete routing rule [stream-rule-fallback]",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ruleid_stream-rule-fallback')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete routing rule [stream-rule-fallback]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/routing-rules/{{ruleid_stream-rule-fallback}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "routing-rules",
+                    "{{ruleid_stream-rule-fallback}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-stream-rule-fallback-cleanup-provider-self",
+              "name": "cleanup: delete provider [stream-rule-fallback]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [stream-rule-fallback]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-stream-rule-fallback-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-stream-rule-fallback-{{run_id}}"
+                  ]
+                }
+              }
+            },
+            {
+              "id": "rt-stream-rule-fallback-cleanup-provider-b",
+              "name": "cleanup: delete provider b [stream-rule-fallback]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider b [stream-rule-fallback]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-stream-rule-fallback-b-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-stream-rule-fallback-b-{{run_id}}"
                   ]
                 }
               }
@@ -17621,7 +19087,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [fallback-chain-first-healthy-wins]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -17653,7 +19119,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [fallback-chain-first-healthy-wins]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -17685,7 +19151,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider c [fallback-chain-first-healthy-wins]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -18188,7 +19654,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [fallback-pruned-by-vk-allowlist]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -18221,7 +19687,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [fallback-pruned-by-vk-allowlist]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -18253,7 +19719,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [fallback-pruned-by-vk-allowlist]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -18940,7 +20406,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [exhausted-fallback-headers]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -18972,7 +20438,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [exhausted-fallback-headers]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -19506,7 +20972,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [anthropic-route-catalog-candidates]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -19538,7 +21004,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [anthropic-route-catalog-candidates]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -19592,12 +21058,21 @@
           "name": "01. add provider [rule-fallback-to-deleted-provider]",
           "event": [
             {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('ruleid_rule-fallback-to-deleted-provider');"
+                ]
+              }
+            },
+            {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\";",
+                  "var cleanupReq = \"cleanup: find routing rule [rule-fallback-to-deleted-provider]\";",
                   "pm.test(\"01. add provider [rule-fallback-to-deleted-provider]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -19640,7 +21115,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\";",
+                  "var cleanupReq = \"cleanup: find routing rule [rule-fallback-to-deleted-provider]\";",
                   "pm.test(\"02. add key kbad [rule-fallback-to-deleted-provider]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -19685,7 +21160,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\";",
+                  "var cleanupReq = \"cleanup: find routing rule [rule-fallback-to-deleted-provider]\";",
                   "pm.test(\"03. add provider (b) [rule-fallback-to-deleted-provider]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -19728,7 +21203,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\";",
+                  "var cleanupReq = \"cleanup: find routing rule [rule-fallback-to-deleted-provider]\";",
                   "pm.test(\"04. add key kb (b) [rule-fallback-to-deleted-provider]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -19773,7 +21248,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\";",
+                  "var cleanupReq = \"cleanup: find routing rule [rule-fallback-to-deleted-provider]\";",
                   "pm.test(\"05. add provider (c) [rule-fallback-to-deleted-provider]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -19816,7 +21291,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\";",
+                  "var cleanupReq = \"cleanup: find routing rule [rule-fallback-to-deleted-provider]\";",
                   "pm.test(\"06. add key kc (c) [rule-fallback-to-deleted-provider]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -19860,11 +21335,17 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cleanupReq = \"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\";",
-                  "pm.test(\"07. create the rule: A, fallbacks [C, B] [rule-fallback-to-deleted-provider]\", function () { pm.expect([200, 201], 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code); });",
-                  "if (pm.response.code === 200 || pm.response.code === 201) {",
-                  "  pm.collectionVariables.set('ruleid_rule-fallback-to-deleted-provider', ((pm.response.json() || {}).rule || {}).id || '');",
-                  "} else { pm.execution.setNextRequest(cleanupReq); }"
+                  "var cleanupReq = \"cleanup: find routing rule [rule-fallback-to-deleted-provider]\";",
+                  "function assertNow() {",
+                  "  if (![200, 201].includes(pm.response.code)) { throw new Error('create rule status ' + pm.response.code + ': ' + pm.response.text()); }",
+                  "  var rule = (pm.response.json() || {}).rule;",
+                  "  if (!rule || !rule.id) { throw new Error('created rule has no ID'); }",
+                  "  pm.collectionVariables.set('ruleid_rule-fallback-to-deleted-provider', rule.id);",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"07. create the rule: A, fallbacks [C, B] [rule-fallback-to-deleted-provider]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                 ]
               }
             }
@@ -19904,7 +21385,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,204];",
-                  "var cleanupReq = \"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\";",
+                  "var cleanupReq = \"cleanup: find routing rule [rule-fallback-to-deleted-provider]\";",
                   "pm.test(\"08. delete provider C after saving the rule [rule-fallback-to-deleted-provider]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -19953,7 +21434,7 @@
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\";",
+                  "var cleanupReq = \"cleanup: find routing rule [rule-fallback-to-deleted-provider]\";",
                   "function assertNow() {",
                   "  var providerName = 'catwiring-rt-rule-fallback-to-deleted-provider-' + pm.variables.get('run_id');",
                   "  var expected = [\"catwiring-rr16-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
@@ -20033,7 +21514,7 @@
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\";",
+                  "var cleanupReq = \"cleanup: find routing rule [rule-fallback-to-deleted-provider]\";",
                   "function assertNow() {",
                   "  var providerName = 'catwiring-rt-rule-fallback-to-deleted-provider-b-' + pm.variables.get('run_id');",
                   "  var expected = [\"catwiring-rr16-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
@@ -20109,7 +21590,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cleanupReq = \"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\";",
+                  "var cleanupReq = \"cleanup: find routing rule [rule-fallback-to-deleted-provider]\";",
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
@@ -20179,7 +21660,7 @@
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\";",
+                  "var cleanupReq = \"cleanup: find routing rule [rule-fallback-to-deleted-provider]\";",
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('log detail status ' + pm.response.code); }",
                   "  var row = pm.response.json() || {};",
@@ -20252,7 +21733,7 @@
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\";",
+                  "var cleanupReq = \"cleanup: find routing rule [rule-fallback-to-deleted-provider]\";",
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('logs status ' + pm.response.code); }",
                   "  var logs = (pm.response.json() || {}).logs || [];",
@@ -20309,16 +21790,78 @@
           "name": "Cleanup",
           "item": [
             {
+              "id": "rt-rule-fallback-to-deleted-provider-find-rule",
+              "name": "cleanup: find routing rule [rule-fallback-to-deleted-provider]",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.collectionVariables.get('ruleid_rule-fallback-to-deleted-provider')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: find routing rule [rule-fallback-to-deleted-provider]\", function () {",
+                      "  if (pm.response.code !== 200) { throw new Error('list rules status ' + pm.response.code + ': ' + pm.response.text()); }",
+                      "  var rules = pm.response.json().rules;",
+                      "  if (!Array.isArray(rules)) { throw new Error('missing routing rule list'); }",
+                      "  var name = pm.variables.replaceIn(\"catwiring-rt-rule-fallback-to-deleted-provider-{{run_id}}\");",
+                      "  var rule = rules.find(function (r) { return r.name === name; });",
+                      "  if (rule && !rule.id) { throw new Error('matching routing rule has no ID'); }",
+                      "  if (rule) { pm.collectionVariables.set('ruleid_rule-fallback-to-deleted-provider', rule.id); }",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/governance/routing-rules?scope=global",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "governance",
+                    "routing-rules"
+                  ],
+                  "query": [
+                    {
+                      "key": "scope",
+                      "value": "global"
+                    }
+                  ]
+                }
+              }
+            },
+            {
               "id": "rt-rule-fallback-to-deleted-provider-cleanup-rule",
               "name": "cleanup: delete routing rule [rule-fallback-to-deleted-provider]",
               "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('ruleid_rule-fallback-to-deleted-provider')) { pm.execution.skipRequest(); }"
+                    ]
+                  }
+                },
                 {
                   "listen": "test",
                   "script": {
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete routing rule [rule-fallback-to-deleted-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -20351,7 +21894,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [rule-fallback-to-deleted-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -20383,7 +21926,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [rule-fallback-to-deleted-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -20415,7 +21958,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider c [rule-fallback-to-deleted-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -21226,7 +22769,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [vk-auto-attached-fallback]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -21259,7 +22802,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [vk-auto-attached-fallback]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -21291,7 +22834,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [vk-auto-attached-fallback]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -21574,7 +23117,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [standard-openai-route]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -22052,7 +23595,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [standard-openai-vk-gate]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -22085,7 +23628,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [standard-openai-vk-gate]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -23245,7 +24788,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [vk-allowed-models-exclude-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -23278,7 +24821,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [vk-allowed-models-exclude-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -23310,7 +24853,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [vk-allowed-models-exclude-provider]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -24037,7 +25580,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [named-provider-skips-load-balancing]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -24070,7 +25613,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [named-provider-skips-load-balancing]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -24102,7 +25645,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider b [named-provider-skips-load-balancing]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -24700,7 +26243,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [vk-weight-update-validation]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -24733,7 +26276,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [vk-weight-update-validation]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -25069,7 +26612,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [vk-model-whitelist]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -25102,7 +26645,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [vk-model-whitelist]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -25438,7 +26981,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [vk-blacklist]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -25471,7 +27014,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [vk-blacklist]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -25807,7 +27350,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [vk-wildcard-bounded-by-key-gate]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -25840,7 +27383,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [vk-wildcard-bounded-by-key-gate]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -26120,7 +27663,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [catalog-gate-blocks-no-vk]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -26457,7 +28000,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [alias-whitelisted-by-name]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -26490,7 +28033,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [alias-whitelisted-by-name]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -26827,7 +28370,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [alias-of-allowed-model]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -26860,7 +28403,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [alias-of-allowed-model]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -27196,7 +28739,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [alias-vs-whitelist]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -27229,7 +28772,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [alias-vs-whitelist]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -27565,7 +29108,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [vk-empty-configs]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -27598,7 +29141,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [vk-empty-configs]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -27934,7 +29477,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [key-service-tier-auto]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -27967,7 +29510,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [key-service-tier-auto]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -28303,7 +29846,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [alias-service-tier-override]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -28336,7 +29879,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [alias-service-tier-override]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -28773,7 +30316,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete vk [key-service-tier-update-takes-effect]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }
@@ -28806,7 +30349,7 @@
                     "type": "text/javascript",
                     "exec": [
                       "pm.test(\"cleanup: delete provider [key-service-tier-update-takes-effect]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
                       "});"
                     ]
                   }

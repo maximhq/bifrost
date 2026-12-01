@@ -207,8 +207,10 @@ func (bc *BifrostContext) WithValue(key any, value any) *BifrostContext {
 //
 //	func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req ...) (...) {
 //	    rootCtx := ctx.Root() // capture before the scope is released
+//	    ch := make(chan *schemas.BifrostStreamChunk)
 //	    go func() {
-//	        // ... long-running work that produces stream chunks ...
+//	        defer close(ch)
+//	        // ... produce chunks, selecting on rootCtx.Done() while waiting or sending ...
 //	        rootCtx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 //	    }()
 //	    return req, &schemas.LLMPluginShortCircuit{Stream: ch}, nil

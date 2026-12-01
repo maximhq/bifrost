@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/providers/gemini"
 	schemas "github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/require"
 )
 
 // Regression tests for https://github.com/maximhq/bifrost/issues/4788.
@@ -797,8 +799,8 @@ func TestStreamFinalErrorRecovery(t *testing.T) {
 			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, server.URL)
 			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
 			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{{
-				ID: "recover-key", Value: *schemas.NewSecretVar("sk-recover"),
-				Models: schemas.WhiteList{"*"}, Weight: 100,
+				ID: "recover-key", Name: "recovered-key", Value: *schemas.NewSecretVar("sk-recover"),
+				Models: schemas.WhiteList{"*"}, Weight: 100, Aliases: schemas.KeyAliases{"gpt-4o-mini": {ModelID: "wire-model"}},
 			}})
 			recorder := &streamHookRecorder{}
 			// Post-hooks run in reverse order: record the error, then recover it.
@@ -811,13 +813,24 @@ func TestStreamFinalErrorRecovery(t *testing.T) {
 					Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")},
 				}},
 			})
-			if bifrostErr != nil {
-				t.Fatalf("plugin failed to recover final error: %s", bifrostErr.GetErrorString())
+			if bifrostErr != nil || stream == nil {
+				t.Fatalf("missing recovered stream: %v", bifrostErr)
 			}
+			header, ok := ctx.Value(schemas.BifrostContextKeyRoutingInfo).(schemas.RoutingInfo)
+			if !ok || header.Provider != schemas.OpenAI || header.Key != "recovered-key" || header.Model != "gpt-4o-mini" ||
+				header.ResolvedKeyAlias == nil || header.ResolvedKeyAlias.ModelID != "wire-model" {
+				t.Fatalf("missing serving key or alias before the first read: %+v", header)
+			}
+			header = header.Clone()
 			chunks := 0
 			for chunk := range stream {
-				if chunk.BifrostError != nil || chunk.BifrostChatResponse == nil {
+				if chunk == nil || chunk.BifrostError != nil || chunk.BifrostChatResponse == nil {
 					t.Fatalf("unexpected recovered chunk: %+v", chunk)
+				}
+				fields := chunk.BifrostChatResponse.ExtraFields
+				route := fields.RoutingInfo
+				if !sameStreamRoute(header, route) || fields.ResolvedModelUsed != "wire-model" {
+					t.Fatalf("recovered chunk and header must identify the serving key and alias: chunk=%+v header=%+v", fields, header)
 				}
 				chunks++
 			}
@@ -1886,6 +1899,56 @@ func TestStreamFallbackAnsweredByAPluginReportsTheFallback(t *testing.T) {
 	}
 }
 
+// TestStreamFallbackWithoutPrimaryWorker keeps the same chain head in the
+// routing snapshot and in chunks when the requested provider is unconfigured.
+func TestStreamFallbackWithoutPrimaryWorker(t *testing.T) {
+	const primaryModel = "claude-haiku-4-5"
+	const fallbackModel = "gpt-4o-mini"
+	upstream := httptest.NewServer(sseHandler(
+		`{"id":"fallback","object":"chat.completion.chunk","model":"gpt-4o-mini","choices":[{"index":0,"delta":{"content":"ok"}}]}`,
+		`{"id":"fallback","object":"chat.completion.chunk","model":"gpt-4o-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+	))
+	t.Cleanup(upstream.Close)
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+	account.keys[schemas.OpenAI][0].Models = schemas.WhiteList{"*"}
+	client := newStreamTestClient(t, account)
+
+	ctx := schemas.NewBifrostContext(t.Context(), time.Now().Add(5*time.Second))
+	defer ctx.Cancel()
+	stream, bifrostErr := client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{
+		Provider:  schemas.Anthropic,
+		Model:     primaryModel,
+		Input:     []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		Fallbacks: []schemas.Fallback{{Provider: schemas.OpenAI, Model: fallbackModel}},
+	})
+	if bifrostErr != nil || stream == nil {
+		t.Fatalf("could not start fallback stream: %v", bifrostErr)
+	}
+
+	checkRoute := func(source string, info schemas.RoutingInfo) {
+		t.Helper()
+		if !info.IsFallback || info.Provider != schemas.OpenAI || info.Model != fallbackModel ||
+			info.PrimaryProvider == nil || *info.PrimaryProvider != schemas.Anthropic ||
+			info.PrimaryModel == nil || *info.PrimaryModel != primaryModel {
+			t.Errorf("%s has wrong fallback routing info: %+v", source, info)
+		}
+	}
+	snapshot, _ := ctx.Value(schemas.BifrostContextKeyRoutingInfo).(schemas.RoutingInfo)
+	checkRoute("routing snapshot", snapshot)
+	chunks := 0
+	for chunk := range stream {
+		if chunk == nil || chunk.BifrostError != nil || chunk.BifrostChatResponse == nil {
+			t.Fatalf("expected a chat chunk, got %+v", chunk)
+		}
+		chunks++
+		checkRoute("chat chunk", chunk.BifrostChatResponse.ExtraFields.RoutingInfo)
+	}
+	if chunks == 0 {
+		t.Fatal("the fallback produced no chat chunks")
+	}
+}
+
 // fallbackModelRewritingPlugin moves requests for one provider onto another model, as a routing
 // plugin's pre-hook does, and lets every other request through untouched.
 type fallbackModelRewritingPlugin struct {
@@ -2221,4 +2284,23 @@ func TestInterruptedBackgroundRunReachesPlugins(t *testing.T) {
 			}
 		})
 	}
+}
+
+// geminiBlockedStreamChunk returns the actual Responses event Gemini emits for a blocked prompt.
+func geminiBlockedStreamChunk(t *testing.T) *schemas.BifrostStreamChunk {
+	t.Helper()
+	state := gemini.AcquireGeminiResponsesStreamState()
+	t.Cleanup(func() { gemini.ReleaseGeminiResponsesStreamState(state) })
+	response := gemini.GenerateContentResponse{PromptFeedback: &gemini.GenerateContentResponsePromptFeedback{
+		BlockReason: "SAFETY", BlockReasonMessage: "The prompt is blocked due to safety",
+	}}
+	events, err := response.ToBifrostResponsesStream(0, state)
+	require.Nil(t, err)
+	require.NotEmpty(t, events)
+	failed := events[len(events)-1]
+	require.NotNil(t, failed)
+	require.Equal(t, schemas.ResponsesStreamResponseTypeFailed, failed.Type)
+	require.NotNil(t, failed.Response)
+	require.Equal(t, &schemas.ResponsesResponseError{Code: "invalid_prompt", Message: response.PromptFeedback.BlockReasonMessage}, failed.Response.Error)
+	return &schemas.BifrostStreamChunk{BifrostResponsesStreamResponse: failed}
 }

@@ -85,12 +85,20 @@ export function pollPrerequest(waitSeconds) {
 // what pollPrerequest stashed: a polling step without that prerequest would
 // otherwise re-read another step's stale counter on every retry and never reach
 // the cap. With the prerequest the two read the same value.
-export function pollTest(testname, assertLines, cleanupName) {
+export function pollTest(testname, assertLines, cleanupName, expectedStatus) {
   return [
     `var maxAttempts = ${MAX_POLL_ATTEMPTS};`,
     "var pollKey = '__poll_' + pm.info.requestName;",
     "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
     `var cleanupReq = ${JSON.stringify(cleanupName)};`,
+    ...(expectedStatus == null ? [] : [
+      `if (pm.response.code !== ${expectedStatus}) {`,
+      `  pm.test(${JSON.stringify(testname)}, function () { throw new Error('HTTP ' + pm.response.code + ': ' + pm.response.text()); });`,
+      "  pm.collectionVariables.set(pollKey, '0');",
+      "  pm.execution.setNextRequest(cleanupReq);",
+      "  return;",
+      "}",
+    ]),
     "function assertNow() {",
     ...assertLines.map((l) => "  " + l),
     "}",
@@ -167,7 +175,7 @@ export function mutationTest(testname, acceptable, cleanupName) {
 export function cleanupTest(testname) {
   return [
     `pm.test(${JSON.stringify(testname)}, function () {`,
-    "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+    "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code + ': ' + pm.response.text()).to.include(pm.response.code);",
     "});",
   ];
 }

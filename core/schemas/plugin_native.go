@@ -18,6 +18,10 @@ type EventBroadcaster func(eventType string, data interface{})
 
 // LLMPluginShortCircuit represents a plugin's decision to short-circuit the normal flow.
 // It can contain either a response (success short-circuit), a stream (streaming short-circuit), or an error (error short-circuit).
+// A plugin that supplies Stream owns the channel and must close it when its producer exits.
+// The producer must observe request cancellation both while waiting for input and while sending chunks.
+// A channel close carries no termination cause. Publish a terminal error chunk to
+// report a producer-side failure, subject to cancellation of the send.
 type LLMPluginShortCircuit struct {
 	Response *BifrostResponse         // If set, short-circuit with this response (skips provider call)
 	Stream   chan *BifrostStreamChunk // If set, short-circuit with this stream (skips provider call)

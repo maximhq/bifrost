@@ -2192,6 +2192,25 @@ type ResolvedKeyAlias struct {
 	ModelFamily *ModelFamily `json:"model_family,omitempty"` // resolved family for routing
 }
 
+// Clone copies the optional routing details so edits through a hook cannot change the snapshot.
+func (ri RoutingInfo) Clone() RoutingInfo {
+	if ri.PrimaryProvider != nil && ri.PrimaryModel != nil {
+		// A fallback chunk owns one copy of its primary route.
+		primary := Route{Provider: *ri.PrimaryProvider, Model: *ri.PrimaryModel}
+		ri.PrimaryProvider, ri.PrimaryModel = &primary.Provider, &primary.Model
+	} else {
+		ri.PrimaryProvider = clonePtr(ri.PrimaryProvider)
+		ri.PrimaryModel = clonePtr(ri.PrimaryModel)
+	}
+	ri.ServerSideFallbackModel = clonePtr(ri.ServerSideFallbackModel)
+	if alias := ri.ResolvedKeyAlias; alias != nil {
+		ri.ResolvedKeyAlias = clonePtr(alias)
+		ri.ResolvedKeyAlias.ModelName = clonePtr(alias.ModelName)
+		ri.ResolvedKeyAlias.ModelFamily = clonePtr(alias.ModelFamily)
+	}
+	return ri
+}
+
 type BifrostMCPResponseExtraFields struct {
 	MCPRequestType MCPRequestType `json:"mcp_request_type"` // request type this response corresponds to — lets PostMCPHook discriminate ping/list_tools from tool execute on success too
 	ClientName     string         `json:"client_name"`

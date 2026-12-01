@@ -3889,6 +3889,15 @@ func GateSendChunk(ctx *schemas.BifrostContext, chunk *schemas.BifrostStreamChun
 	case responseChan <- chunk:
 		return true
 	case <-ctx.Done():
+		// Providers publish their cancellation error after Done closes. Keep
+		// it when a reader or buffer slot is ready, even if Done won the select.
+		if chunk != nil && chunk.BifrostError != nil {
+			select {
+			case responseChan <- chunk:
+				return true
+			default:
+			}
+		}
 		return false
 	}
 }
@@ -4446,6 +4455,14 @@ var errStreamParkedAfterFinish = errors.New("stream ended on finish_reason with 
 // cancellation or cleanup before the next read starts.
 var ErrStreamClosed = errors.New("stream closed")
 
+type streamTimeoutMessageKey struct{}
+
+// CancelStreamWithTimeout wakes the provider with the timeout reason that its cancellation hook should report.
+func CancelStreamWithTimeout(ctx *schemas.BifrostContext, message string) {
+	ctx.SetValue(streamTimeoutMessageKey{}, message)
+	ctx.Cancel()
+}
+
 // HandleStreamCancellation should be called when a streaming goroutine exits
 // due to context cancellation. It ensures proper cleanup by:
 // 1. Checking if StreamEndIndicator was already set (to avoid duplicate handling)
@@ -4468,13 +4485,17 @@ func HandleStreamCancellation(
 			return // Already handled
 		}
 	}
-	// Create cancellation error
-	cancelErr := &schemas.BifrostError{
-		StatusCode: new(499), // Client Closed Request
-		Error: &schemas.ErrorField{
-			Message: "Request cancelled: client disconnected",
-			Type:    schemas.Ptr(schemas.RequestCancelled),
-		},
+	var cancelErr *schemas.BifrostError
+	if message, ok := ctx.Value(streamTimeoutMessageKey{}).(string); ok {
+		cancelErr = NewBifrostTimeoutError(message, nil)
+	} else {
+		cancelErr = &schemas.BifrostError{
+			StatusCode: new(499), // Client Closed Request
+			Error: &schemas.ErrorField{
+				Message: "Request cancelled: client disconnected",
+				Type:    schemas.Ptr(schemas.RequestCancelled),
+			},
+		}
 	}
 
 	if ShouldSendBackRawRequest(ctx, false) && len(jsonBody) > 0 {
