@@ -15855,6 +15855,12 @@
       "required": [
         "base_provider_type"
       ],
+      "if": {
+        "required": ["auth_scheme"]
+      },
+      "then": {
+        "properties": { "base_provider_type": { "const": "anthropic" } }
+      },
       "additionalProperties": false
     },
     "circuit_breaker_config": {
