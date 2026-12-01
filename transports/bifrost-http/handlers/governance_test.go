@@ -2717,10 +2717,12 @@ func TestGetVirtualKeyQuota_ReportsEffectiveMaxLimit(t *testing.T) {
 	SetLogger(&mockLogger{})
 
 	active := true
+	// A cycles grant is stored with its total and the window it was anchored at, as validateOverride requires.
+	lastReset := time.Date(2026, time.January, 10, 0, 0, 0, 0, time.UTC)
 	budgets := []configstoreTables.TableBudget{
 		{ID: "b-plain", MaxLimit: 5, ResetDuration: "1d"},
 		{ID: "b-forever", MaxLimit: 5, ResetDuration: "1d", OverrideAmount: 5, OverrideMode: configstoreTables.BudgetOverrideModeForever},
-		{ID: "b-cycles", MaxLimit: 5, ResetDuration: "1d", OverrideAmount: 3, OverrideMode: configstoreTables.BudgetOverrideModeCycles, OverrideCyclesRemaining: 2},
+		{ID: "b-cycles", MaxLimit: 5, ResetDuration: "1d", LastReset: lastReset, OverrideAmount: 3, OverrideMode: configstoreTables.BudgetOverrideModeCycles, OverrideCyclesRemaining: 2, OverrideCyclesTotal: 2, OverrideAnchorReset: &lastReset},
 		{ID: "b-spent", MaxLimit: 5, ResetDuration: "1d", OverrideAmount: 3, OverrideMode: configstoreTables.BudgetOverrideModeCycles, OverrideCyclesRemaining: 0},
 	}
 	want := map[string]float64{"b-plain": 5, "b-forever": 10, "b-cycles": 8, "b-spent": 5}
@@ -2760,6 +2762,74 @@ func TestGetVirtualKeyQuota_ReportsEffectiveMaxLimit(t *testing.T) {
 	}
 	if !bytes.Contains(ctx.Response.Body(), []byte(`"effective_max_limit":10`)) {
 		t.Fatalf("expected raw response to carry \"effective_max_limit\":10, got %s", string(ctx.Response.Body()))
+	}
+}
+
+// TestGetVirtualKeyQuota_EffectiveMaxLimitRefreshesCycles checks that effective_max_limit
+// follows enforcement for a cycles override whose stored remaining count is stale. Enforcement
+// derives the remaining windows from the grant anchor and last_reset, so a row that still stores
+// a remaining count after every granted window has closed is enforced at max_limit alone. The
+// override fields themselves are reported as stored.
+func TestGetVirtualKeyQuota_EffectiveMaxLimitRefreshesCycles(t *testing.T) {
+	SetLogger(&mockLogger{})
+
+	active := true
+	lastReset := time.Date(2026, time.January, 10, 0, 0, 0, 0, time.UTC)
+	twoWindowsAgo := lastReset.Add(-48 * time.Hour)
+	oneWindowAgo := lastReset.Add(-24 * time.Hour)
+	budgets := []configstoreTables.TableBudget{
+		{
+			ID: "b-closed", MaxLimit: 5, ResetDuration: "1d", LastReset: lastReset,
+			OverrideAmount: 3, OverrideMode: configstoreTables.BudgetOverrideModeCycles,
+			OverrideCyclesRemaining: 2, OverrideCyclesTotal: 2, OverrideAnchorReset: &twoWindowsAgo,
+		},
+		{
+			ID: "b-open", MaxLimit: 5, ResetDuration: "1d", LastReset: lastReset,
+			OverrideAmount: 3, OverrideMode: configstoreTables.BudgetOverrideModeCycles,
+			OverrideCyclesRemaining: 3, OverrideCyclesTotal: 3, OverrideAnchorReset: &oneWindowAgo,
+		},
+	}
+	want := map[string]float64{"b-closed": 5, "b-open": 8}
+	wantStoredRemaining := map[string]int{"b-closed": 2, "b-open": 3}
+	store := &mockQuotaConfigStore{
+		vk: &configstoreTables.TableVirtualKey{ID: "vk-eff-cycles", Name: "EffectiveCycles", IsActive: &active},
+		modelConfigs: []configstoreTables.TableModelConfig{
+			{
+				ID:        "mc-vk-eff-cycles",
+				Scope:     configstoreTables.ModelConfigScopeVirtualKey,
+				ScopeID:   schemas.Ptr("vk-eff-cycles"),
+				ModelName: configstoreTables.ModelConfigAllModels,
+				Budgets:   budgets,
+			},
+		},
+	}
+	h := &GovernanceHandler{configStore: store}
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Set("x-bf-vk", "sk-bf-secret")
+
+	h.getVirtualKeyQuota(ctx)
+
+	if ctx.Response.StatusCode() != 200 {
+		t.Fatalf("expected status 200, got %d: %s", ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	var resp quotaResponse
+	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
+		t.Fatalf("failed to parse response: %v", err)
+	}
+	if len(resp.Budgets) != len(budgets) {
+		t.Fatalf("expected %d budgets, got %#v", len(budgets), resp.Budgets)
+	}
+	for _, b := range resp.Budgets {
+		if b.EffectiveMaxLimit != want[b.ID] {
+			t.Errorf("budget %s: expected effective_max_limit %v, got %v (max_limit %v)", b.ID, want[b.ID], b.EffectiveMaxLimit, b.MaxLimit)
+		}
+		if b.OverrideMode != configstoreTables.BudgetOverrideModeCycles || b.OverrideCyclesRemaining != wantStoredRemaining[b.ID] {
+			t.Errorf("budget %s: expected stored override fields (cycles, %d remaining), got (%q, %d)", b.ID, wantStoredRemaining[b.ID], b.OverrideMode, b.OverrideCyclesRemaining)
+		}
+	}
+	if budgets[0].OverrideMode != configstoreTables.BudgetOverrideModeCycles {
+		t.Fatalf("quota must not modify the stored budget rows, got override_mode %q", budgets[0].OverrideMode)
 	}
 }
 

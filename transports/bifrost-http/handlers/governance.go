@@ -5912,13 +5912,22 @@ type quotaBudget struct {
 	Models            []quotaModelSpend `json:"per_model_usage"`
 }
 
+// enforcedMaxLimit returns the limit the gateway enforces for a stored budget row. Enforcement
+// refreshes a cycles override before reading the limit (it clears once every granted window has
+// closed), while the stored row may still carry the old remaining count. The refresh runs on the
+// copy b, so the override fields the response reports stay as stored.
+func enforcedMaxLimit(b configstoreTables.TableBudget) float64 {
+	b.RefreshOverrideCyclesRemaining()
+	return b.EffectiveMaxLimit()
+}
+
 // buildBudgetsWithUsage wraps each budget with its per-model actual usage, queried from
 // request logs over that budget's current cycle
 func (h *GovernanceHandler) buildBudgetsWithUsage(ctx context.Context, vkID, usageUserID string, budgets []SourcedBudget, now time.Time) ([]quotaBudget, error) {
 	out := make([]quotaBudget, 0, len(budgets))
 	for i := range budgets {
 		b := &budgets[i].TableBudget
-		entry := quotaBudget{TableBudget: *b, SourceRef: budgets[i].SourceRef, EffectiveMaxLimit: b.EffectiveMaxLimit(), Models: []quotaModelSpend{}}
+		entry := quotaBudget{TableBudget: *b, SourceRef: budgets[i].SourceRef, EffectiveMaxLimit: enforcedMaxLimit(*b), Models: []quotaModelSpend{}}
 		if h.logManager != nil {
 			start := b.LastReset
 			if b.CreatedAt.After(start) {
