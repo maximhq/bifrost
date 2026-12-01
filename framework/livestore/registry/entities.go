@@ -178,6 +178,15 @@ func splitEntityKey(key string) (entityType, id string, ok bool) {
 	return entityType, id, ok && entityType != "" && id != ""
 }
 
+// EntityByName names the unique index of records by EntityNameKey: names are unique within a type.
+const EntityByName = "type_name"
+
+// EntityNameKey is the EntityByName key of the record of entityType named name.
+func EntityNameKey(entityType, name string) string { return entityType + ":" + name }
+
+// EntityRecordName is a record's EntityByName key.
+func EntityRecordName(e *Entity) string { return EntityNameKey(e.Type, e.Name) }
+
 // EntityRecordKey is an entity record's ID.
 func EntityRecordKey(e *Entity) string { return e.Key }
 
