@@ -560,7 +560,7 @@
 		"description": "Mapeie strings User-Agent recebidas para nomes de aplicações e logótipos opcionais usados nos registos.",
 		"sheetAdd": "Adicionar mapeamento de User-Agent",
 		"sheetEdit": "Editar mapeamento de User-Agent",
-		"sheetDescription": "Defina como um valor de User-Agent é mapeado para uma etiqueta de aplicação nos registos.",
+		"sheetDescription": "Defina como um valor de User-Agent é mapeado para uma etiqueta de aplicação nos registos. As alterações aplicam-se a novos pedidos; os registos existentes mantêm a sua etiqueta.",
 		"addMapping": "Adicionar mapeamento",
 		"pattern": "Padrão",
 		"matchType": "Tipo de correspondência",
