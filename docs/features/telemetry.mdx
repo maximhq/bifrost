@@ -118,7 +118,7 @@ MCP Labels:
 - `mcp_client`: MCP server label (client name) the tool belongs to
 - `mcp_tool_name`: Tool name invoked
 - `mcp_method`: MCP method — `tools/call`
-- `error_type`: `auth_required` or `_OTHER` on failure; empty on success
+- `error_type`: `auth_required`, `unauthenticated` (the MCP gateway refused the call's credentials) or `_OTHER` on failure; empty on success
 - MCP governance labels: `virtual_key_id` / `virtual_key_name`, `team_id` / `team_name`, `customer_id` / `customer_name`, `business_unit_id` / `business_unit_name`
 
 <Note>

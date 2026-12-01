@@ -354,6 +354,15 @@ Agent registrations are reconciled at startup. Keep the complete registration, i
 | Card loads but requests are unauthorized upstream | Request authentication, selected card requirement, and the same-header forwarding policy. |
 | Registration reports a requirement mismatch | Refetch the card and choose a complete requirement, or deliberately configure authentication manually. |
 | LLM or MCP logs show a service key | Confirm your server reuses the forwarded caller credential instead of its shared service key. |
-| Bifrost refuses the caller | Check the client's Bifrost credential and [agent access](/features/agent-gateway/access-control). |
+| Bifrost refuses the caller | Check the client's Bifrost credential and [agent access](/features/agent-gateway/access-control). The refusal appears in Agent Logs with its reason. |
+
+Every A2A request Bifrost refuses for its credentials, on the card, JSON-RPC, REST or gRPC binding, is recorded in **Agent Logs** as an error row for the operation it asked for. The row carries the status the caller received (`401` for a gRPC `Unauthenticated` refusal) and a reason, and the operation's span reports `error.type="unauthenticated"` to the A2A metrics. Recording does not change the response the caller receives. Rows record refusals for registered, enabled agents only, and never include the credential, headers, identity or request body.
+
+| Reason | Meaning |
+| --- | --- |
+| `credential_required` | Authentication is enforced and the request presented no Bifrost credential. |
+| `credential_invalid` | The virtual key is unknown or inactive. |
+| `authentication_unavailable` | Bifrost could not check the virtual key. |
+| `authentication_refused` | An authentication layer in front of the Agent Gateway, or a transport plugin, refused the request first. |
 
 Next, configure [Agent access](./access-control) to choose who can call the registered agent.
