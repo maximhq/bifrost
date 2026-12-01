@@ -528,6 +528,12 @@
 		"requestsDesc": "已用請求由多到少",
 		"requestsAsc": "已用請求由少到多",
 		"requestsTag": "請求",
+		"tokenLimitDesc": "權杖上限由高到低",
+		"tokenLimitAsc": "權杖上限由低到高",
+		"tokenLimitTag": "權杖上限",
+		"requestLimitDesc": "請求上限由高到低",
+		"requestLimitAsc": "請求上限由低到高",
+		"requestLimitTag": "請求上限",
 		"clear": "清除排序"
 	},
 	"tableColumns": {

@@ -308,6 +308,12 @@
 		"requestsDesc": "Anfragen genutzt, absteigend",
 		"requestsAsc": "Anfragen genutzt, aufsteigend",
 		"requestsTag": "Anfragen",
+		"tokenLimitDesc": "Token-Limit, absteigend",
+		"tokenLimitAsc": "Token-Limit, aufsteigend",
+		"tokenLimitTag": "Token-Limit",
+		"requestLimitDesc": "Anfragelimit, absteigend",
+		"requestLimitAsc": "Anfragelimit, aufsteigend",
+		"requestLimitTag": "Anfragelimit",
 		"clear": "Sortierung aufheben"
 	},
 	"tableColumns": {

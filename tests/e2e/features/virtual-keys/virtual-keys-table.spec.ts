@@ -66,7 +66,7 @@ test.describe('Virtual Keys Table', () => {
   })
 
   test('sorts by name, budget and rate limit', async ({ page, request }) => {
-    // Created b, a, c: b has no limits, a a $50 budget, c a $10 budget and a token rate limit. Budget
+    // Created b, a, c: b has no limits, a a $50 budget and 5000 tokens, c a $10 budget and 1000 tokens. Budget
     // usage only grows with traffic, so the usage menus are checked for the request they send, the
     // header tag, and keys without the limit staying last.
     const prefix = `E2E VK Sort ${Date.now()}`
@@ -79,7 +79,12 @@ test.describe('Virtual Keys Table', () => {
     }
     await withCleanup(async () => {
       await createKey({ name: `${prefix} b`, is_active: true })
-      await createKey({ name: `${prefix} a`, is_active: true, budgets: [{ max_limit: 50, reset_duration: '1M' }] })
+      await createKey({
+        name: `${prefix} a`,
+        is_active: true,
+        budgets: [{ max_limit: 50, reset_duration: '1M' }],
+        rate_limit: { token_max_limit: 5000, token_reset_duration: '1h' },
+      })
       await createKey({
         name: `${prefix} c`,
         is_active: true,
@@ -109,8 +114,19 @@ test.describe('Virtual Keys Table', () => {
       await expect(page.getByTestId('vk-sort-budget')).toContainText('limit')
       await expectRowOrder(page, 'vk-row-', prefix, names('a', 'c', 'b'))
 
+      // From a, c, b: the token limits (c 1000, a 5000) reverse the first two.
+      expect((await pickUsageSort(page, 'vk-sort-rate-limit', path, 'rate_limit_token_limit', 'asc')).ok()).toBe(true)
+      await expect(page.getByTestId('vk-sort-rate-limit')).toContainText('token limit')
+      await expectRowOrder(page, 'vk-row-', prefix, names('c', 'a', 'b'))
+
+      // Back to the default order, b first, so the token usage sort has to move b to the end.
+      await openSortMenu(page, 'vk-sort-rate-limit')
+      await page.getByTestId('vk-sort-rate-limit-clear').click()
+      await expect(page).not.toHaveURL(/sort_by=/)
+      await expectRowOrder(page, 'vk-row-', prefix, names('b', 'a', 'c'))
+
       expect((await pickUsageSort(page, 'vk-sort-rate-limit', path, 'rate_limit_tokens', 'desc')).ok()).toBe(true)
-      await expect.poll(async () => (await rowNames(page, 'vk-row-', prefix))[0]).toBe(`${prefix} c`)
+      await expect.poll(async () => (await rowNames(page, 'vk-row-', prefix)).at(-1)).toBe(`${prefix} b`)
 
       await openSortMenu(page, 'vk-sort-rate-limit')
       await page.getByTestId('vk-sort-rate-limit-clear').click()

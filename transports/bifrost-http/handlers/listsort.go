@@ -11,18 +11,21 @@ import (
 
 // The sort_by values every governance list with Budget and Rate Limits columns accepts.
 const (
-	SortBudgetUsed        = "budget_used"
-	SortBudgetSpent       = "budget_spent"
-	SortBudgetLimit       = "budget_limit"
-	SortRateLimitUsed     = "rate_limit_used"
-	SortRateLimitTokens   = "rate_limit_tokens"
-	SortRateLimitRequests = "rate_limit_requests"
+	SortBudgetUsed          = "budget_used"
+	SortBudgetSpent         = "budget_spent"
+	SortBudgetLimit         = "budget_limit"
+	SortRateLimitUsed       = "rate_limit_used"
+	SortRateLimitTokens     = "rate_limit_tokens"
+	SortRateLimitRequests   = "rate_limit_requests"
+	SortRateLimitTokenMax   = "rate_limit_token_limit"
+	SortRateLimitRequestMax = "rate_limit_request_limit"
 )
 
 // IsUsageSort reports whether sortBy orders by budget or rate-limit usage.
 func IsUsageSort(sortBy string) bool {
 	switch sortBy {
-	case SortBudgetUsed, SortBudgetSpent, SortBudgetLimit, SortRateLimitUsed, SortRateLimitTokens, SortRateLimitRequests:
+	case SortBudgetUsed, SortBudgetSpent, SortBudgetLimit, SortRateLimitUsed, SortRateLimitTokens, SortRateLimitRequests,
+		SortRateLimitTokenMax, SortRateLimitRequestMax:
 		return true
 	}
 	return false
@@ -93,7 +96,8 @@ func PageOf[T any](rows []T, offset, limit int) []T {
 // budget_used is the fullest budget's share of its limit plus any active override, then the most
 // spent; budget_spent swaps the two; budget_limit is the largest limit with its override, then the
 // most spent, comparing amounts across reset windows as they are. rate_limit_used is the fullest window's share across every
-// rate limit; rate_limit_tokens and rate_limit_requests are the most used in that dimension. A
+// rate limit; rate_limit_tokens and rate_limit_requests are the most used in that dimension, and
+// rate_limit_token_limit and rate_limit_request_limit its largest max limit, then the most used. A
 // dimension counts only with a positive max limit, the rule the Rate Limits cell draws bars by.
 func UsageSortKey(budgets []configstoreTables.TableBudget, rateLimits []*configstoreTables.TableRateLimit, sortBy string) ListSortKey {
 	switch sortBy {
@@ -121,7 +125,7 @@ func UsageSortKey(budgets []configstoreTables.TableBudget, rateLimits []*configs
 		return key
 	}
 	var hasTokens, hasRequests bool
-	var tokenShare, requestShare, tokens, requests float64
+	var tokenShare, requestShare, tokens, requests, tokenMax, requestMax float64
 	for _, rl := range rateLimits {
 		if rl == nil {
 			continue
@@ -130,11 +134,13 @@ func UsageSortKey(budgets []configstoreTables.TableBudget, rateLimits []*configs
 			hasTokens = true
 			tokens = max(tokens, float64(rl.TokenCurrentUsage))
 			tokenShare = max(tokenShare, float64(rl.TokenCurrentUsage)/float64(*rl.TokenMaxLimit))
+			tokenMax = max(tokenMax, float64(*rl.TokenMaxLimit))
 		}
 		if rl.RequestMaxLimit != nil && *rl.RequestMaxLimit > 0 {
 			hasRequests = true
 			requests = max(requests, float64(rl.RequestCurrentUsage))
 			requestShare = max(requestShare, float64(rl.RequestCurrentUsage)/float64(*rl.RequestMaxLimit))
+			requestMax = max(requestMax, float64(*rl.RequestMaxLimit))
 		}
 	}
 	switch sortBy {
@@ -142,6 +148,10 @@ func UsageSortKey(budgets []configstoreTables.TableBudget, rateLimits []*configs
 		return ListSortKey{Present: hasTokens, Primary: tokens, Secondary: tokenShare}
 	case SortRateLimitRequests:
 		return ListSortKey{Present: hasRequests, Primary: requests, Secondary: requestShare}
+	case SortRateLimitTokenMax:
+		return ListSortKey{Present: hasTokens, Primary: tokenMax, Secondary: tokens}
+	case SortRateLimitRequestMax:
+		return ListSortKey{Present: hasRequests, Primary: requestMax, Secondary: requests}
 	}
 	return ListSortKey{Present: hasTokens || hasRequests, Primary: max(tokenShare, requestShare), Secondary: min(tokenShare, requestShare)}
 }
@@ -188,4 +198,7 @@ func ListSortParams(ctx *fasthttp.RequestCtx, orderParam string, allowed ...stri
 }
 
 // UsageSortValues is the usage sort_by values, for a ListSortParams allow list.
-var UsageSortValues = []string{SortBudgetUsed, SortBudgetSpent, SortBudgetLimit, SortRateLimitUsed, SortRateLimitTokens, SortRateLimitRequests}
+var UsageSortValues = []string{
+	SortBudgetUsed, SortBudgetSpent, SortBudgetLimit,
+	SortRateLimitUsed, SortRateLimitTokens, SortRateLimitRequests, SortRateLimitTokenMax, SortRateLimitRequestMax,
+}

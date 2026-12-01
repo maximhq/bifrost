@@ -308,6 +308,12 @@
 		"requestsDesc": "Requêtes utilisées, décroissant",
 		"requestsAsc": "Requêtes utilisées, croissant",
 		"requestsTag": "requêtes",
+		"tokenLimitDesc": "Limite de jetons, décroissant",
+		"tokenLimitAsc": "Limite de jetons, croissant",
+		"tokenLimitTag": "limite de jetons",
+		"requestLimitDesc": "Limite de requêtes, décroissant",
+		"requestLimitAsc": "Limite de requêtes, croissant",
+		"requestLimitTag": "limite de requêtes",
 		"clear": "Effacer le tri"
 	},
 	"tableColumns": {
