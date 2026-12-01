@@ -29,8 +29,10 @@ import (
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
+	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -1393,6 +1395,513 @@ func TestAgentGatewayInspectionErrorAttribution(t *testing.T) {
 			require.NoError(t, json.Unmarshal(ctx.Response.Body(), &body))
 			require.Equal(t, tc.local, body.IsBifrostError)
 
+		})
+	}
+}
+
+// recordedA2AOperation is one operation as a plugin's post-hook saw it.
+type recordedA2AOperation struct {
+	requestType schemas.A2ARequestType
+	agentName   string
+	err         *schemas.BifrostError
+	values      map[schemas.BifrostContextKey]any
+}
+
+// refusalRecordingPipeline is the A2A plugin pipeline as a logging plugin sees it: every operation
+// that reaches the post-hooks is recorded with the context values a plugin could read. Keys in deny
+// are refused the way governance refuses an ungranted key.
+type refusalRecordingPipeline struct {
+	mu         sync.Mutex
+	deny       map[string]bool
+	operations []recordedA2AOperation
+}
+
+func (p *refusalRecordingPipeline) RunA2APreHooks(ctx *schemas.BifrostContext, req *schemas.BifrostA2ARequest, entered func(int)) (*schemas.BifrostA2ARequest, *schemas.A2APluginShortCircuit, int) {
+	if entered != nil {
+		entered(1)
+	}
+	rawVirtualKey, _ := ctx.Value(schemas.BifrostContextKeyVirtualKey).(string)
+	p.mu.Lock()
+	denied := p.deny[rawVirtualKey]
+	p.mu.Unlock()
+	if denied {
+		return req, &schemas.A2APluginShortCircuit{Error: &schemas.BifrostError{
+			StatusCode: schemas.Ptr(fasthttp.StatusForbidden),
+			Error:      &schemas.ErrorField{Message: "agent not granted"},
+		}}, 1
+	}
+	return req, nil, 1
+}
+
+func (p *refusalRecordingPipeline) RunA2APostHooks(ctx *schemas.BifrostContext, resp *schemas.BifrostA2AResponse, bErr *schemas.BifrostError, _ int) (*schemas.BifrostA2AResponse, *schemas.BifrostError) {
+	operation := recordedA2AOperation{err: bErr, values: map[schemas.BifrostContextKey]any{}}
+	if bErr != nil {
+		operation.requestType, operation.agentName = bErr.ExtraFields.A2ARequestType, bErr.ExtraFields.A2AAgentName
+	}
+	for _, key := range append([]schemas.BifrostContextKey{
+		schemas.BifrostContextKeyAuthenticationRefusal,
+		schemas.BifrostContextKeyRequestID,
+		schemas.BifrostContextKeyA2ADownstreamTransport,
+		schemas.BifrostContextKeyTraceID,
+	}, identityKeys...) {
+		if value := ctx.Value(key); value != nil {
+			operation.values[key] = value
+		}
+	}
+	p.mu.Lock()
+	p.operations = append(p.operations, operation)
+	p.mu.Unlock()
+	return resp, bErr
+}
+
+func (p *refusalRecordingPipeline) ObserveA2AEvent(*schemas.BifrostContext, *schemas.BifrostA2AEvent, int) {
+}
+
+// takeRefusals returns the recorded authentication refusals and forgets every recorded operation.
+func (p *refusalRecordingPipeline) takeRefusals() []recordedA2AOperation {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var refusals []recordedA2AOperation
+	for _, operation := range p.operations {
+		if refused, _ := operation.values[schemas.BifrostContextKeyAuthenticationRefusal].(bool); refused {
+			refusals = append(refusals, operation)
+		}
+	}
+	p.operations = nil
+	return refusals
+}
+
+// refusalGateway serves the A2A protocol routes of one registered agent through the chain the
+// server builds: a tracing stand-in, the refusal observer spliced where authentication starts, an
+// earlier authentication layer, and the Agent Gateway's own authentication.
+type refusalGateway struct {
+	addr       string
+	manager    *agent.Manager
+	pipeline   *refusalRecordingPipeline
+	config     *lib.Config
+	traceStore *tracing.TraceStore
+	lastTrace  atomic.Value
+}
+
+const refusalGatewayAgent = "refusal-fixture"
+
+func newRefusalGateway(t *testing.T, observe bool, validator AgentGatewayVirtualKeyValidator) *refusalGateway {
+	t.Helper()
+	SetLogger(&mockLogger{})
+	upstreamExecutor := &testAgentExecutor{execute: func(context.Context, *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			yield(a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("ok")), nil)
+		}
+	}}
+	mux := http.NewServeMux()
+	upstream := httptest.NewServer(mux)
+	t.Cleanup(upstream.Close)
+	card := &a2a.AgentCard{Name: refusalGatewayAgent, Version: "1", SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(upstream.URL+"/rpc", a2a.TransportProtocolJSONRPC)}}
+	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(card))
+	mux.Handle("/rpc", a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(upstreamExecutor)))
+
+	config := libtest.WithSettings(t, &lib.Config{LiveStore: liveStoreForTest(t)}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: true}})
+	manager, err := agent.NewManager(context.Background(), &agentAuthStore{}, nil, "http://gateway", http.DefaultClient, agent.ManagerConfig{PrivateAllowlistProvider: func() []string { return []string{"127.0.0.1"} }, AuthPolicy: AgentGatewayAuthPolicy(config)})
+	require.NoError(t, err)
+	t.Cleanup(manager.Close)
+	pipeline := &refusalRecordingPipeline{deny: map[string]bool{}}
+	manager.SetPluginPipeline(func() agent.PluginPipeline { return pipeline }, func(agent.PluginPipeline) {})
+	_, err = manager.Create(context.Background(), agent.CreateRequest{Name: refusalGatewayAgent, AgentCardURL: upstream.URL + a2asrv.WellKnownAgentCardPath})
+	require.NoError(t, err)
+
+	traceStore := tracing.NewTraceStore(time.Minute, nil)
+	t.Cleanup(traceStore.Stop)
+	tracer := tracing.NewTracer(traceStore, nil, nil)
+	t.Cleanup(tracer.Stop)
+	gateway := &refusalGateway{manager: manager, pipeline: pipeline, config: config, traceStore: traceStore}
+
+	// traceAndIdentity stands in for the tracing middleware and for request conversion, which
+	// leave the trace and the caller's identity on the request before authentication runs.
+	traceAndIdentity := func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			traceID := tracer.CreateTrace("")
+			gateway.lastTrace.Store(traceID)
+			ctx.SetUserValue(schemas.BifrostContextKeyTracer, schemas.Tracer(tracer))
+			ctx.SetUserValue(schemas.BifrostContextKeyTraceID, traceID)
+			if len(ctx.Request.Header.Peek("x-test-identity")) > 0 {
+				ctx.SetUserValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-presented")
+				ctx.SetUserValue(schemas.BifrostContextKeyAcceptedCredential, schemas.AcceptedBifrostCredential{Header: "x-bf-vk", Value: "sk-bf-presented"})
+				ctx.SetUserValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"x-bf-vk": "sk-bf-presented"})
+				ctx.SetUserValue(schemas.BifrostContextKeyExtraHeaders, map[string][]string{"x-custom": {"kept"}})
+			}
+			next(ctx)
+		}
+	}
+	// earlierAuthentication stands in for an authentication layer before the Agent Gateway's own.
+	earlierAuthentication := func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			if len(ctx.Request.Header.Peek("x-test-early-refuse")) > 0 {
+				ctx.SetStatusCode(fasthttp.StatusUnauthorized)
+				ctx.SetBodyString("refused upstream")
+				return
+			}
+			next(ctx)
+		}
+	}
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
+	middlewares := []schemas.BifrostHTTPMiddleware{traceAndIdentity, earlierAuthentication}
+	if observe {
+		middlewares = WithAuthenticationRefusalObserver(middlewares, 1, h.AuthenticationRefusalMiddleware())
+	}
+	middlewares = append(middlewares, AgentGatewayAuthenticationMiddleware(config, validator, nil))
+	r := router.New()
+	h.RegisterProtocolRoutes(r, middlewares...)
+	server := &fasthttp.Server{Handler: r.Handler}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go server.Serve(ln) //nolint:errcheck
+	t.Cleanup(func() { _ = server.Shutdown() })
+	gateway.addr = ln.Addr().String()
+	return gateway
+}
+
+// refusalGatewayResponse is what a caller received.
+type refusalGatewayResponse struct {
+	status          int
+	body            string
+	wwwAuthenticate string
+}
+
+func (g *refusalGateway) call(t *testing.T, method, path, body string, headers map[string]string) refusalGatewayResponse {
+	t.Helper()
+	req := fasthttp.AcquireRequest()
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+	req.Header.SetMethod(method)
+	req.SetRequestURI("http://" + g.addr + path)
+	if body != "" {
+		req.Header.SetContentType("application/json")
+		req.SetBodyString(body)
+	}
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	require.NoError(t, fasthttp.DoTimeout(req, resp, 10*time.Second))
+	return refusalGatewayResponse{status: resp.StatusCode(), body: string(resp.Body()), wwwAuthenticate: string(resp.Header.Peek("WWW-Authenticate"))}
+}
+
+// authSpan returns the a2a.auth span of the last request's trace.
+func (g *refusalGateway) authSpan(t *testing.T) *schemas.Span {
+	t.Helper()
+	traceID, _ := g.lastTrace.Load().(string)
+	trace := g.traceStore.GetTrace(traceID)
+	require.NotNil(t, trace)
+	for _, span := range trace.Spans {
+		if span.Name == "a2a.auth" {
+			return span
+		}
+	}
+	t.Fatalf("no a2a.auth span in trace %s", traceID)
+	return nil
+}
+
+// refusalBindings are one request of each A2A binding, for the registered agent or another name.
+type refusalBinding struct {
+	name, method, path, body string
+	requestType              schemas.A2ARequestType
+	transport                string
+}
+
+func refusalBindings(agentName string) []refusalBinding {
+	base := "/agents/a2a/" + agentName
+	return []refusalBinding{
+		{"card", fasthttp.MethodGet, base + "/.well-known/agent-card.json", "", schemas.A2ARequestTypeGetAgentCard, agentBindingCard.String()},
+		{"JSON-RPC SendMessage", fasthttp.MethodPost, base + agent.GatewayJSONRPCPathSuffix, `{"jsonrpc":"2.0","id":"rpc-1","method":"SendMessage","params":{"message":{"role":"user","parts":[{"kind":"text","text":"hello"}],"messageId":"m-1","kind":"message"}}}`, schemas.A2ARequestTypeSendMessage, agentBindingJSONRPC.String()},
+		{"REST message:send", fasthttp.MethodPost, base + agent.GatewayRESTPathSuffix + "/message:send", `{"message":{"role":"user","parts":[{"kind":"text","text":"hello"}],"messageId":"m-1","kind":"message"}}`, schemas.A2ARequestTypeSendMessage, agentBindingREST.String()},
+	}
+}
+
+// requireOneA2ARefusal checks exactly one refusal was recorded for the operation, with the status
+// and reason the caller received and none of the caller's identity.
+func requireOneA2ARefusal(t *testing.T, refusals []recordedA2AOperation, binding refusalBinding, status int, reason schemas.AuthenticationRefusalReason) {
+	t.Helper()
+	require.Len(t, refusals, 1)
+	refusal := refusals[0]
+	assert.Equal(t, binding.requestType, refusal.requestType)
+	assert.Equal(t, refusalGatewayAgent, refusal.agentName)
+	require.NotNil(t, refusal.err)
+	require.NotNil(t, refusal.err.StatusCode)
+	assert.Equal(t, status, *refusal.err.StatusCode)
+	require.NotNil(t, refusal.err.Type)
+	assert.Equal(t, string(reason), *refusal.err.Type)
+	assert.Equal(t, binding.transport, refusal.values[schemas.BifrostContextKeyA2ADownstreamTransport])
+	for _, key := range identityKeys {
+		assert.Nil(t, refusal.values[key], key)
+	}
+}
+
+func TestAgentGatewayRecordsAuthenticationRefusals(t *testing.T) {
+	active := true
+	vk := &tables.TableVirtualKey{ID: "vk-1", Value: *schemas.NewSecretVar("sk-bf-one"), IsActive: &active}
+	vkDenied := &tables.TableVirtualKey{ID: "vk-2", Value: *schemas.NewSecretVar("sk-bf-denied"), IsActive: &active}
+	store := &agentAuthStore{
+		byID:    map[string]*tables.TableVirtualKey{"vk-1": vk, "vk-2": vkDenied},
+		byValue: map[string]*tables.TableVirtualKey{"sk-bf-one": vk, "sk-bf-denied": vkDenied},
+	}
+	gateway := newRefusalGateway(t, true, &agentAuthCache{store: store})
+	gateway.pipeline.deny["sk-bf-denied"] = true
+
+	for _, binding := range refusalBindings(refusalGatewayAgent) {
+		t.Run(binding.name, func(t *testing.T) {
+			t.Run("missing credential under enforcement is recorded as credential_required", func(t *testing.T) {
+				resp := gateway.call(t, binding.method, binding.path, binding.body, map[string]string{"x-request-id": "req-missing"})
+				require.Equal(t, fasthttp.StatusUnauthorized, resp.status, resp.body)
+				refusals := gateway.pipeline.takeRefusals()
+				requireOneA2ARefusal(t, refusals, binding, fasthttp.StatusUnauthorized, schemas.AuthenticationRefusalCredentialRequired)
+				assert.Equal(t, "req-missing", refusals[0].values[schemas.BifrostContextKeyRequestID])
+
+				span := gateway.authSpan(t)
+				assert.Equal(t, schemas.SpanStatusError, span.Status)
+				assert.Equal(t, string(schemas.AuthenticationRefusalCredentialRequired), span.Attributes[schemas.AttrBifrostAuthenticationRefusalReason])
+			})
+
+			t.Run("invalid key is recorded as credential_invalid without the caller's identity", func(t *testing.T) {
+				resp := gateway.call(t, binding.method, binding.path, binding.body, map[string]string{"x-bf-vk": "sk-bf-wrong", "x-test-identity": "1"})
+				require.Equal(t, fasthttp.StatusUnauthorized, resp.status, resp.body)
+				requireOneA2ARefusal(t, gateway.pipeline.takeRefusals(), binding, fasthttp.StatusUnauthorized, schemas.AuthenticationRefusalCredentialInvalid)
+
+				span := gateway.authSpan(t)
+				assert.Equal(t, schemas.SpanStatusError, span.Status)
+				assert.Equal(t, string(schemas.AuthenticationRefusalCredentialInvalid), span.Attributes[schemas.AttrBifrostAuthenticationRefusalReason])
+			})
+
+			t.Run("a refusal before the gateway's authentication is recorded as authentication_refused", func(t *testing.T) {
+				resp := gateway.call(t, binding.method, binding.path, binding.body, map[string]string{"x-test-early-refuse": "1"})
+				require.Equal(t, fasthttp.StatusUnauthorized, resp.status, resp.body)
+				assert.Equal(t, "refused upstream", resp.body)
+				requireOneA2ARefusal(t, gateway.pipeline.takeRefusals(), binding, fasthttp.StatusUnauthorized, schemas.AuthenticationRefusalAuthenticationRefused)
+			})
+
+			t.Run("an admitted request records no refusal", func(t *testing.T) {
+				resp := gateway.call(t, binding.method, binding.path, binding.body, map[string]string{"x-bf-vk": "sk-bf-one"})
+				require.Equal(t, fasthttp.StatusOK, resp.status, resp.body)
+				assert.Empty(t, gateway.pipeline.takeRefusals())
+
+				span := gateway.authSpan(t)
+				assert.NotEqual(t, schemas.SpanStatusError, span.Status)
+				assert.Nil(t, span.Attributes[schemas.AttrBifrostAuthenticationRefusalReason])
+			})
+
+			t.Run("a governance refusal after admission records no authentication refusal", func(t *testing.T) {
+				resp := gateway.call(t, binding.method, binding.path, binding.body, map[string]string{"x-bf-vk": "sk-bf-denied"})
+				if binding.transport == agentBindingJSONRPC.String() {
+					require.Equal(t, fasthttp.StatusOK, resp.status, "JSON-RPC carries the denial in its envelope: %s", resp.body)
+					require.Contains(t, resp.body, "-31403")
+				} else {
+					require.Equal(t, fasthttp.StatusForbidden, resp.status, resp.body)
+				}
+				assert.Empty(t, gateway.pipeline.takeRefusals())
+			})
+		})
+	}
+
+	for _, binding := range refusalBindings("no-such-agent") {
+		t.Run("unknown agent "+binding.name+" records nothing", func(t *testing.T) {
+			resp := gateway.call(t, binding.method, binding.path, binding.body, nil)
+			require.Equal(t, fasthttp.StatusUnauthorized, resp.status, resp.body)
+			assert.Empty(t, gateway.pipeline.takeRefusals())
+		})
+	}
+
+	t.Run("unknown JSON-RPC method records nothing", func(t *testing.T) {
+		resp := gateway.call(t, fasthttp.MethodPost, "/agents/a2a/"+refusalGatewayAgent+agent.GatewayJSONRPCPathSuffix, `{"jsonrpc":"2.0","id":"rpc-1","method":"NoSuchMethod","params":{}}`, nil)
+		require.Equal(t, fasthttp.StatusUnauthorized, resp.status, resp.body)
+		assert.Empty(t, gateway.pipeline.takeRefusals())
+	})
+
+	t.Run("unknown REST route records nothing", func(t *testing.T) {
+		resp := gateway.call(t, fasthttp.MethodPost, "/agents/a2a/"+refusalGatewayAgent+agent.GatewayRESTPathSuffix+"/no-such-route", `{}`, nil)
+		require.Equal(t, fasthttp.StatusUnauthorized, resp.status, resp.body)
+		assert.Empty(t, gateway.pipeline.takeRefusals())
+	})
+
+	t.Run("a disabled gateway answers before authentication and records nothing", func(t *testing.T) {
+		libtest.SaveClientSettings(t, gateway.config, func(c *configstore.ClientConfig) { c.A2AExternalClientURL = nil })
+		t.Cleanup(func() {
+			libtest.SaveClientSettings(t, gateway.config, func(c *configstore.ClientConfig) { c.A2AExternalClientURL = schemas.NewSecretVar("http://gateway") })
+		})
+		binding := refusalBindings(refusalGatewayAgent)[0]
+		resp := gateway.call(t, binding.method, binding.path, binding.body, nil)
+		require.Equal(t, fasthttp.StatusServiceUnavailable, resp.status, resp.body)
+		assert.Empty(t, gateway.pipeline.takeRefusals())
+	})
+}
+
+func TestAgentGatewayRecordsUnavailableAuthenticationWithoutValidator(t *testing.T) {
+	gateway := newRefusalGateway(t, true, nil)
+	for _, binding := range refusalBindings(refusalGatewayAgent) {
+		t.Run(binding.name, func(t *testing.T) {
+			resp := gateway.call(t, binding.method, binding.path, binding.body, map[string]string{"x-bf-vk": "sk-bf-one"})
+			require.Equal(t, fasthttp.StatusUnauthorized, resp.status, resp.body)
+			requireOneA2ARefusal(t, gateway.pipeline.takeRefusals(), binding, fasthttp.StatusUnauthorized, schemas.AuthenticationRefusalAuthenticationUnavailable)
+			span := gateway.authSpan(t)
+			assert.Equal(t, schemas.SpanStatusError, span.Status)
+			assert.Equal(t, string(schemas.AuthenticationRefusalAuthenticationUnavailable), span.Attributes[schemas.AttrBifrostAuthenticationRefusalReason])
+		})
+	}
+}
+
+func TestAgentGatewayRefusalObserverLeavesTheDenialUnchanged(t *testing.T) {
+	store := &agentAuthStore{byID: map[string]*tables.TableVirtualKey{}, byValue: map[string]*tables.TableVirtualKey{}}
+	observed := newRefusalGateway(t, true, &agentAuthCache{store: store})
+	plain := newRefusalGateway(t, false, &agentAuthCache{store: store})
+	for _, binding := range refusalBindings(refusalGatewayAgent) {
+		for _, headers := range []map[string]string{nil, {"x-bf-vk": "sk-bf-wrong"}} {
+			want := plain.call(t, binding.method, binding.path, binding.body, headers)
+			got := observed.call(t, binding.method, binding.path, binding.body, headers)
+			require.Equal(t, fasthttp.StatusUnauthorized, want.status, binding.name)
+			assert.Equal(t, want, got, binding.name)
+			assert.NotEmpty(t, got.wwwAuthenticate, binding.name)
+		}
+	}
+	assert.Empty(t, plain.pipeline.takeRefusals(), "without the observer nothing is recorded")
+}
+
+// The binding is read after the agent's name, so a name that contains a binding suffix does not
+// select that binding.
+func TestAgentProtocolBindingReadsTheRouteAfterTheAgentName(t *testing.T) {
+	for _, tc := range []struct {
+		name, path string
+		want       agentBinding
+	}{
+		{"restaurant", "/agents/a2a/restaurant/.well-known/agent-card.json", agentBindingCard},
+		{"restaurant", "/agents/a2a/restaurant/json-rpc", agentBindingJSONRPC},
+		{"restaurant", "/agents/a2a/restaurant/rest/message:send", agentBindingREST},
+		{"json-rpc-proxy", "/agents/a2a/json-rpc-proxy/.well-known/agent-card.json", agentBindingCard},
+		{"json-rpc-proxy", "/agents/a2a/json-rpc-proxy/rest/tasks", agentBindingREST},
+		{"rest", "/agents/a2a/rest/json-rpc", agentBindingJSONRPC},
+		{"fixture", "/agents/a2a/fixture/rest/tasks/json-rpc", agentBindingREST},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.SetRequestURI(tc.path)
+			ctx.SetUserValue("name", tc.name)
+			assert.Equal(t, tc.want, agentProtocolBinding(ctx))
+		})
+	}
+}
+
+func TestRefusedA2AOperationMapsTheRESTRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		method, restPath string
+		want             schemas.A2ARequestType
+	}{
+		{fasthttp.MethodPost, "message:send", schemas.A2ARequestTypeSendMessage},
+		{fasthttp.MethodPost, "/message:send", schemas.A2ARequestTypeSendMessage},
+		{fasthttp.MethodPost, "message:stream", schemas.A2ARequestTypeSendStreamingMessage},
+		{fasthttp.MethodGet, "extendedAgentCard", schemas.A2ARequestTypeGetExtendedAgentCard},
+		{fasthttp.MethodGet, "tasks", schemas.A2ARequestTypeListTasks},
+		{fasthttp.MethodGet, "tasks/task-1", schemas.A2ARequestTypeGetTask},
+		{fasthttp.MethodGet, "tasks/task-1:subscribe", schemas.A2ARequestTypeSubscribeToTask},
+		{fasthttp.MethodPost, "tasks/task-1:subscribe", schemas.A2ARequestTypeSubscribeToTask},
+		{fasthttp.MethodPost, "tasks/task-1:cancel", schemas.A2ARequestTypeCancelTask},
+		{fasthttp.MethodPost, "tasks/task-1/pushNotificationConfigs", schemas.A2ARequestTypeCreateTaskPushConfig},
+		{fasthttp.MethodGet, "tasks/task-1/pushNotificationConfigs", schemas.A2ARequestTypeListTaskPushConfigs},
+		{fasthttp.MethodGet, "tasks/task-1/pushNotificationConfigs/config-1", schemas.A2ARequestTypeGetTaskPushConfig},
+		{fasthttp.MethodDelete, "tasks/task-1/pushNotificationConfigs/config-1", schemas.A2ARequestTypeDeleteTaskPushConfig},
+		// Routes or methods the A2A SDK does not serve.
+		{fasthttp.MethodGet, "message:send", ""},
+		{fasthttp.MethodGet, "message:stream", ""},
+		{fasthttp.MethodPost, "extendedAgentCard", ""},
+		{fasthttp.MethodPost, "tasks", ""},
+		{fasthttp.MethodDelete, "tasks/task-1", ""},
+		{fasthttp.MethodPost, "tasks/task-1", ""},
+		{fasthttp.MethodGet, "tasks/task-1:cancel", ""},
+		{fasthttp.MethodPost, "tasks/:cancel", ""},
+		{fasthttp.MethodGet, "tasks/:subscribe", ""},
+		{fasthttp.MethodDelete, "tasks/task-1:subscribe", ""},
+		{fasthttp.MethodDelete, "tasks/task-1/pushNotificationConfigs", ""},
+		{fasthttp.MethodPost, "tasks/task-1/pushNotificationConfigs/config-1", ""},
+		{fasthttp.MethodGet, "tasks/task-1/other", ""},
+		{fasthttp.MethodGet, "tasks/task-1/pushNotificationConfigs/config-1/extra", ""},
+		{fasthttp.MethodGet, "", ""},
+		{fasthttp.MethodGet, "unknown", ""},
+		{fasthttp.MethodPost, "v1/message:send", ""},
+	} {
+		t.Run(tc.method+" "+tc.restPath, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.SetUserValue("restpath", tc.restPath)
+			got, ok := refusedA2AOperation(ctx, agentBindingREST)
+			assert.Equal(t, tc.want != "", ok)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("JSON-RPC reads the method from the body", func(t *testing.T) {
+		for method, want := range map[string]schemas.A2ARequestType{
+			"SendMessage":                      schemas.A2ARequestTypeSendMessage,
+			"SendStreamingMessage":             schemas.A2ARequestTypeSendStreamingMessage,
+			"GetTask":                          schemas.A2ARequestTypeGetTask,
+			"ListTasks":                        schemas.A2ARequestTypeListTasks,
+			"CancelTask":                       schemas.A2ARequestTypeCancelTask,
+			"SubscribeToTask":                  schemas.A2ARequestTypeSubscribeToTask,
+			"GetExtendedAgentCard":             schemas.A2ARequestTypeGetExtendedAgentCard,
+			"CreateTaskPushNotificationConfig": schemas.A2ARequestTypeCreateTaskPushConfig,
+			"GetTaskPushNotificationConfig":    schemas.A2ARequestTypeGetTaskPushConfig,
+			"ListTaskPushNotificationConfigs":  schemas.A2ARequestTypeListTaskPushConfigs,
+			"DeleteTaskPushNotificationConfig": schemas.A2ARequestTypeDeleteTaskPushConfig,
+		} {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.SetBodyString(`{"jsonrpc":"2.0","id":1,"method":"` + method + `"}`)
+			got, ok := refusedA2AOperation(ctx, agentBindingJSONRPC)
+			assert.True(t, ok, method)
+			assert.Equal(t, want, got, method)
+		}
+		for _, body := range []string{`{"method":"GetAgentCard"}`, `{"method":"message/send"}`, `[{"method":"SendMessage"}]`, `not json`, ``} {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.SetBodyString(body)
+			_, ok := refusedA2AOperation(ctx, agentBindingJSONRPC)
+			assert.False(t, ok, body)
+		}
+	})
+
+	t.Run("the card is always the public card operation", func(t *testing.T) {
+		got, ok := refusedA2AOperation(&fasthttp.RequestCtx{}, agentBindingCard)
+		assert.True(t, ok)
+		assert.Equal(t, schemas.A2ARequestTypeGetAgentCard, got)
+	})
+}
+
+// BenchmarkAgentGatewayRefusalObserverAdmitted measures what the refusal observer adds to an
+// admitted A2A request: the Agent Gateway's authentication with a valid key, then a no-op handler.
+func BenchmarkAgentGatewayRefusalObserverAdmitted(b *testing.B) {
+	active := true
+	vk := &tables.TableVirtualKey{ID: "vk-1", Value: *schemas.NewSecretVar("sk-bf-one"), IsActive: &active}
+	store := &agentAuthStore{byID: map[string]*tables.TableVirtualKey{"vk-1": vk}, byValue: map[string]*tables.TableVirtualKey{"sk-bf-one": vk}}
+	config := libtest.WithSettings(b, &lib.Config{LiveStore: liveStoreForTest(b)}, libtest.Settings{Client: &configstore.ClientConfig{A2AExternalClientURL: schemas.NewSecretVar("http://gateway"), EnforceAuthOnInference: true}})
+	authentication := AgentGatewayAuthenticationMiddleware(config, &agentAuthCache{store: store}, nil)
+	h := &AgentGatewayHandler{config: config}
+	noop := func(*fasthttp.RequestCtx) {}
+	const agentName = "customer-support-triage-agent"
+	for _, observe := range []bool{false, true} {
+		name := "without observer"
+		handler := authentication(noop)
+		if observe {
+			name = "with observer"
+			handler = h.AuthenticationRefusalMiddleware()(handler)
+		}
+		b.Run(name, func(b *testing.B) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetRequestURI("/agents/a2a/" + agentName + agent.GatewayRESTPathSuffix + "/message:send")
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.ResetUserValues()
+				ctx.SetUserValue("name", agentName)
+				ctx.Request.Header.Set("x-bf-vk", "sk-bf-one")
+				handler(ctx)
+			}
+			if ctx.UserValue(authenticationAdmittedKey) == nil {
+				b.Fatal("request was not admitted")
+			}
 		})
 	}
 }

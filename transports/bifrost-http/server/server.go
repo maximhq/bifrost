@@ -2837,7 +2837,7 @@ func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, managers
 func (s *BifrostHTTPServer) RegisterAgentGatewayRoutes(apiMiddlewares, inferenceMiddlewares []schemas.BifrostHTTPMiddleware) error {
 	if h := s.AgentGatewayHandler; h != nil {
 		h.RegisterManagementRoutes(s.Router, apiMiddlewares...)
-		protocolMiddlewares := append([]schemas.BifrostHTTPMiddleware{}, inferenceMiddlewares...)
+		protocolMiddlewares := handlers.WithAuthenticationRefusalObserver(inferenceMiddlewares, s.InferenceAuthStart, h.AuthenticationRefusalMiddleware())
 		validator := s.virtualKeyValidator()
 		protocolMiddlewares = append(protocolMiddlewares, handlers.AgentGatewayAuthenticationMiddleware(s.Config, validator, s.AgentGatewayIdentityResolver))
 		h.RegisterProtocolRoutes(s.Router, protocolMiddlewares...)
