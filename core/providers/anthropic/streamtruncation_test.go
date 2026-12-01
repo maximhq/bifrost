@@ -1395,3 +1395,127 @@ func TestAnthropicStreamingConcurrentCancellationStress(t *testing.T) {
 	}
 	t.Fatalf("%d of %d dialed connections still open after idle cleanup", counter.open(), counter.totalDialed())
 }
+
+// A passthrough Messages stream relays the upstream bytes as they arrive, so it has no final
+// chunk of its own to withhold: a body that closes before message_stop must end the stream with
+// the truncation error rather than the success final chunk. An error event is Anthropic's last
+// event too, so a body that closes after one is complete; a final event cut off before its JSON
+// closes is not. A truncated stream bills the usage the relayed events already reported.
+func TestAnthropicPassthroughStreamTruncatedEndsWithError(t *testing.T) {
+	const errorEvent = "event: error\n" +
+		`data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}` + "\n\n"
+	for _, tc := range []struct {
+		name      string
+		body      string
+		truncate  bool
+		truncated bool
+	}{
+		{"closed before message_stop", anthropicMessageStart + anthropicTextDelta, true, true},
+		{"closed cleanly before message_stop", anthropicMessageStart + anthropicTextDelta, false, true},
+		{"complete", anthropicMessageStart + anthropicTextDelta + anthropicMessageStop, false, false},
+		{"error event", anthropicMessageStart + errorEvent, false, false},
+		{"closed inside an error event", anthropicMessageStart + "event: error\n" + `data: {"type":"error","error":`, false, true},
+		{"closed inside message_stop", anthropicMessageStart + anthropicTextDelta + "event: message_stop\n" + `data: {"type":"message_stop"`, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := anthropicSSEServer(t, tc.body, tc.truncate)
+			defer server.Close()
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			stream, bifrostErr := newTruncationTestProvider(server.URL).PassthroughStream(ctx, truncationPassthroughPostHook, nil,
+				schemas.Key{Value: *schemas.NewSecretVar("test-key")},
+				&schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: "/v1/messages", Body: []byte(`{"stream":true}`)})
+			if bifrostErr != nil {
+				t.Fatalf("stream setup failed: %v", bifrostErr)
+			}
+
+			chunks := collectTruncationChunks(t, stream)
+			if len(chunks) < 2 {
+				t.Fatalf("expected the relayed bytes and a final chunk, got %d chunk(s)", len(chunks))
+			}
+			var relayed string
+			for _, chunk := range chunks[:len(chunks)-1] {
+				if chunk.BifrostError != nil || chunk.BifrostPassthroughResponse == nil {
+					t.Fatalf("expected only relayed bytes before the final chunk, got %+v", chunk)
+				}
+				relayed += string(chunk.BifrostPassthroughResponse.Body)
+			}
+			if relayed != tc.body {
+				t.Fatalf("relayed %q, want the upstream body %q", relayed, tc.body)
+			}
+			final := chunks[len(chunks)-1]
+			if !tc.truncated {
+				if final.BifrostError != nil {
+					t.Fatalf("a complete stream must not end with an error, got %+v", final.BifrostError.Error)
+				}
+				return
+			}
+			if final.BifrostPassthroughResponse != nil {
+				t.Fatal("a stream closed before message_stop must not end with the success final chunk")
+			}
+			assertAnthropicTruncationError(t, final.BifrostError)
+			if billed := final.BifrostError.ExtraFields.BilledUsage; billed == nil || billed.PromptTokens != 5 {
+				t.Fatalf("a truncated stream must bill the input tokens message_start reported, got %+v", billed)
+			}
+		})
+	}
+}
+
+// A truncated passthrough Messages stream bills its reported tokens at the tier that served them:
+// the speed and inference geography message_start reported travel with the billed usage.
+func TestAnthropicPassthroughStreamTruncatedBillsServedTier(t *testing.T) {
+	start := "event: message_start\n" +
+		`data: {"type":"message_start","message":{"id":"msg_tier","type":"message","role":"assistant","model":"claude-tier","content":[],"usage":{"input_tokens":7,"output_tokens":0,"speed":"fast","inference_geo":"us"}}}` + "\n\n"
+	server := anthropicSSEServer(t, start+anthropicTextDelta, false)
+	defer server.Close()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	stream, bifrostErr := newTruncationTestProvider(server.URL).PassthroughStream(ctx, truncationPassthroughPostHook, nil,
+		schemas.Key{Value: *schemas.NewSecretVar("test-key")},
+		&schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: "/v1/messages", Body: []byte(`{"stream":true}`)})
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+	chunks := collectTruncationChunks(t, stream)
+	final := chunks[len(chunks)-1]
+	assertAnthropicTruncationError(t, final.BifrostError)
+	billed := final.BifrostError.ExtraFields.BilledUsage
+	if billed == nil || billed.PromptTokens != 7 {
+		t.Fatalf("expected the 7 reported input tokens to be billed, got %+v", billed)
+	}
+	if billed.Speed == nil || *billed.Speed != "fast" || billed.InferenceGeo == nil || *billed.InferenceGeo != "us" {
+		t.Fatalf("billed usage must carry the served speed and inference geography, got speed=%v inference_geo=%v", billed.Speed, billed.InferenceGeo)
+	}
+}
+
+// BenchmarkAnthropicPassthroughStream measures one passthrough Messages stream of 200 text deltas
+// relayed end to end from a local upstream, the path that checks each event for the stream's end.
+func BenchmarkAnthropicPassthroughStream(b *testing.B) {
+	body := anthropicMessageStart
+	for range 200 {
+		body += anthropicTextDelta
+	}
+	body += anthropicMessageStop
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+	provider := newTruncationTestProvider(server.URL)
+	key := schemas.Key{Value: *schemas.NewSecretVar("test-key")}
+	req := &schemas.BifrostPassthroughRequest{Method: http.MethodPost, Path: "/v1/messages", Body: []byte(`{"stream":true}`)}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		stream, bifrostErr := provider.PassthroughStream(ctx, truncationPassthroughPostHook, nil, key, req)
+		if bifrostErr != nil {
+			b.Fatalf("stream setup failed: %v", bifrostErr)
+		}
+		for chunk := range stream {
+			if chunk.BifrostError != nil {
+				b.Fatalf("unexpected stream error: %+v", chunk.BifrostError.Error)
+			}
+		}
+	}
+}

@@ -4380,6 +4380,10 @@ func (g *GenericRouter) handlePassthroughStream(
 			} else if frame := frames.failedFrame(streamErr); frame != nil {
 				reader.Send(frame)
 			}
+		} else if streamErr != nil {
+			// No frame of ours can be added to these raw bytes, so the failure is reported by ending
+			// the response without its terminating chunk.
+			reader.Fail(io.ErrUnexpectedEOF)
 		}
 	}()
 }

@@ -29,6 +29,8 @@ type PassthroughStreamParams struct {
 	// EndsStream finalizes the stream early on a provider-specific end event, for clients that
 	// hang up on that event before the upstream body closes (Codex on response.completed).
 	EndsStream func(event []byte) bool
+	// CompletesStream reports whether an event is the provider's last event of a complete stream.
+	CompletesStream func(event []byte) bool
 	// SkipFraming forwards the bytes without scanning them for SSE frames, for binary or otherwise
 	// unframed streams (an AWS event stream) where there is no usage to observe and a "\n\n" byte
 	// pair means nothing.
@@ -54,6 +56,10 @@ type PassthroughStreamParams struct {
 // parsing), and in parallel frames complete SSE events into a bounded buffer, feeding each to
 // params.Observe to build usage incrementally. On a terminal marker or EOF it emits the final
 // chunk carrying RawRequest + the observed usage. No full response body is accumulated.
+//
+// When params.CompletesStream is set, a successful stream whose body ends before an event it
+// accepts ends with the truncation error instead of the final chunk: an upstream that closes on a
+// chunk boundary reads as a plain io.EOF, so the protocol's last event is the only completion signal.
 //
 // This owns the idle-timeout wrapper, cancellation hookup, response release, and goroutine.
 func StreamPassthrough(
@@ -117,6 +123,7 @@ func streamPassthrough(
 
 		var pending bytes.Buffer
 		var usage *schemas.BifrostPassthroughUsage
+		completed := false
 		// Each forwarded chunk is stamped like a typed stream chunk: accumulators fed by several
 		// plugins de-duplicate on ChunkIndex, and telemetry reads per-chunk latency.
 		chunkIndex := 0
@@ -127,6 +134,9 @@ func streamPassthrough(
 		observe := func(payload []byte) (terminal bool) {
 			if len(bytes.TrimSpace(payload)) == 0 {
 				return false
+			}
+			if params.CompletesStream != nil && !completed && params.CompletesStream(payload) {
+				completed = true
 			}
 			// Cheap gjson gate: only fully parse events that actually carry usage.
 			if success && params.Observe != nil && (params.HasUsage == nil || params.HasUsage(payload)) {
@@ -258,6 +268,26 @@ func streamPassthrough(
 				// Flush a trailing event not terminated by a delimiter.
 				if pending.Len() > 0 {
 					observe(extractSSEDataPayload(pending.Bytes()))
+				}
+				if success && params.CompletesStream != nil && !completed {
+					// Bill the usage the relayed events already reported, as a typed stream does, at the
+					// tier that served it: the bare usage billed on an error carries speed, inference
+					// geography and per-pass usage itself.
+					if usage != nil && usage.LLMUsage != nil && ctx.Value(schemas.BifrostContextKeyStreamAccumulatedUsage) == nil {
+						billed := *usage.LLMUsage
+						if billed.Speed == nil {
+							billed.Speed = usage.Speed
+						}
+						if billed.InferenceGeo == nil {
+							billed.InferenceGeo = usage.InferenceGeo
+						}
+						if len(billed.Iterations) == 0 {
+							billed.Iterations = usage.Iterations
+						}
+						ctx.SetValue(schemas.BifrostContextKeyStreamAccumulatedUsage, &billed)
+					}
+					SendStreamTruncatedError(ctx, postHookRunner, ch, params.Logger, postHookSpanFinalizer, params.RawRequest)
+					return
 				}
 				finalize()
 				return

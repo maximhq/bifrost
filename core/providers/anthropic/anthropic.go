@@ -3624,8 +3624,10 @@ func (provider *AnthropicProvider) PassthroughStream(
 		strippedPath = strippedPath[:idx]
 	}
 	var messagesUsage *AnthropicPassthroughStreamUsage
+	var completesStream func(event []byte) bool
 	if strings.HasSuffix(strippedPath, "/messages") {
 		messagesUsage = &AnthropicPassthroughStreamUsage{RequestBody: req.Body}
+		completesStream = completesAnthropicMessagesStream
 	}
 	return providerUtils.StreamPassthrough(
 		ctx, postHookRunner, postHookSpanFinalizer, resp, bodyStream,
@@ -3638,6 +3640,7 @@ func (provider *AnthropicProvider) PassthroughStream(
 			StartTime:        startTime,
 			Logger:           provider.logger,
 			HasUsage:         HasAnthropicPassthroughUsage,
+			CompletesStream:  completesStream,
 			Observe: func(event []byte) *schemas.BifrostPassthroughUsage {
 				if messagesUsage != nil {
 					return messagesUsage.ObserveEvent(event)
