@@ -425,7 +425,7 @@ export default function CustomersTable({
 																					/>
 																				</div>
 																			</TooltipTrigger>
-																			<TooltipContent>
+																			<TooltipContent className="pointer-events-none">
 																				<p className="font-medium">
 																					{formatCurrency(budget.current_usage)} / {formatCurrency(limit)}
 																				</p>
@@ -470,7 +470,7 @@ export default function CustomersTable({
 																				/>
 																			</div>
 																		</TooltipTrigger>
-																		<TooltipContent>
+																		<TooltipContent className="pointer-events-none">
 																			<p className="font-medium">
 																				{t("usage.tokenTooltip", {
 																					used: rateLimit.token_current_usage.toLocaleString(getLocale()),
@@ -509,7 +509,7 @@ export default function CustomersTable({
 																				/>
 																			</div>
 																		</TooltipTrigger>
-																		<TooltipContent>
+																		<TooltipContent className="pointer-events-none">
 																			<p className="font-medium">
 																				{t("usage.requestTooltip", {
 																					used: rateLimit.request_current_usage.toLocaleString(getLocale()),
