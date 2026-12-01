@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -530,4 +532,138 @@ func TestA2AGateOpSpanErrorAndShortCircuit(t *testing.T) {
 	})
 	require.NotNil(t, bErr)
 	require.Empty(t, blocked.spans, "a short-circuited operation must open no op span")
+}
+
+// refusalObservingPipeline wraps fakePipeline to keep the context its pre-hooks
+// ran on and the error its post-hooks were handed.
+type refusalObservingPipeline struct {
+	*fakePipeline
+	preCtx   *schemas.BifrostContext
+	postCtx  *schemas.BifrostContext
+	postErr  *schemas.BifrostError
+	preRuns  int
+	postRuns int
+}
+
+func (p *refusalObservingPipeline) RunA2APreHooks(ctx *schemas.BifrostContext, req *schemas.BifrostA2ARequest, entered func(int)) (*schemas.BifrostA2ARequest, *schemas.A2APluginShortCircuit, int) {
+	p.preRuns++
+	p.preCtx = ctx
+	return p.fakePipeline.RunA2APreHooks(ctx, req, entered)
+}
+
+func (p *refusalObservingPipeline) RunA2APostHooks(ctx *schemas.BifrostContext, resp *schemas.BifrostA2AResponse, bErr *schemas.BifrostError, runFrom int) (*schemas.BifrostA2AResponse, *schemas.BifrostError) {
+	p.postRuns++
+	p.postCtx = ctx
+	p.postErr = bErr
+	return p.fakePipeline.RunA2APostHooks(ctx, resp, bErr, runFrom)
+}
+
+func newRefusalRecordingManager(t *testing.T, agentName string) (*Manager, *refusalObservingPipeline, *recordingA2APlugin) {
+	t.Helper()
+	var order []string
+	plugin := &recordingA2APlugin{name: "observer", order: &order}
+	pipeline := &refusalObservingPipeline{fakePipeline: &fakePipeline{plugins: []*recordingA2APlugin{plugin}}}
+	m := &Manager{}
+	m.SetPluginPipeline(func() PluginPipeline { return pipeline }, func(PluginPipeline) {})
+	if agentName != "" {
+		m.runtimes.store(agentName, &runtimeAgent{})
+	}
+	return m, pipeline, plugin
+}
+
+// Recording an authentication refusal for a published agent runs the full gate
+// once: every plugin sees the request and the refusal, shaped as a policy
+// denial with the status and reason the caller received, on a context marked as
+// a refusal, and the operation span ends as an unauthenticated error.
+// Recording a refusal leaves no goroutine running: nothing ends the request a refusal is recorded
+// for, so the recorder must release the gate context it creates.
+func TestRecordAuthenticationRefusalReleasesItsGateContext(t *testing.T) {
+	m, _, _ := newRefusalRecordingManager(t, "fixture")
+	refusal := schemas.AuthenticationRefusal{Status: 401, Reason: schemas.AuthenticationRefusalCredentialRequired}
+	before := runtime.NumGoroutine()
+	for range 200 {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		m.RecordAuthenticationRefusal(ctx, "fixture", schemas.A2ARequestTypeSendMessage, refusal)
+	}
+	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= before+5 }, 2*time.Second, 10*time.Millisecond,
+		"goroutines before %d, now %d", before, runtime.NumGoroutine())
+}
+
+func TestRecordAuthenticationRefusalRunsTheGateForAPublishedAgent(t *testing.T) {
+	m, pipeline, plugin := newRefusalRecordingManager(t, "fixture")
+	tracer := &spanRecordingTracer{NoOpTracer: &schemas.NoOpTracer{}}
+	ctx := tracedGateCtx(tracer)
+
+	m.RecordAuthenticationRefusal(ctx, "fixture", schemas.A2ARequestTypeSendMessage, schemas.AuthenticationRefusal{
+		Status: 401,
+		Reason: schemas.AuthenticationRefusalCredentialRequired,
+	})
+
+	require.Equal(t, 1, pipeline.preRuns, "pre-hooks run once")
+	require.Equal(t, 1, pipeline.postRuns, "post-hooks run once")
+	require.Equal(t, int64(1), plugin.postCalls.Load())
+	require.NotNil(t, plugin.request)
+	require.Equal(t, schemas.A2ARequestTypeSendMessage, plugin.request.RequestType)
+	require.Equal(t, "fixture", plugin.request.AgentName)
+
+	refused, _ := pipeline.preCtx.Value(schemas.BifrostContextKeyAuthenticationRefusal).(bool)
+	require.True(t, refused, "pre-hooks see the refusal marker")
+	refused, _ = pipeline.postCtx.Value(schemas.BifrostContextKeyAuthenticationRefusal).(bool)
+	require.True(t, refused, "post-hooks see the refusal marker")
+
+	bErr := pipeline.postErr
+	require.NotNil(t, bErr)
+	require.True(t, bErr.IsBifrostError)
+	require.NotNil(t, bErr.StatusCode)
+	require.Equal(t, 401, *bErr.StatusCode)
+	require.NotNil(t, bErr.Type)
+	require.Equal(t, string(schemas.AuthenticationRefusalCredentialRequired), *bErr.Type)
+	require.Equal(t, schemas.ErrorTypePolicyAccessDenied, bErr.ExtraFields.ErrorType)
+	require.Equal(t, schemas.A2ARequestTypeSendMessage, bErr.ExtraFields.A2ARequestType)
+	require.Equal(t, "fixture", bErr.ExtraFields.A2AAgentName)
+	require.ErrorIs(t, bErr.Error.Error, schemas.ErrAuthenticationRefused)
+	require.Equal(t, "authentication required", bErr.Error.Message)
+
+	require.Len(t, tracer.spans, 1)
+	require.True(t, tracer.spans[0].ended)
+	require.Equal(t, schemas.SpanStatusError, tracer.spans[0].status)
+	require.Equal(t, "unauthenticated", tracer.spans[0].attrs[schemas.AttrErrorTypeSpec])
+}
+
+// A refusal for an agent that is not published (unknown, or disabled and so
+// never loaded) records nothing: no hooks run and no span opens.
+func TestRecordAuthenticationRefusalSkipsAnAgentThatIsNotPublished(t *testing.T) {
+	refusal := schemas.AuthenticationRefusal{Status: 401, Reason: schemas.AuthenticationRefusalCredentialInvalid}
+
+	m, pipeline, plugin := newRefusalRecordingManager(t, "fixture")
+	tracer := &spanRecordingTracer{NoOpTracer: &schemas.NoOpTracer{}}
+	ctx := tracedGateCtx(tracer)
+	m.RecordAuthenticationRefusal(ctx, "made-up", schemas.A2ARequestTypeSendMessage, refusal)
+	require.Zero(t, pipeline.preRuns)
+	require.Zero(t, pipeline.postRuns)
+	require.Zero(t, plugin.postCalls.Load())
+	require.Empty(t, tracer.spans)
+	_, marked := ctx.Value(schemas.BifrostContextKeyAuthenticationRefusal).(bool)
+	require.False(t, marked, "a skipped refusal leaves the caller's context unmarked")
+
+	// The registry is reloaded from durable registrations, where a disabled agent is not published.
+	m, pipeline, _ = newRefusalRecordingManager(t, "")
+	m.RecordAuthenticationRefusal(tracedGateCtx(tracer), "fixture", schemas.A2ARequestTypeGetTask, refusal)
+	require.Zero(t, pipeline.preRuns)
+	require.Zero(t, pipeline.postRuns)
+	require.Empty(t, tracer.spans)
+
+	// A nil manager or context is a no-op.
+	var nilManager *Manager
+	nilManager.RecordAuthenticationRefusal(gateCtxForTest(), "fixture", schemas.A2ARequestTypeSendMessage, refusal)
+	m.RecordAuthenticationRefusal(nil, "fixture", schemas.A2ARequestTypeSendMessage, refusal)
+}
+
+// a2aErrorType classifies an authentication refusal, also when wrapped, as unauthenticated.
+func TestA2AErrorTypeClassifiesAuthenticationRefusal(t *testing.T) {
+	refusal := schemas.AuthenticationRefusal{Status: 401, Reason: schemas.AuthenticationRefusalTokenInvalid}
+	for _, err := range []error{refusal, fmt.Errorf("gate: %w", refusal)} {
+		require.Equal(t, "unauthenticated", a2aErrorType(&schemas.BifrostError{Error: &schemas.ErrorField{Error: err}}))
+	}
+	require.Equal(t, "timeout", a2aErrorType(&schemas.BifrostError{Error: &schemas.ErrorField{Error: context.DeadlineExceeded}}))
 }
