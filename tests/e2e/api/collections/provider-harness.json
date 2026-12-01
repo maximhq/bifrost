@@ -374001,6 +374001,318 @@
       ]
     },
     {
+      "name": "416. Virtual key list sorted by budget and rate limit usage on the management API (vk-usage-sort)",
+      "description": "GET /api/governance/virtual-keys takes sort_by=budget_used|budget_spent|rate_limit_used|rate_limit_tokens|rate_limit_requests with order=asc|desc. The order cannot come from SQL (an access-profile key shows its profile's limits), so the handler reads every matching key, orders it by the budgets and rate limit the list shows for it, then reloads only the requested page. The seed creates three keys under a run-scoped name: b with no limits, a with a $50 budget, c with a $10 budget and a 1000-token rate limit. A fresh gateway has spent nothing on them, so every budget share is 0: the cases pin what holds regardless of usage, that a key without the sorted limit goes last in both directions, that the total counts every match, and that offset/limit page through the sorted order. Red before the change: sort_by is ignored and the keys come back in creation order (b first). The folder only deletes the keys it created in this run. Management calls only, no provider traffic; attributed to the openai fork by name.",
+      "item": [
+        {
+          "name": "openai vk-usage-sort seed: create key b",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('vkUsageSortRun', 'run-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-usage-sort seed b: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "if (vk.id) { pm.collectionVariables.set('vkUsageSortB', vk.id); } else { pm.collectionVariables.unset('vkUsageSortB'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-vk-usage-sort-{{vkUsageSortRun}} b\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-usage-sort seed: create key a",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-usage-sort seed a: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "if (vk.id) { pm.collectionVariables.set('vkUsageSortA', vk.id); } else { pm.collectionVariables.unset('vkUsageSortA'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-vk-usage-sort-{{vkUsageSortRun}} a\",\"budgets\":[{\"max_limit\":50,\"reset_duration\":\"1M\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-usage-sort seed: create key c",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-usage-sort seed c: create succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var vk = (pm.response.json() || {}).virtual_key || {};",
+                  "if (vk.id) { pm.collectionVariables.set('vkUsageSortC', vk.id); } else { pm.collectionVariables.unset('vkUsageSortC'); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/governance/virtual-keys",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"harness-vk-usage-sort-{{vkUsageSortRun}} c\",\"budgets\":[{\"max_limit\":10,\"reset_duration\":\"1M\"}],\"rate_limit\":{\"token_max_limit\":1000,\"token_reset_duration\":\"1h\"}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-usage-sort: budget_used desc puts the key without a budget last",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-usage-sort budget_used desc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.virtual_keys || []).map(function (v) { return v.id; });",
+                  "var A = pm.collectionVariables.get('vkUsageSortA'), B = pm.collectionVariables.get('vkUsageSortB'), C = pm.collectionVariables.get('vkUsageSortC');",
+                  "pm.test('vk-usage-sort budget_used desc: every seeded key, the one without a budget last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids.slice(0, 2).sort(), pm.response.text()).to.eql([A, C].sort());",
+                  "  pm.expect(ids[2], pm.response.text()).to.equal(B);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys?search=harness-vk-usage-sort-{{vkUsageSortRun}}&sort_by=budget_used&order=desc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-usage-sort: budget_used asc still puts the key without a budget last",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-usage-sort budget_used asc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.virtual_keys || []).map(function (v) { return v.id; });",
+                  "var A = pm.collectionVariables.get('vkUsageSortA'), B = pm.collectionVariables.get('vkUsageSortB'), C = pm.collectionVariables.get('vkUsageSortC');",
+                  "pm.test('vk-usage-sort budget_used asc: the key without a budget stays last', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids[2], pm.response.text()).to.equal(B);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys?search=harness-vk-usage-sort-{{vkUsageSortRun}}&sort_by=budget_used&order=asc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-usage-sort: rate_limit_used desc puts the only rate-limited key first",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-usage-sort rate_limit_used desc: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.virtual_keys || []).map(function (v) { return v.id; });",
+                  "var A = pm.collectionVariables.get('vkUsageSortA'), B = pm.collectionVariables.get('vkUsageSortB'), C = pm.collectionVariables.get('vkUsageSortC');",
+                  "pm.test('vk-usage-sort rate_limit_used desc: the key with a rate limit leads', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids[0], pm.response.text()).to.equal(C);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys?search=harness-vk-usage-sort-{{vkUsageSortRun}}&sort_by=rate_limit_used&order=desc&limit=25"
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-usage-sort: offset and limit page through the sorted order",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-usage-sort paged: list responds 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "var j = pm.response.json() || {};",
+                  "var ids = (j.virtual_keys || []).map(function (v) { return v.id; });",
+                  "var A = pm.collectionVariables.get('vkUsageSortA'), B = pm.collectionVariables.get('vkUsageSortB'), C = pm.collectionVariables.get('vkUsageSortC');",
+                  "pm.test('vk-usage-sort paged: the third key of the sorted order, with the full total', function () {",
+                  "  pm.expect(j.total_count, pm.response.text()).to.equal(3);",
+                  "  pm.expect(ids, pm.response.text()).to.eql([B]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys?search=harness-vk-usage-sort-{{vkUsageSortRun}}&sort_by=budget_used&order=desc&limit=1&offset=2"
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-usage-sort cleanup: delete key a",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-usage-sort cleanup: key a deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{vkUsageSortA}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-usage-sort cleanup: delete key b",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-usage-sort cleanup: key b deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{vkUsageSortB}}"
+          },
+          "response": []
+        },
+        {
+          "name": "openai vk-usage-sort cleanup: delete key c",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('vk-usage-sort cleanup: key c deleted', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": "{{baseUrl}}/api/governance/virtual-keys/{{vkUsageSortC}}"
+          },
+          "response": []
+        }
+      ]
+    },
+    {
       "name": "411. Bedrock Converse flat reasoning effort (bedrock effort mock) - #10414",
       "description": "Real Bifrost -> local Bedrock TLS mock. Start bedrock-endpoint-fixture.mjs with a fresh app directory, then start Bifrost using that directory and set bedrockEndpointFixture=1. The fixture enables provider-level raw_request capture. Cases verify flat effort, omitted effort, explicit none with a budget, aliases named like OpenAI models, and streamed requests. Without the fixture flag these requests are skipped, so normal sweeps never send them to AWS. See the Bedrock fixture setup in tests/e2e/api/README.md; Node must provide node:zlib.crc32. GLM 5.3 validation is modeled for none/minimal. K2 Thinking effort is omitted until Bedrock support is verified.",
       "event": [

@@ -216,6 +216,17 @@ func lookupManagedByResolver(scope string) (ManagedByResolver, bool) {
 // tracked OUTSIDE the VK's own budget rows
 type ExternalQuotaBudgetResolver func(ctx context.Context, vk *configstoreTables.TableVirtualKey) (*ExternalQuotaBudgetResult, error)
 
+// ExternalVKGovernance is the budgets and effective rate limit that govern a key from elsewhere.
+type ExternalVKGovernance struct {
+	Budgets   []configstoreTables.TableBudget
+	RateLimit *configstoreTables.TableRateLimit
+}
+
+// ExternalGovernanceBatchResolver is ExternalQuotaBudgetResolver's budgets and rate limit for many
+// keys at once. The map holds an entry for every key governed from elsewhere; keys absent from it
+// keep their own.
+type ExternalGovernanceBatchResolver func(ctx context.Context, vks []*configstoreTables.TableVirtualKey) (map[string]ExternalVKGovernance, error)
+
 // VirtualKeyAssigneeResolver returns the user each of the given virtual keys is
 // assigned to, keyed by virtual key ID. Keys with no assignee are simply absent
 // from the map. Batched rather than per-key because the list endpoint resolves a
@@ -279,6 +290,9 @@ type GovernanceHandler struct {
 	// but whose usage lives outside the VK's own budget rows (enterprise
 	// access-profile-managed VKs). Injected at construction; nil on OSS builds.
 	externalQuotaBudgetResolver ExternalQuotaBudgetResolver
+	// externalGovernanceBatchResolver, when non-nil, answers externalQuotaBudgetResolver for a whole
+	// key list; the usage sorts use it. Nil on OSS builds.
+	externalGovernanceBatchResolver ExternalGovernanceBatchResolver
 	// virtualKeyAssigneeResolver, when non-nil, supplies the user each VK is
 	// assigned to (enterprise: the enterprise_virtual_key_users link). Injected at
 	// construction; nil on OSS builds, which have no user directory.
@@ -2114,7 +2128,13 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		} else if params.Offset < 0 {
 			params.Offset = 0
 		}
-		virtualKeys, totalCount, err := h.configStore.GetVirtualKeysPaginated(ctx, params)
+		var virtualKeys []configstoreTables.TableVirtualKey
+		var totalCount int64
+		if isVirtualKeyUsageSort(params.SortBy) {
+			virtualKeys, totalCount, err = h.getVirtualKeysSortedByUsage(ctx, params)
+		} else {
+			virtualKeys, totalCount, err = h.configStore.GetVirtualKeysPaginated(ctx, params)
+		}
 		if err != nil {
 			logger.Error("failed to retrieve virtual keys: %v", err)
 			SendError(ctx, 500, "Failed to retrieve virtual keys")
