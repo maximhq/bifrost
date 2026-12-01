@@ -96,6 +96,9 @@ func (a *UpstreamAuth) Redacted() *UpstreamAuth {
 // AllowByDefault authorizes any valid virtual key without an explicit
 // grant row; VirtualKeyIDs otherwise lists the exact permitted keys and is kept
 // sorted so authorization can binary-search it on the hot path.
+// AllowedCallerHeaders and DeniedCallerHeaders choose which caller-supplied
+// headers are forwarded upstream; the allowlist defaults to ["*"] and the
+// denylist, which wins over it, to empty.
 type AgentRegistration struct {
 	Name                                   string        `json:"name"`
 	AgentCardURL                           string        `json:"agent_card_url"`
@@ -106,6 +109,8 @@ type AgentRegistration struct {
 	DiscoveryAuth                          *UpstreamAuth `json:"discovery_auth,omitempty"`
 	RuntimeAuth                            *UpstreamAuth `json:"runtime_auth,omitempty"`
 	CredentialOrigins                      []string      `json:"credential_origins,omitempty"`
+	AllowedCallerHeaders                   WhiteList     `json:"allowed_caller_headers"`
+	DeniedCallerHeaders                    BlackList     `json:"denied_caller_headers,omitempty"`
 	VirtualKeyIDs                          []string      `json:"virtual_key_ids,omitempty"`
 	// RequirePublicTarget is server-owned and keeps auth-bypassed registrations public-only.
 	RequirePublicTarget bool `json:"require_public_target,omitempty"`
@@ -129,6 +134,8 @@ type AgentRegistrationView struct {
 	DiscoveryAuth                          *UpstreamAuth `json:"discovery_auth,omitempty"`
 	RuntimeAuth                            *UpstreamAuth `json:"runtime_auth,omitempty"`
 	CredentialOrigins                      []string      `json:"credential_origins,omitempty"`
+	AllowedCallerHeaders                   WhiteList     `json:"allowed_caller_headers"`
+	DeniedCallerHeaders                    BlackList     `json:"denied_caller_headers,omitempty"`
 	VirtualKeyIDs                          []string      `json:"virtual_key_ids,omitempty"`
 	CreatedAt                              time.Time     `json:"created_at"`
 	UpdatedAt                              time.Time     `json:"updated_at"`
@@ -148,6 +155,8 @@ func (r AgentRegistration) Redacted() AgentRegistrationView {
 		DiscoveryAuth:                          r.DiscoveryAuth.Redacted(),
 		RuntimeAuth:                            r.RuntimeAuth.Redacted(),
 		CredentialOrigins:                      slices.Clone(r.CredentialOrigins),
+		AllowedCallerHeaders:                   slices.Clone(r.AllowedCallerHeaders),
+		DeniedCallerHeaders:                    slices.Clone(r.DeniedCallerHeaders),
 		VirtualKeyIDs:                          slices.Clone(r.VirtualKeyIDs),
 		CreatedAt:                              r.CreatedAt,
 		UpdatedAt:                              r.UpdatedAt,
