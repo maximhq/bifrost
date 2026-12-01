@@ -2041,7 +2041,9 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		// assigned_user would read as "assigned to nobody" rather than "unknown".
 		h.applyAssignees(ctx, hydratedVKs)
 		h.applyBusinessUnits(ctx, hydratedVKs)
-		redactVirtualKeyValuesIfRequested(ctx, hydratedVKs)
+		if redactValuesRequested(ctx) {
+			maskVirtualKeyValues(hydratedVKs)
+		}
 		SendJSON(ctx, map[string]interface{}{
 			"virtual_keys": hydratedVKs,
 			"count":        len(hydratedVKs),
@@ -2140,7 +2142,9 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		}
 		h.applyAssignees(ctx, virtualKeyPtrs(virtualKeys))
 		h.applyBusinessUnits(ctx, virtualKeyPtrs(virtualKeys))
-		redactVirtualKeyValuesIfRequested(ctx, virtualKeyPtrs(virtualKeys))
+		if redactValuesRequested(ctx) {
+			maskVirtualKeyValues(virtualKeyPtrs(virtualKeys))
+		}
 		SendJSON(ctx, map[string]interface{}{
 			"virtual_keys": virtualKeys,
 			"count":        len(virtualKeys),
@@ -2168,7 +2172,9 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 	}
 	h.applyAssignees(ctx, virtualKeyPtrs(virtualKeys))
 	h.applyBusinessUnits(ctx, virtualKeyPtrs(virtualKeys))
-	redactVirtualKeyValuesIfRequested(ctx, virtualKeyPtrs(virtualKeys))
+	if redactValuesRequested(ctx) {
+		maskVirtualKeyValues(virtualKeyPtrs(virtualKeys))
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"virtual_keys": virtualKeys,
 		"count":        len(virtualKeys),
@@ -2178,11 +2184,13 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 	})
 }
 
-// redactVirtualKeyValuesIfRequested masks each key's value (first and last 4 characters kept) when the request sets redact_values=true.
-func redactVirtualKeyValuesIfRequested(ctx *fasthttp.RequestCtx, vks []*configstoreTables.TableVirtualKey) {
-	if string(ctx.QueryArgs().Peek("redact_values")) != "true" {
-		return
-	}
+// redactValuesRequested reports whether the request sets redact_values=true.
+func redactValuesRequested(ctx *fasthttp.RequestCtx) bool {
+	return string(ctx.QueryArgs().Peek("redact_values")) == "true"
+}
+
+// maskVirtualKeyValues masks each key's value, keeping the first and last 4 characters.
+func maskVirtualKeyValues(vks []*configstoreTables.TableVirtualKey) {
 	for _, vk := range vks {
 		vk.Value = *vk.Value.Redacted()
 	}
@@ -2583,7 +2591,9 @@ func (h *GovernanceHandler) getVirtualKey(ctx *fasthttp.RequestCtx) {
 				h.applyExternalBudgets(ctx, &clone)
 				h.applyAssignees(ctx, []*configstoreTables.TableVirtualKey{&clone})
 				h.applyBusinessUnits(ctx, []*configstoreTables.TableVirtualKey{&clone})
-				redactVirtualKeyValuesIfRequested(ctx, []*configstoreTables.TableVirtualKey{&clone})
+				if redactValuesRequested(ctx) {
+					maskVirtualKeyValues([]*configstoreTables.TableVirtualKey{&clone})
+				}
 				SendJSON(ctx, map[string]interface{}{
 					"virtual_key": &clone,
 				})
@@ -2617,7 +2627,9 @@ func (h *GovernanceHandler) getVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	redactVirtualKeyValuesIfRequested(ctx, []*configstoreTables.TableVirtualKey{vk})
+	if redactValuesRequested(ctx) {
+		maskVirtualKeyValues([]*configstoreTables.TableVirtualKey{vk})
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"virtual_key":     vk,
 		"virtual_mcp_ids": vmcpIDs,
