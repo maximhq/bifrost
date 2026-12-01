@@ -622,14 +622,25 @@ func gcsAudioForwardError(err error) *schemas.BifrostError {
 	return providerUtils.NewBifrostOperationError("failed to forward gs:// audio for vertex", err)
 }
 
+// vertexUsesGenerateContent reports whether model is served through Gemini
+// GenerateContent (Gemini, Gemma and numeric fine-tuned endpoint IDs), the only Vertex
+// route that reads a gs:// file reference. Other publishers, such as Mistral, take the
+// OpenAI-shaped body and keep their input_audio block as sent.
+func vertexUsesGenerateContent(ctx *schemas.BifrostContext, model string) bool {
+	return schemas.IsGeminiModelFamily(ctx, model) || schemas.IsAllDigitsASCII(model) || schemas.IsGemmaModelFamily(ctx, model)
+}
+
 // forwardGCSAudioChat rewrites gs:// input_audio as a file reference on a copy of
 // request, so a fallback still sees the original block. It returns request unchanged
-// when nothing qualifies.
+// when nothing qualifies or the model is not on the GenerateContent route.
 func forwardGCSAudioChat(ctx *schemas.BifrostContext, request *schemas.BifrostChatRequest) (*schemas.BifrostChatRequest, error) {
 	if request == nil || request.Input == nil {
 		return request, nil
 	}
 	if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && useRawBody {
+		return request, nil
+	}
+	if !vertexUsesGenerateContent(ctx, request.Model) {
 		return request, nil
 	}
 	isAnthropicFamily := schemas.IsAnthropicModelFamily(ctx, request.Model)
@@ -779,6 +790,9 @@ func forwardGCSAudioResponses(ctx *schemas.BifrostContext, request *schemas.Bifr
 		return request, nil
 	}
 	if useRawBody, ok := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); ok && useRawBody {
+		return request, nil
+	}
+	if !vertexUsesGenerateContent(ctx, request.Model) && !useVertexInteractions(ctx, request) {
 		return request, nil
 	}
 	isAnthropicFamily := schemas.IsAnthropicModelFamily(ctx, request.Model)

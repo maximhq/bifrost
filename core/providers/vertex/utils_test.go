@@ -1407,6 +1407,8 @@ func TestVertexGeminiGCSAudioURLForwardedAsFileURI(t *testing.T) {
 		for _, tc := range []struct{ model, url string }{
 			{"gemini-2.5-flash", "https://example.com/clip.wav"},
 			{"claude-sonnet-4-5", gcsURI},
+			// Mistral takes the OpenAI-shaped body, which has no gs:// file reference.
+			{"mistral-small-2503", gcsURI},
 		} {
 			request := chatRequest(tc.model, tc.url, nil)
 			if err := provider.inlineRemoteURLSources(ctx, schemas.Key{}, request); err != nil {
