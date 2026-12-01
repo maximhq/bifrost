@@ -4044,10 +4044,8 @@ const invokeSafeguardsBody = `{"anthropic_version":"bedrock-2023-05-31","max_tok
 
 const invokeSafeguardResults = `[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"toolu_bdrk_01":{"type":"evaluated","outcome":"not_flagged"}}}}]`
 
-// The invoke ingress converts the body through BedrockConverseRequest, whose
-// ToBifrostResponsesRequest rebuilt ExtraParams from a fixed key list without
-// safeguards, so the request never reached InvokeModel with the field and Bedrock
-// returned no verdicts.
+// A top-level safeguards array on the invoke body survives the ingress and reaches
+// the InvokeModel body for a model that supports it.
 func TestInvokeIngress_SafeguardsReachInvokeModelBody(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	var invokeReq BedrockInvokeRequest
@@ -4158,6 +4156,54 @@ func TestInvokeIngress_UnsupportedModelDropsSafeguardsOnConverse(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, converseReq.ExtraParams, "safeguards", "safeguards must not leak into the Converse body")
 	assert.Contains(t, bifrostReq.Params.ExtraParams, "safeguards", "the caller's params must keep safeguards for fallbacks")
+}
+
+// The chat Converse builder drops safeguards the same way: a chat request for a model
+// gated off InvokeModel must not send the field to Converse through passthrough extra
+// params, and the caller's map keeps it for a fallback.
+func TestChatConverse_UnsupportedModelDropsSafeguards(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	text := "Say hi."
+	req := &schemas.BifrostChatRequest{
+		Provider: schemas.Bedrock,
+		Model:    "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+		Input: []schemas.ChatMessage{{
+			Role:    schemas.ChatMessageRoleUser,
+			Content: &schemas.ChatMessageContent{ContentStr: &text},
+		}},
+		Params: &schemas.ChatParameters{ExtraParams: map[string]interface{}{
+			"safeguards":    json.RawMessage(`[{"type":"dangerous_tool_use","classifier_context":{}}]`),
+			"cache_control": map[string]interface{}{"type": "ephemeral"},
+		}},
+	}
+	require.False(t, chatUsesAnthropicInvokePath(ctx, req), "haiku is outside the auto-mode set and stays on Converse")
+
+	converseReq, err := ToBedrockChatCompletionRequest(ctx, req)
+	require.NoError(t, err)
+	assert.NotContains(t, converseReq.ExtraParams, "safeguards", "safeguards must not leak into the chat Converse body")
+	assert.NotContains(t, converseReq.ExtraParams, "cache_control")
+	assert.Contains(t, req.Params.ExtraParams, "safeguards", "the caller's params must keep safeguards for fallbacks")
+	assert.Contains(t, req.Params.ExtraParams, "cache_control", "the caller's params must keep cache_control for fallbacks")
+}
+
+// A JSON null safeguards is absent: it neither rides the ingress nor moves a request
+// onto InvokeModel.
+func TestInvokeIngress_NullSafeguardsIsAbsent(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	var invokeReq BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(`{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"safeguards":null,"messages":[{"role":"user","content":"hi"}]}`), &invokeReq))
+	invokeReq.ModelID = "global.anthropic.claude-sonnet-5-5"
+
+	bifrostReq, err := invokeReq.ToBedrockConverseRequest().ToBifrostResponsesRequest(ctx)
+	require.NoError(t, err)
+	bifrostReq.Provider = schemas.Bedrock
+	if bifrostReq.Params != nil {
+		assert.NotContains(t, bifrostReq.Params.ExtraParams, "safeguards")
+	}
+	assert.False(t, responsesUsesAnthropicInvokePath(ctx, bifrostReq), "a null safeguards must not route to InvokeModel")
+	assert.False(t, extraParamsHasSafeguards(map[string]interface{}{"safeguards": json.RawMessage("null")}))
+	assert.False(t, extraParamsHasSafeguards(map[string]interface{}{"safeguards": []byte(" null ")}))
 }
 
 func invokeDocumentConverseBody(t *testing.T, body string) []byte {

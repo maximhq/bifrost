@@ -973,7 +973,7 @@ func convertChatParameters(ctx *schemas.BifrostContext, bifrostReq *schemas.Bifr
 	bedrockReq.ServiceTier = bedrockServiceTierForModel(caps, bifrostReq.Params.ServiceTier)
 	// Add extra parameters
 	if len(bifrostReq.Params.ExtraParams) > 0 {
-		bedrockReq.ExtraParams = withoutTopLevelCacheControl(bifrostReq.Params.ExtraParams)
+		bedrockReq.ExtraParams = withoutConverseOnlyParams(bifrostReq.Params.ExtraParams)
 		if err := applyBedrockExtraParams(bedrockReq.ExtraParams, bedrockReq); err != nil {
 			return err
 		}
@@ -2015,14 +2015,20 @@ func bedrockTopLevelCacheControl(extraParams map[string]interface{}) *schemas.Ca
 	return cc
 }
 
-// withoutTopLevelCacheControl returns extraParams minus "cache_control", cloning only when the key
-// is present. The map belongs to the Bifrost request, which fallbacks reuse, so it is never written.
-func withoutTopLevelCacheControl(extraParams map[string]interface{}) map[string]interface{} {
-	if _, ok := extraParams["cache_control"]; !ok {
+// withoutConverseOnlyParams returns extraParams minus the keys Converse has no slot for:
+// "cache_control" (turned into a cachePoint by the caller) and "safeguards" (a request that
+// reaches Converse was gated off InvokeModel, and Bedrock rejects the field there). It clones
+// only when one of them is present: the map belongs to the Bifrost request, which fallbacks
+// reuse, so it is never written.
+func withoutConverseOnlyParams(extraParams map[string]interface{}) map[string]interface{} {
+	_, hasCacheControl := extraParams["cache_control"]
+	_, hasSafeguards := extraParams["safeguards"]
+	if !hasCacheControl && !hasSafeguards {
 		return extraParams
 	}
 	out := maps.Clone(extraParams)
 	delete(out, "cache_control")
+	delete(out, "safeguards")
 	return out
 }
 

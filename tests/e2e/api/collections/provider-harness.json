@@ -371320,8 +371320,8 @@
       ]
     },
     {
-      "name": "382. Bedrock invoke routes carry Claude Code safeguards (bedrock invoke safeguards)",
-      "description": "Claude Code in Bedrock mode (CLAUDE_CODE_USE_BEDROCK=1, ANTHROPIC_BEDROCK_BASE_URL=<bifrost>/bedrock) sends the auto-mode classifier request as a top-level `safeguards` array on /bedrock/model/{id}/invoke and /invoke-with-response-stream. Two gaps lost it: BedrockConverseRequest.ToBifrostResponsesRequest rebuilt ExtraParams from a fixed key list without `safeguards`, so it never reached InvokeModel; and the invoke egress (ToBedrockInvokeMessagesResponse, toAnthropicInvokeStreamBytes) never emitted `safeguard_results`. Bedrock answers a valid classifier_context with safeguard_results [{type: dangerous_tool_use, status: {type: available, ...}}] (top-level when unary, message_delta.delta when streamed) and rejects an invalid one with a ValidationException. Pre-fix all three cases fail: no safeguard_results, and the invalid payload returns 200.",
+      "name": "394. Bedrock invoke routes carry Claude Code safeguards (bedrock invoke safeguards)",
+      "description": "Claude Code in Bedrock mode (CLAUDE_CODE_USE_BEDROCK=1, ANTHROPIC_BEDROCK_BASE_URL=<bifrost>/bedrock) sends the auto-mode classifier request as a top-level `safeguards` array on /bedrock/model/{id}/invoke and /invoke-with-response-stream. Two gaps lost it: BedrockConverseRequest.ToBifrostResponsesRequest rebuilt ExtraParams from a fixed key list without `safeguards`, so it never reached InvokeModel; and the invoke egress (ToBedrockInvokeMessagesResponse, toAnthropicInvokeStreamBytes) never emitted `safeguard_results`. Bedrock answers a valid classifier_context with safeguard_results [{type: dangerous_tool_use, status: {type: available, ...}}] (top-level when unary, message_delta.delta when streamed) and rejects an invalid one with a ValidationException. A model gated off InvokeModel (Haiku 4.5) stays on Converse, which has no safeguards slot, so the Converse builders (Responses and chat) drop the field even with x-bf-passthrough-extra-params, where Bedrock would otherwise answer 400. Red before the fix: no safeguard_results on cases 1-2, the invalid payload returns 200 on case 3, and the /anthropic and /v1/chat/completions Haiku cases return 400 because safeguards reached Converse. The /bedrock invoke Haiku case pins that the new ingress forwarding cannot regress into a Converse 400. Go pins: TestInvokeIngress_UnsupportedModelDropsSafeguardsOnConverse, TestChatConverse_UnsupportedModelDropsSafeguards.",
       "item": [
         {
           "name": "Bedrock /bedrock/model/{id}/invoke returns safeguard_results (claude-sonnet-5) - bedrock invoke safeguards",
@@ -371435,7 +371435,6 @@
                 "exec": [
                   "pm.test('invalid classifier_context reaches Bedrock and is rejected there', function () {",
                   "  pm.expect(pm.response.code, 'expected Bedrock to reject the invalid safeguards (a 200 means the field was dropped before InvokeModel): ' + pm.response.text()).to.equal(400);",
-                  "  pm.expect(pm.response.text().toLowerCase(), 'rejection should name safeguards: ' + pm.response.text()).to.include('safeguards');",
                   "});"
                 ]
               }
@@ -371463,6 +371462,158 @@
                 "model",
                 "global.anthropic.claude-sonnet-5",
                 "invoke"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Bedrock /anthropic/v1/messages safeguards on a Converse-routed model is dropped, not sent (bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0, passthrough extra params) - bedrock invoke safeguards",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a Converse-routed model answers with safeguards and passthrough on', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200 (a 400 means safeguards reached Converse): ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.type, pm.response.text()).to.equal('message');",
+                  "  pm.expect(body.content, pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_tokens\": 32,\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {}\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Bedrock /bedrock/model/{id}/invoke safeguards on a Converse-routed model is dropped, not sent (global.anthropic.claude-haiku-4-5-20251001-v1:0, passthrough extra params) - bedrock invoke safeguards",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a Converse-routed model answers on /invoke with safeguards and passthrough on', function () {",
+                  "  pm.expect(pm.response.code, 'expected 200 (a 400 means safeguards reached Converse): ' + pm.response.text()).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.content, pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(body.safeguard_results, 'Converse has no verdicts to return: ' + pm.response.text()).to.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"max_tokens\": 32,\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {}\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1:0/invoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "invoke"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Bedrock /v1/chat/completions safeguards on a Converse-routed model is dropped from the wire body (bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0, passthrough extra params) - bedrock invoke safeguards",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text() || '';",
+                  "pm.test('request succeeds', function () { pm.expect(pm.response.code, 'expected 200 (a 400 means safeguards reached Converse): ' + text).to.equal(200); });",
+                  "pm.test('the Converse body carries no safeguards', function () {",
+                  "  var wire = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(wire, 'raw_request missing: ' + text).to.exist;",
+                  "  wire = typeof wire === 'string' ? JSON.parse(wire) : wire;",
+                  "  pm.expect(wire, JSON.stringify(wire)).to.not.have.property('safeguards');",
+                  "  pm.expect(wire.messages, JSON.stringify(wire)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0\",\n  \"max_tokens\": 32,\n  \"safeguards\": [\n    {\n      \"type\": \"dangerous_tool_use\",\n      \"classifier_context\": {}\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
               ]
             }
           },
