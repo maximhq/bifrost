@@ -1,5 +1,57 @@
 package schemas
 
+import "errors"
+
+// ErrAuthenticationRefused is the sentinel every AuthenticationRefusal unwraps
+// to, so error classifiers can recognize a refusal with errors.Is.
+var ErrAuthenticationRefused = errors.New("authentication refused")
+
+// AuthenticationRefusalReason names why a gateway refused a request's
+// credentials. The set is closed so it can be used as a log field and metric
+// dimension.
+type AuthenticationRefusalReason string
+
+const (
+	// Both gateways.
+	AuthenticationRefusalCredentialRequired        AuthenticationRefusalReason = "credential_required"        // nothing presented while authentication is enforced
+	AuthenticationRefusalCredentialInvalid         AuthenticationRefusalReason = "credential_invalid"         // credential unknown, inactive or revoked
+	AuthenticationRefusalAuthenticationUnavailable AuthenticationRefusalReason = "authentication_unavailable" // the check could not run
+	AuthenticationRefusalAuthenticationRefused     AuthenticationRefusalReason = "authentication_refused"     // refused before the gateway's own check
+	// MCP Gateway only.
+	AuthenticationRefusalTokenInvalid           AuthenticationRefusalReason = "token_invalid"           // OAuth token failed verification
+	AuthenticationRefusalCredentialNotAccepted  AuthenticationRefusalReason = "credential_not_accepted" // valid credential the current settings refuse
+	AuthenticationRefusalConflictingCredentials AuthenticationRefusalReason = "conflicting_credentials" // credentials that disagree about the caller
+	AuthenticationRefusalUserInactive           AuthenticationRefusalReason = "user_inactive"           // the token's user is deleted or deactivated
+)
+
+// AuthenticationRefusal is the outcome recorded for a request a gateway refused
+// before its operation ran. Status is the HTTP status the caller received.
+type AuthenticationRefusal struct {
+	Status int
+	Reason AuthenticationRefusalReason
+}
+
+// Error returns the message recorded for the refusal; it never carries
+// credential material.
+func (r AuthenticationRefusal) Error() string { return "authentication required" }
+
+// Unwrap lets errors.Is match ErrAuthenticationRefused.
+func (r AuthenticationRefusal) Unwrap() error { return ErrAuthenticationRefused }
+
+// ApplyAuthenticationRefusal gives the error an operation returned for a
+// refused request the status and reason the caller received, in the shape
+// governance uses for its denials. Other errors are left unchanged.
+func ApplyAuthenticationRefusal(bErr *BifrostError, opErr error) {
+	var refusal AuthenticationRefusal
+	if bErr == nil || !errors.As(opErr, &refusal) {
+		return
+	}
+	bErr.IsBifrostError = true
+	bErr.StatusCode = Ptr(refusal.Status)
+	bErr.Type = Ptr(string(refusal.Reason))
+	bErr.ExtraFields.ErrorType = ErrorTypePolicyAccessDenied
+}
+
 // Wire-level values Bifrost stamps on BifrostError.Type. These are the client-visible
 // error contract, separate from the ErrorType vocabulary below.
 const (

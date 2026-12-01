@@ -24,6 +24,7 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyAPIKeyID:                {},
 	BifrostContextKeyDirectKey:               {},
 	BifrostContextKeyRequestID:               {},
+	BifrostContextKeyAuthenticationRefusal:   {},
 	BifrostContextKeyFallbackRequestID:       {},
 	BifrostContextKeyBillingNonce:            {},
 	BifrostContextKeySelectedKeyID:           {},

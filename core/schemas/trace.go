@@ -1246,6 +1246,11 @@ const (
 	// carries OSI-level values (tcp/pipe), not A2A protocol bindings.
 	AttrBifrostA2AUpstreamTransport = "bifrost.a2a.upstream.transport"
 
+	// Why a gateway refused a request's credentials (AuthenticationRefusalReason).
+	// Set on the gateway's authentication span when it refuses; never carries
+	// credential material.
+	AttrBifrostAuthenticationRefusalReason = "bifrost.authentication.refusal_reason"
+
 	// Relay span attributes. A relay call is plain HTTP, so the method and status code use
 	// the OTel HTTP semconv names; the rest is Bifrost-namespaced.
 	AttrHTTPRequestMethod              = "http.request.method"
