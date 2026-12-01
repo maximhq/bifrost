@@ -47,6 +47,7 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyMCPInputResumption:      {},
 	BifrostContextKeyMCPCallerMeta:           {},
 	BifrostContextKeyMCPRoundTripID:          {},
+	BifrostContextKeyMCPProgressReporter:     {},
 	BifrostContextKeyMCPRequestedToolName:    {},
 	BifrostContextKeyMCPToolUIResourceURI:    {},
 	BifrostContextKeyMCPToolAppOnly:          {},
