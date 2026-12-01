@@ -5,7 +5,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useTimezonePreference } from "@/lib/hooks/useTimezonePreference";
 import { parseAsSafeArrayOf, parseAsSafeString } from "@/lib/queryParamsParser";
 import { useGetMCPAvailableFilterDataQuery } from "@/lib/store";
-import type { LogFilters, MCPToolLogFilters } from "@/lib/types/logs";
+import type { LogFilters, MCPToolLogFilters, ModelGroupBy } from "@/lib/types/logs";
 import { dateUtils } from "@/lib/types/logs";
 import { parseMetadataFiltersParam } from "@/lib/utils/metadataFilters";
 import { getRangeForPeriod, TIME_PERIODS } from "@/lib/utils/timeRange";
@@ -69,6 +69,7 @@ export default function DashboardPage() {
 			token_chart: parseAsString.withDefault("bar"),
 			cost_chart: parseAsString.withDefault("bar"),
 			model_chart: parseAsString.withDefault("bar"),
+			model_group_by: parseAsString.withDefault("model_provider"),
 			latency_chart: parseAsString.withDefault("bar"),
 			overhead_chart: parseAsString.withDefault("bar"),
 			throughput_chart: parseAsString.withDefault("bar"),
@@ -353,6 +354,7 @@ export default function DashboardPage() {
 
 	// Model / provider filter changes
 	const handleCostModelChange = useCallback((model: string) => setUrlState({ cost_model: model }), [setUrlState]);
+	const handleModelGroupByChange = useCallback((groupBy: ModelGroupBy) => setUrlState({ model_group_by: groupBy }), [setUrlState]);
 	const handleUsageModelChange = useCallback((model: string) => setUrlState({ usage_model: model }), [setUrlState]);
 	const handleProviderCostProviderChange = useCallback(
 		(provider: string) => setUrlState({ provider_cost_provider: provider }),
@@ -692,6 +694,8 @@ export default function DashboardPage() {
 									startTime={urlState.start_time}
 									endTime={urlState.end_time}
 									pdfMode={isExportingTab("rankings")}
+									groupBy={urlState.model_group_by === "model" ? "model" : "model_provider"}
+									onGroupByChange={handleModelGroupByChange}
 								/>
 							</div>
 						</TabsContent>

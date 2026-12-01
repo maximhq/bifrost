@@ -142,6 +142,10 @@
 			"noData": "該時間段內暫無{{dimension}}用量資料。",
 			"attributedTooltipShort": "歸因：一條請求會計入其所屬的每個{{dimension}}，因此可能超過實際請求數。",
 			"attributedTooltipLong": "一條請求會計入其所屬的每個{{dimension}}，因此可能超過總請求數。",
+			"groupBy": "分組方式",
+			"groupByModel": "模型",
+			"groupByModelProvider": "模型 + 供應商",
+			"servedBy": "服務供應商：{{providers}}",
 			"newBadge": "新增",
 			"requestsCount_other": "{{formattedCount}} 個請求"
 		},
