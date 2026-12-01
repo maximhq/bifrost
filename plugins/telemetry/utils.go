@@ -53,8 +53,10 @@ func collectPrometheusKeyValues(ctx *fasthttp.RequestCtx) map[string]string {
 		// x-bf-dim-* (canonical custom-dimension prefix)
 		if labelName, ok := strings.CutPrefix(keyStr, "x-bf-dim-"); ok && labelName != "" {
 			if labelName != "path" && labelName != "method" { // it was prepoulated in the context
-				labelValues[labelName] = string(value)
-				ctx.SetUserValue(keyStr, string(value))
+				// Label values must be valid UTF-8; a header can carry any bytes.
+				v := strings.ToValidUTF8(string(value), "\ufffd")
+				labelValues[labelName] = v
+				ctx.SetUserValue(keyStr, v)
 			}
 		}
 		return true
