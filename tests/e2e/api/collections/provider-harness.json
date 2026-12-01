@@ -384669,6 +384669,126 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "430. Bedrock invoke routes keep the Bedrock exception type on errors (bedrock invoke error type) (#9537)",
+      "description": "On /bedrock/model/{id}/invoke and /invoke-with-response-stream an Anthropic-family request with thinking on is served by InvokeModel through the shared Anthropic handlers, whose ParseAnthropicError reads only the Anthropic error envelope. bedrock-runtime answers InvokeModel failures with a bare {\"message\":...} body and reports the exception type only in the x-amzn-ErrorType header, so the BifrostError carried no type and ToBedrockError wrote \"__type\":\"InternalServerError\" into a 400 whose header said ValidationException. The Converse routes already keep the type (parseBedrockHTTPError reads the header). The trigger is an anthropic-beta value with an unknown date, sent through x-bf-eh-anthropic-beta on a thinking request, which Bedrock rejects with ValidationException before any model work, so the cases cost nothing. Each case pins status 400, \"__type\":\"ValidationException\", and agreement between __type and x-amzn-ErrorType. Red before the fix: __type is InternalServerError on both routes. Go pins: TestInvokeAnthropicResponses_ErrorResponseKeepsExceptionType, TestParseAnthropicErrorExceptionTypeHeader.",
+      "item": [
+        {
+          "name": "[EXPECT-400] Bedrock /bedrock/model/{id}/invoke ValidationException body keeps __type (claude-sonnet-5, bedrock invoke error type) - #9537",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('invoke: Bedrock rejects the unknown anthropic-beta value with 400', function () {",
+                  "  pm.expect(pm.response.code, 'expected the Bedrock 400 (the request must reach InvokeModel and be rejected there): ' + pm.response.text()).to.equal(400);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('invoke: __type is the Bedrock exception type, not InternalServerError', function () {",
+                  "  pm.expect(body.__type, '__type contradicts the 400 status and x-amzn-ErrorType: ' + pm.response.text()).to.equal('ValidationException');",
+                  "  pm.expect(body.message, 'message missing: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "});",
+                  "pm.test('invoke: __type agrees with the x-amzn-ErrorType header', function () {",
+                  "  var header = pm.response.headers.get('x-amzn-errortype') || '';",
+                  "  pm.expect(header, 'x-amzn-ErrorType header missing: ' + JSON.stringify(pm.response.headers.toObject())).to.not.equal('');",
+                  "  pm.expect(body.__type, 'body __type differs from header ' + header).to.equal(header.split(/[:#]/)[0].trim());",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-eh-anthropic-beta",
+                "value": "interleaved-thinking-2099-01-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hi.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5/invoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5",
+                "invoke"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "[EXPECT-400] Bedrock /bedrock/model/{id}/invoke-with-response-stream ValidationException body keeps __type (claude-sonnet-5, bedrock invoke error type) - #9537",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('invoke-with-response-stream: Bedrock rejects the unknown anthropic-beta value with 400', function () {",
+                  "  pm.expect(pm.response.code, 'expected the Bedrock 400 (the request must reach InvokeModel and be rejected there): ' + pm.response.text()).to.equal(400);",
+                  "});",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "pm.test('invoke-with-response-stream: __type is the Bedrock exception type, not InternalServerError', function () {",
+                  "  pm.expect(body.__type, '__type contradicts the 400 status and x-amzn-ErrorType: ' + pm.response.text()).to.equal('ValidationException');",
+                  "  pm.expect(body.message, 'message missing: ' + pm.response.text()).to.be.a('string').that.is.not.empty;",
+                  "});",
+                  "pm.test('invoke-with-response-stream: __type agrees with the x-amzn-ErrorType header', function () {",
+                  "  var header = pm.response.headers.get('x-amzn-errortype') || '';",
+                  "  pm.expect(header, 'x-amzn-ErrorType header missing: ' + JSON.stringify(pm.response.headers.toObject())).to.not.equal('');",
+                  "  pm.expect(body.__type, 'body __type differs from header ' + header).to.equal(header.split(/[:#]/)[0].trim());",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-eh-anthropic-beta",
+                "value": "interleaved-thinking-2099-01-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"anthropic_version\": \"bedrock-2023-05-31\",\n  \"max_tokens\": 2048,\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hi.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/bedrock/model/global.anthropic.claude-sonnet-5/invoke-with-response-stream",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "bedrock",
+                "model",
+                "global.anthropic.claude-sonnet-5",
+                "invoke-with-response-stream"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

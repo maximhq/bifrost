@@ -268,6 +268,58 @@ func TestToAnthropicChatCompletionErrorNeverEmitsEmptyMessage(t *testing.T) {
 	}
 }
 
+// TestParseAnthropicErrorExceptionTypeHeader checks that a body without the Anthropic
+// envelope takes its type from X-Amzn-Errortype (qualifier stripped), and that the
+// envelope's own type is left untouched when both are present.
+func TestParseAnthropicErrorExceptionTypeHeader(t *testing.T) {
+	newResp := func(errorType, body string) *fasthttp.Response {
+		resp := fasthttp.AcquireResponse()
+		t.Cleanup(func() { fasthttp.ReleaseResponse(resp) })
+		resp.SetStatusCode(fasthttp.StatusBadRequest)
+		if errorType != "" {
+			resp.Header.Set("X-Amzn-Errortype", errorType)
+		}
+		resp.SetBodyString(body)
+		return resp
+	}
+
+	bifrostErr := ParseAnthropicError(newResp("ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/", `{"message":"bad beta"}`))
+	if bifrostErr.Type == nil || *bifrostErr.Type != "ValidationException" {
+		t.Fatalf("expected top-level type ValidationException, got %v", bifrostErr.Type)
+	}
+	if bifrostErr.Error == nil || bifrostErr.Error.Type == nil || *bifrostErr.Error.Type != "ValidationException" {
+		t.Fatalf("expected error.type ValidationException, got %+v", bifrostErr.Error)
+	}
+	if bifrostErr.Error.Message != "bad beta" {
+		t.Fatalf("expected message %q, got %q", "bad beta", bifrostErr.Error.Message)
+	}
+
+	bifrostErr = ParseAnthropicError(newResp("ValidationException", `{"type":"error","error":{"type":"invalid_request_error","message":"bad beta"}}`))
+	if bifrostErr.Type != nil {
+		t.Fatalf("expected no top-level type for an Anthropic envelope, got %q", *bifrostErr.Type)
+	}
+	if bifrostErr.Error.Type == nil || *bifrostErr.Error.Type != "invalid_request_error" {
+		t.Fatalf("expected envelope type invalid_request_error, got %v", bifrostErr.Error.Type)
+	}
+
+	bifrostErr = ParseAnthropicError(newResp("", `{"message":"bad beta"}`))
+	if bifrostErr.Type != nil || bifrostErr.Error.Type != nil {
+		t.Fatalf("expected no type without the header, got %v / %v", bifrostErr.Type, bifrostErr.Error.Type)
+	}
+}
+
+func BenchmarkParseAnthropicErrorExceptionTypeHeader(b *testing.B) {
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(resp)
+	resp.SetStatusCode(fasthttp.StatusBadRequest)
+	resp.Header.Set("X-Amzn-Errortype", "ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/")
+	resp.SetBodyString(`{"message":"bad beta"}`)
+	b.ReportAllocs()
+	for b.Loop() {
+		ParseAnthropicError(resp)
+	}
+}
+
 func TestAnthropicMessageErrorDetailsMarshal(t *testing.T) {
 	withDetails := &AnthropicMessageError{
 		Type: "error",
