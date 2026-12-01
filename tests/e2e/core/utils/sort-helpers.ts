@@ -26,7 +26,7 @@ export function waitForSortedList(page: Page, path: string, sortBy: string, orde
     return (
       url.pathname.endsWith(path) &&
       url.searchParams.get('sort_by') === sortBy &&
-      url.searchParams.get('order') === order &&
+      (url.searchParams.get('order') ?? url.searchParams.get('sort_order')) === order &&
       res.request().method() === 'GET'
     )
   })
