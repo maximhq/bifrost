@@ -52,14 +52,15 @@ func newAccountingFixture(t *testing.T) *accountingFixture {
 	rlID := rl.ID
 	vk.RateLimitID = &rlID
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budget},
 		RateLimits:  []configstoreTables.TableRateLimit{*rl},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	t.Cleanup(func() { _ = tracker.Cleanup() })
 
@@ -196,7 +197,7 @@ func TestAccounting_FailedPrimaryThenSuccessfulFallbackBothBilled(t *testing.T) 
 	logger := NewMockLogger()
 	rl := buildRateLimitWithUsage("rl-fallback", 1_000_000, 0, 1_000_000, 0)
 	vk := buildVirtualKeyWithRateLimit("vk1", "sk-bf-fallback", "Fallback VK", rl)
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		RateLimits:  []configstoreTables.TableRateLimit{*rl},
 	}, nil, nil)
@@ -334,14 +335,15 @@ func newModelScopedFixture(t *testing.T) *modelScopedFixture {
 	wildcardMC.Scope = configstoreTables.ModelConfigScopeVirtualKey
 	wildcardMC.ScopeID = &vkID
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		ModelConfigs: []configstoreTables.TableModelConfig{*perModelMC, *wildcardMC},
 		Budgets:      []configstoreTables.TableBudget{*perModel, *wildcard},
 		RateLimits:   []configstoreTables.TableRateLimit{*perModelRL},
 	}, nil, nil)
 	require.NoError(t, err)
 
-	resolver := NewBudgetResolver(store, nil, logger, nil)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
 	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	t.Cleanup(func() { _ = tracker.Cleanup() })
 
@@ -411,7 +413,9 @@ func TestReportUsage_BatchModelUsageIsChargedWithoutAliasExpansion(t *testing.T)
 		schemas.Anthropic: {Keys: []schemas.Key{{Models: schemas.WhiteList{"*"}, Aliases: schemas.KeyAliases{aliased: {ModelID: target}}}}},
 	}}
 	logger := NewMockLogger()
-	tracker := NewUsageTracker(context.Background(), store, NewBudgetResolver(store, nil, logger, nil), nil, logger)
+	resolver, err := NewBudgetResolver(store, nil, nil, logger)
+	require.NoError(t, err)
+	tracker := NewUsageTracker(context.Background(), store, resolver, nil, logger)
 	t.Cleanup(func() { _ = tracker.Cleanup() })
 	plugin := &GovernancePlugin{store: store, tracker: tracker}
 	usage := func(id string) float64 {
@@ -453,7 +457,7 @@ func TestAccounting_ChargesExactlyWhatWasChecked(t *testing.T) {
 		buildProviderConfigWithRateLimit("bedrock", []string{"*"}, bedrockRL),
 	}
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
 		Teams:        []configstoreTables.TableTeam{*team},
 		Providers:    []configstoreTables.TableProvider{*buildProviderWithGovernance("openai", nil, providerRL)},
@@ -531,7 +535,7 @@ func governedPassthroughFixture(t *testing.T) (*GovernancePlugin, GovernanceStor
 	vk := buildVirtualKeyWithRateLimit("vk-pt", "sk-bf-pt", "Passthrough VK", rl)
 	vk.ProviderConfigs = append(vk.ProviderConfigs, buildProviderConfig("vertex", []string{"*"}))
 
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		RateLimits:  []configstoreTables.TableRateLimit{*rl},
 	}, nil, nil)
@@ -866,7 +870,7 @@ func TestAccounting_SessionContinuationSkipsRequestLimits(t *testing.T) {
 	logger := NewMockLogger()
 	rateLimit := buildRateLimitWithUsage("rl-vk", 1_000_000, 0, 1, 1) // request limit already spent
 	vk := buildVirtualKeyWithRateLimit("vk1", "sk-bf-live", "Live VK", rateLimit)
-	store, err := NewLocalGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
+	store, err := newGovernanceStore(context.Background(), logger, nil, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		RateLimits:  []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil, nil)
@@ -920,7 +924,7 @@ func TestPostHookWorkerBillsEstimatedCancelledStream(t *testing.T) {
 	}
 
 	settled := settleLimits(fixture.store, "sk-bf-acct", schemas.OpenAI, "gpt-4o", &UsageUpdate{})
-	plugin.postHookWorker(nil, cancelled, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionStreamRequest, "estimated-cancel", "", true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+	plugin.postHookWorker(nil, cancelled, schemas.OpenAI, "gpt-4o", schemas.ChatCompletionStreamRequest, "estimated-cancel", "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
 
 	// gpt-4o testdata: 2.5e-6 input, 1e-5 output.
 	want := float64(120)*2.5e-6 + float64(40)*1e-5
@@ -928,4 +932,38 @@ func TestPostHookWorkerBillsEstimatedCancelledStream(t *testing.T) {
 		assert.InDelta(c, want, fixture.cost(), 1e-12)
 		assert.Equal(c, int64(160), fixture.tokens())
 	}, time.Second, 10*time.Millisecond)
+}
+
+// TestPostHookWorkerReadOfStoredRunChargesNoTokens: every read and cancel of a stored run repeats
+// the run's full usage, and job accounting charges its tokens once, so a read that reports the run
+// charges none. A create, and a read of a run nothing settles, are charged as before.
+func TestPostHookWorkerReadOfStoredRunChargesNoTokens(t *testing.T) {
+	usage := &schemas.ResponsesResponseUsage{InputTokens: 1000, OutputTokens: 100, TotalTokens: 1100}
+	run := &schemas.BifrostPassthroughJob{ID: "v1_run", Status: "completed", Terminal: true}
+	resp := func(job *schemas.BifrostPassthroughJob) *schemas.BifrostResponsesResponse {
+		return &schemas.BifrostResponsesResponse{ID: schemas.Ptr("v1_run"), Usage: usage, ProviderJob: job}
+	}
+	stream := func(job *schemas.BifrostPassthroughJob) *schemas.BifrostResponse {
+		return &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeCompleted, Response: resp(job)}}
+	}
+	for name, tc := range map[string]struct {
+		requestType schemas.RequestType
+		result      *schemas.BifrostResponse
+		want        int64
+	}{
+		"retrieve":         {schemas.ResponsesRetrieveRequest, &schemas.BifrostResponse{ResponsesResponse: resp(run)}, 0},
+		"cancel":           {schemas.ResponsesCancelRequest, &schemas.BifrostResponse{ResponsesResponse: resp(run)}, 0},
+		"replay":           {schemas.ResponsesRetrieveStreamRequest, stream(run), 0},
+		"retrieve, no run": {schemas.ResponsesRetrieveRequest, &schemas.BifrostResponse{ResponsesResponse: resp(nil)}, 1100},
+		"create":           {schemas.ResponsesRequest, &schemas.BifrostResponse{ResponsesResponse: resp(run)}, 1100},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newAccountingFixture(t)
+			plugin := &GovernancePlugin{ctx: context.Background(), tracker: fixture.tracker}
+			settled := settleLimits(fixture.store, "sk-bf-acct", schemas.Gemini, "gemini-3.8-flash", &UsageUpdate{})
+			plugin.postHookWorker(tc.result, nil, schemas.Gemini, "gemini-3.8-flash", tc.requestType, "read-"+name, "", time.Time{}, true, 0, 0, false, nil, settled.Budgets, settled.RateLimits, nil)
+			assert.EventuallyWithT(t, func(c *assert.CollectT) { assert.Equal(c, int64(1), fixture.requests()) }, time.Second, 10*time.Millisecond)
+			assert.Equal(t, tc.want, fixture.tokens())
+		})
+	}
 }

@@ -2,6 +2,7 @@ package bedrock
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"strconv"
 	"testing"
@@ -398,6 +399,7 @@ func TestToBedrockChatCompletionRequest_ToolCallCacheControlBecomesCachePoint(t 
 		t.Fatalf("block 2 must be the unmarked berlin toolUse with no cachePoint after it, got %+v", blocks[2])
 	}
 }
+
 // TestToBedrockChatCompletionRequest_TopLevelCacheControlBecomesCachePoint is the Chat
 // Completions twin of the Anthropic-ingress test for issue #8541: a top-level cache_control
 // carried in ExtraParams becomes a cachePoint after the last cacheable block of the last message.
@@ -435,8 +437,8 @@ func TestToBedrockChatCompletionRequest_TopLevelCacheControlBecomesCachePoint(t 
 }
 
 // BenchmarkToBedrockResponsesRequestTopLevelCacheControl measures the automatic-caching
-// translation (issue #8541). "absent" is the common case and must not allocate more than before;
-// "present" pays one ExtraParams clone and one cachePoint insert.
+// translation (issue #8541) and the Converse-only key drop. "absent" is the common case and must
+// not allocate more than before; "present", "safeguards" and "both" each pay one ExtraParams clone.
 func BenchmarkToBedrockResponsesRequestTopLevelCacheControl(b *testing.B) {
 	build := func(extra map[string]interface{}) *schemas.BifrostResponsesRequest {
 		return &schemas.BifrostResponsesRequest{
@@ -453,9 +455,20 @@ func BenchmarkToBedrockResponsesRequestTopLevelCacheControl(b *testing.B) {
 		name  string
 		extra func() map[string]interface{}
 	}{
-		{"absent", func() map[string]interface{} { return map[string]interface{}{"requestMetadata": map[string]string{"k": "v"}} }},
+		{"absent", func() map[string]interface{} {
+			return map[string]interface{}{"requestMetadata": map[string]string{"k": "v"}}
+		}},
 		{"present", func() map[string]interface{} {
 			return map[string]interface{}{"cache_control": &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral}}
+		}},
+		{"safeguards", func() map[string]interface{} {
+			return map[string]interface{}{"safeguards": json.RawMessage(`[{"type":"dangerous_tool_use","classifier_context":{}}]`)}
+		}},
+		{"both", func() map[string]interface{} {
+			return map[string]interface{}{
+				"cache_control": &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral},
+				"safeguards":    json.RawMessage(`[{"type":"dangerous_tool_use","classifier_context":{}}]`),
+			}
 		}},
 	}
 	for _, c := range cases {
@@ -467,6 +480,53 @@ func BenchmarkToBedrockResponsesRequestTopLevelCacheControl(b *testing.B) {
 				req := build(c.extra())
 				b.StartTimer()
 				if _, err := ToBedrockResponsesRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkToBedrockChatCompletionRequestConverseOnlyParams measures the chat Converse builder's
+// extra-param copy. "absent" is the common case and must not allocate more than before; a request
+// carrying cache_control, safeguards or both pays one ExtraParams clone.
+func BenchmarkToBedrockChatCompletionRequestConverseOnlyParams(b *testing.B) {
+	safeguards := json.RawMessage(`[{"type":"dangerous_tool_use","classifier_context":{}}]`)
+	build := func(extra map[string]interface{}) *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{
+			Provider: schemas.Bedrock,
+			Model:    "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+			Input: []schemas.ChatMessage{
+				{Role: schemas.ChatMessageRoleSystem, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("You are terse.")}},
+				{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Say OK.")}},
+			},
+			Params: &schemas.ChatParameters{ExtraParams: extra},
+		}
+	}
+	cases := []struct {
+		name  string
+		extra func() map[string]interface{}
+	}{
+		{"absent", func() map[string]interface{} {
+			return map[string]interface{}{"requestMetadata": map[string]string{"k": "v"}}
+		}},
+		{"cache_control", func() map[string]interface{} {
+			return map[string]interface{}{"cache_control": &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral}}
+		}},
+		{"safeguards", func() map[string]interface{} { return map[string]interface{}{"safeguards": safeguards} }},
+		{"both", func() map[string]interface{} {
+			return map[string]interface{}{"cache_control": &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral}, "safeguards": safeguards}
+		}},
+	}
+	for _, c := range cases {
+		b.Run(c.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				req := build(c.extra())
+				b.StartTimer()
+				if _, err := ToBedrockChatCompletionRequest(ctx, req); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -912,7 +972,7 @@ func TestBedrockNovaCachePointsOnlyAfterText(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		model             string
+		model            string
 		afterText, other int
 	}{
 		{"amazon.nova-lite-v1:0", 1, 0},
