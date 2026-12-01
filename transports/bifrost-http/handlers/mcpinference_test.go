@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"sync"
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
@@ -20,22 +19,11 @@ import (
 // other method is left unimplemented because a refused tool execution never reaches it.
 type refusalRecordingMCPManager struct {
 	coremcp.MCPManagerInterface
-	mu       sync.Mutex
-	recorded []recordedMCPRefusal
+	mcpRefusalRecorder
 }
 
 func (m *refusalRecordingMCPManager) RecordAuthenticationRefusal(ctx *schemas.BifrostContext, toolName string, refusal schemas.AuthenticationRefusal) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.recorded = append(m.recorded, recordedMCPRefusal{toolName: toolName, refusal: refusal, values: snapshotRefusalContext(ctx)})
-}
-
-func (m *refusalRecordingMCPManager) take() []recordedMCPRefusal {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	recorded := m.recorded
-	m.recorded = nil
-	return recorded
+	m.record(ctx, toolName, refusal)
 }
 
 func TestMCPToolExecute_RecordsAuthenticationRefusals(t *testing.T) {

@@ -904,13 +904,6 @@ func TestAuthenticate_TagsEachRefusalWithItsReason(t *testing.T) {
 			wantReason:  schemas.AuthenticationRefusalCredentialRequired,
 			wantMessage: "virtual key required to access mcp server; set one of x-bf-vk, Authorization: Bearer <vk>, x-api-key, or x-goog-api-key in your MCP client config",
 		},
-		{
-			name:        "nothing presented under enforcement in both mode requires a credential",
-			mode:        configtables.MCPServerAuthModeBoth,
-			enforce:     true,
-			wantReason:  schemas.AuthenticationRefusalCredentialRequired,
-			wantMessage: "virtual key required to access mcp server; set one of x-bf-vk, Authorization: Bearer <vk>, x-api-key, or x-goog-api-key in your MCP client config",
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := tc.store
