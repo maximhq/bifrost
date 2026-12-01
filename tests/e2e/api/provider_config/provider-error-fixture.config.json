@@ -1,4 +1,7 @@
 {
+  "client": {
+    "enforce_auth_on_inference": false
+  },
   "framework": {
     "pricing": {
       "pricing_url": "http://127.0.0.1:8791/pricing.json",
@@ -13,6 +16,7 @@
           "name": "local-error-fixture",
           "value": "test-key",
           "models": [
+            "upstream-400-detail",
             "upstream-503",
             "upstream-429",
             "upstream-429-ms",
@@ -20,6 +24,9 @@
             "upstream-fixed-length-short",
             "upstream-fixed-length-ok",
             "upstream-extra-content",
+            "upstream-zero-cost",
+            "upstream-transcribe-empty",
+            "upstream-transcribe-newline",
             "gpt-5-pro"
           ],
           "weight": 1
