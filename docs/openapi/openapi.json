@@ -40723,6 +40723,37 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "description": "Field to sort by. `name`, `email` and `role` sort A to Z by default and `created_at` newest first. `budget_used` is the fullest budget's share of its limit plus any active override, `budget_spent` the most spent on one budget, `rate_limit_used` the fuller of the token and request windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used. Usage sorts read the limits the row shows (an access profile's when one governs it), and rows with nothing to compare come last in either order.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "email",
+                "role",
+                "created_at",
+                "budget_used",
+                "budget_spent",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests"
+              ]
+            }
+          },
+          {
+            "name": "sort_order",
+            "in": "query",
+            "description": "Sort direction",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
           }
         ],
         "security": [
@@ -60404,7 +60435,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Teams:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List teams",
-        "description": "Returns a list of all teams.\n\n**Pagination:** without `limit`, `offset` or `search`, the response holds every\nteam. Any of the three switches to the paged path: one page of at most 100 teams,\n25 by default, ordered by `created_at` ascending. A `limit` above 100 is clamped\nto 100 without an error. Page with `offset` until `offset >= total_count`.\n",
+        "description": "Returns a list of all teams.\n\n**Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds\nevery team. Any of the four switches to the paged path: one page of at most 100\nteams, 25 by default, ordered by `sort_by` when it is set and by `created_at`\nascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page\nwith `offset` until `offset >= total_count`.\n",
         "tags": [
           "Governance"
         ],
@@ -60445,6 +60476,38 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "description": "Field to sort by. `member_count` and `customer_count` need Enterprise. `budget_used` is the fullest budget's share of its limit plus any active override, `budget_spent` the most spent on one budget, `rate_limit_used` the fuller of the token and request windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used. Usage sorts compare an access profile's limits when one governs the team, and rows with nothing to compare come last in either order. Each row still shows the team's own budgets and rate limit.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "created_at",
+                "virtual_key_count",
+                "member_count",
+                "customer_count",
+                "budget_used",
+                "budget_spent",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests"
+              ]
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "Sort direction",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
           }
         ],
         "security": [
@@ -60462,6 +60525,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ListTeamsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
                 }
               }
             }
@@ -60988,7 +61061,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Customers:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List customers",
-        "description": "Returns a list of all customers.\n\n**Pagination:** without `limit`, `offset` or `search`, the response holds every\ncustomer. Any of the three switches to the paged path: one page of at most 100\ncustomers, 25 by default, ordered by `created_at` ascending. A `limit` above 100\nis clamped to 100 without an error. Page with `offset` until `offset >= total_count`.\n",
+        "description": "Returns a list of all customers.\n\n**Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds\nevery customer. Any of the four switches to the paged path: one page of at most 100\ncustomers, 25 by default, ordered by `sort_by` when it is set and by `created_at`\nascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page\nwith `offset` until `offset >= total_count`.\n",
         "tags": [
           "Governance"
         ],
@@ -61021,6 +61094,37 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "description": "Field to sort by. `budget_used` is the fullest budget's share of its limit plus any active override, `budget_spent` the most spent on one budget, `rate_limit_used` the fuller of the token and request windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used. Usage sorts compare an access profile's limits when one governs the customer, and rows with nothing to compare come last in either order. Each row still shows the customer's own budgets and rate limit.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "created_at",
+                "team_count",
+                "virtual_key_count",
+                "budget_used",
+                "budget_spent",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests"
+              ]
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "Sort direction",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
           }
         ],
         "security": [
@@ -61038,6 +61142,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ListCustomersResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
                 }
               }
             }
@@ -61545,6 +61659,37 @@
             "description": "Case-insensitive search by business unit name",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "description": "Field to sort by. `budget_used` is the fullest budget's share of its limit plus any active override, `budget_spent` the most spent on one budget, `rate_limit_used` the fuller of the token and request windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used. Usage sorts read the limits the row shows (an access profile's when one governs it), and rows with nothing to compare come last in either order.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "created_at",
+                "user_count",
+                "customer_count",
+                "budget_used",
+                "budget_spent",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests"
+              ]
+            }
+          },
+          {
+            "name": "sort_order",
+            "in": "query",
+            "description": "Sort direction",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
             }
           }
         ],
