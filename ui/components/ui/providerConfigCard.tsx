@@ -4,6 +4,7 @@ import { Label } from "@/components/ui/label";
 import { ModelSelector } from "@/components/ui/modelSelector";
 import MultiBudgetLines, { BudgetLineEntry } from "@/components/ui/multibudgets";
 import NumberAndSelect from "@/components/ui/numberAndSelect";
+import { TruncatedLabel } from "@/components/ui/truncatedLabel";
 import { budgetLinesLabel, money, shortPeriod, swatchClass } from "@/lib/budgetOutline";
 import { resetDurationOptions } from "@/lib/constants/governance";
 import { ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
@@ -354,9 +355,14 @@ export function ProviderConfigCard({
 											>
 												<span className="text-muted-foreground/50 shrink-0 text-sm">└</span>
 												<span className={cn("h-[7px] w-[7px] shrink-0 rounded-[2px]", swatchClass(mbIndex))} />
-												<span className="text-foreground/90 min-w-0 flex-1 truncate text-sm font-medium">
+												<TruncatedLabel
+													className="text-foreground/90 flex-1 text-sm font-medium"
+													tooltipSide="top"
+													tooltipClassName="pointer-events-none z-[110] max-w-sm font-mono break-all"
+													disableHoverableContent
+												>
 													{mb.model_name || t("providerConfigs.selectAModel")}
-												</span>
+												</TruncatedLabel>
 												<span className="text-muted-foreground shrink-0 text-sm whitespace-nowrap">
 													{budgetLinesLabel(mb.budgets, t("providerConfigs.noCap"))}
 												</span>
