@@ -35,6 +35,26 @@ const behaviours = {
 	"upstream-ok": () => completionResponse("upstream-ok"),
 	"upstream-zero-cost": () => completionResponse("upstream-zero-cost", { cost: 0 }),
 };
+// Model routers classify through this fixture so their tiers are fixed by the request: a request whose text
+// carries "TIER=SIMPLE", "TIER=MEDIUM" or "TIER=COMPLEX" (optionally "@<confidence>", as "TIER=COMPLEX@0.3") is
+// that tier to every classifier. The llm classifier's model "classify" answers {"tier": ...}, the decision
+// classifier's /v1/decisions answers its complexity_tier question, and /v1/embeddings embeds a text as a one-hot
+// vector on its tier, so a phrase and a request that carry one marker are identical and any other pair is
+// orthogonal. Text with no marker classifies as nothing: classify answers words no parser reads, a decision
+// answers a tier that does not exist, and the embedding lies on a fourth axis no phrase shares.
+const TIERS = ["SIMPLE", "MEDIUM", "COMPLEX"];
+const tierMarker = (text) => {
+	// Case-insensitive: the semantic classifier lowercases what it embeds.
+	const m = /TIER=(SIMPLE|MEDIUM|COMPLEX)(?:@([0-9.]+))?/i.exec(text);
+	return m ? { tier: m[1].toUpperCase(), confidence: m[2] !== undefined ? Number(m[2]) : 0.99 } : null;
+};
+const tierVector = (text) => {
+	const marker = tierMarker(String(text));
+	const vector = [0, 0, 0, 0];
+	vector[marker ? TIERS.indexOf(marker.tier) : 3] = 1;
+	return vector;
+};
+
 // upstream-slow answers as upstream-ok does, after SLOW_MS.
 behaviours["upstream-slow"] = () => ({ ...behaviours["upstream-ok"](), delayMs: SLOW_MS });
 // upstream-cut starts answering as upstream-ok does and drops the connection partway: a stream gets its first
@@ -163,7 +183,7 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
-	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages")) {
+	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages" && path !== "/v1/embeddings" && path !== "/v1/decisions")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}
 	const chunks = [];
@@ -227,6 +247,31 @@ const server = http.createServer((req, res) => {
 		const auth = req.headers.authorization;
 		if (auth !== undefined && auth !== "Bearer test-key") {
 			return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
+		}
+		const raw = Buffer.concat(chunks).toString("utf8");
+		if (path === "/v1/embeddings") {
+			const inputs = Array.isArray(parsed.input) ? parsed.input : [parsed.input];
+			return send(200, {}, JSON.stringify({
+				object: "list",
+				model,
+				data: inputs.map((input, index) => ({ object: "embedding", index, embedding: tierVector(input) })),
+				usage: { prompt_tokens: inputs.length, total_tokens: inputs.length },
+			}));
+		}
+		if (path === "/v1/decisions") {
+			const marker = tierMarker(raw);
+			const questions = Array.isArray(parsed.questions) ? parsed.questions : [];
+			return send(200, {}, JSON.stringify({
+				model,
+				answers: questions.map((q) => ({ type: q.type || "choice", name: q.name, choice: marker ? marker.tier : "UNKNOWN", confidence: marker ? marker.confidence : 0 })),
+				usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+			}));
+		}
+		if (model === "classify") {
+			const marker = tierMarker(raw);
+			const completion = JSON.parse(completionResponse(model).body);
+			completion.choices[0].message.content = marker ? JSON.stringify({ tier: marker.tier }) : "no idea";
+			return send(200, {}, JSON.stringify(completion));
 		}
 		if (model === "upstream-fixed-length-short" || model === "upstream-fixed-length-ok") {
 			// finish_reason makes this semantically complete even without [DONE].
