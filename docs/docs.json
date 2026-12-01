@@ -2665,6 +2665,38 @@
   },
   "redirects": [
     {
+      "source": "/features/mcp",
+      "destination": "/mcp/overview"
+    },
+    {
+      "source": "/enterprise/vault-support",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/integrations/vaults/aws-secrets-manager",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/integrations/vaults/azure-key-vault",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/integrations/vaults/hashicorp-vault",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/integrations/vaults/google-secret-manager",
+      "destination": "/enterprise/secret-management"
+    },
+    {
+      "source": "/benchmarks",
+      "destination": "/benchmarking/getting-started"
+    },
+    {
+      "source": "/features/custom-providers",
+      "destination": "/providers/custom-providers"
+    },
+    {
       "source": "/relays/access",
       "destination": "/features/governance/virtual-keys#relay-access"
     },
