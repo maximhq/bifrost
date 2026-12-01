@@ -3,8 +3,11 @@ package openai
 import (
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"testing"
 
+	"github.com/maximhq/bifrost/core/network/proxytest"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -167,12 +170,7 @@ func TestBuildChatFileFromFetch_SyntheticNameUsesFetchedMediaType(t *testing.T) 
 
 // Provider gating. Only OpenAI and Azure reject file_url, so nobody else should pay for a fetch.
 //
-// Note on coverage limits: the successful-fetch path cannot be exercised from a unit test.
-// FetchAndEncodeURL dials through network.SSRFSafeDialContext, which rejects every non-public
-// address unconditionally and has no test seam, so an httptest server on 127.0.0.1 is unreachable
-// by design. Weakening that guard to make a test pass would be a bad trade. What a fetch produces
-// once it succeeds is covered by the buildChatFileFromFetch tests above, which exercise the same
-// data URI and filename assembly this function applies to the block.
+// The fetch-failure test below uses a local provider proxy to serve a public target.
 func TestResolveChatFileURLs_OnlyFetchesForOpenAIAndAzure(t *testing.T) {
 	newReq := func() *OpenAIChatRequest {
 		return &OpenAIChatRequest{Messages: []OpenAIMessage{{
@@ -225,6 +223,43 @@ func TestResolveChatFileURLs_ReportsFetchFailure(t *testing.T) {
 		"the error should name the document that could not be fetched")
 	assert.Contains(t, err.Error(), "messages[0].content[0]",
 		"and locate it in the request, since a message can carry several documents")
+}
+
+// TestResolveChatFileURLs_RedactsOversizedURL checks the fetch error reported to callers and tracing.
+func TestResolveChatFileURLs_RedactsOversizedURL(t *testing.T) {
+	proxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("oversized"))
+	})
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	ctx = ctx.WithProviderDownloads(&schemas.ProviderConfig{
+		ProxyConfig:   &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(proxy.URL)},
+		NetworkConfig: schemas.NetworkConfig{MaxRemoteFileSizeBytes: 4},
+	})
+	for _, provider := range []schemas.ModelProvider{schemas.OpenAI, schemas.Azure} {
+		t.Run(string(provider), func(t *testing.T) {
+			file := &schemas.ChatInputFile{FileURL: new("http://test-user:test-password@203.0.113.10/missing.pdf?sig=test-token#fragment")}
+			req := &OpenAIChatRequest{Messages: []OpenAIMessage{{
+				Role: schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{
+					{Type: schemas.ChatContentBlockTypeFile, File: file},
+				}},
+			}}}
+			err := ResolveChatFileURLs(ctx, provider, req)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "messages[0].content[0]")
+			mapped := providerUtils.NewBifrostOperationError(schemas.ErrRequestBodyConversion, err)
+			require.NotNil(t, mapped.Error)
+			assert.Equal(t, new(http.StatusRequestEntityTooLarge), mapped.StatusCode)
+			for _, message := range []string{err.Error(), mapped.Error.Message} {
+				assert.Contains(t, message, "http://203.0.113.10/missing.pdf")
+				assert.Contains(t, message, "exceeds 4-byte limit")
+				for _, private := range []string{"test-user", "test-password", "sig=", "test-token", "fragment"} {
+					assert.NotContains(t, message, private)
+				}
+			}
+		})
+	}
 }
 
 // TestResolveChatFileURLsForwardsUnfetchableSchemes: bifrost inlines only what it can

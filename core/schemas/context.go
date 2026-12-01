@@ -18,7 +18,7 @@ var NoDeadline time.Time
 // assert the type before indexing: SetValue/ClearValue/GetAndSetValue accept any,
 // and indexing a map with a non-comparable key (slice, map, func) would panic.
 var reservedKeys = map[BifrostContextKey]struct{}{
-	BifrostContextKeyStreamUsageProvisional:      {},
+	BifrostContextKeyStreamUsageProvisional:  {},
 	BifrostContextKeyVirtualKey:              {},
 	BifrostContextKeyAPIKeyName:              {},
 	BifrostContextKeyAPIKeyID:                {},
@@ -60,6 +60,7 @@ var reservedKeys = map[BifrostContextKey]struct{}{
 	BifrostContextKeyRequestedProvider:       {},
 	BifrostContextKeyRequestedModel:          {},
 	BifrostContextKeyProviderProxyConfig:     {},
+	BifrostContextKeyMaxRemoteFileSizeBytes:  {},
 	BifrostContextKeyMCPInboundBearer:        {},
 	BifrostContextKeyOpencodeSession:         {},
 	BifrostContextKeyAuthCredential:          {},
@@ -113,6 +114,7 @@ type BifrostContext struct {
 	trustedValues         map[any]any      // read only by a holder of the key; see SetTrustedValue
 	valuesMu              sync.RWMutex
 	blockRestrictedWrites atomic.Bool
+	directDownloads       atomic.Bool           // A default worker masks reserved download keys on its request root.
 	grant                 atomic.Pointer[Grant] // what the request has been granted; installed by the transport, root contexts only
 
 	// Plugin scoping fields
@@ -120,6 +122,38 @@ type BifrostContext struct {
 	pluginLogs    atomic.Pointer[pluginLogStore] // Shared log store; lazily initialized on root, shared by scoped contexts
 	valueDelegate *BifrostContext                // For scoped contexts: delegate Value/SetValue to this root context
 	scopeSpanID   string                         // For scoped contexts: parent span for spans the plugin starts, read in place of the root's
+	remoteFiles   *remoteFileSettings            // Immutable on a provider attempt; other request state is shared.
+}
+
+type remoteFileSettings struct {
+	proxy *ProxyConfig
+	limit int64
+}
+
+// WithProviderDownloads binds attachment fetches to this provider, including fetches
+// made after another attempt starts. With defaults the request normally needs no view.
+func (bc *BifrostContext) WithProviderDownloads(config *ProviderConfig) *BifrostContext {
+	var proxy *ProxyConfig
+	var limit int64
+	if config != nil {
+		proxy, limit = config.ProxyConfig, config.NetworkConfig.MaxRemoteFileSizeBytes
+	}
+	if proxy == nil && limit == 0 && bc.valueDelegate == nil {
+		// Configured workers always have their own immutable view. A default
+		// worker can mask inherited settings on the shared root without a lookup.
+		bc.directDownloads.Store(true)
+		return bc
+	}
+	return &BifrostContext{parent: bc, done: bc.done, valueDelegate: bc, remoteFiles: &remoteFileSettings{proxy: proxy, limit: limit}}
+}
+
+// requestOwner keeps cancellation, plugin logs and write guards on the original
+// request while a provider or one of its hooks is using an attempt's download settings.
+func (bc *BifrostContext) requestOwner() *BifrostContext {
+	for bc.remoteFiles != nil {
+		bc = bc.valueDelegate
+	}
+	return bc
 }
 
 // NewBifrostContext creates a new BifrostContext with the given parent context and deadline.
@@ -136,7 +170,7 @@ func NewBifrostContext(parent context.Context, deadline time.Time) *BifrostConte
 	// Pointing the derived parent at the long-lived root avoids that race.
 	for {
 		bc, ok := parent.(*BifrostContext)
-		if !ok || bc.valueDelegate == nil {
+		if !ok || bc.valueDelegate == nil || bc.remoteFiles != nil {
 			break
 		}
 		parent = bc.valueDelegate
@@ -317,17 +351,17 @@ func (bc *BifrostContext) inheritedGrant() Grant {
 
 // BlockRestrictedWrites returns true if restricted writes are blocked.
 func (bc *BifrostContext) BlockRestrictedWrites() {
-	bc.blockRestrictedWrites.Store(true)
+	bc.requestOwner().blockRestrictedWrites.Store(true)
 }
 
 // UnblockRestrictedWrites unblocks restricted writes.
 func (bc *BifrostContext) UnblockRestrictedWrites() {
-	bc.blockRestrictedWrites.Store(false)
+	bc.requestOwner().blockRestrictedWrites.Store(false)
 }
 
 // Cancel cancels the context, closing the Done channel and setting the error to context.Canceled.
 func (bc *BifrostContext) Cancel() {
-	bc.cancel(context.Canceled)
+	bc.requestOwner().cancel(context.Canceled)
 }
 
 // watchCancellation monitors for deadline expiration and parent cancellation.
@@ -440,6 +474,22 @@ func (bc *BifrostContext) Err() error {
 // Otherwise checks the internal userValues map, then delegates to the parent context.
 func (bc *BifrostContext) Value(key any) any {
 	if bc.valueDelegate != nil {
+		if settings := bc.remoteFiles; settings != nil {
+			switch key {
+			case BifrostContextKeyProviderProxyConfig:
+				if settings.proxy == nil {
+					return nil
+				}
+				return settings.proxy
+			case BifrostContextKeyMaxRemoteFileSizeBytes:
+				if settings.limit == 0 {
+					return nil
+				}
+				return settings.limit
+			case bifrostContextSelfKey{}:
+				return bc
+			}
+		}
 		if bc.scopeSpanID != "" && key == BifrostContextKeySpanID {
 			return bc.scopeSpanID
 		}
@@ -447,8 +497,13 @@ func (bc *BifrostContext) Value(key any) any {
 	}
 	// A scoped context never reaches this line - it returned via its delegate above - so bc is
 	// already the root here. See bifrostContextSelfKey and inheritedGrant.
-	if _, ok := key.(bifrostContextSelfKey); ok {
+	switch key {
+	case bifrostContextSelfKey{}:
 		return bc
+	case BifrostContextKeyProviderProxyConfig, BifrostContextKeyMaxRemoteFileSizeBytes:
+		if bc.directDownloads.Load() {
+			return nil
+		}
 	}
 	bc.valuesMu.RLock()
 	if val, ok := bc.userValues[key]; ok {
@@ -807,6 +862,10 @@ func (bc *BifrostContext) GetUserValues() map[any]any {
 	}
 	bc.valuesMu.RUnlock()
 
+	if bc.remoteFiles != nil || bc.directDownloads.Load() {
+		result[BifrostContextKeyProviderProxyConfig] = bc.Value(BifrostContextKeyProviderProxyConfig)
+		result[BifrostContextKeyMaxRemoteFileSizeBytes] = bc.Value(BifrostContextKeyMaxRemoteFileSizeBytes)
+	}
 	return result
 }
 
@@ -848,12 +907,24 @@ func (bc *BifrostContext) TrustedValue(key any) any {
 
 // GetParentCtxWithUserValues returns a copy of the parent context with all user-set values merged in.
 func (bc *BifrostContext) GetParentCtxWithUserValues() context.Context {
-	parentCtx := bc.parent
-	bc.valuesMu.RLock()
-	for k, v := range bc.userValues {
-		parentCtx = context.WithValue(parentCtx, k, v)
+	var parentCtx context.Context
+	if bc.remoteFiles != nil {
+		parentCtx = bc.valueDelegate.GetParentCtxWithUserValues()
+	} else {
+		parentCtx = bc.parent
+		bc.valuesMu.RLock()
+		for k, v := range bc.userValues {
+			parentCtx = context.WithValue(parentCtx, k, v)
+		}
+		bc.valuesMu.RUnlock()
 	}
-	bc.valuesMu.RUnlock()
+	if bc.remoteFiles != nil || bc.directDownloads.Load() {
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		parentCtx = context.WithValue(parentCtx, BifrostContextKeyProviderProxyConfig, bc.Value(BifrostContextKeyProviderProxyConfig))
+		parentCtx = context.WithValue(parentCtx, BifrostContextKeyMaxRemoteFileSizeBytes, bc.Value(BifrostContextKeyMaxRemoteFileSizeBytes))
+	}
 	return parentCtx
 }
 
@@ -1159,10 +1230,11 @@ func AppendToContextList[T comparable](ctx *BifrostContext, key BifrostContextKe
 // idiomatic Go context handling (the stdlib context types are not pooled
 // either) and keeps the lifecycle race-free without atomics.
 func (bc *BifrostContext) WithPluginScope(name *string) *BifrostContext {
+	owner := bc.requestOwner()
 	// Lazily initialize the plugin log store on the root context (CAS to avoid race)
-	if bc.pluginLogs.Load() == nil {
+	if owner.pluginLogs.Load() == nil {
 		newStore := pluginLogStorePool.Get().(*pluginLogStore)
-		if !bc.pluginLogs.CompareAndSwap(nil, newStore) {
+		if !owner.pluginLogs.CompareAndSwap(nil, newStore) {
 			// Another goroutine initialized first — return unused store to pool
 			pluginLogStorePool.Put(newStore)
 		}
@@ -1174,7 +1246,10 @@ func (bc *BifrostContext) WithPluginScope(name *string) *BifrostContext {
 		pluginScope:   name,
 		valueDelegate: bc,
 	}
-	scoped.pluginLogs.Store(bc.pluginLogs.Load())
+	if bc.remoteFiles != nil || bc.directDownloads.Load() {
+		scoped.parent = bc
+	}
+	scoped.pluginLogs.Store(owner.pluginLogs.Load())
 	return scoped
 }
 
@@ -1240,7 +1315,7 @@ func (bc *BifrostContext) Log(level LogLevel, msg string) {
 // GetPluginLogs returns a deep copy of all accumulated plugin log entries.
 // Thread-safe. Returns nil if no logs have been recorded.
 func (bc *BifrostContext) GetPluginLogs() []PluginLogEntry {
-	store := bc.pluginLogs.Load()
+	store := bc.requestOwner().pluginLogs.Load()
 	if store == nil {
 		return nil
 	}
@@ -1258,6 +1333,7 @@ func (bc *BifrostContext) GetPluginLogs() []PluginLogEntry {
 // without draining or copying. Lets hot callers skip a tracer lookup when
 // there is nothing to attach, while still leaving the buffer intact.
 func (bc *BifrostContext) HasPluginLogs() bool {
+	bc = bc.requestOwner()
 	if bc.valueDelegate != nil {
 		return false // scoped contexts share the store but must not drain it
 	}
@@ -1275,6 +1351,7 @@ func (bc *BifrostContext) HasPluginLogs() bool {
 // Returns nil if no logs have been recorded.
 // This should be called once on the root context after all plugin hooks have completed.
 func (bc *BifrostContext) DrainPluginLogs() []PluginLogEntry {
+	bc = bc.requestOwner()
 	if bc.valueDelegate != nil {
 		return nil // scoped contexts must not drain the shared log store
 	}

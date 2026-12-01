@@ -113,10 +113,9 @@ func (m *ChannelMessage) claimDelivery() bool {
 // about to enter) the buffer and the caller must receive it, since no one else
 // will. After a successful abandon nobody on this side may touch the message
 // again, this function included: the moment the CAS lands the worker owns the
-// message and may release it (and nil its fields) concurrently, so everything the
-// abandon needs is read before the swap.
-func (m *ChannelMessage) abandonDelivery() bool {
-	ctx := m.Context
+// message and may release it concurrently. The caller supplies its own context
+// because the worker can already be using a different provider-scoped view.
+func (m *ChannelMessage) abandonDelivery(ctx *schemas.BifrostContext) bool {
 	if !m.handoff.CompareAndSwap(handoffOpen, handoffAbandoned) {
 		return false
 	}
@@ -5197,6 +5196,9 @@ func (bifrost *Bifrost) UpdateMCPMaxProtocolVersion(version string) error {
 
 // createBaseProvider creates a provider based on the base provider type
 func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, config *schemas.ProviderConfig) (schemas.Provider, error) {
+	if err := config.NetworkConfig.ValidateRemoteFileSizeLimit(); err != nil {
+		return nil, err
+	}
 	// Determine which provider type to create
 	targetProviderKey := providerKey
 
@@ -5309,6 +5311,9 @@ func (bifrost *Bifrost) createBaseProvider(providerKey schemas.ModelProvider, co
 // It initializes the request queue and starts worker goroutines for processing requests.
 // Note: This function assumes the caller has already acquired the appropriate mutex for the provider.
 func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, config *schemas.ProviderConfig) error {
+	if err := config.NetworkConfig.ValidateRemoteFileSizeLimit(); err != nil {
+		return err
+	}
 	// Create ProviderQueue with lifecycle management
 	pq := &ProviderQueue{
 		queue:      make(chan *ChannelMessage, config.ConcurrencyAndBufferSize.BufferSize),
@@ -6772,7 +6777,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	case bifrostErrVal := <-msg.Err:
 		return onError(bifrostErrVal)
 	case <-ctx.Done():
-		if !msg.abandonDelivery() {
+		if !msg.abandonDelivery(ctx) {
 			// The worker claimed delivery first: the value is in (or about to enter)
 			// the buffer and nobody else will read it. Take it and finish normally so
 			// it is billed and logged exactly once (#6972). The send is buffered and
@@ -7107,7 +7112,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	case bifrostErrVal := <-msg.Err:
 		return onError(bifrostErrVal)
 	case <-ctx.Done():
-		if !msg.abandonDelivery() {
+		if !msg.abandonDelivery(ctx) {
 			// The worker claimed delivery first, so the value is (or is about to be)
 			// buffered and only this side will read it. Same handoff as tryRequest.
 			select {
@@ -8311,19 +8316,6 @@ func applyRawCaptureSignals(ctx *schemas.BifrostContext, config *schemas.Provide
 	ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, effectiveStore)
 }
 
-// applyProviderProxySignal publishes the serving provider's proxy config on ctx so
-// fetches made on the provider's behalf from deep inside its converters (image and
-// document URLs, via providerUtils.FetchAndEncodeURL) leave through the same proxy
-// as its inference traffic. Written on every attempt, nil included: a fallback to a
-// provider with a different proxy, or none, must never inherit the previous one.
-func applyProviderProxySignal(ctx *schemas.BifrostContext, config *schemas.ProviderConfig) {
-	var proxyConfig *schemas.ProxyConfig
-	if config != nil {
-		proxyConfig = config.ProxyConfig
-	}
-	ctx.SetValue(schemas.BifrostContextKeyProviderProxyConfig, proxyConfig)
-}
-
 // requestWorker handles incoming requests from the queue for a specific provider.
 // It manages retries, error handling, and response processing.
 func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas.ProviderConfig, pq *ProviderQueue, waitGroup *sync.WaitGroup) {
@@ -8366,6 +8358,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// base-provider resolution, and raw-capture flag computation (~a dozen ctx writes)
 		// the worker does between dequeue and key acquisition. No early exits in this
 		// block, so a single span pair is safe; closed just before key acquisition below.
+		req.Context = req.Context.WithProviderDownloads(config)
 		workerSetupSpan := bifrost.startCoreSpan(req.Context, "worker-setup")
 		_, model, _ := req.BifrostRequest.GetRequestFields()
 
@@ -8647,7 +8640,6 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				injectedTools := bifrost.injectedToolsForAttempt(req.Context, config, &req.BifrostRequest, baseProvider, resolvedModel)
 				injectedTools = clearAnthropicPassthroughForInjectedTools(req.Context, injectedTools, &req.BifrostRequest)
 				applyRawCaptureSignals(req.Context, config)
-				applyProviderProxySignal(req.Context, config)
 				// Snapshot per-attempt so postHookRunner doesn't observe a later retry's
 				// alias while this attempt's provider goroutine is still emitting chunks.
 				attemptResolvedModel := resolvedModel
@@ -8795,7 +8787,6 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				injectedTools := bifrost.injectedToolsForAttempt(req.Context, config, &req.BifrostRequest, baseProvider, resolvedModel)
 				injectedTools = clearAnthropicPassthroughForInjectedTools(req.Context, injectedTools, &req.BifrostRequest)
 				applyRawCaptureSignals(req.Context, config)
-				applyProviderProxySignal(req.Context, config)
 				attemptRoutingInfo = schemas.BuildRoutingInfo(req.Context, provider.GetProviderKey(), originalModelRequested, k)
 				if injectedTools != nil {
 					return bifrost.runInjectedTools(provider, config, req, k, injectedTools)

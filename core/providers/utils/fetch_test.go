@@ -1,13 +1,18 @@
 package utils
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,7 +21,511 @@ import (
 
 	"github.com/maximhq/bifrost/core/network/proxytest"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/valyala/fasthttp"
 )
+
+// The configured proxy serves a public target locally, preserving the production
+// SSRF checks. Raw responses exercise length, chunked and close-delimited framing.
+func fetchSizeTestProxy(t testing.TB) *schemas.ProxyConfig {
+	t.Helper()
+	chunk := strings.Repeat("x", 32<<10)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "expected CONNECT", 400)
+			return
+		}
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, err := conn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
+			return
+		}
+		req, err := http.ReadRequest(bufio.NewReader(rw))
+		if err != nil {
+			return
+		}
+		parts := strings.Split(strings.Trim(req.URL.Path, "/"), "/")
+		if len(parts) != 2 {
+			return
+		}
+		size, err := strconv.Atoi(parts[1])
+		if err != nil {
+			return
+		}
+		if parts[0] == "redirect" {
+			fmt.Fprintf(conn, "HTTP/1.1 307 Temporary Redirect\r\nLocation: /length/%d\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", size)
+			return
+		}
+		fmt.Fprint(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nConnection: close\r\n")
+		switch parts[0] {
+		case "length":
+			fmt.Fprintf(conn, "Content-Length: %d\r\n\r\n", size)
+		case "chunked":
+			fmt.Fprintf(conn, "Transfer-Encoding: chunked\r\n\r\n%x\r\n", size)
+		case "close":
+			fmt.Fprint(conn, "\r\n")
+		}
+		for size > 0 {
+			n, err := io.WriteString(conn, chunk[:min(size, len(chunk))])
+			if err != nil {
+				return
+			}
+			size -= n
+		}
+		if parts[0] == "chunked" {
+			fmt.Fprint(conn, "\r\n0\r\n\r\n")
+		}
+	}))
+	t.Cleanup(server.Close)
+	return &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(server.URL)}
+}
+
+// TestFetchAndEncodeURL_ConfigurableLimit checks size boundaries across HTTP framing modes and downloads above the default cap.
+func TestFetchAndEncodeURL_ConfigurableLimit(t *testing.T) {
+	proxy := fetchSizeTestProxy(t)
+	for _, mode := range []string{"length", "chunked", "close"} {
+		for _, size := range []int{15, 16, 17, 18} {
+			t.Run(fmt.Sprintf("%s/%d", mode, size), func(t *testing.T) {
+				ctx := context.WithValue(t.Context(), schemas.BifrostContextKeyProviderProxyConfig, proxy)
+				ctx = context.WithValue(ctx, schemas.BifrostContextKeyMaxRemoteFileSizeBytes, int64(16))
+				mediaType, encoded, err := FetchAndEncodeURL(ctx, fmt.Sprintf("http://203.0.113.10/%s/%d?sig=secret", mode, size))
+				if size > 16 {
+					if err == nil || !strings.Contains(err.Error(), "exceeds 16-byte limit") {
+						t.Fatalf("expected size rejection, got %v", err)
+					}
+					if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "sig=") {
+						t.Fatal("error leaked the signed URL")
+					}
+					if encoded != "" {
+						t.Fatal("oversized resource returned data")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mediaType != "application/pdf" || encoded != base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", size))) {
+					t.Fatal("download content changed")
+				}
+			})
+		}
+	}
+
+	// A real body above the historical cap verifies both the HTTP client's bound
+	// and the final reader check, not just which limit appears in an error.
+	for _, limit := range []int64{0, 64 << 20} {
+		ctx := context.WithValue(t.Context(), schemas.BifrostContextKeyProviderProxyConfig, proxy)
+		ctx = context.WithValue(ctx, schemas.BifrostContextKeyMaxRemoteFileSizeBytes, limit)
+		size := int(schemas.DefaultMaxRemoteFileSizeBytes + 1)
+		_, encoded, err := FetchAndEncodeURL(ctx, fmt.Sprintf("http://203.0.113.10/length/%d", size))
+		if limit == 0 {
+			if err == nil || !strings.Contains(err.Error(), "exceeds 26214400-byte limit") {
+				t.Fatalf("default cap: %v", err)
+			}
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded)))
+			if err != nil || n != int64(size) {
+				t.Fatalf("decoded %d of %d bytes: %v", n, size, err)
+			}
+		}
+	}
+}
+
+// TestFetchAndEncodeURL_FinalResponseLimit charges the attachment size only on
+// successful responses. Larger redirect and error pages must preserve their HTTP meaning.
+func TestFetchAndEncodeURL_FinalResponseLimit(t *testing.T) {
+	const limit = 1024
+	const target = "http://203.0.113.10"
+	small := strings.Repeat("x", limit/2)
+	large := strings.Repeat("x", limit+1)
+	var largeHits atomic.Int32
+	proxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redirect/small", "/redirect/large":
+			w.Header().Set("Location", strings.TrimPrefix(r.URL.Path, "/redirect"))
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			_, _ = io.WriteString(w, strings.Repeat("r", 2*limit))
+		case "/small":
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = io.WriteString(w, small)
+		case "/large":
+			largeHits.Add(1)
+			_, _ = io.WriteString(w, large)
+		default:
+			http.Error(w, strings.Repeat("e", 2*limit), http.StatusNotFound)
+		}
+	})
+	ctx := context.WithValue(t.Context(), schemas.BifrostContextKeyProviderProxyConfig, &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(proxy.URL)})
+	ctx = context.WithValue(ctx, schemas.BifrostContextKeyMaxRemoteFileSizeBytes, int64(limit))
+	t.Run("redirect to a small file", func(t *testing.T) {
+		media, data, err := FetchAndEncodeURL(ctx, target+"/redirect/small")
+		if err != nil || media != "application/pdf" || data != base64.StdEncoding.EncodeToString([]byte(small)) {
+			t.Fatalf("redirected attachment: media %q, %d encoded bytes, err %v", media, len(data), err)
+		}
+	})
+	t.Run("redirect to a large file", func(t *testing.T) {
+		_, _, err := FetchAndEncodeURL(ctx, target+"/redirect/large")
+		var tooLarge *remoteFileSizeLimitError
+		if !errors.As(err, &tooLarge) || largeHits.Load() != 1 {
+			t.Fatalf("expected the final attachment to exceed the limit: %d final requests, err %v", largeHits.Load(), err)
+		}
+	})
+	t.Run("large error page", func(t *testing.T) {
+		_, _, err := FetchAndEncodeURL(ctx, target+"/missing")
+		if err == nil || !strings.Contains(err.Error(), "non-2xx status 404") {
+			t.Fatalf("expected the attachment server's 404, got %v", err)
+		}
+	})
+}
+
+// TestFetchAndEncodeURL_SharedDownloadBudget holds response bodies open across
+// two provider proxies, as they would be while their callers encode the data.
+func TestFetchAndEncodeURL_SharedDownloadBudget(t *testing.T) {
+	const half = schemas.MaxRemoteFileSizeBytesUpperBound / 2
+	const resource = "http://203.0.113.10/length/1"
+	first := context.WithValue(t.Context(), schemas.BifrostContextKeyProviderProxyConfig, fetchSizeTestProxy(t))
+	second := context.WithValue(t.Context(), schemas.BifrostContextKeyProviderProxyConfig, fetchSizeTestProxy(t))
+	open := func(ctx context.Context) io.ReadCloser {
+		t.Helper()
+		client, _, err := fetchClientFor(context.WithValue(ctx, schemas.BifrostContextKeyMaxRemoteFileSizeBytes, half))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, resource, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp.Body
+	}
+	expectWait := func(limit int64) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.WithValue(second, schemas.BifrostContextKeyMaxRemoteFileSizeBytes, limit), 150*time.Millisecond)
+		defer cancel()
+		if _, _, err := FetchAndEncodeURL(ctx, resource); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected download to wait for the shared budget, got %v", err)
+		}
+	}
+	a, b := open(first), open(second)
+	for _, size := range []int{17, 32} {
+		ctx, cancel := context.WithTimeout(context.WithValue(second, schemas.BifrostContextKeyMaxRemoteFileSizeBytes, int64(16)), time.Second)
+		_, _, err := FetchAndEncodeURL(ctx, fmt.Sprintf("http://203.0.113.10/length/%d", size))
+		cancel()
+		var tooLarge *remoteFileSizeLimitError
+		if !errors.As(err, &tooLarge) || tooLarge.maxBytes != 16 {
+			t.Errorf("declared %d bytes with no capacity: expected the 16-byte size error, got %v", size, err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(second, time.Second)
+	_, empty, err := FetchAndEncodeURL(ctx, "http://203.0.113.10/length/0")
+	cancel()
+	if err != nil || empty != "" {
+		t.Errorf("empty attachment with no capacity: %q, %v", empty, err)
+	}
+	expectWait(1)
+	a.Close()
+	a.Close() // A net/http body may be closed more than once.
+	expectWait(2 * half)
+	b.Close()
+	full, cancel := context.WithTimeout(context.WithValue(first, schemas.BifrostContextKeyMaxRemoteFileSizeBytes, 2*half), 3*time.Second)
+	defer cancel()
+	oversized := fmt.Sprintf("http://203.0.113.10/length/%d", 2*half+2)
+	var tooLarge *remoteFileSizeLimitError
+	if _, _, err := FetchAndEncodeURL(full, oversized); !errors.As(err, &tooLarge) {
+		t.Fatalf("expected the oversized body to be rejected, got %v", err)
+	}
+	if _, got, err := FetchAndEncodeURL(full, "http://203.0.113.10/redirect/1"); err != nil || got != "eA==" {
+		t.Fatalf("download after an oversized body and redirect: %q, %v", got, err)
+	}
+}
+
+// TestFetchAndEncodeURL_BudgetBeforeBodyRead uses an unbuffered pipe so the
+// server can tell whether the downloader has started accepting attachment bytes.
+func TestFetchAndEncodeURL_BudgetBeforeBodyRead(t *testing.T) {
+	const full = schemas.MaxRemoteFileSizeBytesUpperBound
+	setup, stopSetup := context.WithTimeout(t.Context(), 2*time.Second)
+	defer stopSetup()
+	if err := remoteFileDownloads.Acquire(setup, full); err != nil {
+		t.Fatalf("could not reserve the full download budget for test setup: %v", err)
+	}
+	defer remoteFileDownloads.Release(full)
+	client := newFetchClient(nil, 1)
+	local, peer := net.Pipe()
+	defer peer.Close()
+	client.Transport.(*fasthttpRoundTripper).client.Dial = func(string) (net.Conn, error) { return local, nil }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://203.0.113.10/document", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		resp, err := client.Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	peer.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := http.ReadRequest(bufio.NewReader(peer)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(peer, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	peer.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+	if n, err := io.WriteString(peer, "x"); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("download read body bytes with no budget: %d, %v", n, err)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiting fetch returned %v", err)
+	}
+}
+
+// pausedFetchTransport keeps the worker alive after it has buffered a response.
+type pausedFetchTransport struct {
+	fasthttp.RoundTripper
+	pause func()
+}
+
+// RoundTrip pauses between the body read and the worker handing its response back.
+func (p pausedFetchTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Request, resp *fasthttp.Response) (bool, error) {
+	retry, err := p.RoundTripper.RoundTrip(hc, req, resp)
+	p.pause()
+	return retry, err
+}
+
+// TestFetchAndEncodeURL_CanceledWorkerBudget checks that cancellation during
+// dialing leaves capacity for other providers, while buffered bytes stay charged.
+func TestFetchAndEncodeURL_CanceledWorkerBudget(t *testing.T) {
+	const limit = schemas.MaxRemoteFileSizeBytesUpperBound
+	const resource = "http://203.0.113.10/length/1"
+	for _, phase := range []string{"dial", "buffered"} {
+		t.Run(phase, func(t *testing.T) {
+			client := newFetchClient(fetchSizeTestProxy(t), limit)
+			fast := client.Transport.(*fasthttpRoundTripper).client
+			started, finish := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(finish) })
+			defer release()
+			pause := func() {
+				close(started)
+				<-finish
+			}
+			if phase == "dial" {
+				fast.Dial = func(string) (net.Conn, error) {
+					pause()
+					return nil, errors.New("dial stopped")
+				}
+			} else {
+				fast.Transport = pausedFetchTransport{fast.Transport, pause}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, resource, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				resp, err := client.Do(req)
+				if resp != nil {
+					resp.Body.Close()
+				}
+				done <- err
+			}()
+			<-started
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled fetch: %v", err)
+			}
+			other := context.WithValue(t.Context(), schemas.BifrostContextKeyProviderProxyConfig, fetchSizeTestProxy(t))
+			other = context.WithValue(other, schemas.BifrostContextKeyMaxRemoteFileSizeBytes, limit)
+			queued, stop := context.WithTimeout(other, 300*time.Millisecond)
+			defer stop()
+			_, _, err = FetchAndEncodeURL(queued, resource)
+			if phase == "dial" && err != nil {
+				t.Fatalf("a canceled dial held the download budget: %v", err)
+			}
+			if phase == "buffered" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("buffered bytes lost their reservation: %v", err)
+			}
+			release()
+			if _, _, err := FetchAndEncodeURL(other, resource); err != nil {
+				t.Fatalf("download after worker exit: %v", err)
+			}
+		})
+	}
+}
+
+// TestFetchClientFor_LimitIsolation checks client caching isolates effective limits and rejects invalid overrides.
+func TestFetchClientFor_LimitIsolation(t *testing.T) {
+	proxy := &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://127.0.0.1:3128")}
+	for _, pc := range []*schemas.ProxyConfig{nil, proxy} {
+		ctx := context.WithValue(t.Context(), schemas.BifrostContextKeyProviderProxyConfig, pc)
+		var previous *http.Client
+		for _, limit := range []int64{0, 64 << 20, 8} {
+			ctx := context.WithValue(ctx, schemas.BifrostContextKeyMaxRemoteFileSizeBytes, limit)
+			client, effective, err := fetchClientFor(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := limit
+			if want == 0 {
+				want = schemas.DefaultMaxRemoteFileSizeBytes
+			}
+			if effective != want || client.Transport.(*fasthttpRoundTripper).client.MaxResponseBodySize != int(want)+1 {
+				t.Fatal("client and reader limits disagree")
+			}
+			if previous == client {
+				t.Fatal("different limits shared a client")
+			}
+			previous = client
+			var wg sync.WaitGroup
+			for range 16 {
+				wg.Go(func() {
+					got, n, err := fetchClientFor(ctx)
+					if err != nil || got != client || n != want {
+						t.Error("concurrent fetch used another limit")
+					}
+				})
+			}
+			wg.Wait()
+		}
+	}
+	for _, limit := range []int64{-1, schemas.MaxRemoteFileSizeBytesUpperBound + 1} {
+		ctx := context.WithValue(t.Context(), schemas.BifrostContextKeyMaxRemoteFileSizeBytes, limit)
+		if client, _, err := fetchClientFor(ctx); err == nil || client != nil {
+			t.Fatal("invalid limit must not create a client")
+		}
+	}
+}
+
+// TestFetchClientFor_BoundsCacheAcrossLimitUpdates checks repeated provider updates
+// evict old clients without changing a client already borrowed for a request.
+func TestFetchClientFor_BoundsCacheAcrossLimitUpdates(t *testing.T) {
+	proxy := &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://fetch-limit-cache.example:3128")}
+	ctx := context.WithValue(t.Context(), schemas.BifrostContextKeyProviderProxyConfig, proxy)
+	clientFor := func(limit int64) *http.Client {
+		t.Helper()
+		attempt := context.WithValue(ctx, schemas.BifrostContextKeyMaxRemoteFileSizeBytes, limit)
+		client, resolved, err := fetchClientFor(attempt)
+		if err != nil || client == nil || resolved != limit {
+			t.Fatalf("fetch client for %d bytes: got limit %d, err %v", limit, resolved, err)
+		}
+		return client
+	}
+	first := clientFor(1)
+	for limit := int64(2); limit <= 128; limit++ {
+		clientFor(limit)
+	}
+	latest := clientFor(129)
+	if clientFor(129) != latest {
+		t.Fatal("a recently cached limit did not reuse its client")
+	}
+	if clientFor(1) == first {
+		t.Fatal("obsolete client remained cached after 128 newer limits")
+	}
+	if first.Transport.(*fasthttpRoundTripper).client.MaxResponseBodySize != 2 {
+		t.Fatal("eviction changed the borrowed client's transport bound")
+	}
+}
+
+// TestFetchAndEncodeURL_ConfiguredLimitKeepsProtections checks custom limits preserve private-address rejection and cancellation.
+func TestFetchAndEncodeURL_ConfiguredLimitKeepsProtections(t *testing.T) {
+	ctx := context.WithValue(t.Context(), schemas.BifrostContextKeyMaxRemoteFileSizeBytes, int64(64<<20))
+	for _, resource := range []string{"http://127.0.0.1/private", "http://169.254.169.254/latest/meta-data/"} {
+		if _, _, err := FetchAndEncodeURL(ctx, resource); err == nil || !strings.Contains(err.Error(), "non-public address") {
+			t.Fatalf("configured cap bypassed SSRF protection for %s: %v", resource, err)
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := FetchAndEncodeURL(canceled, "http://203.0.113.10/document.pdf"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("configured cap ignored cancellation: %v", err)
+	}
+}
+
+// BenchmarkFetchAndEncodeURL exercises real downloads. The large cases keep all
+// four encoded results alive until both provider proxies have finished.
+func BenchmarkFetchAndEncodeURL(b *testing.B) {
+	for _, tc := range []struct {
+		name     string
+		size     int64
+		requests int
+	}{
+		{"64KiB", 64 << 10, 1},
+		{"two-providers-64MiB", 64 << 20, 4},
+		{"two-providers-128MiB", 128 << 20, 4},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var ctxs [2]context.Context
+			for i := range ctxs {
+				ctx := context.WithValue(b.Context(), schemas.BifrostContextKeyProviderProxyConfig, fetchSizeTestProxy(b))
+				ctxs[i] = context.WithValue(ctx, schemas.BifrostContextKeyMaxRemoteFileSizeBytes, tc.size)
+			}
+			var resources []string
+			for _, framing := range []string{"length", "chunked", "close", "length"}[:tc.requests] {
+				resources = append(resources, fmt.Sprintf("http://203.0.113.10/%s/%d", framing, tc.size))
+			}
+			b.SetBytes(tc.size * int64(tc.requests))
+			b.ReportAllocs()
+			for b.Loop() {
+				results := make([]string, tc.requests)
+				var wg sync.WaitGroup
+				for i := range results {
+					wg.Go(func() {
+						var err error
+						_, results[i], err = FetchAndEncodeURL(ctxs[i%len(ctxs)], resources[i])
+						if err != nil {
+							b.Error(err)
+						}
+					})
+				}
+				wg.Wait()
+				for _, result := range results {
+					if len(result) != base64.StdEncoding.EncodedLen(int(tc.size)) {
+						b.Fatal("incomplete download")
+					}
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkFetchClientFor measures cached client lookup for direct and proxied downloads.
+func BenchmarkFetchClientFor(b *testing.B) {
+	for _, name := range []string{"direct", "proxy"} {
+		b.Run(name, func(b *testing.B) {
+			var ctx context.Context = context.Background()
+			if name == "proxy" {
+				ctx = context.WithValue(ctx, schemas.BifrostContextKeyProviderProxyConfig, &schemas.ProxyConfig{
+					Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://127.0.0.1:3128"),
+				})
+			}
+			if _, _, err := fetchClientFor(ctx); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, _, err := fetchClientFor(ctx); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 // TestRedactURLForError pins that nothing a caller could authenticate with survives into
 // an error string. AWS documents pre-signed URLs as bearer tokens valid for up to 7 days
@@ -248,7 +757,7 @@ func TestFetchClientFor_OneClientPerResolvedProxy(t *testing.T) {
 	clientFor := func(pc *schemas.ProxyConfig) *http.Client {
 		t.Helper()
 		ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyProviderProxyConfig, pc)
-		client, err := fetchClientFor(ctx)
+		client, _, err := fetchClientFor(ctx)
 		if err != nil {
 			t.Fatalf("fetchClientFor: %v", err)
 		}

@@ -47,7 +47,7 @@ lockedmap	core/providers/utils	chatCustomToolStreamRestorer.names	core: OSS core
 lockedmap	core/providers/utils	customToolStreamRestorer.calls	core: OSS core cannot import livestore
 lockedmap	core/providers/utils	customToolStreamRestorer.names	core: OSS core cannot import livestore
 syncmap	core/providers/utils	fasthttpRoundTripper.schemes	core: OSS core cannot import livestore
-pkgsyncmap	core/providers/utils	fetchClients	core: OSS core cannot import livestore
+syncmap	core/providers/utils	fetchClientCache.byKey	core: OSS core cannot import livestore; the clients and their 128-slot FIFO index retain the same resolved proxy and limit keys until eviction
 pkgsyncmap	core/providers/utils	requestContexts	core: OSS core cannot import livestore
 pkgsyncmap	core/providers/utils	streamPreambles	core: OSS core cannot import livestore
 pkgsyncmap	core/providers/utils/awsauth	assumeRoleProviders	core: OSS core cannot import livestore; registry: AWS AssumeRole credential cache per role+source, built on first use

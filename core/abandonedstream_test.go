@@ -214,7 +214,7 @@ func runAbandonedRequests(t *testing.T, n int, fail bool, tracerOverride ...sche
 		cancel() // the caller disconnects...
 		// ...and tryRequest's ctx.Done branch abandons the handoff. The upstream is
 		// still parked, so the worker cannot have claimed yet.
-		if !msg.abandonDelivery() {
+		if !msg.abandonDelivery(ctx) {
 			t.Fatalf("iteration %d: worker claimed delivery before the caller left", i)
 		}
 		upstream.release <- struct{}{} // the upstream completes anyway
@@ -310,7 +310,7 @@ func TestRequestWorkerDeliversWhenCallerClaimsLate(t *testing.T) {
 	}
 	// A late ctx.Done in tryRequest must lose the handoff and receive instead.
 	cancel()
-	if msg.abandonDelivery() {
+	if msg.abandonDelivery(ctx) {
 		t.Fatal("caller abandoned a message the worker had already claimed")
 	}
 	pq.signalClosing()
@@ -402,7 +402,7 @@ func runClaimedDeliveriesWithDeadCaller(t *testing.T, n int, fail bool) {
 			}
 			time.Sleep(50 * time.Microsecond)
 		}
-		if msg.abandonDelivery() {
+		if msg.abandonDelivery(ctx) {
 			t.Fatalf("iteration %d: caller abandoned a message the worker had claimed", i)
 		}
 
@@ -448,16 +448,37 @@ func TestRequestWorkerDeliversClaimedErrorAfterCallerCtxEnds(t *testing.T) {
 	runClaimedDeliveriesWithDeadCaller(t, 24, true)
 }
 
+// TestAbandonDeliveryDuringProviderSetup races the caller's cancellation against the worker binding its context.
+func TestAbandonDeliveryDuringProviderSetup(t *testing.T) {
+	ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	msg := &ChannelMessage{Context: ctx}
+	start := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		<-start
+		msg.Context = ctx.WithProviderDownloads(&schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{MaxRemoteFileSizeBytes: 64}})
+	}()
+	close(start)
+	ctx.Cancel()
+	abandoned := msg.abandonDelivery(ctx)
+	<-finished
+	if !abandoned || msg.claimDelivery() {
+		t.Fatal("the cancelled caller must own the abandonment")
+	}
+}
+
 // TestChannelMessageHandoffIsExclusive pins the claim/abandon state machine: exactly
 // one side wins, and a fresh message from the pool starts open again.
 func TestChannelMessageHandoffIsExclusive(t *testing.T) {
 	t.Parallel()
 	m := &ChannelMessage{}
-	if !m.claimDelivery() || m.abandonDelivery() || m.claimDelivery() {
+	if !m.claimDelivery() || m.abandonDelivery(nil) || m.claimDelivery() {
 		t.Fatal("claim must win once and block a later abandon or second claim")
 	}
 	m = &ChannelMessage{}
-	if !m.abandonDelivery() || m.claimDelivery() || m.abandonDelivery() {
+	if !m.abandonDelivery(nil) || m.claimDelivery() || m.abandonDelivery(nil) {
 		t.Fatal("abandon must win once and block a later claim or second abandon")
 	}
 	b := &Bifrost{}
@@ -466,7 +487,7 @@ func TestChannelMessageHandoffIsExclusive(t *testing.T) {
 	b.responseStreamPool = sync.Pool{New: func() any { return make(chan chan *schemas.BifrostStreamChunk, 1) }}
 	b.channelMessagePool = sync.Pool{New: func() any { return &ChannelMessage{} }}
 	msg := b.getChannelMessage(schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest})
-	msg.abandonDelivery()
+	msg.abandonDelivery(nil)
 	b.releaseChannelMessage(msg)
 	reused := b.getChannelMessage(schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest})
 	if !reused.claimDelivery() {
@@ -516,7 +537,7 @@ func TestRequestWorkerBillsAbandonedKeySelectionError(t *testing.T) {
 		msg.Context = ctx
 		// The caller has already left by the time the worker dequeues.
 		cancel()
-		if !msg.abandonDelivery() {
+		if !msg.abandonDelivery(ctx) {
 			t.Fatalf("iteration %d: message claimed before it was even enqueued", i)
 		}
 		pq.queue <- msg

@@ -9,6 +9,93 @@ import (
 	"time"
 )
 
+// TestProviderDownloadContextSharesRequestState exercises hooks, standard context
+// wrappers and derived contexts without losing the attempt's download settings.
+func TestProviderDownloadContextSharesRequestState(t *testing.T) {
+	root := NewBifrostContext(t.Context(), NoDeadline)
+	defer root.Cancel()
+	if root.WithProviderDownloads(nil) != root {
+		t.Fatal("default downloads should reuse the request context")
+	}
+	proxy := &ProxyConfig{Type: HTTPProxy, URL: NewSecretVar("http://proxy.invalid")}
+	attempt := root.WithProviderDownloads(&ProviderConfig{ProxyConfig: proxy, NetworkConfig: NetworkConfig{MaxRemoteFileSizeBytes: 64}})
+	hook := attempt.WithPluginScopeSpan(new("observer"), "post-hook")
+	defer hook.ReleasePluginScope()
+	child := NewBifrostContext(hook, NoDeadline)
+	defer child.Cancel()
+	attempt.BlockRestrictedWrites()
+	hook.SetValue(BifrostContextKeyRoutingInfo, "unexpected")
+	attempt.UnblockRestrictedWrites()
+	hook.SetValue(BifrostContextKeyRequestID, "request")
+	hook.Log(LogLevelInfo, "received")
+	if root.Value(BifrostContextKeyRoutingInfo) != nil || root.Value(BifrostContextKeyRequestID) != "request" || hook.Root() != root {
+		t.Fatal("the attempt lost the shared request values or its write guard")
+	}
+	for _, ctx := range []context.Context{attempt, hook, child, hook.GetParentCtxWithUserValues(), attempt.GetParentCtxWithUserValues()} {
+		if ctx.Value(BifrostContextKeyMaxRemoteFileSizeBytes) != int64(64) || ctx.Value(BifrostContextKeyProviderProxyConfig) != proxy {
+			t.Fatal("derived context lost the provider's download settings")
+		}
+	}
+	if hook.GetUserValues()[BifrostContextKeyMaxRemoteFileSizeBytes] != int64(64) || root.Value(BifrostContextKeyMaxRemoteFileSizeBytes) != nil {
+		t.Fatal("download settings must be visible only within the attempt")
+	}
+	if !root.HasPluginLogs() || len(attempt.GetPluginLogs()) != 1 || len(attempt.DrainPluginLogs()) != 1 || root.HasPluginLogs() {
+		t.Fatal("the attempt must publish and drain the request's plugin logs")
+	}
+	if attempt.Done() != root.Done() {
+		t.Fatal("attempt changed the request's cancellation channel")
+	}
+	attempt.Cancel()
+	if root.Err() != context.Canceled || child.Err() != context.Canceled {
+		t.Fatal("attempt cancellation did not reach the request and its child")
+	}
+}
+
+type countedDownloadParent struct {
+	context.Context
+	lookups int
+}
+
+func (p *countedDownloadParent) Value(key any) any {
+	if key == BifrostContextKeyProviderProxyConfig || key == BifrostContextKeyMaxRemoteFileSizeBytes {
+		p.lookups++
+	}
+	return p.Context.Value(key)
+}
+
+// TestDefaultProviderDownloads masks an inherited proxy and limit, including exports, without looking them up at dispatch.
+func TestDefaultProviderDownloads(t *testing.T) {
+	proxy := &ProxyConfig{Type: HTTPProxy, URL: NewSecretVar("http://proxy.invalid")}
+	parent := context.WithValue(context.Background(), BifrostContextKeyProviderProxyConfig, proxy)
+	parent = context.WithValue(parent, BifrostContextKeyMaxRemoteFileSizeBytes, int64(17))
+	counted := &countedDownloadParent{Context: parent}
+	root := NewBifrostContext(counted, NoDeadline)
+	defer root.Cancel()
+	for _, limit := range []int64{0, 64} {
+		config := &ProviderConfig{NetworkConfig: NetworkConfig{MaxRemoteFileSizeBytes: limit}}
+		attempt := root.WithProviderDownloads(config)
+		if counted.lookups != 0 {
+			t.Fatal("provider setup read inherited download keys")
+		}
+		hook := attempt.WithPluginScope(new("observer"))
+		defer hook.ReleasePluginScope()
+		var want any
+		if limit != 0 {
+			want = limit
+		}
+		for _, view := range []context.Context{attempt, hook, attempt.GetParentCtxWithUserValues(), hook.GetParentCtxWithUserValues()} {
+			if view.Value(BifrostContextKeyProviderProxyConfig) != nil || view.Value(BifrostContextKeyMaxRemoteFileSizeBytes) != want {
+				t.Fatalf("provider with limit %d exported incorrect download settings", limit)
+			}
+		}
+		for _, values := range []map[any]any{attempt.GetUserValues(), hook.GetUserValues()} {
+			if proxy, ok := values[BifrostContextKeyProviderProxyConfig]; !ok || proxy != nil || values[BifrostContextKeyMaxRemoteFileSizeBytes] != want {
+				t.Fatalf("provider with limit %d did not explicitly mask the inherited proxy", limit)
+			}
+		}
+	}
+}
+
 // TestRealtimeTurnValues verifies opt-in snapshots, scoping, inheritance, and write guards.
 func TestRealtimeTurnValues(t *testing.T) {
 	type metadataKey uint8

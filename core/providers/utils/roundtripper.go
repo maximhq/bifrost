@@ -91,7 +91,9 @@ func NewContextTransport() fasthttp.RoundTripper {
 	return &contextTransport{}
 }
 
-type contextTransport struct{}
+type contextTransport struct {
+	remoteFileLimit int64 // configured only for the attachment downloader
+}
 
 // maxInterimResponses mirrors fasthttp's unexported cap on 1xx responses parsed
 // before the final status line.
@@ -197,7 +199,28 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 			hc.CloseConn(cc)
 			return retryOn(err), watcher.classify(err)
 		}
-		err = readBufferedBody(resp, br, hc.MaxResponseBodySize)
+		if t.remoteFileLimit != 0 {
+			switch status := resp.StatusCode(); {
+			case status < fasthttp.StatusOK || status >= fasthttp.StatusMultipleChoices:
+				// The downloader uses only Location or the error status. Unread
+				// bytes would corrupt the next response on this connection.
+				resp.SkipBody = true
+				resp.SetConnectionClose()
+			case status == fasthttp.StatusNoContent || resp.Header.ContentLength() == 0:
+				resp.SkipBody = true
+			case int64(resp.Header.ContentLength()) > t.remoteFileLimit:
+				err = fasthttp.ErrBodyTooLarge
+			default:
+				// Reserve before buffering the attachment. A stalled dial owns no bytes.
+				weight := max(t.remoteFileLimit, 1<<20)
+				if err = remoteFileDownloads.Acquire(ctx, weight); err == nil {
+					req.SetUserValue(remoteFileReservationKey{}, weight)
+				}
+			}
+		}
+		if err == nil {
+			err = readBufferedBody(resp, br, hc.MaxResponseBodySize)
+		}
 		hc.ReleaseReader(br)
 		if err != nil {
 			hc.CloseConn(cc)

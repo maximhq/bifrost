@@ -101,11 +101,43 @@ Per-provider `network_config` options (applies to all standard providers):
 | `max_retries` | integer | Retry attempts on transient errors |
 | `retry_backoff_initial` | integer | Initial backoff in milliseconds |
 | `retry_backoff_max` | integer | Maximum backoff in milliseconds |
+| `max_remote_file_size_bytes` | integer | Per-resource HTTP(S) download limit before Base64 encoding. Omitted or `0`: 25 MiB (`26214400` bytes). Maximum: 128 MiB (`134217728` bytes) |
 | `max_conns_per_host` | integer | Max TCP connections to the provider endpoint (default: 5000) |
 | `extra_headers` | object | Static headers added to every provider request. Values may be literals or `env.VAR_NAME` / `vault.path` references; only the reference is stored. Literal values are masked in API responses and the UI once saved, while references stay visible; on update, a masked value sent back under the same header name keeps the stored value, while a masked value under a new or renamed header, or on provider create, is rejected with 400 |
 | `stream_idle_timeout_in_seconds` | integer | Idle timeout per stream chunk (default: 120) |
 | `insecure_skip_verify` | boolean | Disable TLS verification (last resort only) |
 | `ca_cert_pem` | string | PEM-encoded CA for self-signed or private CA endpoints |
+
+You can also set this limit under **Providers → Edit Provider Config → Network → Remote File Size Limit (bytes)**.
+
+![Provider Network setting with a 64 MiB remote file limit](/media/ui-provider-remote-file-limit.png)
+
+For example, set `network_config.max_remote_file_size_bytes` to `67108864`
+for the Vertex provider to allow each downloaded HTTP(S) attachment up to 64 MiB
+before Base64 encoding. Omit the field or set it to `0` for the 25 MiB default.
+The value must be a whole number between 0 and 128 MiB (`134217728` bytes).
+Each attempt keeps its provider's proxy and size limit for all its attachments,
+including downloads that begin after a fallback starts. The downloader skips redirect and
+error page bodies and applies the size limit to the final attachment. An oversized
+attachment produces a 413 error for that provider attempt. A configured fallback
+can still succeed with its own limit. If the size error reaches the client, the
+gateway returns HTTP 413.
+Providers that use the shared HTTP(S) attachment downloader draw from one 128 MiB
+budget per gateway process. Each fetch reserves its provider's limit (at least
+1 MiB) before buffering the response body and releases it after encoding. Two
+providers with 64 MiB limits can download simultaneously. A fetch with a 128 MiB
+limit waits until the full budget is available. Waiters receive capacity in queue order.
+If 64 MiB is free and a 128 MiB download is already queued, a later 1 MiB
+download waits behind it. The 20-second HTTP timeout includes this wait and the
+response body read. The existing SSRF protections
+and upstream provider limits apply.
+
+A 128 MiB attachment produces about 171 MiB of Base64 data. After encoding,
+the download budget is released. Twelve such attachments held in one request
+or across several requests use more than the Helm chart's default 2 GiB per pod
+in Base64 strings alone. Allow additional memory for serialization and the
+gateway when sizing the pod and setting provider concurrency. Go SDK callers
+may also retain inlined attachments for as long as they keep the request object.
 
 Concurrency and buffering per provider:
 

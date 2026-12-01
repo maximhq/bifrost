@@ -1337,8 +1337,16 @@ func (rt *fasthttpRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 
 	freq := fasthttp.AcquireRequest()
 	fresp := fasthttp.AcquireResponse()
-	release := func() {
+	release := func(weight int64, bodyOwnsReservation bool) {
 		fasthttp.ReleaseRequest(freq)
+		if weight != 0 {
+			// The body reader takes ownership of successful downloads. Discard
+			// partial buffers on error too, before returning the response to its pool.
+			fresp.ReleaseBody(0)
+			if !bodyOwnsReservation {
+				remoteFileDownloads.Release(weight)
+			}
+		}
 		fasthttp.ReleaseResponse(fresp)
 	}
 	if rt.schemes != nil {
@@ -1376,11 +1384,13 @@ func (rt *fasthttpRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 		go func() {
 			<-done
 			unbind()
-			release()
+			weight, _ := freq.UserValue(remoteFileReservationKey{}).(int64)
+			release(weight, false)
 		}()
 		return nil, ctx.Err()
 	}
-	defer release()
+	weight, _ := freq.UserValue(remoteFileReservationKey{}).(int64)
+	defer release(weight, err == nil)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -1401,8 +1411,14 @@ func (rt *fasthttpRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 	for name, value := range fresp.Header.All() {
 		resp.Header.Add(string(name), string(value))
 	}
-	respBody := append([]byte(nil), fresp.Body()...)
-	resp.Body = io.NopCloser(bytes.NewReader(respBody))
+	respBody := fresp.Body()
+	if weight != 0 {
+		body := &remoteFileDownloadBody{weight: weight}
+		body.reader.Reset(respBody)
+		resp.Body = body
+	} else {
+		resp.Body = io.NopCloser(bytes.NewReader(append([]byte(nil), respBody...)))
+	}
 	resp.ContentLength = int64(len(respBody))
 	return resp, nil
 }
@@ -2850,8 +2866,8 @@ func CheckContextAndGetRequestBodyFromInterface(ctx context.Context, request Req
 }
 
 // endConvertorPhase closes the "convertor" phase span and maps a converter error to the
-// client error: caller-fault refusals carry their own 400, everything else is a
-// conversion bug on our side and keeps the 500 default.
+// client error. Invalid input carries 400, a remote attachment over the
+// serving provider's limit carries 413, and other conversion failures default to 500.
 func endConvertorPhase(ct schemas.Tracer, chdl schemas.SpanHandle, err error) *schemas.BifrostError {
 	if err != nil {
 		if ct != nil {
@@ -3545,16 +3561,23 @@ func NewConfigurationError(message string) *schemas.BifrostError {
 	}
 }
 
-// NewBifrostOperationError creates a standardized error for bifrost operation errors.
-// This helper reduces code duplication across providers that have bifrost operation errors.
+// NewBifrostOperationError creates an internal operation error and exposes a 413
+// when the serving provider's remote attachment limit rejected a download.
 func NewBifrostOperationError(message string, err error) *schemas.BifrostError {
-	return &schemas.BifrostError{
+	result := &schemas.BifrostError{
 		IsBifrostError: true,
 		Error: &schemas.ErrorField{
 			Message: message,
 			Error:   err,
 		},
 	}
+	// Keep this a local operation error for routing: a fallback may allow larger files.
+	var limit *remoteFileSizeLimitError
+	if errors.As(err, &limit) {
+		result.StatusCode = new(http.StatusRequestEntityTooLarge)
+		result.Error.Message = limit.Error()
+	}
+	return result
 }
 
 // NewBifrostTimeoutError creates a standardized error for provider request timeout errors.

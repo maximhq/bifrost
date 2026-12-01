@@ -1,3 +1,5 @@
+[feat]: expose max_remote_file_size_bytes in provider configuration and the Network settings UI [@Constantine3](https://github.com/Constantine3)
+
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security

@@ -22,6 +22,7 @@ import (
 	"github.com/maximhq/bifrost/core/internal/memtest"
 	"github.com/maximhq/bifrost/core/keyselectors"
 	"github.com/maximhq/bifrost/core/mcp"
+	"github.com/maximhq/bifrost/core/network/proxytest"
 	mistralprovider "github.com/maximhq/bifrost/core/providers/mistral"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -5063,21 +5064,21 @@ func TestApplyRawCaptureSignals_RunsAfterPassthroughClear(t *testing.T) {
 	}
 }
 
-// TestApplyProviderProxySignal_RewritesPerAttempt pins that each attempt publishes its
+// TestProviderDownloadContext_RewritesPerAttempt pins that each attempt sees its
 // own provider's proxy, so a fallback from a proxied provider (Vertex behind a corporate
 // proxy) to a directly reachable one (Bedrock over a VPC endpoint) does not send the
 // fallback's URL fetches through the first provider's proxy.
-func TestApplyProviderProxySignal_RewritesPerAttempt(t *testing.T) {
+func TestProviderDownloadContext_RewritesPerAttempt(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	vertexProxy := &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://10.0.0.9:3128")}
 
-	applyProviderProxySignal(ctx, &schemas.ProviderConfig{ProxyConfig: vertexProxy})
-	if got, _ := ctx.Value(schemas.BifrostContextKeyProviderProxyConfig).(*schemas.ProxyConfig); got != vertexProxy {
+	primary := ctx.WithProviderDownloads(&schemas.ProviderConfig{ProxyConfig: vertexProxy})
+	if got, _ := primary.Value(schemas.BifrostContextKeyProviderProxyConfig).(*schemas.ProxyConfig); got != vertexProxy {
 		t.Fatalf("primary attempt: proxy = %v, want the Vertex proxy", got)
 	}
 
-	applyProviderProxySignal(ctx, &schemas.ProviderConfig{})
-	if got, _ := ctx.Value(schemas.BifrostContextKeyProviderProxyConfig).(*schemas.ProxyConfig); got != nil {
+	fallback := primary.WithProviderDownloads(&schemas.ProviderConfig{})
+	if got, _ := fallback.Value(schemas.BifrostContextKeyProviderProxyConfig).(*schemas.ProxyConfig); got != nil {
 		t.Fatalf("fallback attempt: proxy = %v, want nil (the fallback has no proxy)", got)
 	}
 
@@ -5086,6 +5087,511 @@ func TestApplyProviderProxySignal_RewritesPerAttempt(t *testing.T) {
 	ctx.UnblockRestrictedWrites()
 	if got, _ := ctx.Value(schemas.BifrostContextKeyProviderProxyConfig).(*schemas.ProxyConfig); got != nil {
 		t.Fatal("a plugin write must not be able to redirect provider fetches through another proxy")
+	}
+}
+
+// TestResponsesRemoteFileLimit exercises Bedrock and Vertex in both Responses modes.
+// The configured proxy serves the PDF locally before either provider calls inference.
+func TestResponsesRemoteFileLimit(t *testing.T) {
+	var redirects, downloads atomic.Int32
+	proxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host == "203.0.113.10" && r.URL.Path == "/document.pdf" {
+			redirects.Add(1)
+			http.Redirect(w, r, "/attachment.pdf", http.StatusTemporaryRedirect)
+			return
+		}
+		if r.URL.Host != "203.0.113.10" || r.URL.Path != "/attachment.pdf" {
+			t.Errorf("unexpected upstream request: %s", r.URL)
+			http.Error(w, "unexpected upstream", http.StatusBadGateway)
+			return
+		}
+		downloads.Add(1)
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = io.WriteString(w, "%PDF"+strings.Repeat("x", 28))
+	})
+	account := NewMockAccount()
+	fixtures := []struct {
+		provider schemas.ModelProvider
+		model    string
+		key      schemas.Key
+	}{
+		{schemas.Vertex, "gemini-2.5-flash", schemas.Key{
+			ID: "vertex-download-fixture", Models: schemas.WhiteList{"*"}, Weight: 1,
+			VertexKeyConfig: &schemas.VertexKeyConfig{
+				ProjectID: *schemas.NewSecretVar("fixture"), Region: *schemas.NewSecretVar("us-central1"),
+				// If the cap stops working, fail locally before any token exchange.
+				AuthCredentials: *schemas.NewSecretVar(`{"type":"unsupported_test_credential"}`),
+			},
+		}},
+		{schemas.Bedrock, "amazon.nova-lite-v1:0", schemas.Key{
+			ID: "bedrock-download-fixture", Models: schemas.WhiteList{"*"}, Weight: 1,
+			Value: *schemas.NewSecretVar("fixture-bearer-token"),
+			BedrockKeyConfig: &schemas.BedrockKeyConfig{
+				Region:    schemas.NewSecretVar("us-east-1"),
+				Endpoints: &schemas.BedrockEndpoints{Runtime: schemas.NewSecretVar(proxy.Listener.Addr().String())},
+			},
+		}},
+	}
+	for _, fixture := range fixtures {
+		account.AddProvider(fixture.provider, 1, 1)
+		config := account.configs[fixture.provider]
+		config.NetworkConfig.MaxRemoteFileSizeBytes = 16
+		config.NetworkConfig.MaxRetries = 0
+		config.ProxyConfig = &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(proxy.URL)}
+		account.SetKeysForProvider(fixture.provider, []schemas.Key{fixture.key})
+	}
+	client := newStreamTestClient(t, account)
+	for _, fixture := range fixtures {
+		for _, streaming := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream_%t", fixture.provider, streaming), func(t *testing.T) {
+				beforeRedirects, beforeDownloads := redirects.Load(), downloads.Load()
+				var request schemas.BifrostResponsesRequest
+				require.NoError(t, json.Unmarshal([]byte(`{"input":[{"role":"user","content":[{"type":"input_file","file_url":"http://203.0.113.10/document.pdf"}]}]}`), &request))
+				request.Provider, request.Model = fixture.provider, fixture.model
+				ctx := schemas.NewBifrostContext(t.Context(), time.Now().Add(5*time.Second))
+				defer ctx.Cancel()
+				var bifrostErr *schemas.BifrostError
+				if streaming {
+					_, bifrostErr = client.ResponsesStreamRequest(ctx, &request)
+				} else {
+					_, bifrostErr = client.ResponsesRequest(ctx, &request)
+				}
+				require.NotNil(t, bifrostErr)
+				require.Contains(t, bifrostErr.String(), "exceeds 16-byte limit")
+				require.Equal(t, new(http.StatusRequestEntityTooLarge), bifrostErr.StatusCode)
+				require.Equal(t, int32(1), redirects.Load()-beforeRedirects, "expected one redirect through the provider proxy")
+				require.Equal(t, int32(1), downloads.Load()-beforeDownloads, "expected one download of the final attachment")
+			})
+		}
+	}
+}
+
+// lateDownloadPrimary hands off its context for a delayed fetch and allows the real fallback to start.
+type lateDownloadPrimary struct {
+	schemas.Provider
+	started chan *schemas.BifrostContext
+}
+
+// ChatCompletionStream keeps the attempt available while core starts its fallback.
+func (p *lateDownloadPrimary) ChatCompletionStream(ctx *schemas.BifrostContext, _ schemas.PostHookRunner, _ func(context.Context), _ schemas.Key, _ *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	p.started <- ctx
+	return nil, createBifrostError("try fallback", new(503), nil, false)
+}
+
+// TestProviderDownloadContextOverlappingFallback starts a second fetch on the primary
+// while the real OpenAI fallback is fetching its attachment through a different proxy.
+func TestProviderDownloadContextOverlappingFallback(t *testing.T) {
+	t.Run("32_bytes_succeeds", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(t.Context(), time.Now().Add(10*time.Second))
+		defer ctx.Cancel()
+		stream, err := startOverlappingDownloadFallback(t, ctx, 32)
+		require.Nil(t, err)
+		require.NotNil(t, stream)
+
+		var content strings.Builder
+		for {
+			select {
+			case chunk, ok := <-stream:
+				if !ok {
+					require.NoError(t, ctx.Err(), "the stream must close before the request deadline")
+					require.Equal(t, "ok", content.String(), "the fallback must deliver its payload before EOF")
+					return
+				}
+				require.NotNil(t, chunk)
+				require.Nil(t, chunk.BifrostError)
+				if chat := chunk.BifrostChatResponse; chat != nil && len(chat.Choices) > 0 {
+					choice := chat.Choices[0].ChatStreamResponseChoice
+					if choice != nil && choice.Delta != nil && choice.Delta.Content != nil {
+						content.WriteString(*choice.Delta.Content)
+					}
+				}
+			case <-ctx.Done():
+				t.Fatal("fallback stream did not reach EOF before the request deadline")
+			}
+		}
+	})
+
+	t.Run("65_bytes_exceeds_limit", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(t.Context(), time.Now().Add(10*time.Second))
+		defer ctx.Cancel()
+		stream, err := startOverlappingDownloadFallback(t, ctx, 65)
+		require.NotNil(t, err, "65 bytes must exceed the fallback's 64-byte download limit")
+		require.Nil(t, stream)
+		// Exhausting the fallback chain returns the primary error with each fallback's outcome.
+		require.Equal(t, new(http.StatusServiceUnavailable), err.StatusCode)
+		attempts := err.ExtraFields.FallbackAttempts
+		require.Len(t, attempts, 1)
+		require.Equal(t, schemas.OpenAI, attempts[0].Provider)
+		require.Equal(t, new(http.StatusRequestEntityTooLarge), attempts[0].StatusCode)
+		require.Contains(t, attempts[0].Message, "exceeds 64-byte limit")
+	})
+}
+
+// startOverlappingDownloadFallback checks the primary's late fetch while the fallback's download is paused.
+func startOverlappingDownloadFallback(t *testing.T, ctx *schemas.BifrostContext, fallbackBytes int) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	t.Helper()
+	var primaryHits, fallbackHits atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	signalEntry := sync.OnceFunc(func() { close(entered) })
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	primaryProxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		if r.URL.Path != "/late.pdf" {
+			t.Errorf("primary proxy received %s", r.URL.Path)
+		}
+		_, _ = io.WriteString(w, strings.Repeat("x", 32))
+	})
+	fallbackProxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		if r.URL.Path == "/fallback.pdf" {
+			signalEntry()
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = io.WriteString(w, strings.Repeat("x", fallbackBytes))
+	})
+	t.Cleanup(func() {
+		assert.Equal(t, int32(1), primaryHits.Load(), "primary proxy downloads")
+		assert.Equal(t, int32(1), fallbackHits.Load(), "fallback proxy downloads")
+	})
+	upstream := httptest.NewServer(sseHandler(`{"id":"fallback","object":"chat.completion.chunk","model":"served","choices":[{"index":0,"delta":{"content":"ok"}}]}`))
+	t.Cleanup(upstream.Close)
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, upstream.URL)
+	fallback := account.configs[schemas.OpenAI]
+	fallback.NetworkConfig.MaxRetries, fallback.NetworkConfig.MaxRemoteFileSizeBytes = 0, 64
+	fallback.ProxyConfig = &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(fallbackProxy.URL), NoProxy: "127.0.0.1"}
+	account.keys[schemas.OpenAI][0].Models = schemas.WhiteList{"*"}
+	client := newStreamTestClient(t, account)
+	account.AddProvider(schemas.Anthropic, 1, 1)
+	primary := account.configs[schemas.Anthropic]
+	primary.NetworkConfig.MaxRetries, primary.NetworkConfig.MaxRemoteFileSizeBytes = 0, 16
+	primary.ProxyConfig = &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(primaryProxy.URL)}
+	account.keys[schemas.Anthropic][0].Models = schemas.WhiteList{"*"}
+	base, err := client.createBaseProvider(schemas.Anthropic, primary)
+	require.NoError(t, err)
+	provider := &lateDownloadPrimary{Provider: base, started: make(chan *schemas.BifrostContext, 1)}
+	queue := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{})}
+	wg := &sync.WaitGroup{}
+	client.requestQueues.Store(schemas.Anthropic, queue)
+	client.waitGroups.Store(schemas.Anthropic, wg)
+	providers := append(slices.Clone(*client.providers.Load()), provider)
+	client.providers.Store(&providers)
+	wg.Add(1)
+	go client.requestWorker(provider, primary, queue, wg)
+
+	var req schemas.BifrostChatRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"provider":"anthropic","model":"primary","input":[{"role":"user","content":[{"type":"file","file":{"file_url":"http://203.0.113.10/fallback.pdf"}}]}],"fallbacks":[{"provider":"openai","model":"served"}]}`), &req))
+	type result struct {
+		stream chan *schemas.BifrostStreamChunk
+		err    *schemas.BifrostError
+	}
+	finished := make(chan result, 1)
+	go func() {
+		stream, err := client.ChatCompletionStreamRequest(ctx, &req)
+		finished <- result{stream, err}
+	}()
+	select {
+	case <-entered:
+	case got := <-finished:
+		t.Fatalf("fallback ended before its download: %v", got.err)
+	case <-ctx.Done():
+		t.Fatal("fallback did not reach its proxy")
+	}
+	select {
+	case original := <-provider.started:
+		_, _, err := providerUtils.FetchAndEncodeURL(original, "http://203.0.113.10/late.pdf")
+		require.ErrorContains(t, err, "exceeds 16-byte limit")
+	default:
+		t.Fatal("primary did not hand off its attempt")
+	}
+	unblock()
+	var got result
+	select {
+	case got = <-finished:
+	case <-ctx.Done():
+		t.Fatal("fallback startup did not return before the request deadline")
+	}
+	return got.stream, got.err
+}
+
+// Pause inside the provider, after core publishes its per-attempt signals but
+// before the real downloader reads them. This makes cross-request leakage deterministic.
+type remoteLimitBarrierProvider struct {
+	schemas.Provider
+	entered chan struct{}
+	release <-chan struct{}
+}
+
+// download waits for overlapping requests before fetching the local fixture and returning its result as an error.
+func (p *remoteLimitBarrierProvider) download(ctx *schemas.BifrostContext) *schemas.BifrostError {
+	p.entered <- struct{}{}
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+		return createBifrostError(ctx.Err().Error(), schemas.Ptr(400), nil, false)
+	}
+	_, _, err := providerUtils.FetchAndEncodeURL(ctx, "http://203.0.113.10/document.pdf?provider="+string(p.GetProviderKey()))
+	message := "download succeeded"
+	if err != nil {
+		message = err.Error()
+	}
+	// Always terminate locally; no inference or credentials leave the test.
+	return createBifrostError(message, schemas.Ptr(400), nil, false)
+}
+
+// ChatCompletion exercises the shared downloader through chat dispatch without calling an inference service.
+func (p *remoteLimitBarrierProvider) ChatCompletion(ctx *schemas.BifrostContext, _ schemas.Key, _ *schemas.BifrostChatRequest) (*schemas.BifrostChatResponse, *schemas.BifrostError) {
+	return nil, p.download(ctx)
+}
+
+// Responses exercises the shared downloader through Responses dispatch without calling an inference service.
+func (p *remoteLimitBarrierProvider) Responses(ctx *schemas.BifrostContext, _ schemas.Key, _ *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	return nil, p.download(ctx)
+}
+
+// ChatCompletionStream exercises download validation before a chat stream can start.
+func (p *remoteLimitBarrierProvider) ChatCompletionStream(ctx *schemas.BifrostContext, _ schemas.PostHookRunner, _ func(context.Context), _ schemas.Key, _ *schemas.BifrostChatRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	return nil, p.download(ctx)
+}
+
+// ResponsesStream exercises download validation before a Responses stream can start.
+func (p *remoteLimitBarrierProvider) ResponsesStream(ctx *schemas.BifrostContext, _ schemas.PostHookRunner, _ func(context.Context), _ schemas.Key, _ *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	return nil, p.download(ctx)
+}
+
+// Embedding exercises the common unary dispatch path using the download fixture.
+func (p *remoteLimitBarrierProvider) Embedding(ctx *schemas.BifrostContext, _ schemas.Key, _ *schemas.BifrostEmbeddingRequest) (*schemas.BifrostEmbeddingResponse, *schemas.BifrostError) {
+	return nil, p.download(ctx)
+}
+
+// TestNilContextRemoteFileLimitIsolation checks concurrent nil-context calls use the serving provider's limit and proxy.
+func TestNilContextRemoteFileLimitIsolation(t *testing.T) {
+	for _, api := range []string{"chat", "responses", "chat_stream", "responses_stream", "embedding"} {
+		for _, tc := range []struct {
+			largeLimit int64
+			fileSize   int
+			wantLarge  string
+		}{
+			{64, 32, "download succeeded"},
+			{0, 32, "download succeeded"},
+			{64, 65, "exceeds 64-byte limit"},
+			{0, 65, "download succeeded"},
+		} {
+			t.Run(fmt.Sprintf("%s/large_%d/bytes_%d", api, tc.largeLimit, tc.fileSize), func(t *testing.T) {
+				account := NewMockAccount()
+				client := newStreamTestClient(t, account)
+				release := make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				t.Cleanup(unblock)
+				var providers []schemas.Provider
+				entered := make([]chan struct{}, 2)
+				keys := []schemas.ModelProvider{schemas.OpenAI, schemas.Anthropic}
+				downloads := make([]atomic.Int32, len(keys))
+				for i, key := range keys {
+					proxy := proxytest.ForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+						downloads[i].Add(1)
+						if r.URL.Host != "203.0.113.10" || r.URL.Path != "/document.pdf" || r.URL.Query().Get("provider") != string(key) {
+							t.Errorf("%s proxy received unexpected fetch %s", key, r.URL)
+							http.Error(w, "unexpected fetch", http.StatusBadGateway)
+							return
+						}
+						_, _ = io.WriteString(w, strings.Repeat("x", tc.fileSize))
+					})
+					account.AddProvider(key, 1, 1)
+					account.keys[key][0].Models = schemas.WhiteList{"*"}
+					config := account.configs[key]
+					config.NetworkConfig.MaxRetries = 0
+					config.NetworkConfig.MaxRemoteFileSizeBytes = []int64{16, tc.largeLimit}[i]
+					config.ProxyConfig = &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(proxy.URL)}
+					base, err := client.createBaseProvider(key, config)
+					if err != nil {
+						t.Fatal(err)
+					}
+					entered[i] = make(chan struct{}, 1)
+					provider := &remoteLimitBarrierProvider{Provider: base, entered: entered[i], release: release}
+					providers = append(providers, provider)
+					queue := &ProviderQueue{queue: make(chan *ChannelMessage, 1), done: make(chan struct{})}
+					client.requestQueues.Store(key, queue)
+					wg := &sync.WaitGroup{}
+					client.waitGroups.Store(key, wg)
+					wg.Add(1)
+					go client.requestWorker(provider, config, queue, wg)
+				}
+				client.providers.Store(&providers)
+				results := make([]chan *schemas.BifrostError, 2)
+
+				for i, key := range keys {
+					results[i] = make(chan *schemas.BifrostError, 1)
+					go func() {
+						chat := &schemas.BifrostChatRequest{Provider: key, Model: "test-model", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("test")}}}}
+						responses := responsesReqWithText("test")
+						responses.Provider, responses.Model = key, "test-model"
+						var err *schemas.BifrostError
+						switch api {
+						case "chat":
+							_, err = client.ChatCompletionRequest(nil, chat)
+						case "responses":
+							_, err = client.ResponsesRequest(nil, responses)
+						case "chat_stream":
+							_, err = client.ChatCompletionStreamRequest(nil, chat)
+						case "responses_stream":
+							_, err = client.ResponsesStreamRequest(nil, responses)
+						case "embedding":
+							_, err = client.EmbeddingRequest(nil, &schemas.BifrostEmbeddingRequest{Provider: key, Model: "test-model", Input: []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{{Type: schemas.EmbeddingContentPartTypeText, Text: schemas.Ptr("test")}}}}})
+						}
+						results[i] <- err
+					}()
+					select {
+					case <-entered[i]:
+					case err := <-results[i]:
+						t.Fatalf("request failed before downloader: %v", err)
+					case <-time.After(5 * time.Second):
+						t.Fatal("provider did not start")
+					}
+				}
+				unblock()
+				for i := range keys {
+					select {
+					case err := <-results[i]:
+						want := tc.wantLarge
+						if i == 0 {
+							want = "exceeds 16-byte limit"
+						}
+						if err == nil || !strings.Contains(err.GetErrorString(), want) {
+							t.Errorf("provider %s: want %q, got %v", keys[i], want, err)
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatal("request did not complete")
+					}
+					require.Equal(t, int32(1), downloads[i].Load(), "%s proxy must receive exactly its own download", keys[i])
+				}
+				if client.ctx.Value(schemas.BifrostContextKeyMaxRemoteFileSizeBytes) != nil || client.ctx.Value(schemas.BifrostContextKeyProviderProxyConfig) != nil {
+					t.Error("provider signals leaked to instance context")
+				}
+				require.NoError(t, client.ctx.Err(), "request cleanup must leave the SDK instance active")
+			})
+		}
+	}
+}
+
+// BenchmarkApplyProviderProxySignal measures binding the default and configured settings to an attempt.
+func BenchmarkApplyProviderProxySignal(b *testing.B) {
+	// A worker retains the view on a heap-resident message, including when the
+	// configured attempt outlives its dispatch. Measure those allocations.
+	worker := new(ChannelMessage)
+	b.Cleanup(func() { worker.Context = nil })
+	for _, limit := range []int64{0, 64 << 20} {
+		config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{MaxRemoteFileSizeBytes: limit}}
+		b.Run(fmt.Sprintf("limit_%d", limit), func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.Cleanup(ctx.Cancel)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				worker.Context = ctx.WithProviderDownloads(config)
+			}
+		})
+		b.Run(fmt.Sprintf("first/limit_%d", limit), func(b *testing.B) {
+			b.ReportAllocs()
+			b.StopTimer()
+			// Prepare small batches outside the timer to isolate the first write on each context.
+			var contexts [128]*schemas.BifrostContext
+			for left := b.N; left > 0; {
+				batch := contexts[:min(left, len(contexts))]
+				for i := range batch {
+					batch[i] = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				}
+				b.StartTimer()
+				for _, ctx := range batch {
+					worker.Context = ctx.WithProviderDownloads(config)
+				}
+				b.StopTimer()
+				for _, ctx := range batch {
+					ctx.Cancel()
+				}
+				left -= len(batch)
+			}
+		})
+	}
+}
+
+// TestProviderDownloadContext_RemoteFileLimitSnapshot checks each attempt stores an immutable limit.
+func TestProviderDownloadContext_RemoteFileLimitSnapshot(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{MaxRemoteFileSizeBytes: 64 << 20}}
+	ctx = ctx.WithProviderDownloads(config)
+	ctx.BlockRestrictedWrites()
+	// A hook may read a reserved value even though SetValue is blocked.
+	// Mutating anything exposed by that read must not change shared configuration.
+	if exposed, ok := ctx.Value(schemas.BifrostContextKeyMaxRemoteFileSizeBytes).(*schemas.NetworkConfig); ok {
+		exposed.MaxRemoteFileSizeBytes = 16
+	}
+	if config.NetworkConfig.MaxRemoteFileSizeBytes != 64<<20 {
+		t.Fatal("a context read exposed mutable provider configuration")
+	}
+	config.NetworkConfig.MaxRemoteFileSizeBytes = 32 << 20
+	if got := ctx.Value(schemas.BifrostContextKeyMaxRemoteFileSizeBytes); got != int64(64<<20) {
+		t.Fatalf("attempt must retain its scalar snapshot after a config change, got %v", got)
+	}
+}
+
+// TestProviderDownloadContext_RemoteFileLimitPerAttempt checks each fallback keeps its settings while post-hooks block reserved writes.
+func TestProviderDownloadContext_RemoteFileLimitPerAttempt(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("blocked_%t", blocked), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			large := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{MaxRemoteFileSizeBytes: 64 << 20}}
+			small := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{MaxRemoteFileSizeBytes: 16}}
+			large.ProxyConfig = &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://large-proxy:3128")}
+			small.ProxyConfig = &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://small-proxy:3128")}
+			primary := ctx.WithProviderDownloads(large)
+			if blocked {
+				ctx.BlockRestrictedWrites()
+				defer ctx.UnblockRestrictedWrites()
+			}
+			for _, config := range []*schemas.ProviderConfig{large, small, {}, large, nil} {
+				attempt := primary.WithProviderDownloads(config)
+				var wantProxy *schemas.ProxyConfig
+				if config != nil {
+					wantProxy = config.ProxyConfig
+				}
+				proxy, _ := attempt.Value(schemas.BifrostContextKeyProviderProxyConfig).(*schemas.ProxyConfig)
+				if wantProxy == nil {
+					require.Nil(t, proxy)
+				} else {
+					require.Same(t, wantProxy, proxy)
+				}
+				got := attempt.Value(schemas.BifrostContextKeyMaxRemoteFileSizeBytes)
+				if config == nil || config.NetworkConfig.MaxRemoteFileSizeBytes == 0 {
+					if got != nil {
+						t.Fatal("default fallback inherited the prior limit")
+					}
+				} else if got != config.NetworkConfig.MaxRemoteFileSizeBytes {
+					t.Fatalf("attempt limit = %v, want %d", got, config.NetworkConfig.MaxRemoteFileSizeBytes)
+				}
+			}
+			require.Equal(t, int64(64<<20), primary.Value(schemas.BifrostContextKeyMaxRemoteFileSizeBytes))
+			require.Same(t, large.ProxyConfig, primary.Value(schemas.BifrostContextKeyProviderProxyConfig))
+			ctx.BlockRestrictedWrites()
+			ctx.SetValue(schemas.BifrostContextKeyMaxRemoteFileSizeBytes, large.NetworkConfig.MaxRemoteFileSizeBytes)
+			if ctx.Value(schemas.BifrostContextKeyMaxRemoteFileSizeBytes) != nil {
+				t.Fatal("plugin changed the operator's limit")
+			}
+		})
+	}
+}
+
+// TestCreateBaseProvider_RejectsInvalidRemoteFileLimit checks invalid Go SDK limits fail before provider construction.
+func TestCreateBaseProvider_RejectsInvalidRemoteFileLimit(t *testing.T) {
+	client := &Bifrost{}
+	for _, limit := range []int64{-1, schemas.MaxRemoteFileSizeBytesUpperBound + 1} {
+		_, err := client.createBaseProvider(schemas.OpenAI, &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{MaxRemoteFileSizeBytes: limit}})
+		if err == nil || !strings.Contains(err.Error(), "max_remote_file_size_bytes") {
+			t.Fatalf("invalid SDK config: %v", err)
+		}
 	}
 }
 
