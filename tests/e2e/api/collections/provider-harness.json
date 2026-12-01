@@ -352853,7 +352853,7 @@
     },
     {
       "name": "372. Gemini audio URL input (gemini audio url) (PR #2200)",
-      "description": "A Gemini chat or Responses request may carry input_audio with a url instead of base64 data. Provider methods download it before conversion and send it to Gemini as inline data, so converters stay free of HTTP calls. Each case points at the WAV fixture in this repository through raw.githubusercontent.com, and requires a non-empty answer plus audio tokens in the usage block: a route that dropped the URL would send Gemini no audio, and the model can still answer with text saying so, so a text-only check would pass. Vertex Gemini shares ResolveChatAudioURLs and ResolveResponsesAudioURLs. Downloads go through the shared SSRF-checked fetcher, so a URL on a non-public address is refused with a 400 naming the block before any upstream call. Other providers do not fetch the url: on the OpenAI wire it is dropped when data is present and forwarded otherwise, like file_url.",
+      "description": "A Gemini chat or Responses request may carry input_audio with a url instead of base64 data. Provider methods download it before conversion and send it to Gemini as inline data, so converters stay free of HTTP calls. Each case points at the WAV fixture in this repository through raw.githubusercontent.com, and requires a non-empty answer plus audio tokens in the usage block: a route that dropped the URL would send Gemini no audio, and the model can still answer with text saying so, so a text-only check would pass. Vertex Gemini shares ResolveChatAudioURLs and ResolveResponsesAudioURLs. Downloads go through the shared SSRF-checked fetcher, so a URL on a non-public address is refused with a 400 naming the block before any upstream call. Other providers do not fetch the url: on the OpenAI wire it is dropped when data is present and forwarded otherwise, like file_url. The vertex/gemini-2.5-flash cases cover each Vertex route the change reaches: chat, chat streaming, Responses, Responses streaming and Responses input_tokens (CountTokens), each with a gs:// reference (forwarded as fileData.fileUri, never downloaded) or an https URL (downloaded by the shared resolver), asserting status 200 and audio tokens in the usage. A gs:// URL with no format and no audio extension in the object name is refused with a 400 naming the block, before any upstream call, because Vertex rejects a fileData part with no mimeType. Inline batch (BatchCreate with requests) also resolves audio URLs, but a batch job completes asynchronously and its results carry no synchronous usage to assert, so it is pinned by the Go tests in core/providers/vertex/batch_conversion_test.go instead of a harness case.",
       "item": [
         {
           "name": "gemini/gemini-2.5-flash chat completions input_audio url is downloaded and understood - #2200",
@@ -353033,6 +353033,456 @@
             "body": {
               "mode": "raw",
               "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://169.254.169.254/latest/meta-data/audio.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash chat completions input_audio gs:// url is forwarded as fileData and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers about the audio the URL names', function () {",
+                  "  var content = (((body.choices || [])[0] || {}).message || {}).content;",
+                  "  pm.expect(content, 'no answer text: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('Vertex counted the audio as prompt audio tokens', function () {",
+                  "  var details = (body.usage || {}).prompt_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://cloud-samples-data/generative-ai/audio/pixel.mp3\",\n            \"format\": \"mp3\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash chat completions input_audio https url is downloaded and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers about the audio the URL names', function () {",
+                  "  var content = (((body.choices || [])[0] || {}).message || {}).content;",
+                  "  pm.expect(content, 'no answer text: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('Vertex counted the audio as prompt audio tokens', function () {",
+                  "  var details = (body.usage || {}).prompt_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://raw.githubusercontent.com/maximhq/bifrost/7f355066418bb19c8ddfcee9dadb74c6500cff09/tests/e2e/api/fixtures/sample.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash chat completions stream input_audio gs:// url is forwarded and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var text = '', audio = null, errors = [], done = false;",
+                  "pm.response.text().split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var payload = line.slice(5).trim();",
+                  "  if (payload === '[DONE]') { done = true; return; }",
+                  "  var ev; try { ev = JSON.parse(payload); } catch (e) { return; }",
+                  "  if (ev && ev.error) { errors.push(payload); }",
+                  "  var delta = ((ev.choices || [])[0] || {}).delta || {};",
+                  "  if (typeof delta.content === 'string') { text += delta.content; }",
+                  "  if (ev.usage) { audio = (ev.usage.prompt_tokens_details || {}).audio_tokens; }",
+                  "});",
+                  "pm.test('the stream completes without an error event', function () {",
+                  "  pm.expect(errors, 'SSE error events: ' + errors.join(' | ')).to.be.empty;",
+                  "  pm.expect(done, 'the stream never reached data: [DONE]: ' + pm.response.text().slice(-800)).to.equal(true);",
+                  "});",
+                  "pm.test('model streams an answer about the audio the URL names', function () {",
+                  "  pm.expect(text, 'no streamed text: ' + pm.response.text().slice(-800)).to.not.be.empty;",
+                  "});",
+                  "pm.test('Vertex counted the audio as prompt audio tokens in the stream usage', function () {",
+                  "  pm.expect(audio, 'no audio tokens in the stream usage: ' + pm.response.text().slice(-800)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_tokens\": 1024,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://cloud-samples-data/generative-ai/audio/pixel.mp3\",\n            \"format\": \"mp3\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses input_audio gs:// url is forwarded as fileData and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers about the audio the URL names', function () {",
+                  "  var hasText = (body.output || []).some(function (item) {",
+                  "    return (item.content || []).some(function (part) { return typeof part.text === 'string' && part.text.length > 0; });",
+                  "  });",
+                  "  pm.expect(hasText, 'no answer text: ' + pm.response.text()).to.eql(true);",
+                  "});",
+                  "pm.test('Vertex counted the audio as input audio tokens', function () {",
+                  "  var details = (body.usage || {}).input_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_output_tokens\": 1024,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://cloud-samples-data/generative-ai/audio/pixel.mp3\",\n            \"format\": \"mp3\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses input_audio https url is downloaded and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('model answers about the audio the URL names', function () {",
+                  "  var hasText = (body.output || []).some(function (item) {",
+                  "    return (item.content || []).some(function (part) { return typeof part.text === 'string' && part.text.length > 0; });",
+                  "  });",
+                  "  pm.expect(hasText, 'no answer text: ' + pm.response.text()).to.eql(true);",
+                  "});",
+                  "pm.test('Vertex counted the audio as input audio tokens', function () {",
+                  "  var details = (body.usage || {}).input_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_output_tokens\": 1024,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://raw.githubusercontent.com/maximhq/bifrost/7f355066418bb19c8ddfcee9dadb74c6500cff09/tests/e2e/api/fixtures/sample.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses stream input_audio https url is downloaded and understood - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var text = '', audio = null, errors = [], completed = false;",
+                  "pm.response.text().split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var payload = line.slice(5).trim();",
+                  "  var ev; try { ev = JSON.parse(payload); } catch (e) { return; }",
+                  "  if (ev && (ev.error || ev.type === 'error' || ev.type === 'response.failed')) { errors.push(payload); }",
+                  "  if (ev.type === 'response.output_text.delta' && typeof ev.delta === 'string') { text += ev.delta; }",
+                  "  if (ev.type === 'response.completed') {",
+                  "    completed = true;",
+                  "    audio = (((ev.response || {}).usage || {}).input_tokens_details || {}).audio_tokens;",
+                  "  }",
+                  "});",
+                  "pm.test('the stream completes without an error event', function () {",
+                  "  pm.expect(errors, 'SSE error events: ' + errors.join(' | ')).to.be.empty;",
+                  "  pm.expect(completed, 'no response.completed event: ' + pm.response.text().slice(-800)).to.equal(true);",
+                  "});",
+                  "pm.test('model streams an answer about the audio the URL names', function () {",
+                  "  pm.expect(text, 'no streamed text: ' + pm.response.text().slice(-800)).to.not.be.empty;",
+                  "});",
+                  "pm.test('Vertex counted the audio as input audio tokens on response.completed', function () {",
+                  "  pm.expect(audio, 'no audio tokens on response.completed: ' + pm.response.text().slice(-800)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_output_tokens\": 1024,\n  \"stream\": true,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://raw.githubusercontent.com/maximhq/bifrost/7f355066418bb19c8ddfcee9dadb74c6500cff09/tests/e2e/api/fixtures/sample.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses input_tokens counts gs:// input_audio as audio - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('Vertex countTokens counted the audio as input audio tokens', function () {",
+                  "  pm.expect(body.input_tokens, 'input_tokens missing: ' + pm.response.text()).to.be.a('number').and.above(0);",
+                  "  var details = body.input_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://cloud-samples-data/generative-ai/audio/pixel.mp3\",\n            \"format\": \"mp3\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash responses input_tokens counts downloaded https input_audio as audio - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "var body = pm.response.json();",
+                  "pm.test('Vertex countTokens counted the audio as input audio tokens', function () {",
+                  "  pm.expect(body.input_tokens, 'input_tokens missing: ' + pm.response.text()).to.be.a('number').and.above(0);",
+                  "  var details = body.input_tokens_details || {};",
+                  "  pm.expect(details.audio_tokens, 'no audio tokens: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"https://raw.githubusercontent.com/maximhq/bifrost/7f355066418bb19c8ddfcee9dadb74c6500cff09/tests/e2e/api/fixtures/sample.wav\",\n            \"format\": \"wav\"\n          }\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "vertex/gemini-2.5-flash chat completions input_audio gs:// url with no format or audio extension is refused with 400 [EXPECT-400] - #2200",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a gs:// audio URL with no format and no audio extension is refused as a caller error', function () {",
+                  "  pm.expect(pm.response.code, 'want 400: ' + pm.response.text()).to.eql(400);",
+                  "});",
+                  "var message = ((pm.response.json() || {}).error || {}).message || '';",
+                  "pm.test('the error names the block and asks for the audio format', function () {",
+                  "  pm.expect(message, 'error body: ' + pm.response.text()).to.include('messages[0].content[1]');",
+                  "  pm.expect(message, 'error body: ' + pm.response.text()).to.include('set the audio format');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-2.5-flash\",\n  \"max_tokens\": 1024,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"text\",\n          \"text\": \"In a few words, describe the sound in this clip.\"\n        },\n        {\n          \"type\": \"input_audio\",\n          \"input_audio\": {\n            \"url\": \"gs://cloud-samples-data/generative-ai/audio/pixel\"\n          }\n        }\n      ]\n    }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
