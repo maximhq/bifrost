@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -250,4 +251,29 @@ func TestHTTPAuthenticationRefusalContextCarriesNoIdentity(t *testing.T) {
 		ctx.SetUserValue(schemas.BifrostContextKeyRequestID, "req-from-value")
 		assert.Equal(t, "req-from-value", httpAuthenticationRefusalContext(ctx).Value(schemas.BifrostContextKeyRequestID))
 	})
+}
+
+// A refused request's body is read to name its operation only when it is already buffered or a
+// stream short enough to read; a long or unsized stream is left unread.
+func TestRefusalBodyLeavesLargeStreamsUnread(t *testing.T) {
+	const body = `{"method":"SendMessage"}`
+	buffered := &fasthttp.RequestCtx{}
+	buffered.Request.SetBodyString(body)
+	assert.Equal(t, body, string(refusalBody(buffered)))
+
+	for _, tc := range []struct {
+		name   string
+		length int
+		want   string
+	}{
+		{"a short stream is read", len(body), body},
+		{"a stream of unknown length is not read", -1, ""},
+		{"a stream longer than the bound is not read", maxRefusalBodyBytes + 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.SetBodyStream(strings.NewReader(body), tc.length)
+			assert.Equal(t, tc.want, string(refusalBody(ctx)))
+		})
+	}
 }

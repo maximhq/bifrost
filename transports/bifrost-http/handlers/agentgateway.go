@@ -1237,7 +1237,7 @@ func refusedA2AOperation(ctx *fasthttp.RequestCtx, binding agentBinding) (schema
 	case agentBindingCard:
 		return schemas.A2ARequestTypeGetAgentCard, true
 	case agentBindingJSONRPC:
-		return a2aRequestTypeForOperation(gjson.GetBytes(ctx.PostBody(), "method").Str)
+		return a2aRequestTypeForOperation(gjson.GetBytes(refusalBody(ctx), "method").Str)
 	}
 	restPath, _ := ctx.UserValue("restpath").(string)
 	segments := strings.Split(strings.Trim(restPath, "/"), "/")

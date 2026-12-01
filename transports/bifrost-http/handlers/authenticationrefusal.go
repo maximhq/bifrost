@@ -83,6 +83,22 @@ func authenticationRefusalObserver(record func(ctx *fasthttp.RequestCtx, refusal
 	}
 }
 
+// maxRefusalBodyBytes bounds how much of a refused request's unread body is read to name the
+// operation it asked for.
+const maxRefusalBodyBytes = 64 << 10
+
+// refusalBody returns a refused request's body so its operation can be named. A body still being
+// streamed is read only when its declared length is at most maxRefusalBodyBytes; otherwise nil is
+// returned, so a refused caller cannot make the gateway read a large body it would never read.
+func refusalBody(ctx *fasthttp.RequestCtx) []byte {
+	if ctx.Request.IsBodyStream() {
+		if length := ctx.Request.Header.ContentLength(); length < 0 || length > maxRefusalBodyBytes {
+			return nil
+		}
+	}
+	return ctx.PostBody()
+}
+
 // WithAuthenticationRefusalObserver returns a copy of middlewares with the
 // observer inserted at authStart, the index where authentication starts, so it
 // sees every refusal from that point on. Out-of-range indexes are clamped, as
