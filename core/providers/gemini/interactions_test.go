@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -5349,4 +5350,27 @@ func TestBuildGeminiInteractionsBodyRawAppliesEnforcedServiceTier(t *testing.T) 
 	body, bErr := buildGeminiInteractionsBody(ctx, req, false)
 	require.Nil(t, bErr)
 	assert.Equal(t, "flex", gjson.GetBytes(body, "service_tier").String(), "flex tier must be injected into the raw body")
+}
+
+// TestBuildGeminiInteractionsBodyResolvesAudioURL pins that a request routed to Interactions (here by
+// previous_response_id) has URL-only audio downloaded into inline data, unary and streaming, instead
+// of failing with "input_audio block has no data". Gemini and Vertex both build their Interactions
+// body here.
+func TestBuildGeminiInteractionsBodyResolvesAudioURL(t *testing.T) {
+	fetches := stubAudioFetchBytes(t, []byte("audio-bytes"))
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	req := responsesAudioURLRequest("https://audio.example/sample.wav")
+	req.Model = "gemini-3-flash-preview"
+	req.Params = &schemas.ResponsesParameters{PreviousResponseID: schemas.Ptr("v1_prev")}
+	require.True(t, ShouldUseGeminiInteractions(ctx, req), "previous_response_id must select Interactions")
+
+	for _, stream := range []bool{false, true} {
+		body, bifrostErr := buildGeminiInteractionsBody(ctx, req, stream)
+		require.Nil(t, bifrostErr, "stream=%v", stream)
+		encoded := base64.StdEncoding.EncodeToString([]byte("audio-bytes"))
+		assert.Contains(t, string(body), `"data":"`+encoded+`"`, "stream=%v", stream)
+		assert.Contains(t, string(body), `"mime_type":"audio/wav"`, "stream=%v", stream)
+	}
+	require.Empty(t, req.Input[0].Content.ContentBlocks[0].Audio.Data, "the original request must survive for a retry")
+	assert.Equal(t, int32(2), fetches.Load())
 }

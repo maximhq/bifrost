@@ -116,7 +116,14 @@ func buildGeminiInteractionsBody(ctx *schemas.BifrostContext, request *schemas.B
 		ctx,
 		request,
 		func() (*GeminiInteractionsRequest, error) {
-			native, err := toGeminiInteractionsRequest(request, agent)
+			// Interactions takes audio as inline data only, so URL-only audio is downloaded
+			// here, the same as on the generateContent path. Gemini and Vertex both build
+			// their Interactions body through this function.
+			resolvedRequest, err := ResolveResponsesAudioURLs(ctx, request)
+			if err != nil {
+				return nil, err
+			}
+			native, err := toGeminiInteractionsRequest(resolvedRequest, agent)
 			if err != nil {
 				return nil, err
 			}
