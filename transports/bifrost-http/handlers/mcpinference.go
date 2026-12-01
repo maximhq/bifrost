@@ -47,9 +47,9 @@ func (h *MCPInferenceHandler) AuthenticationRefusalMiddleware() schemas.BifrostH
 		var toolName string
 		switch strings.ToLower(string(ctx.QueryArgs().Peek("format"))) {
 		case "chat", "":
-			toolName = gjson.GetBytes(ctx.PostBody(), "function.name").Str
+			toolName = gjson.GetBytes(refusalBody(ctx), "function.name").Str
 		case "responses":
-			toolName = gjson.GetBytes(ctx.PostBody(), "name").Str
+			toolName = gjson.GetBytes(refusalBody(ctx), "name").Str
 		}
 		if toolName == "" {
 			return

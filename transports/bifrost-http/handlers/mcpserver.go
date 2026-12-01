@@ -867,7 +867,7 @@ func refusedMCPToolCall(ctx *fasthttp.RequestCtx) string {
 	if !ctx.IsPost() {
 		return ""
 	}
-	body := ctx.PostBody()
+	body := refusalBody(ctx)
 	if trimmed := bytes.TrimLeft(body, " \t\r\n"); len(trimmed) == 0 || trimmed[0] != '{' {
 		return ""
 	}
