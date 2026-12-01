@@ -1343,10 +1343,26 @@ func TestVertexGeminiGCSAudioURLForwardedAsFileURI(t *testing.T) {
 		}
 	})
 
+	t.Run("no format uses the m4a extension", func(t *testing.T) {
+		const m4aURI = "gs://bucket/audio/clip.m4a"
+		request, err := forwardGCSAudioChat(ctx, chatRequest("gemini-2.5-flash", m4aURI, nil))
+		if err != nil {
+			t.Fatalf("forwardGCSAudioChat: %v", err)
+		}
+		result, err := gemini.ToGeminiChatCompletionRequestWithImageURLSchemes(ctx, request, geminiImageURLSchemes...)
+		if err != nil {
+			t.Fatalf("convert: %v", err)
+		}
+		part := result.Contents[0].Parts[0]
+		if part.FileData == nil || part.FileData.FileURI != m4aURI || part.FileData.MIMEType != "audio/m4a" {
+			t.Fatalf("part = %#v, want fileData %q audio/m4a", part.FileData, m4aURI)
+		}
+	})
+
 	// Vertex rejects fileData with an empty mimeType, so gs:// audio with no format must take its
 	// type from an audio extension or come back as a 400 naming the block, never reach Vertex.
 	t.Run("no format and no audio extension is a bad request", func(t *testing.T) {
-		for _, objectURL := range []string{"gs://bucket/audio/clip.m4a", "gs://bucket/audio/clip", "gs://bucket/audio/report.pdf"} {
+		for _, objectURL := range []string{"gs://bucket/audio/clip", "gs://bucket/audio/report.pdf"} {
 			_, err := forwardGCSAudioChat(ctx, chatRequest("gemini-2.5-flash", objectURL, nil))
 			if err == nil || !providerUtils.IsInvalidRequestError(err) || !strings.Contains(err.Error(), "messages[0].content[0]") {
 				t.Fatalf("chat %s: err = %v, want a 400 naming messages[0].content[0]", objectURL, err)

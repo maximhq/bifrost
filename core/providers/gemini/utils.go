@@ -3726,6 +3726,7 @@ var uriExtensionMIMETypes = map[string]string{
 	".ogg":  "audio/ogg",
 	".flac": "audio/flac",
 	".aac":  "audio/aac",
+	".m4a":  "audio/m4a",
 	".mp4":  "video/mp4",
 	".mov":  "video/quicktime",
 	".webm": "video/webm",
