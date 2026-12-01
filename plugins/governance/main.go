@@ -708,7 +708,7 @@ func (p *GovernancePlugin) Evaluate(ctx *schemas.BifrostContext, evaluationReque
 			message = "authentication is required. Provide a virtual key (x-bf-vk), API key, or user token."
 		}
 		return nil, &schemas.BifrostError{
-			Type:       new("virtual_key_required"),
+			Type:       new(ErrorTypeVirtualKeyRequired),
 			StatusCode: new(401),
 			Error: &schemas.ErrorField{
 				Message: message,
@@ -1232,6 +1232,17 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	return result, err, nil
 }
 
+// ErrorTypeVirtualKeyRequired is the error type of the refusal for a request that presented no
+// credential while a virtual key is mandatory.
+const ErrorTypeVirtualKeyRequired = "virtual_key_required"
+
+// isAuthenticationRefusal reports whether ctx records a request the gateway
+// refused for its credentials before the operation ran.
+func isAuthenticationRefusal(ctx *schemas.BifrostContext) bool {
+	refused, _ := ctx.Value(schemas.BifrostContextKeyAuthenticationRefusal).(bool)
+	return refused
+}
+
 // PreMCPHook intercepts MCP tool execution requests before they are processed (governance decision point)
 // Parameters:
 //   - ctx: The Bifrost context
@@ -1242,6 +1253,11 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 //   - *schemas.MCPPluginShortCircuit: The plugin short circuit if the request is not allowed
 //   - error: Any error that occurred during processing
 func (p *GovernancePlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPRequest, *schemas.MCPPluginShortCircuit, error) {
+	// A recorded authentication refusal has no caller to evaluate, and the
+	// gateway already refused it.
+	if isAuthenticationRefusal(ctx) {
+		return req, nil, nil
+	}
 	toolName := req.GetToolName()
 
 	// Skip everything but tool executions and prompt or resource reads
@@ -1326,6 +1342,10 @@ func (p *GovernancePlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.
 //   - error: Any error that occurred during processing
 func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.BifrostMCPResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostMCPResponse, *schemas.BifrostError, error) {
 	if _, ok := ctx.Value(governanceRejectedContextKey).(bool); ok {
+		return resp, bifrostErr, nil
+	}
+	// A recorded authentication refusal ran no tool, so there is no usage to account.
+	if isAuthenticationRefusal(ctx) {
 		return resp, bifrostErr, nil
 	}
 
