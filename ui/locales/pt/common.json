@@ -308,6 +308,12 @@
 		"requestsDesc": "Solicitações usadas, do maior para o menor",
 		"requestsAsc": "Solicitações usadas, do menor para o maior",
 		"requestsTag": "solicitações",
+		"tokenLimitDesc": "Limite de tokens, do maior para o menor",
+		"tokenLimitAsc": "Limite de tokens, do menor para o maior",
+		"tokenLimitTag": "limite de tokens",
+		"requestLimitDesc": "Limite de solicitações, do maior para o menor",
+		"requestLimitAsc": "Limite de solicitações, do menor para o maior",
+		"requestLimitTag": "limite de solicitações",
 		"clear": "Limpar ordenação"
 	},
 	"tableColumns": {

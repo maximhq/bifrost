@@ -35,13 +35,25 @@ export function useBudgetSortModes(): UsageSortMode[] {
 	];
 }
 
-/** The Rate Limits column's modes: share of the fuller window, tokens used and requests used. */
+/** The Rate Limits column's modes: share of the fuller window, tokens and requests used, and the token and request limits. */
 export function useRateLimitSortModes(): UsageSortMode[] {
 	const { t } = useTranslation("common");
 	return [
 		{ column: "rate_limit_used", tag: t("listSort.usedTag"), desc: t("listSort.usedDesc"), asc: t("listSort.usedAsc") },
 		{ column: "rate_limit_tokens", tag: t("listSort.tokensTag"), desc: t("listSort.tokensDesc"), asc: t("listSort.tokensAsc") },
 		{ column: "rate_limit_requests", tag: t("listSort.requestsTag"), desc: t("listSort.requestsDesc"), asc: t("listSort.requestsAsc") },
+		{
+			column: "rate_limit_token_limit",
+			tag: t("listSort.tokenLimitTag"),
+			desc: t("listSort.tokenLimitDesc"),
+			asc: t("listSort.tokenLimitAsc"),
+		},
+		{
+			column: "rate_limit_request_limit",
+			tag: t("listSort.requestLimitTag"),
+			desc: t("listSort.requestLimitDesc"),
+			asc: t("listSort.requestLimitAsc"),
+		},
 	];
 }
 
@@ -161,7 +173,16 @@ export function UsageSortHeader({
 	);
 }
 
-const USAGE_SORTS = new Set(["budget_used", "budget_spent", "budget_limit", "rate_limit_used", "rate_limit_tokens", "rate_limit_requests"]);
+const USAGE_SORTS = new Set([
+	"budget_used",
+	"budget_spent",
+	"budget_limit",
+	"rate_limit_used",
+	"rate_limit_tokens",
+	"rate_limit_requests",
+	"rate_limit_token_limit",
+	"rate_limit_request_limit",
+]);
 
 /** Whether sortBy is one of the usage sorts the Budget and Rate Limits menus set. */
 export function isUsageSort(sortBy: string | undefined): boolean {
