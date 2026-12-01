@@ -421,6 +421,8 @@ export interface GetTeamsParams {
 	offset?: number;
 	search?: string;
 	customer_id?: string;
+	sort_by?: string;
+	order?: "asc" | "desc";
 }
 
 export interface GetTeamsResponse {
@@ -435,6 +437,8 @@ export interface GetCustomersParams {
 	limit?: number;
 	offset?: number;
 	search?: string;
+	sort_by?: string;
+	order?: "asc" | "desc";
 }
 
 export interface GetCustomersResponse {

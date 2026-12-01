@@ -20,16 +20,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import {
-	DropdownMenu,
-	DropdownMenuContent,
-	DropdownMenuItem,
-	DropdownMenuLabel,
-	DropdownMenuRadioGroup,
-	DropdownMenuRadioItem,
-	DropdownMenuSeparator,
-	DropdownMenuTrigger,
-} from "@/components/ui/dropdownMenu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdownMenu";
+import { SortableHeader, UsageSortHeader, useBudgetSortModes, useRateLimitSortModes } from "@/components/table/sortHeaders";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -56,9 +48,6 @@ import { virtualKeyMetadataKeyError } from "@/lib/utils/virtualKeyMetadata";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { Link } from "@tanstack/react-router";
 import {
-	ArrowDown,
-	ArrowUp,
-	ArrowUpDown,
 	Building2,
 	ChevronLeft,
 	ChevronRight,
@@ -81,7 +70,7 @@ import {
 	X,
 } from "lucide-react";
 import { useQueryState } from "nuqs";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { useVirtualKeyUsage } from "../hooks/useVirtualKeyUsage";
 import { sharedBudgetNote, summarizeProfileBudgets } from "../hooks/useVirtualKeyUsage.utils";
@@ -501,89 +490,6 @@ interface VirtualKeysTableProps {
 	onSelectedVkChange: (id: string, options?: { offset?: number }) => void;
 }
 
-/** One way a usage column sorts: its sort_by value, the tag shown on the header and the two menu labels. */
-interface UsageSortMode {
-	column: VirtualKeySortBy;
-	tag: string;
-	desc: string;
-	asc: string;
-}
-
-/** Header for a column that sorts several ways: opens a menu of modes and directions. */
-function UsageSortHeader({
-	label,
-	testId,
-	modes,
-	sortBy,
-	order,
-	onSortChange,
-}: {
-	label: string;
-	testId: string;
-	modes: UsageSortMode[];
-	sortBy?: string;
-	order?: string;
-	onSortChange: (sortBy: string, order: string) => void;
-}) {
-	const { t } = useTranslation("models");
-	const active = modes.find((mode) => mode.column === sortBy);
-	const Icon = active ? (order === "desc" ? ArrowDown : ArrowUp) : ArrowUpDown;
-	// A menu opened by mouse does not hand focus back to the header, so no focus ring lingers on it.
-	const openedByPointer = useRef(false);
-	return (
-		<DropdownMenu>
-			<DropdownMenuTrigger asChild>
-				<Button
-					variant="ghost"
-					data-testid={testId}
-					className="!px-0"
-					onPointerDown={() => (openedByPointer.current = true)}
-					onKeyDown={() => (openedByPointer.current = false)}
-				>
-					{label}
-					{active && <span className="text-muted-foreground text-xs font-normal">{active.tag}</span>}
-					<Icon className={cn("h-4 w-4", active && "text-foreground")} />
-				</Button>
-			</DropdownMenuTrigger>
-			<DropdownMenuContent
-				align="start"
-				onCloseAutoFocus={(e) => {
-					if (openedByPointer.current) e.preventDefault();
-				}}
-			>
-				<DropdownMenuLabel className="text-muted-foreground text-xs font-normal">{t("virtualKeys.usageSortBy")}</DropdownMenuLabel>
-				<DropdownMenuRadioGroup
-					value={active ? `${active.column}:${order || "asc"}` : ""}
-					onValueChange={(value) => {
-						const [column, direction] = value.split(":");
-						onSortChange(column, direction);
-					}}
-				>
-					{modes.flatMap((mode) =>
-						(["desc", "asc"] as const).map((direction) => (
-							<DropdownMenuRadioItem
-								key={`${mode.column}:${direction}`}
-								value={`${mode.column}:${direction}`}
-								data-testid={`vk-sort-${mode.column}-${direction}`}
-							>
-								{mode[direction]}
-							</DropdownMenuRadioItem>
-						)),
-					)}
-				</DropdownMenuRadioGroup>
-				{active && (
-					<>
-						<DropdownMenuSeparator />
-						<DropdownMenuItem onSelect={() => onSortChange("", "")} data-testid={`${testId}-clear`}>
-							{t("virtualKeys.clearSort")}
-						</DropdownMenuItem>
-					</>
-				)}
-			</DropdownMenuContent>
-		</DropdownMenu>
-	);
-}
-
 export default function VirtualKeysTable({
 	virtualKeys,
 	totalCount,
@@ -899,19 +805,6 @@ export default function VirtualKeysTable({
 	// the user filter below, so the placeholder never promises what OSS cannot do.
 	const searchHint = UserPicker ? t("virtualKeys.searchHintWithUser") : t("virtualKeys.searchHintWithoutUser");
 
-	const toggleSort = (column: string) => {
-		if (sortBy === column) {
-			if (order === "asc") {
-				onSortChange(column, "desc");
-			} else {
-				// Clicking again clears sort
-				onSortChange("", "");
-			}
-		} else {
-			onSortChange(column, "asc");
-		}
-	};
-
 	const handleExportCSV = async () => {
 		if (exportScope === "current_page") {
 			downloadCSV(virtualKeysToCSV(virtualKeys));
@@ -952,52 +845,8 @@ export default function VirtualKeysTable({
 		setShowExportDialog(true);
 	};
 
-	const SortableHeader = ({ column, label }: { column: string; label: string }) => {
-		const isActive = sortBy === column;
-		const Icon = isActive ? (order === "desc" ? ArrowDown : ArrowUp) : ArrowUpDown;
-		return (
-			<Button variant="ghost" onClick={() => toggleSort(column)} data-testid={`vk-sort-${column}`} className="!px-0">
-				{label}
-				<Icon className={cn("ml-2 h-4 w-4", isActive && "text-foreground")} />
-			</Button>
-		);
-	};
-
-	// Budget and Rate Limits sort several ways, so their headers open a menu instead of cycling on click.
-	const budgetSortModes: UsageSortMode[] = [
-		{
-			column: "budget_used",
-			tag: t("virtualKeys.usageSortUsedTag"),
-			desc: t("virtualKeys.usageSortUsedDesc"),
-			asc: t("virtualKeys.usageSortUsedAsc"),
-		},
-		{
-			column: "budget_spent",
-			tag: t("virtualKeys.budgetSortSpentTag"),
-			desc: t("virtualKeys.budgetSortSpentDesc"),
-			asc: t("virtualKeys.budgetSortSpentAsc"),
-		},
-	];
-	const rateLimitSortModes: UsageSortMode[] = [
-		{
-			column: "rate_limit_used",
-			tag: t("virtualKeys.usageSortUsedTag"),
-			desc: t("virtualKeys.usageSortUsedDesc"),
-			asc: t("virtualKeys.usageSortUsedAsc"),
-		},
-		{
-			column: "rate_limit_tokens",
-			tag: t("virtualKeys.rateLimitSortTokensTag"),
-			desc: t("virtualKeys.rateLimitSortTokensDesc"),
-			asc: t("virtualKeys.rateLimitSortTokensAsc"),
-		},
-		{
-			column: "rate_limit_requests",
-			tag: t("virtualKeys.rateLimitSortRequestsTag"),
-			desc: t("virtualKeys.rateLimitSortRequestsDesc"),
-			asc: t("virtualKeys.rateLimitSortRequestsAsc"),
-		},
-	];
+	const budgetSortModes = useBudgetSortModes();
+	const rateLimitSortModes = useRateLimitSortModes();
 
 	// True empty state: no VKs at all (not just filtered to zero)
 	if (totalCount === 0 && !hasActiveFilters) {
@@ -1307,7 +1156,14 @@ export default function VirtualKeysTable({
 									/>
 								</TableHead>
 								<TableHead className="w-[250px]">
-									<SortableHeader column="name" label={t("virtualKeys.name")} />
+									<SortableHeader
+										column="name"
+										label={t("virtualKeys.name")}
+										sortBy={sortBy}
+										order={order}
+										onSortChange={onSortChange}
+										testId="vk-sort-name"
+									/>
 								</TableHead>
 								<TableHead className="w-[160px]">{t("virtualKeys.assignedTo")}</TableHead>
 								<TableHead className="w-[440px]">{t("virtualKeys.key")}</TableHead>
@@ -1332,7 +1188,14 @@ export default function VirtualKeysTable({
 									/>
 								</TableHead>
 								<TableHead className="w-[180px]">
-									<SortableHeader column="status" label={t("virtualKeys.status")} />
+									<SortableHeader
+										column="status"
+										label={t("virtualKeys.status")}
+										sortBy={sortBy}
+										order={order}
+										onSortChange={onSortChange}
+										testId="vk-sort-status"
+									/>
 								</TableHead>
 								<TableHead className={`bg-muted sticky right-0 z-30 w-[56px] text-right ${PIN_SHADOW_RIGHT}`}></TableHead>
 							</TableRow>

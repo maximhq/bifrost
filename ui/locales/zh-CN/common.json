@@ -290,6 +290,22 @@
 		"stopJob": "停止任务",
 		"keep": "保留"
 	},
+	"listSort": {
+		"sortBy": "排序方式",
+		"usedDesc": "使用率从高到低",
+		"usedAsc": "使用率从低到高",
+		"usedTag": "使用率",
+		"spentDesc": "花费从高到低",
+		"spentAsc": "花费从低到高",
+		"spentTag": "花费",
+		"tokensDesc": "已用令牌从多到少",
+		"tokensAsc": "已用令牌从少到多",
+		"tokensTag": "令牌",
+		"requestsDesc": "已用请求从多到少",
+		"requestsAsc": "已用请求从少到多",
+		"requestsTag": "请求",
+		"clear": "清除排序"
+	},
 	"tableColumns": {
 		"configAria": "列配置",
 		"toggle": "切换列",

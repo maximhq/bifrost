@@ -290,6 +290,22 @@
 		"stopJob": "Arrêter la tâche",
 		"keep": "Conserver"
 	},
+	"listSort": {
+		"sortBy": "Trier par",
+		"usedDesc": "% utilisé, décroissant",
+		"usedAsc": "% utilisé, croissant",
+		"usedTag": "% utilisé",
+		"spentDesc": "Montant dépensé, décroissant",
+		"spentAsc": "Montant dépensé, croissant",
+		"spentTag": "dépensé",
+		"tokensDesc": "Jetons utilisés, décroissant",
+		"tokensAsc": "Jetons utilisés, croissant",
+		"tokensTag": "jetons",
+		"requestsDesc": "Requêtes utilisées, décroissant",
+		"requestsAsc": "Requêtes utilisées, croissant",
+		"requestsTag": "requêtes",
+		"clear": "Effacer le tri"
+	},
 	"tableColumns": {
 		"configAria": "Configuration des colonnes",
 		"toggle": "Afficher/masquer les colonnes",

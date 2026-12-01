@@ -290,6 +290,22 @@
 		"stopJob": "작업 중지",
 		"keep": "유지"
 	},
+	"listSort": {
+		"sortBy": "정렬 기준",
+		"usedDesc": "사용률 높은 순",
+		"usedAsc": "사용률 낮은 순",
+		"usedTag": "사용률",
+		"spentDesc": "지출액 높은 순",
+		"spentAsc": "지출액 낮은 순",
+		"spentTag": "지출액",
+		"tokensDesc": "사용 토큰 많은 순",
+		"tokensAsc": "사용 토큰 적은 순",
+		"tokensTag": "토큰",
+		"requestsDesc": "사용 요청 많은 순",
+		"requestsAsc": "사용 요청 적은 순",
+		"requestsTag": "요청",
+		"clear": "정렬 해제"
+	},
 	"tableColumns": {
 		"configAria": "열 구성",
 		"toggle": "열 표시 전환",

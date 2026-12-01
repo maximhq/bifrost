@@ -290,6 +290,22 @@
 		"stopJob": "Parar tarefa",
 		"keep": "Manter"
 	},
+	"listSort": {
+		"sortBy": "Ordenar por",
+		"usedDesc": "% usado, do maior para o menor",
+		"usedAsc": "% usado, do menor para o maior",
+		"usedTag": "% usado",
+		"spentDesc": "Valor gasto, do maior para o menor",
+		"spentAsc": "Valor gasto, do menor para o maior",
+		"spentTag": "gasto",
+		"tokensDesc": "Tokens usados, do maior para o menor",
+		"tokensAsc": "Tokens usados, do menor para o maior",
+		"tokensTag": "tokens",
+		"requestsDesc": "Solicitações usadas, do maior para o menor",
+		"requestsAsc": "Solicitações usadas, do menor para o maior",
+		"requestsTag": "solicitações",
+		"clear": "Limpar ordenação"
+	},
 	"tableColumns": {
 		"configAria": "Configuração de colunas",
 		"toggle": "Alternar colunas",
