@@ -658,6 +658,24 @@ func TestReservedKey_SkipProviderCheckIsProtected(t *testing.T) {
 	}
 }
 
+// TestReservedKey_AuthenticationRefusalIsProtected pins BifrostContextKeyAuthenticationRefusal as
+// reserved. Policy plugins skip a request carrying it, so a restricted (plugin) write must not be
+// able to set it on a real request.
+func TestReservedKey_AuthenticationRefusalIsProtected(t *testing.T) {
+	if !isReservedKey(BifrostContextKeyAuthenticationRefusal) {
+		t.Fatal("BifrostContextKeyAuthenticationRefusal must be a reserved key")
+	}
+
+	ctx := NewBifrostContext(context.Background(), NoDeadline)
+	defer ctx.Cancel()
+	ctx.BlockRestrictedWrites()
+
+	ctx.SetValue(BifrostContextKeyAuthenticationRefusal, true)
+	if v := ctx.Value(BifrostContextKeyAuthenticationRefusal); v != nil {
+		t.Fatalf("reserved key written under BlockRestrictedWrites: got %v, want nil", v)
+	}
+}
+
 // TestReservedKey_AuthCredentialIsProtected pins BifrostContextKeyAuthCredential as reserved.
 // Delegated token exchange trusts it to say which credential authenticated the request, so a
 // restricted (plugin) write must not be able to replace it.

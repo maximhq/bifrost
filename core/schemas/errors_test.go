@@ -1,6 +1,8 @@
 package schemas
 
 import (
+	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -662,4 +664,68 @@ func TestRootSpanErrorAttributes(t *testing.T) {
 	if _, ok := RootSpanErrorAttributes(err, "")[AttrBifrostErrorType]; ok {
 		t.Errorf("%s present when the error type is empty", AttrBifrostErrorType)
 	}
+}
+
+// An authentication refusal unwraps to its sentinel and never carries
+// credential material in its message.
+func TestAuthenticationRefusalMatchesSentinel(t *testing.T) {
+	refusal := AuthenticationRefusal{Status: 401, Reason: AuthenticationRefusalCredentialInvalid}
+	if !errors.Is(refusal, ErrAuthenticationRefused) {
+		t.Fatal("errors.Is(refusal, ErrAuthenticationRefused) = false")
+	}
+	if !errors.Is(fmt.Errorf("gate: %w", refusal), ErrAuthenticationRefused) {
+		t.Fatal("a wrapped refusal must still match ErrAuthenticationRefused")
+	}
+	if got := refusal.Error(); got != "authentication required" {
+		t.Errorf("Error() = %q, want %q", got, "authentication required")
+	}
+	if errors.Is(errors.New("authentication refused"), ErrAuthenticationRefused) {
+		t.Error("an unrelated error with the same text must not match the sentinel")
+	}
+}
+
+// ApplyAuthenticationRefusal stamps the status and reason the caller received
+// and the policy denial category on a refusal, directly or wrapped, and leaves
+// every other error as it was.
+func TestApplyAuthenticationRefusal(t *testing.T) {
+	refusal := AuthenticationRefusal{Status: 403, Reason: AuthenticationRefusalCredentialNotAccepted}
+	for name, opErr := range map[string]error{
+		"direct":  refusal,
+		"wrapped": fmt.Errorf("record: %w", refusal),
+	} {
+		t.Run(name, func(t *testing.T) {
+			bErr := &BifrostError{Error: &ErrorField{Message: opErr.Error(), Error: opErr}}
+			ApplyAuthenticationRefusal(bErr, opErr)
+			if !bErr.IsBifrostError {
+				t.Error("IsBifrostError = false, want true")
+			}
+			if bErr.StatusCode == nil || *bErr.StatusCode != 403 {
+				t.Errorf("StatusCode = %v, want 403", bErr.StatusCode)
+			}
+			if bErr.Type == nil || *bErr.Type != string(AuthenticationRefusalCredentialNotAccepted) {
+				t.Errorf("Type = %v, want %q", bErr.Type, AuthenticationRefusalCredentialNotAccepted)
+			}
+			if bErr.ExtraFields.ErrorType != ErrorTypePolicyAccessDenied {
+				t.Errorf("ExtraFields.ErrorType = %q, want %q", bErr.ExtraFields.ErrorType, ErrorTypePolicyAccessDenied)
+			}
+		})
+	}
+
+	t.Run("other error", func(t *testing.T) {
+		other := errors.New("upstream failed")
+		bErr := &BifrostError{Error: &ErrorField{Message: other.Error(), Error: other}}
+		ApplyAuthenticationRefusal(bErr, other)
+		if bErr.IsBifrostError || bErr.StatusCode != nil || bErr.Type != nil || bErr.ExtraFields.ErrorType != "" {
+			t.Errorf("a non-refusal error was changed: %+v", bErr)
+		}
+	})
+
+	t.Run("nil error", func(t *testing.T) {
+		ApplyAuthenticationRefusal(nil, refusal) // must not panic
+		bErr := &BifrostError{}
+		ApplyAuthenticationRefusal(bErr, nil)
+		if bErr.IsBifrostError || bErr.StatusCode != nil {
+			t.Errorf("a nil operation error changed the BifrostError: %+v", bErr)
+		}
+	})
 }
