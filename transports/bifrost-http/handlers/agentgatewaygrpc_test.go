@@ -7,13 +7,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	a2apb "github.com/a2aproject/a2a-go/v2/a2apb/v1"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -298,7 +302,111 @@ func TestAgentGatewayGRPCRequiresExternalURL(t *testing.T) {
 	})
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	require.False(t, called)
-	_, cancel, err := s.intercept(context.Background())
+	_, cancel, err := s.intercept(context.Background(), "/a2a.v1.A2AService/SendMessage")
 	require.Nil(t, cancel)
 	require.Equal(t, codes.Unavailable, status.Code(err))
+}
+
+func TestAgentGatewayGRPCRecordsAuthenticationRefusals(t *testing.T) {
+	active := true
+	vk := &tables.TableVirtualKey{ID: "vk-1", Value: *schemas.NewSecretVar("sk-bf-one"), IsActive: &active}
+	store := &agentAuthStore{
+		byID:    map[string]*tables.TableVirtualKey{"vk-1": vk},
+		byValue: map[string]*tables.TableVirtualKey{"sk-bf-one": vk},
+	}
+	gateway := newRefusalGateway(t, false, nil)
+	traceStore := tracing.NewTraceStore(time.Minute, nil)
+	t.Cleanup(traceStore.Stop)
+	tracer := tracing.NewTracer(traceStore, nil, nil)
+	t.Cleanup(tracer.Stop)
+	newServer := func(validator AgentGatewayVirtualKeyValidator) *AgentGatewayGRPCServer {
+		return &AgentGatewayGRPCServer{
+			manager:    gateway.manager,
+			config:     gateway.config,
+			validator:  validator,
+			baseDomain: "a2a.example",
+			tracing:    NewTracingMiddleware(tracer),
+		}
+	}
+	call := func(s *AgentGatewayGRPCServer, agentName, fullMethod string, pairs ...string) error {
+		md := metadata.Pairs(append([]string{":authority", agentName + ".a2a.example:9090", "x-request-id", "grpc-req"}, pairs...)...)
+		called := false
+		_, err := s.unaryAuth(grpcTestContext(md), nil, &grpc.UnaryServerInfo{FullMethod: fullMethod}, func(context.Context, any) (any, error) {
+			called = true
+			return nil, nil
+		})
+		require.False(t, called, "a refused RPC never reaches the handler")
+		return err
+	}
+	requireRefusal := func(t *testing.T, err error, requestType schemas.A2ARequestType, reason schemas.AuthenticationRefusalReason) {
+		t.Helper()
+		assert.Equal(t, codes.Unauthenticated, status.Code(err))
+		assert.Equal(t, "authentication required", status.Convert(err).Message())
+		refusals := gateway.pipeline.takeRefusals()
+		require.Len(t, refusals, 1)
+		refusal := refusals[0]
+		assert.Equal(t, requestType, refusal.requestType)
+		assert.Equal(t, refusalGatewayAgent, refusal.agentName)
+		require.NotNil(t, refusal.err.StatusCode)
+		assert.Equal(t, fasthttp.StatusUnauthorized, *refusal.err.StatusCode)
+		require.NotNil(t, refusal.err.Type)
+		assert.Equal(t, string(reason), *refusal.err.Type)
+		assert.Equal(t, string(a2a.TransportProtocolGRPC), refusal.values[schemas.BifrostContextKeyA2ADownstreamTransport])
+		assert.Equal(t, "grpc-req", refusal.values[schemas.BifrostContextKeyRequestID])
+		assert.NotNil(t, refusal.values[schemas.BifrostContextKeyTraceID], "the refusal is recorded in the RPC's trace")
+		for _, key := range identityKeys {
+			assert.Nil(t, refusal.values[key], key)
+		}
+	}
+
+	t.Run("missing credential under enforcement is recorded for each method", func(t *testing.T) {
+		for fullMethod, requestType := range map[string]schemas.A2ARequestType{
+			a2apb.A2AService_SendMessage_FullMethodName:                      schemas.A2ARequestTypeSendMessage,
+			a2apb.A2AService_SendStreamingMessage_FullMethodName:             schemas.A2ARequestTypeSendStreamingMessage,
+			a2apb.A2AService_GetTask_FullMethodName:                          schemas.A2ARequestTypeGetTask,
+			a2apb.A2AService_ListTasks_FullMethodName:                        schemas.A2ARequestTypeListTasks,
+			a2apb.A2AService_CancelTask_FullMethodName:                       schemas.A2ARequestTypeCancelTask,
+			a2apb.A2AService_SubscribeToTask_FullMethodName:                  schemas.A2ARequestTypeSubscribeToTask,
+			a2apb.A2AService_CreateTaskPushNotificationConfig_FullMethodName: schemas.A2ARequestTypeCreateTaskPushConfig,
+			a2apb.A2AService_GetTaskPushNotificationConfig_FullMethodName:    schemas.A2ARequestTypeGetTaskPushConfig,
+			a2apb.A2AService_ListTaskPushNotificationConfigs_FullMethodName:  schemas.A2ARequestTypeListTaskPushConfigs,
+			a2apb.A2AService_GetExtendedAgentCard_FullMethodName:             schemas.A2ARequestTypeGetExtendedAgentCard,
+			a2apb.A2AService_DeleteTaskPushNotificationConfig_FullMethodName: schemas.A2ARequestTypeDeleteTaskPushConfig,
+		} {
+			t.Run(fullMethod, func(t *testing.T) {
+				requireRefusal(t, call(newServer(&agentAuthCache{store: store}), refusalGatewayAgent, fullMethod), requestType, schemas.AuthenticationRefusalCredentialRequired)
+			})
+		}
+	})
+
+	t.Run("invalid key is recorded as credential_invalid", func(t *testing.T) {
+		err := call(newServer(&agentAuthCache{store: store}), refusalGatewayAgent, a2apb.A2AService_SendMessage_FullMethodName, "x-bf-vk", "sk-bf-wrong")
+		requireRefusal(t, err, schemas.A2ARequestTypeSendMessage, schemas.AuthenticationRefusalCredentialInvalid)
+	})
+
+	t.Run("a key without a validator is recorded as authentication_unavailable", func(t *testing.T) {
+		err := call(newServer(nil), refusalGatewayAgent, a2apb.A2AService_SendMessage_FullMethodName, "x-bf-vk", "sk-bf-one")
+		requireRefusal(t, err, schemas.A2ARequestTypeSendMessage, schemas.AuthenticationRefusalAuthenticationUnavailable)
+	})
+
+	t.Run("unknown agent is NotFound and records nothing", func(t *testing.T) {
+		err := call(newServer(&agentAuthCache{store: store}), "no-such-agent", a2apb.A2AService_SendMessage_FullMethodName)
+		assert.Equal(t, codes.NotFound, status.Code(err))
+		assert.Empty(t, gateway.pipeline.takeRefusals())
+	})
+
+	t.Run("unknown method records nothing", func(t *testing.T) {
+		err := call(newServer(&agentAuthCache{store: store}), refusalGatewayAgent, "/lf.a2a.v1.A2AService/NoSuchMethod")
+		assert.Equal(t, codes.Unauthenticated, status.Code(err))
+		assert.Empty(t, gateway.pipeline.takeRefusals())
+	})
+
+	t.Run("an admitted RPC records no refusal", func(t *testing.T) {
+		md := metadata.Pairs(":authority", refusalGatewayAgent+".a2a.example:9090", "x-bf-vk", "sk-bf-one")
+		authedCtx, cancel, err := newServer(&agentAuthCache{store: store}).intercept(grpcTestContext(md), a2apb.A2AService_SendMessage_FullMethodName)
+		require.NoError(t, err)
+		require.NotNil(t, authedCtx)
+		cancel()
+		assert.Empty(t, gateway.pipeline.takeRefusals())
+	})
 }
