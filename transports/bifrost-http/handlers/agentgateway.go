@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,6 +23,7 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttpadaptor"
 )
@@ -1084,6 +1086,7 @@ func AgentGatewayAuthenticationMiddleware(config *lib.Config, validator AgentGat
 			// a2a.auth measures only the gateway's own auth work (VK lookup and
 			// validation, identity resolution, grant settling); it ends before the
 			// next handler runs so downstream time is excluded.
+			markAuthenticationStepReached(ctx)
 			spanTracer, spanHandle := startTransportSpan(ctx, "a2a.auth")
 			authSpanEnded := false
 			endAuthSpan := func() {
@@ -1093,12 +1096,24 @@ func AgentGatewayAuthenticationMiddleware(config *lib.Config, validator AgentGat
 				}
 			}
 			defer endAuthSpan()
-			binding := agentBindingCard
-			path := string(ctx.Path())
-			if strings.Contains(path, agent.GatewayJSONRPCPathSuffix) {
-				binding = agentBindingJSONRPC
-			} else if strings.Contains(path, agent.GatewayRESTPathSuffix) {
-				binding = agentBindingREST
+			binding := agentProtocolBinding(ctx)
+			// refuse answers the request as unauthenticated and records why, so the
+			// refusal observer can log it and the auth span reports the failure.
+			refuse := func(reason schemas.AuthenticationRefusalReason) {
+				SetAuthenticationRefusalReason(ctx, reason)
+				if spanTracer != nil && !authSpanEnded {
+					authSpanEnded = true
+					spanTracer.SetAttribute(spanHandle, schemas.AttrBifrostAuthenticationRefusalReason, string(reason))
+					spanTracer.EndSpan(spanHandle, schemas.SpanStatusError, "authentication required")
+				}
+				writeProtocolDenial(ctx, binding)
+			}
+			admit := func(authentication agentAuthenticationResult) {
+				settleAgentGatewayGrant(ctx, authentication)
+				ctx.SetUserValue(agentGatewayAuthenticationContextKey, authentication)
+				markAuthenticationAdmitted(ctx)
+				endAuthSpan()
+				next(ctx)
 			}
 
 			enforceAuth := config.ClientSettings().EnforceAuthOnInference
@@ -1111,12 +1126,12 @@ func AgentGatewayAuthenticationMiddleware(config *lib.Config, validator AgentGat
 			// never falls back to that principal.
 			if rawVirtualKey != "" {
 				if validator == nil {
-					writeProtocolDenial(ctx, binding)
+					refuse(schemas.AuthenticationRefusalAuthenticationUnavailable)
 					return
 				}
 				vk, ok := validator.GetVirtualKey(ctx, rawVirtualKey)
 				if !ok || vk == nil || !vk.Active {
-					writeProtocolDenial(ctx, binding)
+					refuse(schemas.AuthenticationRefusalCredentialInvalid)
 					return
 				}
 				authentication := agentAuthenticationResult{credentialSource: source, rawVirtualKey: vk.Value}
@@ -1127,10 +1142,7 @@ func AgentGatewayAuthenticationMiddleware(config *lib.Config, validator AgentGat
 					}
 				}
 				removeBifrostIdentityHeader(ctx, authentication)
-				settleAgentGatewayGrant(ctx, authentication)
-				ctx.SetUserValue(agentGatewayAuthenticationContextKey, authentication)
-				endAuthSpan()
-				next(ctx)
+				admit(authentication)
 				return
 			}
 
@@ -1143,22 +1155,15 @@ func AgentGatewayAuthenticationMiddleware(config *lib.Config, validator AgentGat
 					}
 				}
 				removeBifrostIdentityHeader(ctx, authentication)
-				settleAgentGatewayGrant(ctx, authentication)
-				ctx.SetUserValue(agentGatewayAuthenticationContextKey, authentication)
-				endAuthSpan()
-				next(ctx)
+				admit(authentication)
 				return
 			}
 
 			if enforceAuth {
-				writeProtocolDenial(ctx, binding)
+				refuse(schemas.AuthenticationRefusalCredentialRequired)
 				return
 			}
-			authentication := agentAuthenticationResult{}
-			settleAgentGatewayGrant(ctx, authentication)
-			ctx.SetUserValue(agentGatewayAuthenticationContextKey, authentication)
-			endAuthSpan()
-			next(ctx)
+			admit(agentAuthenticationResult{})
 		}
 	}
 }
@@ -1185,6 +1190,119 @@ func removeBifrostIdentityHeader(ctx *fasthttp.RequestCtx, authentication agentA
 	if authentication.acceptedCredential != nil {
 		ctx.Request.Header.Del(authentication.acceptedCredential.Header)
 	}
+}
+
+// agentProtocolBinding returns the A2A binding of a protocol route, read from the path after the
+// agent's name so that a name such as "restaurant" or "json-rpc-proxy" cannot select a binding.
+func agentProtocolBinding(ctx *fasthttp.RequestCtx) agentBinding {
+	const prefix = "/agents/a2a/"
+	route := ctx.Path()
+	if name := pathName(ctx); bytes.HasPrefix(route, []byte(prefix)) && string(route[len(prefix):min(len(route), len(prefix)+len(name))]) == name {
+		route = route[len(prefix)+len(name):]
+	}
+	switch {
+	case string(route) == agent.GatewayJSONRPCPathSuffix:
+		return agentBindingJSONRPC
+	case len(route) > len(agent.GatewayRESTPathSuffix) && string(route[:len(agent.GatewayRESTPathSuffix)+1]) == agent.GatewayRESTPathSuffix+"/":
+		return agentBindingREST
+	default:
+		return agentBindingCard
+	}
+}
+
+// AuthenticationRefusalMiddleware records A2A protocol requests refused for
+// their credentials, by the Agent Gateway or by any authentication before it,
+// as Agent Logs rows with operation spans and metrics. It belongs at the point
+// in the chain where authentication starts. Only operations the gateway serves
+// are recorded, and only for registered, enabled agents.
+func (h *AgentGatewayHandler) AuthenticationRefusalMiddleware() schemas.BifrostHTTPMiddleware {
+	return authenticationRefusalObserver(func(ctx *fasthttp.RequestCtx, refusal schemas.AuthenticationRefusal) {
+		binding := agentProtocolBinding(ctx)
+		requestType, ok := refusedA2AOperation(ctx, binding)
+		if !ok {
+			return
+		}
+		refusalCtx := httpAuthenticationRefusalContext(ctx)
+		refusalCtx.SetValue(schemas.BifrostContextKeyA2ADownstreamTransport, binding.String())
+		h.runtime.RecordAuthenticationRefusal(refusalCtx, pathName(ctx), requestType, refusal)
+	})
+}
+
+// refusedA2AOperation names the operation a refused protocol request asked for,
+// from the routes the gateway serves: the public card, a JSON-RPC method, or a
+// REST route as the A2A SDK maps them. Anything else is not an A2A operation
+// and is not recorded.
+func refusedA2AOperation(ctx *fasthttp.RequestCtx, binding agentBinding) (schemas.A2ARequestType, bool) {
+	switch binding {
+	case agentBindingCard:
+		return schemas.A2ARequestTypeGetAgentCard, true
+	case agentBindingJSONRPC:
+		return a2aRequestTypeForOperation(gjson.GetBytes(ctx.PostBody(), "method").Str)
+	}
+	restPath, _ := ctx.UserValue("restpath").(string)
+	segments := strings.Split(strings.Trim(restPath, "/"), "/")
+	method := string(ctx.Method())
+	switch {
+	case len(segments) == 1 && segments[0] == "message:send" && method == fasthttp.MethodPost:
+		return schemas.A2ARequestTypeSendMessage, true
+	case len(segments) == 1 && segments[0] == "message:stream" && method == fasthttp.MethodPost:
+		return schemas.A2ARequestTypeSendStreamingMessage, true
+	case len(segments) == 1 && segments[0] == "extendedAgentCard" && method == fasthttp.MethodGet:
+		return schemas.A2ARequestTypeGetExtendedAgentCard, true
+	case len(segments) == 1 && segments[0] == "tasks" && method == fasthttp.MethodGet:
+		return schemas.A2ARequestTypeListTasks, true
+	case len(segments) == 2 && segments[0] == "tasks" && !strings.HasPrefix(segments[1], ":"):
+		switch {
+		case strings.HasSuffix(segments[1], ":subscribe") && (method == fasthttp.MethodGet || method == fasthttp.MethodPost):
+			return schemas.A2ARequestTypeSubscribeToTask, true
+		case strings.HasSuffix(segments[1], ":cancel") && method == fasthttp.MethodPost:
+			return schemas.A2ARequestTypeCancelTask, true
+		case !strings.Contains(segments[1], ":") && method == fasthttp.MethodGet:
+			return schemas.A2ARequestTypeGetTask, true
+		}
+	case len(segments) == 3 && segments[0] == "tasks" && segments[2] == "pushNotificationConfigs":
+		switch method {
+		case fasthttp.MethodPost:
+			return schemas.A2ARequestTypeCreateTaskPushConfig, true
+		case fasthttp.MethodGet:
+			return schemas.A2ARequestTypeListTaskPushConfigs, true
+		}
+	case len(segments) == 4 && segments[0] == "tasks" && segments[2] == "pushNotificationConfigs":
+		switch method {
+		case fasthttp.MethodGet:
+			return schemas.A2ARequestTypeGetTaskPushConfig, true
+		case fasthttp.MethodDelete:
+			return schemas.A2ARequestTypeDeleteTaskPushConfig, true
+		}
+	}
+	return "", false
+}
+
+// a2aOperationRequestTypes lists the operations a caller can invoke by name, on
+// JSON-RPC and gRPC.
+var a2aOperationRequestTypes = []schemas.A2ARequestType{
+	schemas.A2ARequestTypeGetExtendedAgentCard,
+	schemas.A2ARequestTypeSendMessage,
+	schemas.A2ARequestTypeSendStreamingMessage,
+	schemas.A2ARequestTypeGetTask,
+	schemas.A2ARequestTypeListTasks,
+	schemas.A2ARequestTypeCancelTask,
+	schemas.A2ARequestTypeSubscribeToTask,
+	schemas.A2ARequestTypeCreateTaskPushConfig,
+	schemas.A2ARequestTypeGetTaskPushConfig,
+	schemas.A2ARequestTypeListTaskPushConfigs,
+	schemas.A2ARequestTypeDeleteTaskPushConfig,
+}
+
+// a2aRequestTypeForOperation maps an A2A operation name (a JSON-RPC method or a
+// gRPC method) to its request type.
+func a2aRequestTypeForOperation(name string) (schemas.A2ARequestType, bool) {
+	for _, requestType := range a2aOperationRequestTypes {
+		if requestType.OperationName() == name {
+			return requestType, true
+		}
+	}
+	return "", false
 }
 
 // writeProtocolDenial rejects an unauthenticated request with a 401, preserving
