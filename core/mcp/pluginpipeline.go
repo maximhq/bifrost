@@ -280,20 +280,12 @@ func (m *MCPManager) RunWithPluginPipeline(
 }
 
 // RecordAuthenticationRefusal records a tool call the gateway refused for its
-// credentials before the call ran, so it leaves the same MCP Logs row,
-// operation span and metrics as a call that failed inside the gate. It runs the
-// full gate for an execute-tool request that carries only the tool name, with
-// an operation that returns the refusal, so every plugin observes it through
-// its usual hooks; plugins that enforce policy skip requests carrying
-// BifrostContextKeyAuthenticationRefusal. Only a tool in the discovery an
-// enabled client shares with every caller is recorded, resolved the way an
-// admitted call resolves it, which keeps names the caller made up out of the
-// logs and metric labels. The client's execution filters are not applied: an
-// admitted call of a filtered tool is logged too. The
-// log row gets a fresh ID, so a refused caller
-// cannot choose the row's key or collide with a live request through its
-// request ID. ctx must carry no identity, credentials, arguments or body; the
-// result is ignored because the refusal has already been sent to the caller.
+// credentials as an MCP Logs row, operation span and metrics, by running the
+// gate with an operation that returns the refusal. The request carries only the
+// tool name, and plugins that enforce policy skip it by its context marker. Only
+// a tool in an enabled client's shared discovery is recorded, resolved as an
+// admitted call resolves it. The row gets a fresh log ID the caller cannot
+// choose. ctx must carry no identity, credentials, arguments or body.
 func (m *MCPManager) RecordAuthenticationRefusal(ctx *schemas.BifrostContext, toolName string, refusal schemas.AuthenticationRefusal) {
 	if m == nil || ctx == nil {
 		return
