@@ -521,7 +521,6 @@
 				"allowed": "Consentito",
 				"blocked": "Bloccato",
 				"redacted": "Oscurato",
-				"transformed": "Trasformato",
 				"monitored": "Monitorato",
 				"detected": "Rilevato"
 			},
@@ -577,11 +576,9 @@
 			"toolTypeCount_other": "{{type}} · {{count}} strumenti",
 			"guardrailHints": {
 				"blocked": "La regola ha interrotto la richiesta.",
-				"redacted": "La regola ha rimosso il contenuto corrispondente e la richiesta è proseguita.",
-				"transformed": "La regola ha riscritto il contenuto corrispondente e la richiesta è proseguita.",
+				"redacted": "La regola ha mascherato o riscritto il contenuto corrispondente e la richiesta è proseguita.",
 				"monitoredWouldBlock": "La regola è solo in monitoraggio: avrebbe bloccato la richiesta, che invece è proseguita senza modifiche.",
 				"monitoredWouldRedact": "La regola è solo in monitoraggio: avrebbe oscurato il contenuto, ma la richiesta è proseguita senza modifiche.",
-				"monitoredWouldTransform": "La regola è solo in monitoraggio: avrebbe trasformato il contenuto, ma la richiesta è proseguita senza modifiche.",
 				"monitored": "La regola è solo in monitoraggio: la richiesta è proseguita senza modifiche.",
 				"detected": "La regola ha segnalato la richiesta, che è proseguita senza modifiche."
 			},
@@ -797,6 +794,7 @@
 			"toastExported_other": "Esportati {{count}} log",
 			"toastFailed": "Esportazione non riuscita: {{error}}",
 			"summary": {
+				"jobId": "ID job: {{value}}",
 				"search": "ricerca «{{value}}»",
 				"request": "richiesta «{{value}}»",
 				"providers": "provider ({{total}})",
@@ -823,6 +821,21 @@
 		"batchMixedModel": "misto"
 	},
 	"relayLogs": {
+		"jobReasons": {
+			"relay_job_row_missing": "La riga di regolazione è stata eliminata prima dell'addebito",
+			"relay_job_relay_deleted": "Il relay è stato eliminato o non è stato possibile caricarlo prima che il job terminasse",
+			"relay_job_no_usage": "La risposta finale non conteneva un utilizzo da prezzare",
+			"relay_job_rejected": "L'upstream ha rifiutato l'ID del job",
+			"relay_job_access_denied": "L'upstream ha negato l'accesso al job",
+			"relay_job_gone": "L'upstream non conosce più il job",
+			"relay_job_timeout": "Non terminato entro il timeout",
+			"relay_job_params": "Impostazioni del job non leggibili"
+		},
+		"jobOutcome": {
+			"unpriced": "Senza prezzo",
+			"failed": "Non riuscito",
+			"succeeded": "Riuscito"
+		},
 		"fields": {
 			"relay": "Relay",
 			"kind": "Tipo",
@@ -841,7 +854,11 @@
 			"no": "No"
 		},
 		"columns": {
-			"jobBadge": "JOB",
+			"startsJob": "Avvia il job {{id}}",
+			"jobUntracked": "Job non tracciato",
+			"jobUnpriced": "Senza prezzo: {{reason}}",
+			"jobFailed": "Non riuscito: {{status}}",
+			"jobBadge": "Job",
 			"noRoute": "Nessuna route",
 			"route": "Route {{route}}",
 			"settled": "Saldato: {{status}}",
@@ -881,6 +898,14 @@
 			"perRequest": "{{value}}/req"
 		},
 		"detail": {
+			"jobStatusStat": "Stato del job",
+			"jobNotSettled": "Non ancora regolato",
+			"jobSettlementFailed": "Impossibile verificare il regolamento.",
+			"jobSettlement": "Regolazione del job",
+			"jobUntracked": "Job non tracciato",
+			"costUnpriced": "senza prezzo",
+			"unpricedBody": "Bifrost non ha potuto prezzare questo job, quindi il suo costo è sconosciuto e il job non è stato addebitato. La chiamata di avvio ha mantenuto il proprio addebito.",
+			"unpricedTitle": "Job senza prezzo",
 			"loadingDetails": "Caricamento dei dettagli del log del relay",
 			"notFound": "Log del relay non trovato",
 			"loadFailed": "Impossibile caricare questo log del relay.",
@@ -911,6 +936,11 @@
 			"tokensNotPricedValue": "{{input}} in ingresso / {{output}} in uscita",
 			"matchedRoute": "Route corrispondente",
 			"parentLog": "Log padre",
+			"jobLastStatus": "Ultimo stato del job",
+			"jobLastHttpStatus": "Stato HTTP dell'ultimo polling",
+			"jobSettledAt": "Regolato il",
+			"jobSettledBy": "Regolato dal controllo di stato",
+			"jobLastError": "Perché è terminato senza prezzo",
 			"responseBodyPreview": "Corpo della risposta (anteprima)",
 			"filterByValue": "Mostra le chiamate relay con questo valore",
 			"queryParameters": "Parametri di query",
@@ -920,6 +950,7 @@
 			"contentHidden": "Il logging dei contenuti è stato disabilitato per questa richiesta."
 		},
 		"filters": {
+			"unpriced": "Job senza prezzo",
 			"reset": "Reimposta",
 			"searchRelays": "Cerca relay",
 			"searchMethods": "Cerca metodi",

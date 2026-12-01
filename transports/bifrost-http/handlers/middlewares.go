@@ -53,6 +53,23 @@ func SecurityHeadersMiddleware() schemas.BifrostHTTPMiddleware {
 	}
 }
 
+// RequireConfigStoreMiddleware answers 503 on a configuration route when the config store is
+// disabled (store is nil). Configuration then comes only from config.json and changes only on a
+// restart, so every configuration route, reads included, refuses here instead of checking the
+// store itself. The store is fixed at boot, so the choice is made once, when the route is
+// registered. It goes after the auth middlewares, so an unauthenticated caller is refused before
+// it learns whether the store is enabled.
+func RequireConfigStoreMiddleware(store configstore.ConfigStore) schemas.BifrostHTTPMiddleware {
+	return func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		if store != nil {
+			return next
+		}
+		return func(ctx *fasthttp.RequestCtx) {
+			SendError(ctx, fasthttp.StatusServiceUnavailable, "config store not available")
+		}
+	}
+}
+
 // applySecurityHeaders sets the security headers. RecoveryMiddleware re-applies
 // them after resetting a panicked response.
 func applySecurityHeaders(ctx *fasthttp.RequestCtx) {
@@ -1436,9 +1453,25 @@ func fasthttpToHTTPRequest(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) {
 	req.Method = string(ctx.Method())
 	req.Path = string(ctx.Request.URI().PathOriginal())
 
-	// Copy headers
+	// Copy headers, collecting repeated values so each combined string is built once.
+	var extraHeaderValues map[string][]string
 	for key, value := range ctx.Request.Header.All() {
-		req.Headers[string(key)] = string(value)
+		keyStr := string(key)
+		if _, ok := req.Headers[keyStr]; ok {
+			if extraHeaderValues == nil {
+				extraHeaderValues = make(map[string][]string)
+			}
+			extraValues, repeated := extraHeaderValues[keyStr]
+			if !repeated {
+				req.MarkHeaderCombined(keyStr)
+			}
+			extraHeaderValues[keyStr] = append(extraValues, string(value))
+			continue
+		}
+		req.Headers[keyStr] = string(value)
+	}
+	for key, values := range extraHeaderValues {
+		req.Headers[key] += ", " + strings.Join(values, ", ")
 	}
 
 	// Copy query params
@@ -1558,6 +1591,11 @@ func applyHTTPRequestToCtx(ctx *fasthttp.RequestCtx, req *schemas.HTTPRequest) b
 	bodyMode := pluginRequestBodyMode(ctx)
 	// Apply headers
 	for key, value := range req.Headers {
+		// Set replaces only the first ordinary header value. Remove all original values
+		// only when conversion combined them into a single plugin-visible value.
+		if req.HeaderWasCombined(key) {
+			ctx.Request.Header.Del(key)
+		}
 		ctx.Request.Header.Set(key, value)
 	}
 	// Apply query params
