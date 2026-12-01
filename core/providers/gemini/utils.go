@@ -28,20 +28,7 @@ var defaultGeminiImageURLSchemes = []string{"http", "https"}
 // isGemini3Plus returns true if the model is Gemini 3.0 or higher.
 // Uses simple string operations for hot path performance.
 func isGemini3Plus(model string) bool {
-	model = strings.ToLower(model)
-	idx := strings.Index(model, "gemini-")
-	if idx == -1 {
-		return false
-	}
-	afterPrefix := model[idx+7:] // len("gemini-") = 7
-	if len(afterPrefix) == 0 {
-		return false
-	}
-	firstChar := afterPrefix[0]
-	if firstChar < '0' || firstChar > '9' {
-		return false
-	}
-	return firstChar >= '3'
+	return schemas.IsGemini3PlusModel(model)
 }
 
 // isGemini4Plus reports whether model is Gemini 4.0 or newer.
@@ -1762,8 +1749,10 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 	}
 }
 
-// convertBifrostToolsToGemini converts Bifrost tools to Gemini format
-func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool) ([]Tool, error) {
+// convertBifrostToolsToGemini converts Bifrost tools to Gemini format. flattenRoot merges a
+// root oneOf/anyOf/allOf that carries every parameter for models that cannot read one in
+// every function-calling mode; a schema with root properties is sent as declared.
+func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool, flattenRoot bool) ([]Tool, error) {
 	geminiTool := Tool{}
 
 	for _, tool := range bifrostTools {
@@ -1775,7 +1764,7 @@ func convertBifrostToolsToGemini(bifrostTools []schemas.ChatTool) ([]Tool, error
 				Name: tool.Function.Name,
 			}
 			if tool.Function.Parameters != nil {
-				raw, err := providerUtils.MarshalSorted(tool.Function.Parameters)
+				raw, err := providerUtils.MarshalSorted(schemas.FlattenRootCompositionIf(tool.Function.Parameters, flattenRoot && tool.Function.Parameters.Properties.Len() == 0))
 				if err != nil {
 					return nil, fmt.Errorf("marshal tool %q parameters: %w", tool.Function.Name, err)
 				}

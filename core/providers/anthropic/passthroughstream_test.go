@@ -673,6 +673,43 @@ func TestAnthropicMessageStartSafeguardResultsRoundTrip(t *testing.T) {
 	}
 }
 
+// input_transformations arrives on message_start's message (thinking-binding-controls-2026-08-01)
+// and rides the created chunk back onto the rebuilt message_start.
+func TestAnthropicMessageStartInputTransformationsRoundTrip(t *testing.T) {
+	const transforms = `[{"type":"thinking_dropped","path":"messages.3.content.0","reason":"prefix_binding_mismatch"}]`
+	frame := `{"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_1","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":9,"output_tokens":1},"input_transformations":` + transforms + `}}`
+	var event AnthropicStreamEvent
+	if err := sonic.Unmarshal([]byte(frame), &event); err != nil {
+		t.Fatalf("unmarshal message_start: %v", err)
+	}
+	chunks, bifrostErr, _ := event.ToBifrostResponsesStream(context.Background(), 0, safeguardStreamState())
+	if bifrostErr != nil {
+		t.Fatalf("ingress conversion: %+v", bifrostErr)
+	}
+	var created *schemas.BifrostResponsesStreamResponse
+	for _, c := range chunks {
+		if c != nil && c.Type == schemas.ResponsesStreamResponseTypeCreated {
+			created = c
+		}
+	}
+	if created == nil {
+		t.Fatalf("no response.created chunk emitted: %#v", chunks)
+	}
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	events := ToAnthropicResponsesStreamResponse(ctx, created)
+	if len(events) == 0 || events[0] == nil {
+		t.Fatal("no events rebuilt from response.created")
+	}
+	out, err := sonic.Marshal(events[0])
+	if err != nil {
+		t.Fatalf("marshal rebuilt message_start: %v", err)
+	}
+	if got := gjson.GetBytes(out, "message.input_transformations").Raw; got != transforms {
+		t.Fatalf("input_transformations lost on message_start round trip: %s", string(out))
+	}
+}
+
 // TestAnthropicMessageDeltaSafeguardResultsRoundTrip verifies the Bedrock response shape captured from Claude Code.
 func TestAnthropicMessageDeltaSafeguardResultsRoundTrip(t *testing.T) {
 	const results = `[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"toolu_bdrk_0164DesCBAb3iAuYctgEZTnv":{"type":"evaluated","outcome":"not_flagged"}}}}]`
