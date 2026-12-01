@@ -2041,6 +2041,7 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		// assigned_user would read as "assigned to nobody" rather than "unknown".
 		h.applyAssignees(ctx, hydratedVKs)
 		h.applyBusinessUnits(ctx, hydratedVKs)
+		redactVirtualKeyValuesIfRequested(ctx, hydratedVKs)
 		SendJSON(ctx, map[string]interface{}{
 			"virtual_keys": hydratedVKs,
 			"count":        len(hydratedVKs),
@@ -2139,6 +2140,7 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		}
 		h.applyAssignees(ctx, virtualKeyPtrs(virtualKeys))
 		h.applyBusinessUnits(ctx, virtualKeyPtrs(virtualKeys))
+		redactVirtualKeyValuesIfRequested(ctx, virtualKeyPtrs(virtualKeys))
 		SendJSON(ctx, map[string]interface{}{
 			"virtual_keys": virtualKeys,
 			"count":        len(virtualKeys),
@@ -2166,6 +2168,7 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 	}
 	h.applyAssignees(ctx, virtualKeyPtrs(virtualKeys))
 	h.applyBusinessUnits(ctx, virtualKeyPtrs(virtualKeys))
+	redactVirtualKeyValuesIfRequested(ctx, virtualKeyPtrs(virtualKeys))
 	SendJSON(ctx, map[string]interface{}{
 		"virtual_keys": virtualKeys,
 		"count":        len(virtualKeys),
@@ -2173,6 +2176,16 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		"limit":        len(virtualKeys),
 		"offset":       0,
 	})
+}
+
+// redactVirtualKeyValuesIfRequested masks each key's value (first and last 4 characters kept) when the request sets redact_values=true.
+func redactVirtualKeyValuesIfRequested(ctx *fasthttp.RequestCtx, vks []*configstoreTables.TableVirtualKey) {
+	if string(ctx.QueryArgs().Peek("redact_values")) != "true" {
+		return
+	}
+	for _, vk := range vks {
+		vk.Value = *vk.Value.Redacted()
+	}
 }
 
 // parseVirtualKeyMetadataFilters collects metadata_<key>=<value> query parameters, the same
@@ -2570,6 +2583,7 @@ func (h *GovernanceHandler) getVirtualKey(ctx *fasthttp.RequestCtx) {
 				h.applyExternalBudgets(ctx, &clone)
 				h.applyAssignees(ctx, []*configstoreTables.TableVirtualKey{&clone})
 				h.applyBusinessUnits(ctx, []*configstoreTables.TableVirtualKey{&clone})
+				redactVirtualKeyValuesIfRequested(ctx, []*configstoreTables.TableVirtualKey{&clone})
 				SendJSON(ctx, map[string]interface{}{
 					"virtual_key": &clone,
 				})
@@ -2603,6 +2617,7 @@ func (h *GovernanceHandler) getVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	redactVirtualKeyValuesIfRequested(ctx, []*configstoreTables.TableVirtualKey{vk})
 	SendJSON(ctx, map[string]interface{}{
 		"virtual_key":     vk,
 		"virtual_mcp_ids": vmcpIDs,
