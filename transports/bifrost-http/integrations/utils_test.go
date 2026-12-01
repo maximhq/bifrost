@@ -5,12 +5,14 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/providers/gemini"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -110,6 +112,141 @@ func TestJSONErrorsPreserveBodyForBodylessStatus(t *testing.T) {
 				"serialized error body missing: streaming=%v upstream=%d", streaming, code)
 		}
 	}
+}
+
+// A governance refusal on an SDK route never opens an llm.call span, so the root
+// span is the only place metric connectors can read its error type from.
+func TestSendError_StampsRootSpanForGovernanceRefusal(t *testing.T) {
+	router := newTestGenericRouter()
+	converter := func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
+		return err
+	}
+	for _, streaming := range []bool{false, true} {
+		store := tracing.NewTraceStore(5*time.Minute, nil)
+		tracer := tracing.NewTracer(store, nil, nil)
+
+		traceID := tracer.CreateTrace("")
+		spanCtx := context.WithValue(context.Background(), schemas.BifrostContextKeyTraceID, traceID)
+		_, rootHandle := tracer.StartSpan(spanCtx, "/openai/v1/chat/completions", schemas.SpanKindHTTPRequest)
+
+		ctx := &fasthttp.RequestCtx{}
+		ctx.SetUserValue(schemas.BifrostContextKeyTracer, schemas.Tracer(tracer))
+		ctx.SetUserValue(schemas.BifrostContextKeyTraceID, traceID)
+
+		bifrostErr := &schemas.BifrostError{
+			Type:       schemas.Ptr("budget_exceeded"),
+			StatusCode: schemas.Ptr(402),
+			Error:      &schemas.ErrorField{Message: "virtual_key budget exceeded: 10.0000 >= 10.0000 dollars"},
+		}
+		bifrostErr.ExtraFields.ErrorType = schemas.ErrorTypePolicyBudgetExceeded
+		bifrostErr.ExtraFields.Provider = schemas.OpenAI
+		bifrostErr.ExtraFields.RequestType = schemas.ChatCompletionRequest
+		bifrostErr.ExtraFields.OriginalModelRequested = "gpt-4o"
+
+		if streaming {
+			router.sendStreamError(ctx, newTestBifrostContext(), RouteConfig{ErrorConverter: converter}, bifrostErr)
+		} else {
+			router.sendError(ctx, newTestBifrostContext(), converter, bifrostErr)
+		}
+
+		root := tracer.SpanFromHandle(rootHandle)
+		for key, want := range map[string]any{
+			schemas.AttrBifrostErrorType:       string(schemas.ErrorTypePolicyBudgetExceeded),
+			schemas.AttrHTTPResponseStatusCode: 402,
+			schemas.AttrLegacyRequestType:      string(schemas.ChatCompletionRequest),
+			schemas.AttrRequestModel:           "gpt-4o",
+			schemas.AttrBifrostProviderName:    string(schemas.OpenAI),
+		} {
+			got, _ := root.GetAttribute(key)
+			assert.Equal(t, want, got, "streaming=%v root span %s", streaming, key)
+		}
+		tracer.Stop()
+		store.Stop()
+	}
+}
+
+// BenchmarkSendErrorRootSpanStamp measures the error response cost of stamping the root
+// span: untraced (no tracer, the stamp returns early), traced_fresh (a governance refusal
+// on an unstamped root span) and traced_repeat (a root span already stamped).
+func BenchmarkSendErrorRootSpanStamp(b *testing.B) {
+	router := newTestGenericRouter()
+	converter := func(_ *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
+		return err
+	}
+	newErr := func() *schemas.BifrostError {
+		bifrostErr := &schemas.BifrostError{
+			Type:       schemas.Ptr("budget_exceeded"),
+			StatusCode: schemas.Ptr(402),
+			Error:      &schemas.ErrorField{Message: "virtual_key budget exceeded: 10.0000 >= 10.0000 dollars"},
+		}
+		bifrostErr.ExtraFields.ErrorType = schemas.ErrorTypePolicyBudgetExceeded
+		bifrostErr.ExtraFields.Provider = schemas.OpenAI
+		bifrostErr.ExtraFields.RequestType = schemas.ChatCompletionRequest
+		bifrostErr.ExtraFields.OriginalModelRequested = "gpt-4o"
+		return bifrostErr
+	}
+
+	b.Run("untraced", func(b *testing.B) {
+		ctx := &fasthttp.RequestCtx{}
+		bifrostCtx := newTestBifrostContext()
+		bifrostErr := newErr()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			router.sendError(ctx, bifrostCtx, converter, bifrostErr)
+		}
+	})
+
+	b.Run("traced_fresh", func(b *testing.B) {
+		store := tracing.NewTraceStore(5*time.Minute, nil)
+		b.Cleanup(store.Stop)
+		tracer := tracing.NewTracer(store, nil, nil)
+		b.Cleanup(tracer.Stop)
+		bifrostCtx := newTestBifrostContext()
+		bifrostErr := newErr()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			// A new trace per sample, so every stamp writes request type, model and provider.
+			b.StopTimer()
+			traceID := tracer.CreateTrace("")
+			spanCtx := context.WithValue(context.Background(), schemas.BifrostContextKeyTraceID, traceID)
+			tracer.StartSpan(spanCtx, "/openai/v1/chat/completions", schemas.SpanKindHTTPRequest)
+			ctx := &fasthttp.RequestCtx{}
+			ctx.SetUserValue(schemas.BifrostContextKeyTracer, schemas.Tracer(tracer))
+			ctx.SetUserValue(schemas.BifrostContextKeyTraceID, traceID)
+			b.StartTimer()
+
+			router.sendError(ctx, bifrostCtx, converter, bifrostErr)
+
+			b.StopTimer()
+			if trace := tracer.EndTrace(traceID); trace != nil {
+				tracer.ReleaseTrace(trace)
+			}
+			b.StartTimer()
+		}
+	})
+
+	b.Run("traced_repeat", func(b *testing.B) {
+		store := tracing.NewTraceStore(5*time.Minute, nil)
+		b.Cleanup(store.Stop)
+		tracer := tracing.NewTracer(store, nil, nil)
+		b.Cleanup(tracer.Stop)
+		traceID := tracer.CreateTrace("")
+		spanCtx := context.WithValue(context.Background(), schemas.BifrostContextKeyTraceID, traceID)
+		tracer.StartSpan(spanCtx, "/openai/v1/chat/completions", schemas.SpanKindHTTPRequest)
+
+		ctx := &fasthttp.RequestCtx{}
+		ctx.SetUserValue(schemas.BifrostContextKeyTracer, schemas.Tracer(tracer))
+		ctx.SetUserValue(schemas.BifrostContextKeyTraceID, traceID)
+		bifrostCtx := newTestBifrostContext()
+		bifrostErr := newErr()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			router.sendError(ctx, bifrostCtx, converter, bifrostErr)
+		}
+	})
 }
 
 func TestSendStreamError_PropagatesProviderStatusCode(t *testing.T) {
