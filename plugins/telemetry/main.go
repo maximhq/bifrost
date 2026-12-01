@@ -6,6 +6,7 @@ package telemetry
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1173,8 +1174,14 @@ func mcpMetricName(req *schemas.BifrostMCPRequest) string {
 // Coarse by design: timeout/tool_error granularity (which the OTel/Datadog span path
 // derives from error.type) would require core's error sentinels here.
 func mcpErrorType(bifrostErr *schemas.BifrostError) string {
-	if bifrostErr != nil && bifrostErr.ExtraFields.MCPAuthRequired != nil {
+	if bifrostErr == nil {
+		return "_OTHER"
+	}
+	if bifrostErr.ExtraFields.MCPAuthRequired != nil {
 		return "auth_required"
+	}
+	if bifrostErr.Error != nil && errors.Is(bifrostErr.Error.Error, schemas.ErrAuthenticationRefused) {
+		return "unauthenticated"
 	}
 	return "_OTHER"
 }
