@@ -376,6 +376,17 @@ export interface ResetUsageRequest {
 }
 
 // Query params
+/** Virtual key list sort columns. The budget_* and rate_limit_* values sort by usage the server resolves. */
+export type VirtualKeySortBy =
+	| "name"
+	| "budget_used"
+	| "budget_spent"
+	| "rate_limit_used"
+	| "rate_limit_tokens"
+	| "rate_limit_requests"
+	| "created_at"
+	| "status";
+
 export interface GetVirtualKeysParams {
 	limit?: number;
 	offset?: number;
@@ -389,7 +400,7 @@ export interface GetVirtualKeysParams {
 	exclude_access_profile_managed_virtual?: boolean;
 	exclude_assigned_virtual_keys?: boolean;
 	for_user_assignment?: boolean;
-	sort_by?: "name" | "budget_spent" | "created_at" | "status";
+	sort_by?: VirtualKeySortBy;
 	order?: "asc" | "desc";
 	export?: boolean;
 	/** Exact-match metadata filters, sent as metadata_<key>=<value> and AND-ed server-side. */
