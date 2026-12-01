@@ -191,6 +191,7 @@ func (h *MCPServerHandler) RegisterRoutes(r *router.Router, middlewares ...schem
 // applies the rules of whichever protocol revision the client speaks. Requests that cannot open a
 // stream are answered inline; GET and subscriptions/listen are served as SSE streams.
 func (h *MCPServerHandler) handleMCPServer(ctx *fasthttp.RequestCtx) {
+	markAuthenticationStepReached(ctx)
 	if h.refuseOrigin(ctx) {
 		return
 	}
@@ -202,6 +203,7 @@ func (h *MCPServerHandler) handleMCPServer(ctx *fasthttp.RequestCtx) {
 		sendMCPRefusal(ctx, refusal)
 		return
 	}
+	markAuthenticationAdmitted(ctx)
 	if h.refuseVersionAboveCap(ctx) {
 		cancel()
 		return
@@ -832,6 +834,47 @@ type mcpRefusal struct {
 	status  int
 	message string
 	err     *schemas.BifrostError
+}
+
+// MCPAuthenticationRefusalRecorder records a tool call the MCP gateway refused for its
+// credentials. The tool manager implements it to record refusals on /mcp.
+type MCPAuthenticationRefusalRecorder interface {
+	RecordMCPAuthenticationRefusal(ctx *schemas.BifrostContext, toolName string, refusal schemas.AuthenticationRefusal)
+}
+
+// AuthenticationRefusalMiddleware records tools/call requests to /mcp and /mcp/{slug} refused
+// for their credentials, by admission or by any authentication before it, as MCP Logs rows
+// with operation spans and metrics. It belongs at the point in the chain where authentication
+// starts. Other methods are not recorded: MCP Logs never record them, and an unauthenticated
+// initialize is the normal start of OAuth discovery.
+func (h *MCPServerHandler) AuthenticationRefusalMiddleware() schemas.BifrostHTTPMiddleware {
+	return authenticationRefusalObserver(func(ctx *fasthttp.RequestCtx, refusal schemas.AuthenticationRefusal) {
+		recorder, ok := h.toolManager.(MCPAuthenticationRefusalRecorder)
+		if !ok {
+			return
+		}
+		toolName := refusedMCPToolCall(ctx)
+		if toolName == "" {
+			return
+		}
+		recorder.RecordMCPAuthenticationRefusal(httpAuthenticationRefusalContext(ctx), toolName, refusal)
+	})
+}
+
+// refusedMCPToolCall returns the tool a refused /mcp request called, or "" unless the request
+// is a POST of a single JSON-RPC tools/call message. Only the method and tool name are read.
+func refusedMCPToolCall(ctx *fasthttp.RequestCtx) string {
+	if !ctx.IsPost() {
+		return ""
+	}
+	body := ctx.PostBody()
+	if trimmed := bytes.TrimLeft(body, " \t\r\n"); len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	if gjson.GetBytes(body, "method").Str != string(mcp.MethodToolsCall) {
+		return ""
+	}
+	return gjson.GetBytes(body, "params.name").Str
 }
 
 // sendMCPRefusal writes a refusal: the governance error as it came, with the refusal's status, or

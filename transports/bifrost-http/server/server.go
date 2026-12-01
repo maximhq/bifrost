@@ -457,6 +457,15 @@ func (s *BifrostHTTPServer) ExecuteResponsesMCPTool(ctx context.Context, toolCal
 	return s.Client.ExecuteResponsesMCPTool(bifrostCtx, toolCall)
 }
 
+// RecordMCPAuthenticationRefusal records a tool call the MCP gateway refused for its credentials.
+func (s *BifrostHTTPServer) RecordMCPAuthenticationRefusal(ctx *schemas.BifrostContext, toolName string, refusal schemas.AuthenticationRefusal) {
+	s.Client.RecordMCPAuthenticationRefusal(ctx, toolName, refusal)
+}
+
+// The MCP gateway finds this method through an optional interface; losing it would silently
+// stop refusals on /mcp being recorded.
+var _ handlers.MCPAuthenticationRefusalRecorder = (*BifrostHTTPServer)(nil)
+
 // GetAvailableMCPTools returns the tools currently available to the Bifrost client.
 func (s *BifrostHTTPServer) GetAvailableMCPTools(ctx context.Context) []schemas.ChatTool {
 	bifrostCtx := schemas.NewBifrostContext(ctx, schemas.NoDeadline)
@@ -2934,7 +2943,7 @@ func (s *BifrostHTTPServer) RegisterInferenceRoutes(ctx context.Context, middlew
 	// falls back to the config store.
 	if h, ok := CreateHandler(handlers.NewMCPServerHandler(ctx, s.Config, s, s, s.OAuth2IdentityResolver)); ok {
 		s.MCPServerHandler = h
-		h.RegisterRoutes(s.Router, middlewares...)
+		h.RegisterRoutes(s.Router, handlers.WithAuthenticationRefusalObserver(middlewares, s.InferenceAuthStart, h.AuthenticationRefusalMiddleware())...)
 	}
 	if s.relays != nil {
 		if h, ok := CreateHandler(handlers.NewRelayGatewayHandler(s.relays, s.Config, logger)); ok {

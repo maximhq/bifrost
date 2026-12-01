@@ -27,6 +27,7 @@ import (
 	"github.com/maximhq/bifrost/core/mcp/codemode/starlark"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/openapimcp"
@@ -2987,5 +2988,298 @@ func TestSyncMCPServerOnANilHandlerDoesNothing(t *testing.T) {
 	var h *MCPServerHandler
 	if err := h.SyncMCPServer(context.Background()); err != nil {
 		t.Fatalf("SyncMCPServer on a nil handler = %v, want nil", err)
+	}
+}
+
+// recordedMCPRefusal is one refusal as the tool manager was asked to record it.
+type recordedMCPRefusal struct {
+	toolName string
+	refusal  schemas.AuthenticationRefusal
+	values   map[schemas.BifrostContextKey]any
+}
+
+// snapshotRefusalContext keeps the values of ctx a recorded refusal may or must not carry.
+func snapshotRefusalContext(ctx *schemas.BifrostContext) map[schemas.BifrostContextKey]any {
+	values := map[schemas.BifrostContextKey]any{}
+	for _, key := range append([]schemas.BifrostContextKey{schemas.BifrostContextKeyRequestID, schemas.BifrostContextKeyTraceID, schemas.BifrostContextKeyTracer}, identityKeys...) {
+		if value := ctx.Value(key); value != nil {
+			values[key] = value
+		}
+	}
+	return values
+}
+
+// refusalRecordingToolManager is the gateway's tool manager with the optional refusal recorder.
+type refusalRecordingToolManager struct {
+	echoToolManager
+	mu       sync.Mutex
+	recorded []recordedMCPRefusal
+}
+
+func (r *refusalRecordingToolManager) RecordMCPAuthenticationRefusal(ctx *schemas.BifrostContext, toolName string, refusal schemas.AuthenticationRefusal) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.recorded = append(r.recorded, recordedMCPRefusal{toolName: toolName, refusal: refusal, values: snapshotRefusalContext(ctx)})
+}
+
+func (r *refusalRecordingToolManager) take() []recordedMCPRefusal {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	recorded := r.recorded
+	r.recorded = nil
+	return recorded
+}
+
+// refusalTestMiddlewares stand in for what runs before /mcp authentication in the server: the
+// tracing middleware and request conversion, which leave the trace and the caller's identity on the
+// request, and an earlier authentication layer that refuses when asked to.
+func refusalTestMiddlewares() []schemas.BifrostHTTPMiddleware {
+	traceAndIdentity := func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			ctx.SetUserValue(schemas.BifrostContextKeyTraceID, "trace-refusal")
+			ctx.SetUserValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-presented")
+			ctx.SetUserValue(schemas.BifrostContextKeyAcceptedCredential, schemas.AcceptedBifrostCredential{Header: "x-bf-vk", Value: "sk-bf-presented"})
+			ctx.SetUserValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"x-bf-vk": "sk-bf-presented"})
+			next(ctx)
+		}
+	}
+	earlierAuthentication := func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			if len(ctx.Request.Header.Peek("x-test-early-refuse")) > 0 {
+				ctx.SetStatusCode(fasthttp.StatusUnauthorized)
+				ctx.SetBodyString("refused upstream")
+				return
+			}
+			next(ctx)
+		}
+	}
+	return []schemas.BifrostHTTPMiddleware{traceAndIdentity, earlierAuthentication}
+}
+
+// mcpRefusalRequest is one request to /mcp.
+type mcpRefusalRequest struct {
+	method  string
+	body    string
+	slug    string
+	headers map[string]string
+}
+
+func serveMCPRefusalRequest(handler fasthttp.RequestHandler, req mcpRefusalRequest) *fasthttp.RequestCtx {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetMethod(req.method)
+	ctx.Request.SetRequestURI("/mcp")
+	ctx.Request.Header.SetContentType("application/json")
+	ctx.Request.Header.Set("Accept", "application/json, text/event-stream")
+	ctx.Request.Header.Set("MCP-Protocol-Version", mcp.ProtocolVersion20250618)
+	ctx.Request.Header.Set("x-request-id", "req-mcp-refusal")
+	for name, value := range req.headers {
+		ctx.Request.Header.Set(name, value)
+	}
+	if req.body != "" {
+		ctx.Request.SetBodyString(req.body)
+	}
+	if req.slug != "" {
+		ctx.SetUserValue("slug", req.slug)
+	}
+	handler(ctx)
+	return ctx
+}
+
+const mcpRefusedToolCall = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gw-echo","arguments":{"text":"secret argument"}}}`
+
+func TestMCPGateway_RecordsAuthenticationRefusedToolCalls(t *testing.T) {
+	SetLogger(&mockLogger{})
+	key, _ := newTestSigningKey(t)
+	newObservedGateway := func(t *testing.T, admitter MCPGatewayAdmitter) (fasthttp.RequestHandler, *refusalRecordingToolManager) {
+		t.Helper()
+		tm := &refusalRecordingToolManager{echoToolManager: echoToolManager{fakeInstructionsToolManager{instructions: "gateway instructions"}}}
+		cfg := newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeHeaders, true)
+		libtest.SaveClientSettings(t, cfg, func(s *configstore.ClientConfig) { s.AllowedOrigins = []string{"https://app.example.com"} })
+		h, err := NewMCPServerHandler(context.Background(), cfg, tm, admitter, nil)
+		require.NoError(t, err)
+		chain := WithAuthenticationRefusalObserver(refusalTestMiddlewares(), 1, h.AuthenticationRefusalMiddleware())
+		return lib.ChainMiddlewares(h.handleMCPServer, chain...), tm
+	}
+	governanceRefusal := func(status int, errorType string) *fakeAdmitter {
+		return &fakeAdmitter{refusal: &schemas.BifrostError{Type: &errorType, StatusCode: &status, Error: &schemas.ErrorField{Message: "refused by governance"}}}
+	}
+	withKey := map[string]string{"x-bf-vk": "sk-bf-caller"}
+
+	for _, tc := range []struct {
+		name       string
+		admitter   MCPGatewayAdmitter
+		request    mcpRefusalRequest
+		wantStatus int
+		want       *recordedMCPRefusal
+	}{
+		{
+			name:       "tools/call without a credential under enforcement is recorded",
+			request:    mcpRefusalRequest{method: fasthttp.MethodPost, body: mcpRefusedToolCall},
+			wantStatus: fasthttp.StatusUnauthorized,
+			want:       &recordedMCPRefusal{toolName: "gw-echo", refusal: schemas.AuthenticationRefusal{Status: fasthttp.StatusUnauthorized, Reason: schemas.AuthenticationRefusalCredentialRequired}},
+		},
+		{
+			name:       "tools/call with leading whitespace is recorded",
+			request:    mcpRefusalRequest{method: fasthttp.MethodPost, body: " \r\n\t" + mcpRefusedToolCall},
+			wantStatus: fasthttp.StatusUnauthorized,
+			want:       &recordedMCPRefusal{toolName: "gw-echo", refusal: schemas.AuthenticationRefusal{Status: fasthttp.StatusUnauthorized, Reason: schemas.AuthenticationRefusalCredentialRequired}},
+		},
+		{
+			name:       "tools/call governance refuses for want of a key is recorded",
+			admitter:   governanceRefusal(fasthttp.StatusUnauthorized, "virtual_key_required"),
+			request:    mcpRefusalRequest{method: fasthttp.MethodPost, body: mcpRefusedToolCall, headers: withKey},
+			wantStatus: fasthttp.StatusUnauthorized,
+			want:       &recordedMCPRefusal{toolName: "gw-echo", refusal: schemas.AuthenticationRefusal{Status: fasthttp.StatusUnauthorized, Reason: schemas.AuthenticationRefusalCredentialRequired}},
+		},
+		{
+			name:       "tools/call governance cannot resolve the key for is recorded",
+			admitter:   governanceRefusal(fasthttp.StatusUnauthorized, "access_not_found"),
+			request:    mcpRefusalRequest{method: fasthttp.MethodPost, body: mcpRefusedToolCall, headers: withKey},
+			wantStatus: fasthttp.StatusUnauthorized,
+			want:       &recordedMCPRefusal{toolName: "gw-echo", refusal: schemas.AuthenticationRefusal{Status: fasthttp.StatusUnauthorized, Reason: schemas.AuthenticationRefusalCredentialInvalid}},
+		},
+		{
+			name:       "tools/call an earlier authentication layer refuses is recorded",
+			request:    mcpRefusalRequest{method: fasthttp.MethodPost, body: mcpRefusedToolCall, headers: map[string]string{"x-test-early-refuse": "1"}},
+			wantStatus: fasthttp.StatusUnauthorized,
+			want:       &recordedMCPRefusal{toolName: "gw-echo", refusal: schemas.AuthenticationRefusal{Status: fasthttp.StatusUnauthorized, Reason: schemas.AuthenticationRefusalAuthenticationRefused}},
+		},
+		{
+			name:       "initialize is not recorded",
+			request:    mcpRefusalRequest{method: fasthttp.MethodPost, body: `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`},
+			wantStatus: fasthttp.StatusUnauthorized,
+		},
+		{
+			name:       "tools/list is not recorded",
+			request:    mcpRefusalRequest{method: fasthttp.MethodPost, body: `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`},
+			wantStatus: fasthttp.StatusUnauthorized,
+		},
+		{
+			name:       "a batch is not recorded",
+			request:    mcpRefusalRequest{method: fasthttp.MethodPost, body: "[" + mcpRefusedToolCall + "]"},
+			wantStatus: fasthttp.StatusUnauthorized,
+		},
+		{
+			name:       "tools/call without a tool name is not recorded",
+			request:    mcpRefusalRequest{method: fasthttp.MethodPost, body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}`},
+			wantStatus: fasthttp.StatusUnauthorized,
+		},
+		{
+			name:       "GET is not recorded",
+			request:    mcpRefusalRequest{method: fasthttp.MethodGet},
+			wantStatus: fasthttp.StatusUnauthorized,
+		},
+		{
+			name:       "DELETE is not recorded",
+			request:    mcpRefusalRequest{method: fasthttp.MethodDelete},
+			wantStatus: fasthttp.StatusUnauthorized,
+		},
+		{
+			name:       "an origin refusal is not recorded",
+			request:    mcpRefusalRequest{method: fasthttp.MethodPost, body: mcpRefusedToolCall, headers: map[string]string{"Origin": "https://evil.example"}},
+			wantStatus: fasthttp.StatusForbidden,
+		},
+		{
+			name:       "a governance 403 is not recorded",
+			admitter:   governanceRefusal(fasthttp.StatusForbidden, "access_blocked"),
+			request:    mcpRefusalRequest{method: fasthttp.MethodPost, body: mcpRefusedToolCall, headers: withKey},
+			wantStatus: fasthttp.StatusForbidden,
+		},
+		{
+			name:       "a governance 401 of another type is not recorded",
+			admitter:   governanceRefusal(fasthttp.StatusUnauthorized, "access_blocked"),
+			request:    mcpRefusalRequest{method: fasthttp.MethodPost, body: mcpRefusedToolCall, headers: withKey},
+			wantStatus: fasthttp.StatusUnauthorized,
+		},
+		{
+			name:       "a slug the caller is not granted is not recorded",
+			admitter:   &fakeAdmitter{},
+			request:    mcpRefusalRequest{method: fasthttp.MethodPost, body: mcpRefusedToolCall, slug: "not-granted", headers: withKey},
+			wantStatus: fasthttp.StatusForbidden,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, tm := newObservedGateway(t, tc.admitter)
+			ctx := serveMCPRefusalRequest(handler, tc.request)
+			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			recorded := tm.take()
+			if tc.want == nil {
+				assert.Empty(t, recorded)
+				return
+			}
+			require.Len(t, recorded, 1)
+			assert.Equal(t, tc.want.toolName, recorded[0].toolName)
+			assert.Equal(t, tc.want.refusal, recorded[0].refusal)
+			assert.Equal(t, "req-mcp-refusal", recorded[0].values[schemas.BifrostContextKeyRequestID])
+			assert.Equal(t, "trace-refusal", recorded[0].values[schemas.BifrostContextKeyTraceID])
+			for _, key := range identityKeys {
+				assert.Nil(t, recorded[0].values[key], key)
+			}
+		})
+	}
+
+	t.Run("an admitted tools/call is not recorded", func(t *testing.T) {
+		handler, tm := newObservedGateway(t, &fakeAdmitter{})
+		ctx := serveMCPRefusalRequest(handler, mcpRefusalRequest{method: fasthttp.MethodPost, body: mcpRefusedToolCall, headers: withKey})
+		assert.NotEqual(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		assert.NotEqual(t, fasthttp.StatusForbidden, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		assert.Empty(t, tm.take())
+	})
+
+	t.Run("the refusal is answered as it is without the observer", func(t *testing.T) {
+		newHandler := func(tm MCPToolManager) *MCPServerHandler {
+			h, err := NewMCPServerHandler(context.Background(), newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeBoth, true), tm, nil, nil)
+			require.NoError(t, err)
+			return h
+		}
+		plainHandler := newHandler(&echoToolManager{fakeInstructionsToolManager{instructions: "gateway instructions"}})
+		observedHandler := newHandler(&refusalRecordingToolManager{echoToolManager: echoToolManager{fakeInstructionsToolManager{instructions: "gateway instructions"}}})
+		request := mcpRefusalRequest{method: fasthttp.MethodPost, body: mcpRefusedToolCall}
+		plain := serveMCPRefusalRequest(plainHandler.handleMCPServer, request)
+		observed := serveMCPRefusalRequest(observedHandler.AuthenticationRefusalMiddleware()(observedHandler.handleMCPServer), request)
+		require.Equal(t, fasthttp.StatusUnauthorized, plain.Response.StatusCode())
+		assert.Equal(t, plain.Response.StatusCode(), observed.Response.StatusCode())
+		assert.Equal(t, string(plain.Response.Body()), string(observed.Response.Body()))
+		assert.NotEmpty(t, observed.Response.Header.Peek("WWW-Authenticate"))
+		assert.Equal(t, string(plain.Response.Header.Peek("WWW-Authenticate")), string(observed.Response.Header.Peek("WWW-Authenticate")))
+	})
+
+	t.Run("a tool manager without the recorder records nothing and answers the refusal", func(t *testing.T) {
+		tm := &echoToolManager{fakeInstructionsToolManager{instructions: "gateway instructions"}}
+		cfg := newTestOAuth2Config(t, &mockOAuth2Store{signingKey: key}, configtables.MCPServerAuthModeHeaders, true)
+		h, err := NewMCPServerHandler(context.Background(), cfg, tm, nil, nil)
+		require.NoError(t, err)
+		ctx := serveMCPRefusalRequest(h.AuthenticationRefusalMiddleware()(h.handleMCPServer), mcpRefusalRequest{method: fasthttp.MethodPost, body: mcpRefusedToolCall})
+		assert.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode())
+	})
+}
+
+// BenchmarkMCPRefusalObserverAdmitted measures what refusal recording adds to an admitted /mcp
+// request: an answer alone, against the marks the gateway sets, the answer and the observer.
+func BenchmarkMCPRefusalObserverAdmitted(b *testing.B) {
+	h := &MCPServerHandler{toolManager: &refusalRecordingToolManager{}}
+	served := func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusOK) }
+	admitted := func(ctx *fasthttp.RequestCtx) {
+		markAuthenticationStepReached(ctx)
+		markAuthenticationAdmitted(ctx)
+		served(ctx)
+	}
+	for _, observe := range []bool{false, true} {
+		name := "without observer"
+		handler := fasthttp.RequestHandler(served)
+		if observe {
+			name = "with observer"
+			handler = h.AuthenticationRefusalMiddleware()(admitted)
+		}
+		b.Run(name, func(b *testing.B) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+			ctx.Request.SetBodyString(mcpRefusedToolCall)
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.ResetUserValues()
+				handler(ctx)
+			}
+		})
 	}
 }
