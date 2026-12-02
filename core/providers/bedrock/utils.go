@@ -2088,12 +2088,23 @@ func bedrockTopLevelCacheControl(extraParams map[string]interface{}) *schemas.Ca
 	return cc
 }
 
-// withoutConverseOnlyParams returns a copy of extraParams minus the keys Converse has no slot for:
+// converseConsumedParams are the extra params the Converse converters remove from their map:
+// the two withoutConverseOnlyParams drops, "stop" (Responses), and those applyBedrockExtraParams
+// and applyHeaderRequestMetadata lift into the typed request.
+var converseConsumedParams = []string{
+	"cache_control", "safeguards", "stop", "guardrailConfig", "additionalModelRequestFieldPaths",
+	"additionalModelResponseFieldPaths", "performanceConfig", "promptVariables", "requestMetadata",
+}
+
+// withoutConverseOnlyParams returns extraParams minus the keys Converse has no slot for:
 // "cache_control" (turned into a cachePoint by the caller) and "safeguards" (a request that
-// reaches Converse was gated off InvokeModel, and Bedrock rejects the field there). It always
-// clones: the map belongs to the Bifrost request, which retries and fallbacks reuse, and
-// conversion deletes keys from the copy (e.g. requestMetadata), so the original is never written.
+// reaches Converse was gated off InvokeModel, and Bedrock rejects the field there). The map
+// belongs to the Bifrost request, which retries and fallbacks reuse, so it is cloned when it
+// holds any key conversion removes and returned as is when there is nothing to remove.
 func withoutConverseOnlyParams(extraParams map[string]interface{}) map[string]interface{} {
+	if !slices.ContainsFunc(converseConsumedParams, func(key string) bool { _, ok := extraParams[key]; return ok }) {
+		return extraParams
+	}
 	out := maps.Clone(extraParams)
 	delete(out, "cache_control")
 	delete(out, "safeguards")

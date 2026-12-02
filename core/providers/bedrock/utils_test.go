@@ -175,6 +175,46 @@ func TestConverseRequestsCarryHeaderMetadata(t *testing.T) {
 	}
 }
 
+// Retries and fallbacks rebuild from the same Bifrost request, so conversion must leave its
+// ExtraParams as they were, and copy them only when it has a key to remove.
+func TestConverseConversionLeavesExtraParamsAlone(t *testing.T) {
+	values := map[string]interface{}{
+		"cache_control":                     &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral},
+		"safeguards":                        json.RawMessage(`[]`),
+		"stop":                              []string{"END"},
+		"guardrailConfig":                   map[string]interface{}{"guardrailIdentifier": "g", "guardrailVersion": "1"},
+		"additionalModelRequestFieldPaths":  map[string]interface{}{"top_k": 5},
+		"additionalModelResponseFieldPaths": []string{"/stop_sequence"},
+		"performanceConfig":                 map[string]interface{}{"latency": "optimized"},
+		"promptVariables":                   map[string]interface{}{"v": map[string]interface{}{"text": "x"}},
+		"requestMetadata":                   json.RawMessage(`{"tenant_slug":"body"}`),
+	}
+	ctx := headerMetadataCtx(map[string]string{"x-bf-bedrock-metadata-trace_id": "abc"})
+	for _, key := range converseConsumedParams {
+		t.Run(key, func(t *testing.T) {
+			require.Contains(t, values, key)
+			extra := map[string]interface{}{key: values[key], "other": true}
+			want := maps.Clone(extra)
+
+			chat := testChatRequest()
+			chat.Params = &schemas.ChatParameters{ExtraParams: extra}
+			bedrockReq, err := ToBedrockChatCompletionRequest(ctx, chat)
+			_, err = withHeaderRequestMetadata(ctx, bedrockReq, err)
+			require.NoError(t, err)
+			assert.Equal(t, want, extra, "chat")
+
+			responses := testResponsesRequest()
+			responses.Params = &schemas.ResponsesParameters{ExtraParams: extra}
+			bedrockReq, err = ToBedrockResponsesRequest(ctx, responses)
+			_, err = withHeaderRequestMetadata(ctx, bedrockReq, err)
+			require.NoError(t, err)
+			assert.Equal(t, want, extra, "responses")
+		})
+	}
+	unconsumed := map[string]interface{}{"other": true}
+	assert.Zero(t, testing.AllocsPerRun(100, func() { withoutConverseOnlyParams(unconsumed) }))
+}
+
 func BenchmarkConverseRequestHeaderMetadata(b *testing.B) {
 	headers := map[string]string{
 		"content-type":        "application/json",
