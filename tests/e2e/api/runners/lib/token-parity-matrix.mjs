@@ -429,7 +429,7 @@ var um = j.usageMetadata || {};
 // while the real completion cost - candidates + thoughts - matches Bifrost's number).
 var usage = {
   prompt: um.promptTokenCount || 0,
-  completion: (um.candidatesTokenCount || 0) + (um.thoughtsTokenCount || 0),
+  completion: (um.candidatesTokenCount || 0) + (excludeThoughts ? 0 : (um.thoughtsTokenCount || 0)),
   cached: um.cachedContentTokenCount || 0,
   total: um.totalTokenCount || 0,
 };
@@ -467,7 +467,7 @@ for (var i = 0; i < lines.length; i++) {
   }
 }
 // See extractNonStream above: Bifrost folds thoughtsTokenCount into CompletionTokens.
-var usage = { prompt: promptCount, completion: candCount + thoughtsCount, cached: cachedCount, total: totalCount };
+var usage = { prompt: promptCount, completion: candCount + (excludeThoughts ? 0 : thoughtsCount), cached: cachedCount, total: totalCount };
 var fcPart = { functionCall: fc };
 if (fcSignature) fcPart.thoughtSignature = fcSignature;
 var contentParts = fc ? [fcPart] : [{ text: textContent }];
@@ -618,6 +618,18 @@ var assistantTurn = { role: "assistant", content: content };
 var toolUseBlock = content.filter(function (b) { return b.toolUse; })[0];
 var toolCall = toolUseBlock ? { id: toolUseBlock.toolUse.toolUseId, name: toolUseBlock.toolUse.name } : null;`.trim(),
 };
+
+// Gemini 3 cannot turn thinking off, and at its lowest level it still thinks on some calls and
+// not others (measured direct: 0, 0, 86, 65, 0 thought tokens for one prompt), so the thinking-off
+// cells compare the visible answer only. Every other Gemini cell still counts thoughts.
+function geminiShapeFor(model, modality) {
+  const excludeThoughts = modality.reasoning === "off" && model.indexOf("gemini-3") !== -1;
+  return {
+    ...geminiShape,
+    extractNonStream: `var excludeThoughts = ${excludeThoughts};\n${geminiShape.extractNonStream}`,
+    extractStream: `var excludeThoughts = ${excludeThoughts};\n${geminiShape.extractStream}`,
+  };
+}
 
 // The inclusive-input anomaly was observed on GPT-5.6 only. Resolve the actual
 // runtime model rather than applying it to every model in the Bedrock backend.
@@ -882,8 +894,12 @@ ${finalStore}
 // OpenAI-normalized unified endpoint, so there's no separate "isBifrost" translation needed
 // anymore - whatever native reasoning/tool/max-tokens fields the direct leg uses are exactly
 // what the matching drop-in route expects too.
-function extraParamsFor(shape, modality) {
+//   Gemini 3 cannot turn thinking off: Bifrost sends its lowest thinkingLevel ("low" on
+//   gemini-3.8-flash) for a zero budget, so both legs ask for that level directly. Bifrost's
+//   /genai route also sets includeThoughts, so both legs send it to keep the bytes identical.
+function extraParamsFor(shape, modality, geminiModel) {
   const reasoning = modality.reasoning;
+  const gemini3 = typeof geminiModel === "string" && geminiModel.indexOf("gemini-3") !== -1;
   return () => {
     const p = {};
     if (shape === openaiShape) {
@@ -899,7 +915,7 @@ function extraParamsFor(shape, modality) {
       if (modality.tools) Object.assign(p, shape.toolExtraParams);
     } else if (shape === geminiShape) {
       p.generationConfig = { maxOutputTokens: reasoning === "on" ? 300 + REASONING_ON_BUDGET : 300 };
-      if (reasoning === "off") p.generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      if (reasoning === "off") p.generationConfig.thinkingConfig = gemini3 ? { thinkingLevel: "low", includeThoughts: true } : { thinkingBudget: 0 };
       else if (reasoning === "on") p.generationConfig.thinkingConfig = { thinkingBudget: REASONING_ON_BUDGET };
       if (modality.tools) Object.assign(p, shape.toolExtraParams);
     } else if (shape === bedrockShape) {
@@ -968,7 +984,7 @@ function buildGeminiFamilyDirect(backendKey, backendLabel, modality) {
       : [{ key: "Content-Type", value: "application/json" }, { key: "x-goog-api-key", value: "{{genaiKey}}" }];
   return buildLegItems({
     leg: "direct",
-    shape: geminiShape,
+    shape: geminiShapeFor(geminiParityModel(backendKey), modality),
     backendKey,
     backendLabel,
     modality,
@@ -977,7 +993,7 @@ function buildGeminiFamilyDirect(backendKey, backendLabel, modality) {
     model: null,
     modelField: null,
     modelExpr: J(geminiParityModel(backendKey)),
-    extraParams: extraParamsFor(geminiShape, modality),
+    extraParams: extraParamsFor(geminiShape, modality, geminiParityModel(backendKey)),
   });
 }
 
@@ -1124,7 +1140,7 @@ function buildGeminiFamilyBifrost(backendKey, backendLabel, modality) {
       : [{ key: "Content-Type", value: "application/json" }, { key: "x-goog-api-key", value: "{{genaiKey}}" }];
   return buildLegItems({
     leg: "bifrost",
-    shape: geminiShape,
+    shape: geminiShapeFor(geminiParityModel(backendKey), modality),
     backendKey,
     backendLabel,
     modality,
@@ -1133,7 +1149,7 @@ function buildGeminiFamilyBifrost(backendKey, backendLabel, modality) {
     model: null,
     modelField: null,
     modelExpr: J(geminiParityModel(backendKey)),
-    extraParams: extraParamsFor(geminiShape, modality),
+    extraParams: extraParamsFor(geminiShape, modality, geminiParityModel(backendKey)),
   });
 }
 
