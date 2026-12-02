@@ -87,9 +87,10 @@
 		"agentSettings": "Ajustes de agentes",
 		"orgChart": "Organigrama",
 		"incidents": "Incidentes",
-		"cluster": "Clúster",
+		"systemHealth": "Estado del sistema",
 		"clusterNodes": "Nodos",
 		"clusterStorage": "Almacenamiento",
+		"inMemoryData": "Datos en memoria",
 		"skills": "Skills",
 		"skillsSettings": "Ajustes de skills"
 	},
@@ -172,11 +173,12 @@
 		"agentSettings": "Configuración de Agent Gateway",
 		"orgChart": "Presupuestos y uso por unidades de negocio, equipos y usuarios",
 		"guardrailIncidents": "Solicitudes bloqueadas o marcadas por guardrails",
-		"cluster": "Supervisa el clúster de Bifrost",
+		"systemHealth": "Supervisa nodos, almacenamiento y datos en memoria",
 		"clusterNodes": "Estado de los nodos, CPU, memoria y tasa de solicitudes",
 		"clusterStorage": "Bases de datos de configuración y registros, pools y consultas lentas",
+		"inMemoryData": "Entradas y tamaño estimado de lo que cada nodo mantiene en memoria",
 		"clusterIncidents": "Incidentes de memoria, entrega de mensajes y base de datos",
-		"clusterSettings": "Supervisión, retención de muestras y umbral de memoria",
+		"clusterSettings": "Instantáneas, supervisión, retención de muestras y umbral de memoria",
 		"adaptiveRoutingIncidents": "Incidentes del enrutamiento adaptativo",
 		"skills": "Administra skills y los ajustes del marketplace",
 		"skillsSettings": "Configuración del marketplace de skills"
@@ -331,6 +333,7 @@
 		"promptRepository": "Repositorio de prompts",
 		"modelProviders": "Proveedores de modelos",
 		"routingTree": "Árbol de enrutamiento",
+		"systemHealthSettings": "Ajustes del estado del sistema",
 		"userProvisioning": "Aprovisionamiento de usuarios"
 	},
 	"error": {
