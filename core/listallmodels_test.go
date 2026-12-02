@@ -433,6 +433,85 @@ func TestListAllModelsLastKnownModelsPassThroughPostHooks(t *testing.T) {
 	}
 }
 
+// A provider whose first-page poll outlives listAllModelsProviderTimeout is dropped by the page
+// deadline before its worker can answer from the catalog. The aggregate must still carry that
+// provider's last-known models, narrowed by the post-hooks like a live listing, plus a failed
+// key status so clients can tell the listing is partial.
+func TestListAllModelsServesLastKnownModelsWhenPollTimesOut(t *testing.T) {
+	healthySrv := httptest.NewServer(openAIStyleModelsHandler("gpt-4o"))
+	t.Cleanup(healthySrv.Close)
+
+	hang := make(chan struct{})
+	hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-hang
+	}))
+	t.Cleanup(func() {
+		close(hang)
+		hangingSrv.Close()
+	})
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, healthySrv.URL)
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, hangingSrv.URL)
+	account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	tuneProviderForTest(t, account, schemas.OpenAI)
+	tuneProviderForTest(t, account, schemas.Groq)
+
+	oldTimeout := listAllModelsProviderTimeout
+	listAllModelsProviderTimeout = 400 * time.Millisecond
+	t.Cleanup(func() { listAllModelsProviderTimeout = oldTimeout })
+
+	catalog := &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{
+		schemas.Groq: {"llama-3.3-70b-versatile", "llama-guard-4"},
+	}}
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:      account,
+		Logger:       NewNoOpLogger(),
+		ModelCatalog: catalog,
+		LLMPlugins:   []schemas.LLMPlugin{&modelDenyPlugin{deny: map[string]bool{"llama-guard-4": true}}},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	t.Cleanup(client.Shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+
+	start := time.Now()
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	elapsed := time.Since(start)
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	// Under the 2s HTTP budget: the provider was cut off by the page deadline, not answered by its worker.
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("aggregate took %v; want the page deadline, well under the provider's 2s HTTP timeout", elapsed)
+	}
+	if !containsModelID(resp, "openai/gpt-4o") {
+		t.Fatalf("healthy provider's models missing from aggregate; got %v", modelIDs(resp))
+	}
+	if !containsModelID(resp, "groq/llama-3.3-70b-versatile") {
+		t.Fatalf("last-known models for the timed-out provider missing from aggregate; got %v", modelIDs(resp))
+	}
+	if containsModelID(resp, "groq/llama-guard-4") {
+		t.Fatalf("last-known model the plugin's PostLLMHook drops leaked into the aggregate; got %v", modelIDs(resp))
+	}
+	var failed *schemas.KeyStatus
+	for i := range resp.KeyStatuses {
+		if ks := &resp.KeyStatuses[i]; ks.Provider == schemas.Groq && ks.Status == schemas.KeyStatusListModelsFailed {
+			failed = ks
+		}
+	}
+	if failed == nil {
+		t.Fatalf("no %s key status for the timed-out provider; got %+v", schemas.KeyStatusListModelsFailed, resp.KeyStatuses)
+	}
+	if failed.Error == nil || failed.Error.Error == nil || failed.Error.Error.Message == "" {
+		t.Fatalf("failed key status for the timed-out provider carries no error: %+v", failed)
+	}
+}
+
 // A single-provider list call keeps returning the poll error: the last-known
 // fallback belongs to the aggregate only.
 func TestListModelsRequestDoesNotServeLastKnownModels(t *testing.T) {

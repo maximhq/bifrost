@@ -634,6 +634,11 @@ type listModelsContextKey string
 // whose failed poll may be answered from the model catalog.
 const listAllModelsFallbackKey listModelsContextKey = "list-all-models-catalog-fallback"
 
+// listAllModelsLastKnownKey carries the last-known listing ListAllModels serves for a provider
+// whose first-page poll it gave up on before the worker could answer. tryRequest returns it as a
+// short-circuit after the pre-hooks, so the post-hooks narrow it and no provider call is made.
+const listAllModelsLastKnownKey listModelsContextKey = "list-all-models-last-known"
+
 // isExpectedListModelsError reports whether a per-provider list failure is one the aggregate
 // stays silent about: the provider has no keys, does not support listing, or is blocked.
 func isExpectedListModelsError(err *schemas.BifrostError) bool {
@@ -665,19 +670,71 @@ func (bifrost *Bifrost) lastKnownListModelsResponse(ctx *schemas.BifrostContext,
 		return nil
 	}
 	bifrost.logger.Warn("serving %d last-known models for provider %s from the model catalog after its live poll failed: %s", len(models), providerKey, err.GetErrorString())
-	return &schemas.BifrostResponse{ListModelsResponse: &schemas.BifrostListModelsResponse{
+	return &schemas.BifrostResponse{ListModelsResponse: lastKnownListModels(providerKey, models, err)}
+}
+
+// lastKnownListModels wraps a provider's last-known models with the failed poll's key statuses,
+// or a provider-level list_models_failed status when the error carries none (a timeout), so the
+// listing always tells the client this provider's part of it is not live.
+func lastKnownListModels(providerKey schemas.ModelProvider, models []schemas.Model, err *schemas.BifrostError) *schemas.BifrostListModelsResponse {
+	keyStatuses := err.ExtraFields.KeyStatuses
+	if len(keyStatuses) == 0 {
+		keyStatuses = []schemas.KeyStatus{{
+			Provider: providerKey,
+			Status:   schemas.KeyStatusListModelsFailed,
+			Error:    err,
+		}}
+	}
+	return &schemas.BifrostListModelsResponse{
 		Data:        models,
-		KeyStatuses: err.ExtraFields.KeyStatuses,
-	}}
+		KeyStatuses: keyStatuses,
+	}
+}
+
+// lastKnownListModelsShortCircuit answers a list-models request carrying listAllModelsLastKnownKey
+// with that listing in place of a provider call.
+func lastKnownListModelsShortCircuit(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *schemas.LLMPluginShortCircuit {
+	if req.RequestType != schemas.ListModelsRequest {
+		return nil
+	}
+	lastKnown, ok := ctx.Value(listAllModelsLastKnownKey).(*schemas.BifrostListModelsResponse)
+	if !ok || lastKnown == nil {
+		return nil
+	}
+	return &schemas.LLMPluginShortCircuit{Response: &schemas.BifrostResponse{ListModelsResponse: lastKnown}}
+}
+
+// listLastKnownModels serves a provider's last-known catalog models for a first-page poll that
+// failed without the worker answering it, or returns nil when the catalog has none or the pass
+// fails. The listing goes through the request pipeline as a short-circuit, so the pre-hooks
+// admit it and the post-hooks narrow it to what the caller may see exactly as for a live poll;
+// the provider is not called again.
+func (bifrost *Bifrost) listLastKnownModels(ctx *schemas.BifrostContext, req *schemas.BifrostListModelsRequest, pollErr *schemas.BifrostError) *schemas.BifrostListModelsResponse {
+	models := bifrost.lastKnownModelsFromCatalog(req.Provider, req.Unfiltered)
+	if len(models) == 0 {
+		return nil
+	}
+	lastKnownCtx := schemas.NewBifrostContext(ctx, time.Now().Add(listAllModelsProviderTimeout))
+	defer lastKnownCtx.Cancel()
+	lastKnownCtx.SetValue(schemas.BifrostContextKeyRequestID, uuid.New().String())
+	lastKnownCtx.SetValue(listAllModelsLastKnownKey, lastKnownListModels(req.Provider, models, pollErr))
+	resp, err := bifrost.ListModelsRequest(lastKnownCtx, req)
+	if err != nil {
+		bifrost.logger.Warn("could not serve last-known models for provider %s: %s", req.Provider, err.GetErrorString())
+		return nil
+	}
+	bifrost.logger.Warn("serving %d last-known models for provider %s from the model catalog after its live poll failed: %s", len(models), req.Provider, pollErr.GetErrorString())
+	return resp
 }
 
 // ListAllModels lists all models from all configured providers.
 // It accumulates responses from all providers with a limit of 1000 per provider to get all results.
 // Each page of a provider poll is bounded by listAllModelsProviderTimeout so one unreachable
 // provider cannot block the aggregate, while a reachable provider still gets every page.
-// A provider whose poll fails contributes its last-known models from the model catalog (when one with per-provider listings is configured) instead; that
-// list is substituted in the worker, so the plugin post-hooks filter it like a live listing.
-// A poll still running at the deadline contributes nothing, since no post-hook has seen it.
+// A provider whose first-page poll fails contributes its last-known models from the model catalog
+// (when one with per-provider listings is configured) instead, with a list_models_failed key status
+// unless the poll's own key statuses already say so. The plugin post-hooks filter that list like a
+// live listing, including when the page deadline cut the poll off before its worker could answer.
 func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
 	if req == nil {
 		req = &schemas.BifrostListModelsRequest{}
@@ -793,8 +850,18 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 					// Some per-provider failures are expected when fanning out across all
 					// configured providers and must not be surfaced as a top-level error
 					if !isExpectedListModelsError(bifrostErr) {
-						providerErr = bifrostErr
 						bifrost.logger.Warn("failed to list models for provider %s: %s", providerKey, bifrostErr.GetErrorString())
+						// The worker answers a failed first-page poll from the catalog only while
+						// tryRequest still waits for it; a poll cut off by the page deadline gets
+						// that answer here instead.
+						if providerRequest.PageToken == "" {
+							if lastKnown := bifrost.listLastKnownModels(ctx, providerRequest, bifrostErr); lastKnown != nil {
+								providerModels = append(providerModels, lastKnown.Data...)
+								providerKeyStatuses = append(providerKeyStatuses, lastKnown.KeyStatuses...)
+								break
+							}
+						}
+						providerErr = bifrostErr
 					}
 					// Collect key statuses from error (failure case)
 					if len(bifrostErr.ExtraFields.KeyStatuses) > 0 {
@@ -6612,6 +6679,11 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	// no-ops by design; proper request metadata is preserved and tampering is discouraged.
 	preReq, shortCircuit, preCount := pipeline.RunLLMPreHooks(ctx, req)
 	bifrost.endCoreSpan(prePipeSpan)
+	// A plugin's own short-circuit wins; past the pre-hooks, a ListAllModels last-known pass is
+	// answered here without a provider call.
+	if shortCircuit == nil && preReq != nil {
+		shortCircuit = lastKnownListModelsShortCircuit(ctx, preReq)
+	}
 	if shortCircuit != nil {
 		// Handle short-circuit with response (success case)
 		if shortCircuit.Response != nil {
