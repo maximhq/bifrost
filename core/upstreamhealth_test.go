@@ -684,3 +684,16 @@ func TestUpstreamPoolSharedExcludesBatchAndFilePools(t *testing.T) {
 		t.Fatal("expected a chat request on the shared pool to be recorded")
 	}
 }
+
+// A Vertex request whose path names a location runs on that location's keys, so a refusal from
+// them must not mark the pair unavailable while a key in another location can still serve it.
+func TestUpstreamPoolSharedExcludesVertexLocationPools(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+	ctx.SetValue(schemas.BifrostContextKeyInteractionsLocation, "europe-west4")
+	if upstreamPoolShared(ctx, schemas.Vertex, schemas.ResponsesRequest) {
+		t.Fatal("expected a location-scoped Vertex pool to be request-scoped")
+	}
+	if !upstreamPoolShared(ctx, schemas.OpenAI, schemas.ResponsesRequest) {
+		t.Fatal("expected the location to scope only Vertex pools")
+	}
+}
