@@ -599,9 +599,9 @@ func TestAgentChangesEvictExchangedTokens(t *testing.T) {
 		t.Helper()
 		before := len(exchanger.agentEvictions())
 		require.NoError(t, change(), step)
-		after := exchanger.agentEvictions()
-		require.Greater(t, len(after), before, step)
-		require.Eventually(t, func() bool { return len(exchanger.agentEvictions()) > len(after) }, 5*time.Second, 10*time.Millisecond,
+		require.Greater(t, len(exchanger.agentEvictions()), before, step)
+		// The drain may already have run, so count both evictions from before.
+		require.Eventually(t, func() bool { return len(exchanger.agentEvictions()) >= before+2 }, 5*time.Second, 10*time.Millisecond,
 			"%s: the replaced runtime is evicted again once drained", step)
 		for _, name := range exchanger.agentEvictions()[before:] {
 			require.Equal(t, "tasks", name, step)
