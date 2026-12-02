@@ -279,6 +279,96 @@ test.describe("Provider Key Management", () => {
         }
       }
     });
+
+    // A Dagon deployment can override the key's Anthropic-endpoints choice. Each override state
+    // (on, off, back to the key setting) must be saved on the alias and shown again after a reload.
+    test("should save and reload a deployment's use_anthropic_endpoints override", async ({ providersPage, page, request }) => {
+      const keyName = `Dagon-Deployment-${Date.now()}`;
+      const alias = "dagon-e2e-deployment";
+      const createdProvider = !(await providersPage.providerExists("dagon"));
+      const override = page.getByTestId("deployment-use-anthropic-endpoints");
+      const savedKey = async () => {
+        const response = await request.get("/api/providers/dagon/keys");
+        expect(response.ok(), await response.text()).toBeTruthy();
+        const body = await response.json();
+        const saved = (
+          body.keys as Array<{ name: string; use_anthropic_endpoints?: boolean; aliases?: Record<string, { use_anthropic_endpoints?: boolean }> }>
+        ).find((k) => k.name === keyName);
+        expect(saved, `key ${keyName} was not saved`).toBeTruthy();
+        return saved!;
+      };
+      const editAfterReload = async () => {
+        await page.reload();
+        await providersPage.selectProvider("dagon");
+        await providersPage.dismissToasts();
+        await providersPage.openKeyEditor(keyName);
+        await page.getByTestId(`deployment-expand-${alias}`).click();
+      };
+      const selectOverride = async (label: string) => {
+        await override.click();
+        await page.getByRole("option", { name: label, exact: true }).click();
+      };
+      const save = async () => {
+        await providersPage.keySaveBtn.click();
+        await providersPage.waitForSuccessToast();
+        await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      };
+
+      try {
+        if (createdProvider) {
+          // The key is posted through the API next, so create the provider the same way: the
+          // dropdown's create request can still be in flight when that key request is sent.
+          const added = await request.post("/api/providers", { data: { provider: "dagon" } });
+          expect(added.ok(), await added.text()).toBeTruthy();
+        }
+        const created = await request.post("/api/providers/dagon/keys", {
+          data: {
+            name: keyName,
+            value: "dagon-e2e-test-key",
+            models: ["*"],
+            weight: 1,
+            aliases: { [alias]: { model_id: "abliterated-model" } },
+          },
+        });
+        expect(created.ok(), await created.text()).toBeTruthy();
+
+        await editAfterReload();
+        await expect(override).toContainText("Use key setting");
+        await selectOverride("On");
+        await save();
+        let key = await savedKey();
+        expect(key.aliases?.[alias]?.use_anthropic_endpoints).toBe(true);
+        expect(key.use_anthropic_endpoints ?? false).toBe(false);
+
+        await editAfterReload();
+        await expect(override).toContainText("On");
+        await selectOverride("Off");
+        await save();
+        key = await savedKey();
+        expect(key.aliases?.[alias]?.use_anthropic_endpoints).toBe(false);
+
+        await editAfterReload();
+        await expect(override).toContainText("Off");
+        await selectOverride("Use key setting");
+        await save();
+        key = await savedKey();
+        expect(key.aliases?.[alias]).toBeTruthy();
+        expect(key.aliases?.[alias]?.use_anthropic_endpoints).toBeUndefined();
+
+        await editAfterReload();
+        await expect(override).toContainText("Use key setting");
+        await providersPage.keyCancelBtn.click();
+        await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      } finally {
+        if (await providersPage.keyExists(keyName, 2000)) {
+          await providersPage.deleteKey(keyName);
+        }
+        if (createdProvider && (await providersPage.providerExists("dagon"))) {
+          await providersPage.deleteProvider("dagon", { skipToastWait: true });
+          await expect(providersPage.getProviderItem("dagon")).toHaveCount(0, { timeout: 5000 });
+        }
+      }
+    });
   });
 
   test.describe("GitHub Copilot sign in with GitHub", () => {

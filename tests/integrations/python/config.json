@@ -580,7 +580,13 @@
           "name": "Dagon API Key",
           "value": "env.DAGON_API_KEY",
           "weight": 1,
-          "models": ["*"]
+          "models": ["*"],
+          "aliases": {
+            "abliterated-model-anthropic": {
+              "model_id": "abliterated-model",
+              "use_anthropic_endpoints": true
+            }
+          }
         }
       ],
       "network_config": {
