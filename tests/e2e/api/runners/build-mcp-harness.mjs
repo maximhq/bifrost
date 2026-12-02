@@ -12434,7 +12434,7 @@ const AUTH68 = folder("AUTH-68 Repeated per-user OAuth start preserves pending f
   flowStart("AUTH-68", "session mode: second start returns the same state and code_challenge", "auth68_sf", [A.status(200), startUrl("auth68"), A.custom("state and code_challenge preserved", sameFlowCreds("auth68", "auth68_s"))], TT("auth68_sf")),
   consentAs("AUTH-68", "session mode: consent as alice on preserved flow", "auth68_sf", "alice"),
   followCallback("AUTH-68", "session mode: first callback completes sign-in", "auth68_sf", [A.status(302), locationEnds(PU_SUCCESS)]),
-  followCallback("AUTH-68", "session mode: replaying callback fails (single-use)", "auth68_sf", [A.status(302), A.custom("does not succeed twice", [`var loc = pm.response.headers.get('Location') || ''; pm.expect(loc, 'Location: ' + loc).to.not.include(${lit(PU_SUCCESS)});`])]),
+  followCallback("AUTH-68", "session mode: replaying callback fails (single-use)", "auth68_sf", [A.status(302), locationEnds("/workspace/mcp-registry/oauth-callback?status=failed&error=OAuth+authentication+failed."), A.custom("response body diagnostic on failure", ["var loc = pm.response.headers.get('Location') || ''; pm.expect(loc.slice(-'/workspace/mcp-registry/oauth-callback?status=failed&error=OAuth+authentication+failed.'.length), 'Location: ' + loc + ' body: ' + pm.response.text()).to.equal('/workspace/mcp-registry/oauth-callback?status=failed&error=OAuth+authentication+failed.');"])]),
   execTool("AUTH-68", "session mode: execute succeeds after sign-in", "auth68-echo_tool", [A.status(200)], { session: "auth68-sess1" }),
 
   // VK mode: repeated start preserves credentials and isolates across distinct VKs.
