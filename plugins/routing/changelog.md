@@ -1,0 +1,2 @@
+- fix: classify Claude Code side requests without changing the agent's complexity tier state
+- chore: upgraded core to v1.18.0 and framework to v1.15.0
