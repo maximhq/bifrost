@@ -12,6 +12,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
 )
 
 // Warp's agent loop: ask the model, run whatever tools it asks for, feed the
@@ -208,6 +209,11 @@ func (a *Agent) SetGovernanceExtras(decorator VirtualKeyDecorator, users UserGov
 	a.deps.vkDecorator = decorator
 	a.deps.userGovernance = users
 	a.tools = buildToolsFor(a.deps.semantic, users != nil)
+}
+
+// setLiveStore hands the agent the live store it names entity types and records from.
+func (a *Agent) setLiveStore(live *livestore.Store) {
+	a.deps.live = live
 }
 
 // SetManagement hands the agent the gateway's management tools and the catalog

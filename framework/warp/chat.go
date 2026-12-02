@@ -235,6 +235,7 @@ func (s *Service) RunTurn(ctx context.Context, turn *Turn, sink func(Event) bool
 	scope := CallerScope(runCtx, s.callerRestriction)
 	agent := NewAgentWithTopics(turn.chat, s.costFuncFor(turn.config), turn.logs, s.governance, scope, turn.config, turn.utcOffsetMinutes, turn.timezone, s.topicLister(), turn.semantic)
 	agent.SetGovernanceExtras(s.vkDecorator, s.userGovernance)
+	agent.setLiveStore(s.live)
 	agent.SetManagement(turn.management, turn.managementCatalog, s.conversations != nil)
 	agent.questionsAsked = turn.questionsAsked
 	messages := turn.messages

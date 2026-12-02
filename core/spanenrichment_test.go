@@ -252,3 +252,28 @@ func TestPromptSpanAttributesEmit(t *testing.T) {
 		}
 	}
 }
+
+// An LLM span carries one entity attribute pair per type the request has records of, next to the
+// entity_ids list.
+func TestContextSpanAttributesNameRecordsByType(t *testing.T) {
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyGovernanceEntities, []schemas.EntityRef{
+		{Type: "department", ID: "d-1", Name: "Sales"},
+	})
+	ctx = context.WithValue(ctx, schemas.BifrostContextKeyGovernanceCustomerID, "c-1")
+	ctx = context.WithValue(ctx, schemas.BifrostContextKeyGovernanceCustomerName, "Acme")
+	span := &schemas.Span{}
+	applyContextSpanAttributes(span, ctx)
+
+	if got := span.Attributes[schemas.EntityAttrKey("department")]; !reflect.DeepEqual(got, []string{"Sales"}) {
+		t.Errorf("entity.department = %v", got)
+	}
+	if got := span.Attributes[schemas.EntityIDAttrKey("department")]; !reflect.DeepEqual(got, []string{"d-1"}) {
+		t.Errorf("entity.department.id = %v", got)
+	}
+	if got := span.Attributes[schemas.EntityAttrKey("customer")]; !reflect.DeepEqual(got, []string{"Acme"}) {
+		t.Errorf("entity.customer = %v, want the name the customer keys carry", got)
+	}
+	if got := span.Enrichment.Entities; len(got) != 2 {
+		t.Errorf("typed Entities = %v, want both records", got)
+	}
+}

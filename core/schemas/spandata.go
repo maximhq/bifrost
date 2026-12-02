@@ -133,6 +133,8 @@ type SpanEnrichment struct {
 	BusinessUnitIDs   []string
 	BusinessUnitNames []string
 	EntityIDs         []string
+	// Every record EntityIDs names, with its type and name, for the per-type entity attributes.
+	Entities []EntityRef
 
 	RoutingEnginesUsed  []string
 	ComplexityTier      string

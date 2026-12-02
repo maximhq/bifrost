@@ -213,6 +213,9 @@ type LogStore interface {
 	GetDistinctRoutingEngines(ctx context.Context, limit int, query string) ([]string, error)
 	// GetDistinctToolCallNames returns distinct function names that responses called, for the "Tool calls" filter.
 	GetDistinctToolCallNames(ctx context.Context, limit int, query string) ([]string, error)
+	// GetDistinctEntityIDs returns the distinct records recent logs are attributed to, as
+	// "<entity_type>:<id>", from entity_ids.
+	GetDistinctEntityIDs(ctx context.Context, limit int, query string) ([]string, error)
 	GetDistinctStopReasons(ctx context.Context, limit int, query string) ([]string, error)
 	// GetDistinctUserAgents returns distinct raw User-Agent strings from logs for the "App" filter.
 	GetDistinctUserAgents(ctx context.Context, limit int, query string) ([]string, error)

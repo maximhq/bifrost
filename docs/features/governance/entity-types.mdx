@@ -185,6 +185,15 @@ curl "http://localhost:8080/api/logs?entity=team:platform&entity=region:emea"
 
 The `team_ids`, `customer_ids` and `business_unit_ids` filters keep working for the built-in types.
 
+### Metrics, traces and dashboards
+
+Records of every type travel with a request's telemetry:
+
+- **Traces**: LLM, MCP, agent and relay spans carry `bifrost.entity.ids` plus, per type, `entity.<type>` (record names) and `entity.<type>.id` (record ids), as aligned lists.
+- **OpenTelemetry metrics and Datadog**: one `entity.<type>` and `entity.<type>.id` attribute or tag per type the request has records of.
+- **Prometheus**: labels are fixed at startup, so only the types listed in the telemetry plugin's `entity_label_types` get an `entity_<type>` label. See [Prometheus → Entity Labels](/features/observability/prometheus#entity-labels).
+- **Rankings**: `GET /api/logs/rankings/by-dimension?dimension=entity:<type>` ranks the records of any type, and Warp's `query_usage_by` takes the same `entity:<type>` dimension.
+
 In Enterprise, the **org chart** (`/api/governance/org-chart/*`) draws records and users as a tree with usage and budgets. The roots are records of types nothing holds; opening a record shows what it holds. The **Structure** tab shows the types themselves and how they connect.
 
 ---
