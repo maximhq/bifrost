@@ -10,14 +10,20 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // newTestScoreIndex builds an enabled score index over a fresh live store,
 // seeded with rows and marked fresh so no refresh starts on its own.
 func newTestScoreIndex(tb testing.TB, rows map[string]modelScore) *modelScoreIndex {
 	tb.Helper()
+	if logger == nil {
+		SetLogger(&mockLogger{})
+	}
 	live, err := livestore.New()
 	if err != nil {
 		tb.Fatal(err)
@@ -312,4 +318,57 @@ func BenchmarkModelScoreIndexAttachList(b *testing.B) {
 			idx.attachList(resp)
 		}
 	})
+}
+
+func TestModelScoreIndex_ListAndRetrieveRoutesCarryScores(t *testing.T) {
+	key := scribeProviderKey()
+	key.Aliases = nil
+	vk := scribeVirtualKey("capability-scores", schemas.WhiteList{"*"}, nil, true)
+	handler, _, _ := newElevenlabsScribeHandler(t, []schemas.Key{key}, []configtables.TableVirtualKey{vk})
+	handler.scores = newTestScoreIndex(t, map[string]modelScore{
+		"eleven-turbo-v2-5": testScore(20, 10, 300),
+		"gpt-4o-mini":       testScore(35, 30, 80),
+	})
+
+	listModels := func() schemas.BifrostListModelsResponse {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.SetRequestURI("/v1/models?provider=elevenlabs")
+		ctx.Request.Header.Set("x-bf-vk", vk.Value.GetValue())
+		handler.listModels(ctx)
+		require.Equal(t, 200, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		var response schemas.BifrostListModelsResponse
+		require.NoError(t, schemas.Unmarshal(ctx.Response.Body(), &response))
+		require.Len(t, response.Data, 1)
+		return response
+	}
+
+	listed := listModels().Data[0].Benchmarks
+	require.NotNil(t, listed, "GET /v1/models must carry scores")
+	require.Equal(t, 20.0, *listed.Intelligence)
+	require.Equal(t, 300.0, *listed.OutputTokensPerSecond)
+	require.Equal(t, aaScoresSource, listed.Source)
+
+	retrieve := &fasthttp.RequestCtx{}
+	retrieve.Request.SetRequestURI("/v1/models/openai/gpt-4o-mini")
+	retrieve.SetUserValue("model", "openai/gpt-4o-mini")
+	retrieve.Request.Header.Set("x-bf-vk", vk.Value.GetValue())
+	handler.modelRetrieve(retrieve)
+	require.Equal(t, 200, retrieve.Response.StatusCode(), string(retrieve.Response.Body()))
+	var retrieved schemas.BifrostModelRetrieveResponse
+	require.NoError(t, schemas.Unmarshal(retrieve.Response.Body(), &retrieved))
+	require.NotNil(t, retrieved.Benchmarks, "GET /v1/models/{model} must carry scores")
+	require.Equal(t, 35.0, *retrieved.Benchmarks.Intelligence)
+
+	handler.scores = nil
+	require.Nil(t, listModels().Data[0].Benchmarks, "without a key the field must be absent")
+}
+
+func TestModelScoreIndexFetch_RejectsOversizedPage(t *testing.T) {
+	idx := newTestScoreIndex(t, nil)
+	serveScores(t, idx, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"data":[{"slug":"%s"}]}`, strings.Repeat("a", aaScoresMaxPageBytes))
+	})
+	if _, err := idx.fetch(); err == nil {
+		t.Fatalf("a page over %d bytes must be rejected", aaScoresMaxPageBytes)
+	}
 }

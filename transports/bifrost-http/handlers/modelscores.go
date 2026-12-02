@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"regexp"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/livestore"
 )
@@ -53,6 +55,9 @@ const (
 	modelScoresTable = "model_capability_scores"
 )
 
+// aaScoresMaxPageBytes caps one decoded page of the score endpoint.
+const aaScoresMaxPageBytes = 8 << 20
+
 // Score endpoints. The free endpoint serves the public subset of the same
 // shape and accepts any tier's key, so a key whose tier does not cover the
 // full endpoint (403) still gets the headline indices and median speed.
@@ -76,6 +81,7 @@ type modelScoreIndex struct {
 	apiKey  string
 	url     string
 	freeURL string
+	client  *http.Client
 	scores  *livestore.Table[string, modelScore]
 	mu      sync.Mutex
 
@@ -99,7 +105,14 @@ func newModelScoreIndex(live *livestore.Store) (*modelScoreIndex, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &modelScoreIndex{apiKey: apiKey, url: aaScoresURL, freeURL: aaScoresFreeURL, scores: scores}, nil
+	// The API purpose client follows the gateway's global proxy.
+	return &modelScoreIndex{
+		apiKey:  apiKey,
+		url:     aaScoresURL,
+		freeURL: aaScoresFreeURL,
+		client:  &http.Client{Transport: network.DefaultTransport(network.ClientPurposeAPI)},
+		scores:  scores,
+	}, nil
 }
 
 // attachList fills Model.Benchmarks on every listed model that does not
@@ -161,7 +174,7 @@ func (idx *modelScoreIndex) benchmarksFor(model string, alias *string) *schemas.
 }
 
 // scoreKey folds a model id to the form the publisher keys on: lowercase, with
-// dots, colons and spaces as dashes ("grok-4.6" -> "grok-4-6").
+// dots, colons, underscores and spaces as dashes ("grok-4.6" -> "grok-4-6").
 func scoreKey(model string) string {
 	name := strings.ToLower(strings.TrimSpace(model))
 	if name == "" {
@@ -170,6 +183,7 @@ func scoreKey(model string) string {
 	name = strings.ReplaceAll(name, ".", "-")
 	name = strings.ReplaceAll(name, ":", "-")
 	name = strings.ReplaceAll(name, " ", "-")
+	name = strings.ReplaceAll(name, "_", "-")
 	return name
 }
 
@@ -282,7 +296,12 @@ func (idx *modelScoreIndex) ensureFresh() {
 // discarded and the rows already stored stay in place.
 func (idx *modelScoreIndex) refresh() {
 	rows, err := idx.fetch()
-	if err == nil && len(rows) >= aaScoresMinRows {
+	switch {
+	case err != nil:
+		logger.Warn("model capability scores: refresh failed, keeping stored scores: %v", err)
+	case len(rows) < aaScoresMinRows:
+		logger.Warn("model capability scores: refresh returned %d scored models (fewer than %d), keeping stored scores", len(rows), aaScoresMinRows)
+	default:
 		for key, score := range rows {
 			idx.scores.Put(key, score)
 		}
@@ -322,12 +341,12 @@ type aaPagination struct {
 // of this one refresh.
 func (idx *modelScoreIndex) fetch() (map[string]modelScore, error) {
 	baseURL := idx.url
-	payload, err := fetchAAPayload(idx.apiKey, baseURL, 1)
+	payload, err := idx.fetchPage(baseURL, 1)
 	// 403 means the key is valid but its tier does not cover this endpoint;
 	// the free endpoint serves the public subset of the same shape.
 	if scoreErr, ok := err.(*scoreFetchError); ok && scoreErr.status == http.StatusForbidden {
 		baseURL = idx.freeURL
-		payload, err = fetchAAPayload(idx.apiKey, baseURL, 1)
+		payload, err = idx.fetchPage(baseURL, 1)
 	}
 	if err != nil {
 		return nil, err
@@ -336,7 +355,7 @@ func (idx *modelScoreIndex) fetch() (map[string]modelScore, error) {
 	// aaScoresMaxPages bounds the walk so a publisher-side pagination bug
 	// cannot spin the refresh.
 	for page := 2; page <= aaScoresMaxPages && morePages(payload, page); page++ {
-		next, err := fetchAAPayload(idx.apiKey, baseURL, page)
+		next, err := idx.fetchPage(baseURL, page)
 		if err != nil {
 			// Keep the pages already collected: a partial catalog still beats
 			// none, and the row floor rejects a truncated first page.
@@ -362,7 +381,7 @@ func morePages(payload *aaModelsResponse, next int) bool {
 	return payload.Pagination.HasMore
 }
 
-func fetchAAPayload(apiKey, url string, page int) (*aaModelsResponse, error) {
+func (idx *modelScoreIndex) fetchPage(url string, page int) (*aaModelsResponse, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), aaScoresTimeout)
 	defer cancel()
 	if page > 1 {
@@ -372,9 +391,9 @@ func fetchAAPayload(apiKey, url string, page int) (*aaModelsResponse, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set(aaScoresHeaderName, apiKey)
+	req.Header.Set(aaScoresHeaderName, idx.apiKey)
 	req.Header.Set("Accept", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := idx.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -383,7 +402,9 @@ func fetchAAPayload(apiKey, url string, page int) (*aaModelsResponse, error) {
 		return nil, &scoreFetchError{status: resp.StatusCode}
 	}
 	var payload aaModelsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	// A page is 200 rows; the cap keeps an oversized response from growing
+	// gateway memory. A truncated body fails to decode and the page is dropped.
+	if err := json.NewDecoder(io.LimitReader(resp.Body, aaScoresMaxPageBytes)).Decode(&payload); err != nil {
 		return nil, err
 	}
 	return &payload, nil
