@@ -65,10 +65,15 @@ func (mc *ModelCatalog) GetModelCreatedTimes(provider schemas.ModelProvider, unf
 //
 // Memoized; returns a fresh clone the caller may mutate.
 func (mc *ModelCatalog) GetModelsForProvider(provider schemas.ModelProvider) []string {
-	// Cloned: callers sort the result in place. An empty answer is not kept.
+	// Cloned: callers sort the result in place. An empty answer is kept only for catalogNegativeTTL:
+	// every lookup of a name no provider serves asks each known provider, and provider names can come
+	// from requests.
 	return slices.Clone(mc.modelsForProvider.GetOrCompute(string(provider), func() ([]string, time.Duration, bool) {
 		models := mc.computeModelsForProvider(provider)
-		return models, 0, len(models) > 0
+		if len(models) == 0 {
+			return models, catalogNegativeTTL, true
+		}
+		return models, 0, true
 	}))
 }
 
@@ -266,11 +271,13 @@ func (mc *ModelCatalog) initCaches(live *livestore.Store) error {
 // GetProvidersForModel returns every provider that can serve the model.
 // Memoized; returns a fresh clone the caller may mutate.
 func (mc *ModelCatalog) GetProvidersForModel(model string) []schemas.ModelProvider {
-	// Cloned: the resolver sorts the result in place. An empty answer is not kept.
+	// Cloned: the resolver sorts the result in place.
 	return slices.Clone(mc.providersForModel.GetOrCompute(model, func() ([]schemas.ModelProvider, time.Duration, bool) {
 		providers := mc.computeProvidersForModel(model)
+		// A name no provider serves is kept only for catalogNegativeTTL, like any name no provider
+		// lists, so requests repeating it do not ask every provider again.
 		if len(providers) == 0 {
-			return providers, 0, false
+			return providers, catalogNegativeTTL, true
 		}
 		// An answer for a name no provider lists is kept only for catalogNegativeTTL. A provider
 		// that lists the name is in the answer, so only those are checked.

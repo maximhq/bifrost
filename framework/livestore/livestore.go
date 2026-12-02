@@ -26,12 +26,14 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
@@ -248,9 +250,10 @@ type Store struct {
 	order    []Kind // collections in dependency order, referenced kinds first
 	children map[Kind][]childHandle
 
-	tablesMu sync.RWMutex // guards tables and states; see Store
+	tablesMu sync.RWMutex // guards tables, states and caches; see Store
 	tables   map[string]tableHandle
 	states   map[Kind][]tableHandle
+	caches   []string // the names of the caches, whose two tables Snapshot reports as one
 
 	recordLocks [recordLockStripes]sync.Mutex
 
@@ -1329,6 +1332,7 @@ type kindHandle interface {
 	ids() []string
 	hasSubscribers() bool
 	notify(ctx context.Context, changes []anyChange)
+	stats(z *sizer, sample int) StructureStats
 }
 
 // childHandle is one ChildOf link, seen from its parent kind.
@@ -1345,6 +1349,9 @@ type childHandle struct {
 // internedHandle is what the store needs from an interned set.
 type internedHandle interface {
 	sweep(cutoff int64)
+	stats(z *sizer, sample int) StructureStats
+	valueType() reflect.Type
+	holds(p unsafe.Pointer) bool
 }
 
 // tableHandle is what the store needs from a table without knowing its key and value types.
@@ -1352,6 +1359,7 @@ type tableHandle interface {
 	sweep(at int64)
 	clear()
 	deleteKey(id string)
+	stats(z *sizer, sample int) StructureStats
 }
 
 // sharedID returns the copy of id that the record of kind with that ID holds, or id when the store

@@ -16,6 +16,7 @@
 - [fix]: The Claude Code billing header is stripped again when an effort-only system message comes first. Since 2.2.6 kept per-message `output_config`, an effort-only `role:"system"` message (`content: []` with `output_config.effort`) ahead of the `x-anthropic-billing-header` system message pushed the header out of the first slot, so it survived ingress: guardrails evaluated it and non-Anthropic fallbacks received it as prompt text. Extraction now skips leading effort-only items, and Anthropic attempts get the header restored in place right after them (#8039) [@akshaydeo](https://github.com/akshaydeo)
 - fix: a zero provider usage.cost returns as total_cost 0 instead of an empty cost object (#9000) [@kunalgoesbyken](https://github.com/kunalgoesbyken)
 [fix]: preserve cache-write TTL usage on Bedrock Invoke responses [@gauravch-code](https://github.com/gauravch-code)
+- [fix]: anthropic - preserve optional upstream error codes in shared HTTP error parsing [@lmvdz](https://github.com/lmvdz)
 - feat: baseten - new provider for Model APIs and dedicated deployments: chat, Responses, embeddings, transcription, decisions through System One, image generation on dedicated deployments (including `/predict` URLs) and rerank on BEI deployments
 - feat: kimchi - new provider for chat, Responses, embeddings and list models (thanks [@arnasnn](https://github.com/arnasnn)!)
 - feat: machgen - new provider for image generation, image edit and async video generation (submit, retrieve, download), with model listing (thanks [@nishkarsh-machgen](https://github.com/nishkarsh-machgen)!)
@@ -69,5 +70,9 @@
 - fix: gemini - audio `fileData` parts are no longer treated as transcription
 - fix: vertex - model listing on `us` and `eu` keys uses the regional endpoint host, and token errors show the underlying cause
 - fix: streams cancelled before the upstream's first byte run their terminal post-hooks
+- fix: core - isolate per-request identity and cancellation for nil-context Go SDK calls
+  <Warning>
+  Behaviour change for Go SDK users passing a `nil` `*schemas.BifrostContext`: nil-context requests no longer inherit values from `bifrost.ctx` or the `Init` parent context (`BifrostContextKeyVirtualKey`, `BifrostContextKeyAPIKeyName`, `BifrostContextKeyAPIKeyID`, `BifrostContextKeyAvailableProviders`, or custom plugin keys). Pass an explicit `*schemas.BifrostContext` when sharing key selection, governance, or custom values across calls.
+  </Warning>
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4

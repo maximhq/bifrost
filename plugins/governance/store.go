@@ -28,12 +28,6 @@ type (
 	EntityWiseRateLimits map[string][]*configstoreTables.TableRateLimit
 )
 
-// inMemoryProviders is an optional in-memory source of provider configurations,
-// used for key-alias resolution when no config store is available.
-type inMemoryProviders interface {
-	GetConfiguredProvider(schemas.ModelProvider) (configstore.ProviderConfig, bool)
-}
-
 // LocalGovernanceStore answers governance questions from the live store's collections (keys,
 // teams, customers, model configs, providers, virtual MCPs, and budget and rate limit settings)
 // and keeps budget and rate limit usage in live store state tables, seeded from those collections.
@@ -78,10 +72,6 @@ type LocalGovernanceStore struct {
 	// Model catalog for cross-provider model matching (optional)
 	modelCatalog *modelcatalog.ModelCatalog
 
-	// inMemoryStore is an optional in-memory provider config source for key alias resolution.
-	// Enterprise overrides this; OSS leaves it nil.
-	inMemoryStore inMemoryProviders
-
 	// Reset hooks allow wrappers to observe request-time local resets.
 	resetHooksMu      sync.RWMutex
 	onBudgetsReset    func([]*configstoreTables.TableBudget)
@@ -89,42 +79,6 @@ type LocalGovernanceStore struct {
 
 	// Logger
 	logger schemas.Logger
-
-	// budgets and rateLimits mirror the in-memory peer-sync state populated by CreateVirtualKeyInMemory
-	// and cleared by DeleteVirtualKeyInMemory. Tests also read them to check visibility of registered limits.
-	budgets    sync.Map // string → *configstoreTables.TableBudget
-	rateLimits sync.Map // string → *configstoreTables.TableRateLimit
-
-	// vkBudgetIDs and vkRateLimitIDs track which limit IDs were registered for each virtual key,
-	// so DeleteVirtualKeyInMemory can clean them up.
-	vkBudgetIDs    sync.Map // string (vkID) → []string (budgetIDs)
-	vkRateLimitIDs sync.Map // string (vkID) → []string (rateLimitIDs)
-
-	// teams and customers mirror in-memory broadcast state. Tests read them to verify
-	// that background budget/rate-limit resets propagate embedded usage back to the
-	// parent entity.
-	teams     sync.Map // string (teamID) → *configstoreTables.TableTeam
-	customers sync.Map // string (customerID) → *configstoreTables.TableCustomer
-
-	// providers mirrors provider-level config for status checks. Tests from main write here
-	// directly; production code uses gs.live.Collections.Providers.
-	providers sync.Map // string (providerName) → *configstoreTables.TableProvider
-
-	// LastDBUsages* expose the last DB-side baseline applied, for tests that verify baseline deltas.
-	// Written by SetBudgetDBBaseline / ApplyBudgetBaseline / SetRateLimitDBBaseline / ApplyRateLimitBaselines.
-	LastDBUsagesBudgets            map[string]float64
-	LastDBUsagesTokensRateLimits   map[string]int64
-	LastDBUsagesRequestsRateLimits map[string]int64
-
-	// Mutexes guard the maps above in tests that race resets against baseline reads.
-	LastDBUsagesBudgetsMu            sync.RWMutex
-	LastDBUsagesRateLimitsTokensMu   sync.RWMutex
-	LastDBUsagesRateLimitsRequestsMu sync.RWMutex
-
-	// budgetResetGens and rateLimitResetGens expose per-ID reset generation counters for tests that
-	// verify inline-reset behavior. Each increment means a new window boundary was crossed.
-	budgetResetGens    map[string]uint64
-	rateLimitResetGens map[string]uint64
 }
 
 type GovernanceData struct {
@@ -333,15 +287,10 @@ func NewLocalGovernanceStore(ctx context.Context, logger schemas.Logger, configS
 		return nil, fmt.Errorf("governance store: %w", livestore.ErrNoLiveStore)
 	}
 	store := &LocalGovernanceStore{
-		live:                           live,
-		configStore:                    configStore,
-		logger:                         logger,
-		modelCatalog:                   modelCatalog,
-		LastDBUsagesBudgets:            make(map[string]float64),
-		LastDBUsagesTokensRateLimits:   make(map[string]int64),
-		LastDBUsagesRequestsRateLimits: make(map[string]int64),
-		budgetResetGens:                make(map[string]uint64),
-		rateLimitResetGens:             make(map[string]uint64),
+		live:         live,
+		configStore:  configStore,
+		logger:       logger,
+		modelCatalog: modelCatalog,
 	}
 	if err := store.createTables(ctx); err != nil {
 		store.dropTables()
@@ -631,54 +580,6 @@ func (gs *LocalGovernanceStore) keepUnresetRows(batch []budgetDumpRow, snapshot 
 	return kept
 }
 
-// rateLimitResetGensSnapshot returns a snapshot of every rate limit's current ResetGen, so a later
-// keepUnresetRateLimitRows call can filter rows whose rate limit was reset or deleted after the
-// snapshot was taken.
-func (gs *LocalGovernanceStore) rateLimitResetGensSnapshot() map[string]uint64 {
-	gens := make(map[string]uint64)
-	gs.rateLimitUsage.Range(func(id string, st *LimitState) bool {
-		gens[id] = st.ResetGen
-		return true
-	})
-	return gens
-}
-
-// keepUnresetRateLimitRows returns the rows of a dump batch whose rate limit has not been reset or
-// deleted since snapshot was taken.
-func (gs *LocalGovernanceStore) keepUnresetRateLimitRows(batch []rateLimitDumpRow, snapshot map[string]uint64) []rateLimitDumpRow {
-	var kept []rateLimitDumpRow
-	for i, row := range batch {
-		st, ok := gs.rateLimitUsage.Get(row.ID)
-		if ok && st.ResetGen == snapshot[row.ID] {
-			if kept != nil {
-				kept = append(kept, row)
-			}
-			continue
-		}
-		if kept == nil {
-			kept = make([]rateLimitDumpRow, i, len(batch)-1)
-			copy(kept, batch[:i])
-		}
-	}
-	if kept == nil {
-		return batch
-	}
-	return kept
-}
-
-// DeleteRateLimit removes a rate limit's live usage state from memory.
-func (gs *LocalGovernanceStore) DeleteRateLimit(_ context.Context, id string) {
-	gs.rateLimitUsage.Delete(id)
-}
-
-// DeleteBudget removes a budget and its baseline from the store.
-func (gs *LocalGovernanceStore) DeleteBudget(_ context.Context, id string) {
-	gs.budgetUsage.Delete(id)
-	gs.LastDBUsagesBudgetsMu.Lock()
-	delete(gs.LastDBUsagesBudgets, id)
-	gs.LastDBUsagesBudgetsMu.Unlock()
-}
-
 // LoadRateLimit returns a copy of a rate limit as this store holds it: its settings with its live
 // token and request usage and last resets. Nil when the rate limit is not held. Changing the copy
 // changes nothing in the store.
@@ -908,76 +809,6 @@ func (gs *LocalGovernanceStore) ApplyBudgetBaselineWithResetEpoch(ctx context.Co
 		return s, true
 	})
 	return ok
-}
-
-// SeedBudgetConfig seeds a budget from scratch and records its current usage as the DB baseline.
-// It is used in tests that need a fully-initialized budget with baseline tracking.
-func (gs *LocalGovernanceStore) SeedBudgetConfig(ctx context.Context, id string, budget *configstoreTables.TableBudget) {
-	if budget == nil {
-		return
-	}
-	gs.UpsertBudgetConfig(ctx, id, budget, false)
-	gs.LastDBUsagesBudgetsMu.Lock()
-	gs.LastDBUsagesBudgets[id] = budget.CurrentUsage
-	gs.LastDBUsagesBudgetsMu.Unlock()
-}
-
-// SeedRateLimitConfig seeds a rate limit from scratch and records its current usage as the DB baseline.
-func (gs *LocalGovernanceStore) SeedRateLimitConfig(ctx context.Context, id string, rl *configstoreTables.TableRateLimit) {
-	if rl == nil {
-		return
-	}
-	gs.UpsertRateLimitConfig(ctx, id, rl, false)
-	gs.LastDBUsagesRateLimitsTokensMu.Lock()
-	gs.LastDBUsagesTokensRateLimits[id] = rl.TokenCurrentUsage
-	gs.LastDBUsagesRateLimitsTokensMu.Unlock()
-	gs.LastDBUsagesRateLimitsRequestsMu.Lock()
-	gs.LastDBUsagesRequestsRateLimits[id] = rl.RequestCurrentUsage
-	gs.LastDBUsagesRateLimitsRequestsMu.Unlock()
-}
-
-// SetBudgetDBBaseline records the DB-side baseline for a budget, used by tests to seed the
-// compare-and-delta logic that ApplyBudgetBaseline relies on.
-func (gs *LocalGovernanceStore) SetBudgetDBBaseline(budgetID string, baseline float64) {
-	gs.LastDBUsagesBudgets[budgetID] = baseline
-	gs.changeBudget(budgetID, func(_ *configstoreTables.TableBudget, s LimitState) (LimitState, bool) {
-		s.LastDBUsage[BudgetSlot] = DollarCount(baseline)
-		return s, true
-	})
-}
-
-// ApplyBudgetBaseline is a convenience wrapper around ApplyBudgetBaselineWithResetEpoch that passes
-// a zero reset epoch (no reset-based clearing). It also updates LastDBUsagesBudgets.
-func (gs *LocalGovernanceStore) ApplyBudgetBaseline(ctx context.Context, budgetID string, baseline float64, boundary time.Time) bool {
-	ok := gs.ApplyBudgetBaselineWithResetEpoch(ctx, budgetID, baseline, boundary, 0)
-	if ok {
-		gs.LastDBUsagesBudgets[budgetID] = baseline
-	}
-	return ok
-}
-
-// SetRateLimitDBBaseline records the DB-side baseline for a rate limit's token and request counters.
-func (gs *LocalGovernanceStore) SetRateLimitDBBaseline(rateLimitID string, tokens, requests int64) {
-	gs.LastDBUsagesTokensRateLimits[rateLimitID] = tokens
-	gs.LastDBUsagesRequestsRateLimits[rateLimitID] = requests
-	gs.changeRateLimit(rateLimitID, func(_ *configstoreTables.TableRateLimit, s LimitState) (LimitState, bool) {
-		s.LastDBUsage[TokenSlot] = WholeCount(tokens)
-		s.LastDBUsage[RequestSlot] = WholeCount(requests)
-		return s, true
-	})
-}
-
-// ApplyRateLimitBaselines is a convenience wrapper around ApplyRateLimitBaselinesWithResetEpochs
-// that passes zero reset epochs, and updates the LastDBUsages* maps for the accepted counters.
-func (gs *LocalGovernanceStore) ApplyRateLimitBaselines(ctx context.Context, rateLimitID string, tokens, requests int64, tokenBoundary, requestBoundary time.Time) (bool, bool) {
-	acceptTokens, acceptRequests := gs.ApplyRateLimitBaselinesWithResetEpochs(ctx, rateLimitID, tokens, requests, tokenBoundary, requestBoundary, 0, 0)
-	if acceptTokens {
-		gs.LastDBUsagesTokensRateLimits[rateLimitID] = tokens
-	}
-	if acceptRequests {
-		gs.LastDBUsagesRequestsRateLimits[rateLimitID] = requests
-	}
-	return acceptTokens, acceptRequests
 }
 
 // ApplyRateLimitBaselinesWithResetEpochs installs each baseline only in its matching window, with
@@ -4384,35 +4215,6 @@ func (gs *LocalGovernanceStore) ChargeRateLimits(ctx context.Context, limits []s
 		}
 	}
 	return nil
-}
-
-// UpdateModelConfigInMemory seeds the budget and rate-limit usage states from mc so they are
-// visible to BumpBudgetUsageBy / BumpRateLimitUsageBy without going through the live store
-// subscription path. Intended for tests and enterprise reload paths that inject a model config
-// directly into the store.
-func (gs *LocalGovernanceStore) UpdateModelConfigInMemory(ctx context.Context, mc *configstoreTables.TableModelConfig) configstoreTables.TableModelConfig {
-	if mc == nil {
-		return configstoreTables.TableModelConfig{}
-	}
-	for i := range mc.Budgets {
-		gs.applyBudgetRecord(mc.Budgets[i].ID, &mc.Budgets[i])
-	}
-	if mc.RateLimit != nil {
-		gs.seedRateLimitState(mc.RateLimit.ID, mc.RateLimit)
-	}
-	result := *mc
-	result.Budgets = make([]configstoreTables.TableBudget, len(mc.Budgets))
-	for i := range mc.Budgets {
-		if live := gs.LoadBudget(ctx, mc.Budgets[i].ID); live != nil {
-			result.Budgets[i] = *live
-		} else {
-			result.Budgets[i] = mc.Budgets[i]
-		}
-	}
-	if mc.RateLimit != nil {
-		result.RateLimit = gs.LoadRateLimit(ctx, mc.RateLimit.ID)
-	}
-	return result
 }
 
 // limitLabel names a limit's holder for the log lines and refusals the check emits. It is what the

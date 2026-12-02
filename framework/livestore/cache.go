@@ -132,6 +132,9 @@ func (s *Store) NewCache[V any](ctx context.Context, name string, opts ...CacheO
 		return nil, err
 	}
 	c.entries, c.byIndex = entries, byIndex
+	s.tablesMu.Lock()
+	s.caches = append(s.caches, name)
+	s.tablesMu.Unlock()
 	return c, nil
 }
 
