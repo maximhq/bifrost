@@ -80,7 +80,7 @@ ModelBenchmarks:
       description: Artificial Analysis agentic index
     output_tokens_per_second:
       type: number
-      description: Median output speed in tokens per second
+      description: Output speed in tokens per second, the Performance v3 mean, or the older median when the model has no Performance v3 measurements
     source:
       type: string
       description: Publisher of the scores (artificialanalysis.ai)

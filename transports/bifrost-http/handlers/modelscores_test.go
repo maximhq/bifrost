@@ -264,7 +264,10 @@ func TestScoreRowsFromPayload_ParsesEndpointShape(t *testing.T) {
 		{"slug":"measured","evaluations":{"artificial_analysis_intelligence_index":50,"artificial_analysis_coding_index":41},"performance":{"median_output_tokens_per_second":120.5}},
 		{"slug":"legacy-flat","evaluations":{"artificial_analysis_intelligence_index":51},"median_output_tokens_per_second":61.01},
 		{"slug":"null-indices","evaluations":{"artificial_analysis_intelligence_index":null,"artificial_analysis_coding_index":null,"artificial_analysis_agentic_index":null},"performance":{"median_output_tokens_per_second":null}},
-		{"slug":"null-index-with-speed","evaluations":{"artificial_analysis_intelligence_index":null,"artificial_analysis_coding_index":null},"performance":{"median_output_tokens_per_second":39.37}}
+		{"slug":"null-index-with-speed","evaluations":{"artificial_analysis_intelligence_index":null,"artificial_analysis_coding_index":null},"performance":{"median_output_tokens_per_second":39.37}},
+		{"slug":"v3-only","evaluations":{"artificial_analysis_intelligence_index":32},"performance":{"median_output_tokens_per_second":null},"performance_v3":{"mean_output_tokens_per_second":62}},
+		{"slug":"v3-preferred","evaluations":{"artificial_analysis_intelligence_index":33},"performance":{"median_output_tokens_per_second":80},"performance_v3":{"mean_output_tokens_per_second":62}},
+		{"slug":"v3-unmeasured","evaluations":{"artificial_analysis_intelligence_index":34},"performance":{"median_output_tokens_per_second":80},"performance_v3":null}
 	]}`), &payload); err != nil {
 		t.Fatalf("payload must parse: %v", err)
 	}
@@ -292,6 +295,47 @@ func TestScoreRowsFromPayload_ParsesEndpointShape(t *testing.T) {
 	}
 	if got := rows["legacy-flat"]; got.TokensPerSec == nil || *got.TokensPerSec != 61.01 {
 		t.Fatalf("flat speed must still be read, got %#v", got.TokensPerSec)
+	}
+	if got := rows["v3-only"]; got.TokensPerSec == nil || *got.TokensPerSec != 62 {
+		t.Fatalf("performance_v3 speed must be read once the median is null, got %#v", got.TokensPerSec)
+	}
+	if got := rows["v3-preferred"]; got.TokensPerSec == nil || *got.TokensPerSec != 62 {
+		t.Fatalf("performance_v3 speed must win over the older median, got %#v", got.TokensPerSec)
+	}
+	if got := rows["v3-unmeasured"]; got.TokensPerSec == nil || *got.TokensPerSec != 80 {
+		t.Fatalf("the older median must still be read when performance_v3 is null, got %#v", got.TokensPerSec)
+	}
+}
+
+func TestModelScoreIndexFetch_PageBoundMarksWalkIncomplete(t *testing.T) {
+	for _, tc := range []struct {
+		totalPages   int
+		wantComplete bool
+		wantRequests int
+	}{
+		{totalPages: aaScoresMaxPages, wantComplete: true, wantRequests: aaScoresMaxPages},
+		{totalPages: aaScoresMaxPages + 1, wantComplete: false, wantRequests: aaScoresMaxPages},
+	} {
+		t.Run(fmt.Sprintf("%d pages", tc.totalPages), func(t *testing.T) {
+			idx := newTestScoreIndex(t, nil)
+			requests := 0
+			serveScores(t, idx, func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				page := 1
+				fmt.Sscanf(r.URL.Query().Get("page"), "%d", &page)
+				fmt.Fprint(w, scorePage((page-1)*10, 10, page, tc.totalPages))
+			})
+			rows, complete, err := idx.fetch()
+			if err != nil {
+				t.Fatalf("fetch failed: %v", err)
+			}
+			if complete != tc.wantComplete || requests != tc.wantRequests {
+				t.Fatalf("complete=%v requests=%d, want complete=%v requests=%d", complete, requests, tc.wantComplete, tc.wantRequests)
+			}
+			if len(rows) != 10*tc.wantRequests {
+				t.Fatalf("got %d rows, want %d", len(rows), 10*tc.wantRequests)
+			}
+		})
 	}
 }
 

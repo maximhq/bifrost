@@ -81,6 +81,7 @@ Scored models then carry a `benchmarks` object:
 
 - Scores are on the publisher's own scale and always name their `source`; compare them only with scores from the same source.
 - An index the publisher has not measured is omitted, never reported as `0`. Models without a score row have no `benchmarks` field.
+- `output_tokens_per_second` is the publisher's Performance v3 mean output speed. For a model without Performance v3 measurements it falls back to the older median output speed, which the publisher stops reporting on December 10, 2026.
 - The gateway refreshes the score catalog in the background every six hours (a few requests per refresh, well inside the daily quota), so a list-models request never waits on it. The first request after startup returns no scores yet.
 - If the key's tier does not cover the full endpoint, the gateway falls back to the free endpoint, which serves the headline indices.
 - Without the key, no request is sent to Artificial Analysis and the field is absent.

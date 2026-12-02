@@ -326,11 +326,12 @@ type aaModelsResponse struct {
 		// null; a float64 would fold that to 0 and publish a fabricated
 		// worst-possible score, so the value must stay optional.
 		Evaluations map[string]*float64 `json:"evaluations"`
-		// Older payloads reported speed flat; current ones nest it.
-		OutputTPS   *float64 `json:"median_output_tokens_per_second"`
-		Performance *struct {
-			OutputTPS *float64 `json:"median_output_tokens_per_second"`
-		} `json:"performance"`
+		// Performance v3 publishes the mean output speed; the older median
+		// fields return null from December 10, 2026 and are read only as a
+		// fallback. The oldest payloads reported the median flat.
+		OutputTPS     *float64             `json:"median_output_tokens_per_second"`
+		Performance   *aaMedianPerformance `json:"performance"`
+		PerformanceV3 *aaPerformanceV3     `json:"performance_v3"`
 	} `json:"data"`
 	// The endpoints paginate at 200 rows.
 	Pagination *aaPagination `json:"pagination"`
@@ -342,8 +343,31 @@ type aaPagination struct {
 	HasMore    bool `json:"has_more"`
 }
 
+type aaMedianPerformance struct {
+	OutputTPS *float64 `json:"median_output_tokens_per_second"`
+}
+
+func (p *aaMedianPerformance) speed() *float64 {
+	if p == nil {
+		return nil
+	}
+	return p.OutputTPS
+}
+
+type aaPerformanceV3 struct {
+	OutputTPS *float64 `json:"mean_output_tokens_per_second"`
+}
+
+func (p *aaPerformanceV3) speed() *float64 {
+	if p == nil {
+		return nil
+	}
+	return p.OutputTPS
+}
+
 // fetch reads every page of the score catalog. The rows map is working state
-// of this one refresh; complete is false when a later page failed.
+// of this one refresh; complete is false when a later page failed or the page
+// bound stopped the walk early.
 func (idx *modelScoreIndex) fetch() (rows map[string]modelScore, complete bool, err error) {
 	baseURL := idx.url
 	payload, err := idx.fetchPage(baseURL, 1)
@@ -359,7 +383,8 @@ func (idx *modelScoreIndex) fetch() (rows map[string]modelScore, complete bool, 
 	rows = scoreRowsFromPayload(payload)
 	// aaScoresMaxPages bounds the walk so a publisher-side pagination bug
 	// cannot spin the refresh.
-	for page := 2; page <= aaScoresMaxPages && morePages(payload, page); page++ {
+	page := 2
+	for ; page <= aaScoresMaxPages && morePages(payload, page); page++ {
 		next, err := idx.fetchPage(baseURL, page)
 		if err != nil {
 			// Keep the pages already collected: a partial catalog still beats
@@ -373,7 +398,8 @@ func (idx *modelScoreIndex) fetch() (rows map[string]modelScore, complete bool, 
 		}
 		payload = next
 	}
-	return rows, true, nil
+	// A walk stopped by the page bound while more pages remain is partial.
+	return rows, !morePages(payload, page), nil
 }
 
 func morePages(payload *aaModelsResponse, next int) bool {
@@ -433,13 +459,12 @@ func scoreRowsFromPayload(payload *aaModelsResponse) map[string]modelScore {
 			// consumer.
 			Agentic: entry.Evaluations["artificial_analysis_agentic_index"],
 		}
-		// Unmeasured speed is published as 0 rather than omitted.
-		speed := entry.OutputTPS
-		if speed == nil && entry.Performance != nil {
-			speed = entry.Performance.OutputTPS
-		}
-		if speed != nil && *speed > 0 {
-			score.TokensPerSec = speed
+		// Unmeasured speed is published as 0 or null rather than omitted.
+		for _, speed := range [...]*float64{entry.PerformanceV3.speed(), entry.Performance.speed(), entry.OutputTPS} {
+			if speed != nil && *speed > 0 {
+				score.TokensPerSec = speed
+				break
+			}
 		}
 		if score.Intelligence == nil && score.Coding == nil && score.Agentic == nil && score.TokensPerSec == nil {
 			continue
