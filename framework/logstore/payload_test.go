@@ -286,7 +286,7 @@ func TestObjectKey(t *testing.T) {
 
 func TestHybridObjectKeysFollowFormat(t *testing.T) {
 	ts := time.Date(2026, 4, 3, 14, 0, 0, 0, time.UTC)
-	h := &HybridLogStore{prefix: "bifrost"}
+	h := &HybridLogStore{objectTarget: objectTarget{prefix: "bifrost"}}
 
 	h.setObjectFormat(objectstore.FormatJSON, objectstore.CompressionGzip)
 	jsonKey := ObjectKey("bifrost", ts, "req_1")
@@ -305,7 +305,7 @@ func TestHybridObjectKeysFollowFormat(t *testing.T) {
 	assert.Equal(t, []string{parquetKey, jsonKey}, h.withAlternateKeys(parquetKey))
 	assert.Empty(t, h.alternateKey("bifrost/skills/abc"), "keys outside the payload formats have no alternate")
 
-	gcs := &HybridLogStore{prefix: "bifrost", singleFormat: true}
+	gcs := &HybridLogStore{objectTarget: objectTarget{prefix: "bifrost", singleFormat: true}}
 	gcs.setObjectFormat(objectstore.FormatJSON, objectstore.CompressionGzip)
 	assert.Empty(t, gcs.alternateKey(jsonKey), "a json-only backend never probes parquet keys")
 	assert.Equal(t, []string{jsonKey}, gcs.withAlternateKeys(jsonKey))
