@@ -5807,6 +5807,14 @@ func (bifrost *Bifrost) shouldTryFallbacks(ctx *schemas.BifrostContext, req *sch
 		return false
 	}
 
+	// The request's own context has ended (its deadline passed or the caller left): every
+	// fallback would fail the same way. A provider can report the end as a fallback-eligible
+	// upstream timeout before core sees it, so the context decides, not the error.
+	if ctx != nil && ctx.Err() != nil {
+		bifrost.logger.Debug("request context ended (%v), we should not try fallbacks", ctx.Err())
+		return false
+	}
+
 	// Check if this is a short-circuit error that doesn't allow fallbacks
 	// Note: AllowFallbacks = nil is treated as true (allow fallbacks by default)
 	if primaryErr.AllowFallbacks != nil && !*primaryErr.AllowFallbacks {
@@ -6262,8 +6270,8 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		}
 		tracer.EndSpan(handle, schemas.SpanStatusError, "fallback failed")
 
-		// Check if we should continue with more fallbacks
-		if !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
+		// Check if we should continue with more fallbacks; none once the request context has ended
+		if ctx.Err() != nil || !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelError, fmt.Sprintf("Fallback %s/%s failed (%s); halting further fallbacks", fallback.Provider, fallback.Model, routingErrorSummary(fallbackErr)))
 			return nil, fallbackErr
 		}
@@ -6545,8 +6553,8 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		}
 		tracer.EndSpan(handle, schemas.SpanStatusError, "fallback failed")
 
-		// Check if we should continue with more fallbacks
-		if !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
+		// Check if we should continue with more fallbacks; none once the request context has ended
+		if ctx.Err() != nil || !bifrost.shouldContinueWithFallbacks(fallback, fallbackErr) {
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelError, fmt.Sprintf("Fallback %s/%s failed (%s); halting further fallbacks", fallback.Provider, fallback.Model, routingErrorSummary(fallbackErr)))
 			return nil, fallbackErr
 		}
