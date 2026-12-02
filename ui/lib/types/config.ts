@@ -877,6 +877,23 @@ export interface PluginSpanFilter {
 	plugins: string[];
 }
 
+export type ObjectStorageTagTable = "logs" | "mcp_logs" | "agent_logs" | "relay_logs";
+
+// One tag on a stored log object: its value comes from a log field, or is the literal or env.VAR in value.
+export interface ObjectStorageTagSpec {
+	key: string;
+	field?: string;
+	value?: SecretVar;
+}
+
+// A table left out keeps its default tags; an empty list writes no tags.
+export type ObjectStorageTags = Partial<Record<ObjectStorageTagTable, ObjectStorageTagSpec[]>>;
+
+export interface ObjectStorageTagCatalogEntry {
+	fields: { name: string; enterprise?: boolean }[];
+	defaults: ObjectStorageTagSpec[];
+}
+
 export interface BifrostConfig {
 	client_config: CoreConfig;
 	framework_config: FrameworkConfig;
@@ -887,6 +904,7 @@ export interface BifrostConfig {
 	is_cache_connected: boolean;
 	is_logs_connected: boolean;
 	is_object_storage_connected?: boolean;
+	object_storage_tag_catalog?: Record<ObjectStorageTagTable, ObjectStorageTagCatalogEntry>;
 	is_git_available: boolean;
 	skills_marketplace_base_url?: string;
 	auth_token?: string;
@@ -930,6 +948,7 @@ export interface CoreConfig {
 	enable_logging: boolean;
 	disable_content_logging: boolean;
 	retain_content_in_object_storage: boolean;
+	object_storage_tags?: ObjectStorageTags;
 	allow_per_request_content_storage_override: boolean;
 	allow_per_request_raw_override: boolean;
 	allow_direct_keys: boolean;
