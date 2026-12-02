@@ -5070,6 +5070,31 @@ func trimTrailingAssistantPrefill(messages []schemas.ResponsesMessage, caps sche
 	return messages[:trimmed]
 }
 
+// trimVertexOrphanedReasoning resumes an interrupted turn from its user input
+// or tool result. A function call can own the following reasoning signature,
+// so a suffix immediately following a call must survive.
+func trimVertexOrphanedReasoning(messages []schemas.ResponsesMessage, caps schemas.ModelCaps) []schemas.ResponsesMessage {
+	end := len(messages)
+	for end > 0 {
+		item := &messages[end-1]
+		if item.Type == nil || *item.Type != schemas.ResponsesMessageTypeReasoning || item.ResponsesReasoning == nil {
+			break
+		}
+		end--
+	}
+	if end == 0 || end == len(messages) || caps.SupportsAssistantPrefill(false) {
+		return messages
+	}
+	previous := &messages[end-1]
+	if previous.Type != nil && *previous.Type == schemas.ResponsesMessageTypeFunctionCallOutput && previous.ResponsesToolMessage != nil {
+		return messages[:end]
+	}
+	if previous.Role != nil && *previous.Role == schemas.ResponsesInputMessageRoleUser && previous.Content != nil {
+		return messages[:end]
+	}
+	return messages
+}
+
 // inlineGeminiSystemReminder renders a mid-conversation role:"system" turn as a user turn wrapped
 // in the <system-reminder> envelope Claude Code uses, keeping it at its original position in the
 // conversation.
@@ -5150,6 +5175,9 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 	// IsAnthropicModelFamily because a Bedrock target may be a Claude model, which is never true
 	// here, so the default is a flat false and only a datasheet record can turn it back on.
 	messages = trimTrailingAssistantPrefill(messages, caps)
+	if provider == schemas.Vertex {
+		messages = trimVertexOrphanedReasoning(messages, caps)
+	}
 
 	// if only system / developer message is there, convert it to user message (since openai allows it)
 	if len(messages) == 1 && messages[0].Role != nil && (*messages[0].Role == schemas.ResponsesInputMessageRoleSystem || *messages[0].Role == schemas.ResponsesInputMessageRoleDeveloper) {
