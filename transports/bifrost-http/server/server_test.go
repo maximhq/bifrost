@@ -3999,7 +3999,7 @@ func TestRemoveProviderStoreErrors(t *testing.T) {
 }
 
 // A drain that outlasts the cleanup budget must not eat into it: cleanup starts
-// only after drain returns, gets a live context, and is waited for (#9634).
+// only after drain returns, gets a live context, and is waited for.
 func TestDrainThenCleanup_BudgetStartsAfterDrain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const timeout = 30 * time.Second
