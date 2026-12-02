@@ -19,7 +19,8 @@ AgentCreateRequest:
       description: Forward the credential accepted by Bifrost to the upstream agent.
     forward_accepted_credential_overrides_auth:
       type: boolean
-      description: Allow the forwarded credential to override configured upstream authentication.
+      description: Allow the forwarded credential to override configured upstream authentication. Refused
+        when runtime_auth type is token_exchange.
     discovery_auth:
       $ref: '#/AgentUpstreamAuth'
     runtime_auth:
@@ -77,12 +78,16 @@ AgentUpstreamAuth:
       - none
       - headers
       - oauth
+      - token_exchange
     headers:
       type: object
       additionalProperties:
         $ref: ./common.yaml#/EnvVar
     oauth:
       $ref: '#/AgentUpstreamOAuthConfig'
+    token_exchange:
+      $ref: ./tokenexchange.yaml#/TokenExchangeConfig
+      description: Required when type is token_exchange, and only allowed then.
     security_schemes:
       type: array
       items:
@@ -93,9 +98,28 @@ AgentUpstreamAuth:
       $ref: '#/AgentUpstreamTLSConfig'
   required:
   - type
-  description: Shared upstream authentication. Header auth requires nonempty headers. OAuth uses client
+  if:
+    properties:
+      type:
+        const: token_exchange
+  then:
+    required:
+    - token_exchange
+  else:
+    not:
+      required:
+      - token_exchange
+  description: Upstream authentication. Header auth requires nonempty headers. OAuth uses client
     credentials and requires client_id, client_secret, and a token, discovery, or provider URL. Interactive
-    OAuth is not supported. Using environment or vault secret references requires
+    OAuth is not supported. token_exchange (Bifrost Enterprise with an identity provider that has an
+    exchange client) exchanges each caller's identity for a token scoped to the agent and sends it as
+    Authorization Bearer on every proxied call. It is accepted only on runtime_auth, never on discovery_auth,
+    and is refused together with forward_accepted_credential_overrides_auth or while
+    dual_credential_conflict_behavior is error. Its client_id, client_secret, resource_client_id,
+    resource_client_secret and resource_private_key are fully masked in responses; send a masked value back
+    to keep the stored one, except that the resource client secret or private key must be resent when
+    audience, resource_token_endpoint or resource_assertion_audience changes.
+    Using environment or vault secret references requires
     dashboard authentication for card inspection, creation, and updates. Operator
     declarations in config.json may use these references. Preserving stored secrets
     through masked placeholders on an update also requires dashboard authentication.
@@ -148,7 +172,8 @@ AgentUpdateRequest:
       description: Forward the credential accepted by Bifrost to the upstream agent.
     forward_accepted_credential_overrides_auth:
       type: boolean
-      description: Allow the forwarded credential to override configured upstream authentication.
+      description: Allow the forwarded credential to override configured upstream authentication. Refused
+        when runtime_auth type is token_exchange.
     discovery_auth:
       $ref: '#/AgentUpstreamAuth'
     runtime_auth:
@@ -556,7 +581,8 @@ AgentRegistrationView:
       description: Forward the credential accepted by Bifrost to the upstream agent.
     forward_accepted_credential_overrides_auth:
       type: boolean
-      description: Allow the forwarded credential to override configured upstream authentication.
+      description: Allow the forwarded credential to override configured upstream authentication. Refused
+        when runtime_auth type is token_exchange.
     discovery_auth:
       $ref: '#/AgentUpstreamAuth'
     runtime_auth:

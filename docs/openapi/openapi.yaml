@@ -2290,6 +2290,8 @@ components:
       $ref: "./schemas/management/mcp.yaml#/ExecuteToolRequest"
     MCPAuthType:
       $ref: "./schemas/management/oauth.yaml#/MCPAuthType"
+    TokenExchangeConfig:
+      $ref: "./schemas/management/tokenexchange.yaml#/TokenExchangeConfig"
     OAuthConfigRequest:
       $ref: "./schemas/management/oauth.yaml#/OAuthConfigRequest"
     OAuthFlowInitiation:
