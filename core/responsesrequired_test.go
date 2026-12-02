@@ -160,3 +160,51 @@ func TestDispatchChat_KeepsProviderErrorWhenReplayDoesNotApply(t *testing.T) {
 		}
 	}
 }
+
+// BenchmarkDispatchChat is what one chat dispatch costs on each path. "chat" is the
+// common case, a model nothing was learned for, which pays one lookup in the learned
+// set; "marked" is a request the compat plugin already marked for the Responses
+// conversion; "learned" is a model whose chat requests go through Responses, which
+// costs the conversion plus the lookup.
+func BenchmarkDispatchChat(b *testing.B) {
+	b.Run("chat", func(b *testing.B) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		provider := &chatCapturingProvider{stubProvider: stubProvider{key: schemas.OpenAI}}
+		client := &Bifrost{}
+		req := toolReasoningChatRequest()
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, bifrostErr := client.dispatchChat(ctx, provider, &schemas.ProviderConfig{}, schemas.Key{}, req, req); bifrostErr != nil {
+				b.Fatal(bifrostErr.Error.Message)
+			}
+		}
+	})
+	b.Run("marked", func(b *testing.B) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, schemas.ResponsesRequest)
+		provider := &chatRejectingProvider{stubProvider: stubProvider{key: schemas.OpenAI}, chatErr: badRequestError(responsesRequiredMessage)}
+		client := &Bifrost{}
+		req := toolReasoningChatRequest()
+		b.ReportAllocs()
+		for b.Loop() {
+			provider.responsesReqs = provider.responsesReqs[:0]
+			if _, bifrostErr := client.dispatchChat(ctx, provider, &schemas.ProviderConfig{}, schemas.Key{}, req, req); bifrostErr != nil {
+				b.Fatal(bifrostErr.Error.Message)
+			}
+		}
+	})
+	b.Run("learned", func(b *testing.B) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		provider := &chatRejectingProvider{stubProvider: stubProvider{key: schemas.OpenAI}, chatErr: badRequestError(responsesRequiredMessage)}
+		client := &Bifrost{}
+		req := toolReasoningChatRequest()
+		client.responsesOnlyChatModels.Store(responsesOnlyChatModel{schemas.OpenAI, req.Model}, struct{}{})
+		b.ReportAllocs()
+		for b.Loop() {
+			provider.responsesReqs = provider.responsesReqs[:0]
+			if _, bifrostErr := client.dispatchChat(ctx, provider, &schemas.ProviderConfig{}, schemas.Key{}, req, req); bifrostErr != nil {
+				b.Fatal(bifrostErr.Error.Message)
+			}
+		}
+	})
+}
