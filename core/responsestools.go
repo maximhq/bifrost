@@ -165,14 +165,15 @@ func hoistClientToolSearchOutputTools(ctx *schemas.BifrostContext, request *sche
 	if request == nil || !declaresClientToolSearch(request) || !clientToolSearchNeedsDeclaredTools(ctx, request) {
 		return request, nil
 	}
-	return mergeClientToolSearchOutputTools(request)
+	return mergeClientToolSearchOutputTools(ctx, request, true)
 }
 
 // mergeClientToolSearchOutputTools adds the tools request's client tool_search_output
 // items loaded to its tools, deferred and declared once, merging namespace members into
 // a namespace the request already declares. It returns request itself when no item
 // loaded a tool. The gateway tool search uses it too, so it can catalog those tools.
-func mergeClientToolSearchOutputTools(request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
+// withholdDeferred applies the Gemini generateContent withholding; the gateway search passes false.
+func mergeClientToolSearchOutputTools(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest, withholdDeferred bool) (*schemas.BifrostResponsesRequest, *schemas.BifrostError) {
 	var declared []schemas.ResponsesTool
 	if request.Params != nil {
 		declared = request.Params.Tools
@@ -190,7 +191,7 @@ func mergeClientToolSearchOutputTools(request *schemas.BifrostResponsesRequest) 
 		}
 		loaded = append(loaded, tools...)
 	}
-	withhold := slices.ContainsFunc(declared, hasDeferredTool) &&
+	withhold := withholdDeferred && slices.ContainsFunc(declared, hasDeferredTool) &&
 		schemas.IsGeminiModelFamily(ctx, request.Model) && !gemini.ShouldUseGeminiInteractions(ctx, request)
 	if len(loaded) == 0 && !withhold {
 		return request, nil

@@ -1508,6 +1508,8 @@ paths:
     $ref: "./paths/management/agents.yaml#/agent"
   /api/agents/inspect:
     $ref: "./paths/management/agents.yaml#/inspect-agent"
+  /api/agents/{name}/inspect:
+    $ref: "./paths/management/agents.yaml#/inspect-saved-agent"
   /api/agents/push-configs:
     $ref: "./paths/management/agents.yaml#/agent-push-configs"
   /api/agents/push-configs/{agent}/{task}/{config}:
