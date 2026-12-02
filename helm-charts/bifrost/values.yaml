@@ -2032,10 +2032,24 @@ bifrost:
   #       type: "headers"
   #       headers:
   #         Authorization: "env.AGENT_DISCOVERY_TOKEN"
-  #     runtime_auth:                                  # Auth attached to proxied agent requests
+  #     runtime_auth:                                  # Auth attached to proxied agent requests (types: none, headers, oauth, token_exchange)
   #       type: "headers"
   #       headers:
   #         Authorization: "env.AGENT_RUNTIME_AUTH"
+  #   # Enterprise only: call the agent as each caller with a token the identity provider issues for it.
+  #   # Same fields as an MCP client's tokenExchange, in config.json names. Not allowed on discovery_auth,
+  #   # or with forward_accepted_credential_overrides_auth: true.
+  #   - name: "expense-agent"
+  #     agent_card_url: "https://expenses.example.com/.well-known/agent-card.json"
+  #     runtime_auth:
+  #       type: "token_exchange"
+  #       advanced: true
+  #       token_exchange:
+  #         audience: "api://expense-agent"                 # Resource identifier at the identity provider
+  #         client_id: "env.EXPENSE_EXCHANGE_CLIENT_ID"     # Dedicated exchange app; or use_idp_credentials: true (Entra)
+  #         client_secret: "env.EXPENSE_EXCHANGE_CLIENT_SECRET"
+  #         scopes: ["expenses.access"]
+  #         # profile: "id_jag"                            # Cross App Access (Okta); then set resource_client_id
 
   # Relays: raw HTTP relays to non-LLM APIs, served at /relay/{name}/{path}. Bifrost injects the
   # relay's credential, prices each counted call and charges it to the caller's budgets. Rendered

@@ -21,78 +21,6 @@ MCPAuthType:
       AWS IAM such as Amazon Bedrock AgentCore Gateway. For connection_type
       "openapi", the upstream API's requests are signed.
 
-MCPTokenExchangeConfig:
-  type: object
-  required: [audience]
-  properties:
-    audience:
-      type: string
-      minLength: 1
-      description: Resource identifier this server is scoped to at the identity provider (e.g. "api://jira-mcp")
-    use_idp_credentials:
-      type: boolean
-      description: |
-        When true, performs the exchange as the SSO login application itself
-        instead of client_id/client_secret below, which are then ignored.
-        Some providers require this: Microsoft Entra ID's on-behalf-of grant
-        only accepts an assertion audienced to the exchanging application,
-        and the SSO login flow always requests a token self-audienced to the
-        SSO application, so a separate exchange application can never
-        receive a usable one.
-    client_id:
-      type: string
-      minLength: 1
-      description: |
-        The identity-provider application authorized to perform exchanges for
-        this audience — typically a dedicated registration carrying the
-        token-exchange (or on-behalf-of) grant, separate from the SSO login
-        application. Required unless use_idp_credentials is true. Supports
-        env.VAR_NAME and vault.path references. Redacted in API responses.
-    client_secret:
-      type: string
-      description: |
-        Secret for the exchange application; omit for public clients. Ignored
-        when use_idp_credentials is true. Supports env.VAR_NAME and
-        vault.path references. Redacted in API responses.
-    scopes:
-      type: array
-      items:
-        type: string
-      description: |
-        Optional scopes to request on the exchanged token. Include
-        "offline_access" (where the identity provider supports it) so the
-        retained admin discovery credential gets a refresh token and stays
-        self-renewing.
-    authorization_server_url:
-      type: string
-      description: |
-        Overrides the Authorization Server the exchange request is sent to.
-        Only needed when the audience is registered on a different
-        Authorization Server than the one used for SSO login (e.g. Okta's
-        per-resource Custom Authorization Servers). Leave unset to use the
-        deployment's SSO login issuer, which is correct for providers with a
-        single tenant-wide token endpoint (Entra, Auth0).
-  allOf:
-    - if:
-        not:
-          properties:
-            use_idp_credentials:
-              const: true
-          required: [use_idp_credentials]
-      then:
-        required: [client_id]
-        description: |
-          client_id is required unless use_idp_credentials is true, in which
-          case the exchange uses the SSO login application's own credentials
-          instead.
-  additionalProperties: false
-  description: |
-    Delegated token-exchange scoping and credentials for auth_type
-    "token_exchange". The exchange endpoint and grant shape come from the
-    deployment's identity-provider integration; this block only says which
-    resource the exchanged token must be scoped to and which application
-    performs the exchange.
-
 MCPClientCredentialsConfig:
   type: object
   required: [client_id]
@@ -693,7 +621,7 @@ MCPClientCreateRequestBase:
         submitted per user via the inline-401 flow — never persisted on the MCP
         client config.
     token_exchange:
-      $ref: '#/MCPTokenExchangeConfig'
+      $ref: './tokenexchange.yaml#/TokenExchangeConfig'
       description: |
         Required when creating a client with auth_type "token_exchange".
         Verification runs automatically as the signed-in admin, exchanging the
@@ -1252,7 +1180,7 @@ MCPClientUpdateRequest:
         POST /api/mcp/client/{id}/verify-headers and
         POST /api/mcp/client/{id}/verify-exchange on a verified client.
     token_exchange:
-      $ref: '#/MCPTokenExchangeConfig'
+      $ref: './tokenexchange.yaml#/TokenExchangeConfig'
       description: |
         For `token_exchange` clients only. Omitted preserves the stored
         configuration. A redacted `client_id` / `client_secret` round-tripped
@@ -1483,7 +1411,7 @@ MCPClientConfig:
         must supply via the inline-401 flow. Header values themselves are stored
         per-user in a separate table (surfaced on `/api/mcp/sessions`).
     token_exchange:
-      $ref: '#/MCPTokenExchangeConfig'
+      $ref: './tokenexchange.yaml#/TokenExchangeConfig'
       description: |
         For `token_exchange` clients only. `client_id` and `client_secret` are
         redacted in this response.

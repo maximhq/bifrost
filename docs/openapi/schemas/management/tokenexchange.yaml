@@ -1,0 +1,162 @@
+# Token exchange schemas shared by MCP clients and Agent Gateway agents
+
+TokenExchangeConfig:
+  type: object
+  required: [audience]
+  properties:
+    audience:
+      type: string
+      minLength: 1
+      description: Resource identifier the exchanged token is scoped to at the identity provider (e.g. "api://jira-mcp")
+    use_idp_credentials:
+      type: boolean
+      description: |
+        When true, performs the exchange as the SSO login application itself
+        instead of client_id/client_secret below, which are then ignored.
+        Some providers require this: Microsoft Entra ID's on-behalf-of grant
+        only accepts an assertion audienced to the exchanging application,
+        and the SSO login flow always requests a token self-audienced to the
+        SSO application, so a separate exchange application can never
+        receive a usable one.
+    client_id:
+      type: string
+      minLength: 1
+      description: |
+        The identity-provider application authorized to perform exchanges for
+        this audience — typically a dedicated registration carrying the
+        token-exchange (or on-behalf-of) grant, separate from the SSO login
+        application. Required unless use_idp_credentials is true. Supports
+        env.VAR_NAME and vault.path references. Redacted in API responses.
+    client_secret:
+      type: string
+      description: |
+        Secret for the exchange application; omit for public clients. Ignored
+        when use_idp_credentials is true. Supports env.VAR_NAME and
+        vault.path references. Redacted in API responses.
+    scopes:
+      type: array
+      items:
+        type: string
+      description: |
+        Optional scopes to request on the exchanged token. Include
+        "offline_access" (where the identity provider supports it) so the
+        retained admin discovery credential of an MCP client gets a refresh
+        token and stays self-renewing.
+    authorization_server_url:
+      type: string
+      description: |
+        Overrides the Authorization Server the exchange request is sent to.
+        Only needed when the audience is registered on a different
+        Authorization Server than the one used for SSO login (e.g. Okta's
+        per-resource Custom Authorization Servers). Leave unset to use the
+        deployment's SSO login issuer, which is correct for providers with a
+        single tenant-wide token endpoint (Entra, Auth0).
+    profile:
+      type: string
+      enum: ["", id_jag]
+      description: |
+        Empty (default): the identity provider issues the upstream token
+        directly. 'id_jag' (Bifrost Enterprise): Cross App Access (Okta XAA) —
+        the identity provider issues an ID-JAG for `audience` (the upstream
+        authorization server's issuer) from the user's SSO session, and the
+        upstream authorization server exchanges it for its own token with the
+        jwt-bearer grant. Users must have signed in to Bifrost through the
+        identity provider.
+    resource:
+      type: string
+      description: |
+        id_jag only: resource indicator sent to the identity provider. Set it
+        only when the identity provider's connection defines one; Okta rejects a
+        resource it does not expect. Omitted when empty.
+    resource_token_endpoint:
+      type: string
+      description: |
+        id_jag only: the upstream authorization server's token endpoint.
+        Defaults to the endpoint discovered from the audience's own
+        authorization server metadata (never from what the upstream server
+        advertises), whose issuer must equal the audience and which must list
+        the jwt-bearer grant.
+    resource_client_id:
+      type: string
+      description: |
+        id_jag only, required: Bifrost's client ID registered at the upstream
+        authorization server. Can use env. or vault. prefix. Redacted in API
+        responses.
+    resource_client_secret:
+      type: string
+      description: |
+        id_jag only: secret for resource_client_id; omit for a public client or
+        when resource_private_key is set. Can use env. or vault. prefix.
+        Redacted in API responses.
+    resource_private_key:
+      type: string
+      description: |
+        id_jag only: PEM RSA or EC private key. When set, Bifrost authenticates
+        to the upstream authorization server with private_key_jwt (a client
+        assertion signed with this key, audience the token endpoint) instead of
+        a client secret. Cannot be combined with resource_client_secret. Can use
+        env. or vault. prefix. Redacted in API responses.
+    resource_key_id:
+      type: string
+      description: |
+        id_jag only: kid header of the client assertion, when the upstream
+        server selects keys by ID. Requires resource_private_key.
+    resource_signing_algorithm:
+      type: string
+      enum: ["", RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512]
+      description: |
+        id_jag only: client assertion signing algorithm; empty (default) means
+        RS256. Use an ES algorithm with an EC key. Requires
+        resource_private_key.
+    resource_assertion_audience:
+      type: string
+      description: |
+        id_jag only: aud claim of the client assertion. Defaults to the upstream
+        token endpoint, which Okta and Entra require; set the authorization
+        server's issuer for servers that expect it instead. Requires
+        resource_private_key.
+    resource_client_auth_method:
+      type: string
+      enum: ["", client_secret_basic, client_secret_post]
+      description: |
+        id_jag only: how resource_client_secret is sent. Empty (default) uses
+        HTTP Basic unless the discovered metadata admits only
+        client_secret_post. Set it when resource_token_endpoint is configured,
+        since there is then no discovery. Requires resource_client_secret.
+  allOf:
+    - not:
+        required: [resource_client_secret, resource_private_key]
+      description: Bifrost authenticates to the upstream authorization server with a client secret or a private key, not both.
+    - if:
+        properties:
+          profile:
+            const: id_jag
+        required: [profile]
+      then:
+        required: [resource_client_id]
+      description: The id_jag profile redeems the ID-JAG as a client of the upstream authorization server.
+    - if:
+        not:
+          anyOf:
+            - properties:
+                use_idp_credentials:
+                  const: true
+              required: [use_idp_credentials]
+            - properties:
+                profile:
+                  const: id_jag
+              required: [profile]
+      then:
+        required: [client_id]
+      description: |
+        client_id is required unless use_idp_credentials is true or the profile
+        is id_jag, in which cases the exchange uses the SSO login application's
+        own credentials instead.
+  additionalProperties: false
+  description: |
+    Delegated token-exchange scoping and credentials, used by MCP clients
+    with auth_type "token_exchange" and by agents whose runtime_auth type is
+    "token_exchange". The exchange endpoint and grant shape come from the
+    deployment's identity-provider integration; this block only says which
+    resource the exchanged token must be scoped to and which application
+    performs the exchange.
