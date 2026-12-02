@@ -432,3 +432,50 @@ func TestGeminiResponses_TrailingToolUseKeepsModelFunctionCallTurn(t *testing.T)
 	require.NotNil(t, toolCall,
 		"the functionCall must survive; matching get_weather anywhere would also match the tool_result functionResponse")
 }
+
+func TestVertexResponses_OrphanedReasoningRetry(t *testing.T) {
+	const user = `{"role":"user","content":"Continue."}`
+	const reasoning = `{"type":"reasoning","summary":[{"type":"summary_text","text":"Interrupted thought"}],"encrypted_content":"c2lnbmF0dXJl"}`
+	const call = `{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}`
+	const result = `{"type":"function_call_output","call_id":"call_1","output":"found"}`
+	for _, tc := range []struct {
+		name, input, role string
+		wantThought       bool
+		wantToolResult    bool
+	}{
+		{"orphaned reasoning", user + "," + reasoning + "," + reasoning, "user", false, false},
+		{"reasoning followed by user", user + "," + reasoning + "," + user, "user", true, false},
+		{"tool result before orphaned reasoning", user + "," + call + "," + result + "," + reasoning, "user", false, true},
+		{"reasoning attached to completed call", user + "," + call + "," + reasoning + "," + result, "user", true, true},
+		{"reasoning after outstanding call", user + "," + call + "," + reasoning, "model", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var messages []schemas.ResponsesMessage
+			require.NoError(t, schemas.Unmarshal([]byte("["+tc.input+"]"), &messages))
+			out, _, err := convertResponsesMessagesToGeminiContents(messages, "gemini-4-carbon", schemas.Vertex)
+			require.NoError(t, err)
+			require.NotEmpty(t, out)
+			assert.Equal(t, tc.role, out[len(out)-1].Role)
+			hasThought, hasToolResult := false, false
+			for _, turn := range out {
+				for _, part := range turn.Parts {
+					hasThought = hasThought || part.Thought || string(part.ThoughtSignature) == "signature"
+					hasToolResult = hasToolResult || part.FunctionResponse != nil
+				}
+			}
+			assert.Equal(t, tc.wantThought, hasThought)
+			assert.Equal(t, tc.wantToolResult, hasToolResult)
+		})
+	}
+}
+
+func BenchmarkVertexResponsesOrphanedReasoningRetry(b *testing.B) {
+	var messages []schemas.ResponsesMessage
+	require.NoError(b, schemas.Unmarshal([]byte(`[{"role":"user","content":"Continue."},{"type":"reasoning","summary":[{"type":"summary_text","text":"Interrupted thought"}]}]`), &messages))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := convertResponsesMessagesToGeminiContents(messages, "gemini-4-carbon", schemas.Vertex); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
