@@ -758,7 +758,11 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	config.NetworkConfig = &nc
 	// Merge proxy config - preserve secrets if redacted values were sent back
 	if payload.ProxyConfig != nil && oldConfigRaw.ProxyConfig != nil && oldRedactedConfig.ProxyConfig != nil {
-		restoreRedactedProxySecrets(payload.ProxyConfig, oldConfigRaw.ProxyConfig, oldRedactedConfig.ProxyConfig)
+		if err := restoreRedactedProxySecrets(payload.ProxyConfig, oldConfigRaw.ProxyConfig, oldRedactedConfig.ProxyConfig); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+		keepStoredPoolExits(payload.ProxyConfig, oldConfigRaw.ProxyConfig)
 	}
 	if err := payload.ProxyConfig.ValidatePool(); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
@@ -2184,19 +2188,82 @@ func restoreRedactedSecret(incoming, stored, storedRedacted *schemas.SecretVar) 
 
 // restoreRedactedProxySecrets puts the stored secret back wherever an incoming proxy value is
 // the redacted echo of the stored one, so saving a provider read back from the API keeps its
-// secrets. Pool exits are matched by position.
-func restoreRedactedProxySecrets(incoming, stored, storedRedacted *schemas.ProxyConfig) {
+// secrets. A pool exit takes its secrets only from the stored exit it is an echo of (see
+// storedExitFor), so a reordered or shortened list never hands one exit's credentials to
+// another; a redacted value on an exit that matches no stored exit is refused.
+func restoreRedactedProxySecrets(incoming, stored, storedRedacted *schemas.ProxyConfig) error {
 	incoming.URL = restoreRedactedSecret(incoming.URL, stored.URL, storedRedacted.URL)
 	incoming.Username = restoreRedactedSecret(incoming.Username, stored.Username, storedRedacted.Username)
 	incoming.Password = restoreRedactedSecret(incoming.Password, stored.Password, storedRedacted.Password)
 	incoming.CACertPEM = restoreRedactedSecret(incoming.CACertPEM, stored.CACertPEM, storedRedacted.CACertPEM)
 	for i := range incoming.Exits {
-		if i < len(stored.Exits) && i < len(storedRedacted.Exits) {
-			incoming.Exits[i].URL = restoreRedactedSecret(incoming.Exits[i].URL, stored.Exits[i].URL, storedRedacted.Exits[i].URL)
-			incoming.Exits[i].Username = restoreRedactedSecret(incoming.Exits[i].Username, stored.Exits[i].Username, storedRedacted.Exits[i].Username)
-			incoming.Exits[i].Password = restoreRedactedSecret(incoming.Exits[i].Password, stored.Exits[i].Password, storedRedacted.Exits[i].Password)
-			incoming.Exits[i].CACertPEM = restoreRedactedSecret(incoming.Exits[i].CACertPEM, stored.Exits[i].CACertPEM, storedRedacted.Exits[i].CACertPEM)
+		exit := &incoming.Exits[i]
+		j := storedExitFor(exit, i, stored, storedRedacted)
+		if j < 0 {
+			if isRedactedEcho(exit.URL) || isRedactedEcho(exit.Username) || isRedactedEcho(exit.Password) || isRedactedEcho(exit.CACertPEM) {
+				return fmt.Errorf("invalid proxy configuration: pool exit %d sends back a redacted value but is not an unchanged stored exit; send its url and credentials in full", i)
+			}
+			continue
 		}
+		from, fromRedacted := &stored.Exits[j], &storedRedacted.Exits[j]
+		exit.URL = restoreRedactedSecret(exit.URL, from.URL, fromRedacted.URL)
+		exit.Username = restoreRedactedSecret(exit.Username, from.Username, fromRedacted.Username)
+		exit.Password = restoreRedactedSecret(exit.Password, from.Password, fromRedacted.Password)
+		exit.CACertPEM = restoreRedactedSecret(exit.CACertPEM, from.CACertPEM, fromRedacted.CACertPEM)
+	}
+	return nil
+}
+
+// storedExitFor returns the index of the stored pool exit that incoming exit i is an echo of:
+// the one of the same type whose URL it carries, redacted or in full, preferring position i
+// when several match. An exit without a URL matches only the stored exit at its own
+// position, if that one has the same type and no URL either. -1 means no unique match.
+func storedExitFor(exit *schemas.PoolExit, i int, stored, storedRedacted *schemas.ProxyConfig) int {
+	n := min(len(stored.Exits), len(storedRedacted.Exits))
+	if !exit.URL.IsSet() {
+		if i < n && stored.Exits[i].Type == exit.Type && !stored.Exits[i].URL.IsSet() {
+			return i
+		}
+		return -1
+	}
+	match := -1
+	for j := range n {
+		if stored.Exits[j].Type != exit.Type || !stored.Exits[j].URL.IsSet() {
+			continue
+		}
+		if !exit.URL.Equals(storedRedacted.Exits[j].URL) && (exit.URL.IsRedacted() || !exit.URL.Equals(stored.Exits[j].URL)) {
+			continue
+		}
+		if j == i {
+			return i
+		}
+		if match != -1 {
+			match = -2
+		} else {
+			match = j
+		}
+	}
+	if match < 0 {
+		return -1
+	}
+	return match
+}
+
+// isRedactedEcho reports whether v is a masked value read back from the API.
+func isRedactedEcho(v *schemas.SecretVar) bool {
+	return v != nil && v.IsRedacted()
+}
+
+// keepStoredPoolExits keeps the stored strategy and exits when an update names a pool without
+// sending its exits (the dashboard, which does not edit them), so a save from a page loaded
+// before an API change to the exits never reverts that change.
+func keepStoredPoolExits(incoming, stored *schemas.ProxyConfig) {
+	if incoming.Type != schemas.PoolProxy || incoming.Exits != nil || stored.Type != schemas.PoolProxy {
+		return
+	}
+	incoming.Exits = slices.Clone(stored.Exits)
+	if incoming.Strategy == "" {
+		incoming.Strategy = stored.Strategy
 	}
 }
 

@@ -97,6 +97,8 @@ func TestValidatePool(t *testing.T) {
 		{name: "unknown strategy", pool: &ProxyConfig{Type: PoolProxy, Strategy: "random", Exits: []PoolExit{direct}}, wantErr: "unknown pool strategy"},
 		{name: "nested pool", pool: &ProxyConfig{Type: PoolProxy, Exits: []PoolExit{{Type: PoolProxy}}}, wantErr: "exits must be none"},
 		{name: "exit without type", pool: &ProxyConfig{Type: PoolProxy, Exits: []PoolExit{{}}}, wantErr: "exits must be none"},
+		{name: "url on the pool itself", pool: &ProxyConfig{Type: PoolProxy, URL: NewSecretVar("http://10.0.0.7:3128"), Exits: []PoolExit{direct}}, wantErr: "on its exits, not on the pool"},
+		{name: "password on the pool itself", pool: &ProxyConfig{Type: PoolProxy, Password: NewSecretVar("hunter2"), Exits: []PoolExit{direct}}, wantErr: "on its exits, not on the pool"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

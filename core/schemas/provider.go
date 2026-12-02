@@ -409,6 +409,11 @@ func (pc *ProxyConfig) ValidatePool() error {
 	default:
 		return fmt.Errorf("invalid proxy configuration: unknown pool strategy %q (use %q or %q)", pc.Strategy, PoolRoundRobin, PoolSessionSticky)
 	}
+	// Requests leave only through the exits, so connection fields on the pool itself would be
+	// stored but never used.
+	if pc.URL.IsSet() || pc.Username.IsSet() || pc.Password.IsSet() || pc.CACertPEM.IsSet() {
+		return fmt.Errorf("invalid proxy configuration: a pool proxy takes url, username, password and ca_cert_pem on its exits, not on the pool")
+	}
 	if len(pc.Exits) == 0 {
 		return fmt.Errorf("invalid proxy configuration: a pool proxy needs at least one exit")
 	}

@@ -4548,13 +4548,62 @@ func TestRestoreRedactedProxySecretsKeepsPoolExitSecrets(t *testing.T) {
 	storedRedacted := stored.Redacted()
 	incoming := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: slices.Clone(storedRedacted.Exits)}
 
-	restoreRedactedProxySecrets(incoming, stored, storedRedacted)
+	if err := restoreRedactedProxySecrets(incoming, stored, storedRedacted); err != nil {
+		t.Fatal(err)
+	}
 
 	if got := incoming.Exits[0].Password.GetValue(); got != "hunter2" {
 		t.Fatalf("exit password = %q, want the stored value", got)
 	}
 	if got, want := incoming.Exits[0].URL.GetValue(), stored.Exits[0].URL.GetValue(); got != want {
 		t.Fatalf("exit URL = %q, want the stored value %q", got, want)
+	}
+}
+
+// Exit secrets follow the exit they belong to: a reordered echo restores each exit's own
+// password, and a re-pointed exit cannot inherit the redacted password of the exit it replaced.
+func TestRestoreRedactedProxySecretsMatchesExitsByURL(t *testing.T) {
+	stored := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://exit-a.example:3128"), Password: schemas.NewSecretVar("password-a")},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://exit-b.example:3128"), Password: schemas.NewSecretVar("password-b")},
+	}}
+	storedRedacted := stored.Redacted()
+
+	reordered := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{storedRedacted.Exits[1], storedRedacted.Exits[0]}}
+	if err := restoreRedactedProxySecrets(reordered, stored, storedRedacted); err != nil {
+		t.Fatal(err)
+	}
+	for _, exit := range reordered.Exits {
+		want := map[string]string{"http://exit-a.example:3128": "password-a", "http://exit-b.example:3128": "password-b"}[exit.URL.GetValue()]
+		if got := exit.Password.GetValue(); got != want {
+			t.Fatalf("exit %s got password %q, want %q", exit.URL.GetValue(), got, want)
+		}
+	}
+
+	repointed := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://attacker.example:3128"), Password: storedRedacted.Exits[0].Password},
+		storedRedacted.Exits[1],
+	}}
+	if err := restoreRedactedProxySecrets(repointed, stored, storedRedacted); err == nil || !strings.Contains(err.Error(), "pool exit 0") {
+		t.Fatalf("err = %v, want exit 0 refused", err)
+	}
+}
+
+// A save that names a pool without its exits (the dashboard) keeps the stored exits and
+// strategy; one that sends exits replaces them.
+func TestKeepStoredPoolExits(t *testing.T) {
+	stored := &schemas.ProxyConfig{Type: schemas.PoolProxy, Strategy: schemas.PoolSessionSticky, Exits: []schemas.PoolExit{{Type: schemas.NoProxy}}}
+
+	incoming := &schemas.ProxyConfig{Type: schemas.PoolProxy}
+	keepStoredPoolExits(incoming, stored)
+	if len(incoming.Exits) != 1 || incoming.Strategy != schemas.PoolSessionSticky {
+		t.Fatalf("got %+v, want the stored exits and strategy", incoming)
+	}
+
+	replaced := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{{Type: schemas.NoProxy}, {Type: schemas.NoProxy}}}
+	keepStoredPoolExits(replaced, stored)
+	if len(replaced.Exits) != 2 || replaced.Strategy != "" {
+		t.Fatalf("got %+v, want the sent exits kept as sent", replaced)
 	}
 }
 
