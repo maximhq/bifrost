@@ -1,3 +1,4 @@
+- [fix]: a stream torn down by the idle timeout or cancellation reports a closed stream even when the body ends in EOF, instead of a normal completion [@avesh-pathak](https://github.com/avesh-pathak)
 - fix: a retry or fallback stream that panics now ends with an error chunk and an error post-hook, even after an earlier attempt failed on its first chunk (#10202) (thanks [@ahmedabdou14](https://github.com/ahmedabdou14)!)
 - [fix]: Anthropic requests that carry `computer_toolset_20260801` or `browser_toolset_20260801` no longer get the `fine-grained-tool-streaming` beta that Bifrost derives from `eager_input_streaming`, on the Messages route and on Bedrock Converse. Anthropic rejects that beta beside a toolset with a 400 and accepts the flag without it.
 - [fix]: Haiku 5.5 keeps the computer toolset, and a dated computer tool or a Responses `computer_use_preview` tool reaches it as the toolset on the Claude API and Vertex and as `computer_20251124` on Bedrock.

@@ -199,3 +199,42 @@ func TestStreamPassthrough_StampsChunkIndexes(t *testing.T) {
 		t.Fatalf("chunk indexes = %v, want %v", indexes, want)
 	}
 }
+
+// A passthrough stream whose body is closed by the idle timeout must end with an error
+// chunk even when the closed body reports io.EOF, not finish as a normal (truncated)
+// response.
+func TestStreamPassthroughHTTP_IdleTimeoutWithEOFEndsWithErrorChunk(t *testing.T) {
+	t.Parallel()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	t.Cleanup(ctx.Cancel)
+	ctx.SetValue(schemas.BifrostContextKeyStreamIdleTimeout, 50*time.Millisecond)
+
+	noHooks := func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}
+	ch := StreamPassthroughHTTP(ctx, noHooks, nil, newEOFOnCloseBody(), PassthroughStreamParams{
+		StatusCode:  200,
+		SkipFraming: true,
+		StartTime:   time.Now(),
+	})
+
+	sawError := false
+	timeout := time.After(3 * time.Second)
+	for done := false; !done; {
+		select {
+		case c, ok := <-ch:
+			if !ok {
+				done = true
+				break
+			}
+			if c.BifrostError != nil {
+				sawError = true
+			}
+		case <-timeout:
+			t.Fatal("stream did not end within 3s")
+		}
+	}
+	if !sawError {
+		t.Fatal("a stalled stream closed by the idle timeout must end with an error chunk, not a clean finish")
+	}
+}
