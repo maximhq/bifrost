@@ -69,18 +69,11 @@ app_exists() {
 SECRETS_RC=0
 EXISTING_SECRETS="$($FLY secrets list --app "$APP_NAME" 2>/dev/null)" || SECRETS_RC=$?
 has_secret() {
-  # Match NAME followed by a space or tab (fully deployed), and also
-  # "* NAME ..." (staged) and "! NAME ..." (partially deployed) so reruns
-  # do not treat a staged DATABASE_URL as missing and call postgres attach again.
-  case "
-$EXISTING_SECRETS" in
-    *"
-$1 "*|*"
-$1	"*|*"
-* $1 "*|*"
-! $1 "*) return 0 ;;
-  esac
-  return 1
+  # Match NAME at start of line or after any whitespace/status prefix, followed
+  # by a space, tab, or end-of-line. grep -E handles leading padding that newer
+  # flyctl versions add to column values, as well as "* NAME ..." (staged) and
+  # "! NAME ..." (partially deployed) rows.
+  printf '%s\n' "$EXISTING_SECRETS" | grep -qE "(^|[[:space:]])$1([[:space:]]|$)"
 }
 
 log "Creating the app"
