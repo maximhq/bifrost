@@ -195,7 +195,7 @@ func (s *Sweeper) settle(ctx context.Context, job *cstables.TableProviderJob, po
 	if _, err := accountJob(ctx, s.store, s.recorder, s.pricing, s.settler, JobRequest{
 		Provider:      schemas.ModelProvider(job.Provider),
 		ProviderJobID: job.JobID,
-		FallbackModel: job.Model,
+		FallbackModel: settledModel(job),
 		Job:           job,
 		Payload:       poll.Payload,
 		Emitter:       s.emitter,

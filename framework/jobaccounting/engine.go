@@ -111,7 +111,7 @@ func accountJob(ctx context.Context, stateStore JobStore, recorder LogsRecorder,
 	req.Job = job
 	req.SourceLog = recorder.SourceLog(ctx, job, req.BaseLog)
 	if req.FallbackModel == "" {
-		req.FallbackModel = job.Model
+		req.FallbackModel = settledModel(job)
 	}
 	req.Scopes = pricingScopesForJob(req.Scopes, req.Provider, job)
 	// job.ProviderStatus is fixed for the rest of this call — the caller set it
@@ -312,9 +312,15 @@ func mergeJobHints(dst *cstables.TableProviderJob, src *cstables.TableProviderJo
 	if dst == nil || src == nil {
 		return
 	}
+	// The store has already taken this write, and kept an alias target only on a row that belongs to
+	// the alias; on any other row the stored model is the one the job settles under.
+	if dst.TargetModel != nil && src.TargetModel == nil && src.Model != "" {
+		dst.Model = src.Model
+	}
 	if dst.Model == "" {
 		dst.Model = src.Model
 	}
+	dst.TargetModel = src.TargetModel
 	if dst.Endpoint == "" {
 		dst.Endpoint = src.Endpoint
 	}
@@ -336,6 +342,15 @@ func mergeJobHints(dst *cstables.TableProviderJob, src *cstables.TableProviderJo
 	dst.BudgetIDs = src.BudgetIDs
 	dst.RateLimitIDs = src.RateLimitIDs
 	dst.SourceLogID = src.SourceLogID
+}
+
+// settledModel is the model a job's usage is priced and attributed under: the
+// key alias's target when the job was created through one, otherwise its model.
+func settledModel(job *cstables.TableProviderJob) string {
+	if job.TargetModel != nil && *job.TargetModel != "" {
+		return *job.TargetModel
+	}
+	return job.Model
 }
 
 func pricingScopesForJob(scopes *modelcatalog.PricingLookupScopes, provider schemas.ModelProvider, job *cstables.TableProviderJob) *modelcatalog.PricingLookupScopes {

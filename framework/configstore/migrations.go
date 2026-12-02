@@ -641,6 +641,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_model_router_meta_column"}, run: migrationAddModelRouterMetaColumn},
 	{IDs: []string{"add_disable_bifrost_user_agent_column"}, run: migrationAddDisableBifrostUserAgentColumn},
 	{IDs: []string{"add_coreweave_forge_key_config_column"}, run: migrationAddCoreWeaveForgeKeyConfigColumn},
+	{IDs: []string{"add_batch_jobs_target_model_column"}, run: migrationAddBatchJobsTargetModelColumn},
 	{IDs: []string{"routing_rules_to_model_routers"}, run: migrationRoutingRulesToModelRouters},
 }
 
@@ -19303,6 +19304,42 @@ func migrationAddCoreWeaveForgeKeyConfigColumn(ctx context.Context, db *gorm.DB,
 	}})
 	if err := m.Migrate(); err != nil {
 		return fmt.Errorf("error while running coreweave forge key config column migration: %w", err)
+	}
+	return nil
+}
+
+// migrationAddBatchJobsTargetModelColumn adds target_model to batch_jobs: the
+// model a key alias resolved to when the job was created. NULL for existing
+// jobs, which settle under model.
+func migrationAddBatchJobsTargetModelColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_batch_jobs_target_model_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableProviderJob{}, "target_model"); err != nil {
+				return fmt.Errorf("failed to add target_model column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := dropColumnIfExists(tx, logger, &tables.TableProviderJob{}, "target_model"); err != nil {
+				return fmt.Errorf("failed to drop target_model column: %w", err)
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("failed to run migration %s: %w", migrationName, err)
 	}
 	return nil
 }

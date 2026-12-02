@@ -59,6 +59,8 @@ type TableProviderJob struct {
 	Model    string `gorm:"type:varchar(255)" json:"model,omitempty"`
 	Endpoint string `gorm:"type:text" json:"endpoint,omitempty"` // a relay job's route glob, which has no length cap
 
+	TargetModel *string `gorm:"type:varchar(255)" json:"target_model,omitempty"` // model the key alias in Model resolved to at creation; nil without an alias
+
 	// Params is the kind's JSON-encoded request dimensions, captured at submission.
 	// It is load-bearing for video: a provider's retrieve response usually reports
 	// only that the job finished, so the duration and resolution the price depends

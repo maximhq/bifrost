@@ -7865,3 +7865,34 @@ func TestMigrationAddCoreWeaveForgeKeyConfigColumn(t *testing.T) {
 	require.NotNil(t, loaded.CoreWeaveForgeKeyConfig)
 	assert.Equal(t, "acme/forge", loaded.CoreWeaveForgeKeyConfig.Project)
 }
+
+// TestMigrationAddBatchJobsTargetModelColumn exercises the upgrade path: a
+// batch_jobs table from before the column gains it, and its existing jobs keep
+// settling under model (target_model NULL).
+func TestMigrationAddBatchJobsTargetModelColumn(t *testing.T) {
+	s := setupRDBTestStore(t)
+	db := s.DB()
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&tables.TableProviderJob{}))
+	require.NoError(t, db.Migrator().DropColumn(&tables.TableProviderJob{}, "target_model"))
+	require.False(t, db.Migrator().HasColumn(&tables.TableProviderJob{}, "target_model"))
+
+	id := tables.ProviderJobID(tables.ProviderJobKindBatch, "gemini", "batch-legacy")
+	now := time.Now().UTC()
+	require.NoError(t, db.Exec(`
+		INSERT INTO batch_jobs (id, kind, provider, batch_id, model, accounting_status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, tables.ProviderJobKindBatch, "gemini", "batch-legacy", "gemini-2.5-flash",
+		tables.ProviderJobAccountingStatusPending, now, now).Error)
+
+	step := configstoreMigrationSteps[migrationStepIndex(t, "add_batch_jobs_target_model_column")]
+	require.NoError(t, step.run(ctx, db, testMigrationLogger))
+	assert.True(t, db.Migrator().HasColumn(&tables.TableProviderJob{}, "target_model"))
+
+	var job tables.TableProviderJob
+	require.NoError(t, db.Where("id = ?", id).First(&job).Error)
+	assert.Equal(t, "gemini-2.5-flash", job.Model)
+	assert.Nil(t, job.TargetModel)
+
+	require.NoError(t, step.run(ctx, db, testMigrationLogger), "running it again is a no-op")
+}
