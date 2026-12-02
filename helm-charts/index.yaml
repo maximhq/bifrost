@@ -3,10 +3,10 @@ entries:
   bifrost:
   - apiVersion: v2
     appVersion: 2.4.0
-    created: "2026-12-02T09:49:58.314380659Z"
+    created: "2026-12-02T20:42:58.330261459Z"
     description: A Helm chart for deploying Bifrost - AI Gateway with unified interface
       for multiple providers
-    digest: 9612a57b6d885440c394d5ce140ec650241cf048e4e6e160490f018efae593b8
+    digest: 112d624cdc09273d1a53346991160a47ec1df2742420746f44821d07e93a3e56
     home: https://www.getmaxim.ai/bifrost
     icon: https://www.getbifrost.ai/favicon.png
     keywords:
@@ -1921,4 +1921,4 @@ entries:
     urls:
     - https://github.com/maximhq/bifrost/releases/download/helm-chart-v1.3.5/bifrost-1.3.5.tgz
     version: 1.3.5
-generated: "2026-12-02T09:49:58.307541645Z"
+generated: "2026-12-02T20:42:58.323420018Z"
