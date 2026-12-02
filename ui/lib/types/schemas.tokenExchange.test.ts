@@ -7,6 +7,7 @@ import {
 	hasPrivateKeySettingsWithoutKey,
 	hasSendMethodWithoutSecret,
 	idjagUpstreamAuth,
+	mcpClientUpdateSchema,
 	resourceCredentialResendRequired,
 } from "./schemas";
 
@@ -64,6 +65,49 @@ describe("upstream client authentication checks", () => {
 		expect(hasSendMethodWithoutSecret(idjagUpstreamAuth({ profile: "id_jag", resource_client_auth_method: "client_secret_post" }))).toBe(
 			true,
 		);
+	});
+});
+
+describe("token_exchange validation", () => {
+	const issues = (tokenExchange: Record<string, unknown>) => {
+		const result = mcpClientUpdateSchema.safeParse({ name: "jira", token_exchange: tokenExchange });
+		return (result.error?.issues ?? [])
+			.filter((i) => i.path[0] === "token_exchange")
+			.map((i) => ({ path: i.path.join("."), message: i.message }));
+	};
+
+	it("requires an audience and an http(s) authorization server URL", () => {
+		expect(issues({ audience: " ", authorization_server_url: "ftp://idp.example.com" })).toEqual([
+			{ path: "token_exchange.audience", message: "Audience is required" },
+			{ path: "token_exchange.authorization_server_url", message: "Authorization Server URL must start with http:// or https://" },
+		]);
+		expect(issues({ audience: "api://jira", authorization_server_url: "https://idp.example.com" })).toEqual([]);
+	});
+
+	it("checks the id_jag fields only with the id_jag profile, in order", () => {
+		const idjag = {
+			audience: "https://as.example.com",
+			resource_token_endpoint: "http://as.example.com/token",
+			resource_assertion_audience: "http://as.example.com",
+			resource_client_secret: { value: "s" },
+			resource_private_key: { value: "k" },
+		};
+		expect(issues(idjag)).toEqual([]);
+		expect(issues({ ...idjag, profile: "id_jag" }).map((i) => i.path)).toEqual([
+			"token_exchange.resource_client_id",
+			"token_exchange.resource_token_endpoint",
+			"token_exchange.resource_assertion_audience",
+			"token_exchange.resource_private_key",
+		]);
+		expect(
+			issues({
+				audience: "a",
+				profile: "id_jag",
+				resource_client_id: { value: "b" },
+				resource_auth_mode: "private_key",
+				resource_client_auth_method: "client_secret_post",
+			}).map((i) => i.path),
+		).toEqual(["token_exchange.resource_private_key", "token_exchange.resource_client_secret"]);
 	});
 });
 
