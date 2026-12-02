@@ -2,11 +2,11 @@ import { FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/comp
 import { Input } from "@/components/ui/input";
 import { SecretVarInput } from "@/components/ui/secretVarInput";
 import { Switch } from "@/components/ui/switch";
+import { type UpstreamClientAuthNames, UpstreamClientAuthFields } from "@/components/upstreamClientAuth/upstreamClientAuthFields";
 import type { MCPClientCredentialsConfig } from "@/lib/types/mcp";
 import { isSecretVarSet } from "@/lib/types/schemas";
 import { type Control, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
-import { type UpstreamClientAuthNames, UpstreamClientAuthFields } from "./tokenExchangeFields";
 
 const clientCredentialsAuthNames: UpstreamClientAuthNames = {
 	mode: "client_credentials.auth_mode",
@@ -80,6 +80,7 @@ interface ClientCredentialsFieldsProps {
 /** Client ID, secret or private key, token URL, scopes, resource and audience of a client_credentials server. */
 export function ClientCredentialsFields({ control, disabled, maskNonEnvValue, redactNonEnvValue }: ClientCredentialsFieldsProps) {
 	const { t } = useTranslation("mcp");
+	const { t: tCommon } = useTranslation("common");
 	const omitResource = useWatch({ control, name: "client_credentials.omit_resource" }) === true;
 	return (
 		<>
@@ -166,7 +167,7 @@ export function ClientCredentialsFields({ control, disabled, maskNonEnvValue, re
 				name="client_credentials.resource"
 				render={({ field }) => (
 					<FormItem className="flex flex-col gap-2">
-						<FormLabel>{t("registry.tokenExchange.resourceOptional")}</FormLabel>
+						<FormLabel>{tCommon("tokenExchange.resourceOptional")}</FormLabel>
 						<FormControl>
 							<Input
 								{...field}

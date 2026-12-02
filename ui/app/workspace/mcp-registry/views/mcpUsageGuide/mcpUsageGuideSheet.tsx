@@ -4,11 +4,11 @@ import { SearchSelect } from "@/components/ui/searchSelect";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebounce";
+import { useIdentityProviderStatus } from "@/hooks/useIdentityProviderStatus";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { useGetCoreConfigQuery, useGetMCPClientsQuery, useGetVirtualKeysQuery } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { useGetSCIMProvidersQuery } from "@enterprise/lib/store/apis/scimApi";
 import { Link } from "@tanstack/react-router";
 import { Check, Fingerprint, Globe2, KeyRound, Server, ShieldCheck, SquareTerminal } from "lucide-react";
 import { parseAsArrayOf, parseAsBoolean, parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
@@ -67,10 +67,8 @@ export function MCPUsageGuideSheet() {
 	// authenticate against. The SCIM query is stubbed to [] in OSS builds. Each lookup
 	// is skipped without the View its endpoint needs, so a caller missing one sees no
 	// identity provider / no keys to pick rather than a 403.
-	const hasUserProvisioningAccess = useRbac(RbacResource.UserProvisioning, RbacOperation.View);
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
-	const canReadScimProviders = IS_ENTERPRISE && hasUserProvisioningAccess;
-	const { data: scimProviders } = useGetSCIMProvidersQuery(undefined, { skip: !open || !canReadScimProviders });
+	const { idpConfigured, idpStatusPending } = useIdentityProviderStatus({ skip: !open });
 	const { data: virtualKeysData, isFetching: isFetchingVirtualKeys } = useGetVirtualKeysQuery(
 		{ limit: 50, search: debouncedVirtualKeySearch || undefined },
 		{ skip: !open || urlState.auth !== "virtual_key" || !hasVirtualKeysAccess },
@@ -114,7 +112,6 @@ export function MCPUsageGuideSheet() {
 	//   both    → all three
 	//   oauth   → OAuth only; header credentials are rejected outright
 	const serverAuthMode = bifrostConfig?.client_config?.mcp_server_auth_mode ?? "headers";
-	const idpConfigured = !!scimProviders?.some((provider) => (provider as { enabled?: boolean }).enabled);
 
 	const availableAuthMethods = useMemo<AuthMethod[]>(() => {
 		const methods: AuthMethod[] = [];
@@ -160,10 +157,10 @@ export function MCPUsageGuideSheet() {
 	// Waits for both sources availability is derived from, so a link carrying a
 	// still-valid method is not rewritten while the config is in flight.
 	useEffect(() => {
-		if (!open || !bifrostConfig || (canReadScimProviders && !scimProviders)) return;
+		if (!open || !bifrostConfig || idpStatusPending) return;
 		if (availableAuthMethods.length === 0 || availableAuthMethods.includes(urlState.auth)) return;
 		setUrlState({ auth: availableAuthMethods[0] });
-	}, [availableAuthMethods, bifrostConfig, canReadScimProviders, open, scimProviders, setUrlState, urlState.auth]);
+	}, [availableAuthMethods, bifrostConfig, idpStatusPending, open, setUrlState, urlState.auth]);
 
 	// Resolve the persisted virtual-key id into its full object, otherwise
 	// fall back to auto-selecting the first active key. Auto-selection is kept

@@ -2,6 +2,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 import { VirtualKeySelector } from "@/components/entitySelectors/virtualKeySelector";
+import {
+	TokenExchangeFields,
+	tokenExchangeProfileFormValues,
+	tokenExchangeUpdatePayload,
+} from "@/components/tokenExchange/tokenExchangeFields";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { HeadersTable } from "@/components/ui/headersTable";
 import { Input } from "@/components/ui/input";
@@ -15,7 +20,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { TriStateCheckbox } from "@/components/ui/tristateCheckbox";
 import { useToast } from "@/hooks/use-toast";
-import { IS_ENTERPRISE, MCP_STATUS_COLORS } from "@/lib/constants/config";
+import { useIdentityProviderStatus } from "@/hooks/useIdentityProviderStatus";
+import { MCP_STATUS_COLORS } from "@/lib/constants/config";
 import {
 	getErrorMessage,
 	useGetCoreConfigQuery,
@@ -37,7 +43,6 @@ import { parseArrayFromText } from "@/lib/utils/array";
 import { perUserDiscoveryOn, supportsPerUserDiscovery, toolSubtitle } from "@/lib/utils/mcpPerUserDiscovery";
 import { titleCaseFromSnakeCase } from "@/lib/utils/strings";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import { useGetSCIMProvidersQuery } from "@enterprise/lib/store/apis/scimApi";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Info, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -81,12 +86,6 @@ import { ClientCredentialsFields, clientCredentialsFormValues, clientCredentials
 import { SectionHeader } from "./sectionHeader";
 import { ServerTypeOnSlugSelect } from "./serverTypeOnSlugSelect";
 import { TLSConfigFields } from "./tlsConfigFields";
-import {
-	exchangesAsSSOApplication,
-	TokenExchangeFields,
-	tokenExchangeProfileFormValues,
-	tokenExchangeProfilePayload,
-} from "./tokenExchangeFields";
 
 interface MCPClientSheetProps {
 	mcpClient: MCPClient;
@@ -353,19 +352,10 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 		setReplaceCredentials((prev) => ({ ...prev, [scheme]: { ...(prev[scheme] ?? {}), [field]: value } }));
 		setReplaceCredentialsDirty(true);
 	};
-	// Entra's on-behalf-of grant requires use_idp_credentials — see the
-	// Prerequisites warning in docs/mcp/auth/token-exchange.mdx for why a
-	// dedicated exchange app structurally can't work there.
-	const hasUserProvisioningAccess = useRbac(RbacResource.UserProvisioning, RbacOperation.View);
-	const { data: scimProviders } = useGetSCIMProvidersQuery(undefined, {
-		skip: !IS_ENTERPRISE || !supportsTokenExchangeCredentialUpdate || !hasUserProvisioningAccess,
-	});
-	const enabledScimProvider = scimProviders?.find((p) => (p as { enabled?: boolean }).enabled) as { name?: string } | undefined;
 	// Matches the create form's idpConfigured gate: without an enabled
 	// provider there's nothing for use_idp_credentials to resolve against at
 	// runtime, so the picker shouldn't offer that option at all here either.
-	const idpConfigured = !!enabledScimProvider;
-	const isEntraIdp = ["entra", "azure", "azuread"].includes((enabledScimProvider?.name ?? "").toLowerCase());
+	const { idpConfigured, isEntraIdp } = useIdentityProviderStatus({ skip: !supportsTokenExchangeCredentialUpdate });
 
 	const addVKConfig = ({ value: vkId, label }: { value: string; label: string }) => {
 		setLocalVKNames((prev) => ({ ...prev, [vkId]: label }));
@@ -794,19 +784,7 @@ export default function MCPClientSheet({ mcpClient, onClose, onSubmitSuccess }: 
 								resource: data.oauth_config?.resource || undefined,
 							}
 						: undefined,
-					token_exchange: shouldUpdateTokenExchange
-						? {
-								audience: data.token_exchange?.audience?.trim() || "",
-								use_idp_credentials: exchangesAsSSOApplication(data.token_exchange),
-								client_id: exchangesAsSSOApplication(data.token_exchange)
-									? undefined
-									: (data.token_exchange?.client_id ?? { value: "", ref: "" }),
-								client_secret: exchangesAsSSOApplication(data.token_exchange) ? undefined : data.token_exchange?.client_secret,
-								authorization_server_url: data.token_exchange?.authorization_server_url?.trim() || undefined,
-								scopes: tokenExchangeScopes,
-								...tokenExchangeProfilePayload(data.token_exchange),
-							}
-						: undefined,
+					token_exchange: shouldUpdateTokenExchange ? tokenExchangeUpdatePayload(data.token_exchange, tokenExchangeScopes) : undefined,
 					client_credentials:
 						supportsClientCredentialsUpdate && clientCredentialsDirty ? clientCredentialsPayload(data.client_credentials) : undefined,
 					aws_sigv4: supportsAWSSigV4Update && awsSigV4Dirty ? awsSigV4Payload(data.aws_sigv4) : undefined,
