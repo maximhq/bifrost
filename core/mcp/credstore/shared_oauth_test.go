@@ -38,7 +38,7 @@ func (f *fakeSharedOAuthProvider) ForceRefreshAccessToken(_ *schemas.BifrostCont
 	return nil
 }
 func (f *fakeSharedOAuthProvider) TokenExchangeAvailable() bool { return false }
-func (f *fakeSharedOAuthProvider) GetExchangedAccessToken(_ *schemas.BifrostContext, _ *schemas.MCPClientConfig) (string, error) {
+func (f *fakeSharedOAuthProvider) GetExchangedAccessToken(_ *schemas.BifrostContext, _ schemas.TokenExchangeTarget) (string, error) {
 	return "", nil
 }
 
