@@ -512,6 +512,7 @@ The IAM user or role needs the following permissions on your bucket:
 
 | Field | Description |
 |-------|-------------|
+| `id` | Names this bucket on the log rows it holds. Required when `object_storage_peers` is set (see below) |
 | `bucket` | S3 bucket name (supports `env.` prefix) |
 | `prefix` | Key prefix for stored objects (default: `"bifrost"`) |
 | `compress` | Legacy gzip switch, same as `"compression": "gzip"` (default: `false`) |
@@ -631,6 +632,23 @@ Restart after changing storage configuration or credentials; identity tokens ref
   }
 }
 ```
+
+#### Several regions, one logs database
+
+When deployments in different regions share a logs database and each uploads to its own bucket, give each bucket an `id` and list the other regions' buckets under `object_storage_peers`. Each log row records which bucket holds its payload, so every region can open and delete every log. A node reads from and deletes in peer buckets but never writes to them; the reachability check at startup is a single read under the peer's prefix.
+
+```json
+{
+  "logs_store": {
+    "object_storage": { "id": "ap-south-1", "type": "s3", "bucket": "bifrost-logs-mumbai", "region": "ap-south-1" },
+    "object_storage_peers": [
+      { "id": "ap-southeast-1", "type": "s3", "bucket": "bifrost-logs-singapore", "region": "ap-southeast-1" }
+    ]
+  }
+}
+```
+
+See [Multiple regions with one logs database](/enterprise/log-exports#multiple-regions-with-one-logs-database) for permissions, retention and the rules for ids.
 
 ---
 
