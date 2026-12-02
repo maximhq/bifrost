@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -131,6 +132,24 @@ func withInputResumption(ctx context.Context, params mcp.MultiRoundTripParams) c
 		ctx = context.WithValue(ctx, schemas.BifrostContextKeyMCPRoundTripID, id)
 	}
 	return ctx
+}
+
+// withCallerMeta records the caller's tools/call params._meta so core forwards it to the upstream.
+// progressToken and io.modelcontextprotocol/ keys describe the caller's own hop to Bifrost, so they stay.
+func withCallerMeta(ctx context.Context, meta *mcp.Meta) context.Context {
+	if meta == nil {
+		return ctx
+	}
+	fields := make(map[string]any, len(meta.AdditionalFields))
+	for k, v := range meta.AdditionalFields {
+		if !strings.HasPrefix(k, "io.modelcontextprotocol/") {
+			fields[k] = v
+		}
+	}
+	if len(fields) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, schemas.BifrostContextKeyMCPCallerMeta, fields)
 }
 
 func (h *MCPServerHandler) getPrompt(ctx context.Context, request mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
