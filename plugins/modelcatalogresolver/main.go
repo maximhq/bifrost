@@ -100,7 +100,7 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 	// When every candidate is gated none can serve the request, so none is recommended or picked,
 	// not even by the route's own provider: the 400 says why instead.
 	if req.RequestType == schemas.DecisionRequest && len(candidates) > 1 {
-		allowed := p.allowedForDecision(ctx, candidates)
+		allowed := p.allowedForDecision(ctx, candidates, model)
 		if len(allowed) == 0 {
 			gated := make([]string, len(candidates))
 			for i, prov := range candidates {
@@ -237,8 +237,10 @@ func ResolveProviderFromCatalog(ctx *schemas.BifrostContext, catalog *modelcatal
 // applies on each attempt. When the request may be emulated through the Responses API
 // (BifrostContextKeyCompatConvertDecisionToResponses, set by the compat plugin from its
 // convert_decision_to_responses setting or by the per-request override), a custom provider that
-// allows responses can serve it too. providers is not changed.
-func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []schemas.ModelProvider) []schemas.ModelProvider {
+// allows responses can serve it too, but only for a model compat would emulate on it: one it
+// treats as native (a supports_decisions row, or a typesafe/ name) stays a decision request,
+// which the gate refuses. providers is not changed.
+func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []schemas.ModelProvider, model string) []schemas.ModelProvider {
 	if p.live == nil {
 		return providers
 	}
@@ -247,13 +249,21 @@ func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []sch
 	for _, prov := range providers {
 		if stored, ok := p.live.Collections.Providers.Get(string(prov)); ok {
 			custom := stored.Config.CustomProviderConfig
-			if !custom.IsOperationAllowed(schemas.DecisionRequest) && !(emulated && custom.IsOperationAllowed(schemas.ResponsesRequest)) {
+			if !custom.IsOperationAllowed(schemas.DecisionRequest) && !(emulated && custom.IsOperationAllowed(schemas.ResponsesRequest) && emulatedOnCustomProvider(prov, model)) {
 				continue
 			}
 		}
 		allowed = append(allowed, prov)
 	}
 	return allowed
+}
+
+// emulatedOnCustomProvider reports whether compat's decision emulation answers model on the custom
+// provider prov through the Responses API: the rule markDecisionForEmulation applies to a custom
+// provider, whose name matches none of the built-in decision families, so only a supports_decisions
+// row or a typesafe/ model name makes the model native there.
+func emulatedOnCustomProvider(prov schemas.ModelProvider, model string) bool {
+	return !schemas.ResolveModelCaps(prov, model).SupportsDecisions(schemas.IsTypesafeModel(model))
 }
 
 // resolveProvider is ResolveProviderFromCatalog plus whether the selection was pinned by the

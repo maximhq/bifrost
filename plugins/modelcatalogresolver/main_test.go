@@ -375,6 +375,15 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			wantReason: "decision model shared-model is served by more than one provider (aaa_gated, azure); send it as provider/model, for example aaa_gated/shared-model, or add a routing rule that sets the provider",
 		},
 		{
+			name:         "under decision emulation a responses-only custom provider is no candidate for a model compat treats as native",
+			model:        "typesafe/jev-shared",
+			alsoServedBy: schemas.OpenRouter,
+			custom:       map[schemas.ModelProvider]bool{"aaa_gated": false},
+			responses:    []schemas.ModelProvider{"aaa_gated"},
+			emulated:     true,
+			wantProvider: schemas.OpenRouter,
+		},
+		{
 			name:         "decision emulation does not revive a provider that allows neither decisions nor responses",
 			model:        "shared-model",
 			custom:       map[schemas.ModelProvider]bool{"aaa_gated": false},
@@ -393,13 +402,13 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			catalog := testCatalog(t)
 			if tc.alsoServedBy != "" {
-				catalog.UpsertLive(tc.alsoServedBy, string(tc.alsoServedBy)+"-key", false, []string{"shared-model"})
+				catalog.UpsertLive(tc.alsoServedBy, string(tc.alsoServedBy)+"-key", false, []string{tc.model})
 			}
 			var live *livestore.Store
 			if tc.custom != nil {
 				live = customProvidersForTest(t, tc.custom, tc.responses...)
 				for prov := range tc.custom {
-					catalog.UpsertLive(prov, string(prov)+"-key", false, []string{"shared-model"})
+					catalog.UpsertLive(prov, string(prov)+"-key", false, []string{tc.model})
 				}
 			}
 			plugin, err := Init(catalog, live, nil)
