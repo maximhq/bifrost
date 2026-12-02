@@ -1425,6 +1425,131 @@ func TestInitiateUserOAuthFlow_RecordsTheOriginOfTheLatestSignIn(t *testing.T) {
 	assert.Empty(t, store.oauthFlows[reusedID].Origin)
 }
 
+// TestInitiateUserOAuthFlow_PreservesPendingUserAttempt verifies that repeated
+// per-user initiations (e.g. polled tool calls while the user is on the consent
+// page) keep the unexpired pending row's CSRF state, PKCE verifier, and expiry
+// unchanged, while rotating when config/redirectURI/origin/expiry changes and
+// inserting a fresh row when the existing row is already claiming.
+func TestInitiateUserOAuthFlow_PreservesPendingUserAttempt(t *testing.T) {
+	const redirectURI = "http://localhost/api/oauth/callback"
+
+	modeCases := []struct {
+		name    string
+		mode    schemas.MCPAuthMode
+		bindCtx func(context.Context) context.Context
+		origin  string
+	}{
+		{
+			name: "user_mode",
+			mode: schemas.MCPAuthModeUser,
+			bindCtx: func(base context.Context) context.Context {
+				c := schemas.NewBifrostContext(base, schemas.NoDeadline)
+				c.SetValue(schemas.BifrostContextKeyUserID, "alice")
+				return c
+			},
+			origin: tables.MCPOauthFlowOriginHome,
+		},
+		{
+			name: "vk_mode",
+			mode: schemas.MCPAuthModeVK,
+			bindCtx: func(base context.Context) context.Context {
+				c := schemas.NewBifrostContext(base, schemas.NoDeadline)
+				c.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
+				return c
+			},
+			origin: "",
+		},
+		{
+			name: "session_mode",
+			mode: schemas.MCPAuthModeSession,
+			bindCtx: func(base context.Context) context.Context {
+				c := schemas.NewBifrostContext(base, schemas.NoDeadline)
+				c.SetValue(schemas.BifrostContextKeyMCPSessionID, "sess-1")
+				return c
+			},
+			origin: "",
+		},
+	}
+
+	for _, tc := range modeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestConfigStore()
+			seedAdminOauthConfig(store, "oauth-cfg-1")
+			provider, err := NewOAuth2Provider(store, testLiveStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+			require.NoError(t, err)
+			ctx := tc.bindCtx(context.Background())
+
+			init1, flowID1, err := provider.InitiateUserOAuthFlow(ctx, "oauth-cfg-1", "mcp-client-1", redirectURI, tc.mode, tc.origin)
+			require.NoError(t, err)
+			stored1 := *store.oauthFlows[flowID1]
+
+			init2, flowID2, err := provider.InitiateUserOAuthFlow(ctx, "oauth-cfg-1", "mcp-client-1", redirectURI, tc.mode, tc.origin)
+			require.NoError(t, err)
+
+			assert.Equal(t, flowID1, flowID2)
+			assert.Equal(t, init1.State, init2.State, "pending per-user attempt must preserve CSRF state")
+			assert.Equal(t, stored1.State, store.oauthFlows[flowID2].State)
+			assert.Equal(t, stored1.CodeVerifier, store.oauthFlows[flowID2].CodeVerifier, "pending per-user attempt must preserve PKCE verifier")
+			assert.Equal(t, init1.ExpiresAt, init2.ExpiresAt, "pending per-user attempt must preserve expiry")
+		})
+	}
+
+	t.Run("rotates_when_expired_or_params_change", func(t *testing.T) {
+		store := newTestConfigStore()
+		seedAdminOauthConfig(store, "oauth-cfg-1")
+		seedAdminOauthConfig(store, "oauth-cfg-2")
+		provider, err := NewOAuth2Provider(store, testLiveStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+		require.NoError(t, err)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
+
+		init1, flowID, err := provider.InitiateUserOAuthFlow(ctx, "oauth-cfg-1", "mcp-client-1", redirectURI, schemas.MCPAuthModeUser, tables.MCPOauthFlowOriginHome)
+		require.NoError(t, err)
+		verifier1 := store.oauthFlows[flowID].CodeVerifier
+
+		// Changing redirectURI rotates credentials in place.
+		initRedirect, idRedirect, err := provider.InitiateUserOAuthFlow(ctx, "oauth-cfg-1", "mcp-client-1", "http://localhost/other/callback", schemas.MCPAuthModeUser, tables.MCPOauthFlowOriginHome)
+		require.NoError(t, err)
+		assert.Equal(t, flowID, idRedirect)
+		assert.NotEqual(t, init1.State, initRedirect.State)
+		assert.NotEqual(t, verifier1, store.oauthFlows[flowID].CodeVerifier)
+
+		// Changing oauthConfigID rotates credentials in place.
+		stateBeforeCfg := initRedirect.State
+		initCfg, idCfg, err := provider.InitiateUserOAuthFlow(ctx, "oauth-cfg-2", "mcp-client-1", "http://localhost/other/callback", schemas.MCPAuthModeUser, tables.MCPOauthFlowOriginHome)
+		require.NoError(t, err)
+		assert.Equal(t, flowID, idCfg)
+		assert.NotEqual(t, stateBeforeCfg, initCfg.State)
+
+		// Expired pending row rotates credentials in place.
+		store.oauthFlows[flowID].ExpiresAt = time.Now().Add(-time.Minute)
+		initExpired, idExpired, err := provider.InitiateUserOAuthFlow(ctx, "oauth-cfg-2", "mcp-client-1", "http://localhost/other/callback", schemas.MCPAuthModeUser, tables.MCPOauthFlowOriginHome)
+		require.NoError(t, err)
+		assert.Equal(t, flowID, idExpired)
+		assert.NotEqual(t, initCfg.State, initExpired.State)
+		assert.True(t, initExpired.ExpiresAt.After(time.Now()))
+	})
+
+	t.Run("claiming_row_is_not_reused_and_spawns_fresh_row", func(t *testing.T) {
+		store := newTestConfigStore()
+		seedAdminOauthConfig(store, "oauth-cfg-1")
+		provider, err := NewOAuth2Provider(store, testLiveStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+		require.NoError(t, err)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
+
+		init1, flowID1, err := provider.InitiateUserOAuthFlow(ctx, "oauth-cfg-1", "mcp-client-1", redirectURI, schemas.MCPAuthModeUser, "")
+		require.NoError(t, err)
+		store.oauthFlows[flowID1].Status = "claiming"
+
+		init2, flowID2, err := provider.InitiateUserOAuthFlow(ctx, "oauth-cfg-1", "mcp-client-1", redirectURI, schemas.MCPAuthModeUser, "")
+		require.NoError(t, err)
+		assert.NotEqual(t, flowID1, flowID2)
+		assert.NotEqual(t, init1.State, init2.State)
+		assert.Equal(t, "claiming", store.oauthFlows[flowID1].Status)
+	})
+}
+
 // TestPerUserOAuthSweepWorker_SweepsAbandonedSharedInstall reproduces an
 // abandoned shared-OAuth install against a real SQLite config store: the UI
 // Create flow runs InitiateOAuthFlow, which writes a pending oauth_configs row
