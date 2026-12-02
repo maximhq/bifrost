@@ -359,6 +359,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_add_model_routing_columns"}, run: migrationAddModelRoutingColumns},
 	{IDs: []string{"logs_tune_retention_autovacuum"}, run: migrationTuneRetentionAutovacuum},
 	{IDs: []string{"relay_logs_add_job_debug_widen_job_status"}, run: migrationRelayLogJobColumns},
+	{IDs: []string{"logs_add_object_store_id_column"}, run: migrationAddObjectStoreIDColumn},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -6612,6 +6613,42 @@ func retentionAutovacuumMigration(ctx context.Context, logger schemas.Logger) *m
 			return eachTable(tx, func(table string) string {
 				return "ALTER TABLE " + table + " RESET (" + strings.Join(retentionAutovacuumOptionNames(), ", ") + ")"
 			})
+		},
+	}
+}
+
+// objectStoreIDColumnModels are the tables whose payloads can be offloaded to object storage.
+var objectStoreIDColumnModels = []any{&Log{}, &MCPToolLog{}, &AgentLog{}, &RelayLog{}}
+
+// migrationAddObjectStoreIDColumn adds object_store_id, naming the bucket a row's payload went to.
+func migrationAddObjectStoreIDColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	return migrator.New(db, &opts, []*migrator.Migration{objectStoreIDColumnMigration(ctx, logger)}).Migrate()
+}
+
+func objectStoreIDColumnMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	eachTable := func(tx *gorm.DB, apply func(*gorm.DB, schemas.Logger, interface{}, string) error) error {
+		tx = tx.WithContext(ctx)
+		if err := boundDDLLockWait(tx); err != nil {
+			return err
+		}
+		for _, model := range objectStoreIDColumnModels {
+			if err := apply(tx, logger, model, "ObjectStoreID"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return &migrator.Migration{
+		ID:      "logs_add_object_store_id_column",
+		Migrate: func(tx *gorm.DB) error { return eachTable(tx, addColumnIfNotExists) },
+		Rollback: func(tx *gorm.DB) error {
+			// Dropping recorded ids would send every peer row's reads to the local bucket.
+			if err := refuseRollbackWhileRecorded(tx.WithContext(ctx), "logs_add_object_store_id_column", objectStoreIDColumnModels, "object_store_id"); err != nil {
+				return err
+			}
+			return eachTable(tx, dropColumnIfExists)
 		},
 	}
 }

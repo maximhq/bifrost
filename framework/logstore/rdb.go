@@ -1803,7 +1803,7 @@ func (s *RDBLogStore) listSelectColumns() string {
 		"is_large_payload_request", "is_large_payload_response",
 		"prompt_tokens", "completion_tokens", "total_tokens",
 		"cached_read_tokens",
-		"has_object", "content_hidden",
+		"has_object", "content_hidden", "object_store_id",
 		"service_tier", "speed", "inference_geo",
 		"created_at",
 		// guardrail_debug holds only sanitized rule metadata (never matched
@@ -1922,7 +1922,7 @@ var billingScalarColumns = []string{
 	// calculateBatchAggregateCost has nothing to reprice a mixed-model batch from.
 	"batch_debug",
 	// Whether the payload was offloaded, and whether it can ever be fetched back.
-	"has_object", "content_hidden",
+	"has_object", "content_hidden", "object_store_id",
 	// Served tier: scales every token rate.
 	"service_tier", "speed", "inference_geo",
 }

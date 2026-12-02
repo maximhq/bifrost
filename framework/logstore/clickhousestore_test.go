@@ -2583,3 +2583,45 @@ FROM (SELECT number * %d + %d AS n FROM numbers(%d))`,
 		require.EqualValues(b, rowsSent, flagged, "every row sent must be a fresh row flagged once")
 	})
 }
+
+// TestClickHouseMarkHasObjectRecordsStoreID: the batched flip writes the store id with has_object, re-inserts a row
+// only when the id changes, and leaves the column unset for a mark without one.
+func TestClickHouseMarkHasObjectRecordsStoreID(t *testing.T) {
+	store := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	ts := time.Now().Add(-24 * time.Hour).Truncate(time.Millisecond)
+	for _, id := range []string{"store-eu", "store-none", "store-moved"} {
+		require.NoError(t, store.CreateIfNotExists(ctx, chTestLog(id, ts)))
+	}
+
+	_, err := store.MarkHasObject(ctx, "logs", []HasObjectMark{
+		{ID: "store-eu", Timestamp: ts, StoreID: "eu"},
+		{ID: "store-none", Timestamp: ts},
+		{ID: "store-moved", Timestamp: ts, StoreID: "eu"},
+	})
+	require.NoError(t, err)
+	for id, want := range map[string]string{"store-eu": "eu", "store-moved": "eu"} {
+		row, err := store.FindByID(ctx, id)
+		require.NoError(t, err)
+		assert.True(t, row.HasObject, id)
+		require.NotNil(t, row.ObjectStoreID, id)
+		assert.Equal(t, want, *row.ObjectStoreID, id)
+	}
+	none, err := store.FindByID(ctx, "store-none")
+	require.NoError(t, err)
+	assert.True(t, none.HasObject)
+	assert.Nil(t, none.ObjectStoreID, "a mark without a store id leaves the column unset")
+
+	sameVer := chRowVer(t, store, "store-eu")
+	movedVer := chRowVer(t, store, "store-moved")
+	_, err = store.MarkHasObject(ctx, "logs", []HasObjectMark{
+		{ID: "store-eu", Timestamp: ts, StoreID: "eu"},
+		{ID: "store-moved", Timestamp: ts, StoreID: "us"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, sameVer, chRowVer(t, store, "store-eu"), "the same store id does not re-insert the row")
+	assert.NotEqual(t, movedVer, chRowVer(t, store, "store-moved"), "a new store id does")
+	moved, err := store.FindByID(ctx, "store-moved")
+	require.NoError(t, err)
+	assert.Equal(t, "us", *moved.ObjectStoreID)
+}
