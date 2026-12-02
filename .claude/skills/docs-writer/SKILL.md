@@ -158,8 +158,8 @@ grep -n 'func.*create\|func.*update\|func.*delete\|func.*get' transports/bifrost
 | Handler File | Route Prefix | Operations |
 |---|---|---|
 | `governance.go` | `/api/governance/virtual-keys` | CRUD virtual keys |
-| `governance.go` | `/api/governance/teams` | CRUD teams |
-| `governance.go` | `/api/governance/customers` | CRUD customers |
+| `entities.go` | `/api/governance/entity-types` | GET entity types |
+| `entities.go` | `/api/governance/entities/{entity_type}` | CRUD records of any entity type (teams, customers, custom types) and their links |
 | `routing.go` | `/api/routing/rules` | CRUD routing rules |
 | `routing.go` | `/api/routing/complexity-analyzer-config` | GET/PUT/reset complexity analyzer config |
 | `governance.go` | `/api/governance/model-configs` | CRUD model configs |

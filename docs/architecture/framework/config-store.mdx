@@ -102,7 +102,7 @@ The ConfigStore manages a variety of data models, which are defined as GORM tabl
 - `TableVirtualKey`: Represents a virtual key with its associated governance rules, keys, and metadata.
 - `TableProvider` & `TableKey`: Store provider-specific configurations and the physical API keys.
 - `TableBudget` & `TableRateLimit`: Define spending limits and request rate limits for governance.
-- `TableCustomer` & `TableTeam`: Enable multi-tenant configurations.
+- `TableEntityType`, `TableEntity` & `TableEntityLink`: The organization: entity types (team, customer and custom types), their records and the links between records.
 - `TableModelPricing`: Caches model pricing information for cost calculation.
 - `TablePlugin`: Stores configuration for loaded plugins.
 
