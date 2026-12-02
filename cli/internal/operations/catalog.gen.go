@@ -422,6 +422,7 @@ var Catalog = []Operation{
 	{ID: "initiateMCPClientVerification", Method: "POST", Path: "/api/mcp/client/{id}/initiate-verification", Summary: "Initiate verification for a pending MCP client", Tags: []string{"MCP", "OAuth"}, Deprecated: false},
 	{ID: "inspectRequest", Method: "POST", Path: "/inspect", Summary: "Inspect a request without forwarding it", Tags: []string{"Infrastructure"}, Deprecated: false},
 	{ID: "inspect_agent_post", Method: "POST", Path: "/api/agents/inspect", Summary: "Inspect agent card", Tags: []string{"Agent Gateway"}, Deprecated: false},
+	{ID: "inspect_saved_agent_post", Method: "POST", Path: "/api/agents/{name}/inspect", Summary: "Inspect saved agent card", Tags: []string{"Agent Gateway"}, Deprecated: false},
 	{ID: "isAuthEnabled", Method: "GET", Path: "/api/session/is-auth-enabled", Summary: "Check if authentication is enabled", Tags: []string{"Session"}, Deprecated: false},
 	{ID: "issueWSTicket", Method: "POST", Path: "/api/session/ws-ticket", Summary: "Issue WebSocket ticket", Tags: []string{"Session"}, Deprecated: false},
 	{ID: "langchainAnthropicCountTokens", Method: "POST", Path: "/langchain/anthropic/v1/messages/count_tokens", Summary: "Count tokens (LangChain - Anthropic format)", Tags: []string{"LangChain Integration"}, Deprecated: false},
