@@ -581,6 +581,15 @@ false
 {{- if hasKey .Values.bifrost.client "mcpClientMetadataUrl" }}
 {{- $_ := set $client "mcp_client_metadata_url" .Values.bifrost.client.mcpClientMetadataUrl }}
 {{- end }}
+{{- if .Values.bifrost.client.mcpOAuthClientName }}
+{{- $_ := set $client "mcp_oauth_client_name" .Values.bifrost.client.mcpOAuthClientName }}
+{{- end }}
+{{- if .Values.bifrost.client.mcpOAuthClientUri }}
+{{- $_ := set $client "mcp_oauth_client_uri" .Values.bifrost.client.mcpOAuthClientUri }}
+{{- end }}
+{{- if .Values.bifrost.client.mcpOAuthLogoUri }}
+{{- $_ := set $client "mcp_oauth_logo_uri" .Values.bifrost.client.mcpOAuthLogoUri }}
+{{- end }}
 {{- if hasKey .Values.bifrost.client "bifrostUrl" }}
 {{- $_ := set $client "bifrost_url" .Values.bifrost.client.bifrostUrl }}
 {{- end }}

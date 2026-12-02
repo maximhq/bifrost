@@ -523,6 +523,21 @@
           ],
           "description": "Full HTTPS URL where you host Bifrost's Client ID Metadata Document, for upstream MCP servers that cannot reach Bifrost. Bifrost presents it as its client_id. Publish the document served at /api/oauth/client-metadata.json there unchanged: its client_id must equal this URL with the scheme and host lowercased and a default :443 port removed, the form Bifrost presents, and its redirect_uris keep Bifrost's callback under mcp_external_client_url. Unset, the document is served under mcp_external_client_url. Must have a path, and no query or fragment. Supports env var syntax: \"env.MY_VAR\"."
         },
+        "mcp_oauth_client_name": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Name Bifrost presents as its client_name to upstream MCP authorization servers, in its Client ID Metadata Document and in dynamic client registration. At most 255 bytes of UTF-8, with no control characters. Unset, it is \"Bifrost MCP Gateway\". A dynamic registration keeps the name it was made with, and a copy of the document hosted at mcp_client_metadata_url must be published again after a change."
+        },
+        "mcp_oauth_client_uri": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization servers. At most 512 bytes, with no userinfo or fragment. Unset, the Client ID Metadata Document uses mcp_external_client_url, or the URL the document was requested on when that is unset too, and dynamic client registration sends none."
+        },
+        "mcp_oauth_logo_uri": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization servers, which load it on their consent page. At most 512 bytes, with no userinfo or fragment. Unset, none is sent."
+        },
         "skills_external_client_url": {
           "anyOf": [
             {
