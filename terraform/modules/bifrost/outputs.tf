@@ -23,3 +23,23 @@ output "config_json" {
   value       = local.config_json
   sensitive   = true
 }
+
+output "setup_token" {
+  description = "Generated bootstrap token for the first admin account (only when generate_secrets is true and no token was provided in config_json or via var.setup_token)."
+  # When the base config_json already contains a setup_token the sub-module
+  # generates nothing; returning the generated value would be null anyway, so
+  # we short-circuit to null explicitly to make the invariant testable.
+  value = (local.base_has.setup_token && var.setup_token == null) ? null : try(coalesce(
+    try(module.aws[0].setup_token, null),
+    try(module.gcp[0].setup_token, null),
+  ), null)
+  sensitive = true
+}
+
+output "database_endpoint" {
+  description = "Connection endpoint of the managed PostgreSQL database (only when create_database is true). AWS: host:port. GCP: the Cloud SQL connection name."
+  value = try(coalesce(
+    try(module.aws[0].database_endpoint, null),
+    try(module.gcp[0].database_endpoint, null),
+  ), null)
+}

@@ -203,3 +203,10 @@ variable "generate_secrets" {
   type        = bool
   default     = false
 }
+
+variable "setup_token" {
+  description = "Bootstrap token for the first admin account. When set, it is used as-is in config_json and no token is generated or stored in Secret Manager. When null and generate_secrets is true, a token is generated, stored in Secret Manager as BIFROST_SETUP_TOKEN, and returned in the output."
+  type        = string
+  default     = null
+  sensitive   = true
+}
