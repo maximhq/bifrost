@@ -10,35 +10,43 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
 
-func seedScores(t *testing.T, rows map[string]modelScore) {
-	t.Setenv(artificialAnalysisAPIKeyEnv, "test-key")
-	aaScores.mu.Lock()
-	aaScores.byKey = rows
-	aaScores.fetchedAt = time.Now()
-	aaScores.attempted = time.Now()
-	aaScores.mu.Unlock()
-	t.Cleanup(func() {
-		aaScores.mu.Lock()
-		aaScores.byKey = nil
-		aaScores.fetchedAt = time.Time{}
-		aaScores.attempted = time.Time{}
-		aaScores.mu.Unlock()
-	})
+// newTestScoreIndex builds an enabled score index over a fresh live store,
+// seeded with rows and marked fresh so no refresh starts on its own.
+func newTestScoreIndex(tb testing.TB, rows map[string]modelScore) *modelScoreIndex {
+	tb.Helper()
+	live, err := livestore.New()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(live.Close)
+	tb.Setenv(artificialAnalysisAPIKeyEnv, "test-key")
+	idx, err := newModelScoreIndex(live)
+	if err != nil || idx == nil {
+		tb.Fatalf("expected an enabled index, got %v, %v", idx, err)
+	}
+	// Point the endpoints at an address that refuses connections, so a test
+	// that forgets serveScores can never reach the network.
+	idx.url, idx.freeURL = "http://127.0.0.1:0/models", "http://127.0.0.1:0/models/free"
+	for key, score := range rows {
+		idx.scores.Put(key, score)
+	}
+	idx.fetchedAt, idx.attempted = time.Now(), time.Now()
+	return idx
 }
 
 func testScore(intelligence, coding, tps float64) modelScore {
 	return modelScore{Intelligence: &intelligence, Coding: &coding, TokensPerSec: &tps}
 }
 
-// serveScores points both score endpoints at a local server for the test.
-func serveScores(t *testing.T, handler http.HandlerFunc) {
+// serveScores points both score endpoints of idx at a local server.
+func serveScores(t *testing.T, idx *modelScoreIndex, handler http.HandlerFunc) {
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	prevURL, prevFree := aaScoresURL, aaScoresFreeURL
-	aaScoresURL, aaScoresFreeURL = server.URL+"/models", server.URL+"/models/free"
-	t.Cleanup(func() { aaScoresURL, aaScoresFreeURL = prevURL, prevFree })
+	idx.url, idx.freeURL = server.URL+"/models", server.URL+"/models/free"
 }
 
 // scorePage renders one page of the endpoint's payload with rows
@@ -52,8 +60,8 @@ func scorePage(first, count, page, totalPages int) string {
 		strings.Join(rows, ","), page, totalPages, page < totalPages)
 }
 
-func TestBenchmarksForModel_ResolvesProviderAndEffortForms(t *testing.T) {
-	seedScores(t, map[string]modelScore{
+func TestModelScoreIndex_ResolvesProviderAndEffortForms(t *testing.T) {
+	idx := newTestScoreIndex(t, map[string]modelScore{
 		"claude-opus-5":      testScore(54.1, 47.3, 59.1),
 		"claude-opus-5-high": testScore(52.0, 45.1, 49.7),
 		"grok-4-6":           testScore(50.6, 44.0, 60.4),
@@ -77,7 +85,7 @@ func TestBenchmarksForModel_ResolvesProviderAndEffortForms(t *testing.T) {
 		{"alias resolves a deployment name", "my-deployment", schemas.Ptr("gpt-oss-120b"), 45.0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := benchmarksForModel(tc.model, tc.alias)
+			got := idx.benchmarksFor(tc.model, tc.alias)
 			if got == nil || got.Intelligence == nil {
 				t.Fatalf("expected a score for %q, got %#v", tc.model, got)
 			}
@@ -90,46 +98,46 @@ func TestBenchmarksForModel_ResolvesProviderAndEffortForms(t *testing.T) {
 		})
 	}
 
-	if got := benchmarksForModel("some-unscored-model", nil); got != nil {
+	if got := idx.benchmarksFor("some-unscored-model", nil); got != nil {
 		t.Fatalf("an unscored model must report no benchmarks, got %#v", got)
 	}
 }
 
-func TestBenchmarksForModel_DisabledWithoutKey(t *testing.T) {
-	seedScores(t, map[string]modelScore{"claude-opus-5": testScore(54.1, 47.3, 59.1)})
-	t.Setenv(artificialAnalysisAPIKeyEnv, "")
-	// Make the snapshot stale so an enabled index would start a refresh.
-	aaScores.mu.Lock()
-	aaScores.fetchedAt, aaScores.attempted = time.Time{}, time.Time{}
-	aaScores.mu.Unlock()
+func TestModelScoreIndex_DisabledWithoutKey(t *testing.T) {
+	live, err := livestore.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(live.Close)
+	t.Setenv(artificialAnalysisAPIKeyEnv, " ")
 
+	h := NewInferenceHandler(nil, nil, &lib.Config{LiveStore: live})
+	if h.scores != nil {
+		t.Fatalf("no score index may exist without a key")
+	}
 	resp := &schemas.BifrostListModelsResponse{Data: []schemas.Model{{ID: "anthropic/claude-opus-5"}}}
-	attachModelBenchmarks(resp)
+	h.scores.attachList(resp)
 	retrieved := schemas.Model{ID: "claude-opus-5"}
-	attachModelBenchmark(&retrieved)
-	if got := resp.Data[0].Benchmarks; got != nil {
-		t.Fatalf("no score source may be consulted without a key, got %#v", got)
+	h.scores.attach(&retrieved)
+	if resp.Data[0].Benchmarks != nil || retrieved.Benchmarks != nil {
+		t.Fatalf("no score source may be consulted without a key")
 	}
-	if retrieved.Benchmarks != nil {
-		t.Fatalf("no score source may be consulted without a key, got %#v", retrieved.Benchmarks)
-	}
-	aaScores.mu.RLock()
-	attempted, refreshing := aaScores.attempted, aaScores.refreshing
-	aaScores.mu.RUnlock()
-	if !attempted.IsZero() || refreshing {
-		t.Fatalf("no score request may be started without a key")
+
+	t.Setenv(artificialAnalysisAPIKeyEnv, "test-key")
+	if h := NewInferenceHandler(nil, nil, &lib.Config{LiveStore: live}); h.scores == nil {
+		t.Fatalf("the key must turn the score index on")
 	}
 }
 
-func TestAttachModelBenchmarks_FillsListAndKeepsExisting(t *testing.T) {
-	seedScores(t, map[string]modelScore{"gpt-4o": testScore(41.2, 33.0, 120.5)})
+func TestModelScoreIndex_FillsListAndKeepsExisting(t *testing.T) {
+	idx := newTestScoreIndex(t, map[string]modelScore{"gpt-4o": testScore(41.2, 33.0, 120.5)})
 	preset := &schemas.ModelBenchmarks{Source: "provider"}
 	resp := &schemas.BifrostListModelsResponse{Data: []schemas.Model{
 		{ID: "openai/gpt-4o"},
 		{ID: "azure/gpt-4o", Benchmarks: preset},
 	}}
 
-	attachModelBenchmarks(resp)
+	idx.attachList(resp)
 
 	got := resp.Data[0].Benchmarks
 	if got == nil || got.Intelligence == nil || *got.Intelligence != 41.2 {
@@ -147,8 +155,72 @@ func TestAttachModelBenchmarks_FillsListAndKeepsExisting(t *testing.T) {
 
 	// The response must not share memory with the index.
 	*got.Intelligence = 0
-	if again := benchmarksForModel("gpt-4o", nil); again == nil || *again.Intelligence != 41.2 {
+	if again := idx.benchmarksFor("gpt-4o", nil); again == nil || *again.Intelligence != 41.2 {
 		t.Fatalf("mutating a response must not change the index, got %#v", again)
+	}
+}
+
+func TestModelScoreIndexFetch_WalksPagesAndFallsBackToFreeEndpoint(t *testing.T) {
+	var requests []string
+	idx := newTestScoreIndex(t, nil)
+	idx.apiKey = "tier-key"
+	serveScores(t, idx, func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.RequestURI())
+		if r.Header.Get(aaScoresHeaderName) != "tier-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/models" {
+			// The key's tier does not cover the full endpoint.
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		page := 1
+		fmt.Sscanf(r.URL.Query().Get("page"), "%d", &page)
+		fmt.Fprint(w, scorePage((page-1)*200, 200, page, 3))
+	})
+
+	rows, err := idx.fetch()
+	if err != nil {
+		t.Fatalf("fetch must succeed through the free endpoint: %v", err)
+	}
+	if len(rows) != 600 {
+		t.Fatalf("every page must be collected, got %d rows", len(rows))
+	}
+	want := []string{"/models", "/models/free", "/models/free?page=2", "/models/free?page=3"}
+	if strings.Join(requests, " ") != strings.Join(want, " ") {
+		t.Fatalf("expected requests %v, got %v", want, requests)
+	}
+}
+
+func TestModelScoreIndexRefresh_PublishesFullPayloadAndIgnoresShortOne(t *testing.T) {
+	idx := newTestScoreIndex(t, map[string]modelScore{"claude-opus-5": testScore(54.1, 47.3, 59.1)})
+	rows := 3
+	serveScores(t, idx, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, scorePage(0, rows, 1, 1))
+	})
+
+	idx.refresh()
+	if _, ok := idx.scores.Get("claude-opus-5"); !ok {
+		t.Fatalf("a short payload must not remove the stored rows")
+	}
+	if _, ok := idx.scores.Get("slug-0"); ok {
+		t.Fatalf("rows from a short payload must not be published")
+	}
+
+	rows = aaScoresMinRows
+	idx.refresh()
+	if got := idx.benchmarksFor("slug-63", nil); got == nil || got.Intelligence == nil || *got.Intelligence != 63 {
+		t.Fatalf("a full payload must be published, got %#v", got)
+	}
+	if _, ok := idx.scores.Get("claude-opus-5"); !ok {
+		t.Fatalf("rows missing from a refresh stay until their expiry")
+	}
+	idx.mu.Lock()
+	fetchedAt, refreshing := idx.fetchedAt, idx.refreshing
+	idx.mu.Unlock()
+	if refreshing || time.Since(fetchedAt) > time.Minute {
+		t.Fatalf("a successful refresh must be recorded, fetchedAt=%v refreshing=%v", fetchedAt, refreshing)
 	}
 }
 
@@ -192,53 +264,6 @@ func TestScoreRowsFromPayload_ParsesEndpointShape(t *testing.T) {
 	}
 }
 
-func TestFetchAAScores_WalksPagesAndFallsBackToFreeEndpoint(t *testing.T) {
-	var requests []string
-	serveScores(t, func(w http.ResponseWriter, r *http.Request) {
-		requests = append(requests, r.URL.RequestURI())
-		if r.Header.Get(aaScoresHeaderName) != "tier-key" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		if r.URL.Path == "/models" {
-			// The key's tier does not cover the full endpoint.
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		page := 1
-		fmt.Sscanf(r.URL.Query().Get("page"), "%d", &page)
-		fmt.Fprint(w, scorePage((page-1)*200, 200, page, 3))
-	})
-
-	rows, err := fetchAAScores("tier-key")
-	if err != nil {
-		t.Fatalf("fetch must succeed through the free endpoint: %v", err)
-	}
-	if len(rows) != 600 {
-		t.Fatalf("every page must be collected, got %d rows", len(rows))
-	}
-	want := []string{"/models", "/models/free", "/models/free?page=2", "/models/free?page=3"}
-	if strings.Join(requests, " ") != strings.Join(want, " ") {
-		t.Fatalf("expected requests %v, got %v", want, requests)
-	}
-}
-
-func TestModelScoreIndexRefresh_KeepsSnapshotOnShortPayload(t *testing.T) {
-	seedScores(t, map[string]modelScore{"claude-opus-5": testScore(54.1, 47.3, 59.1)})
-	serveScores(t, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, scorePage(0, 3, 1, 1))
-	})
-
-	aaScores.refresh("test-key")
-
-	if _, ok := aaScores.lookup("claude-opus-5"); !ok {
-		t.Fatalf("a short payload must not replace the previous snapshot")
-	}
-	if _, ok := aaScores.lookup("slug-0"); ok {
-		t.Fatalf("rows from a short payload must not be published")
-	}
-}
-
 func TestMorePages_WalksEveryPageThenStops(t *testing.T) {
 	payload := &aaModelsResponse{Pagination: &aaPagination{Page: 1, TotalPages: 4, HasMore: true}}
 
@@ -255,4 +280,36 @@ func TestMorePages_WalksEveryPageThenStops(t *testing.T) {
 	if morePages(&aaModelsResponse{}, 2) {
 		t.Fatalf("an unpaginated payload must not request a second page")
 	}
+}
+
+// BenchmarkModelScoreIndexAttachList measures the list-models cost: off (no
+// key, a nil index) and on with a 500-model listing against a scored catalog.
+func BenchmarkModelScoreIndexAttachList(b *testing.B) {
+	models := make([]schemas.Model, 500)
+	for i := range models {
+		models[i].ID = fmt.Sprintf("openai/slug-%d", i*2)
+	}
+	resp := &schemas.BifrostListModelsResponse{Data: models}
+
+	b.Run("off", func(b *testing.B) {
+		var idx *modelScoreIndex
+		b.ReportAllocs()
+		for b.Loop() {
+			idx.attachList(resp)
+		}
+	})
+	b.Run("on", func(b *testing.B) {
+		rows := make(map[string]modelScore, 700)
+		for i := range 700 {
+			rows[fmt.Sprintf("slug-%d", i)] = testScore(float64(i), float64(i), 10)
+		}
+		idx := newTestScoreIndex(b, rows)
+		b.ReportAllocs()
+		for b.Loop() {
+			for i := range resp.Data {
+				resp.Data[i].Benchmarks = nil
+			}
+			idx.attachList(resp)
+		}
+	})
 }

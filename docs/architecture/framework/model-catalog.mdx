@@ -58,7 +58,7 @@ The Model Catalog maintains a pool of available models for each provider, popula
 
 #### Capability scores on list models
 
-The HTTP gateway can add independent capability scores from [Artificial Analysis](https://artificialanalysis.ai) to every model returned by `GET /v1/models` and `GET /v1/models/{model}`. The feature is off by default: set the `BIFROST_ARTIFICIAL_ANALYSIS_API_KEY` environment variable on the Bifrost process to turn it on.
+The HTTP gateway can add independent capability scores from [Artificial Analysis](https://artificialanalysis.ai) to every model returned by `GET /v1/models` and `GET /v1/models/{model}`. The feature is off by default: set the `BIFROST_ARTIFICIAL_ANALYSIS_API_KEY` environment variable on the Bifrost process to turn it on. The variable is read at startup, so restart Bifrost after setting or changing it.
 
 ```bash
 export BIFROST_ARTIFICIAL_ANALYSIS_API_KEY="aa_..."

@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
 )
 
 // Independent model capability scores for /v1/models.
@@ -23,9 +25,9 @@ import (
 // client against a shared daily quota, and gives every consumer reading
 // /v1/models the same numbers.
 //
-// Enabled by the artificialAnalysisAPIKeyEnv environment variable. Unset means
-// no score request leaves the gateway and the field is simply absent, never
-// fabricated.
+// Enabled by the artificialAnalysisAPIKeyEnv environment variable, read when
+// the inference handler is built. Unset means no score index exists, no score
+// request leaves the gateway and the field is simply absent, never fabricated.
 
 // artificialAnalysisAPIKeyEnv names the environment variable holding the
 // Artificial Analysis API key that turns score enrichment on.
@@ -42,17 +44,24 @@ const (
 	aaScoresRetryWait  = 5 * time.Minute
 	aaScoresMaxPages   = 12
 	aaScoresHeaderName = "x-api-key"
+	// aaScoresRowTTL is how long a score row outlives the refresh that wrote
+	// it. Every successful refresh rewrites the rows it received, so a row
+	// expires only when the publisher drops the model or refreshes keep
+	// failing for a day.
+	aaScoresRowTTL = 4 * aaScoresTTL
+	// modelScoresTable is the live-store table the score rows live in.
+	modelScoresTable = "model_capability_scores"
 )
 
 // Score endpoints. The free endpoint serves the public subset of the same
 // shape and accepts any tier's key, so a key whose tier does not cover the
 // full endpoint (403) still gets the headline indices and median speed.
-// Variables rather than constants so tests can point them at a local server.
-var (
+const (
 	aaScoresURL     = "https://artificialanalysis.ai/api/v2/language/models"
 	aaScoresFreeURL = "https://artificialanalysis.ai/api/v2/language/models/free"
 )
 
+// modelScore is one score row. Values are never changed after they are stored.
 type modelScore struct {
 	Intelligence *float64
 	Coding       *float64
@@ -60,62 +69,85 @@ type modelScore struct {
 	TokensPerSec *float64
 }
 
+// modelScoreIndex holds the score rows, keyed by the publisher's folded slug,
+// in a live-store table, and refreshes them in the background. A nil index
+// means the feature is off.
 type modelScoreIndex struct {
-	mu         sync.RWMutex
-	byKey      map[string]modelScore
+	apiKey  string
+	url     string
+	freeURL string
+	scores  *livestore.Table[string, modelScore]
+	mu      sync.Mutex
+
+	// fetchedAt, attempted and refreshing schedule the background refresh.
 	fetchedAt  time.Time
 	attempted  time.Time
 	refreshing bool
 }
 
-var aaScores = &modelScoreIndex{}
-
-func artificialAnalysisAPIKey() string {
-	return strings.TrimSpace(os.Getenv(artificialAnalysisAPIKeyEnv))
+// newModelScoreIndex returns the score index when the API key is set, and nil
+// without it.
+func newModelScoreIndex(live *livestore.Store) (*modelScoreIndex, error) {
+	apiKey := strings.TrimSpace(os.Getenv(artificialAnalysisAPIKeyEnv))
+	if apiKey == "" {
+		return nil, nil
+	}
+	if live == nil {
+		return nil, fmt.Errorf("model capability scores: %w", livestore.ErrNoLiveStore)
+	}
+	scores, err := live.NewTable[string, modelScore](context.Background(), modelScoresTable, livestore.WithTTL(aaScoresRowTTL))
+	if err != nil {
+		return nil, err
+	}
+	return &modelScoreIndex{apiKey: apiKey, url: aaScoresURL, freeURL: aaScoresFreeURL, scores: scores}, nil
 }
 
-// attachModelBenchmarks fills Model.Benchmarks on every listed model that does
-// not already carry them. A no-op when no score source is configured.
-func attachModelBenchmarks(resp *schemas.BifrostListModelsResponse) {
-	if resp == nil || artificialAnalysisAPIKey() == "" {
+// attachList fills Model.Benchmarks on every listed model that does not
+// already carry them. A no-op on a nil index.
+func (idx *modelScoreIndex) attachList(resp *schemas.BifrostListModelsResponse) {
+	if idx == nil || resp == nil {
 		return
 	}
+	idx.ensureFresh()
 	for i := range resp.Data {
-		attachModelBenchmark(&resp.Data[i])
+		idx.attachModel(&resp.Data[i])
 	}
 }
 
-// attachModelBenchmark fills Model.Benchmarks on a single model when absent.
-func attachModelBenchmark(model *schemas.Model) {
-	if model == nil || model.Benchmarks != nil {
+// attach fills Model.Benchmarks on a single model when absent. A no-op on a
+// nil index.
+func (idx *modelScoreIndex) attach(model *schemas.Model) {
+	if idx == nil || model == nil {
+		return
+	}
+	idx.ensureFresh()
+	idx.attachModel(model)
+}
+
+func (idx *modelScoreIndex) attachModel(model *schemas.Model) {
+	if model.Benchmarks != nil {
 		return
 	}
 	_, modelName := schemas.ParseModelString(model.ID, "")
-	model.Benchmarks = benchmarksForModel(modelName, model.Alias)
+	model.Benchmarks = idx.benchmarksFor(modelName, model.Alias)
 }
 
-// benchmarksForModel resolves scores through the candidate forms of the model
-// id and its alias. Effort-suffixed candidates are tried before the stripped
-// base name: the publisher scores effort tiers separately and the tier is what
-// a caller actually selects.
-func benchmarksForModel(model string, alias *string) *schemas.ModelBenchmarks {
-	apiKey := artificialAnalysisAPIKey()
-	if apiKey == "" {
-		return nil
-	}
-	aaScores.ensureFresh(apiKey)
-	names := modelResolutionCandidates(model)
+// benchmarksFor resolves scores through the candidate forms of the model id
+// and its alias. Effort-suffixed candidates are tried before the stripped base
+// name: the publisher scores effort tiers separately and the tier is what a
+// caller actually selects.
+func (idx *modelScoreIndex) benchmarksFor(model string, alias *string) *schemas.ModelBenchmarks {
+	var buf [2 * maxResolutionCandidates]string
+	names := appendResolutionCandidates(buf[:0], model)
 	if alias != nil && *alias != "" {
-		names = append(names, modelResolutionCandidates(*alias)...)
+		names = appendResolutionCandidates(names, *alias)
 	}
-	seen := map[string]bool{}
-	for _, cand := range names {
+	for i, cand := range names {
 		key := scoreKey(cand)
-		if key == "" || seen[key] {
+		if key == "" || slices.Contains(names[:i], cand) {
 			continue
 		}
-		seen[key] = true
-		if score, ok := aaScores.lookup(key); ok {
+		if score, ok := idx.scores.Get(key); ok {
 			return &schemas.ModelBenchmarks{
 				Intelligence:          cloneScore(score.Intelligence),
 				Coding:                cloneScore(score.Coding),
@@ -202,18 +234,21 @@ func lastPathSegment(model string) string {
 	return model
 }
 
-// modelResolutionCandidates lists the benchmark lookup forms of a model id,
-// most specific first: as reported, marker-stripped, inner org prefix dropped,
-// and the family-first Claude spelling. Used only to attach attributed
-// benchmark scores.
-func modelResolutionCandidates(model string) []string {
+// maxResolutionCandidates is how many forms appendResolutionCandidates adds.
+const maxResolutionCandidates = 5
+
+// appendResolutionCandidates appends the benchmark lookup forms of a model id
+// to dst, most specific first: as reported, marker-stripped, inner org prefix
+// dropped, and the family-first Claude spelling. Used only to attach
+// attributed benchmark scores.
+func appendResolutionCandidates(dst []string, model string) []string {
 	segment := lastPathSegment(model)
 	stripped := stripTrailingModelMarkers(segment)
-	cands := []string{model, stripTrailingModelMarkers(model), segment, stripped}
+	dst = append(dst, model, stripTrailingModelMarkers(model), segment, stripped)
 	if swapped := swapClaudeVersionFamily(stripped); swapped != "" {
-		cands = append(cands, swapped)
+		dst = append(dst, swapped)
 	}
-	return cands
+	return dst
 }
 
 // cloneScore copies a score so a response never shares memory with the index.
@@ -224,17 +259,10 @@ func cloneScore(value *float64) *float64 {
 	return new(*value)
 }
 
-func (idx *modelScoreIndex) lookup(key string) (modelScore, bool) {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	score, ok := idx.byKey[key]
-	return score, ok
-}
-
 // ensureFresh refreshes in the background: a list-models request never waits
 // on a third-party endpoint. The first request after boot therefore reports no
 // scores, and the next one has them.
-func (idx *modelScoreIndex) ensureFresh(apiKey string) {
+func (idx *modelScoreIndex) ensureFresh() {
 	now := time.Now()
 	idx.mu.Lock()
 	stale := now.Sub(idx.fetchedAt) >= aaScoresTTL
@@ -246,23 +274,25 @@ func (idx *modelScoreIndex) ensureFresh(apiKey string) {
 	idx.refreshing = true
 	idx.attempted = now
 	idx.mu.Unlock()
-	go idx.refresh(apiKey)
+	go idx.refresh()
 }
 
-// refresh fetches the score catalog and swaps it in. A short payload is a
-// stub, a truncated mirror or an intercepted transport: the previous snapshot
-// is kept rather than pinning the catalog to a handful of scores for a whole
-// TTL.
-func (idx *modelScoreIndex) refresh(apiKey string) {
-	rows, err := fetchAAScores(apiKey)
+// refresh fetches the score catalog and writes it to the table. A short
+// payload is a stub, a truncated mirror or an intercepted transport: it is
+// discarded and the rows already stored stay in place.
+func (idx *modelScoreIndex) refresh() {
+	rows, err := idx.fetch()
+	if err == nil && len(rows) >= aaScoresMinRows {
+		for key, score := range rows {
+			idx.scores.Put(key, score)
+		}
+	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	idx.refreshing = false
-	if err != nil || len(rows) < aaScoresMinRows {
-		return
+	if err == nil && len(rows) >= aaScoresMinRows {
+		idx.fetchedAt = time.Now()
 	}
-	idx.byKey = rows
-	idx.fetchedAt = time.Now()
 }
 
 type aaModelsResponse struct {
@@ -288,14 +318,16 @@ type aaPagination struct {
 	HasMore    bool `json:"has_more"`
 }
 
-func fetchAAScores(apiKey string) (map[string]modelScore, error) {
-	baseURL := aaScoresURL
-	payload, err := fetchAAPayload(apiKey, baseURL, 1)
+// fetch reads every page of the score catalog. The rows map is working state
+// of this one refresh.
+func (idx *modelScoreIndex) fetch() (map[string]modelScore, error) {
+	baseURL := idx.url
+	payload, err := fetchAAPayload(idx.apiKey, baseURL, 1)
 	// 403 means the key is valid but its tier does not cover this endpoint;
 	// the free endpoint serves the public subset of the same shape.
 	if scoreErr, ok := err.(*scoreFetchError); ok && scoreErr.status == http.StatusForbidden {
-		baseURL = aaScoresFreeURL
-		payload, err = fetchAAPayload(apiKey, baseURL, 1)
+		baseURL = idx.freeURL
+		payload, err = fetchAAPayload(idx.apiKey, baseURL, 1)
 	}
 	if err != nil {
 		return nil, err
@@ -304,7 +336,7 @@ func fetchAAScores(apiKey string) (map[string]modelScore, error) {
 	// aaScoresMaxPages bounds the walk so a publisher-side pagination bug
 	// cannot spin the refresh.
 	for page := 2; page <= aaScoresMaxPages && morePages(payload, page); page++ {
-		next, err := fetchAAPayload(apiKey, baseURL, page)
+		next, err := fetchAAPayload(idx.apiKey, baseURL, page)
 		if err != nil {
 			// Keep the pages already collected: a partial catalog still beats
 			// none, and the row floor rejects a truncated first page.

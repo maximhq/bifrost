@@ -42,15 +42,25 @@ type CompletionHandler struct {
 	modelsManager ModelsManager
 	client        *bifrost.Bifrost
 	config        *lib.Config
+	// scores attaches capability scores to listed models; nil when off.
+	scores *modelScoreIndex
 }
 
 // NewInferenceHandler creates a new completion handler instance
 func NewInferenceHandler(modelsManager ModelsManager, client *bifrost.Bifrost, config *lib.Config) *CompletionHandler {
-	return &CompletionHandler{
+	h := &CompletionHandler{
 		modelsManager: modelsManager,
 		client:        client,
 		config:        config,
 	}
+	if config != nil {
+		scores, err := newModelScoreIndex(config.LiveStore)
+		if err != nil {
+			logger.Warn("model capability scores disabled: %v", err)
+		}
+		h.scores = scores
+	}
+	return h
 }
 
 // resolveModelAndProvider parses the model string. An empty provider is allowed here —
@@ -1045,7 +1055,7 @@ func (h *CompletionHandler) listModels(ctx *fasthttp.RequestCtx) {
 	}
 
 	h.config.ModelCatalog.EnrichListModelsResponse(resp)
-	attachModelBenchmarks(resp)
+	h.scores.attachList(resp)
 	if resp != nil {
 		lib.ApplyBifrostResponseHeaders(ctx, bifrostCtx, resp.ExtraFields)
 	}
@@ -1080,7 +1090,7 @@ func (h *CompletionHandler) modelRetrieve(ctx *fasthttp.RequestCtx) {
 
 	h.config.ModelCatalog.EnrichModelRetrieveResponse(resp)
 	if resp != nil {
-		attachModelBenchmark(&resp.Model)
+		h.scores.attach(&resp.Model)
 		lib.ApplyBifrostResponseHeaders(ctx, bifrostCtx, resp.ExtraFields)
 	}
 	SendJSON(ctx, resp)
