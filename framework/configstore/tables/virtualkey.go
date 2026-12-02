@@ -271,12 +271,6 @@ type TableVirtualKey struct {
 
 	RateLimitID *string `gorm:"type:varchar(255);index" json:"rate_limit_id,omitempty"`
 
-	// ConfigTeamID, ConfigCustomerID and ConfigBusinessUnitID read the owner a config.json key names
-	// with the old per-kind fields. Input only: the loader turns them into the owner pair.
-	ConfigTeamID         *string `gorm:"-" json:"team_id,omitempty"`
-	ConfigCustomerID     *string `gorm:"-" json:"customer_id,omitempty"`
-	ConfigBusinessUnitID *string `gorm:"-" json:"business_unit_id,omitempty"`
-
 	CalendarAligned bool `gorm:"default:false" json:"calendar_aligned"`
 
 	AllowAllProviders bool `gorm:"default:false" json:"allow_all_providers"`

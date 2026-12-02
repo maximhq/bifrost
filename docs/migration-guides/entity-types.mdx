@@ -1,6 +1,6 @@
 ---
 title: "Migrating to entity types"
-description: "What changed when teams, customers and business units became entity types: old routes and their replacements, the virtual key owner field, config.json compatibility, and what happens to existing data."
+description: "What changed when teams, customers and business units became entity types: old routes and their replacements, the virtual key owner field, the new config.json shape and its converter, and what happens to existing data."
 ---
 
 Teams, customers and business units are now records of [entity types](/features/governance/entity-types), managed through one generic API. This page lists what changed and what you need to update.
@@ -70,12 +70,74 @@ Records answer to a resource per type, `Entities:<entity_type>`. Roles that gran
 
 ## config.json and Helm
 
-No change is required. config.json still accepts:
+<Warning>
+  This is a breaking change. Bifrost refuses to start with a config.json that still uses the old organization fields, and the error names every field it found and the command that converts the file.
+</Warning>
 
-- `governance.teams` and `governance.customers` (and in Enterprise `governance.business_units`). They are written as records, and a team's `customer_id` becomes its primary link into that customer.
-- `team_id`, `customer_id` and `business_unit_id` on `governance.virtual_keys`, and `team_id` and `customer_id` on `governance.budgets`. They are translated to the owner pair on load.
+config.json declares the organization in two sections, `governance.entity_types` and `governance.entities`, and a virtual key names its owner with `owner`. These are no longer read:
 
-New configs can name owners directly with `owner_type` and `owner_id` on keys, budgets and rate limits, and teams can list their budgets inline under `budgets`.
+| Old | New |
+| --- | --- |
+| `governance.teams[]` | `governance.entities[]` with `"type": "team"` |
+| `governance.customers[]` | `governance.entities[]` with `"type": "customer"` |
+| `governance.business_units[]` (Enterprise) | `governance.entities[]` with `"type": "business_unit"` |
+| A team's `customer_id` | `"parents": [{"type": "customer", "id": "...", "primary": true}]` on the team's record |
+| A customer's or business unit's `budget_id` | `"owner_type"` and `"owner_id"` on that `governance.budgets` entry, or the budget listed inline under the record's `budgets` |
+| `team_id`, `customer_id`, `business_unit_id` (and `owner_type` / `owner_id`) on `governance.virtual_keys[]` | `"owner": {"type": "team", "id": "..."}` |
+| `team_id`, `customer_id` on `governance.budgets[]` | `"owner_type"` and `"owner_id"` |
+
+```json
+// Before
+{
+  "governance": {
+    "customers": [{ "id": "acme", "name": "Acme", "budget_id": "acme-monthly" }],
+    "teams": [{ "id": "platform", "name": "Platform", "customer_id": "acme", "budgets": [{ "id": "platform-monthly", "max_limit": 100, "reset_duration": "1M" }] }],
+    "budgets": [{ "id": "acme-monthly", "max_limit": 1000, "reset_duration": "1M" }],
+    "virtual_keys": [{ "id": "vk-platform", "name": "platform", "team_id": "platform" }]
+  }
+}
+
+// After
+{
+  "governance": {
+    "entities": [
+      { "type": "customer", "id": "acme", "name": "Acme" },
+      { "type": "team", "id": "platform", "name": "Platform", "parents": [{ "type": "customer", "id": "acme", "primary": true }], "budgets": [{ "id": "platform-monthly", "max_limit": 100, "reset_duration": "1M" }] }
+    ],
+    "budgets": [{ "id": "acme-monthly", "max_limit": 1000, "reset_duration": "1M", "owner_type": "customer", "owner_id": "acme" }],
+    "virtual_keys": [{ "id": "vk-platform", "name": "platform", "owner": { "type": "team", "id": "platform" } }]
+  }
+}
+```
+
+### Converting an older config.json
+
+Every image ships a converter as a flag on the gateway binary. It rewrites the file and exits without starting the server; it needs no license, database or network:
+
+```bash
+# Write the converted file next to the old one
+bifrost-http -convert-config ./config.json -out ./config.new.json
+
+# Or print it to stdout
+bifrost-http -convert-config ./config.json > config.new.json
+
+# In the container image (the binary is /app/main)
+docker run --rm -v "$PWD:/data" --entrypoint /app/main maximhq/bifrost \
+  -convert-config /data/config.json -out /data/config.new.json
+```
+
+- Without `-out` the converted file goes to stdout. With `-out` pointing at the input file, the original is kept as `<file>.bak`.
+- Records keep their IDs, names, budgets (with their IDs), rate limit, `calendar_aligned`, `disable_content_logging`, `access_profile`, `profile`, `config` and `claims`, so the first start after the upgrade matches the stored records. Each one is rewritten once, since its stored hash changes with the new shape.
+- Fields that were never applied, or that records do not have, are dropped with a note on stderr: a team's `budget_id` and a listed budget's `business_unit_id` (both ignored before), and a team's `business_unit_id` and a business unit's `team_ids` (business units take people, not teams).
+- Keys are written in alphabetical order. Comments are not supported in config.json, so none are lost.
+
+### Source of truth and pruning
+
+Under `source_of_truth: "config.json"`, records are pruned per type: records of the types the file lists in `entities` or `entity_types` that the file does not declare are deleted. An old file that declared `"teams": []` to delete every team now does it by listing the type: `"entity_types": [{"slug": "team", "name": "Team", "attachment": "users"}]`.
+
+### Helm
+
+From chart 2.2.0, the chart's `bifrost.governance.teams`, `customers` and `businessUnits` values, and `team_id`, `customer_id` and `business_unit_id` on virtual keys and budgets, are replaced by `bifrost.governance.entities`, `bifrost.governance.entityTypes`, a key's `owner` and a budget's `owner_type` / `owner_id`, in the same shapes as config.json. The chart fails to render values that still use the old keys. See [Helm governance](/deployment-guides/helm/governance#entity-types-and-records).
 
 ## What happens to existing data
 

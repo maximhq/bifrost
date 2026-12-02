@@ -153,21 +153,24 @@ Business unit names can't be changed, and team names are fixed in the dashboard.
 
 ## Declaring the hierarchy in config.json and Helm
 
-Customers, teams, and business units can be declared under `governance`, each optionally naming an `access_profile`:
+Customers, teams, and business units are records in `governance.entities`, each optionally naming an `access_profile`:
 
 ```json
 {
 	"governance": {
-		"customers": [{ "id": "customer-acme", "name": "Acme Corp", "access_profile": "Acme Contract" }],
-		"teams": [{ "id": "team-platform", "name": "Platform", "customer_id": "customer-acme", "access_profile": "Platform Pool" }],
-		"business_units": [{ "id": "bu-emea", "name": "EMEA", "access_profile": "EMEA Pool" }]
+		"entities": [
+			{ "type": "customer", "id": "customer-acme", "name": "Acme Corp", "access_profile": "Acme Contract" },
+			{ "type": "team", "id": "team-platform", "name": "Platform", "parents": [{ "type": "customer", "id": "customer-acme", "primary": true }], "access_profile": "Platform Pool" },
+			{ "type": "business_unit", "id": "bu-emea", "name": "EMEA", "parents": [{ "type": "customer", "id": "customer-acme" }], "access_profile": "EMEA Pool" }
+		]
 	}
 }
 ```
 
-- A team's `customer_id` links it to one customer. Link additional customers, and link business units to customers, from the dashboard.
+- `parents` links a record into the records it sits in; a team or business unit can sit in several customers, one of them primary.
 - Memberships are not declared in `config.json`. They come from the dashboard, the API, or your identity provider.
-- Virtual keys name their owner with `owner_type` and `owner_id` (for example `"owner_type": "team"`). The older `team_id`, `business_unit_id`, and `customer_id` fields are still read; set only one.
+- Virtual keys name their owner with `"owner": {"type": "team", "id": "team-platform"}`.
+- The older `governance.teams`, `governance.customers` and `governance.business_units` blocks are no longer read; convert an older file with `bifrost-http -convert-config` (see [Migrating to entity types](/migration-guides/entity-types#configjson-and-helm)).
 
 See [config.json governance](/deployment-guides/config-json/governance) and [Helm governance](/deployment-guides/helm/governance) for the full field list.
 

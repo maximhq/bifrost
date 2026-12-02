@@ -200,8 +200,8 @@ func TestPreMCPConnectionHook_TeamOwnedVirtualKeyStampsTeamAndCustomer(t *testin
 
 	plugin := newPluginForConnectionHook(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Entities:    []configstoreTables.TableEntity{*team, *customer},
-		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
+		Records:     []configstoreTables.TableEntity{*team, *customer},
+		RecordLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 	})
 	ctx := connectCtx(mcpTestVKValue)
 
@@ -225,7 +225,7 @@ func TestPreMCPConnectionHook_CustomerOwnedVirtualKeyStampsCustomerOnly(t *testi
 
 	plugin := newPluginForConnectionHook(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Entities:    []configstoreTables.TableEntity{*customer},
+		Records:     []configstoreTables.TableEntity{*customer},
 	})
 	ctx := connectCtx(mcpTestVKValue)
 
@@ -263,7 +263,7 @@ func TestPreMCPConnectionHook_StampsTeamContentLoggingDecision(t *testing.T) {
 	ownedBy(vk, &team)
 	plugin := newPluginForConnectionHook(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Entities:    []configstoreTables.TableEntity{team},
+		Records:     []configstoreTables.TableEntity{team},
 	})
 	ctx := connectCtx(mcpTestVKValue)
 
@@ -294,7 +294,7 @@ func TestPreMCPConnectionHook_OnlyThePresentedKeyStamps(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			plugin := newPluginForConnectionHook(t, &configstore.GovernanceConfig{
 				VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-				Entities:    []configstoreTables.TableEntity{team},
+				Records:     []configstoreTables.TableEntity{team},
 			})
 			// The key sits under its own name while the transport settled something else.
 			ctx := emptyCtx()

@@ -12,7 +12,7 @@ Bifrost models your organization as **records** of **entity types**. A team call
 | --- | --- | --- | --- |
 | `team` | OSS and Enterprise | People | Built in. |
 | `customer` | OSS and Enterprise | Other records (teams; in Enterprise also business units) | Built in. |
-| `business_unit` | Enterprise | People | Built in, but registered only when a deployment uses business units: existing business units or their members, business unit mapping rules, or `governance.business_units` in config.json. |
+| `business_unit` | Enterprise | People | Built in, but registered only when a deployment uses business units: existing business units or their members, business unit mapping rules, or `business_unit` records in `governance.entities` in config.json. |
 | Your own types | Enterprise | People or other records | For example `region`, `cost_center`, `department`. |
 
 Built-in types can be deleted like any other type. Declaring a team or customer in config.json registers its type again.
