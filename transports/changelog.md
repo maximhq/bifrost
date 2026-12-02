@@ -1,3 +1,4 @@
+- **Agent Gateway Token Exchange** - On Bifrost Enterprise, an agent's `runtime_auth` can use `token_exchange`: every call Bifrost proxies carries a token your identity provider issues for that caller and agent, through on-behalf-of exchange or Okta Cross App Access (ID-JAG). Configured from the agent sheet, `/api/agents` or config.json with the same `token_exchange` block as MCP clients. Identity provider setup for both gateways now lives on one page
 - **Agent Gateway Caller Header Lists** - Each agent chooses which caller-supplied headers Agent Gateway forwards to it, with `allowed_caller_headers` (default `["*"]`) and `denied_caller_headers`, which wins over the allowlist. Configured from the agent sheet, `/api/agents` or config.json; existing agents forward the same headers as before
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
