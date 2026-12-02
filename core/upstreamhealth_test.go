@@ -306,6 +306,12 @@ func BenchmarkUpstreamHealthRecordOutcome(b *testing.B) {
 // maxRetries retries per attempt chain.
 func newUpstreamHealthTestClient(t *testing.T, maxRetries int, handler http.HandlerFunc) *Bifrost {
 	t.Helper()
+	return newStreamTestClient(t, newUpstreamHealthTestAccount(t, maxRetries, handler))
+}
+
+// newUpstreamHealthTestAccount is the account newUpstreamHealthTestClient serves.
+func newUpstreamHealthTestAccount(t *testing.T, maxRetries int, handler http.HandlerFunc) *MockAccount {
+	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	account := NewMockAccount()
@@ -317,7 +323,7 @@ func newUpstreamHealthTestClient(t *testing.T, maxRetries int, handler http.Hand
 		{ID: "key-a", Name: "key-a", Value: *schemas.NewSecretVar("sk-a"), Models: schemas.WhiteList{"*"}, Weight: 100},
 		{ID: "key-b", Name: "key-b", Value: *schemas.NewSecretVar("sk-b"), Models: schemas.WhiteList{"*"}, Weight: 100},
 	})
-	return newStreamTestClient(t, account)
+	return account
 }
 
 func rateLimitedHandler(w http.ResponseWriter, _ *http.Request) {
@@ -344,28 +350,48 @@ func TestUpstreamHealthRecordsOnlySharedPoolChains(t *testing.T) {
 		name  string
 		auth  string // the credential the scoped chain must reach the upstream with
 		scope func(ctx *schemas.BifrostContext)
+		// governed lists the keys governance allows: the client then runs as the gateway does,
+		// with an account that offers only those keys and a plugin that publishes them on every
+		// attempt (core itself does not narrow the pool by the include-only list).
+		governed []string
 	}{
-		{"key id", "Bearer sk-a", func(ctx *schemas.BifrostContext) { ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "key-a") }},
-		{"key name", "Bearer sk-a", func(ctx *schemas.BifrostContext) { ctx.SetValue(schemas.BifrostContextKeyAPIKeyName, "key-a") }},
-		{"direct key", "Bearer sk-direct", func(ctx *schemas.BifrostContext) {
+		{name: "key id", auth: "Bearer sk-a", scope: func(ctx *schemas.BifrostContext) { ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "key-a") }},
+		{name: "key name", auth: "Bearer sk-a", scope: func(ctx *schemas.BifrostContext) { ctx.SetValue(schemas.BifrostContextKeyAPIKeyName, "key-a") }},
+		{name: "direct key", auth: "Bearer sk-direct", scope: func(ctx *schemas.BifrostContext) {
 			ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct", Value: *schemas.NewSecretVar("sk-direct")})
 		}},
-		{"governance key restriction", "Bearer sk-a", func(ctx *schemas.BifrostContext) {
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, []string{"key-a"})
-		}},
+		{name: "governance key restriction", auth: "Bearer sk-a", governed: []string{"key-a"}},
 	}
 	for _, tc := range scoped {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
 			var firstAuth atomic.Value
-			client := newUpstreamHealthTestClient(t, 1, func(w http.ResponseWriter, r *http.Request) {
+			handler := func(w http.ResponseWriter, r *http.Request) {
 				if calls.Add(1) == 1 {
 					firstAuth.Store(r.Header.Get("Authorization"))
 				}
 				rateLimitedHandler(w, r)
-			})
+			}
+			var client *Bifrost
+			if tc.governed != nil {
+				account := newUpstreamHealthTestAccount(t, 1, handler)
+				var err error
+				client, err = Init(context.Background(), schemas.BifrostConfig{
+					Account:    &allowedKeysAccount{MockAccount: account},
+					Logger:     NewDefaultLogger(schemas.LogLevelError),
+					LLMPlugins: []schemas.LLMPlugin{&allowedKeysPlugin{allowed: map[schemas.ModelProvider][]string{schemas.OpenAI: tc.governed}}},
+				})
+				if err != nil {
+					t.Fatalf("failed to initialize bifrost: %v", err)
+				}
+				t.Cleanup(client.Shutdown)
+			} else {
+				client = newUpstreamHealthTestClient(t, 1, handler)
+			}
 			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
-			tc.scope(ctx)
+			if tc.scope != nil {
+				tc.scope(ctx)
+			}
 			_, err := client.ChatCompletionRequest(ctx, upstreamHealthChatRequest())
 			if err == nil {
 				t.Fatal("expected the rate-limited upstream to fail the request")
