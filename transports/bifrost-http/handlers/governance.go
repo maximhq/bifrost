@@ -5858,16 +5858,18 @@ type quotaModelUsage struct {
 // collectVKModelUsage loads the VK-scoped model configs for vk in a single query, then
 // (1) reverse-maps the wildcard ("*") configs onto the VK and its provider configs — the
 // same hydration hydrateVKGovernance performs — and (2) returns a per-model usage list
-// built from the specific-model configs. Surfacing only VK-scoped governance keeps this
+// built from the specific-model configs, plus the provider-scoped wildcard configs (the limits
+// the key has on a whole provider), which upstream_health folds in for providers the key reaches
+// without a provider config. Surfacing only VK-scoped governance keeps this
 // self-service endpoint reporting the key's own usage (global/shared per-model limits are
 // intentionally not exposed here). Returns an error on load failure so the endpoint fails
 // closed (500) rather than silently returning empty governance — an empty result here is
 // indistinguishable from a key that legitimately has no model configs.
-func (h *GovernanceHandler) collectVKModelUsage(ctx context.Context, vk *configstoreTables.TableVirtualKey) ([]quotaModelUsage, error) {
+func (h *GovernanceHandler) collectVKModelUsage(ctx context.Context, vk *configstoreTables.TableVirtualKey) ([]quotaModelUsage, []quotaModelUsage, error) {
 	mcs, err := h.configStore.GetModelConfigsByScopeAndScopeIDs(ctx, configstoreTables.ModelConfigScopeVirtualKey, []string{vk.ID})
 	if err != nil {
 		logger.Error("failed to load model configs for VK quota: %v", err)
-		return nil, err
+		return nil, nil, err
 	}
 
 	ptrs := make([]*configstoreTables.TableModelConfig, len(mcs))
@@ -5877,19 +5879,25 @@ func (h *GovernanceHandler) collectVKModelUsage(ctx context.Context, vk *configs
 	applyVKGovernanceFromModelConfigs(vk, buildVKModelConfigIndex(ptrs), buildVKModelBudgetsIndex(ptrs))
 
 	models := make([]quotaModelUsage, 0)
+	var providerWide []quotaModelUsage
 	for i := range mcs {
 		mc := &mcs[i]
-		if mc.ModelName == configstoreTables.ModelConfigAllModels {
-			continue // wildcard configs are the VK-/provider-level governance handled above
-		}
-		models = append(models, quotaModelUsage{
+		usage := quotaModelUsage{
 			ModelName: mc.ModelName,
 			Provider:  mc.Provider,
 			Budgets:   mc.Budgets,
 			RateLimit: mc.RateLimit,
-		})
+		}
+		if mc.ModelName == configstoreTables.ModelConfigAllModels {
+			// wildcard configs are the VK-/provider-level governance handled above
+			if mc.Provider != nil {
+				providerWide = append(providerWide, usage)
+			}
+			continue
+		}
+		models = append(models, usage)
 	}
-	return models, nil
+	return models, providerWide, nil
 }
 
 // quotaModelSpend is one model's actual usage drawn from request logs (independent of
@@ -6006,7 +6014,7 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 	// returns the configured per-model limits — both from a single VK-scoped model-config load.
 	// Fail closed: a load error must not degrade to empty governance (it would leave vk.Budgets
 	// un-hydrated and report "budgets": [], silently hiding configured limits).
-	models, err := h.collectVKModelUsage(ctx, vk)
+	models, providerWide, err := h.collectVKModelUsage(ctx, vk)
 	if err != nil {
 		SendError(ctx, 500, "Failed to load model configurations")
 		return
@@ -6059,7 +6067,7 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 		if access == nil {
 			access = literalModelAccess
 		}
-		upstreamHealth = vkUpstreamHealth(source(time.Now()), vk.ProviderConfigs, vk.AllowAllProviders, models, match, access, h.keylessProvider)
+		upstreamHealth = vkUpstreamHealth(source(time.Now()), vk.ProviderConfigs, vk.AllowAllProviders, models, providerWide, match, access, h.keylessProvider)
 	}
 	// The provider configs' keys are loaded only to resolve key aliases above; the response has
 	// never carried them, and a self-service caller has no use for provider key IDs.

@@ -69,7 +69,9 @@ var allProviderKeys = schemas.WhiteList{"*"}
 
 // vkUpstreamHealth returns the upstream health of the provider/model pairs the virtual key
 // can reach, with each pair's EffectiveRemainingFraction narrowed by the static budgets and rate
-// limits the key has on that provider, on that model under it (with or without a provider
+// limits the key has on that provider (from its provider config, or from providerWide, the
+// provider-scoped "*" model configs, which inference enforces on a provider allow_all_providers
+// grants without a provider config), on that model under it (with or without a provider
 // config), and on that model across all providers (a model config with no provider, which
 // governance enforces on every provider). A pair is reachable through a provider config whose
 // model lists let it through (access decides, as inference does, through the keys the config
@@ -78,7 +80,7 @@ var allProviderKeys = schemas.WhiteList{"*"}
 // grants those with every model. Every pair in the snapshot was dispatched to, so its provider is
 // configured. match decides which per-model limits govern a pair, through the keys the key's
 // provider config allows (every key on a provider granted by allow_all_providers).
-func vkUpstreamHealth(snapshot []schemas.UpstreamHealth, providerConfigs []configstoreTables.TableVirtualKeyProviderConfig, allowAllProviders bool, models []quotaModelUsage, match ModelConfigMatcher, access ModelAccessCheck, keyless KeylessProviderCheck) []schemas.UpstreamHealth {
+func vkUpstreamHealth(snapshot []schemas.UpstreamHealth, providerConfigs []configstoreTables.TableVirtualKeyProviderConfig, allowAllProviders bool, models, providerWide []quotaModelUsage, match ModelConfigMatcher, access ModelAccessCheck, keyless KeylessProviderCheck) []schemas.UpstreamHealth {
 	out := make([]schemas.UpstreamHealth, 0, len(snapshot))
 	for _, entry := range snapshot {
 		var pc *configstoreTables.TableVirtualKeyProviderConfig
@@ -109,6 +111,14 @@ func vkUpstreamHealth(snapshot []schemas.UpstreamHealth, providerConfigs []confi
 				for j := range pc.ModelBudgets {
 					if mb := &pc.ModelBudgets[j]; match(mb.ModelName, &pc.Provider, entry.Provider, entry.Model, keyIDs) {
 						entry.EffectiveRemainingFraction = min(entry.EffectiveRemainingFraction, staticRemainingFraction(mb.Budgets, mb.RateLimit))
+					}
+				}
+			} else {
+				// A provider config carries the provider-wide limits already (collectVKModelUsage
+				// hydrates them into it); without one they live only in the "*" model configs.
+				for j := range providerWide {
+					if w := &providerWide[j]; *w.Provider == string(entry.Provider) {
+						entry.EffectiveRemainingFraction = min(entry.EffectiveRemainingFraction, staticRemainingFraction(w.Budgets, w.RateLimit))
 					}
 				}
 			}
