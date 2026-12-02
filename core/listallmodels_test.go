@@ -433,6 +433,82 @@ func TestListAllModelsLastKnownModelsPassThroughPostHooks(t *testing.T) {
 	}
 }
 
+// When the post-hooks filter every last-known model out, the failed poll must still show up as
+// a failed key status instead of the provider silently vanishing from the aggregate.
+func TestListAllModelsAllFilteredLastKnownKeepsFailedStatus(t *testing.T) {
+	healthySrv := httptest.NewServer(openAIStyleModelsHandler("gpt-4o"))
+	t.Cleanup(healthySrv.Close)
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, healthySrv.URL)
+	// Nothing listens here: the poll fails fast with connection refused.
+	account.AddProviderWithBaseURL(schemas.Groq, 1, 10, "http://127.0.0.1:1")
+	account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
+	account.SetKeysForProvider(schemas.Groq, wildcardKey(schemas.Groq))
+	tuneProviderForTest(t, account, schemas.OpenAI)
+	tuneProviderForTest(t, account, schemas.Groq)
+
+	catalog := &staticListerCatalog{modelsByProvider: map[schemas.ModelProvider][]string{
+		schemas.Groq: {"llama-guard-4"},
+	}}
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:      account,
+		Logger:       NewNoOpLogger(),
+		ModelCatalog: catalog,
+		LLMPlugins:   []schemas.LLMPlugin{&modelDenyPlugin{deny: map[string]bool{"llama-guard-4": true}}},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	t.Cleanup(client.Shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	if containsModelID(resp, "groq/llama-guard-4") {
+		t.Fatalf("last-known model the plugin's PostLLMHook drops leaked into the aggregate; got %v", modelIDs(resp))
+	}
+	failed := false
+	for _, ks := range resp.KeyStatuses {
+		if ks.Provider == schemas.Groq && ks.Status == schemas.KeyStatusListModelsFailed {
+			failed = true
+		}
+	}
+	if !failed {
+		t.Fatalf("no %s key status for the failed provider whose last-known models were all filtered; got %+v", schemas.KeyStatusListModelsFailed, resp.KeyStatuses)
+	}
+}
+
+// BenchmarkLastKnownListModelsShortCircuit measures the guard tryRequest now runs after the
+// pre-hooks: on an ordinary request it is one request-type comparison, on a list-models request
+// without the last-known key one context lookup; neither should allocate.
+func BenchmarkLastKnownListModelsShortCircuit(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	chat := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest}
+	list := &schemas.BifrostRequest{RequestType: schemas.ListModelsRequest}
+	b.Run("chat", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if lastKnownListModelsShortCircuit(ctx, chat) != nil {
+				b.Fatal("chat request short-circuited")
+			}
+		}
+	})
+	b.Run("list_models", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if lastKnownListModelsShortCircuit(ctx, list) != nil {
+				b.Fatal("live list-models request short-circuited")
+			}
+		}
+	})
+}
+
 // A provider whose first-page poll outlives listAllModelsProviderTimeout is dropped by the page
 // deadline before its worker can answer from the catalog. The aggregate must still carry that
 // provider's last-known models, narrowed by the post-hooks like a live listing, plus a failed
