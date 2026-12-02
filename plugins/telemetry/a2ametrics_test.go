@@ -11,7 +11,7 @@ import (
 // TestA2AMetricsFromTrace checks wire latency, failure classification, bounded
 // identity labels and filtering through the actual completed-trace entry point.
 func TestA2AMetricsFromTrace(t *testing.T) {
-	p := newTestPlugin(t)
+	p := newKeyLabelPlugin(t)
 	start := time.Now()
 	trace := &schemas.Trace{Spans: []*schemas.Span{
 		{Kind: schemas.SpanKindA2AOperation, Status: schemas.SpanStatusError, StartTime: start, EndTime: start.Add(time.Second), Attributes: map[string]any{
