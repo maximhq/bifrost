@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,7 +20,9 @@ import (
 	coremcp "github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/mcpdiscovery"
 	"github.com/maximhq/bifrost/plugins/governance"
@@ -27,16 +30,16 @@ import (
 	"gorm.io/gorm"
 )
 
-// withProviders loads providers into a new live store on c, the way file-only boot does, and
-// returns c. It suits tests and benchmarks that only read providers; a write needs a database
-// (providerStore).
-func withProviders(t testing.TB, c *Config, providers map[schemas.ModelProvider]configstore.ProviderConfig) *Config {
+// withProviders loads providers, each with its keys from keys (which may be nil), into a new live
+// store on c, the way file-only boot does, and returns c. It suits tests and benchmarks that only
+// read providers; a write needs a database (providerStore).
+func withProviders(t testing.TB, c *Config, providers map[schemas.ModelProvider]configstore.ProviderConfig, keys map[schemas.ModelProvider][]schemas.Key) *Config {
 	t.Helper()
 	live, err := livestore.New()
 	require.NoError(t, err)
 	t.Cleanup(live.Close)
 	require.NoError(t, c.AttachLiveStore(live))
-	require.NoError(t, live.LoadRecords(context.Background(), (&bootConfig{providers: providers}).records(live)))
+	require.NoError(t, live.LoadRecords(context.Background(), (&bootConfig{providers: providers, providerKeys: keys}).records(live)))
 	return c
 }
 
@@ -55,14 +58,14 @@ func sqliteConfigStore(t *testing.T) configstore.ConfigStore {
 	return store
 }
 
-// providerStore returns a Config over a new SQLite config store holding providers, with its live
-// store loaded from it, for tests that write providers.
-func providerStore(t *testing.T, providers map[schemas.ModelProvider]configstore.ProviderConfig) *Config {
+// providerStore returns a Config over a new SQLite config store holding providers and, for each
+// provider in keys, its keys, with its live store loaded from it, for tests that write providers.
+func providerStore(t *testing.T, providers map[schemas.ModelProvider]configstore.ProviderConfig, keys map[schemas.ModelProvider][]schemas.Key) *Config {
 	t.Helper()
 	ctx := context.Background()
 	store := sqliteConfigStore(t)
 	if len(providers) > 0 {
-		require.NoError(t, store.UpdateProvidersConfig(ctx, providers))
+		require.NoError(t, store.UpdateProvidersConfig(ctx, providers, keys))
 	}
 	live, err := livestore.New()
 	require.NoError(t, err)
@@ -73,15 +76,15 @@ func providerStore(t *testing.T, providers map[schemas.ModelProvider]configstore
 	return c
 }
 
-// providersOf returns the providers c's live store holds, keyed by name, each with its keys.
+// newLiveStoreForTest returns a new, empty live store closed when the test ends.
+var newLiveStoreForTest = livestoretest.New
+
+// providersOf returns the providers c's live store holds, keyed by name. The configs hold no keys:
+// c.GetProviderKeys reads a provider's keys.
 func providersOf(c *Config) map[schemas.ModelProvider]configstore.ProviderConfig {
 	out := make(map[schemas.ModelProvider]configstore.ProviderConfig)
 	c.LiveStore.Collections.Providers.Range(func(p *registry.Provider) bool {
-		config := p.Settings.Config()
-		if keys, ok := c.LiveStore.Views.ProviderKeyLists.Get(string(p.Name)); ok {
-			config.Keys = *keys
-		}
-		out[p.Name] = config
+		out[p.Name] = p.Config
 		return true
 	})
 	return out
@@ -256,10 +259,16 @@ func TestLoadConfigRefusesAKeyIDSharedByTwoProvidersWithoutAConfigStore(t *testi
 	require.ErrorContains(t, err, `key ID "shared" is used by providers anthropic and openai`)
 }
 
-// TestAttachLiveStoreRefusesNil checks that AttachLiveStore answers an error, not a panic, when it
-// is given no store.
-func TestAttachLiveStoreRefusesNil(t *testing.T) {
+// TestAttachLiveStoreRefusesNilAndASecondAttach checks that AttachLiveStore answers an error, not a
+// panic, when it is given no store, and when the store already holds the shared tables because a
+// config was attached to it before.
+func TestAttachLiveStoreRefusesNilAndASecondAttach(t *testing.T) {
 	require.ErrorIs(t, (&Config{}).AttachLiveStore(nil), livestore.ErrNoLiveStore)
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	require.NoError(t, (&Config{}).AttachLiveStore(live))
+	require.Error(t, (&Config{}).AttachLiveStore(live))
 }
 
 // TestProviderRefreshReadsAnOutsideWrite checks the refresh path: a provider and key written to the
@@ -269,7 +278,9 @@ func TestProviderRefreshReadsAnOutsideWrite(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		schemas.OpenAI: {Keys: []schemas.Key{{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1}}},
+		schemas.OpenAI: {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1}},
 	})
 
 	// Someone else adds a key: the live store does not see it until the refresh.
@@ -293,7 +304,9 @@ func TestProviderKeyWritesReachMemoryThroughTheDatabase(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		schemas.OpenAI: {ConfigHash: "from-file", Keys: []schemas.Key{{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1}}},
+		schemas.OpenAI: {ConfigHash: "from-file"},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1}},
 	})
 	cfg.client = newNoopProviderClient(t, cfg)
 
@@ -373,10 +386,12 @@ func TestRemoveProviderKeyCatchesUpWhenTheRowIsAlreadyGone(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		schemas.OpenAI: {Keys: []schemas.Key{
+		schemas.OpenAI: {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {
 			{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1},
 			{ID: "k2", Name: "second", Value: *schemas.NewSecretVar("sk-2"), Models: schemas.WhiteList{"*"}, Weight: 1},
-		}},
+		},
 	})
 	cfg.client = newNoopProviderClient(t, cfg)
 
@@ -455,10 +470,12 @@ func TestRemoveProviderKeyDropsTheKeyWithoutReadingTheDatabase(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		schemas.OpenAI: {Keys: []schemas.Key{
+		schemas.OpenAI: {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {
 			{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1},
 			{ID: "k2", Name: "second", Value: *schemas.NewSecretVar("sk-2"), Models: schemas.WhiteList{"*"}, Weight: 1},
-		}},
+		},
 	})
 	cfg.client = newNoopProviderClient(t, cfg)
 	reads := &failingReads{}
@@ -482,7 +499,9 @@ func TestProviderKeyWritesRetryAFailedReread(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		schemas.OpenAI: {Keys: []schemas.Key{{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1}}},
+		schemas.OpenAI: {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1}},
 	})
 	cfg.client = newNoopProviderClient(t, cfg)
 	reads := &failingReads{}
@@ -523,10 +542,12 @@ func TestProviderSettingsUpdateKeepsKeyRowsAsStored(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
 	cfg := providerStore(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		schemas.OpenAI: {Keys: []schemas.Key{
+		schemas.OpenAI: {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		schemas.OpenAI: {
 			{ID: "k1", Name: "first", Value: *schemas.NewSecretVar("sk-1"), Models: schemas.WhiteList{"*"}, Weight: 1},
 			{ID: "k2", Name: "second", Value: *schemas.NewSecretVar("sk-2"), Models: schemas.WhiteList{"*"}, Weight: 1},
-		}},
+		},
 	})
 	cfg.client = newNoopProviderClient(t, cfg)
 	keyIDs := func(keys []schemas.Key) []string {
@@ -538,14 +559,14 @@ func TestProviderSettingsUpdateKeepsKeyRowsAsStored(t *testing.T) {
 		return ids
 	}
 	// saveSettings saves the provider's settings as the settings route does, from the live record,
-	// keys included, and checks the keys the database and memory then hold.
+	// and checks the keys the database and memory then hold.
 	saveSettings := func(want []string, msg string) {
 		t.Helper()
 		require.NoError(t, cfg.UpdateProviderConfig(ctx, schemas.OpenAI, providersOf(cfg)[schemas.OpenAI]))
 		stored, err := cfg.ConfigStore.GetProviderKeys(ctx, schemas.OpenAI)
 		require.NoError(t, err)
 		require.Equal(t, want, keyIDs(stored), "database: "+msg)
-		require.Equal(t, want, keyIDs(providersOf(cfg)[schemas.OpenAI].Keys), "memory: "+msg)
+		require.Equal(t, want, keyIDs(cfg.GetProviderKeys(schemas.OpenAI)), "memory: "+msg)
 	}
 
 	// k2's row is deleted but memory was never refreshed, so it still holds the key.
@@ -566,7 +587,7 @@ func TestProviderSettingsUpdateKeepsKeyRowsAsStored(t *testing.T) {
 // disabled stays disabled instead of being enabled by the rollback.
 func TestDisableMCPClientRollbackKeepsADisabledClientDisabled(t *testing.T) {
 	ctx := context.Background()
-	c := providerStore(t, nil)
+	c := providerStore(t, nil, nil)
 	// A core client started without MCP has no MCP manager, so the runtime refuses every disable.
 	c.SetBifrostClient(newNoopProviderClient(t, c))
 	client := &schemas.MCPClientConfig{
@@ -607,7 +628,7 @@ func TestAddMCPClientAgainKeepsTheHeldClient(t *testing.T) {
 	ts := httptest.NewServer(mcpserver.NewStreamableHTTPServer(upstream))
 	t.Cleanup(ts.Close)
 
-	c := providerStore(t, nil)
+	c := providerStore(t, nil, nil)
 	c.SetBifrostClient(newNoopProviderClient(t, c))
 	client := &schemas.MCPClientConfig{
 		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
@@ -631,7 +652,7 @@ func TestAddMCPClientAgainKeepsTheHeldClient(t *testing.T) {
 func newDiscoveryRestoreConfig(t *testing.T) (*Config, *bifrost.Bifrost) {
 	t.Helper()
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-	c := providerStore(t, nil)
+	c := providerStore(t, nil, nil)
 	shared, err := mcpdiscovery.NewSharedStore(c.ConfigStore, c.LiveStore, logger)
 	require.NoError(t, err)
 	perUser, err := mcpdiscovery.NewPerUserStore(c.ConfigStore, c.LiveStore, logger)
@@ -733,7 +754,7 @@ func TestMCPClientWritesReachMemoryThroughTheDatabase(t *testing.T) {
 	ts := httptest.NewServer(mcpserver.NewStreamableHTTPServer(upstream))
 	t.Cleanup(ts.Close)
 
-	c := providerStore(t, nil)
+	c := providerStore(t, nil, nil)
 	c.SetBifrostClient(newNoopProviderClient(t, c))
 	client := &schemas.MCPClientConfig{
 		ID: "docs-id", Name: "docs", ConnectionType: schemas.MCPConnectionTypeHTTP,
@@ -772,7 +793,7 @@ func TestMCPClientWritesReachMemoryThroughTheDatabase(t *testing.T) {
 // unrestricted while any client allows every header.
 func TestMCPHeaderAllowlistFollowsTheClients(t *testing.T) {
 	ctx := context.Background()
-	c := providerStore(t, nil)
+	c := providerStore(t, nil, nil)
 	client := func(id string, headers ...string) *schemas.MCPClientConfig {
 		return &schemas.MCPClientConfig{
 			ID: id, Name: id, ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar("https://" + id + ".example/mcp"),
@@ -840,4 +861,94 @@ func TestLoadConfigLoadsGovernanceInBothModes(t *testing.T) {
 		require.NotNil(t, rateLimit, name)
 		require.Equal(t, int64(10), *rateLimit.RequestMaxLimit, name)
 	}
+}
+
+// signingKeyStore is a config store whose GetOAuth2SigningKey counts its calls and holds the first
+// one until release is closed, failing it when failFirst is set.
+type signingKeyStore struct {
+	configstore.ConfigStore
+	calls     atomic.Int32
+	started   chan struct{}
+	release   chan struct{}
+	failFirst bool
+}
+
+// GetOAuth2SigningKey counts the call; the first one closes started, waits for release, and fails
+// when failFirst is set.
+func (s *signingKeyStore) GetOAuth2SigningKey(context.Context) (*configstoreTables.OAuth2SigningKey, error) {
+	if s.calls.Add(1) == 1 {
+		close(s.started)
+		<-s.release
+		if s.failFirst {
+			return nil, errors.New("signing key read failed")
+		}
+	}
+	return &configstoreTables.OAuth2SigningKey{KID: "kid-1"}, nil
+}
+
+// signingKeyConfig returns a config reading its signing key from store through a new live store.
+func signingKeyConfig(t *testing.T, store *signingKeyStore) *Config {
+	t.Helper()
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	cfg := &Config{ConfigStore: store}
+	require.NoError(t, cfg.AttachLiveStore(live))
+	return cfg
+}
+
+// TestOAuth2SigningKeyFirstLoadIsShared checks that callers arriving while the first signing-key
+// load runs share it, so a burst of first requests costs one config-store read and decrypt rather
+// than a second load after the first.
+func TestOAuth2SigningKeyFirstLoadIsShared(t *testing.T) {
+	store := &signingKeyStore{started: make(chan struct{}), release: make(chan struct{})}
+	releaseLoad := sync.OnceFunc(func() { close(store.release) })
+	t.Cleanup(releaseLoad)
+	cfg := signingKeyConfig(t, store)
+	ctx := t.Context()
+
+	const callers = 8
+	errs := make(chan error, callers)
+	get := func() {
+		key, err := cfg.GetOAuth2SigningKey(ctx)
+		if err == nil && key.KID != "kid-1" {
+			err = fmt.Errorf("got key %q, want kid-1", key.KID)
+		}
+		errs <- err
+	}
+	go get()
+	select {
+	case <-store.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first signing-key load did not start within 10s")
+	}
+	for range callers - 1 {
+		go get()
+	}
+	// Give the other callers time to reach the running load. One that arrives after the key is
+	// installed reads it from the cache, which makes no second read either.
+	time.Sleep(100 * time.Millisecond)
+	releaseLoad()
+	for range callers {
+		require.NoError(t, <-errs)
+	}
+	require.Equal(t, int32(1), store.calls.Load(), "callers that arrived during the first load must share it")
+}
+
+// TestOAuth2SigningKeyFailedLoadIsNotCached checks that a failed signing-key load is not cached: the
+// next call reads the config store again and caches the key it gets.
+func TestOAuth2SigningKeyFailedLoadIsNotCached(t *testing.T) {
+	store := &signingKeyStore{started: make(chan struct{}), release: make(chan struct{}), failFirst: true}
+	close(store.release)
+	cfg := signingKeyConfig(t, store)
+	ctx := t.Context()
+
+	_, err := cfg.GetOAuth2SigningKey(ctx)
+	require.Error(t, err, "the first load fails")
+	key, err := cfg.GetOAuth2SigningKey(ctx)
+	require.NoError(t, err, "the next call loads again")
+	require.Equal(t, "kid-1", key.KID)
+	_, err = cfg.GetOAuth2SigningKey(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int32(2), store.calls.Load(), "the failed load is retried once and the key is then cached")
 }

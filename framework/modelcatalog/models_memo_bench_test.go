@@ -9,8 +9,6 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
-	"github.com/maximhq/bifrost/framework/modelcatalog/keyconfig"
-	"github.com/maximhq/bifrost/framework/modelcatalog/live"
 )
 
 // benchCatalog builds a catalog at roughly production scale: nProviders each
@@ -48,16 +46,16 @@ func benchCatalog(tb testing.TB, nProviders, nModels int) (*ModelCatalog, []stri
 	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
 		tb.Fatalf("write pricing: %v", err)
 	}
-	ds := datasheet.New(nil, nil, datasheet.Config{URL: "file://" + path})
+	ds := datasheetForTest(tb, nil, nil, datasheet.Config{URL: "file://" + path})
 	if err := ds.LoadFromURLIntoMemory(tb.Context()); err != nil {
 		tb.Fatalf("load pricing: %v", err)
 	}
 
-	kc := keyconfig.New(nil)
+	liveModels, kc := stateStoresForTest(tb)
 	kc.Replace(kcSnapshot)
 	mc := &ModelCatalog{
 		datasheet: ds,
-		live:      live.New(nil),
+		live:      liveModels,
 		keyconf:   kc,
 		done:      make(chan struct{}),
 	}
@@ -129,6 +127,37 @@ func BenchmarkProvidersForModel_Cached(b *testing.B) {
 	}
 }
 
+// BenchmarkProvidersForModel_Unknown measures a lookup of a name no provider serves, in a catalog
+// where seven of the fifteen datasheet providers have no keys, as in a gateway that configures some
+// of the datasheet's providers. "repeated" asks for one name again and again, as requests naming it
+// do; "uncached" drops the providersForModel memo every time, so every provider is asked.
+func BenchmarkProvidersForModel_Unknown(b *testing.B) {
+	mc, all := benchCatalog(b, 15, 50)
+	for p := range 15 {
+		provider := schemas.ModelProvider(fmt.Sprintf("provider%02d", p))
+		if p >= 8 {
+			mc.keyconf.RemoveProvider(provider)
+			continue
+		}
+		models := all[p*50 : (p+1)*50]
+		mc.live.Upsert(provider, "k1", false, models, nil)
+		mc.live.Upsert(provider, "k1", true, models, nil)
+	}
+	b.Run("repeated", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = mc.GetProvidersForModel("no-such-model")
+		}
+	})
+	b.Run("uncached", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			clearTable(mc.providersForModel)
+			_ = mc.GetProvidersForModel("no-such-model")
+		}
+	})
+}
+
 // IsModelAllowedForProvider with ["*"] is the exact call governance and the
 // loadbalancer make per request; measure it uncached vs cached.
 func BenchmarkIsModelAllowed_Uncached(b *testing.B) {
@@ -144,7 +173,7 @@ func BenchmarkIsModelAllowed_Uncached(b *testing.B) {
 		// so modelsForProvider must be flushed too or it stays warm after iteration 1.
 		clearTable(mc.providersForModel)
 		clearTable(mc.modelsForProvider)
-		_ = mc.IsModelAllowedForProvider(schemas.ModelProvider("provider00"), model, nil, unrestricted)
+		_ = mc.IsModelAllowedForProvider(schemas.ModelProvider("provider00"), model, nil, nil, unrestricted)
 	}
 }
 
@@ -171,7 +200,7 @@ func BenchmarkIsModelAllowed_ExplicitList(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = mc.IsModelAllowedForProvider(schemas.ModelProvider("provider00"), q[i%len(q)], nil, explicit)
+		_ = mc.IsModelAllowedForProvider(schemas.ModelProvider("provider00"), q[i%len(q)], nil, nil, explicit)
 	}
 }
 
@@ -184,7 +213,7 @@ func BenchmarkIsModelAllowed_ExplicitList_Deny(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = mc.IsModelAllowedForProvider(schemas.ModelProvider("provider00"), q[i%len(q)], nil, explicit)
+		_ = mc.IsModelAllowedForProvider(schemas.ModelProvider("provider00"), q[i%len(q)], nil, nil, explicit)
 	}
 }
 
@@ -201,7 +230,7 @@ func BenchmarkIsModelAllowed_ExplicitList_Prefixed(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = mc.IsModelAllowedForProvider(schemas.ModelProvider("provider00"), q[i%len(q)], nil, prefixed)
+		_ = mc.IsModelAllowedForProvider(schemas.ModelProvider("provider00"), q[i%len(q)], nil, nil, prefixed)
 	}
 }
 
@@ -210,12 +239,12 @@ func BenchmarkIsModelAllowed_Cached(b *testing.B) {
 	q := benchQueryModels(all, 8)
 	unrestricted := schemas.WhiteList{"*"}
 	for _, m := range q {
-		_ = mc.IsModelAllowedForProvider(schemas.ModelProvider("provider00"), m, nil, unrestricted)
+		_ = mc.IsModelAllowedForProvider(schemas.ModelProvider("provider00"), m, nil, nil, unrestricted)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		model := q[i%len(q)]
-		_ = mc.IsModelAllowedForProvider(schemas.ModelProvider("provider00"), model, nil, unrestricted)
+		_ = mc.IsModelAllowedForProvider(schemas.ModelProvider("provider00"), model, nil, nil, unrestricted)
 	}
 }

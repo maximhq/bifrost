@@ -99,6 +99,9 @@ func (s *BifrostHTTPServer) WireBatchAccountingSweeper() {
 	if s == nil || s.Client == nil || s.Config == nil {
 		return
 	}
+	// Relay jobs settle on their own sweeper, restarted before the logging check so a governance
+	// reload reaches it. Only the logging plugin records relay jobs, so with logging off it has none.
+	s.startEndpointJobSweeper(s.endpointUsageReporter())
 	loggerPlugin, err := lib.FindPluginAs[*logging.LoggerPlugin](s.Config, logging.PluginName)
 	if err != nil || loggerPlugin == nil {
 		logger.Warn("batch accounting sweeper not wired: logging plugin not found (err=%v)", err)
@@ -118,16 +121,13 @@ func (s *BifrostHTTPServer) WireBatchAccountingSweeper() {
 	// Re-wire the settlement tracer on reload. No-op at first bootstrap (tracer not
 	// built yet); Bootstrap calls it again once the tracer exists.
 	s.setSettlementTracer()
-	loggerPlugin.StartBatchAccountingSweeper(&bifrostBatchResultFetcher{client: s.Client}, time.Minute, s.Config.KVStore)
+	loggerPlugin.StartBatchAccountingSweeper(&bifrostBatchResultFetcher{client: s.Client}, time.Minute, s.Config.SharedTables.BatchPollLeases)
 	// Video jobs finish in minutes, not hours, so their sweeper runs on a much
 	// tighter tick than the batch one.
-	loggerPlugin.StartVideoAccountingSweeper(&bifrostVideoRetriever{client: s.Client}, 30*time.Second, s.Config.KVStore)
+	loggerPlugin.StartVideoAccountingSweeper(&bifrostVideoRetriever{client: s.Client}, 30*time.Second, s.Config.SharedTables.VideoPollLeases)
 	// Stored interactions (Gemini Deep Research runs) settle once, from their final read; this
 	// sweeper reads the runs no client read to the end.
-	loggerPlugin.StartInteractionAccountingSweeper(&bifrostInteractionPoller{client: s.Client}, time.Minute, s.Config.KVStore)
-	// Relay jobs settle on their own sweeper: they bill to the Relay Logs and
-	// the overall budgets, not through the model catalog.
-	s.startEndpointJobSweeper(s.endpointUsageReporter())
+	loggerPlugin.StartInteractionAccountingSweeper(&bifrostInteractionPoller{client: s.Client}, time.Minute, s.Config.SharedTables.InteractionPollLeases)
 }
 
 // setSettlementTracer gives the logging plugin the tracer for emitSettlementSpan.

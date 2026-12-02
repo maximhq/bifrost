@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -61,6 +62,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	collectorpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/protobuf/proto"
 	"gorm.io/gorm"
 )
 
@@ -121,7 +124,7 @@ func governedServer(t *testing.T) (*BifrostHTTPServer, *governance.LocalGovernan
 	logger = noopTestLogger{}
 	t.Cleanup(func() { logger = previousLogger })
 	ctx := context.Background()
-	config := libtest.Config(t, nil)
+	config := libtest.Config(t, nil, nil)
 	config.ClientConfig = &configstore.ClientConfig{}
 	gs, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), nil, config.LiveStore, nil)
 	require.NoError(t, err)
@@ -136,9 +139,8 @@ func assignedVirtualMCPs(t *testing.T, server *BifrostHTTPServer, gs *governance
 	t.Helper()
 	vk, ok := gs.GetVirtualKeyByID(context.Background(), id)
 	require.True(t, ok)
-	set, ok := server.Config.LiveStore.Collections.GrantSet(vk.Grants)
-	require.True(t, ok, "the key's grant set is held")
-	return set.VirtualMCPIDs
+	require.NotNil(t, vk.Grants, "the key holds its grant set")
+	return vk.Grants.VirtualMCPIDs
 }
 
 // storeTestVirtualKey writes an active key with this ID, name and value to the server's config
@@ -306,15 +308,18 @@ func TestReloadVirtualKeysDropsAKeyDeletedMeanwhile(t *testing.T) {
 }
 
 // TestReloadModelConfigKeepsLiveUsage checks that a model config reload installs the row's new
-// budget settings, keeps the usage and reset evidence governance counted since the budget was
-// loaded, answers with them and writes nothing back to the database.
+// budget settings, keeps the usage and reset evidence governance counted since its budget and
+// rate limit were loaded, answers with them and writes nothing back to the database.
 func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
 	store := server.Config.ConfigStore
 	mcID := "mc-1"
+	rateLimitID := "rate-mc"
+	hour := "1h"
 
-	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: mcID, ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal}))
+	require.NoError(t, store.CreateRateLimit(ctx, &configstoreTables.TableRateLimit{ID: rateLimitID, TokenResetDuration: &hour, RequestResetDuration: &hour, TokenLastReset: time.Now(), RequestLastReset: time.Now()}))
+	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: mcID, ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal, RateLimitID: &rateLimitID}))
 	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "budget-mc", MaxLimit: 10, ResetDuration: "1d", LastReset: time.Now(), ModelConfigID: &mcID}))
 	_, err := server.ReloadModelConfig(ctx, mcID)
 	require.NoError(t, err)
@@ -322,6 +327,7 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	_, ok := gs.ResetBudgetAt(ctx, "budget-mc", resetAt)
 	require.True(t, ok)
 	require.NoError(t, gs.BumpBudgetUsage(ctx, "budget-mc", 4))
+	require.NoError(t, gs.BumpRateLimitUsageBy(ctx, rateLimitID, 7, 1))
 
 	// Another write raises the limit. Saving a budget row validates the whole row, so the test
 	// writes the one column directly.
@@ -332,6 +338,9 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	require.Equal(t, 20.0, reloaded.Budgets[0].MaxLimit, "the response carries the new setting")
 	require.Equal(t, 4.0, reloaded.Budgets[0].CurrentUsage, "and the usage governance counted")
 	require.Equal(t, resetAt.UnixNano(), reloaded.Budgets[0].UsageResetEpoch, "and the reset evidence")
+	require.NotNil(t, reloaded.RateLimit)
+	require.Equal(t, int64(7), reloaded.RateLimit.TokenCurrentUsage, "and the rate limit's usage")
+	require.Equal(t, int64(1), reloaded.RateLimit.RequestCurrentUsage)
 
 	live := gs.LoadBudget(ctx, "budget-mc")
 	require.NotNil(t, live)
@@ -340,6 +349,10 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	row, err := store.GetBudget(ctx, "budget-mc")
 	require.NoError(t, err)
 	require.Zero(t, row.CurrentUsage, "a reload writes nothing back; usage reaches the database through the tracker")
+	rateRow, err := store.GetRateLimit(ctx, rateLimitID)
+	require.NoError(t, err)
+	require.Zero(t, rateRow.TokenCurrentUsage, "nor the rate limit's usage")
+	require.Zero(t, rateRow.RequestCurrentUsage)
 
 	require.NoError(t, store.DeleteModelConfig(ctx, mcID))
 	require.NoError(t, server.RemoveModelConfig(ctx, mcID))
@@ -459,6 +472,72 @@ func (agentGatewayRouteLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.
 	return schemas.NoopLogEvent
 }
 
+func TestBootstrapTracesInitialPushPrune(t *testing.T) {
+	// Bootstrap installs process-wide settings and starts background workers.
+	// Give the embedded server its own process and a fresh SQLite store.
+	const appDirEnv = "BIFROST_TEST_PUSH_PRUNE_APP_DIR"
+	if dir := os.Getenv(appDirEnv); dir != "" {
+		log := bifrost.NewNoOpLogger()
+		SetLogger(log)
+		lib.SetLogger(log)
+		handlers.SetLogger(log)
+		s := &BifrostHTTPServer{AppDir: dir}
+		require.NoError(t, s.Bootstrap(t.Context()))
+		// Wait for the relay to finish pruning and for its trace to reach the collector.
+		s.CloseAgentGateway()
+		s.TracingMiddleware.GetTracer().Stop()
+		return
+	}
+
+	var sawPrune atomic.Bool
+	collector := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+		var export collectorpb.ExportTraceServiceRequest
+		if !assert.NoError(t, proto.Unmarshal(body, &export)) {
+			return
+		}
+		for _, resource := range export.ResourceSpans {
+			for _, scope := range resource.ScopeSpans {
+				for _, span := range scope.Spans {
+					if span.Name == "a2a.push.maintenance.prune" {
+						sawPrune.Store(true)
+					}
+				}
+			}
+		}
+	}))
+	defer collector.Close()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "catalog.json"), []byte("{}"), 0o600))
+	config := fmt.Sprintf(`{
+		"$schema": "https://www.getbifrost.ai/schema",
+		"config_store": {"enabled": true, "type": "sqlite", "config": {"path": "config.db"}},
+		"logs_store": {"enabled": false},
+		"framework": {"pricing": {
+			"pricing_url": "file://./catalog.json",
+			"model_parameters_url": "file://./catalog.json",
+			"mcp_library_sync_interval": 0
+		}},
+		"plugins": [{
+			"name": "otel", "enabled": true,
+			"config": {"protocol": "http", "collector_url": %q}
+		}]
+	}`, collector.URL)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(config), 0o600))
+	testBinary, err := os.Executable()
+	require.NoError(t, err)
+	cmd := exec.CommandContext(t.Context(), testBinary, "-test.run=^"+t.Name()+"$", "-test.timeout=1m")
+	cmd.Dir = dir
+	cmd.Env = []string{appDirEnv + "=" + dir}
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	require.True(t, sawPrune.Load(), "expected the first push relay prune to export a trace")
+}
+
 func TestAgentGatewayRoutesRegisteredAfterStartupInitialization(t *testing.T) {
 	store := &agentGatewayRouteStore{}
 	s := &BifrostHTTPServer{
@@ -478,13 +557,13 @@ func TestAgentGatewayRoutesRegisteredAfterStartupInitialization(t *testing.T) {
 	}
 	SetLogger(agentGatewayRouteLogger{})
 	t.Cleanup(func() { SetLogger(nil) })
-	requireNoError(s.InitializeAgentGateway(context.Background(), nil, nil))
+	requireNoError(s.InitializeAgentGateway(context.Background(), nil))
 	firstHandler := s.AgentGatewayHandler
 	if firstHandler == nil {
 		t.Fatal("expected Agent Gateway handler to be initialized")
 	}
 	defer s.CloseAgentGateway()
-	requireNoError(s.InitializeAgentGateway(context.Background(), nil, nil))
+	requireNoError(s.InitializeAgentGateway(context.Background(), nil))
 	if s.AgentGatewayHandler != firstHandler {
 		t.Fatal("expected Agent Gateway handler to be constructed only once")
 	}
@@ -560,7 +639,7 @@ func TestUpdateKeyStatus_KeylessProviderUpdatesProviderStatusInMemory(t *testing
 			CustomProviderConfig: &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true},
 			Status:               "unknown",
 		},
-	})
+	}, nil)
 	store := &updateStatusOnlyConfigStore{ConfigStore: config.ConfigStore}
 	config.ConfigStore = store
 	server := &BifrostHTTPServer{Config: config}
@@ -594,9 +673,10 @@ func TestUpdateKeyStatus_EmptyKeyIDDoesNotOverwriteKeyedProviderStatus(t *testin
 
 	config := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
 		"openai": {
-			Keys:   []schemas.Key{{ID: "key-1"}},
 			Status: "healthy",
 		},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"openai": {{ID: "key-1"}},
 	})
 	store := &updateStatusOnlyConfigStore{ConfigStore: config.ConfigStore}
 	config.ConfigStore = store
@@ -633,13 +713,13 @@ func TestUpdateKeyStatus_SkipsWriteWhenUnchanged(t *testing.T) {
 	defer func() { logger = prevLogger }()
 
 	config := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"openai": {
-			Keys: []schemas.Key{{
-				ID:          "key-1",
-				Status:      schemas.KeyStatusListModelsFailed,
-				Description: "upstream 503",
-			}},
-		},
+		"openai": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"openai": {{
+			ID:          "key-1",
+			Status:      schemas.KeyStatusListModelsFailed,
+			Description: "upstream 503",
+		}},
 	})
 	store := &updateStatusOnlyConfigStore{ConfigStore: config.ConfigStore}
 	config.ConfigStore = store
@@ -670,10 +750,10 @@ func TestUpdateKeyStatus_SkipsWriteWhenUnchanged(t *testing.T) {
 	if len(store.calls) != 1 {
 		t.Fatalf("expected one status update call after the status changed, got %d", len(store.calls))
 	}
-	if got := libtest.Providers(server.Config)["openai"].Keys[0].Status; got != schemas.KeyStatusSuccess {
+	if got := server.Config.GetProviderKeys("openai")[0].Status; got != schemas.KeyStatusSuccess {
 		t.Fatalf("expected in-memory status to become success, got %q", got)
 	}
-	if got := libtest.Providers(server.Config)["openai"].Keys[0].Description; got != "" {
+	if got := server.Config.GetProviderKeys("openai")[0].Description; got != "" {
 		t.Fatalf("expected in-memory description to be cleared, got %q", got)
 	}
 }
@@ -687,7 +767,9 @@ func TestUpdateKeyStatus_RereadsOnlyTheChangedKey(t *testing.T) {
 	defer func() { logger = prevLogger }()
 
 	config := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"openai": {Keys: []schemas.Key{{ID: "key-1"}, {ID: "key-2"}}},
+		"openai": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"openai": {{ID: "key-1"}, {ID: "key-2"}},
 	})
 	server := &BifrostHTTPServer{Config: config}
 	collections := config.LiveStore.Collections
@@ -726,7 +808,9 @@ func TestUpdateKeyStatus_WritesWhenKeyMissingFromMemory(t *testing.T) {
 	defer func() { logger = prevLogger }()
 
 	config := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"openai": {Keys: []schemas.Key{{ID: "key-1"}}},
+		"openai": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"openai": {{ID: "key-1"}},
 	})
 	store := &updateStatusOnlyConfigStore{ConfigStore: config.ConfigStore}
 	config.ConfigStore = store
@@ -753,13 +837,13 @@ func TestUpdateKeyStatus_LastStatusForAKeyInOneBatchWins(t *testing.T) {
 	defer func() { logger = prevLogger }()
 
 	config := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
-		"openai": {
-			Keys: []schemas.Key{{
-				ID:          "key-1",
-				Status:      schemas.KeyStatusListModelsFailed,
-				Description: "upstream 503",
-			}},
-		},
+		"openai": {},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		"openai": {{
+			ID:          "key-1",
+			Status:      schemas.KeyStatusListModelsFailed,
+			Description: "upstream 503",
+		}},
 	})
 	store := &updateStatusOnlyConfigStore{ConfigStore: config.ConfigStore}
 	config.ConfigStore = store
@@ -783,7 +867,7 @@ func TestUpdateKeyStatus_LastStatusForAKeyInOneBatchWins(t *testing.T) {
 	if row.Status != schemas.KeyStatusListModelsFailed || row.Description != "upstream 503" {
 		t.Fatalf("expected the row to end %q (%q), got %q (%q)", schemas.KeyStatusListModelsFailed, "upstream 503", row.Status, row.Description)
 	}
-	live := libtest.Providers(server.Config)["openai"].Keys[0]
+	live := server.Config.GetProviderKeys("openai")[0]
 	if live.Status != schemas.KeyStatusListModelsFailed || live.Description != "upstream 503" {
 		t.Fatalf("expected the live record to end %q (%q), got %q (%q)", schemas.KeyStatusListModelsFailed, "upstream 503", live.Status, live.Description)
 	}
@@ -799,9 +883,11 @@ func TestRefreshAllLiveModels_NilClientIsNoop(t *testing.T) {
 
 	server := &BifrostHTTPServer{
 		Config: libtest.FileOnly(t, &lib.Config{
-			ModelCatalog: modelcatalog.NewTestCatalog(nil),
+			ModelCatalog: catalogForTest(t, nil),
 		}, map[schemas.ModelProvider]configstore.ProviderConfig{
-			"custom-provider": {Keys: []schemas.Key{{ID: "key-1"}}},
+			"custom-provider": {},
+		}, map[schemas.ModelProvider][]schemas.Key{
+			"custom-provider": {{ID: "key-1"}},
 		}),
 	}
 
@@ -824,13 +910,15 @@ func TestRefreshAllLiveModels_SkipsProvidersWithNoEnabledKeys(t *testing.T) {
 
 	server := &BifrostHTTPServer{
 		Config: libtest.FileOnly(t, &lib.Config{
-			ModelCatalog: modelcatalog.NewTestCatalog(nil),
+			ModelCatalog: catalogForTest(t, nil),
 		}, map[schemas.ModelProvider]configstore.ProviderConfig{
-			"all-disabled": {Keys: []schemas.Key{
+			"all-disabled": {},
+			"no-keys":      {},
+		}, map[schemas.ModelProvider][]schemas.Key{
+			"all-disabled": {
 				{ID: "key-1", Enabled: schemas.Ptr(false)},
 				{ID: "key-2", Enabled: schemas.Ptr(false)},
-			}},
-			"no-keys": {},
+			},
 		}),
 	}
 	// Non-nil sentinel would be required for a fetch to be attempted; leaving
@@ -1014,10 +1102,10 @@ func TestRefreshLiveModelsForProvider_AllKeysDisabled(t *testing.T) {
 
 	server := &BifrostHTTPServer{
 		Config: libtest.FileOnly(t, &lib.Config{
-			ModelCatalog: modelcatalog.NewTestCatalog(nil),
+			ModelCatalog: catalogForTest(t, nil),
 		}, map[schemas.ModelProvider]configstore.ProviderConfig{
 			"custom-provider": {},
-		}),
+		}, nil),
 	}
 
 	keys := []schemas.Key{
@@ -1058,10 +1146,9 @@ func TestRefreshLiveModelsForProvider_KeylessWithResidualDisabledKeys(t *testing
 
 	const provider schemas.ModelProvider = "keyless-provider"
 	cfg := libtest.FileOnly(t, &lib.Config{
-		ModelCatalog: modelcatalog.NewTestCatalog(nil),
+		ModelCatalog: catalogForTest(t, nil),
 	}, map[schemas.ModelProvider]configstore.ProviderConfig{
 		provider: {
-			Keys: []schemas.Key{{ID: "residual-key", Value: *schemas.NewSecretVar("sk-residual"), Models: schemas.WhiteList{"*"}, Weight: 1, Enabled: schemas.Ptr(false)}},
 			NetworkConfig: &schemas.NetworkConfig{
 				BaseURL:                        upstream.URL,
 				AllowPrivateNetwork:            true,
@@ -1072,6 +1159,8 @@ func TestRefreshLiveModelsForProvider_KeylessWithResidualDisabledKeys(t *testing
 				BaseProviderType: schemas.OpenAI,
 			},
 		},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		provider: {{ID: "residual-key", Value: *schemas.NewSecretVar("sk-residual"), Models: schemas.WhiteList{"*"}, Weight: 1, Enabled: schemas.Ptr(false)}},
 	})
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
 		Account: lib.NewBaseAccount(cfg),
@@ -1081,7 +1170,7 @@ func TestRefreshLiveModelsForProvider_KeylessWithResidualDisabledKeys(t *testing
 	defer client.Shutdown()
 
 	server := &BifrostHTTPServer{Config: cfg, Client: client}
-	keys := libtest.Providers(cfg)[provider].Keys
+	keys := cfg.GetProviderKeys(provider)
 
 	server.RefreshLiveModelsForProvider(context.Background(), provider, keys)
 
@@ -1107,10 +1196,9 @@ func TestRefreshLiveModelsForProvider_KeylessWithResidualEnabledKey(t *testing.T
 
 	const provider schemas.ModelProvider = "keyless-provider"
 	cfg := libtest.FileOnly(t, &lib.Config{
-		ModelCatalog: modelcatalog.NewTestCatalog(nil),
+		ModelCatalog: catalogForTest(t, nil),
 	}, map[schemas.ModelProvider]configstore.ProviderConfig{
 		provider: {
-			Keys: []schemas.Key{{ID: "residual-key", Value: *schemas.NewSecretVar("sk-residual"), Models: schemas.WhiteList{"*"}, Weight: 1}},
 			NetworkConfig: &schemas.NetworkConfig{
 				BaseURL:                        upstream.URL,
 				AllowPrivateNetwork:            true,
@@ -1121,6 +1209,8 @@ func TestRefreshLiveModelsForProvider_KeylessWithResidualEnabledKey(t *testing.T
 				BaseProviderType: schemas.OpenAI,
 			},
 		},
+	}, map[schemas.ModelProvider][]schemas.Key{
+		provider: {{ID: "residual-key", Value: *schemas.NewSecretVar("sk-residual"), Models: schemas.WhiteList{"*"}, Weight: 1}},
 	})
 	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
 		Account: lib.NewBaseAccount(cfg),
@@ -1130,7 +1220,7 @@ func TestRefreshLiveModelsForProvider_KeylessWithResidualEnabledKey(t *testing.T
 	defer client.Shutdown()
 
 	server := &BifrostHTTPServer{Config: cfg, Client: client}
-	keys := libtest.Providers(cfg)[provider].Keys
+	keys := cfg.GetProviderKeys(provider)
 
 	server.RefreshLiveModelsForProvider(context.Background(), provider, keys)
 	require.NotEmpty(t, cfg.ModelCatalog.GetModelsForProvider(provider), "keyless provider has no live models after discovery")
@@ -1153,9 +1243,11 @@ func TestOnKeyAdded_DisabledKeySkipsFetch(t *testing.T) {
 	disabledKey := schemas.Key{ID: "key-1", Enabled: schemas.Ptr(false)}
 	server := &BifrostHTTPServer{
 		Config: libtest.FileOnly(t, &lib.Config{
-			ModelCatalog: modelcatalog.NewTestCatalog(nil),
+			ModelCatalog: catalogForTest(t, nil),
 		}, map[schemas.ModelProvider]configstore.ProviderConfig{
-			"custom-provider": {Keys: []schemas.Key{disabledKey}},
+			"custom-provider": {},
+		}, map[schemas.ModelProvider][]schemas.Key{
+			"custom-provider": {disabledKey},
 		}),
 	}
 
@@ -1178,7 +1270,7 @@ func TestOnKeyUpdated_DisabledKeySkipsFetchButInvalidatesCache(t *testing.T) {
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
 
-	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog := catalogForTest(t, nil)
 	catalog.UpsertLive("custom-provider", "key-1", false, []string{"custom-provider/some-model"})
 
 	disabledKey := schemas.Key{ID: "key-1", Enabled: schemas.Ptr(false)}
@@ -1186,7 +1278,9 @@ func TestOnKeyUpdated_DisabledKeySkipsFetchButInvalidatesCache(t *testing.T) {
 		Config: libtest.FileOnly(t, &lib.Config{
 			ModelCatalog: catalog,
 		}, map[schemas.ModelProvider]configstore.ProviderConfig{
-			"custom-provider": {Keys: []schemas.Key{disabledKey}},
+			"custom-provider": {},
+		}, map[schemas.ModelProvider][]schemas.Key{
+			"custom-provider": {disabledKey},
 		}),
 	}
 
@@ -1248,9 +1342,10 @@ func newReloadProviderServer(t testing.TB, catalog *modelcatalog.ModelCatalog, p
 			ModelCatalog: catalog,
 		}, map[schemas.ModelProvider]configstore.ProviderConfig{
 			provider: {
-				Keys:                 keys,
 				CustomProviderConfig: customProviderConfig,
 			},
+		}, map[schemas.ModelProvider][]schemas.Key{
+			provider: keys,
 		}),
 	}
 }
@@ -1316,7 +1411,7 @@ func newProviderRegistrationFixture(t *testing.T) *providerRegistrationFixture {
 		CustomProviderConfig:     &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true},
 	}
 	cc := lib.DefaultClientConfig
-	cfg := libtest.WithProviders(t, &lib.Config{ClientConfig: &cc, ModelCatalog: modelcatalog.NewTestCatalog(nil)}, nil)
+	cfg := libtest.WithProviders(t, &lib.Config{ClientConfig: &cc, ModelCatalog: catalogForTest(t, nil)}, nil, nil)
 	// The key is written to the config store and brought into the live store, which the governance
 	// store reads it from.
 	require.NoError(t, cfg.ConfigStore.CreateVirtualKey(context.Background(), &configstoreTables.TableVirtualKey{
@@ -1559,7 +1654,7 @@ func TestReloadProvider_FailedRefetchKeepsPreviousCatalog(t *testing.T) {
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
 
-	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog := catalogForTest(t, nil)
 	catalog.UpsertLive("custom-provider", "key-1", false, []string{"some-model"})
 	catalog.UpsertLive("custom-provider", "key-1", true, []string{"some-model", "unlisted-model"})
 
@@ -1588,7 +1683,7 @@ func TestReloadProvider_PrunesRemovedAndDisabledKeys(t *testing.T) {
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
 
-	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog := catalogForTest(t, nil)
 	catalog.UpsertLive("custom-provider", "key-enabled", false, []string{"kept-model"})
 	catalog.UpsertLive("custom-provider", "key-disabled", false, []string{"disabled-model"})
 	catalog.UpsertLive("custom-provider", "key-removed", false, []string{"removed-model"})
@@ -1622,7 +1717,7 @@ func TestReloadProvider_KeylessProviderRetainsSentinelEntry(t *testing.T) {
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
 
-	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog := catalogForTest(t, nil)
 	catalog.UpsertLive("keyless-provider", "", false, []string{"keyless-model"})
 
 	server := newReloadProviderServer(t, catalog, "keyless-provider", nil, true)
@@ -1650,7 +1745,7 @@ func TestReloadProvider_ZeroKeyProviderClaimsModelsOnlyWhenKeyless(t *testing.T)
 	const provider schemas.ModelProvider = "harness-oauthkey-run"
 	for _, keyless := range []bool{false, true} {
 		t.Run(fmt.Sprintf("keyless=%v", keyless), func(t *testing.T) {
-			catalog := modelcatalog.NewTestCatalog(nil)
+			catalog := catalogForTest(t, nil)
 			server := newReloadProviderServer(t, catalog, provider, nil, keyless)
 			if _, err := server.ReloadProvider(context.Background(), provider, false); err != nil {
 				t.Fatalf("ReloadProvider returned unexpected error: %v", err)
@@ -1673,7 +1768,7 @@ func TestReloadProvider_KeylessPrunesResidualKeyEntries(t *testing.T) {
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
 
-	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog := catalogForTest(t, nil)
 	catalog.UpsertLive("keyless-provider", "", false, []string{"keyless-model"})
 	catalog.UpsertLive("keyless-provider", "residual-key", false, []string{"residual-model"})
 
@@ -1696,7 +1791,7 @@ func TestReloadProvider_NoKeysDropsEverything(t *testing.T) {
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
 
-	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog := catalogForTest(t, nil)
 	catalog.UpsertLive("custom-provider", "key-1", false, []string{"orphaned-model"})
 
 	server := newReloadProviderServer(t, catalog, "custom-provider", nil, false)
@@ -1725,7 +1820,7 @@ func TestReloadProvider_ConcurrentReloadsAndReadsAreRaceFree(t *testing.T) {
 	logger = noopTestLogger{}
 	defer func() { logger = prevLogger }()
 
-	catalog := modelcatalog.NewTestCatalog(nil)
+	catalog := catalogForTest(t, nil)
 	catalog.UpsertLive("custom-provider", "key-1", false, []string{"some-model"})
 	catalog.UpsertLive("custom-provider", "key-1", true, []string{"some-model", "unlisted-model"})
 
@@ -2227,7 +2322,7 @@ func TestReloadPluginValidatesSemanticCacheConfig(t *testing.T) {
 	SetLogger(bifrost.NewNoOpLogger())
 	cfg := libtest.FileOnly(t, &lib.Config{
 		VectorStore: mismatchVectorStore{},
-	}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}})
+	}, map[schemas.ModelProvider]configstore.ProviderConfig{schemas.OpenAI: {}}, nil)
 	s := &BifrostHTTPServer{Ctx: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), Config: cfg}
 
 	rejected := []struct {
@@ -3648,7 +3743,7 @@ func TestGovernanceWritesWithoutPluginReportItAndKeepLiveStore(t *testing.T) {
 	logger = noopTestLogger{}
 	t.Cleanup(func() { logger = previousLogger })
 	ctx := context.Background()
-	config := libtest.Config(t, nil)
+	config := libtest.Config(t, nil, nil)
 	config.ClientConfig = &configstore.ClientConfig{}
 	server := &BifrostHTTPServer{Ctx: schemas.NewBifrostContext(ctx, schemas.NoDeadline), Config: config}
 
@@ -3755,6 +3850,10 @@ func (h *keyReadHold) install(t *testing.T, db *gorm.DB) {
 // TestOverlappingKeyReloadsKeepTheRotatedValue checks that a reload which read the key
 // before a rotation cannot install it after the rotation's own reload.
 func TestOverlappingKeyReloadsKeepTheRotatedValue(t *testing.T) {
+	handlers.SetLogger(noopTestLogger{})
+	previousLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = previousLogger })
 	single := func(ctx context.Context, server *BifrostHTTPServer) error {
 		_, err := server.ReloadVirtualKey(ctx, "vk-id")
 		return err
@@ -3812,6 +3911,89 @@ func TestOverlappingKeyReloadsKeepTheRotatedValue(t *testing.T) {
 			require.False(t, stale, "the rotated-out value must not authenticate")
 			_, live := store.GetVirtualKey(ctx, after)
 			require.True(t, live, "the committed value must authenticate")
+		})
+	}
+}
+
+// TestRemoveProviderWithoutGovernanceOrCatalog pins that a delete with no governance plugin or
+// model catalog loaded is a plain success, not a saved-but-not-applied failure.
+func TestRemoveProviderWithoutGovernanceOrCatalog(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prevLogger }()
+	lib.SetLogger(noopTestLogger{})
+
+	for _, tc := range []struct {
+		name    string
+		catalog bool
+	}{{"with catalog", true}, {"without catalog", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			const provider schemas.ModelProvider = "removable-provider"
+			cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
+				provider: {
+					NetworkConfig:        &schemas.NetworkConfig{BaseURL: "http://127.0.0.1:1", DefaultRequestTimeoutInSeconds: 5},
+					CustomProviderConfig: &schemas.CustomProviderConfig{IsKeyLess: true, BaseProviderType: schemas.OpenAI},
+				},
+			}, nil)
+			if tc.catalog {
+				catalog, err := modelcatalog.NewTestCatalog(nil)
+				require.NoError(t, err)
+				cfg.ModelCatalog = catalog
+			}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+				Account: lib.NewBaseAccount(cfg),
+				Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+			})
+			require.NoError(t, err)
+			defer client.Shutdown()
+
+			server := &BifrostHTTPServer{Config: cfg, Client: client, Ctx: schemas.NewBifrostContext(context.Background(), time.Time{})}
+			require.NoError(t, server.RemoveProvider(context.Background(), provider))
+			require.False(t, cfg.IsProviderConfigured(provider))
+		})
+	}
+}
+
+// deleteProviderErrStore answers every provider delete with err.
+type deleteProviderErrStore struct {
+	configstore.ConfigStore
+	err error
+}
+
+func (s deleteProviderErrStore) DeleteProvider(context.Context, schemas.ModelProvider, ...*gorm.DB) error {
+	return s.err
+}
+
+// TestRemoveProviderStoreErrors pins that an already deleted provider is lib.ErrNotFound and any other store error is not.
+func TestRemoveProviderStoreErrors(t *testing.T) {
+	prevLogger := logger
+	logger = noopTestLogger{}
+	defer func() { logger = prevLogger }()
+	lib.SetLogger(noopTestLogger{})
+
+	for _, tc := range []struct {
+		name     string
+		err      error
+		notFound bool
+	}{
+		{"already deleted", configstore.ErrNotFound, true},
+		{"database error", errors.New("connection refused"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := libtest.Config(t, nil, nil)
+			cfg.ConfigStore = deleteProviderErrStore{ConfigStore: cfg.ConfigStore, err: tc.err}
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+				Account: lib.NewBaseAccount(cfg),
+				Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+			})
+			require.NoError(t, err)
+			defer client.Shutdown()
+
+			server := &BifrostHTTPServer{Config: cfg, Client: client, Ctx: schemas.NewBifrostContext(context.Background(), time.Time{})}
+			err = server.RemoveProvider(context.Background(), "gone-provider")
+			require.Error(t, err)
+			require.Equal(t, tc.notFound, errors.Is(err, lib.ErrNotFound))
+			require.False(t, lib.IsSavedNotApplied(err))
 		})
 	}
 }

@@ -28,6 +28,8 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"gorm.io/gorm"
 )
 
@@ -1792,8 +1794,8 @@ func TestIDJAGExchange_ClientSecretPostWhenOnlyAdvertised(t *testing.T) {
 		"basic and post":                        {methods: []string{"client_secret_post", "client_secret_basic"}, wantBasic: true},
 		"methods not listed":                    {wantBasic: true},
 		"configured endpoint defaults to basic": {configured: true, wantBasic: true},
-		"configured endpoint with post":         {configured: true, method: schemas.ResourceClientAuthPost},
-		"explicit basic overrides discovery":    {methods: []string{"client_secret_post"}, method: schemas.ResourceClientAuthBasic, wantBasic: true},
+		"configured endpoint with post":         {configured: true, method: schemas.ClientSecretPost},
+		"explicit basic overrides discovery":    {methods: []string{"client_secret_post"}, method: schemas.ClientSecretBasic, wantBasic: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			l := newIDJAGLegs(t)
@@ -2391,6 +2393,17 @@ func TestValidateProfile(t *testing.T) {
 	if both.ValidateProfile() == nil {
 		t.Fatal("a resource secret and a resource private key together must fail")
 	}
+	// A whitespace-only credential is not set: a blank key beside a secret keeps the secret.
+	blankKey := base()
+	blankKey.ResourceClientSecret, blankKey.ResourcePrivateKey = schemas.NewSecretVar("s"), schemas.NewSecretVar("  ")
+	if err := blankKey.ValidateProfile(); err != nil {
+		t.Fatalf("a resource secret beside a blank resource private key is valid: %v", err)
+	}
+	blankOnly := base()
+	blankOnly.ResourcePrivateKey = schemas.NewSecretVar(" ")
+	if blankOnly.UsesResourcePrivateKey() {
+		t.Fatal("a blank resource private key must not select private_key_jwt")
+	}
 	kidOnly := base()
 	kidOnly.ResourceKeyID = "k1"
 	if kidOnly.ValidateProfile() == nil {
@@ -2412,9 +2425,9 @@ func TestValidateProfile(t *testing.T) {
 		"plain-http audience": func(c *schemas.MCPTokenExchangeConfig) {
 			c.ResourcePrivateKey, c.ResourceAssertionAudience = keyPEM, "http://as.example.com"
 		},
-		"auth method without a secret": func(c *schemas.MCPTokenExchangeConfig) { c.ResourceClientAuthMethod = schemas.ResourceClientAuthPost },
+		"auth method without a secret": func(c *schemas.MCPTokenExchangeConfig) { c.ResourceClientAuthMethod = schemas.ClientSecretPost },
 		"auth method with a key": func(c *schemas.MCPTokenExchangeConfig) {
-			c.ResourcePrivateKey, c.ResourceClientAuthMethod = keyPEM, schemas.ResourceClientAuthPost
+			c.ResourcePrivateKey, c.ResourceClientAuthMethod = keyPEM, schemas.ClientSecretPost
 		},
 		"unknown auth method": func(c *schemas.MCPTokenExchangeConfig) {
 			c.ResourceClientSecret, c.ResourceClientAuthMethod = schemas.NewSecretVar("s"), "private_key_jwt"
@@ -2427,7 +2440,7 @@ func TestValidateProfile(t *testing.T) {
 		}
 	}
 	postOK := base()
-	postOK.ResourceClientSecret, postOK.ResourceClientAuthMethod = schemas.NewSecretVar("s"), schemas.ResourceClientAuthPost
+	postOK.ResourceClientSecret, postOK.ResourceClientAuthMethod = schemas.NewSecretVar("s"), schemas.ClientSecretPost
 	if err := postOK.ValidateProfile(); err != nil {
 		t.Fatalf("a secret sent with client_secret_post is valid: %v", err)
 	}
@@ -2438,5 +2451,29 @@ func TestValidateProfile(t *testing.T) {
 	}
 	if (&schemas.MCPTokenExchangeConfig{Audience: "a"}).ValidateProfile() != nil {
 		t.Fatal("the direct profile needs no id_jag fields")
+	}
+}
+
+// TestResourceEndpointGoesWithItsMCPClient checks that a discovered upstream token endpoint is
+// state of its MCP client: removing the client from the live store drops the endpoint.
+func TestResourceEndpointGoesWithItsMCPClient(t *testing.T) {
+	live := testLiveStore(t)
+	p, err := NewOAuth2Provider(nil, live, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &registry.MCPClient{Config: schemas.MCPClientConfig{ID: "client-1", Name: "one"}}
+	if err := live.LoadRecords(context.Background(), []livestore.Record{livestore.Rec(live.Collections.MCPClients, client)}); err != nil {
+		t.Fatal(err)
+	}
+	p.resourceEndpoints.Put("client-1", &resourceEndpoint{issuer: "https://as.example", endpoint: "https://as.example/token", fetchedAt: time.Now()})
+	if _, ok := p.resourceEndpoints.Get("client-1"); !ok {
+		t.Fatal("test setup: the endpoint must be cached")
+	}
+	if err := live.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindMCPClient, ID: "client-1", Remove: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.resourceEndpoints.Get("client-1"); ok {
+		t.Fatal("removing the MCP client must drop its cached endpoint")
 	}
 }

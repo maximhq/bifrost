@@ -36,6 +36,7 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/openapimcp"
 	dynamicPlugins "github.com/maximhq/bifrost/framework/plugins"
+	"github.com/maximhq/bifrost/framework/rssfeed"
 	"github.com/maximhq/bifrost/framework/sidekiq"
 	"github.com/maximhq/bifrost/framework/temptoken"
 	"github.com/maximhq/bifrost/framework/tracing"
@@ -50,7 +51,6 @@ import (
 	"github.com/maximhq/bifrost/plugins/semanticcache"
 	"github.com/maximhq/bifrost/plugins/telemetry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
-	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	bfws "github.com/maximhq/bifrost/transports/v2/bifrost-http/websocket"
 	"github.com/prometheus/client_golang/prometheus"
@@ -79,6 +79,10 @@ var enterprisePlugins = []string{
 
 // ServerCallbacks is a interface that defines the callbacks for the server.
 type ServerCallbacks interface {
+	// Agent Gateway registration and relay writes, which a deployment may wrap with its own
+	// coordination before the local runtime changes.
+	handlers.AgentRegistrationManager
+	handlers.RelayManager
 	// Plugins callbacks
 	ReloadPlugin(ctx context.Context, name string, path *string, pluginConfig any, placement *schemas.PluginPlacement, order *int) error
 	RemovePlugin(ctx context.Context, name string) error
@@ -168,6 +172,10 @@ type ServerCallbacks interface {
 	ReloadWebhookEndpoint(ctx context.Context, id string) error
 	RemoveWebhookEndpoint(ctx context.Context, id string) error
 	// MCP related callbacks
+	// IsMCPAllowedForUser reports whether the user may call the named MCP client.
+	IsMCPAllowedForUser(ctx context.Context, mcpClientName, userID string) bool
+	// IsMCPCredentialActionAllowedOnOthers reports whether the caller may take action on another user's credential.
+	IsMCPCredentialActionAllowedOnOthers(ctx *fasthttp.RequestCtx, action handlers.MCPCredentialAction) bool
 	AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig) error
 	RemoveMCPClient(ctx context.Context, id string) error
 	UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig) error
@@ -679,6 +687,24 @@ func (s *BifrostHTTPServer) getGovernancePlugin() (governance.BaseGovernancePlug
 	return lib.FindPluginAs[governance.BaseGovernancePlugin](s.Config, s.getGovernancePluginName())
 }
 
+// IsMCPAllowedForUser reports whether userID may call the named MCP client,
+// delegating to the governance plugin (which may impose per-user allow-lists).
+func (s *BifrostHTTPServer) IsMCPAllowedForUser(ctx context.Context, mcpClientName, userID string) bool {
+	plugin, err := s.getGovernancePlugin()
+	if err != nil || plugin == nil {
+		return false
+	}
+	return plugin.IsMCPAllowedForUser(ctx, mcpClientName, userID)
+}
+
+// IsMCPCredentialActionAllowedOnOthers reports whether the caller may act on
+// another user's MCP credential. OSS base returns true: without user authentication,
+// ownedByCaller is never true, so returning false would block every action.
+// Enterprise overrides this to enforce per-user ownership.
+func (s *BifrostHTTPServer) IsMCPCredentialActionAllowedOnOthers(_ *fasthttp.RequestCtx, _ handlers.MCPCredentialAction) bool {
+	return true
+}
+
 // liveStore returns the config's loaded live store, or an error before one is loaded.
 func (s *BifrostHTTPServer) liveStore() (*livestore.Store, error) {
 	if s.Config == nil || s.Config.LiveStore == nil {
@@ -948,8 +974,9 @@ func (s *BifrostHTTPServer) ReloadVirtualMCP(ctx context.Context, id uint) (*tab
 	return def, nil
 }
 
-// RemoveVirtualMCP drops a deleted Virtual MCP definition from memory. Keys that were assigned it
-// keep its ID until they are next refreshed; resolution skips an ID whose definition is gone.
+// RemoveVirtualMCP drops a deleted Virtual MCP definition from memory. The delete handler reloads
+// the keys that were assigned it, so their records drop its ID; until then resolution skips an ID
+// whose definition is gone.
 func (s *BifrostHTTPServer) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return s.removeRecord(ctx, livestore.KindVirtualMCP, registry.VirtualMCPKey(id))
 }
@@ -1301,7 +1328,7 @@ func (s *BifrostHTTPServer) syncIgnoreProviderCost(provider schemas.ModelProvide
 		return
 	}
 	stored, ok := s.Config.LiveStore.Collections.Providers.Get(string(provider))
-	s.Config.ModelCatalog.SetIgnoreProviderCost(provider, ok && stored.Settings.IgnoreProviderCost)
+	s.Config.ModelCatalog.SetIgnoreProviderCost(provider, ok && stored.Config.IgnoreProviderCost)
 }
 
 // RemoveProvider removes a provider from the in-memory store
@@ -1311,25 +1338,29 @@ func (s *BifrostHTTPServer) RemoveProvider(ctx context.Context, provider schemas
 		logger.Error("failed to remove provider from client: %v", err)
 		return err
 	}
-	err = s.Config.RemoveProvider(ctx, provider)
-	if err != nil && !errors.Is(err, lib.ErrNotFound) {
-		logger.Error("failed to remove provider from config: %v. Client and config may be out of sync, please restart bifrost", err)
-		return fmt.Errorf("failed to remove provider from config: %w. Client and config may be out of sync, please restart bifrost", err)
+	removeErr := s.Config.RemoveProvider(ctx, provider)
+	if removeErr != nil && !errors.Is(removeErr, lib.ErrNotFound) {
+		logger.Error("failed to remove provider from config: %v. Client and config may be out of sync, please restart bifrost", removeErr)
+		return fmt.Errorf("failed to remove provider from config: %w. Client and config may be out of sync, please restart bifrost", removeErr)
 	}
-	// Removing the provider from the config dropped it from the live store, and its budget and rate
-	// limit with it, so governance stops enforcing them. Without the governance plugin the removal
-	// still reports its error, as it always has.
-	if _, err := s.getGovernancePlugin(); err != nil {
-		return err
+	// The provider is gone from the config store from here on. Removing it from the config dropped
+	// it from the live store, and its budget and rate limit with it, so governance stops enforcing them.
+	if s.Config.IsPluginLoaded(s.getGovernancePluginName()) {
+		if _, err := s.getGovernancePlugin(); err != nil {
+			if removeErr != nil {
+				return err // nothing was deleted here
+			}
+			return &lib.SavedNotAppliedError{Err: err}
+		}
 	}
-	if s.Config == nil || s.Config.ModelCatalog == nil {
-		return fmt.Errorf("pricing manager not found")
+	if s.Config.ModelCatalog == nil {
+		return removeErr // no catalog means no cached pricing or live models to drop
 	}
 	s.Config.ModelCatalog.InvalidateLiveProvider(provider)
 	s.Config.ModelCatalog.RemoveKeyConfigForProvider(provider)
 	s.Config.ModelCatalog.SetIgnoreProviderCost(provider, false)
 
-	return nil
+	return removeErr // lib.ErrNotFound when the store held no such provider
 }
 
 // OnKeyAdded refreshes the keyconfig snapshot and fetches list-models for the
@@ -1421,10 +1452,35 @@ func isKeylessProvider(provider schemas.ModelProvider, cfg *lib.Config) bool {
 		return false
 	}
 	stored, ok := cfg.LiveStore.Collections.Providers.Get(string(provider))
-	if !ok || stored.Settings.CustomProviderConfig == nil {
+	if !ok || stored.Config.CustomProviderConfig == nil {
 		return false
 	}
-	return stored.Settings.CustomProviderConfig.IsKeyLess
+	return stored.Config.CustomProviderConfig.IsKeyLess
+}
+
+// SeedModelCatalog pushes every provider the live store holds into the catalog, as boot does before
+// fetching live models: its keys, whether it is a keyless custom provider, and whether its
+// self-reported cost is ignored. It returns each provider's keys, a copy the caller may keep.
+func SeedModelCatalog(catalog *modelcatalog.ModelCatalog, live *livestore.Store) map[schemas.ModelProvider][]schemas.Key {
+	snapshot := make(map[schemas.ModelProvider][]schemas.Key)
+	var ignoreProviderCost, keyless []schemas.ModelProvider
+	live.Collections.Providers.Range(func(p *registry.Provider) bool {
+		var keys []schemas.Key
+		if list, ok := live.Views.ProviderKeyLists.Get(string(p.Name)); ok {
+			keys = append(keys, (*list)...)
+		}
+		snapshot[p.Name] = keys
+		if p.Config.IgnoreProviderCost {
+			ignoreProviderCost = append(ignoreProviderCost, p.Name)
+		}
+		if p.Config.CustomProviderConfig != nil && p.Config.CustomProviderConfig.IsKeyLess {
+			keyless = append(keyless, p.Name)
+		}
+		return true
+	})
+	catalog.ReplaceKeyConfig(snapshot, keyless...)
+	catalog.ReplaceIgnoreProviderCost(ignoreProviderCost)
+	return snapshot
 }
 
 // setKeyConfig pushes the provider's keys into the catalog's keyconfig. Only a
@@ -1596,23 +1652,25 @@ func (s *BifrostHTTPServer) RemoveRoutingRule(ctx context.Context, id string) er
 	return err
 }
 
-// ReloadWebhookEndpoint refreshes a single webhook endpoint in the in-memory
-// store from the database after a mutation. A clustered deployment overrides
-// this to also notify peers so their in-memory copies stay current.
+// ReloadWebhookEndpoint re-reads a single webhook endpoint into the live store
+// after a mutation. A row that is gone answers configstore.ErrNotFound, as
+// reading it from the config store did. A server that embeds this one may
+// override it to act after the refresh.
 func (s *BifrostHTTPServer) ReloadWebhookEndpoint(ctx context.Context, id string) error {
-	endpoint, err := s.Config.ConfigStore.GetWebhookEndpointByID(ctx, id)
-	if err != nil {
+	if err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindWebhookEndpoint, ID: id}}); err != nil {
 		return err
 	}
-	s.Config.SetWebhookEndpoint(endpoint)
+	if _, ok := s.Config.LiveStore.Collections.WebhookEndpoints.Get(id); !ok {
+		return configstore.ErrNotFound
+	}
 	return nil
 }
 
-// RemoveWebhookEndpoint drops a webhook endpoint from the in-memory store after
-// a database delete. A clustered deployment overrides this to also notify peers.
+// RemoveWebhookEndpoint drops a webhook endpoint from the live store after a
+// database delete. A server that embeds this one may override it to act after
+// the removal.
 func (s *BifrostHTTPServer) RemoveWebhookEndpoint(ctx context.Context, id string) error {
-	s.Config.RemoveWebhookEndpoint(id)
-	return nil
+	return s.removeRecord(ctx, livestore.KindWebhookEndpoint, id)
 }
 
 // EvictOauthTokenCacheByID drops the cached per-user MCP OAuth access token
@@ -2349,8 +2407,8 @@ func (s *BifrostHTTPServer) FetchAndStoreLiveForKey(ctx context.Context, provide
 	// allowed_requests — every per-(provider,keyID) call would just bounce with
 	// "operation not allowed", wasting two goroutines and one bfCtx per attempt.
 	if stored, ok := s.Config.LiveStore.Collections.Providers.Get(string(provider)); ok &&
-		stored.Settings.CustomProviderConfig != nil &&
-		!stored.Settings.CustomProviderConfig.IsOperationAllowed(schemas.ListModelsRequest) {
+		stored.Config.CustomProviderConfig != nil &&
+		!stored.Config.CustomProviderConfig.IsOperationAllowed(schemas.ListModelsRequest) {
 		return
 	}
 	// Captured before the upstream calls go out, and checked again by the
@@ -2462,21 +2520,29 @@ func (s *BifrostHTTPServer) ReloadPricingFromDBAndPopulateModelPool(ctx context.
 	return nil
 }
 
-// UpsertPricingOverride inserts or updates a pricing override in the in-memory model catalog.
+// UpsertPricingOverride brings a written pricing override into memory; the model catalog prices
+// with it once the live store holds it. A row gone by the time it is read was deleted meanwhile:
+// its record is dropped and configstore.ErrNotFound returned.
 func (s *BifrostHTTPServer) UpsertPricingOverride(ctx context.Context, override *tables.TablePricingOverride) error {
 	if s.Config == nil || s.Config.ModelCatalog == nil {
 		return fmt.Errorf("pricing manager not found")
 	}
-	return s.Config.ModelCatalog.UpsertPricingOverrides(override)
+	if err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindPricingOverride, ID: override.ID}}); err != nil {
+		return err
+	}
+	if _, held := s.Config.LiveStore.Collections.PricingOverrides.Get(override.ID); !held {
+		return configstore.ErrNotFound
+	}
+	return nil
 }
 
-// DeletePricingOverride removes a pricing override from the in-memory model catalog.
+// DeletePricingOverride drops a deleted pricing override from memory, so the model catalog stops
+// pricing with it.
 func (s *BifrostHTTPServer) DeletePricingOverride(ctx context.Context, id string) error {
 	if s.Config == nil || s.Config.ModelCatalog == nil {
 		return fmt.Errorf("pricing manager not found")
 	}
-	s.Config.ModelCatalog.DeletePricingOverride(id)
-	return nil
+	return s.removeRecord(ctx, livestore.KindPricingOverride, id)
 }
 
 // UpsertModelPricingAttributes writes the additional_attributes JSON for the
@@ -2938,15 +3004,15 @@ func (s *BifrostHTTPServer) DeleteAgentRegistration(ctx context.Context, name st
 }
 
 // InitializeAgentGateway constructs the shared Agent Gateway handler before any
-// routes that depend on it are registered. registrationManager owns registration
-// mutations, while vkReloader refreshes virtual keys after grant changes. nil
-// values use the local OSS implementations.
-func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, registrationManager handlers.AgentRegistrationManager, vkReloader handlers.VirtualKeyReloader) error {
+// routes that depend on it are registered. callbacks is the same object RegisterAPIRoutes receives:
+// it owns registration mutations and reloads virtual keys after grant changes, as it does for the
+// other governance handlers. nil uses this server.
+func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, callbacks ServerCallbacks) error {
 	if s.AgentGatewayHandler != nil || s.Config == nil || s.Config.ConfigStore == nil {
 		return nil
 	}
-	if vkReloader == nil {
-		vkReloader = s
+	if callbacks == nil {
+		callbacks = s
 	}
 	gatewayStore, ok := s.Config.ConfigStore.(agent.Store)
 	if !ok {
@@ -2985,7 +3051,7 @@ func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, registra
 	if err != nil {
 		return fmt.Errorf("failed to initialize agent gateway: %v", err)
 	}
-	s.AgentGatewayHandler = handlers.NewAgentGatewayHandler(manager, registrationManager, s.Config, vkReloader)
+	s.AgentGatewayHandler = handlers.NewAgentGatewayHandler(manager, callbacks, s.Config, callbacks)
 	s.agentGatewayManager = manager
 	agentCount := 0
 	if registrations, err := manager.List(ctx); err == nil {
@@ -3090,7 +3156,10 @@ func (s *BifrostHTTPServer) RegisterInferenceRoutes(ctx context.Context, middlew
 	// and every bearer check resolves its virtual key from the live store. The sign-in,
 	// settings and telemetry routes are public by protocol or bearer-authenticated
 	// by the handler itself, so they take no middleware.
-	clientGateways := handlers.NewClientGatewayHandler(s.Config, s.TempTokens, s.OAuth2IdentityResolver)
+	clientGateways, err := handlers.NewClientGatewayHandler(s.Config, s.TempTokens, s.OAuth2IdentityResolver)
+	if err != nil {
+		return fmt.Errorf("failed to create the client gateway handler: %w", err)
+	}
 	clientGateways.RegisterRoutes(s.Router)
 	clientGateways.RegisterInferenceRoutes(s.Router, s.Client, s, s.InferenceAuthStart, middlewares...)
 	s.ClientGateways = clientGateways
@@ -3140,7 +3209,10 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	loggerPlugin, _ := lib.FindPluginAs[*logging.LoggerPlugin](s.Config, logging.PluginName)
 	var govLogManager logging.LogManager
 	if loggerPlugin != nil {
-		loggingHandler = handlers.NewLoggingHandler(loggerPlugin.GetPluginLogManager(), s, s.Config)
+		loggingHandler, err = handlers.NewLoggingHandler(loggerPlugin.GetPluginLogManager(), s, s.Config)
+		if err != nil {
+			return fmt.Errorf("failed to create the logging handler: %w", err)
+		}
 		if resolverProvider, ok := callbacks.(LogRedactionMappingResolverProvider); ok {
 			loggingHandler.SetLogRedactionMappingResolver(resolverProvider.GetLogRedactionMappingResolver())
 		}
@@ -3203,7 +3275,11 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 		s.NotificationService.Start(s.Ctx)
 	}
 	if s.RSSFeedsHandler == nil {
-		s.RSSFeedsHandler = handlers.NewRSSFeedsHandler(s.Config.ConfigStore, nil)
+		feeds, err := rssfeed.NewManager(s.Config.LiveStore)
+		if err != nil {
+			return fmt.Errorf("failed to create the rss feed manager: %w", err)
+		}
+		s.RSSFeedsHandler = handlers.NewRSSFeedsHandler(s.Config.ConfigStore, feeds)
 		s.RSSFeedsHandler.Start(s.Ctx)
 	}
 	// This is the first point in Bootstrap where the logging plugin - and so
@@ -3220,7 +3296,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	if s.WarpHandler != nil {
 		s.WarpHandler.Shutdown()
 	}
-	s.WarpHandler = handlers.NewWarpHandler(s.Config.ConfigStore, s.Config.LiveStore, loggerPlugin, s.Client, s.Config.LogsStore, s.Config.VectorStore, s.SidekiqRunner, s.Config.ModelCatalog, logger, func() bool {
+	warpHandler, err := handlers.NewWarpHandler(s.Config.ConfigStore, s.Config.LiveStore, loggerPlugin, s.Client, s.Config.LogsStore, s.Config.VectorStore, s.SidekiqRunner, s.Config.ModelCatalog, logger, func() bool {
 		return s.Config.FeatureFlags != nil && s.Config.FeatureFlags.IsEnabled(lib.FeatureFlagWarp)
 	}, handlers.WarpResolvers{
 		ExternalQuotaBudgets: s.ExternalQuotaBudgetResolver,
@@ -3228,6 +3304,10 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 		UserGovernance:       s.WarpUserGovernanceReader,
 		CallerRestriction:    s.WarpCallerRestrictionResolver,
 	})
+	if err != nil {
+		return fmt.Errorf("failed to create the warp handler: %w", err)
+	}
+	s.WarpHandler = warpHandler
 	if loggingHandler != nil {
 		loggingHandler.SetTopicLister(s.WarpHandler.Service())
 	}
@@ -3703,9 +3783,6 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	if err := s.ApplyBasePath(); err != nil {
 		return err
 	}
-	if s.Config.KVStore != nil {
-		integrations.RegisterKVDecoders(s.Config.KVStore)
-	}
 	// Outbound clients for non-inference traffic, built by LoadConfig on the global
 	// proxy it loaded.
 	s.HTTPClientFactory = s.Config.HTTPClientFactory
@@ -3841,7 +3918,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		OAuth2Provider:     s.Config.OAuthProvider,
 		MCPHeadersProvider: s.Config.MCPHeadersProvider,
 		Logger:             logger,
-		KVStore:            s.Config.KVStore,
+		SessionAffinity:    bifrost.NewSessionAffinity(s.Config.SharedTables.Sessions, logger),
 		ModelCatalog:       s.Config.ModelCatalog,
 
 		MCPSharedDiscoveryStore:  sharedDiscoveryStore,
@@ -3861,21 +3938,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	// live models for every provider concurrently.
 	logger.Info("listing all models and adding to model catalog")
 	if s.Config.ModelCatalog != nil {
-		snapshot := make(map[schemas.ModelProvider][]schemas.Key)
-		var ignoreProviderCost, keyless []schemas.ModelProvider
-		s.Config.LiveStore.Collections.Providers.Range(func(p *registry.Provider) bool {
-			snapshot[p.Name] = s.Config.GetProviderKeys(p.Name)
-			if p.Settings.IgnoreProviderCost {
-				ignoreProviderCost = append(ignoreProviderCost, p.Name)
-			}
-			if p.Settings.CustomProviderConfig != nil && p.Settings.CustomProviderConfig.IsKeyLess {
-				keyless = append(keyless, p.Name)
-			}
-			return true
-		})
-		s.Config.ModelCatalog.ReplaceKeyConfig(snapshot, keyless...)
-		s.Config.ModelCatalog.ReplaceIgnoreProviderCost(ignoreProviderCost)
-
+		SeedModelCatalog(s.Config.ModelCatalog, s.Config.LiveStore)
 		s.RefreshAllLiveModels(ctx)
 	}
 	logger.Info("models added to catalog")
@@ -3901,7 +3964,11 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		// Use a signed (stateless) ticket store when an encryption key is configured
 		// so tickets are verifiable across nodes; otherwise fall back to in-memory.
 		// NewSignedWSTicketStore handles empty key by degrading to in-memory mode.
-		s.WSTicketStore = handlers.NewSignedWSTicketStore(encrypt.Key())
+		wsTickets, err := handlers.NewSignedWSTicketStore(s.Config.LiveStore, encrypt.Key())
+		if err != nil {
+			return fmt.Errorf("failed to create the websocket ticket store: %w", err)
+		}
+		s.WSTicketStore = wsTickets
 		// Initialize the temp-token service and register all scopes owned by the
 		// handlers package. The service is the seam every "scoped, anonymous,
 		// browser-only" workflow plugs into (currently just the MCP per-user OAuth
@@ -3980,10 +4047,17 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		s.wireRoutingSuggestions(routingPlugin)
 	}
 
+	// The Agent Gateway's push relay uses tracing as soon as it starts.
+	traceStore := tracing.NewTraceStore(60*time.Minute, logger)
+	tracer := tracing.NewTracer(traceStore, s.Config.ModelCatalog, logger)
+	tracer.SetObservabilityPlugins(s.CollectObservabilityPlugins(), s.CollectObservabilityLimits())
+	s.TracingMiddleware = handlers.NewTracingMiddleware(tracer)
+
 	// Initialize the Agent Gateway once before either management or protocol
 	// routes are registered.
-	s.InitializeRelays(s.Ctx, nil, nil)
-	if err = s.InitializeAgentGateway(s.Ctx, nil, nil); err != nil {
+	s.InitializeRelays(s.Ctx, s)
+	if err = s.InitializeAgentGateway(s.Ctx, s); err != nil {
+		tracer.Stop()
 		if s.WSTicketStore != nil {
 			s.WSTicketStore.Stop()
 			s.WSTicketStore = nil
@@ -4005,6 +4079,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	err = s.RegisterAPIRoutes(s.Ctx, s, apiMiddlewares...)
 	if err != nil {
 		s.CloseAgentGateway()
+		tracer.Stop()
 		if s.WSTicketStore != nil {
 			s.WSTicketStore.Stop()
 			s.WSTicketStore = nil
@@ -4016,6 +4091,10 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		s.stopOAuth2Background()
 		return fmt.Errorf("failed to initialize routes: %v", err)
 	}
+	// The client takes ownership of the tracer and stops it on shutdown.
+	s.Client.SetTracer(tracer)
+	s.setSettlementTracer()
+
 	// Registering inference routes
 	// The pre-auth plugin phase runs immediately before the auth middlewares so a plugin can
 	// supply or translate the credentials they read (see schemas.HTTPTransportPreAuthHook).
@@ -4025,20 +4104,6 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 	if ctx.Value(schemas.BifrostContextKeyIsEnterprise) == nil && s.AuthMiddleware != nil {
 		inferenceMiddlewares = append(inferenceMiddlewares, s.AuthMiddleware.InferenceMiddleware())
 	}
-	// Once auth is done we will first add the Tracing middleware
-	// Always add tracing middleware when tracer is enabled - it creates traces and sets traceID in context
-	// The observability plugins are optional (can be empty if only logging is enabled)
-	// Curating observability plugins
-	observabilityPlugins := s.CollectObservabilityPlugins()
-	// This enables the central streaming accumulator for both use cases
-	// Initializing tracer with embedded streaming accumulator
-	traceStore := tracing.NewTraceStore(60*time.Minute, logger)
-	tracer := tracing.NewTracer(traceStore, s.Config.ModelCatalog, logger)
-	tracer.SetObservabilityPlugins(observabilityPlugins, s.CollectObservabilityLimits())
-	s.Client.SetTracer(tracer)
-	s.TracingMiddleware = handlers.NewTracingMiddleware(tracer)
-	// Wire the settlement tracer now that it exists (WireBatchAccountingSweeper ran earlier, before it did).
-	s.setSettlementTracer()
 	// TransportInterceptor runs AFTER the auth middlewares so HTTPTransportPreHook observes an
 	// authenticated request, and inside TracingMiddleware so the tracing defer runs AFTER
 	// transport post-hooks (capturing HTTPTransportPostHook plugin logs).

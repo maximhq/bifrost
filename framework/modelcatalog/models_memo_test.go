@@ -9,22 +9,19 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
-	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
-	"github.com/maximhq/bifrost/framework/modelcatalog/keyconfig"
-	"github.com/maximhq/bifrost/framework/modelcatalog/live"
 )
 
 // TestProviderMemoInvalidatesOnWrite pins the correctness of the generation
 // stamp: a store write must make GetProvidersForModel recompute, never serve a
 // cached membership from before the write.
 func TestProviderMemoInvalidatesOnWrite(t *testing.T) {
-	kc := keyconfig.New(nil)
+	liveModels, kc := stateStoresForTest(t)
 	kc.Replace(map[schemas.ModelProvider][]schemas.Key{
 		schemas.OpenAI: {{ID: "k1", Enabled: ptrBool(true), Models: schemas.WhiteList{"gpt-4o"}}},
 	})
 	mc := &ModelCatalog{
-		datasheet: datasheet.NewTestStore(map[string]string{"gpt-4o": "gpt-4o"}),
-		live:      live.New(nil),
+		datasheet: testDatasheet(t, map[string]string{"gpt-4o": "gpt-4o"}),
+		live:      liveModels,
 		keyconf:   kc,
 		done:      make(chan struct{}),
 	}
@@ -51,41 +48,65 @@ func TestProviderMemoInvalidatesOnWrite(t *testing.T) {
 	}
 }
 
-// TestProviderMemoSkipsEmptyResults pins that unknown models are never cached:
-// model strings are client-controlled, so caching misses would let junk names
-// grow the memo.
-func TestProviderMemoSkipsEmptyResults(t *testing.T) {
-	kc := keyconfig.New(nil)
+// TestProviderMemoKeepsEmptyResultsBriefly pins that a name no provider serves is answered from the
+// memo, so repeated requests naming it do not ask every provider again, but only for
+// catalogNegativeTTL: model strings are client-controlled, so misses kept for the generation would
+// let invented names grow the memo. A provider with nothing to serve is kept the same way, and a
+// write that lets a provider serve the name is seen at once.
+func TestProviderMemoKeepsEmptyResultsBriefly(t *testing.T) {
+	liveModels, kc := stateStoresForTest(t)
 	kc.Replace(map[schemas.ModelProvider][]schemas.Key{
 		schemas.OpenAI: {{ID: "k1", Enabled: ptrBool(true), Models: schemas.WhiteList{"gpt-4o"}}},
 	})
 	mc := &ModelCatalog{
-		datasheet: datasheet.NewTestStore(map[string]string{"gpt-4o": "gpt-4o"}),
-		live:      live.New(nil),
+		datasheet: testDatasheet(t, map[string]string{"gpt-4o": "gpt-4o"}),
+		live:      liveModels,
 		keyconf:   kc,
 		done:      make(chan struct{}),
 	}
 	withTestCaches(t, mc)
 
+	keptBriefly := func(what string, expiry func() (time.Time, bool)) {
+		t.Helper()
+		at, expires := expiry()
+		if !expires || at.After(time.Now().Add(catalogNegativeTTL)) {
+			t.Fatalf("%s: expiry %v (expires %v), want within catalogNegativeTTL", what, at, expires)
+		}
+	}
+
 	if got := mc.GetProvidersForModel("junk-model-xyz"); len(got) != 0 {
 		t.Fatalf("expected no providers for junk model, got %v", got)
 	}
-	if _, cached := mc.providersForModel.Get("junk-model-xyz"); cached {
-		t.Fatalf("empty result was cached")
+	if _, cached := mc.providersForModel.Get("junk-model-xyz"); !cached {
+		t.Fatalf("empty providers answer was not kept")
+	}
+	keptBriefly("providers for junk-model-xyz", func() (time.Time, bool) { return mc.providersForModel.Expiry("junk-model-xyz") })
+
+	if got := mc.GetModelsForProvider(schemas.Anthropic); len(got) != 0 {
+		t.Fatalf("expected no models for anthropic, got %v", got)
+	}
+	if _, cached := mc.modelsForProvider.Get(string(schemas.Anthropic)); !cached {
+		t.Fatalf("empty models answer was not kept")
+	}
+	keptBriefly("models for anthropic", func() (time.Time, bool) { return mc.modelsForProvider.Expiry(string(schemas.Anthropic)) })
+
+	kc.SetProvider(schemas.OpenAI, []schemas.Key{{ID: "k1", Enabled: ptrBool(true), Models: schemas.WhiteList{"gpt-4o", "junk-model-xyz"}}})
+	if got := mc.GetProvidersForModel("junk-model-xyz"); !slices.Equal(got, []schemas.ModelProvider{schemas.OpenAI}) {
+		t.Fatalf("GetProvidersForModel(junk-model-xyz) after the write = %v, want [openai]", got)
 	}
 }
 
 // TestProviderMemoReturnsClone pins that callers can mutate the returned slice
 // (the resolver sorts it in place) without corrupting the cached entry.
 func TestProviderMemoReturnsClone(t *testing.T) {
-	kc := keyconfig.New(nil)
+	liveModels, kc := stateStoresForTest(t)
 	kc.Replace(map[schemas.ModelProvider][]schemas.Key{
 		schemas.OpenAI:    {{ID: "k1", Enabled: ptrBool(true), Models: schemas.WhiteList{"gpt-4o"}}},
 		schemas.Anthropic: {{ID: "k2", Enabled: ptrBool(true), Models: schemas.WhiteList{"gpt-4o"}}},
 	})
 	mc := &ModelCatalog{
-		datasheet: datasheet.NewTestStore(map[string]string{"gpt-4o": "gpt-4o"}),
-		live:      live.New(nil),
+		datasheet: testDatasheet(t, map[string]string{"gpt-4o": "gpt-4o"}),
+		live:      liveModels,
 		keyconf:   kc,
 		done:      make(chan struct{}),
 	}
@@ -113,11 +134,11 @@ func TestProviderMemoReturnsClone(t *testing.T) {
 // repeat per request), and a datasheet write drops every entry so a sync that
 // adds or changes a cap is seen on the next request.
 func TestMaxOutputTokensMemo(t *testing.T) {
-	ds := datasheet.NewTestStore(nil)
+	ds := testDatasheet(t, nil)
 	ds.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
 		{Model: "gemini-test-flash", Provider: string(schemas.Gemini), Mode: "chat", MaxOutputTokens: new(65536)},
 	})
-	mc := withTestCaches(t, NewTestCatalogWithDatasheet(ds))
+	mc := withTestCaches(t, catalogWithDatasheetForTest(t, ds))
 
 	if got := mc.GetMaxOutputTokens("gemini-test-flash", schemas.Gemini); got != 65536 {
 		t.Fatalf("GetMaxOutputTokens(hit) = %d, want 65536", got)
@@ -151,11 +172,11 @@ func TestMaxOutputTokensMemo(t *testing.T) {
 // catalogNegativeTTL, while gpt-4o, which the catalog lists, keeps its answers with no expiry, and
 // every spelling still gets the same answers.
 func TestCatalogMemosKeepUnlistedSpellingsBriefly(t *testing.T) {
-	ds := datasheet.NewTestStore(nil)
+	ds := testDatasheet(t, nil)
 	ds.SetPricingRowsForTest([]configstoreTables.TableModelPricing{
 		{Model: "gpt-4o", BaseModel: "gpt-4o", Provider: string(schemas.OpenAI), Mode: "chat", MaxOutputTokens: new(16384)},
 	})
-	mc := withTestCaches(t, NewTestCatalogWithDatasheet(ds))
+	mc := withTestCaches(t, catalogWithDatasheetForTest(t, ds))
 	mc.SetKeyConfigForProvider(schemas.OpenAI, []schemas.Key{{ID: "k1", Enabled: ptrBool(true), Models: schemas.WhiteList{"gpt-4o"}}})
 	yes := true
 	mc.loadCapabilities = func(p schemas.ModelProvider, m string) (*schemas.ModelCapabilities, error) {

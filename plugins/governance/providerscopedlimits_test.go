@@ -37,10 +37,10 @@ func providerScopeTestCatalog(t *testing.T) *modelcatalog.ModelCatalog {
 	abs, err := filepath.Abs("../../framework/modelcatalog/datasheet/testdata/pricing.json")
 	require.NoError(t, err)
 
-	ds := datasheet.New(nil, NewMockLogger(), datasheet.Config{URL: "file://" + abs})
+	ds := datasheetForTest(t, nil, NewMockLogger(), datasheet.Config{URL: "file://" + abs})
 	require.NoError(t, ds.LoadFromURLIntoMemory(context.Background()))
 
-	return modelcatalog.NewTestCatalogWithDatasheet(ds)
+	return catalogWithDatasheetForTest(t, ds)
 }
 
 // providerScopeTestProviderConfig gives one of the key's providers a budget and a rate limit of its own,

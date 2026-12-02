@@ -9,6 +9,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 )
@@ -79,10 +80,7 @@ func attachLiveStore(config *Config) error {
 			return fmt.Errorf("failed to create live store: %w", err)
 		}
 	}
-	if err := config.AttachLiveStore(live); err != nil {
-		return err
-	}
-	return nil
+	return config.AttachLiveStore(live)
 }
 
 // loadLiveStore fills config's live store once everything LoadConfig writes to the config store has
@@ -119,27 +117,50 @@ func (c *Config) moveGovernanceContentToBoot() {
 	c.boot.governance = &configstore.GovernanceConfig{
 		VirtualKeys: g.VirtualKeys, Teams: g.Teams, Customers: g.Customers,
 		Budgets: g.Budgets, RateLimits: g.RateLimits, ModelConfigs: g.ModelConfigs, Providers: g.Providers,
-		RoutingRules: g.RoutingRules,
+		RoutingRules: g.RoutingRules, PricingOverrides: g.PricingOverrides,
 	}
 	g.VirtualKeys, g.Teams, g.Customers = nil, nil, nil
 	g.Budgets, g.RateLimits, g.ModelConfigs, g.Providers = nil, nil, nil, nil
-	g.RoutingRules = nil
+	g.RoutingRules, g.PricingOverrides = nil, nil
 }
 
-// AttachLiveStore makes live the config's live store and keeps the views derived from it current: a
-// provider's "name/model" prefix is registered when its record is published and unregistered when
-// it is removed, and the MCP header allowlist is rebuilt whenever a client changes. A refresh calls
-// its subscribers before it returns, so a created provider routes by its prefix once AddProvider
-// returns, before any reload or model discovery, and a provider written elsewhere routes once its
-// refresh returns. Provider keys are served from live.Views.ProviderKeyLists, which the store itself
-// keeps current. Call it once per live store, before live loads, so the configured providers are
-// registered at boot too; a test that builds its own live store calls it the same way. It fails
-// when live is nil.
+// oauth2SigningKeyCache names the cache holding the OAuth2 signing key, and
+// oauth2SigningKeyCacheKey is its one entry's key. The key is one config-store row, which by the
+// live store's rule would be a collection; it is a cache only because the gateway has always read
+// it on first use rather than at boot, and that is kept.
+const (
+	oauth2SigningKeyCache    = "oauth2_signing_key"
+	oauth2SigningKeyCacheKey = "key"
+)
+
+// AttachLiveStore makes live the config's live store, creates the shared tables and the signing
+// key cache on it, and keeps the views derived from it current: a provider's "name/model" prefix is
+// registered when its record is published and unregistered when it is removed, and the MCP header
+// allowlist is rebuilt whenever a client changes. A refresh calls its subscribers before it
+// returns, so a created provider routes by its prefix once AddProvider returns, before any reload
+// or model discovery, and a provider written elsewhere routes once its refresh returns. Provider
+// keys are served from live.Views.ProviderKeyLists, which the store itself keeps current. Call it
+// once per live store, before live loads, so the configured providers are registered at boot too; a
+// test that builds its own live store calls it the same way. It fails when live is nil or already
+// holds these tables.
 func (c *Config) AttachLiveStore(live *livestore.Store) error {
 	if live == nil {
 		return fmt.Errorf("failed to attach live store: %w", livestore.ErrNoLiveStore)
 	}
+	shared, err := newSharedTables(context.Background(), live)
+	if err != nil {
+		return err
+	}
+	// The key never changes once created, so a load that started before a caller's miss returns the
+	// same key: callers arriving during the first load share it rather than load again after it.
+	signingKey, err := live.NewCache[*configstoreTables.OAuth2SigningKey](context.Background(), oauth2SigningKeyCache,
+		livestore.WithSharedFills[*configstoreTables.OAuth2SigningKey]())
+	if err != nil {
+		return err
+	}
 	c.LiveStore = live
+	c.SharedTables = shared
+	c.oauth2SigningKey = signingKey
 	live.Collections.Providers.Subscribe(func(_ context.Context, changes []livestore.Change[registry.Provider]) {
 		for _, change := range changes {
 			if change.New != nil {
@@ -164,10 +185,11 @@ func (c *Config) AttachLiveStore(live *livestore.Store) error {
 //  1. Parse and validate its section into its field below (merged with the config store's rows,
 //     where the loader merges).
 //  2. With a config store, sync that content into the database.
-//  3. Never write the live store: loadLiveStore is the one place memory is filled, with LoadAll
-//     from the database when there is a config store, and otherwise with LoadRecords from the
-//     records this struct builds (records). It then drops the struct, so nothing reads it after
-//     boot. Boot steps that run before the load read their content here.
+//  3. Never write a live-store collection: loadLiveStore is the one place collections are filled,
+//     with LoadAll from the database when there is a config store, and otherwise with LoadRecords
+//     from the records this struct builds (records). It then drops the struct, so nothing reads it
+//     after boot. Boot steps that run before the load read their content here. Live-store tables
+//     are filled by their owners instead (initFeatureFlags, loadDatasheetOverridesFromFile).
 //
 // It exists only while LoadConfig runs: a loader called outside it (a test, or a later reload)
 // leaves it alone. Each field says what fills it and whether a gateway without a config store
@@ -176,6 +198,9 @@ func (c *Config) AttachLiveStore(live *livestore.Store) error {
 type bootConfig struct {
 	// providers is loadProviders' merged provider set. Loaded without a config store.
 	providers map[schemas.ModelProvider]configstore.ProviderConfig
+	// providerKeys is the keys of each provider in providers, in config.json order. Loaded
+	// without a config store.
+	providerKeys map[schemas.ModelProvider][]schemas.Key
 	// mcpClients is the MCP client list loadMCPConfig hands the runtime. Skipped without a config
 	// store: MCP needs one.
 	mcpClients []*schemas.MCPClientConfig
@@ -212,15 +237,15 @@ type bootConfig struct {
 // rules. Datasheet overrides and feature flags are tables their owners fill in both modes. Loading
 // a skipped kind in this mode means adding its records here and dropping its loader's early return.
 func (b *bootConfig) records(live *livestore.Store) []livestore.Record {
-	return FileOnlyRecords(live, b.providers, b.governance)
+	return FileOnlyRecords(live, b.providers, b.providerKeys, b.governance)
 }
 
 // FileOnlyRecords wraps the records a gateway without a config store loads into live, as
 // registry.FromConfig builds them from config.json: settings-only provider records, a record per
 // provider key ordered by its position in config.json, and the governance records. Tests outside
 // lib load them the same way through libtest.
-func FileOnlyRecords(live *livestore.Store, providers map[schemas.ModelProvider]configstore.ProviderConfig, declared *configstore.GovernanceConfig) []livestore.Record {
-	return live.Collections.FileRecords(registry.FromConfig(registry.FileInput{Providers: providers, Governance: declared}))
+func FileOnlyRecords(live *livestore.Store, providers map[schemas.ModelProvider]configstore.ProviderConfig, keys map[schemas.ModelProvider][]schemas.Key, declared *configstore.GovernanceConfig) []livestore.Record {
+	return live.Collections.FileRecords(registry.FromConfig(registry.FileInput{Providers: providers, ProviderKeys: keys, Governance: declared}))
 }
 
 // uniqueKeyIDs fails when two keys of b's providers share a key ID, naming the ID and both
@@ -229,8 +254,8 @@ func FileOnlyRecords(live *livestore.Store, providers map[schemas.ModelProvider]
 // Providers are visited by name, so the error names the same pair on every boot.
 func (b *bootConfig) uniqueKeyIDs() error {
 	owners := make(map[string]schemas.ModelProvider)
-	for _, name := range slices.Sorted(maps.Keys(b.providers)) {
-		for _, key := range b.providers[name].Keys {
+	for _, name := range slices.Sorted(maps.Keys(b.providerKeys)) {
+		for _, key := range b.providerKeys[name] {
 			first, taken := owners[key.ID]
 			switch {
 			case !taken:

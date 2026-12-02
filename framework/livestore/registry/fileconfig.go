@@ -11,13 +11,15 @@ import (
 // FileInput is what config.json declares for the live store, as lib assembles it for a gateway
 // without a config store. Each domain that moves into the live store adds its part here.
 type FileInput struct {
-	Providers  map[schemas.ModelProvider]configstore.ProviderConfig
-	Governance *configstore.GovernanceConfig
+	Providers map[schemas.ModelProvider]configstore.ProviderConfig
+	// ProviderKeys is each provider's keys in config.json order, keyed as Providers is.
+	ProviderKeys map[schemas.ModelProvider][]schemas.Key
+	Governance   *configstore.GovernanceConfig
 }
 
 // FileRecords holds the records a gateway without a config store loads, built from config.json.
 type FileRecords struct {
-	Providers    []*Provider    // settings only: Config.Keys is nil
+	Providers    []*Provider    // settings only; keys are ProviderKeys
 	ProviderKeys []*ProviderKey // each provider's keys, Order their position in config.json
 	VirtualKeys  []*VirtualKey
 	Teams        []*Team
@@ -25,8 +27,8 @@ type FileRecords struct {
 	Budgets      []*Budget
 	RateLimits   []*RateLimit
 	ModelConfigs []*ModelConfig
-	// GrantSets are the keys' grant sets, which the store interns before it loads the keys.
-	GrantSets []*GrantSet
+	// PricingOverrides are the pricing overrides governance lists.
+	PricingOverrides []*PricingOverride
 }
 
 // FromConfig builds the records config.json declares, for a gateway without a config store: a
@@ -42,6 +44,11 @@ type FileRecords struct {
 func FromConfig(in FileInput) *FileRecords {
 	g := &FileRecords{}
 	providerBudget, providerRateLimit := governanceRecords(g, in.Governance)
+	if in.Governance != nil {
+		for i := range in.Governance.PricingOverrides {
+			g.PricingOverrides = append(g.PricingOverrides, &PricingOverride{TablePricingOverride: in.Governance.PricingOverrides[i]})
+		}
+	}
 	names := make([]schemas.ModelProvider, 0, len(in.Providers))
 	for name := range in.Providers {
 		names = append(names, name)
@@ -50,20 +57,14 @@ func FromConfig(in FileInput) *FileRecords {
 	for _, name := range names {
 		cfg := in.Providers[name]
 		g.Providers = append(g.Providers, &Provider{
-			Name: name, Settings: cfg.Settings(),
+			Name: name, Config: cfg,
 			BudgetID: providerBudget[string(name)], RateLimitID: providerRateLimit[string(name)],
 		})
-		for i, key := range cfg.Keys {
+		for i, key := range in.ProviderKeys[name] {
 			g.ProviderKeys = append(g.ProviderKeys, &ProviderKey{Provider: name, Order: int64(i), Key: key})
 		}
 	}
 	return g
-}
-
-// addGrantSet keeps a key's grant set for the store to intern, and returns its ID.
-func (g *FileRecords) addGrantSet(set *GrantSet) GrantSetID {
-	g.GrantSets = append(g.GrantSets, set)
-	return set.ID
 }
 
 // governanceRecords adds cfg's governance records to g, joined as FromConfig describes, and
@@ -198,7 +199,7 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) (provi
 			configs[j] = pc
 		}
 		vk.ProviderConfigs = configs
-		rec := VirtualKeyFromTable(&vk, ids, nil, g.addGrantSet)
+		rec := VirtualKeyFromTable(&vk, ids, nil)
 		rec.RateLimitID = rateLimitID
 		g.VirtualKeys = append(g.VirtualKeys, rec)
 	}

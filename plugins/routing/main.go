@@ -55,9 +55,14 @@ type Config struct {
 	// ComplexityAnalyzerConfig overrides the analyzer defaults. When nil, the persisted
 	// config is used, falling back to the built-in defaults.
 	ComplexityAnalyzerConfig *complexity.AnalyzerConfig `json:"complexity_analyzer_config,omitempty"`
-	// KVStore is the runtime-only shared store used for complexity
-	// session state. It is injected by the host and is never serialized.
-	KVStore schemas.KVStore `json:"-"`
+	// Sessions is the table complexity session tiers live in, beside core's session
+	// bindings: the host passes the same table it builds core's session affinity over.
+	// Keys are strings the plugin builds, values are strings, and an entry expires
+	// after its TTL (zero never expires). Runtime only; never serialized.
+	Sessions *livestore.Table[string, string] `json:"-"`
+	// Warm is the table exemplar warming is coordinated through (see
+	// ComplexityWarmTable). Runtime only; never serialized.
+	Warm *livestore.Table[string, string] `json:"-"`
 }
 
 // chainMaxDepthOrDefault resolves the configured chain depth, falling back to the default.
@@ -79,8 +84,7 @@ type RoutingPlugin struct {
 	complexityConfig   atomic.Pointer[complexity.AnalyzerConfig]
 	semanticClassifier *complexity.SemanticClassifier
 	llmClassifier      *complexity.LLMClassifier
-	sessionStore       *complexitySessionStore
-	turnTierStore      *complexityTurnTierStore
+	sessions           *livestore.Table[string, string] // session tiers and continuation tiers
 	sessionEnabled     atomic.Bool
 	// capture samples classified requests' vectors for phrase suggestions;
 	// see complexitycapture.go.
@@ -96,6 +100,11 @@ type RoutingPlugin struct {
 	runtimeCtx      context.Context                             // with warmCoordinator and dimensionStore: what routers built later reuse
 	warmCoordinator complexity.WarmCoordinator
 	dimensionStore  complexity.EmbeddingDimensionStore
+	// widths is dimensionStore's concrete store, whose table Cleanup drops; nil without a config
+	// store, like dimensionStore.
+	widths *persistentEmbeddingDimensionStore
+	// live holds the plugin's runtime state tables.
+	live *livestore.Store
 
 	// governance supplies the virtual key, its live budget/rate-limit usage, and the provider
 	// materialization that runs once rules have decided. Required: rules address budgets and
@@ -142,7 +151,7 @@ type RoutingPlugin struct {
 //   - config: plugin flags; may be nil, in which case defaults apply.
 //   - logger: logger used by the engine and the rule store.
 //   - configStore: configuration store model routers are read from; may be nil.
-//   - live: the live store holding the routing rules; must not be nil.
+//   - live: the live store holding the routing rules and the plugin's runtime state; must not be nil.
 //   - governancePlugin: virtual key state and provider materialization; must not be nil.
 func Init(
 	ctx context.Context,
@@ -167,7 +176,8 @@ func Init(
 
 // InitFromStore initializes and returns a routing plugin instance over a rule store the caller
 // built and keeps: the plugin does not close it. Parameters are the same as Init, with the rule
-// store, which must not be nil, in place of the live store.
+// store, which must not be nil, in place of the live store; the plugin keeps its runtime state in
+// the rule store's live store.
 func InitFromStore(
 	ctx context.Context,
 	config *Config,
@@ -183,6 +193,7 @@ func InitFromStore(
 		return nil, fmt.Errorf("rule store cannot be nil")
 	}
 
+	live := ruleStore.LiveStore()
 	chainMaxDepth := config.chainMaxDepthOrDefault()
 
 	engine, err := rules.NewEngine(ruleStore, governancePlugin, logger, chainMaxDepth)
@@ -199,28 +210,36 @@ func InitFromStore(
 		semanticClassifier: complexity.NewSemanticClassifier(ctx, logger),
 		llmClassifier:      complexity.NewLLMClassifier(logger),
 		runtimeCtx:         ctx,
+		live:               live,
 	}
-	if config != nil && config.KVStore != nil {
-		plugin.sessionStore = newComplexitySessionStore(config.KVStore, complexitySessionInactivityTTL)
-		plugin.turnTierStore = &complexityTurnTierStore{store: config.KVStore}
+	if config != nil {
+		plugin.sessions = config.Sessions
+	}
+	if config != nil && config.Warm != nil {
 		// Peers sharing a vector store otherwise embed the same phrases against
 		// the same namespace at the same time, because a configuration change
 		// reaches every node at once and the marker that would let a late node
-		// skip the work is written last. Absent a KVStore this stays nil and each
-		// node warms independently, exactly as before.
-		if coordinator := newKVComplexityWarmCoordinator(config.KVStore, newRoutingNodeID()); coordinator != nil {
+		// skip the work is written last. Absent a warm table this stays nil and
+		// each process warms independently, exactly as before.
+		if coordinator := newComplexityWarmCoordinator(config.Warm, newRoutingNodeID()); coordinator != nil {
 			plugin.semanticClassifier.SetWarmCoordinator(coordinator)
 			plugin.warmCoordinator = coordinator
 		}
 	}
 	// Remembering the measured embedding width is what lets a restart adopt an
 	// already-complete generation without calling the provider at all. It is
-	// persisted rather than held in the KVStore because it has to survive every
+	// persisted rather than held in a live-store table because it has to survive every
 	// node restarting at once, which is exactly when nothing is left in memory
 	// to ask.
-	if dimensions := newPersistentEmbeddingDimensionStore(ctx, configStore, logger); dimensions != nil {
+	dimensions, err := newPersistentEmbeddingDimensionStore(ctx, configStore, live, logger)
+	if err != nil {
+		_ = plugin.semanticClassifier.Close()
+		return nil, fmt.Errorf("failed to initialize embedding width memory: %w", err)
+	}
+	if dimensions != nil {
 		plugin.semanticClassifier.SetEmbeddingDimensionStore(dimensions)
 		plugin.dimensionStore = dimensions
+		plugin.widths = dimensions
 	}
 	// Retired generations are reclaimed in the background. A node-local store
 	// drops its own immediately, but on a shared one a peer may still be serving
@@ -244,7 +263,10 @@ func InitFromStore(
 	// Before the first config is stored, so the suggestions block it carries
 	// turns capture on.
 	plugin.startComplexityCapture(ctx, captureUpkeepInterval, captureUpkeepFirstDelay)
-	plugin.startComplexitySuggestions(ctx, suggestionScheduleTick)
+	if err := plugin.startComplexitySuggestions(ctx, suggestionScheduleTick); err != nil {
+		_ = plugin.Cleanup()
+		return nil, fmt.Errorf("failed to start complexity suggestions: %w", err)
+	}
 
 	var analyzerOverride *complexity.AnalyzerConfig
 	if config != nil {
@@ -345,8 +367,8 @@ func (p *RoutingPlugin) ValidateComplexityAnalyzerConfig(config *complexity.Anal
 	if resolved.Classifier == complexity.ClassifierLLM && p.chatExecutor() == nil {
 		return fmt.Errorf("llm complexity classifier executor is unavailable")
 	}
-	if resolved.SessionRoutingEnabled() && p.sessionStore == nil {
-		return fmt.Errorf("complexity session routing requires a KV store")
+	if resolved.SessionRoutingEnabled() && p.sessions == nil {
+		return fmt.Errorf("complexity session routing requires a session store")
 	}
 	return nil
 }
@@ -697,7 +719,7 @@ func (p *RoutingPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.B
 
 // persistComplexityTurnTier refreshes session tier state only after a served turn.
 func (p *RoutingPlugin) persistComplexityTurnTier(ctx *schemas.BifrostContext) {
-	if p.turnTierStore == nil || ctx == nil {
+	if p.sessions == nil || ctx == nil {
 		return
 	}
 	sessionID, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string)
@@ -712,8 +734,8 @@ func (p *RoutingPlugin) persistComplexityTurnTier(ctx *schemas.BifrostContext) {
 		if entry.result == nil || entry.result.Tier == "" {
 			continue
 		}
-		if err := p.turnTierStore.save(complexityTurnTierKeyFor(ctx, routerID), entry.result.Tier, complexityTurnTierTTL(ctx)); err != nil {
-			p.logComplexitySessionStoreError("persist continuation tier", err)
+		if err := p.saveTurnTier(complexityTurnTierKeyFor(ctx, routerID), entry.result.Tier, complexityTurnTierTTL(ctx)); err != nil {
+			p.logComplexitySessionError("persist continuation tier", err)
 		}
 	}
 }
@@ -740,6 +762,7 @@ func (p *RoutingPlugin) Cleanup() error {
 				p.logger.Warn("[Routing] failed to close semantic classifier: %v", err)
 			}
 		}
+		p.widths.close()
 		p.logger.Debug("[Routing] plugin cleaned up")
 	})
 	return nil
