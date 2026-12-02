@@ -215,7 +215,7 @@ run "ecs_explicit_secrets_win_over_generated" {
   }
 }
 
-run "ecs_explicit_setup_token_appears_in_output" {
+run "ecs_explicit_setup_token_is_null_in_output" {
   command = plan
   module { source = "./tests/setup" }
   variables {
@@ -228,7 +228,25 @@ run "ecs_explicit_setup_token_appears_in_output" {
   }
 
   assert {
-    condition     = nonsensitive(output.setup_token) == "my-explicit-token"
-    error_message = "explicit setup_token must appear in the output, not the generated random value"
+    condition     = output.setup_token == null
+    error_message = "explicit setup_token must not be returned by the root output; the caller already knows it"
+  }
+}
+
+# --- EKS service (no Secrets Manager runtime secret created) ---
+# generate_secrets is ECS-only. With service=eks the runtime secret resource has count=0.
+# Planning must succeed even when generate_secrets=true is passed; the locals that
+# reference runtime[0] must not evaluate the index when create_runtime_secret is false.
+
+run "eks_plan_with_generate_secrets_does_not_fail" {
+  command = plan
+  module { source = "./tests/setup" }
+  variables {
+    cloud_provider       = "aws"
+    service              = "eks"
+    region               = "us-east-1"
+    config_json          = jsonencode({})
+    generate_secrets     = true
+    create_load_balancer = false
   }
 }

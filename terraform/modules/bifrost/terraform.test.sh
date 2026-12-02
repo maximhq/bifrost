@@ -279,11 +279,24 @@ block = m.group(1)
 # on create_subnets without the negation would use unknown IDs as for_each keys.
 for_each_m = re.search(r'for_each\s*=\s*([^\n]+)', block)
 for_each_expr = for_each_m.group(1) if for_each_m else ''
-if '!local.create_subnets' not in for_each_expr and 'create_subnets' not in for_each_expr:
-    print('FAIL: data.aws_subnet.selected for_each must guard on !local.create_subnets; without it a fresh plan with managed subnets fails because the subnet IDs are unknown until apply')
-    sys.exit(1)
 if '!local.create_subnets' not in for_each_expr:
-    print('FAIL: data.aws_subnet.selected for_each must use !local.create_subnets (negated); a guard on local.create_subnets (non-negated) is inverted and would use unknown IDs as for_each keys')
+    print('FAIL: data.aws_subnet.selected for_each must guard on !local.create_subnets (negated); a guard without the negation would use unknown IDs as for_each keys when subnets are managed')
+    sys.exit(1)
+# Verify branch polarity: in `COND ? TRUE_BRANCH : FALSE_BRANCH`, the guard
+# that includes !create_subnets must be in the condition part (before ?), the
+# true branch must reference subnet_ids (existing-subnet path), and the false
+# branch must be an empty set (managed-subnet path that skips the lookup).
+ternary_m = re.search(r'\?\s*(toset\([^)]*\))\s*:\s*(toset\([^)]*\))', for_each_expr)
+if not ternary_m:
+    print('FAIL: data.aws_subnet.selected for_each must use a ternary ? toset(...) : toset([]) pattern')
+    sys.exit(1)
+true_branch  = ternary_m.group(1)   # taken when !create_subnets is true (existing subnets)
+false_branch = ternary_m.group(2)   # taken when !create_subnets is false (managed subnets)
+if 'subnet_ids' not in true_branch:
+    print('FAIL: data.aws_subnet.selected for_each true branch (taken when !create_subnets) must supply the existing subnet IDs; got: ' + true_branch)
+    sys.exit(1)
+if false_branch.strip() != 'toset([])':
+    print('FAIL: data.aws_subnet.selected for_each false branch (taken when create_subnets, i.e. managed subnets) must be toset([]) to skip the lookup; got: ' + false_branch)
     sys.exit(1)
 " "$AWS_MAIN" || FAILED=1
 
@@ -332,13 +345,22 @@ if not m:
     print('FAIL: azurerm_role_assignment.aks_subnet_network_contributor not found in azure/services/aks/main.tf')
     sys.exit(1)
 block = m.group(1)
-# Must NOT use subnet_ids as the count gate (that value is unknown during plan).
-if 'subnet_ids' in block and 'count' in block:
-    # Check if the count line itself references subnet_ids
-    count_line = next((l for l in block.splitlines() if 'count' in l), '')
-    if 'subnet_ids' in count_line:
-        print('FAIL: azurerm_role_assignment.aks_subnet_network_contributor count must not use subnet_ids (unknown at plan time); use a plan-time-known bool variable instead')
-        sys.exit(1)
+# Extract the full count expression even when it spans multiple lines
+# (same multiline-continuation logic as test 14).
+count_expr = ''
+in_count = False
+for line in block.splitlines():
+    stripped = line.strip()
+    if re.match(r'count\s*=', stripped):
+        count_expr = stripped
+        in_count = not stripped.endswith('0') and not stripped.endswith('1')
+    elif in_count:
+        count_expr += ' ' + stripped
+        in_count = not stripped.endswith('0') and not stripped.endswith('1')
+# Must NOT use subnet_ids in the count expression (the value is unknown at plan time).
+if 'subnet_ids' in count_expr:
+    print('FAIL: azurerm_role_assignment.aks_subnet_network_contributor count must not use subnet_ids (unknown at plan time); use a plan-time-known bool variable instead')
+    sys.exit(1)
 " "$AKS_MAIN" || FAILED=1
 
 # 20. AKS role assignment principal_id must reference a UUID (principal_id attribute),
@@ -397,6 +419,89 @@ for line in block.splitlines():
 if 'create_vpc' not in count_expr:
     print('FAIL: aws_vpc_security_group_ingress_rule.database_from_vpc count must guard on local.create_vpc; without it a plan with existing_vpc_id + no existing_subnet_ids fails because aws_vpc.this[0] does not exist')
     sys.exit(1)
+import re as _re
+if _re.search(r'!\s*local\.create_vpc', count_expr):
+    print('FAIL: database_from_vpc count guard must be positive local.create_vpc (count=1 when creating the VPC), not !local.create_vpc; an inverted guard would create the rule when aws_vpc.this[0] does not exist')
+    sys.exit(1)
 " "$AWS_MAIN" || FAILED=1
+
+# 14b. The database_from_existing_vpc security-group rule must exist and guard on
+#      create_subnets && !create_vpc.  It covers the case where the caller supplies
+#      an existing VPC (create_vpc=false) but lets the module create subnets
+#      (create_subnets=true).  At plan time the new subnet IDs are unknown so
+#      per-subnet lookups are not possible; a VPC-CIDR rule fills the gap.
+#      A missing resource leaves no ingress when create_vpc=false; an inverted
+#      create_vpc guard would fire when aws_vpc.this[0] exists and data.aws_vpc.existing
+#      has count=0, causing a plan-time index error.
+python3 -c "
+import re as _re, sys
+tf = open(sys.argv[1]).read()
+m = _re.search(r'resource\s+\"aws_vpc_security_group_ingress_rule\"\s+\"database_from_existing_vpc\"\s*\{(.*?)\n\}', tf, _re.DOTALL)
+if not m:
+    print('FAIL: aws_vpc_security_group_ingress_rule.database_from_existing_vpc not found in aws/main.tf; it must exist for the case where create_vpc=false and create_subnets=true')
+    sys.exit(1)
+block = m.group(1)
+count_expr = ''
+in_count = False
+for line in block.splitlines():
+    stripped = line.strip()
+    if _re.match(r'count\s*=', stripped):
+        count_expr = stripped
+        in_count = not stripped.endswith('0') and not stripped.endswith('1')
+    elif in_count:
+        count_expr += ' ' + stripped
+        in_count = not stripped.endswith('0') and not stripped.endswith('1')
+if 'create_subnets' not in count_expr:
+    print('FAIL: database_from_existing_vpc count must guard on local.create_subnets; without it the rule fires even when subnets are pre-existing (per-subnet rules already handle that case)')
+    sys.exit(1)
+if 'create_vpc' not in count_expr:
+    print('FAIL: database_from_existing_vpc count must guard on local.create_vpc; without it the resource may reference data.aws_vpc.existing[0] when that data source has count=0')
+    sys.exit(1)
+if not _re.search(r'!\s*local\.create_vpc', count_expr):
+    print('FAIL: database_from_existing_vpc count must use !local.create_vpc (the resource is for the existing-VPC case, not the module-created-VPC case)')
+    sys.exit(1)
+" "$AWS_MAIN" || FAILED=1
+
+# 15. Root module must forward create_private_services_connection to the GCP sub-module.
+#     The variable exists in gcp/variables.tf with default=true; callers that share an
+#     existing servicenetworking peering must pass false to avoid "already exists" errors.
+#     If the root module "gcp" block omits the argument, those callers have no way to set
+#     it and every GKE+database plan on a pre-peered VPC fails.
+ROOT_MAIN="$SCRIPT_DIR/main.tf"
+python3 -c "
+import re, sys
+tf = open(sys.argv[1]).read()
+m = re.search(r'module\s+\"gcp\"\s*\{(.*?)\n\}', tf, re.DOTALL)
+if not m:
+    print('FAIL: module \"gcp\" block not found in main.tf')
+    sys.exit(1)
+block = m.group(1)
+if 'create_private_services_connection' not in block:
+    print('FAIL: module \"gcp\" block in main.tf must forward create_private_services_connection; without it callers on a pre-peered VPC cannot set it to false and get a Cloud SQL plan error')
+    sys.exit(1)
+" "$ROOT_MAIN" || FAILED=1
+
+# 16. The root module must compute effective_azure_volume_gb based on effective
+#     store types (not simply local.manage_database), and pass it to the azure
+#     submodule.  Zeroing the volume on manage_database alone removes the disk
+#     when an explicit config_store or logs_store still uses SQLite.
+python3 -c "
+import re, sys
+tf = open(sys.argv[1]).read()
+# Local must exist
+if 'effective_azure_volume_gb' not in tf:
+    print('FAIL: main.tf must define effective_azure_volume_gb; zeroing volume_size_gb on manage_database alone removes the disk when an explicit store still uses SQLite')
+    sys.exit(1)
+# Azure module must receive it
+m = re.search(r'module\s+\"azure\"\s*\{(.*?)\n\}', tf, re.DOTALL)
+if not m:
+    print('FAIL: module \"azure\" block not found in main.tf')
+    sys.exit(1)
+block = m.group(1)
+# Must use the computed local, not the raw variable
+if 'effective_azure_volume_gb' not in block:
+    print('FAIL: module \"azure\" block in main.tf must pass volume_size_gb = local.effective_azure_volume_gb, not var.volume_size_gb directly')
+    sys.exit(1)
+" "$ROOT_MAIN" || FAILED=1
 
 [ "$FAILED" -eq 0 ] && echo "PASS: terraform module structural checks" || exit 1

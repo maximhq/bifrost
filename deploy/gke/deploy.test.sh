@@ -179,19 +179,30 @@ fi
 
 # 2f. A stale kubeconfig_context in the kept terraform.tfvars must NOT win over
 #     the context written by get-credentials.  The script passes the selected
-#     context as -var=kubeconfig_context=... on each phase-2 apply and refresh,
+#     context as a -var flag on each phase-2 apply and refresh,
 #     which outranks .tfvars in Terraform's variable precedence.
 sed -i.bak "s/^project_id.*/project_id = \"other-project\"/" "$EXAMPLE/terraform.tfvars" && rm -f "$EXAMPLE/terraform.tfvars.bak"
 printf 'kubeconfig_context = "old-stale-cluster"\n' >> "$EXAMPLE/terraform.tfvars"
 : > "$WORK/calls"
 if run "$WORK/tfbin:$WORK/tools"; then
-  grep -q '\-var=kubeconfig_context=gke_tf-project_tf-region_tf-cluster' "$WORK/calls" \
-    || fail "conflicting-context: phase-2 apply must pass -var=kubeconfig_context=... so the new context overrides the stale value in terraform.tfvars"
+  grep -q 'kubeconfig_context=gke_tf-project_tf-region_tf-cluster' "$WORK/calls" \
+    || fail "conflicting-context: phase-2 apply must pass kubeconfig_context as a -var flag so the new context overrides the stale value in terraform.tfvars"
 else
   cat "$WORK/log" >&2; fail "conflicting-context: script exited non-zero"
 fi
 # Clean up the stale entry for subsequent tests.
 sed -i.bak '/^kubeconfig_context /d' "$EXAMPLE/terraform.tfvars" && rm -f "$EXAMPLE/terraform.tfvars.bak"
+
+# 2g. When the kubeconfig path contains spaces, the phase-2 apply and the
+# printed teardown command must preserve the path as a single argument.
+rm -f "$EXAMPLE/terraform.tfvars"
+if run "$WORK/tfbin:$WORK/tools" KUBECONFIG="/tmp/kube path/gke_config"; then
+  grep -qF '"kubeconfig_path=/tmp/kube path/gke_config"' "$WORK/log" \
+    || fail "space in kubeconfig path: teardown hint must quote kubeconfig_path; without quotes the user pastes a path that splits, got: $(grep 'kubeconfig_path' "$WORK/log" | head -1)"
+else
+  cat "$WORK/log" >&2; fail "space in kubeconfig path: script exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars"
 
 # 3. Cloud Shell stub on PATH: install the pinned release into ~/.local/bin and use it.
 for pair in x86_64:amd64 aarch64:arm64; do

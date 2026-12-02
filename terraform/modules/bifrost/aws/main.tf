@@ -455,7 +455,10 @@ locals {
     # a rolling replacement. Without it, running tasks would keep the old
     # credential until the next manual redeploy.
     local.create_runtime_secret ? [
-      { name = "BIFROST_RUNTIME_SECRET_HASH", value = sha256(aws_secretsmanager_secret_version.runtime[0].secret_string) },
+      # try() guards the [0] index: Terraform can evaluate both branches of a
+      # conditional for type inference even when the condition is statically false,
+      # which triggers "Invalid index" when the resource count is 0 (e.g. EKS).
+      { name = "BIFROST_RUNTIME_SECRET_HASH", value = sha256(try(aws_secretsmanager_secret_version.runtime[0].secret_string, "")) },
     ] : [],
   )
 
@@ -468,7 +471,7 @@ locals {
     local.generate_secrets && local.is_ecs ? [
       { name = "BIFROST_ENCRYPTION_KEY", valueFrom = "${aws_secretsmanager_secret.runtime[0].arn}:BIFROST_ENCRYPTION_KEY::" },
     ] : [],
-    local.generate_setup_token ? [
+    local.generate_setup_token && local.is_ecs ? [
       { name = "BIFROST_SETUP_TOKEN", valueFrom = "${aws_secretsmanager_secret.runtime[0].arn}:BIFROST_SETUP_TOKEN::" },
     ] : [],
   )
