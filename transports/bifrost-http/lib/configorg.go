@@ -188,8 +188,8 @@ func recordInlineBudgets(record configstore.EntityConfig) []configstoreTables.Ta
 	return out
 }
 
-// deleteDroppedRecordBudgets deletes the budgets a record holds that its declaration no longer names:
-// not inline on it, and not listed in governance.budgets.
+// deleteDroppedRecordBudgets deletes the budgets a record holds that its declaration no longer names
+// and the file does not keep elsewhere (listed in governance.budgets, or inline on another record).
 func deleteDroppedRecordBudgets(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, record configstore.EntityConfig, inline []configstoreTables.TableBudget, listed map[string]bool) error {
 	var held []string
 	if err := tx.Model(&configstoreTables.TableBudget{}).Where("owner_type = ? AND owner_id = ?", record.Type, record.ID).
