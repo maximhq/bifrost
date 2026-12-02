@@ -422,6 +422,7 @@
                       "integrations/guardrails/singulr-ai",
                       "integrations/guardrails/noma-security",
                       "integrations/guardrails/nvidia-content-safety",
+                      "integrations/guardrails/mistral-shieldstral",
                       "integrations/guardrails/a10"
                     ]
                   }
@@ -706,6 +707,7 @@
               "integrations/guardrails/singulr-ai",
               "integrations/guardrails/noma-security",
               "integrations/guardrails/nvidia-content-safety",
+              "integrations/guardrails/mistral-shieldstral",
               "integrations/guardrails/a10"
             ]
           },

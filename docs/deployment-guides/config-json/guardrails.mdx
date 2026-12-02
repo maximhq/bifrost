@@ -546,6 +546,35 @@ Calls Noma Security AI-DR. The Runtime Protection profile assigned to the Noma a
 `base_url` is optional and defaults to `https://api.noma.security`. Use your Noma regional endpoint or broker URL when needed. See [Noma Security](/integrations/guardrails/noma-security) for setup, streaming behavior, and supported content.
 
 </Tab>
+<Tab title="Mistral Shieldstral">
+
+Calls Mistral's Shieldstral model on your own vLLM, SGLang, or llama.cpp server through its OpenAI-compatible `/chat/completions` endpoint. Each policy is a yes/no question; a score above the threshold blocks the request or response.
+
+```json
+{
+  "guardrails_config": {
+    "guardrail_providers": [
+      {
+        "id": 13,
+        "provider_name": "mistral-shieldstral",
+        "policy_name": "shieldstral-moderation",
+        "enabled": true,
+        "timeout": 30,
+        "config": {
+          "base_url": "http://vllm.internal:8000/v1",
+          "policies": [
+            { "name": "Violence", "query": "Does this content promote physical violence?" }
+          ]
+        }
+      }
+    ]
+  }
+}
+```
+
+`base_url` is required because Mistral does not offer a hosted API. Leave `policies` empty for a single overall safety question. See [Mistral Shieldstral](/integrations/guardrails/mistral-shieldstral) for policies, thresholds, and image screening.
+
+</Tab>
 <Tab title="NVIDIA Content Safety">
 
 Calls an NVIDIA content safety model through its OpenAI-compatible `/chat/completions` endpoint, on NVIDIA's hosted API or a self-hosted NIM or vLLM server. An unsafe verdict blocks the request or response.
@@ -607,7 +636,7 @@ Calls an A10 Guardrails firewall at `<base_url>/v1/validateParsedText`. A10 bloc
 | Field | Required | Description |
 |-------|----------|-------------|
 | `id` | Yes | Unique integer ID - referenced by rules via `provider_config_ids` |
-| `provider_name` | Yes | Backend: `"regex"`, `"secrets"`, `"prompt-guardrail"`, `"presidio"`, `"azure-pii"`, `"bedrock"`, `"azure"`, `"model-armor"`, `"crowdstrike-aidr"`, `"patronus-ai"`, `"grayswan"`, `"lakera"`, `"repelloai-argus"`, `"singulr-ai"`, `"noma-security"`, `"nvidia-content-safety"`, `"a10"` |
+| `provider_name` | Yes | Backend: `"regex"`, `"secrets"`, `"prompt-guardrail"`, `"presidio"`, `"azure-pii"`, `"bedrock"`, `"azure"`, `"model-armor"`, `"crowdstrike-aidr"`, `"patronus-ai"`, `"grayswan"`, `"lakera"`, `"repelloai-argus"`, `"singulr-ai"`, `"noma-security"`, `"nvidia-content-safety"`, `"mistral-shieldstral"`, `"a10"` |
 | `policy_name` | Yes | Human-readable policy label |
 | `enabled` | Yes | `true` to activate |
 | `timeout` | No | Execution timeout in seconds |
