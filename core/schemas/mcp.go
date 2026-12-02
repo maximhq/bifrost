@@ -37,18 +37,6 @@ var (
 	ErrOAuth2TokenNotFound        = errors.New("per-user oauth token not found for this identity and mcp server")
 	ErrOAuth2FlowNotPending       = errors.New("oauth flow is not in pending state")
 	ErrOAuth2FlowExpired          = errors.New("oauth flow has expired")
-	// ErrTokenExchangeUnavailable means delegated token exchange cannot run:
-	// no identity-provider integration with an exchange client is configured
-	// (nil TokenExchangeIdPResolver, or Available() == false).
-	ErrTokenExchangeUnavailable = errors.New("delegated token exchange is not available: identity-provider integration with an exchange client is not configured")
-	// ErrExchangeSubjectTokenMissing means the request carried no caller
-	// identity-provider token to use as the exchange subject.
-	ErrExchangeSubjectTokenMissing = errors.New("no caller identity-provider token available to exchange")
-	// ErrStoredSignInExpired means a request that qualified for the
-	// stored-session fallback found no usable stored sign-in: the user has
-	// none left, or it can no longer be renewed. Only signing in to Bifrost
-	// again produces a new one.
-	ErrStoredSignInExpired = errors.New("stored identity-provider sign-in has expired")
 	// ErrMCPReconnectNotApplicable signals that the reconnect operation is not
 	// meaningful for this client type — e.g. per-user OAuth clients, where
 	// each user manages their own auth and there is no shared upstream
@@ -64,19 +52,6 @@ var (
 	// flow. The request is well-formed; the client is just not in a state
 	// where discovery means anything. Distinct from a discovery failure.
 	ErrMCPRefreshNotApplicable = errors.New("tool refresh is not applicable for this client's current state")
-)
-
-// MCPInboundBearerOmittedReason says why a request that presented an identity-provider token reached
-// token-exchange resolution without one to exchange. Only the auth layer that handled the inbound
-// credential knows the difference between a token it rejected and no token at all, and it records
-// the rejection under BifrostContextKeyMCPInboundBearerOmitted so the refusal a caller reads back
-// names the actual cause. A request with no record simply carried no token.
-type MCPInboundBearerOmittedReason string
-
-const (
-	// MCPInboundBearerRejected: the identity-provider token failed validation, so nothing verified
-	// could be exchanged on the caller's behalf.
-	MCPInboundBearerRejected MCPInboundBearerOmittedReason = "rejected"
 )
 
 // MCPAuthRequiredKind discriminates the kind of inline-401 auth flow surfaced
@@ -715,221 +690,6 @@ func (t MCPAuthType) IsPerUser() bool {
 	return false
 }
 
-// MCPTokenExchangeConfig configures delegated token exchange for one MCP
-// client (AuthType == token_exchange): which resource the exchanged token
-// must be scoped to, and the identity-provider application authorized to
-// perform the exchange for that resource. The endpoint and grant shape are
-// not configured here — they come from the deployment's identity-provider
-// integration at exchange time.
-type MCPTokenExchangeConfig struct {
-	// Audience is the resource identifier the identity provider scopes the
-	// exchanged token to (e.g. "api://jira-mcp"). Required.
-	Audience string `json:"audience"`
-	// ClientID identifies the identity-provider application authorized to
-	// perform exchanges for this audience — typically a dedicated
-	// registration carrying the token-exchange (or on-behalf-of) grant,
-	// separate from the SSO login application. Required unless
-	// UseIdPCredentials is true, in which case this is ignored and the
-	// SSO login application's own client ID is used instead. Supports
-	// env./vault. references.
-	ClientID *SecretVar `json:"client_id,omitempty"`
-	// ClientSecret authenticates the exchange application. Omit for public
-	// clients. Ignored when UseIdPCredentials is true. Supports env./vault.
-	// references.
-	ClientSecret *SecretVar `json:"client_secret,omitempty"`
-	// UseIdPCredentials, when true (implied by the id_jag profile), performs
-	// the exchange using the SSO login application's own client ID/secret
-	// (from the deployment's configured identity-provider integration)
-	// instead of ClientID / ClientSecret above, which are then ignored. Some providers require
-	// this: Microsoft Entra ID's on-behalf-of grant only accepts an
-	// assertion whose audience matches the exchanging application, and
-	// Bifrost's own SSO login flow always requests a token self-audienced
-	// to the SSO application — so for Entra, a dedicated exchange
-	// application distinct from the SSO login app can never receive a
-	// usable assertion, and this must be true. Providers with a
-	// standalone RFC 8693 token-exchange grant (Okta, Auth0, Keycloak)
-	// aren't bound by that constraint; a dedicated exchange application is
-	// recommended for those, so this defaults to false.
-	UseIdPCredentials bool `json:"use_idp_credentials,omitempty"`
-	// Scopes optionally narrows the exchanged token; joined into the OAuth
-	// scope parameter. Include "offline_access" (where the identity provider
-	// supports it) to have exchanges issue refresh tokens, which keeps the
-	// retained admin discovery credential self-renewing instead of flipping
-	// to needs_reauth when it expires.
-	Scopes []string `json:"scopes,omitempty"`
-	// AuthorizationServerURL optionally overrides where the exchange request
-	// is sent, for identity providers that bind an audience to a specific
-	// authorization server distinct from the one used for SSO login (e.g.
-	// Okta's per-resource Custom Authorization Servers). When empty, the
-	// exchange is sent to the deployment's SSO login issuer, which is
-	// correct for providers with a single tenant-wide token endpoint (Entra,
-	// Auth0).
-	AuthorizationServerURL *string `json:"authorization_server_url,omitempty"`
-
-	// Profile selects how the upstream token is obtained: "" (direct) has the
-	// identity provider issue it; any other value is performed by a
-	// TokenExchangeProfile registered for that name. See IsIDJAG.
-	Profile string `json:"profile,omitempty"`
-	// The fields below configure the id_jag profile.
-	Resource              string     `json:"resource,omitempty"`                // resource indicator sent to the IdP; omitted when empty
-	ResourceTokenEndpoint *string    `json:"resource_token_endpoint,omitempty"` // upstream AS token endpoint; default discovered
-	ResourceClientID      *SecretVar `json:"resource_client_id,omitempty"`      // Bifrost's client at the upstream AS
-	ResourceClientSecret  *SecretVar `json:"resource_client_secret,omitempty"`  // omit for a public client
-	// private_key_jwt at the upstream AS instead of a secret
-	ResourcePrivateKey       *SecretVar `json:"resource_private_key,omitempty"`       // PEM RSA or EC key signing the client assertion
-	ResourceKeyID            string     `json:"resource_key_id,omitempty"`            // kid header of the client assertion
-	ResourceSigningAlgorithm string     `json:"resource_signing_algorithm,omitempty"` // default RS256; see OAuthSigningAlgorithms
-	// Assertion aud; default the upstream token endpoint (Okta, Entra). Set the issuer for servers that require it.
-	ResourceAssertionAudience string `json:"resource_assertion_audience,omitempty"`
-	// How resource_client_secret is sent: client_secret_basic or client_secret_post; empty follows discovery, else Basic.
-	ResourceClientAuthMethod string `json:"resource_client_auth_method,omitempty"`
-}
-
-// How a client secret is sent to a token endpoint (UpstreamClientAuth.Method).
-const (
-	ClientSecretBasic = "client_secret_basic"
-	ClientSecretPost  = "client_secret_post"
-)
-
-// Token-exchange profiles (MCPTokenExchangeConfig.Profile).
-const (
-	TokenExchangeProfileDirect = ""
-	TokenExchangeProfileIDJAG  = "id_jag"
-)
-
-// IsIDJAG reports whether the config uses the Cross App Access (ID-JAG)
-// profile: the identity provider issues an identity assertion for Audience,
-// which the upstream's own authorization server exchanges for its token with
-// the jwt-bearer grant.
-func (c *MCPTokenExchangeConfig) IsIDJAG() bool {
-	return c != nil && c.Profile == TokenExchangeProfileIDJAG
-}
-
-// ExchangesAsSSOApplication reports whether leg one authenticates as the SSO
-// login application. Always true for id_jag: the identity provider accepts the
-// user's sign-in token only from the app it was issued to, so a dedicated
-// exchange application cannot work there.
-func (c *MCPTokenExchangeConfig) ExchangesAsSSOApplication() bool {
-	return c != nil && (c.UseIdPCredentials || c.IsIDJAG())
-}
-
-// ResourceTokenEndpointURL returns the trimmed resource_token_endpoint, or ""
-// when unset.
-func (c *MCPTokenExchangeConfig) ResourceTokenEndpointURL() string {
-	if c == nil || c.ResourceTokenEndpoint == nil {
-		return ""
-	}
-	return strings.TrimSpace(*c.ResourceTokenEndpoint)
-}
-
-// ValidateProfile checks the profile name and the fields the id_jag profile
-// needs. The direct profile's own requirements are validated by callers.
-func (c *MCPTokenExchangeConfig) ValidateProfile() error {
-	if c == nil {
-		return nil
-	}
-	switch c.Profile {
-	case TokenExchangeProfileDirect:
-		return nil
-	case TokenExchangeProfileIDJAG:
-		if strings.TrimSpace(c.ResourceClientID.GetValue()) == "" && !c.ResourceClientID.IsFromSecret() {
-			return fmt.Errorf("token_exchange.resource_client_id is required for the id_jag profile")
-		}
-		if endpoint := c.ResourceTokenEndpointURL(); endpoint != "" && !IsHTTPSOrLoopbackURL(endpoint) {
-			return fmt.Errorf("token_exchange.resource_token_endpoint must be an https URL")
-		}
-		return c.validateResourceClientAuth()
-	}
-	return fmt.Errorf("token_exchange.profile must be empty or %q", TokenExchangeProfileIDJAG)
-}
-
-// UsesResourcePrivateKey reports whether Bifrost authenticates to the upstream
-// authorization server with private_key_jwt rather than a client secret.
-func (c *MCPTokenExchangeConfig) UsesResourcePrivateKey() bool {
-	return c != nil && c.ResourceClientAuth().UsesPrivateKey()
-}
-
-// ResourceClientAuth returns how Bifrost authenticates at the upstream
-// authorization server for the id_jag profile.
-func (c *MCPTokenExchangeConfig) ResourceClientAuth() UpstreamClientAuth {
-	return UpstreamClientAuth{
-		ClientID:          c.ResourceClientID,
-		ClientSecret:      c.ResourceClientSecret,
-		Method:            c.ResourceClientAuthMethod,
-		PrivateKey:        c.ResourcePrivateKey,
-		KeyID:             c.ResourceKeyID,
-		SigningAlgorithm:  c.ResourceSigningAlgorithm,
-		AssertionAudience: c.ResourceAssertionAudience,
-	}
-}
-
-// validateResourceClientAuth checks the upstream client authentication: a
-// secret or a private key, never both, and key settings only with a key.
-func (c *MCPTokenExchangeConfig) validateResourceClientAuth() error {
-	return c.ResourceClientAuth().validate(upstreamClientAuthFields{
-		block: "token_exchange", secret: "resource_client_secret", key: "resource_private_key", method: "resource_client_auth_method",
-		keyID: "resource_key_id", alg: "resource_signing_algorithm", audience: "resource_assertion_audience",
-	})
-}
-
-// UpstreamClientAuth is how Bifrost authenticates as an OAuth client at an
-// upstream token endpoint: a client secret, or a private key signing an RFC 7523
-// §2.2 client assertion (private_key_jwt).
-type UpstreamClientAuth struct {
-	ClientID          *SecretVar
-	ClientSecret      *SecretVar
-	Method            string // ClientSecretBasic or ClientSecretPost; empty follows the server's metadata, else Basic
-	PrivateKey        *SecretVar
-	KeyID             string
-	SigningAlgorithm  string
-	AssertionAudience string // empty: the token endpoint
-}
-
-// UsesPrivateKey reports whether a private key, not a secret, authenticates the client.
-func (a UpstreamClientAuth) UsesPrivateKey() bool {
-	return strings.TrimSpace(a.PrivateKey.GetValue()) != "" || a.PrivateKey.IsFromSecret()
-}
-
-// HasSecret reports whether a client secret is set. A whitespace-only value is not.
-func (a UpstreamClientAuth) HasSecret() bool {
-	return strings.TrimSpace(a.ClientSecret.GetValue()) != "" || a.ClientSecret.IsFromSecret()
-}
-
-// upstreamClientAuthFields names a config block's client authentication fields for error messages.
-type upstreamClientAuthFields struct {
-	block, secret, key, method, keyID, alg, audience string
-}
-
-// validate checks a secret or a private key, never both, and key settings only with a key.
-func (a UpstreamClientAuth) validate(f upstreamClientAuthFields) error {
-	hasSecret := a.HasSecret()
-	if a.UsesPrivateKey() {
-		if hasSecret {
-			return fmt.Errorf("%s: set either %s or %s, not both", f.block, f.secret, f.key)
-		}
-		if a.Method != "" {
-			return fmt.Errorf("%s.%s applies to %s, not %s", f.block, f.method, f.secret, f.key)
-		}
-	} else if a.KeyID != "" || a.SigningAlgorithm != "" || a.AssertionAudience != "" {
-		return fmt.Errorf("%s.%s, %s and %s require %s", f.block, f.keyID, f.alg, f.audience, f.key)
-	}
-	switch a.Method {
-	case "", ClientSecretBasic, ClientSecretPost:
-	default:
-		return fmt.Errorf("%s.%s must be empty, %q or %q", f.block, f.method, ClientSecretBasic, ClientSecretPost)
-	}
-	if a.Method != "" && !hasSecret {
-		return fmt.Errorf("%s.%s requires %s", f.block, f.method, f.secret)
-	}
-	if aud := strings.TrimSpace(a.AssertionAudience); aud != "" && !IsHTTPSOrLoopbackURL(aud) {
-		return fmt.Errorf("%s.%s must be an https URL", f.block, f.audience)
-	}
-	if alg := a.SigningAlgorithm; alg != "" && !slices.Contains(OAuthSigningAlgorithms, alg) {
-		return fmt.Errorf("%s.%s must be one of %s", f.block, f.alg, strings.Join(OAuthSigningAlgorithms, ", "))
-	}
-	return nil
-}
-
 // MCPClientCredentialsConfig configures auth_type client_credentials: Bifrost
 // obtains a shared access token with the OAuth client_credentials grant, using
 // credentials registered with the upstream's authorization server out of band
@@ -1214,58 +974,6 @@ func IsHTTPSOrLoopbackURL(raw string) bool {
 	return false
 }
 
-// DiffersFrom reports whether resolved's fields differ from c's, comparing
-// audience, client_id, client_secret, authorization_server_url, and scopes
-// (order-insensitive). Callers pass a fully-resolved value for resolved —
-// e.g. the update-MCP-client API's redacted-value-preserve merge, or a
-// config.json sync's "file value if declared, else keep stored" merge —
-// not a raw partial declaration. A nil receiver always differs from a
-// non-nil resolved value (first token_exchange config ever set on this
-// client); resolved == nil never differs (nothing to compare against).
-func (c *MCPTokenExchangeConfig) DiffersFrom(resolved *MCPTokenExchangeConfig) bool {
-	if resolved == nil {
-		return false
-	}
-	if c == nil {
-		return true
-	}
-	if c.Audience != resolved.Audience {
-		return true
-	}
-	if c.UseIdPCredentials != resolved.UseIdPCredentials {
-		return true
-	}
-	if !c.ClientID.Equals(resolved.ClientID) {
-		return true
-	}
-	if !c.ClientSecret.Equals(resolved.ClientSecret) {
-		return true
-	}
-	existingURL, resolvedURL := "", ""
-	if c.AuthorizationServerURL != nil {
-		existingURL = *c.AuthorizationServerURL
-	}
-	if resolved.AuthorizationServerURL != nil {
-		resolvedURL = *resolved.AuthorizationServerURL
-	}
-	if existingURL != resolvedURL {
-		return true
-	}
-	if c.Profile != resolved.Profile || c.Resource != resolved.Resource ||
-		!c.ResourceClientID.Equals(resolved.ResourceClientID) || !c.ResourceClientSecret.Equals(resolved.ResourceClientSecret) ||
-		!c.ResourcePrivateKey.Equals(resolved.ResourcePrivateKey) || c.ResourceKeyID != resolved.ResourceKeyID ||
-		c.ResourceSigningAlgorithm != resolved.ResourceSigningAlgorithm ||
-		c.ResourceAssertionAudience != resolved.ResourceAssertionAudience || c.ResourceClientAuthMethod != resolved.ResourceClientAuthMethod ||
-		c.ResourceTokenEndpointURL() != resolved.ResourceTokenEndpointURL() {
-		return true
-	}
-	existingScopes := slices.Clone(c.Scopes)
-	resolvedScopes := slices.Clone(resolved.Scopes)
-	slices.Sort(existingScopes)
-	slices.Sort(resolvedScopes)
-	return !slices.Equal(existingScopes, resolvedScopes)
-}
-
 // MCPClientConfig defines tool filtering for an MCP client.
 type MCPClientConfig struct {
 	ID                string            `json:"client_id"`                     // Client ID
@@ -1301,7 +1009,7 @@ type MCPClientConfig struct {
 	PerUserHeaderKeys []string `json:"per_user_header_keys,omitempty"`
 	// TokenExchange scopes delegated token exchange. Required (with a
 	// non-empty Audience) when AuthType == token_exchange; ignored otherwise.
-	TokenExchange *MCPTokenExchangeConfig `json:"token_exchange,omitempty"`
+	TokenExchange *TokenExchangeConfig `json:"token_exchange,omitempty"`
 	// ClientCredentials configures the client_credentials grant. Required when
 	// AuthType == client_credentials; ignored otherwise.
 	ClientCredentials *MCPClientCredentialsConfig `json:"client_credentials,omitempty"`
@@ -1391,6 +1099,17 @@ type MCPClientConfig struct {
 
 	// ServerTypeOnSlug is code mode on the client's own /mcp/<slug>; empty inherits IsCodeModeClient.
 	ServerTypeOnSlug MCPServerTypeOnSlug `json:"server_type_on_slug"`
+}
+
+// TokenExchangeTarget is the delegated token exchange target for c.
+func (c *MCPClientConfig) TokenExchangeTarget() TokenExchangeTarget {
+	return TokenExchangeTarget{
+		Kind:                TokenExchangeTargetMCPClient,
+		ID:                  c.ID,
+		Name:                c.Name,
+		Config:              c.TokenExchange,
+		RequirePublicTarget: c.RequirePublicTarget,
+	}
 }
 
 // UnmarshalJSON supports Go duration strings (e.g. "10m") for tool_sync_interval and

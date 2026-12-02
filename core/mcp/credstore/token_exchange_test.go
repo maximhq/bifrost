@@ -22,7 +22,7 @@ type fakeExchangeProvider struct {
 	forceRefreshCalls int
 }
 
-func (f *fakeExchangeProvider) GetExchangedAccessToken(ctx *schemas.BifrostContext, config *schemas.MCPClientConfig) (string, error) {
+func (f *fakeExchangeProvider) GetExchangedAccessToken(ctx *schemas.BifrostContext, target schemas.TokenExchangeTarget) (string, error) {
 	if f.exchangedTokenErr != nil {
 		return "", f.exchangedTokenErr
 	}
@@ -39,7 +39,7 @@ func exchangeClientConfig() *schemas.MCPClientConfig {
 		ID:       "client-1",
 		Name:     "Exchange Client",
 		AuthType: schemas.MCPAuthTypeTokenExchange,
-		TokenExchange: &schemas.MCPTokenExchangeConfig{
+		TokenExchange: &schemas.TokenExchangeConfig{
 			Audience: "api://client-1",
 			ClientID: schemas.NewSecretVar("exchange-client"),
 		},
@@ -104,7 +104,7 @@ func TestTokenExchangeConnectionHeadersMissingIDJAGSubject(t *testing.T) {
 func TestTokenExchangeConnectionHeadersMissingSubjectNamesTheRejection(t *testing.T) {
 	r := &tokenExchangeResolver{provider: &fakeExchangeProvider{exchangedTokenErr: schemas.ErrExchangeSubjectTokenMissing}}
 	ctx := newExchangeTestContext()
-	ctx.SetValue(schemas.BifrostContextKeyMCPInboundBearerOmitted, schemas.MCPInboundBearerRejected)
+	ctx.SetValue(schemas.BifrostContextKeyExchangeSubjectTokenOmitted, schemas.ExchangeSubjectTokenInvalid)
 	_, err := r.ConnectionHeaders(ctx, exchangeClientConfig())
 	var authErr *schemas.MCPAuthRequiredError
 	if !errors.As(err, &authErr) {

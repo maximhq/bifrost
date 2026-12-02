@@ -3471,7 +3471,7 @@ func TestVerifyMCPClient_PrivateTargetNeedsAnAuthenticatedCaller(t *testing.T) {
 	exchangeClient := &schemas.MCPClientConfig{
 		ID: "client-private-jira", Name: "private_jira", ConnectionType: schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:3002/mcp"), AuthType: schemas.MCPAuthTypeTokenExchange,
-		TokenExchange:  &schemas.MCPTokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
+		TokenExchange:  &schemas.TokenExchangeConfig{Audience: "api://jira", ClientID: schemas.NewSecretVar("exchange-app")},
 		ToolsToExecute: []string{"*"}, PendingVerification: true,
 	}
 

@@ -2,6 +2,9 @@ package schemas
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -87,11 +90,11 @@ type OAuth2Provider interface {
 	// never resolve.
 	TokenExchangeAvailable() bool
 
-	// GetExchangedAccessToken returns an upstream access token for config
-	// (AuthType == token_exchange), exchanging the caller's identity-provider
-	// token (BifrostContextKeyMCPInboundBearer) for one scoped to
-	// config.TokenExchange.Audience. Results are cached in memory per
-	// (auth mode, identity, mcp client) until shortly before expiry.
+	// GetExchangedAccessToken returns an upstream access token for target,
+	// exchanging the caller's identity-provider token
+	// (BifrostContextKeyExchangeSubjectToken) for one scoped to
+	// target.Config.Audience. Results are cached in memory per (auth mode,
+	// identity, target kind, target ID) until shortly before expiry.
 	// A request with no caller token that was authenticated through the
 	// user's own sign-in exchanges the stored token instead (see
 	// TokenExchangeIdPResolver.StoredSubjectToken).
@@ -101,123 +104,12 @@ type OAuth2Provider interface {
 	// longer produce one, ErrTokenExchangeUnavailable when no identity-provider
 	// integration is configured, and *TokenExchangeRejectedError when the
 	// provider refused the exchange.
-	GetExchangedAccessToken(ctx *BifrostContext, config *MCPClientConfig) (string, error)
+	GetExchangedAccessToken(ctx *BifrostContext, target TokenExchangeTarget) (string, error)
 
 	// GetClientCredentialsAccessToken returns the shared access token for config
 	// (AuthType == client_credentials), minted with the client_credentials grant
 	// and cached until shortly before it expires.
 	GetClientCredentialsAccessToken(ctx context.Context, config *MCPClientConfig) (string, error)
-}
-
-// TokenExchangeRejectedError reports that the identity provider refused a
-// delegated token exchange: the subject token was invalid or revoked, the
-// exchange client lacks permission for the audience, or the grant is
-// disabled. Detail carries the provider's error/error_description body for
-// display; it never contains tokens.
-type TokenExchangeRejectedError struct {
-	Detail string
-	// SubjectRejected reports that the provider answered invalid_grant, which
-	// for an exchange names the subject token: invalid, expired or revoked.
-	// False means it refused the exchange client instead (invalid_client,
-	// unauthorized_client, or a bare 401), which no new subject token fixes.
-	SubjectRejected bool
-}
-
-func (e *TokenExchangeRejectedError) Error() string {
-	return "identity provider rejected the token exchange: " + e.Detail
-}
-
-// TokenExchangeGrantShape selects the wire form of a delegated token
-// exchange request; identity providers differ on the grant they expose.
-type TokenExchangeGrantShape string
-
-const (
-	// TokenExchangeGrantRFC8693 is the standard token-exchange grant
-	// (grant_type=urn:ietf:params:oauth:grant-type:token-exchange, RFC 8693).
-	TokenExchangeGrantRFC8693 TokenExchangeGrantShape = "rfc8693"
-	// TokenExchangeGrantJWTBearerOBO is the jwt-bearer on-behalf-of variant
-	// (grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer with
-	// requested_token_use=on_behalf_of) used by identity providers that do
-	// not expose the RFC 8693 grant.
-	TokenExchangeGrantJWTBearerOBO TokenExchangeGrantShape = "jwt_bearer_obo"
-)
-
-// TokenExchangeIdP is the identity-provider side of one delegated token
-// exchange call: where to send it and which grant shape to use. The client
-// credentials authorized to perform the exchange normally live on each MCP
-// client's own token_exchange block, not here — IdPClientID/IdPClientSecret
-// below are the one exception.
-type TokenExchangeIdP struct {
-	TokenEndpoint string
-	GrantShape    TokenExchangeGrantShape
-	// IdPClientID and IdPClientSecret are the SSO login application's own
-	// credentials, from the deployment's identity-provider integration.
-	// Populated only to satisfy MCPTokenExchangeConfig.UseIdPCredentials —
-	// see that field's doc comment for why some providers (Microsoft Entra
-	// ID) require reusing the SSO application itself rather than a
-	// dedicated exchange application. Resolver implementations may leave
-	// these empty if UseIdPCredentials is never set to true for any client
-	// they serve.
-	IdPClientID     string
-	IdPClientSecret string
-}
-
-// TokenExchangeIdPResolver supplies the identity-provider details for
-// delegated token exchange (MCPAuthTypeTokenExchange). Implementations
-// derive the token endpoint and grant shape from the deployment's
-// identity-provider integration. A nil resolver, or Available() == false,
-// means the auth type is unavailable: creation of token_exchange clients is
-// rejected and existing ones fail resolution.
-type TokenExchangeIdPResolver interface {
-	// Available reports whether delegated token exchange can run: an
-	// identity-provider integration is configured.
-	Available() bool
-
-	// Resolve returns the endpoint and grant shape for exchanges made on
-	// behalf of the given MCP client — implementations should honor a
-	// client-level authorization-server override (config.TokenExchange)
-	// where the provider supports one, falling back to the deployment's
-	// default identity-provider integration otherwise. Called per exchange
-	// (implementations should cache discovery internally) so provider
-	// reconfiguration takes effect without restarts.
-	Resolve(ctx context.Context, config *MCPClientConfig) (*TokenExchangeIdP, error)
-
-	// StoredSubjectToken returns the identity-provider access token stored
-	// from userID's own sign-in, the subject for a request that carried no
-	// token of its own (the stored-session fallback). Implementations refresh
-	// it first when it has expired or is about to. rejected reports that the
-	// identity provider just declined the token this method returned as a
-	// subject (TokenExchangeRejectedError.SubjectRejected): the implementation
-	// refreshes it when a refresh could help, and returns the current token
-	// unchanged when it cannot. Returns ErrStoredSignInExpired when only a new
-	// sign-in can produce a token.
-	StoredSubjectToken(ctx context.Context, userID string, rejected bool) (string, error)
-}
-
-// Subject token types for the id_jag profile's identity-provider exchange.
-const (
-	TokenTypeIDToken      = "urn:ietf:params:oauth:token-type:id_token"
-	TokenTypeRefreshToken = "urn:ietf:params:oauth:token-type:refresh_token"
-)
-
-// IDJAGSubjectToken is the user's identity-provider credential an ID-JAG is
-// requested with. Identity providers accept only an ID token or a refresh
-// token issued to the requesting (SSO) application, never an access token.
-// SECURITY: live credential - never log Token.
-type IDJAGSubjectToken struct {
-	Token     string
-	TokenType string // TokenTypeIDToken or TokenTypeRefreshToken
-}
-
-// IDJAGSubjectResolver is optionally implemented by a TokenExchangeIdPResolver
-// to supply a user's ID-JAG subject for the id_jag profile from their stored
-// SSO session. IDJAGSubjectForUser returns ErrExchangeSubjectTokenMissing when
-// the user has no usable session; IsIDJAGUserActive reports whether the user
-// is still an active Bifrost user, checked before a retained admin credential
-// is renewed in their name.
-type IDJAGSubjectResolver interface {
-	IDJAGSubjectForUser(ctx context.Context, userID string) (*IDJAGSubjectToken, error)
-	IsIDJAGUserActive(ctx context.Context, userID string) (bool, error)
 }
 
 // OauthConfig represents OAuth client configuration
@@ -288,4 +180,68 @@ type OAuth2TokenExchangeResponse struct {
 	Scope        string `json:"scope,omitempty"`
 	// IssuedTokenType is set by RFC 8693 responses (e.g. the ID-JAG token type).
 	IssuedTokenType string `json:"issued_token_type,omitempty"`
+}
+
+// How a client secret is sent to a token endpoint (UpstreamClientAuth.Method).
+const (
+	ClientSecretBasic = "client_secret_basic"
+	ClientSecretPost  = "client_secret_post"
+)
+
+// UpstreamClientAuth is how Bifrost authenticates as an OAuth client at an
+// upstream token endpoint: a client secret, or a private key signing an RFC 7523
+// §2.2 client assertion (private_key_jwt).
+type UpstreamClientAuth struct {
+	ClientID          *SecretVar
+	ClientSecret      *SecretVar
+	Method            string // ClientSecretBasic or ClientSecretPost; empty follows the server's metadata, else Basic
+	PrivateKey        *SecretVar
+	KeyID             string
+	SigningAlgorithm  string
+	AssertionAudience string // empty: the token endpoint
+}
+
+// UsesPrivateKey reports whether a private key, not a secret, authenticates the client.
+func (a UpstreamClientAuth) UsesPrivateKey() bool {
+	return strings.TrimSpace(a.PrivateKey.GetValue()) != "" || a.PrivateKey.IsFromSecret()
+}
+
+// HasSecret reports whether a client secret is set. A whitespace-only value is not.
+func (a UpstreamClientAuth) HasSecret() bool {
+	return strings.TrimSpace(a.ClientSecret.GetValue()) != "" || a.ClientSecret.IsFromSecret()
+}
+
+// upstreamClientAuthFields names a config block's client authentication fields for error messages.
+type upstreamClientAuthFields struct {
+	block, secret, key, method, keyID, alg, audience string
+}
+
+// validate checks a secret or a private key, never both, and key settings only with a key.
+func (a UpstreamClientAuth) validate(f upstreamClientAuthFields) error {
+	hasSecret := a.HasSecret()
+	if a.UsesPrivateKey() {
+		if hasSecret {
+			return fmt.Errorf("%s: set either %s or %s, not both", f.block, f.secret, f.key)
+		}
+		if a.Method != "" {
+			return fmt.Errorf("%s.%s applies to %s, not %s", f.block, f.method, f.secret, f.key)
+		}
+	} else if a.KeyID != "" || a.SigningAlgorithm != "" || a.AssertionAudience != "" {
+		return fmt.Errorf("%s.%s, %s and %s require %s", f.block, f.keyID, f.alg, f.audience, f.key)
+	}
+	switch a.Method {
+	case "", ClientSecretBasic, ClientSecretPost:
+	default:
+		return fmt.Errorf("%s.%s must be empty, %q or %q", f.block, f.method, ClientSecretBasic, ClientSecretPost)
+	}
+	if a.Method != "" && !hasSecret {
+		return fmt.Errorf("%s.%s requires %s", f.block, f.method, f.secret)
+	}
+	if aud := strings.TrimSpace(a.AssertionAudience); aud != "" && !IsHTTPSOrLoopbackURL(aud) {
+		return fmt.Errorf("%s.%s must be an https URL", f.block, f.audience)
+	}
+	if alg := a.SigningAlgorithm; alg != "" && !slices.Contains(OAuthSigningAlgorithms, alg) {
+		return fmt.Errorf("%s.%s must be one of %s", f.block, f.alg, strings.Join(OAuthSigningAlgorithms, ", "))
+	}
+	return nil
 }

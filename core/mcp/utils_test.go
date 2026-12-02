@@ -723,7 +723,7 @@ func TestValidateMCPClientConfig_OpenAPI(t *testing.T) {
 		{name: "per-user oauth refused", cfg: base(func(c *schemas.MCPClientConfig) { c.AuthType = schemas.MCPAuthTypePerUserOauth }), wantErr: "not supported for openapi"},
 		{name: "token exchange refused", cfg: base(func(c *schemas.MCPClientConfig) {
 			c.AuthType = schemas.MCPAuthTypeTokenExchange
-			c.TokenExchange = &schemas.MCPTokenExchangeConfig{Audience: "aud", UseIdPCredentials: true}
+			c.TokenExchange = &schemas.TokenExchangeConfig{Audience: "aud", UseIdPCredentials: true}
 		}), wantErr: "not supported for openapi"},
 		{name: "client credentials refused", cfg: base(func(c *schemas.MCPClientConfig) {
 			c.AuthType = schemas.MCPAuthTypeClientCredentials
@@ -880,7 +880,7 @@ func TestValidateMCPClientConfig_PerUserDiscovery(t *testing.T) {
 		} {
 			config := base(authType)
 			if authType == schemas.MCPAuthTypeTokenExchange {
-				config.TokenExchange = &schemas.MCPTokenExchangeConfig{Audience: "api://pudtest", ClientID: schemas.NewSecretVar("exchange-app")}
+				config.TokenExchange = &schemas.TokenExchangeConfig{Audience: "api://pudtest", ClientID: schemas.NewSecretVar("exchange-app")}
 			}
 			assert.NoError(t, validateMCPClientConfig(config), "auth type %q", authType)
 		}
@@ -950,7 +950,7 @@ func TestValidateMCPClientConfig_TokenExchangeIDJAG(t *testing.T) {
 		ConnectionType:   schemas.MCPConnectionTypeHTTP,
 		ConnectionString: schemas.NewSecretVar("https://mcp.linear.app/mcp"),
 		AuthType:         schemas.MCPAuthTypeTokenExchange,
-		TokenExchange: &schemas.MCPTokenExchangeConfig{
+		TokenExchange: &schemas.TokenExchangeConfig{
 			Audience: "https://linear.app", UseIdPCredentials: true, Profile: schemas.TokenExchangeProfileIDJAG,
 		},
 	}

@@ -165,7 +165,7 @@ func TestAddClient_TokenExchange_VerifiedWithZeroTools_IsNotReParked(t *testing.
 	config.Name = "tokenexchangezerotools"
 	config.PendingOAuthConfig = nil
 	config.PendingVerification = false
-	config.TokenExchange = &schemas.MCPTokenExchangeConfig{
+	config.TokenExchange = &schemas.TokenExchangeConfig{
 		Audience: "https://example.invalid/api",
 		ClientID: schemas.NewSecretVar("exchange-app"),
 	}
@@ -214,7 +214,7 @@ func newVerifiedClientConfig(id string, authType schemas.MCPAuthType) *schemas.M
 		ConnectionString: schemas.NewSecretVar("http://127.0.0.1:0/mcp"),
 	}
 	if authType == schemas.MCPAuthTypeTokenExchange {
-		config.TokenExchange = &schemas.MCPTokenExchangeConfig{
+		config.TokenExchange = &schemas.TokenExchangeConfig{
 			Audience: "https://example.invalid/api",
 			ClientID: schemas.NewSecretVar("exchange-app"),
 		}

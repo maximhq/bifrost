@@ -44,8 +44,8 @@ func TestCustomLabelValue(t *testing.T) {
 	// A label named after a credential-bearing context key must not export the credential.
 	ctx.SetValue(BifrostContextKeyVirtualKey, "sk-bf-secret")
 	ctx.SetValue(BifrostContextKeySessionToken, "session-secret")
-	ctx.SetValue(BifrostContextKeyMCPInboundBearer, "bearer-secret")
-	for _, key := range []BifrostContextKey{BifrostContextKeyVirtualKey, BifrostContextKeySessionToken, BifrostContextKeyMCPInboundBearer} {
+	ctx.SetValue(BifrostContextKeyExchangeSubjectToken, "bearer-secret")
+	for _, key := range []BifrostContextKey{BifrostContextKeyVirtualKey, BifrostContextKeySessionToken, BifrostContextKeyExchangeSubjectToken} {
 		if got, ok := CustomLabelValue(ctx, dims, string(key)); ok || got != "" {
 			t.Errorf("%s = %q (found %v), want the credential withheld", key, got, ok)
 		}

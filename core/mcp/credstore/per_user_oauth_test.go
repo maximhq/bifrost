@@ -68,7 +68,7 @@ func (f *fakeOAuth2Provider) ForceRefreshAccessToken(ctx *schemas.BifrostContext
 
 func (f *fakeOAuth2Provider) TokenExchangeAvailable() bool { return false }
 
-func (f *fakeOAuth2Provider) GetExchangedAccessToken(ctx *schemas.BifrostContext, config *schemas.MCPClientConfig) (string, error) {
+func (f *fakeOAuth2Provider) GetExchangedAccessToken(ctx *schemas.BifrostContext, target schemas.TokenExchangeTarget) (string, error) {
 	return "", errors.New("not implemented")
 }
 
