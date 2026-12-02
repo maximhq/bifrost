@@ -2937,18 +2937,25 @@ func SetExtraHeadersHTTP(ctx context.Context, req *http.Request, extraHeaders ma
 	}
 }
 
-// rootErrorMessage returns a root-level "message" string from a parsed provider error
-// body, or "" when the body carries none. AWS uses this shape for every Bedrock error
-// (the exception name travels separately, in "__type" or the X-Amzn-Errortype header),
-// while providers whose errors nest the message under "error" simply have no root-level
-// "message" for this to find.
+// rootErrorMessage returns a root-level "message" or "detail" string from a parsed
+// provider error body, or "" when the body carries neither. AWS uses a flat "message"
+// for every Bedrock error (the exception name travels separately, in "__type" or the
+// X-Amzn-Errortype header) and FastAPI-based gateways use a flat string "detail", while
+// providers whose errors nest the message under "error" simply have neither root key.
 func rootErrorMessage(raw interface{}) string {
 	body, ok := raw.(map[string]interface{})
 	if !ok {
 		return ""
 	}
-	message, _ := body["message"].(string)
-	return strings.TrimSpace(message)
+	if message, ok := body["message"].(string); ok {
+		if trimmed := strings.TrimSpace(message); trimmed != "" {
+			return trimmed
+		}
+	}
+	if detail, ok := body["detail"].(string); ok {
+		return strings.TrimSpace(detail)
+	}
+	return ""
 }
 
 // HandleProviderAPIError processes error responses from provider APIs.
@@ -4061,6 +4068,17 @@ func markStreamTerminalHandled(ctx *schemas.BifrostContext) {
 	ctx.SetValue(streamTerminalHandledKey{}, true)
 }
 
+// ResetStreamAttemptState clears the stream state one attempt leaves on a context that the
+// next attempt reuses, so the new attempt's end markers and terminal are its own. Call it
+// only once the previous attempt's stream has drained.
+func ResetStreamAttemptState(ctx *schemas.BifrostContext) {
+	ctx.ClearValue(schemas.BifrostContextKeyStreamEndIndicator)
+	ctx.ClearValue(schemas.BifrostContextKeyStreamBodyExhausted)
+	ctx.ClearValue(schemas.BifrostContextKeyStreamParkedAfterFinish)
+	ctx.ClearValue(schemas.BifrostContextKeyStreamProviderJob)
+	ctx.ClearValue(streamTerminalHandledKey{})
+}
+
 func streamTerminalHandled(ctx *schemas.BifrostContext) bool {
 	handled, _ := ctx.Value(streamTerminalHandledKey{}).(bool)
 	return handled
@@ -4492,6 +4510,11 @@ func attachBilledUsageFromContext(ctx *schemas.BifrostContext, bifrostErr *schem
 	if ctx == nil || bifrostErr == nil {
 		return
 	}
+	// A stored run the stream started goes on without it and is settled once, so nothing is billed here.
+	if job, ok := ctx.Value(schemas.BifrostContextKeyStreamProviderJob).(*schemas.BifrostPassthroughJob); ok && job != nil {
+		bifrostErr.ExtraFields.ProviderJob = job
+		return
+	}
 	usage, ok := ctx.Value(schemas.BifrostContextKeyStreamAccumulatedUsage).(*schemas.BifrostLLMUsage)
 	if !ok || usage == nil {
 		return
@@ -4650,28 +4673,8 @@ func ProcessAndSendError(
 	// A read error (an idle timeout, a dropped connection) ends the stream like a
 	// cancel does, so it bills the usage the provider already reported.
 	attachBilledUsageFromContext(ctx, bifrostError)
-	processedResponse, processedError := postHookRunner(ctx, nil, bifrostError)
-
-	if HandleStreamControlSkip(processedError) {
-		return
-	}
-
-	streamResponse := &schemas.BifrostStreamChunk{}
-	if processedResponse != nil {
-		streamResponse.BifrostTextCompletionResponse = processedResponse.TextCompletionResponse
-		streamResponse.BifrostChatResponse = processedResponse.ChatResponse
-		streamResponse.BifrostResponsesStreamResponse = processedResponse.ResponsesStreamResponse
-		streamResponse.BifrostSpeechStreamResponse = processedResponse.SpeechStreamResponse
-		streamResponse.BifrostTranscriptionStreamResponse = processedResponse.TranscriptionStreamResponse
-	}
-	if processedError != nil {
-		streamResponse.BifrostError = processedError
-	}
-
-	GateSendChunk(ctx, streamResponse, responseChan)
-	if final, _ := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator).(bool); final {
-		markStreamTerminalHandled(ctx)
-	}
+	// Completes the span as failed before CloseStream, whose safety net would end it OK.
+	ProcessAndSendBifrostError(ctx, postHookRunner, bifrostError, responseChan, logger, postHookSpanFinalizer)
 }
 
 // SendStreamTruncatedError surfaces an upstream stream that ended without a

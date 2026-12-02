@@ -13,6 +13,7 @@ import (
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/stretchr/testify/require"
 )
 
 const resetBenchmarkVirtualKeys = 5000
@@ -142,6 +143,78 @@ func TestRequestTimeRateLimitResetSkipsReferenceRefresh(t *testing.T) {
 	}
 }
 
+// TestRequestTimeBudgetResetClearsBaselineAndGeneration checks a charge that finds its budget's
+// window has passed: the budget resets first, so usage restarts from the charge, the window
+// advances, the baseline clears and the reset generation moves, which is what keeps a dump row
+// read before the reset from being written back.
+func TestRequestTimeBudgetResetClearsBaselineAndGeneration(t *testing.T) {
+	ctx := context.Background()
+	store := newStandaloneStore(t)
+	stale := time.Now().Add(-2 * time.Hour)
+	putBudget(t, store, "budget", &configstoreTables.TableBudget{ID: "budget", MaxLimit: 1000, CurrentUsage: 40, ResetDuration: "1h", LastReset: stale})
+	setBudgetBaseline(t, store, "budget", 40)
+	before, _ := store.BudgetState("budget")
+
+	require.NoError(t, store.BumpBudgetUsage(ctx, "budget", 2))
+
+	budget := store.LoadBudget(ctx, "budget")
+	require.Equal(t, 2.0, budget.CurrentUsage)
+	require.True(t, budget.LastReset.After(stale), "the charge did not advance the window")
+	baseline, _ := budgetBaseline(store, "budget")
+	require.Zero(t, baseline, "the reset kept the old window's baseline")
+	after, _ := store.BudgetState("budget")
+	require.NotEqual(t, before.ResetGen, after.ResetGen, "the reset did not move the reset generation")
+}
+
+// TestRequestTimeRateLimitResetClearsOnlyOverdueCounters checks a charge that finds a rate
+// limit's window has passed: each overdue counter restarts from the charge with its window
+// advanced and its baseline cleared, while a counter whose window is current keeps its usage,
+// window and baseline and takes the charge on top.
+func TestRequestTimeRateLimitResetClearsOnlyOverdueCounters(t *testing.T) {
+	for name, requestCurrent := range map[string]bool{"both overdue": false, "token overdue": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store := newStandaloneStore(t)
+			stale := time.Now().Add(-2 * time.Hour)
+			requestWindow := stale
+			if requestCurrent {
+				requestWindow = time.Now()
+			}
+			hour := "1h"
+			tokenMax, requestMax := int64(1_000_000), int64(1_000)
+			putRateLimit(t, store, "rate", &configstoreTables.TableRateLimit{
+				ID:                   "rate",
+				TokenMaxLimit:        &tokenMax,
+				TokenResetDuration:   &hour,
+				TokenCurrentUsage:    400,
+				TokenLastReset:       stale,
+				RequestMaxLimit:      &requestMax,
+				RequestResetDuration: &hour,
+				RequestCurrentUsage:  40,
+				RequestLastReset:     requestWindow,
+			})
+			setRateLimitBaselines(t, store, "rate", 400, 40)
+
+			require.NoError(t, store.BumpRateLimitUsage(ctx, "rate", 7, true, true))
+
+			rate := store.LoadRateLimit(ctx, "rate")
+			tokens, requests, _ := rateLimitBaselines(store, "rate")
+			require.Equal(t, int64(7), rate.TokenCurrentUsage)
+			require.True(t, rate.TokenLastReset.After(stale), "the charge did not advance the token window")
+			require.Zero(t, tokens, "the token reset kept the old window's baseline")
+			if requestCurrent {
+				require.Equal(t, int64(41), rate.RequestCurrentUsage, "the current request window lost its usage")
+				require.True(t, rate.RequestLastReset.Equal(requestWindow), "the charge moved the current request window")
+				require.Equal(t, int64(40), requests, "the charge cleared the current request window's baseline")
+				return
+			}
+			require.Equal(t, int64(1), rate.RequestCurrentUsage)
+			require.True(t, rate.RequestLastReset.After(stale), "the charge did not advance the request window")
+			require.Zero(t, requests, "the request reset kept the old window's baseline")
+		})
+	}
+}
+
 // TestBackgroundRateLimitResetRefreshesReferences verifies a key reads the canonical reset rate
 // limit after a background reset.
 func TestBackgroundRateLimitResetRefreshesReferences(t *testing.T) {
@@ -150,7 +223,7 @@ func TestBackgroundRateLimitResetRefreshesReferences(t *testing.T) {
 	staleRateLimit := store.LoadRateLimit(ctx, rateLimitID)
 	markRequestRateLimitExpired(store, rateLimitID)
 
-	resetRateLimits := store.ResetExpiredRateLimitsInMemory(ctx, rateLimitID)
+	resetRateLimits := store.ResetExpiredRateLimitsInMemory(ctx, true, rateLimitID)
 	if len(resetRateLimits) != 1 {
 		t.Fatalf("expected one background reset, got %d", len(resetRateLimits))
 	}
@@ -200,7 +273,7 @@ func TestRateLimitResetConvergesForCalendarAlignedSubDayDuration(t *testing.T) {
 	if tokenTarget == nil && requestTarget == nil {
 		t.Fatal("expected expired rate limit to be due for reset before the first reset")
 	}
-	if reset := store.ResetExpiredRateLimitsInMemory(ctx, rateLimitID); len(reset) != 1 {
+	if reset := store.ResetExpiredRateLimitsInMemory(ctx, true, rateLimitID); len(reset) != 1 {
 		t.Fatalf("expected one rate limit reset, got %d", len(reset))
 	}
 
@@ -226,7 +299,7 @@ func TestBudgetResetConvergesForCalendarAlignedSubDayDuration(t *testing.T) {
 	if store.budgetResetTarget(budget, time.Now()) == nil {
 		t.Fatal("expected expired budget to be due for reset before the first reset")
 	}
-	if reset := store.ResetExpiredBudgetsInMemory(ctx, budgetID); len(reset) != 1 {
+	if reset := store.ResetExpiredBudgetsInMemory(ctx, true, budgetID); len(reset) != 1 {
 		t.Fatalf("expected one budget reset, got %d", len(reset))
 	}
 
@@ -383,7 +456,7 @@ func TestBackgroundBudgetResetRefreshesReferences(t *testing.T) {
 	customerBudget.LastReset = now.Add(-2 * time.Hour)
 	h.putCustomer(buildCustomer("bg-customer", "Budget refresh customer", customerBudget))
 
-	reset := store.ResetExpiredBudgetsInMemory(ctx)
+	reset := store.ResetExpiredBudgetsInMemory(ctx, true)
 	if len(reset) != 3 {
 		t.Fatalf("expected 3 expired budgets to reset (vk, team, customer), got %d", len(reset))
 	}
@@ -496,7 +569,7 @@ func TestRateLimitResetAccuracyEdgeCases(t *testing.T) {
 		rl.RequestLastReset = now.Add(-26 * time.Hour)
 		putRateLimit(t, store, rl.ID, rl)
 
-		if reset := store.ResetExpiredRateLimitsInMemory(ctx, rl.ID); len(reset) != 1 {
+		if reset := store.ResetExpiredRateLimitsInMemory(ctx, true, rl.ID); len(reset) != 1 {
 			t.Fatalf("expected one reset, got %d", len(reset))
 		}
 		wantPeriodStart := configstoreTables.GetCalendarPeriodStart(duration, now, configstoreTables.QuarterStartNotApplicable)
@@ -696,7 +769,7 @@ func TestBackgroundResetReferenceRefreshScales(t *testing.T) {
 			}
 		}
 		start := time.Now()
-		reset := store.ResetExpiredRateLimitsInMemory(ctx) // background/ticker path
+		reset := store.ResetExpiredRateLimitsInMemory(ctx, true) // background/ticker path
 		elapsed := time.Since(start)
 
 		if len(reset) != vkCount {
@@ -794,7 +867,7 @@ func TestBudgetResetAccuracyAt100kKeysAllDue(t *testing.T) {
 			}
 		}
 		beforeSweep = time.Now()
-		reset := store.ResetExpiredBudgetsInMemory(ctx)
+		reset := store.ResetExpiredBudgetsInMemory(ctx, true)
 		elapsed := time.Since(beforeSweep)
 		afterSweep = time.Now()
 
@@ -897,7 +970,7 @@ func TestBudgetResetAccuracyAt100kKeysSparse(t *testing.T) {
 			}
 		}
 		start := time.Now()
-		reset := store.ResetExpiredBudgetsInMemory(ctx)
+		reset := store.ResetExpiredBudgetsInMemory(ctx, true)
 		elapsed := time.Since(start)
 
 		if len(reset) != dueCount {
