@@ -531,6 +531,86 @@ func TestWebSearch_InterleavedReasoningKeepsOrderFromNeutralInput(t *testing.T) 
 	}
 }
 
+// Every server-tool call type the egress turns into assistant blocks keeps the reasoning
+// around it in place: thinking, call, thinking, call, thinking, client tool_use.
+func TestWebSearch_InterleavedReasoningKeepsOrderForEveryServerToolCall(t *testing.T) {
+	type callFn func(id string) schemas.ResponsesMessage
+	item := func(typ schemas.ResponsesMessageType, id string, tm *schemas.ResponsesToolMessage) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{ID: schemas.Ptr(id), Type: schemas.Ptr(typ), Status: schemas.Ptr("completed"), ResponsesToolMessage: tm}
+	}
+	calls := map[string]callFn{
+		"web_search_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeWebSearchCall, id, &schemas.ResponsesToolMessage{Action: &schemas.ResponsesToolMessageActionStruct{
+				ResponsesWebSearchToolCallAction: &schemas.ResponsesWebSearchToolCallAction{Type: "search", Query: schemas.Ptr("q " + id)}}})
+		},
+		"web_fetch_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeWebFetchCall, id, &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id)})
+		},
+		"code_interpreter_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeCodeInterpreterCall, id, &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id),
+				ResponsesCodeInterpreterToolCall: &schemas.ResponsesCodeInterpreterToolCall{Code: schemas.Ptr("print(1)")}})
+		},
+		"tool_search_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeToolSearchCall, id, &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id), Arguments: schemas.Ptr(`{"query":"weather"}`)})
+		},
+		"advisor_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeAdvisorCall, id, &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id)})
+		},
+		"mcp_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeMCPCall, id, &schemas.ResponsesToolMessage{Name: schemas.Ptr("lookup"), ServerLabel: schemas.Ptr("docs"), Arguments: schemas.Ptr(`{}`)})
+		},
+		"mcp_approval_request": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeMCPApprovalRequest, id, &schemas.ResponsesToolMessage{Name: schemas.Ptr("lookup"), ServerLabel: schemas.Ptr("docs"), Arguments: schemas.Ptr(`{}`)})
+		},
+		"computer_call": func(id string) schemas.ResponsesMessage {
+			return item(schemas.ResponsesMessageTypeComputerCall, id, &schemas.ResponsesToolMessage{CallID: schemas.Ptr(id)})
+		},
+	}
+	user := schemas.ResponsesInputMessageRoleUser
+	reasoning := func(text string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+			ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{{Text: text}}}}
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			req := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Anthropic,
+				Model:    "claude-sonnet-4-6",
+				Input: []schemas.ResponsesMessage{
+					{Role: &user, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("go")}},
+					reasoning("A"), call("srvtoolu_01"),
+					reasoning("B"), call("srvtoolu_02"),
+					reasoning("C"),
+					{Type: schemas.Ptr(schemas.ResponsesMessageTypeFunctionCall), Status: schemas.Ptr("completed"),
+						ResponsesToolMessage: &schemas.ResponsesToolMessage{CallID: schemas.Ptr("toolu_01Qn"), Name: schemas.Ptr("kubectl"), Arguments: schemas.Ptr(`{"args":"get nodes"}`)}},
+				},
+			}
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			out, err := ToAnthropicResponsesRequest(ctx, req)
+			if err != nil {
+				t.Fatalf("ToAnthropicResponsesRequest: %v", err)
+			}
+			// Collapse the turn to thinking markers and tool blocks: A, B and C must each be
+			// separated by the blocks of one call, and the client tool_use must close the turn.
+			var shape []string
+			for _, b := range webSearchAssistantBlocks(out.Messages) {
+				switch {
+				case b.Thinking != nil:
+					shape = append(shape, *b.Thinking)
+				case len(shape) > 0 && shape[len(shape)-1] == "call":
+				default:
+					shape = append(shape, "call")
+				}
+			}
+			if got, want := strings.Join(shape, ","), "A,call,B,call,C,call"; got != want {
+				t.Fatalf("assistant turn reordered on egress\n got: %s\nwant: %s\nblocks: %v", got, want,
+					thinkingAwareBlockTypes(webSearchAssistantBlocks(out.Messages)))
+			}
+		})
+	}
+}
+
 // thinkingAwareBlockTypes is webSearchBlockTypes with each thinking block's text appended,
 // so a reorder of thinking blocks shows in the diff.
 func thinkingAwareBlockTypes(blocks []AnthropicContentBlock) []string {
