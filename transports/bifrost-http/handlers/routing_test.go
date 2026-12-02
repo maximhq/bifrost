@@ -986,7 +986,7 @@ func TestRoutingWritesAnswer400WhenTheStoreRefusesTheScope(t *testing.T) {
 func TestRoutingRuleScopedToEntityType(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &RoutingHandler{configStore: store, routingManager: &reloadRecordingRoutingManager{}}
+	handler := &RoutingHandler{configStore: store, manager: &reloadRecordingRoutingManager{}}
 	ctx := context.Background()
 	require.NoError(t, store.UpsertEntityType(ctx, &tables.TableEntityType{Slug: "region", Name: "Region", Attachment: tables.EntityAttachmentEntities, ParsedMemberTypes: []string{tables.EntityTypeCustomer}}))
 	require.NoError(t, store.CreateEntity(ctx, &tables.TableEntity{EntityType: "region", ID: "emea", Name: "EMEA"}))

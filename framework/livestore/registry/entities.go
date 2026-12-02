@@ -253,8 +253,9 @@ func readEntities(ctx context.Context, db *gorm.DB, where func(*gorm.DB) *gorm.D
 	rateLimits := map[string]string{}
 	for entityType, typeIDs := range ids {
 		var owned []struct{ ID, OwnerID string }
+		// A record's budgets are listed in the order they were created.
 		if err := db.WithContext(ctx).Table("governance_budgets").Select("id, owner_id").
-			Where("owner_type = ?", entityType).Where(queryscope.InStrings(db, "owner_id", typeIDs)).Order("id").Scan(&owned).Error; err != nil {
+			Where("owner_type = ?", entityType).Where(queryscope.InStrings(db, "owner_id", typeIDs)).Order("created_at, id").Scan(&owned).Error; err != nil {
 			return nil, err
 		}
 		for _, b := range owned {

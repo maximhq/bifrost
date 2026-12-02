@@ -3,6 +3,7 @@ package registry
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/stretchr/testify/require"
@@ -24,7 +25,7 @@ func TestEntitiesPageAndRecord(t *testing.T) {
 		&tables.TableEntity{EntityType: team, ID: "team-c", Name: "Core", DisableContentLogging: ptr(false)},
 		&tables.TableEntity{EntityType: team, ID: "team-a", Name: "Apps", CalendarAligned: true, DisableContentLogging: ptr(true)},
 		&tables.TableEntity{EntityType: team, ID: "team-b", Name: "Billing"},
-		ownBudget(budgetRow("tb-2", 1), team, "team-a"), ownBudget(budgetRow("tb-1", 2), team, "team-a"),
+		ownBudget(createdAt(budgetRow("tb-2", 1), time.Unix(100, 0)), team, "team-a"), ownBudget(createdAt(budgetRow("tb-1", 2), time.Unix(200, 0)), team, "team-a"),
 		ownBudget(budgetRow("cb-1", 3), customer, "cust-a"),
 		&tables.TableEntityLink{ChildType: team, ChildID: "team-a", ParentType: customer, ParentID: "cust-a", IsPrimary: true, Source: tables.EntityLinkSourceManual},
 		&tables.TableEntityLink{ChildType: team, ChildID: "team-b", ParentType: customer, ParentID: "cust-a", IsPrimary: true, Source: tables.EntityLinkSourceManual},
@@ -49,8 +50,8 @@ func TestEntitiesPageAndRecord(t *testing.T) {
 	require.Equal(t, []string{"customer:cust-a", "customer:cust-b", "customer:cust-c", "team:team-a", "team:team-b", "team:team-c"}, keys)
 	require.Equal(t, &Entity{
 		Key: "team:team-a", Type: team, ID: "team-a", Name: "Apps", RateLimitID: "rl-team",
-		BudgetIDs: []string{"tb-1", "tb-2"}, CalendarAligned: true, DisableContentLogging: ptr(true),
-	}, records[3], "budgets in ID order")
+		BudgetIDs: []string{"tb-2", "tb-1"}, CalendarAligned: true, DisableContentLogging: ptr(true),
+	}, records[3], "budgets in the order they were created")
 	require.Nil(t, records[4].DisableContentLogging, "a team that inherits")
 	require.Equal(t, ptr(false), records[5].DisableContentLogging, "a team that keeps content on")
 	require.Empty(t, records[5].BudgetIDs)
@@ -113,4 +114,10 @@ func TestEntityTypesReadTheSeededTypes(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	require.Equal(t, tables.EntityAttachmentUsers, got[0].Attachment)
+}
+
+// createdAt sets a budget's creation time and returns it.
+func createdAt(b *tables.TableBudget, at time.Time) *tables.TableBudget {
+	b.CreatedAt = at
+	return b
 }
