@@ -632,6 +632,25 @@ func TestRedactRawResponseTextJoinsValuesSplitAcrossFrames(t *testing.T) {
 			frames: twice(`{"event_type":"step.delta","index":0,"delta":{"type":"text","text":%s}}`),
 			texts:  text, want: redactedText,
 		},
+		"gemini interactions arguments": {
+			format: RawResponseFormatGeminiInteractionsStreamEvent,
+			frames: twice(`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":%s}}`),
+			texts:  arguments, want: redactedArguments,
+		},
+		"vertex interactions partial arguments": {
+			format: RawResponseFormatGeminiInteractionsStreamEvent,
+			frames: twice(`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","partial_arguments":%s}}`),
+			texts:  arguments, want: redactedArguments,
+		},
+		"gemini interactions arguments on step start": {
+			format: RawResponseFormatGeminiInteractionsStreamEvent,
+			frames: []string{
+				`{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"c1","name":"send","arguments":{"to":%s}}}`,
+				`{"event_type":"step.delta","index":1,"delta":{"type":"text","text":%s}}`,
+			},
+			texts: []string{"alex@example.com", "done"},
+			want:  []string{"[EMAIL-1]", "done"},
+		},
 		"openai chat tool arguments": {
 			format: RawResponseFormatOpenAIChatCompletionChunk,
 			frames: twice(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":%s}}]}}]}`),
