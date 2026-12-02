@@ -14,7 +14,6 @@ import (
 	"math"
 	"math/big"
 	"net/http"
-	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -955,23 +954,6 @@ func CheckAWSSigV4Headers(headers map[string]SecretVar, allowedExtraHeaders Whit
 func IsAWSSigV4ReservedHeader(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	return lower == "authorization" || strings.HasPrefix(lower, "x-amz-")
-}
-
-// IsHTTPSOrLoopbackURL reports whether raw is an https URL, or plain http on a
-// loopback host for local testing. It checks only the URL: whether the host may
-// be dialed is decided by the OAuth client's private-target guard.
-func IsHTTPSOrLoopbackURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || u.User != nil {
-		return false
-	}
-	switch u.Scheme {
-	case "https":
-		return true
-	case "http":
-		return isLoopbackHost(u.Hostname())
-	}
-	return false
 }
 
 // MCPClientConfig defines tool filtering for an MCP client.
