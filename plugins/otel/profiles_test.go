@@ -197,6 +197,8 @@ func TestMarshalForStorageRoundTrip(t *testing.T) {
 				"trace_type": "genai_extension",
 				"protocol": "grpc",
 				"overhead_breakdown_enabled": true,
+				"virtual_key_labels_enabled": true,
+				"user_labels_enabled": true,
 				"headers": {"Authorization": "env.OTEL_TOKEN", "X-Tenant": "acme"}
 			},
 			{
@@ -247,6 +249,13 @@ func TestMarshalForStorageRoundTrip(t *testing.T) {
 	}
 	if back.Profiles[1].OverheadBreakdownEnabled {
 		t.Errorf("round-trip profile 1 overhead_breakdown_enabled = true, want false")
+	}
+	// The label settings survive the storage whitelist too, and are off when omitted.
+	if !back.Profiles[0].VirtualKeyLabelsEnabled || !back.Profiles[0].UserLabelsEnabled {
+		t.Errorf("round-trip profile 0 label settings = %v / %v, want both true", back.Profiles[0].VirtualKeyLabelsEnabled, back.Profiles[0].UserLabelsEnabled)
+	}
+	if back.Profiles[1].VirtualKeyLabelsEnabled || back.Profiles[1].UserLabelsEnabled {
+		t.Errorf("round-trip profile 1 label settings = %v / %v, want both false", back.Profiles[1].VirtualKeyLabelsEnabled, back.Profiles[1].UserLabelsEnabled)
 	}
 	if back.PluginSpanFilter == nil || back.PluginSpanFilter.Mode != PluginSpanFilterModeExclude {
 		t.Fatalf("round-trip plugin_span_filter = %+v, want exclude", back.PluginSpanFilter)
