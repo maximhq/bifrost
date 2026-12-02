@@ -8211,6 +8211,35 @@ const EP85 = folder("EP-85 Annotated parameter headers (Mcp-Param-*)", "Setup: f
   deleteClient("EP-85", "ep85-a"), deleteClient("EP-85", "ep85-b"), deleteClient("EP-85", "ep85-c"),
 ]);
 
+// An OpenAPI client's server runs inside Bifrost, so a /mcp call for one of its tools becomes a second MCP request
+// under the tool's own name. Both callers are checked: 2026-07-28 names the prefixed tool in Mcp-Name, 2025-11-25
+// sends no Mcp-Method or Mcp-Name at all.
+const EP86_PET = echoOf("GET", "/pets/7", "", "");
+const ep86Text = (title, check) => A.custom(title, [
+  "var r = pm.response.json().result || {};",
+  "pm.expect(r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+  "var text = ((r.content || [])[0] || {}).text;",
+  check,
+]);
+const ep86Pet = ep86Text("the result is the REST upstream's answer to GET /pets/7", `pm.expect(text, 'body: ' + pm.response.text()).to.equal(${lit(EP86_PET)});`);
+const ep86CodePath = ep86Text("the script returns the path the REST upstream saw", "pm.expect(text, 'body: ' + pm.response.text()).to.include('Return value: \"/pets/7\"');");
+const EP86_CODE = { code: 'r = ep86_m.getPetById(petId="7")\nresult = r["path"]' };
+const EP86_LEGACY = [MCP_ACCEPT, { key: "MCP-Protocol-Version", value: "2025-11-25" }];
+const EP86 = folder("EP-86 OpenAPI server tools on /mcp", `Setup: fleet server ep86, whose REST surface echoes every request; two OpenAPI clients from ${PETS_TEXT} with base_url ep86's REST surface: ep86 (direct tools) and ep86_m (code mode); anonymous callers on protocol ${MODERN} and on 2025-11-25.`, [
+  ...freshServer("EP-86", "ep86", ["echo_tool"]),
+  createClient("EP-86", oasClient("ep86-c", "ep86", "ep86"), "setup: create the OpenAPI client ep86"),
+  createClient("EP-86", oasClient("ep86-m", "ep86_m", "ep86", { is_code_mode_client: true }), "setup: create the OpenAPI code-mode client ep86_m"),
+  modernRpc("EP-86", `${MODERN} tools/call ep86-getPetById`, "tools/call", { name: "ep86-getPetById", arguments: { petId: "7" } }, [A.status(200), ep86Pet], { name: "ep86-getPetById" }),
+  rpc("EP-86", "2025-11-25 tools/call ep86-getPetById", call("ep86-getPetById", { petId: "7" }), { headers: EP86_LEGACY, asserts: [A.status(200), ep86Pet] }),
+  modernRpc("EP-86", `${MODERN} executeToolCode calls ep86_m.getPetById`, "tools/call", { name: "executeToolCode", arguments: EP86_CODE }, [A.status(200), ep86CodePath], { name: "executeToolCode" }),
+  rpc("EP-86", "2025-11-25 executeToolCode calls ep86_m.getPetById", call("executeToolCode", EP86_CODE), { headers: EP86_LEGACY, asserts: [A.status(200), ep86CodePath] }),
+  mockGet("EP-86", "ep86", "the REST upstream served the four calls", [A.custom("four GET /pets/7 requests", [
+    REST_CALLS,
+    "pm.expect(calls.map(function (x) { return [x.method, x.path]; }), 'body: ' + pm.response.text()).to.eql([['GET', '/pets/7'], ['GET', '/pets/7'], ['GET', '/pets/7'], ['GET', '/pets/7']]);",
+  ])]),
+  deleteClient("EP-86", "ep86-c"), deleteClient("EP-86", "ep86-m"),
+]);
+
 const SET27 = folder("SET-27 Max protocol version validation", "Setup: admin credentials; alpha (echo_tool); client set27-c, per call on alpha, with no cap.", [
   ...freshServer("SET-27", "alpha", ["echo_tool"]),
   createClient("SET-27", httpClient("set27-c", "set27_c", "alpha", { tools_to_execute: ["*"] }), "setup: create the client"),
@@ -14099,7 +14128,7 @@ const collection = {
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89]),
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
-    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
+    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39]),
