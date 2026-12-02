@@ -381228,6 +381228,1162 @@
       ]
     },
     {
+      "name": "422. Vertex recursive tool schemas (vertex-recursive-tool-schema)",
+      "description": "Vertex rejects a recursive $ref through anyOf and additionalProperties. Responses sends a finite schema while retaining the map-shaped filter.",
+      "item": [
+        {
+          "name": "vertex/gemini-4-argon /v1/responses unary - vertex-recursive-tool-schema",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Vertex accepts the finite tool schema', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(text).not.to.include('ref loops');",
+                  "});",
+                  "pm.test('Vertex calls the tool with the map filter', function () {",
+                  "  var call = pm.response.json().output.find(function (item) { return item.type === 'function_call'; });",
+                  "  pm.expect(call, text).to.be.an('object');",
+                  "  pm.expect(call.name).to.equal('search_records');",
+                  "  pm.expect(JSON.parse(call.arguments).filter).to.eql({status:'open'});",
+                  "});",
+                  "pm.test('The upstream declaration keeps a finite map branch for filter', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var schema = null;",
+                  "  (raw.tools || []).forEach(function (tool) {",
+                  "    (tool.functionDeclarations || []).forEach(function (declaration) { if (declaration.name === 'search_records') { schema = declaration.parametersJsonSchema || declaration.parameters; } });",
+                  "    if (tool.type === 'function' && tool.name === 'search_records') { schema = tool.parameters; }",
+                  "  });",
+                  "  pm.expect(schema, JSON.stringify(raw.tools)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(schema)).to.not.include('$ref');",
+                  "  var property = schema.properties && schema.properties.filter;",
+                  "  pm.expect(property, JSON.stringify(schema)).to.be.an('object');",
+                  "  var map = (property.anyOf || [property]).filter(function (branch) { return branch.type === 'object' && branch.additionalProperties && typeof branch.additionalProperties === 'object'; })[0];",
+                  "  pm.expect(map, JSON.stringify(property)).to.be.an('object');",
+                  "  pm.expect(map.additionalProperties.anyOf || map.additionalProperties.type, JSON.stringify(map)).to.exist;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-4-argon\",\n  \"input\": \"Call search_records with filter {\\\"status\\\":\\\"open\\\"}.\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"search_records\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"required\": [\n          \"filter\"\n        ],\n        \"properties\": {\n          \"filter\": {\n            \"$ref\": \"#/$defs/Filter\"\n          }\n        },\n        \"$defs\": {\n          \"Filter\": {\n            \"anyOf\": [\n              {\n                \"type\": \"string\"\n              },\n              {\n                \"type\": \"object\",\n                \"additionalProperties\": {\n                  \"$ref\": \"#/$defs/Filter\"\n                }\n              }\n            ]\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"search_records\"\n  },\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-4-argon /v1/chat/completions unary - vertex-recursive-tool-schema",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Vertex accepts the finite tool schema', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(text).not.to.include('ref loops');",
+                  "});",
+                  "pm.test('Vertex calls the tool with the map filter', function () {",
+                  "  var calls = pm.response.json().choices[0].message.tool_calls;",
+                  "  pm.expect(calls, text).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(calls[0].function.name).to.equal('search_records');",
+                  "  pm.expect(JSON.parse(calls[0].function.arguments).filter).to.eql({status:'open'});",
+                  "});",
+                  "pm.test('The upstream declaration keeps a finite map branch for filter', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var schema = null;",
+                  "  (raw.tools || []).forEach(function (tool) {",
+                  "    (tool.functionDeclarations || []).forEach(function (declaration) { if (declaration.name === 'search_records') { schema = declaration.parametersJsonSchema || declaration.parameters; } });",
+                  "    if (tool.type === 'function' && tool.name === 'search_records') { schema = tool.parameters; }",
+                  "  });",
+                  "  pm.expect(schema, JSON.stringify(raw.tools)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(schema)).to.not.include('$ref');",
+                  "  var property = schema.properties && schema.properties.filter;",
+                  "  pm.expect(property, JSON.stringify(schema)).to.be.an('object');",
+                  "  var map = (property.anyOf || [property]).filter(function (branch) { return branch.type === 'object' && branch.additionalProperties && typeof branch.additionalProperties === 'object'; })[0];",
+                  "  pm.expect(map, JSON.stringify(property)).to.be.an('object');",
+                  "  pm.expect(map.additionalProperties.anyOf || map.additionalProperties.type, JSON.stringify(map)).to.exist;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-4-argon\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call search_records with filter {\\\"status\\\":\\\"open\\\"}.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"search_records\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"required\": [\n            \"filter\"\n          ],\n          \"properties\": {\n            \"filter\": {\n              \"$ref\": \"#/$defs/Filter\"\n            }\n          },\n          \"$defs\": {\n            \"Filter\": {\n              \"anyOf\": [\n                {\n                  \"type\": \"string\"\n                },\n                {\n                  \"type\": \"object\",\n                  \"additionalProperties\": {\n                    \"$ref\": \"#/$defs/Filter\"\n                  }\n                }\n              ]\n            }\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"search_records\"\n    }\n  },\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-4-argon /openai/v1/responses streaming - vertex-recursive-tool-schema",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Vertex accepts the finite tool schema', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(text).not.to.include('ref loops');",
+                  "});",
+                  "pm.test('Vertex calls the tool with the map filter', function () {",
+                  "  var items = text.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data: {') === 0; }).map(function (line) { return JSON.parse(line.slice(6)); });",
+                  "  pm.expect(items.some(function (event) { return event.type === 'response.completed'; }), text).to.equal(true);",
+                  "  var done = items.find(function (event) { return event.type === 'response.output_item.done' && event.item.type === 'function_call'; });",
+                  "  pm.expect(done, text).to.be.an('object');",
+                  "  var call = done.item;",
+                  "  pm.expect(call.name).to.equal('search_records');",
+                  "  pm.expect(JSON.parse(call.arguments).filter).to.eql({status:'open'});",
+                  "});",
+                  "pm.test('The upstream declaration keeps a finite map branch for filter', function () {",
+                  "  var raw = (function () { var done = text.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data: {') === 0; }).map(function (line) { return JSON.parse(line.slice(6)); }).filter(function (event) { return event.type === 'response.completed'; })[0]; return done && done.extra_fields && done.extra_fields.raw_request; })();",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var schema = null;",
+                  "  (raw.tools || []).forEach(function (tool) {",
+                  "    (tool.functionDeclarations || []).forEach(function (declaration) { if (declaration.name === 'search_records') { schema = declaration.parametersJsonSchema || declaration.parameters; } });",
+                  "    if (tool.type === 'function' && tool.name === 'search_records') { schema = tool.parameters; }",
+                  "  });",
+                  "  pm.expect(schema, JSON.stringify(raw.tools)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(schema)).to.not.include('$ref');",
+                  "  var property = schema.properties && schema.properties.filter;",
+                  "  pm.expect(property, JSON.stringify(schema)).to.be.an('object');",
+                  "  var map = (property.anyOf || [property]).filter(function (branch) { return branch.type === 'object' && branch.additionalProperties && typeof branch.additionalProperties === 'object'; })[0];",
+                  "  pm.expect(map, JSON.stringify(property)).to.be.an('object');",
+                  "  pm.expect(map.additionalProperties.anyOf || map.additionalProperties.type, JSON.stringify(map)).to.exist;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-4-argon\",\n  \"input\": \"Call search_records with filter {\\\"status\\\":\\\"open\\\"}.\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"search_records\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"required\": [\n          \"filter\"\n        ],\n        \"properties\": {\n          \"filter\": {\n            \"$ref\": \"#/$defs/Filter\"\n          }\n        },\n        \"$defs\": {\n          \"Filter\": {\n            \"anyOf\": [\n              {\n                \"type\": \"string\"\n              },\n              {\n                \"type\": \"object\",\n                \"additionalProperties\": {\n                  \"$ref\": \"#/$defs/Filter\"\n                }\n              }\n            ]\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"search_records\"\n  },\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-4-argon /v1/chat/completions unary zod json value - vertex-recursive-tool-schema",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Vertex accepts the finite tool schema', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(text).not.to.include('ref loops');",
+                  "  pm.expect(text).not.to.include('syntax error');",
+                  "});",
+                  "pm.test('The model calls the tool with the map argument', function () {",
+                  "  var calls = pm.response.json().choices[0].message.tool_calls;",
+                  "  pm.expect(calls, text).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(calls[0].function.name).to.equal('set_value');",
+                  "  pm.expect(JSON.parse(calls[0].function.arguments).value).to.eql({status:'open'});",
+                  "});",
+                  "pm.test('The upstream declaration keeps a finite map branch for value', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var schema = null;",
+                  "  (raw.tools || []).forEach(function (tool) {",
+                  "    (tool.functionDeclarations || []).forEach(function (declaration) { if (declaration.name === 'set_value') { schema = declaration.parametersJsonSchema || declaration.parameters; } });",
+                  "    if (tool.type === 'function' && tool.name === 'set_value') { schema = tool.parameters; }",
+                  "  });",
+                  "  pm.expect(schema, JSON.stringify(raw.tools)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(schema)).to.not.include('$ref');",
+                  "  var property = schema.properties && schema.properties.value;",
+                  "  pm.expect(property, JSON.stringify(schema)).to.be.an('object');",
+                  "  var map = (property.anyOf || [property]).filter(function (branch) { return branch.type === 'object' && branch.additionalProperties && typeof branch.additionalProperties === 'object'; })[0];",
+                  "  pm.expect(map, JSON.stringify(property)).to.be.an('object');",
+                  "  pm.expect(map.additionalProperties.anyOf || map.additionalProperties.type, JSON.stringify(map)).to.exist;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-4-argon\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call set_value with value {\\\"status\\\":\\\"open\\\"}.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"set_value\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"required\": [\n            \"value\"\n          ],\n          \"properties\": {\n            \"value\": {\n              \"$ref\": \"#/$defs/__schema0\"\n            }\n          },\n          \"$defs\": {\n            \"__schema0\": {\n              \"anyOf\": [\n                {\n                  \"type\": \"string\"\n                },\n                {\n                  \"type\": \"number\"\n                },\n                {\n                  \"type\": \"boolean\"\n                },\n                {\n                  \"type\": \"null\"\n                },\n                {\n                  \"type\": \"array\",\n                  \"items\": {\n                    \"$ref\": \"#/$defs/__schema0\"\n                  }\n                },\n                {\n                  \"type\": \"object\",\n                  \"propertyNames\": {\n                    \"type\": \"string\"\n                  },\n                  \"additionalProperties\": {\n                    \"$ref\": \"#/$defs/__schema0\"\n                  }\n                }\n              ]\n            }\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"set_value\"\n    }\n  },\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "423. Vertex interrupted reasoning retry (vertex-reasoning-retry)",
+      "item": [
+        {
+          "name": "vertex/gemini-4-carbon /openai/v1/responses resumes after orphaned reasoning - vertex-reasoning-retry",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "var events = text.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data: {') === 0; }).map(function (line) {",
+                  "  try { return JSON.parse(line.slice(6)); } catch (e) { return null; }",
+                  "}).filter(function (event) { return event !== null; });",
+                  "pm.test('Vertex accepts the replay and finishes streaming', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  var deltas = events.filter(function (event) { return event.type === 'response.output_text.delta' && typeof event.delta === 'string' && event.delta.length > 0; });",
+                  "  pm.expect(deltas.length, text).to.be.above(0);",
+                  "  var completed = events.filter(function (event) { return event.type === 'response.completed'; });",
+                  "  pm.expect(completed.length, text).to.equal(1);",
+                  "  pm.expect(completed[0].response.status, text).to.equal('completed');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-4-carbon\",\n  \"stream\": true,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the word ready.\"\n    },\n    {\n      \"type\": \"reasoning\",\n      \"id\": \"rs_retry\",\n      \"summary\": [\n        {\n          \"type\": \"summary_text\",\n          \"text\": \"Prepare the reply.\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "424. Replay Claude history on OpenAI (claude-history-long-id)",
+      "item": [
+        {
+          "name": "openai/gpt-5-mini unary /v1/responses - claude-history-long-id",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "function answerText(response) { return ((response && response.output) || []).filter(function (item) { return item.type === 'message'; }).map(function (item) { return (item.content || []).filter(function (part) { return part.type === 'output_text' && typeof part.text === 'string'; }).map(function (part) { return part.text; }).join(''); }).join(''); }",
+                  "pm.test('OpenAI accepts Claude history and retains its content', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(answerText(pm.response.json()).toLowerCase(), text).to.include('sapphire');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-5-mini\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Choose a secret word and tell me what it is.\"\n    },\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_item_0\",\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"My secret word is sapphire.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with only the secret word you chose earlier.\"\n    }\n  ],\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai/gpt-5-mini streaming /v1/responses - claude-history-long-id",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "function answerText(response) { return ((response && response.output) || []).filter(function (item) { return item.type === 'message'; }).map(function (item) { return (item.content || []).filter(function (part) { return part.type === 'output_text' && typeof part.text === 'string'; }).map(function (part) { return part.text; }).join(''); }).join(''); }",
+                  "var completed = text.split('\\n').filter(function (line) { return line.indexOf('data: ') === 0; }).map(function (line) { try { return JSON.parse(line.slice(6)); } catch (e) { return null; } }).filter(function (event) { return event && event.type === 'response.completed'; })[0];",
+                  "pm.test('OpenAI accepts Claude history and retains its content', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(completed, text).to.be.an('object');",
+                  "  pm.expect(answerText(completed.response).toLowerCase(), text).to.include('sapphire');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-5-mini\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Choose a secret word and tell me what it is.\"\n    },\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_item_0\",\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"My secret word is sapphire.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with only the secret word you chose earlier.\"\n    }\n  ],\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "425. Gemini recursive tool schemas (gemini-recursive-tool-schema)",
+      "item": [
+        {
+          "name": "gemini/gemini-4-argon /v1/chat/completions unary map filter - gemini-recursive-tool-schema",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Gemini accepts the finite tool schema', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(text).not.to.include('ref loops');",
+                  "  pm.expect(text).not.to.include('syntax error');",
+                  "});",
+                  "pm.test('The model calls the tool with the map argument', function () {",
+                  "  var calls = pm.response.json().choices[0].message.tool_calls;",
+                  "  pm.expect(calls, text).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(calls[0].function.name).to.equal('search_records');",
+                  "  pm.expect(JSON.parse(calls[0].function.arguments).filter).to.eql({status:'open'});",
+                  "});",
+                  "pm.test('The upstream declaration keeps a finite map branch for filter', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var schema = null;",
+                  "  (raw.tools || []).forEach(function (tool) {",
+                  "    (tool.functionDeclarations || []).forEach(function (declaration) { if (declaration.name === 'search_records') { schema = declaration.parametersJsonSchema || declaration.parameters; } });",
+                  "    if (tool.type === 'function' && tool.name === 'search_records') { schema = tool.parameters; }",
+                  "  });",
+                  "  pm.expect(schema, JSON.stringify(raw.tools)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(schema)).to.not.include('$ref');",
+                  "  var property = schema.properties && schema.properties.filter;",
+                  "  pm.expect(property, JSON.stringify(schema)).to.be.an('object');",
+                  "  var map = (property.anyOf || [property]).filter(function (branch) { return branch.type === 'object' && branch.additionalProperties && typeof branch.additionalProperties === 'object'; })[0];",
+                  "  pm.expect(map, JSON.stringify(property)).to.be.an('object');",
+                  "  pm.expect(map.additionalProperties.anyOf || map.additionalProperties.type, JSON.stringify(map)).to.exist;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-4-argon\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Call search_records with filter {\\\"status\\\":\\\"open\\\"}.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"search_records\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"required\": [\n            \"filter\"\n          ],\n          \"properties\": {\n            \"filter\": {\n              \"$ref\": \"#/$defs/Filter\"\n            }\n          },\n          \"$defs\": {\n            \"Filter\": {\n              \"anyOf\": [\n                {\n                  \"type\": \"string\"\n                },\n                {\n                  \"type\": \"object\",\n                  \"additionalProperties\": {\n                    \"$ref\": \"#/$defs/Filter\"\n                  }\n                }\n              ]\n            }\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"search_records\"\n    }\n  },\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "gemini/gemini-4-argon /v1/responses unary zod json value - gemini-recursive-tool-schema",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Gemini accepts the finite tool schema', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(text).not.to.include('ref loops');",
+                  "  pm.expect(text).not.to.include('syntax error');",
+                  "});",
+                  "pm.test('The model calls the tool with the map argument', function () {",
+                  "  var call = pm.response.json().output.find(function (item) { return item.type === 'function_call'; });",
+                  "  pm.expect(call, text).to.be.an('object');",
+                  "  pm.expect(call.name).to.equal('set_value');",
+                  "  pm.expect(JSON.parse(call.arguments).value).to.eql({status:'open'});",
+                  "});",
+                  "pm.test('The upstream declaration keeps a finite map branch for value', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var schema = null;",
+                  "  (raw.tools || []).forEach(function (tool) {",
+                  "    (tool.functionDeclarations || []).forEach(function (declaration) { if (declaration.name === 'set_value') { schema = declaration.parametersJsonSchema || declaration.parameters; } });",
+                  "    if (tool.type === 'function' && tool.name === 'set_value') { schema = tool.parameters; }",
+                  "  });",
+                  "  pm.expect(schema, JSON.stringify(raw.tools)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(schema)).to.not.include('$ref');",
+                  "  var property = schema.properties && schema.properties.value;",
+                  "  pm.expect(property, JSON.stringify(schema)).to.be.an('object');",
+                  "  var map = (property.anyOf || [property]).filter(function (branch) { return branch.type === 'object' && branch.additionalProperties && typeof branch.additionalProperties === 'object'; })[0];",
+                  "  pm.expect(map, JSON.stringify(property)).to.be.an('object');",
+                  "  pm.expect(map.additionalProperties.anyOf || map.additionalProperties.type, JSON.stringify(map)).to.exist;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-4-argon\",\n  \"input\": \"Call set_value with value {\\\"status\\\":\\\"open\\\"}.\",\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"name\": \"set_value\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"required\": [\n          \"value\"\n        ],\n        \"properties\": {\n          \"value\": {\n            \"$ref\": \"#/$defs/__schema0\"\n          }\n        },\n        \"$defs\": {\n          \"__schema0\": {\n            \"anyOf\": [\n              {\n                \"type\": \"string\"\n              },\n              {\n                \"type\": \"number\"\n              },\n              {\n                \"type\": \"boolean\"\n              },\n              {\n                \"type\": \"null\"\n              },\n              {\n                \"type\": \"array\",\n                \"items\": {\n                  \"$ref\": \"#/$defs/__schema0\"\n                }\n              },\n              {\n                \"type\": \"object\",\n                \"propertyNames\": {\n                  \"type\": \"string\"\n                },\n                \"additionalProperties\": {\n                  \"$ref\": \"#/$defs/__schema0\"\n                }\n              }\n            ]\n          }\n        }\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"set_value\"\n  },\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "gemini/gemini-4-argon /v1/responses interactions (server tool_search) zod json value - gemini-recursive-tool-schema",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Gemini Interactions accepts the finite tool schema', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(text).not.to.include('ref loops');",
+                  "  pm.expect(text).not.to.include('syntax error');",
+                  "});",
+                  "pm.test('The model calls the tool with the map argument', function () {",
+                  "  var call = pm.response.json().output.find(function (item) { return item.type === 'function_call'; });",
+                  "  pm.expect(call, text).to.be.an('object');",
+                  "  pm.expect(call.name).to.equal('set_value');",
+                  "  pm.expect(JSON.parse(call.arguments).value).to.eql({status:'open'});",
+                  "});",
+                  "pm.test('The upstream declaration keeps a finite map branch for value', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var schema = null;",
+                  "  (raw.tools || []).forEach(function (tool) {",
+                  "    (tool.functionDeclarations || []).forEach(function (declaration) { if (declaration.name === 'set_value') { schema = declaration.parametersJsonSchema || declaration.parameters; } });",
+                  "    if (tool.type === 'function' && tool.name === 'set_value') { schema = tool.parameters; }",
+                  "  });",
+                  "  pm.expect(schema, JSON.stringify(raw.tools)).to.be.an('object');",
+                  "  pm.expect(JSON.stringify(schema)).to.not.include('$ref');",
+                  "  var property = schema.properties && schema.properties.value;",
+                  "  pm.expect(property, JSON.stringify(schema)).to.be.an('object');",
+                  "  var map = (property.anyOf || [property]).filter(function (branch) { return branch.type === 'object' && branch.additionalProperties && typeof branch.additionalProperties === 'object'; })[0];",
+                  "  pm.expect(map, JSON.stringify(property)).to.be.an('object');",
+                  "  pm.expect(map.additionalProperties.anyOf || map.additionalProperties.type, JSON.stringify(map)).to.exist;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"gemini/gemini-4-argon\",\n  \"input\": \"Call set_value with value {\\\"status\\\":\\\"open\\\"}.\",\n  \"tools\": [\n    {\n      \"type\": \"tool_search\"\n    },\n    {\n      \"type\": \"function\",\n      \"name\": \"set_value\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"required\": [\n          \"value\"\n        ],\n        \"properties\": {\n          \"value\": {\n            \"$ref\": \"#/$defs/__schema0\"\n          }\n        },\n        \"$defs\": {\n          \"__schema0\": {\n            \"anyOf\": [\n              {\n                \"type\": \"string\"\n              },\n              {\n                \"type\": \"number\"\n              },\n              {\n                \"type\": \"boolean\"\n              },\n              {\n                \"type\": \"null\"\n              },\n              {\n                \"type\": \"array\",\n                \"items\": {\n                  \"$ref\": \"#/$defs/__schema0\"\n                }\n              },\n              {\n                \"type\": \"object\",\n                \"propertyNames\": {\n                  \"type\": \"string\"\n                },\n                \"additionalProperties\": {\n                  \"$ref\": \"#/$defs/__schema0\"\n                }\n              }\n            ]\n          }\n        }\n      }\n    }\n  ],\n  \"max_output_tokens\": 1024,\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "426. Vertex client tool search withholds deferred tools (vertex-deferred-tool-limit)",
+      "item": [
+        {
+          "name": "vertex/gemini-4-argon /v1/responses first turn with 600 deferred tools - vertex-deferred-tool-limit",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Codex defers every MCP tool; 600 of them is past Vertex's 512 function declarations.",
+                  "var tools = [",
+                  "  { type: 'tool_search', execution: 'client', description: 'Find project-specific tools needed to complete the task.', parameters: { type: 'object', properties: { goal: { type: 'string' } }, required: ['goal'], additionalProperties: false } }",
+                  "];",
+                  "for (var i = 0; i < 600; i++) {",
+                  "  tools.push({ type: 'function', name: 'mcp_tool_' + i, description: 'Internal tool number ' + i + '.', defer_loading: true, parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'], additionalProperties: false } });",
+                  "}",
+                  "pm.request.body.raw = JSON.stringify({",
+                  "  model: 'vertex/gemini-4-argon',",
+                  "  input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Look up the weather in Paris. You have no weather tool yet: search for one with tool_search first, then call it.' }] }],",
+                  "  tools: tools,",
+                  "  max_output_tokens: 1024,",
+                  "  stream: false",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Vertex accepts 600 deferred tools behind a client tool_search', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(text).not.to.include('At most 512 function declarations');",
+                  "});",
+                  "function declaredNames(response) {",
+                  "  var raw = response.extra_fields && response.extra_fields.raw_request;",
+                  "  pm.expect(raw, JSON.stringify(response).slice(0, 500)).to.be.an('object');",
+                  "  var names = [];",
+                  "  (raw.tools || []).forEach(function (tool) { (tool.functionDeclarations || []).forEach(function (declaration) { names.push(declaration.name); }); });",
+                  "  return names;",
+                  "}",
+                  "pm.test('The request carried all 600 generated deferred tools', function () {",
+                  "  var sent = JSON.parse(pm.request.body.raw).tools.filter(function (tool) { return /^mcp_tool_\\d+$/.test(tool.name); });",
+                  "  pm.expect(sent.length).to.equal(600);",
+                  "});",
+                  "pm.test('The model searches for the deferred tool on the client', function () {",
+                  "  var search = pm.response.json().output.find(function (item) { return item.type === 'tool_search_call'; });",
+                  "  pm.expect(search, text).to.be.an('object');",
+                  "  pm.expect(search.execution).to.equal('client');",
+                  "});",
+                  "pm.test('Vertex receives only the client search function', function () {",
+                  "  var names = declaredNames(pm.response.json());",
+                  "  pm.expect(names, JSON.stringify(names)).to.eql(['tool_search']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-4-argon\",\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Look up the weather in Paris. You have no weather tool yet: search for one with tool_search first, then call it.\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"tool_search\",\n      \"execution\": \"client\",\n      \"description\": \"Find project-specific tools needed to complete the task.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"goal\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"goal\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  ],\n  \"max_output_tokens\": 1024,\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-4-argon /v1/responses after a client search loads one tool - vertex-deferred-tool-limit",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Codex defers every MCP tool; 600 of them is past Vertex's 512 function declarations.",
+                  "var tools = [",
+                  "  { type: 'tool_search', execution: 'client', description: 'Find project-specific tools needed to complete the task.', parameters: { type: 'object', properties: { goal: { type: 'string' } }, required: ['goal'], additionalProperties: false } },",
+                  "  { type: 'function', name: 'get_weather', description: 'Get the current weather for a city.', defer_loading: true, parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'], additionalProperties: false } }",
+                  "];",
+                  "for (var i = 0; i < 600; i++) {",
+                  "  tools.push({ type: 'function', name: 'mcp_tool_' + i, description: 'Internal tool number ' + i + '.', defer_loading: true, parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'], additionalProperties: false } });",
+                  "}",
+                  "pm.request.body.raw = JSON.stringify({",
+                  "  model: 'vertex/gemini-4-argon',",
+                  "  input: [",
+                  "    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Look up the weather in Paris. You have no weather tool yet: search for one with tool_search first, then call it.' }] },",
+                  "    { type: 'tool_search_call', execution: 'client', call_id: 'ts_harness_1', status: 'completed', arguments: { goal: 'weather' } },",
+                  "    { type: 'tool_search_output', execution: 'client', call_id: 'ts_harness_1', status: 'completed', tools: [{ type: 'function', name: 'get_weather', description: 'Get the current weather for a city.', defer_loading: true, parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'], additionalProperties: false } }] }",
+                  "  ],",
+                  "  tools: tools,",
+                  "  max_output_tokens: 1024,",
+                  "  stream: false",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Vertex accepts 600 deferred tools behind a client tool_search', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(text).not.to.include('At most 512 function declarations');",
+                  "});",
+                  "function declaredNames(response) {",
+                  "  var raw = response.extra_fields && response.extra_fields.raw_request;",
+                  "  pm.expect(raw, JSON.stringify(response).slice(0, 500)).to.be.an('object');",
+                  "  var names = [];",
+                  "  (raw.tools || []).forEach(function (tool) { (tool.functionDeclarations || []).forEach(function (declaration) { names.push(declaration.name); }); });",
+                  "  return names;",
+                  "}",
+                  "pm.test('The request carried all 600 generated deferred tools', function () {",
+                  "  var sent = JSON.parse(pm.request.body.raw).tools.filter(function (tool) { return /^mcp_tool_\\d+$/.test(tool.name); });",
+                  "  pm.expect(sent.length).to.equal(600);",
+                  "});",
+                  "pm.test('The model calls the tool the search loaded', function () {",
+                  "  var call = pm.response.json().output.find(function (item) { return item.type === 'function_call'; });",
+                  "  pm.expect(call, text).to.be.an('object');",
+                  "  pm.expect(call.name).to.equal('get_weather');",
+                  "  pm.expect(JSON.parse(call.arguments).city).to.match(/paris/i);",
+                  "});",
+                  "pm.test('Vertex receives the search function and the loaded tool, and no unloaded deferred tool', function () {",
+                  "  var names = declaredNames(pm.response.json());",
+                  "  pm.expect(names.slice().sort(), JSON.stringify(names)).to.eql(['get_weather', 'tool_search']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-4-argon\",\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Look up the weather in Paris. You have no weather tool yet: search for one with tool_search first, then call it.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"tool_search_call\",\n      \"execution\": \"client\",\n      \"call_id\": \"ts_harness_1\",\n      \"status\": \"completed\",\n      \"arguments\": {\n        \"goal\": \"weather\"\n      }\n    },\n    {\n      \"type\": \"tool_search_output\",\n      \"execution\": \"client\",\n      \"call_id\": \"ts_harness_1\",\n      \"status\": \"completed\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"name\": \"get_weather\",\n          \"description\": \"Get the current weather for a city.\",\n          \"defer_loading\": true,\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"city\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"city\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"tool_search\",\n      \"execution\": \"client\",\n      \"description\": \"Find project-specific tools needed to complete the task.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"goal\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"goal\"\n        ],\n        \"additionalProperties\": false\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Get the current weather for a city.\",\n      \"defer_loading\": true,\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  ],\n  \"max_output_tokens\": 1024,\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-4-argon /v1/responses deferred functions namespace keeps the current definition of a loaded member - vertex-deferred-tool-limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Vertex accepts the deferred functions namespace behind a client tool_search', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "pm.test('Vertex receives the current definition of the loaded member and not its unsearched sibling', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var declarations = [];",
+                  "  (raw.tools || []).forEach(function (tool) { declarations = declarations.concat(tool.functionDeclarations || []); });",
+                  "  var names = declarations.map(function (declaration) { return declaration.name; });",
+                  "  pm.expect(names, JSON.stringify(names)).to.include('get_weather');",
+                  "  pm.expect(names, JSON.stringify(names)).to.not.include('get_forecast');",
+                  "  var weather = declarations.filter(function (declaration) { return declaration.name === 'get_weather'; });",
+                  "  pm.expect(weather.length, JSON.stringify(names)).to.equal(1);",
+                  "  var schema = weather[0].parametersJsonSchema || weather[0].parameters;",
+                  "  pm.expect(schema.properties, JSON.stringify(schema)).to.have.property('location');",
+                  "  pm.expect(schema.properties, JSON.stringify(schema)).to.not.have.property('city');",
+                  "});",
+                  "pm.test('The loaded definition still requires a string location', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  var declaration = null;",
+                  "  (raw.tools || []).forEach(function (tool) { (tool.functionDeclarations || []).forEach(function (candidate) { if (candidate.name === 'get_weather') { declaration = candidate; } }); });",
+                  "  var schema = declaration.parametersJsonSchema || declaration.parameters;",
+                  "  pm.expect(schema.properties.location, JSON.stringify(schema)).to.eql({ type: 'string' });",
+                  "  pm.expect(schema.required, JSON.stringify(schema)).to.eql(['location']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-4-argon\",\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Look up the weather in Paris.\"\n        }\n      ]\n    },\n    {\n      \"type\": \"tool_search_call\",\n      \"execution\": \"client\",\n      \"call_id\": \"ts_harness_2\",\n      \"status\": \"completed\",\n      \"arguments\": {\n        \"goal\": \"weather\"\n      }\n    },\n    {\n      \"type\": \"tool_search_output\",\n      \"execution\": \"client\",\n      \"call_id\": \"ts_harness_2\",\n      \"status\": \"completed\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"name\": \"get_weather\",\n          \"description\": \"Get the current weather for a city.\",\n          \"defer_loading\": true,\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"city\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"city\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"tool_search\",\n      \"execution\": \"client\",\n      \"description\": \"Find project-specific tools needed to complete the task.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"goal\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"goal\"\n        ],\n        \"additionalProperties\": false\n      }\n    },\n    {\n      \"type\": \"namespace\",\n      \"name\": \"functions\",\n      \"description\": \"Default tools.\",\n      \"defer_loading\": true,\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"name\": \"get_weather\",\n          \"description\": \"Get the current weather for a location.\",\n          \"defer_loading\": true,\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"location\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"location\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"type\": \"function\",\n          \"name\": \"get_forecast\",\n          \"description\": \"Get a multi-day forecast.\",\n          \"defer_loading\": true,\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"location\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"location\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    }\n  ],\n  \"max_output_tokens\": 1024,\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-4-argon /v1/responses tool_choice forces a deferred tool - vertex-deferred-tool-limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Vertex accepts a tool_choice that forces a deferred tool', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(text).not.to.include('allowed_function_names');",
+                  "});",
+                  "pm.test('The model calls the forced tool', function () {",
+                  "  var call = pm.response.json().output.find(function (item) { return item.type === 'function_call'; });",
+                  "  pm.expect(call, text).to.be.an('object');",
+                  "  pm.expect(call.name).to.equal('get_weather');",
+                  "});",
+                  "pm.test('Vertex receives the forced tool and not its unchosen deferred sibling', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var names = [];",
+                  "  (raw.tools || []).forEach(function (tool) { (tool.functionDeclarations || []).forEach(function (declaration) { names.push(declaration.name); }); });",
+                  "  pm.expect(names, JSON.stringify(names)).to.include('get_weather');",
+                  "  pm.expect(names, JSON.stringify(names)).to.not.include('get_forecast');",
+                  "});",
+                  "pm.test('Vertex is told to call exactly the forced tool', function () {",
+                  "  var config = pm.response.json().extra_fields.raw_request.toolConfig.functionCallingConfig;",
+                  "  pm.expect(config.mode, JSON.stringify(config)).to.equal('ANY');",
+                  "  pm.expect(config.allowedFunctionNames, JSON.stringify(config)).to.eql(['get_weather']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-4-argon\",\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"What is the weather in Paris?\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"tool_search\",\n      \"execution\": \"client\",\n      \"description\": \"Find project-specific tools needed to complete the task.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"goal\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"goal\"\n        ],\n        \"additionalProperties\": false\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Get the current weather for a city.\",\n      \"defer_loading\": true,\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ],\n        \"additionalProperties\": false\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"name\": \"get_forecast\",\n      \"description\": \"Get a multi-day forecast for a city.\",\n      \"defer_loading\": true,\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ],\n        \"additionalProperties\": false\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"get_weather\"\n  },\n  \"max_output_tokens\": 1024,\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-4-argon /v1/responses tool_choice forces a deferred namespace tool by its flat name - vertex-deferred-tool-limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Vertex accepts a tool_choice that forces a deferred namespace tool by its flat name', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(text).not.to.include('allowed_function_names');",
+                  "});",
+                  "pm.test('The model calls the forced tool', function () {",
+                  "  var call = pm.response.json().output.find(function (item) { return item.type === 'function_call'; });",
+                  "  pm.expect(call, text).to.be.an('object');",
+                  "  pm.expect(call.name).to.equal('get_weather');",
+                  "  pm.expect(call.namespace).to.equal('mcp__weather');",
+                  "});",
+                  "pm.test('Vertex receives the forced namespace tool and is told to call exactly it', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var names = [];",
+                  "  (raw.tools || []).forEach(function (tool) { (tool.functionDeclarations || []).forEach(function (declaration) { names.push(declaration.name); }); });",
+                  "  pm.expect(names.slice().sort(), JSON.stringify(names)).to.eql(['mcp__weather__get_weather', 'tool_search']);",
+                  "  var config = raw.toolConfig.functionCallingConfig;",
+                  "  pm.expect(config.mode, JSON.stringify(config)).to.equal('ANY');",
+                  "  pm.expect(config.allowedFunctionNames, JSON.stringify(config)).to.eql(['mcp__weather__get_weather']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-4-argon\",\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"What is the weather in Paris?\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"tool_search\",\n      \"execution\": \"client\",\n      \"description\": \"Find project-specific tools needed to complete the task.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"goal\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"goal\"\n        ],\n        \"additionalProperties\": false\n      }\n    },\n    {\n      \"type\": \"namespace\",\n      \"name\": \"mcp__weather\",\n      \"description\": \"Weather MCP server.\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"name\": \"get_weather\",\n          \"description\": \"Get the current weather for a city.\",\n          \"defer_loading\": true,\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"city\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"city\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"type\": \"function\",\n          \"name\": \"get_forecast\",\n          \"description\": \"Get a multi-day forecast for a city.\",\n          \"defer_loading\": true,\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"city\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"city\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"mcp__weather__get_weather\"\n  },\n  \"max_output_tokens\": 1024,\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-4-argon /v1/responses tool_choice names a top-level tool shadowing a namespace member - vertex-deferred-tool-limit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "pm.test('Vertex accepts a tool_choice naming a top-level deferred tool', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "});",
+                  "pm.test('Vertex receives the top-level tool and not the namespace member of the same name', function () {",
+                  "  var raw = pm.response.json().extra_fields.raw_request;",
+                  "  pm.expect(raw, text).to.be.an('object');",
+                  "  var names = [];",
+                  "  (raw.tools || []).forEach(function (tool) { (tool.functionDeclarations || []).forEach(function (declaration) { names.push(declaration.name); }); });",
+                  "  pm.expect(names.slice().sort(), JSON.stringify(names)).to.eql(['get_weather', 'tool_search']);",
+                  "  var config = raw.toolConfig.functionCallingConfig;",
+                  "  pm.expect(config.mode, JSON.stringify(config)).to.equal('ANY');",
+                  "  pm.expect(config.allowedFunctionNames, JSON.stringify(config)).to.eql(['get_weather']);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"vertex/gemini-4-argon\",\n  \"input\": [\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"What is the weather in Paris?\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"tool_search\",\n      \"execution\": \"client\",\n      \"description\": \"Find project-specific tools needed to complete the task.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"goal\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"goal\"\n        ],\n        \"additionalProperties\": false\n      }\n    },\n    {\n      \"type\": \"function\",\n      \"name\": \"get_weather\",\n      \"description\": \"Get the current weather for a city.\",\n      \"defer_loading\": true,\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ],\n        \"additionalProperties\": false\n      }\n    },\n    {\n      \"type\": \"namespace\",\n      \"name\": \"mcp__weather\",\n      \"description\": \"Weather MCP server.\",\n      \"tools\": [\n        {\n          \"type\": \"function\",\n          \"name\": \"get_weather\",\n          \"description\": \"Get the current weather for a city from the MCP server.\",\n          \"defer_loading\": true,\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"city\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"city\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"get_weather\"\n  },\n  \"max_output_tokens\": 1024,\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "427. Replay Claude history on Azure (claude-history-long-id)",
+      "item": [
+        {
+          "name": "azure/gpt-4.1 unary /v1/responses - claude-history-long-id",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "function answerText(response) { return ((response && response.output) || []).filter(function (item) { return item.type === 'message'; }).map(function (item) { return (item.content || []).filter(function (part) { return part.type === 'output_text' && typeof part.text === 'string'; }).map(function (part) { return part.text; }).join(''); }).join(''); }",
+                  "pm.test('Azure accepts Claude history and retains its content', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(answerText(pm.response.json()).toLowerCase(), text).to.include('sapphire');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/gpt-4.1\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Choose a secret word and tell me what it is.\"\n    },\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_item_0\",\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"My secret word is sapphire.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with only the secret word you chose earlier.\"\n    }\n  ],\n  \"stream\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "azure/gpt-4.1 streaming /v1/responses - claude-history-long-id",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var text = pm.response.text();",
+                  "function answerText(response) { return ((response && response.output) || []).filter(function (item) { return item.type === 'message'; }).map(function (item) { return (item.content || []).filter(function (part) { return part.type === 'output_text' && typeof part.text === 'string'; }).map(function (part) { return part.text; }).join(''); }).join(''); }",
+                  "var completed = text.split('\\n').filter(function (line) { return line.indexOf('data: ') === 0; }).map(function (line) { try { return JSON.parse(line.slice(6)); } catch (e) { return null; } }).filter(function (event) { return event && event.type === 'response.completed'; })[0];",
+                  "pm.test('Azure accepts Claude history and retains its content', function () {",
+                  "  pm.expect(pm.response.code, text).to.equal(200);",
+                  "  pm.expect(completed, text).to.be.an('object');",
+                  "  pm.expect(answerText(completed.response).toLowerCase(), text).to.include('sapphire');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"azure/gpt-4.1\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Choose a secret word and tell me what it is.\"\n    },\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_item_0\",\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"My secret word is sapphire.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with only the secret word you chose earlier.\"\n    }\n  ],\n  \"stream\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "411. Bedrock Converse flat reasoning effort (bedrock effort mock) - #10414",
       "description": "Real Bifrost -> local Bedrock TLS mock. Start bedrock-endpoint-fixture.mjs with a fresh app directory, then start Bifrost using that directory and set bedrockEndpointFixture=1. The fixture enables provider-level raw_request capture. Cases verify flat effort, omitted effort, explicit none with a budget, aliases named like OpenAI models, and streamed requests. Without the fixture flag these requests are skipped, so normal sweeps never send them to AWS. See the Bedrock fixture setup in tests/e2e/api/README.md; Node must provide node:zlib.crc32. GLM 5.3 validation is modeled for none/minimal. K2 Thinking effort is omitted until Bedrock support is verified.",
       "event": [
