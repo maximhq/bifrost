@@ -50,7 +50,6 @@ func putBudget(tb testing.TB, store *LocalGovernanceStore, id string, budget *co
 			s.LastDBUsage[BudgetSlot] = Count{}
 		}
 	})
-	store.budgets.Store(id, budget)
 }
 
 // putRateLimit is putBudget for rate limits.
@@ -73,7 +72,6 @@ func putRateLimit(tb testing.TB, store *LocalGovernanceStore, id string, rateLim
 			s.LastDBUsage = [2]Count{}
 		}
 	})
-	store.rateLimits.Store(id, rateLimit)
 }
 
 // writeLimitRow writes a budget or rate limit row to the database store's live store reads,
