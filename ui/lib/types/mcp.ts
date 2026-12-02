@@ -168,12 +168,12 @@ export interface MCPTLSConfig {
 	ca_cert_pem?: SecretVar;
 }
 
-// Delegated token-exchange scoping for auth_type === "token_exchange": each
-// caller's identity-provider token is exchanged at runtime for a short-lived
-// token scoped to this server's audience. Carries no credentials — the
-// exchange endpoint and client come from the deployment's identity-provider
-// integration.
-export interface MCPTokenExchangeConfig {
+// Delegated token-exchange scoping for auth_type === "token_exchange", shared by
+// MCP clients and agents: each caller's identity-provider token is exchanged at
+// runtime for a short-lived token scoped to the upstream's audience. The
+// exchange endpoint comes from the deployment's identity-provider integration
+// unless authorization_server_url overrides it.
+export interface TokenExchangeConfig {
 	audience: string; // Resource identifier at the identity provider, e.g. "api://jira-mcp"
 	// Identity-provider application authorized to perform exchanges for this
 	// audience — typically a dedicated registration carrying the
@@ -203,24 +203,24 @@ export interface MCPTokenExchangeConfig {
 	// "id_jag" selects Cross App Access: the identity provider issues an ID-JAG
 	// for `audience` (the upstream authorization server's issuer), which the
 	// upstream authorization server exchanges for its own token.
-	profile?: MCPTokenExchangeProfile;
+	profile?: TokenExchangeProfile;
 	resource?: string; // id_jag: resource indicator sent to the identity provider; omitted when empty
 	resource_token_endpoint?: string; // id_jag: upstream token endpoint; discovered when empty
 	resource_client_id?: SecretVar; // id_jag: Bifrost's client at the upstream authorization server. Redacted on GET.
 	resource_client_secret?: SecretVar; // id_jag: omit for a public client. Redacted on GET.
-	resource_client_auth_method?: MCPResourceClientAuthMethod; // id_jag: how the secret is sent; "" follows discovery
+	resource_client_auth_method?: UpstreamClientAuthMethod; // id_jag: how the secret is sent; "" follows discovery
 	resource_private_key?: SecretVar; // id_jag: PEM key for private_key_jwt at the upstream, instead of a secret. Redacted on GET.
 	resource_key_id?: string; // id_jag: kid header of the client assertion
 	resource_signing_algorithm?: string; // id_jag: default RS256
 	resource_assertion_audience?: string; // id_jag: client assertion aud; defaults to the upstream token endpoint
-	resource_auth_mode?: MCPResourceAuthMode; // form only, never sent: the upstream authentication the admin chose
+	resource_auth_mode?: UpstreamClientAuthMode; // form only, never sent: the upstream authentication the admin chose
 }
 
-export type MCPTokenExchangeProfile = "" | "id_jag";
+export type TokenExchangeProfile = "" | "id_jag";
 
-export type MCPResourceClientAuthMethod = "" | "client_secret_basic" | "client_secret_post";
+export type UpstreamClientAuthMethod = "" | "client_secret_basic" | "client_secret_post";
 
-export type MCPResourceAuthMode = "secret" | "private_key";
+export type UpstreamClientAuthMode = "secret" | "private_key";
 
 // OAuth client_credentials grant for auth_type === "client_credentials", with
 // credentials registered at the upstream's authorization server beforehand.
@@ -229,7 +229,7 @@ export interface MCPClientCredentialsConfig {
 	token_url?: string; // discovered on save when empty
 	client_id?: SecretVar; // Redacted on GET.
 	client_secret?: SecretVar; // or private_key, never both. Redacted on GET.
-	auth_method?: MCPResourceClientAuthMethod; // how the secret is sent; "" follows the server
+	auth_method?: UpstreamClientAuthMethod; // how the secret is sent; "" follows the server
 	private_key?: SecretVar; // PEM RSA or EC key signing the client assertion. Redacted on GET.
 	key_id?: string; // kid header of the client assertion
 	signing_algorithm?: string; // "" chooses from the key on save
@@ -237,7 +237,7 @@ export interface MCPClientCredentialsConfig {
 	scopes?: string[];
 	resource?: string; // resource indicator; omitted = the server URL
 	audience?: string; // audience parameter (Auth0); omitted = not sent
-	auth_mode?: MCPResourceAuthMode; // form only, never sent
+	auth_mode?: UpstreamClientAuthMode; // form only, never sent
 	scopes_text?: string; // form only: comma-separated scopes
 	omit_resource?: boolean; // form only: send resource "" so none is sent
 }
@@ -316,7 +316,7 @@ export interface MCPClientConfig {
 	per_user_header_keys?: string[];
 	// token_exchange-only: audience/scopes the exchanged tokens are scoped to.
 	// Required (with a non-empty audience) for token_exchange auth.
-	token_exchange?: MCPTokenExchangeConfig;
+	token_exchange?: TokenExchangeConfig;
 	client_credentials?: MCPClientCredentialsConfig; // client_credentials only
 	aws_sigv4?: MCPAWSSigV4Config; // aws_sigv4 only
 	is_ping_available?: boolean;
@@ -479,7 +479,7 @@ export interface CreateMCPClientRequest {
 	// Verification runs automatically as the signed-in admin (their own
 	// identity-provider token is the exchange subject); sessions without one
 	// (e.g. API-key auth) create the client in pending_verification.
-	token_exchange?: MCPTokenExchangeConfig;
+	token_exchange?: TokenExchangeConfig;
 	client_credentials?: MCPClientCredentialsConfig; // client_credentials only
 	aws_sigv4?: MCPAWSSigV4Config; // aws_sigv4 only
 	// per_user_headers-only: a sample set of header values supplied by the
@@ -562,7 +562,7 @@ export interface UpdateMCPClientRequest {
 	disabled?: boolean; // Set to true to shut down connection/workers; false to reconnect
 	tls_config?: MCPTLSConfig; // TLS configuration for HTTP/SSE connections
 	oauth_config?: OAuthConfigUpdate; // Only supported for existing oauth/per_user_oauth clients (credential rotation)
-	token_exchange?: MCPTokenExchangeConfig; // Only supported for existing token_exchange clients; omitted = preserve
+	token_exchange?: TokenExchangeConfig; // Only supported for existing token_exchange clients; omitted = preserve
 	client_credentials?: MCPClientCredentialsConfig; // Only for existing client_credentials clients; replaced whole, omitted = preserve
 	aws_sigv4?: MCPAWSSigV4Config; // Only for existing aws_sigv4 clients; replaced whole, omitted = preserve
 	// openapi clients only: replaces the document and/or credentials (merged

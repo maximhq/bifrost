@@ -2,16 +2,15 @@ import { Button } from "@/components/ui/button";
 import { FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
 import { SecretVarInput } from "@/components/ui/secretVarInput";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { UpstreamClientAuthFields } from "@/components/upstreamClientAuth/upstreamClientAuthFields";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
-import { OAuthSigningAlgorithms } from "@/lib/types/config";
-import type { MCPResourceAuthMode, MCPTokenExchangeConfig } from "@/lib/types/mcp";
-import { isSecretVarSet, type SecretVar } from "@/lib/types/schemas";
+import type { TokenExchangeConfig } from "@/lib/types/mcp";
+import { isSecretVarSet } from "@/lib/types/schemas";
 import { Info, TriangleAlert } from "lucide-react";
 import type { Control } from "react-hook-form";
-import { useFormContext, useWatch } from "react-hook-form";
+import { useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 
 /**
@@ -20,7 +19,7 @@ import { useTranslation } from "react-i18next";
  * wholesale, so every form that submits token_exchange must spread this in or
  * an id_jag client would silently fall back to the direct profile.
  */
-export function tokenExchangeProfilePayload(te?: Partial<MCPTokenExchangeConfig>): Partial<MCPTokenExchangeConfig> {
+export function tokenExchangeProfilePayload(te?: Partial<TokenExchangeConfig>): Partial<TokenExchangeConfig> {
 	if (te?.profile !== "id_jag") return {};
 	const usesKey = isSecretVarSet(te.resource_private_key);
 	const usesSecret = !usesKey && isSecretVarSet(te.resource_client_secret);
@@ -39,15 +38,32 @@ export function tokenExchangeProfilePayload(te?: Partial<MCPTokenExchangeConfig>
 }
 
 /**
- * exchangesAsSSOApplication mirrors MCPTokenExchangeConfig.ExchangesAsSSOApplication:
+ * tokenExchangeUpdatePayload returns the token_exchange block an edit sends.
+ * The backend replaces the block wholesale, so it carries every field, the
+ * untouched ones included.
+ */
+export function tokenExchangeUpdatePayload(te: Partial<TokenExchangeConfig> | undefined, scopes: string[]): TokenExchangeConfig {
+	return {
+		audience: te?.audience?.trim() || "",
+		use_idp_credentials: exchangesAsSSOApplication(te),
+		client_id: exchangesAsSSOApplication(te) ? undefined : (te?.client_id ?? { value: "", ref: "" }),
+		client_secret: exchangesAsSSOApplication(te) ? undefined : te?.client_secret,
+		authorization_server_url: te?.authorization_server_url?.trim() || undefined,
+		scopes,
+		...tokenExchangeProfilePayload(te),
+	};
+}
+
+/**
+ * exchangesAsSSOApplication mirrors TokenExchangeConfig.ExchangesAsSSOApplication:
  * id_jag always exchanges as the SSO login application, so no exchange app is sent.
  */
-export function exchangesAsSSOApplication(te?: Partial<MCPTokenExchangeConfig>): boolean {
+export function exchangesAsSSOApplication(te?: Partial<TokenExchangeConfig>): boolean {
 	return !!te?.use_idp_credentials || te?.profile === "id_jag";
 }
 
 /** tokenExchangeProfileFormValues seeds the id_jag fields of a form from a stored config. */
-export function tokenExchangeProfileFormValues(te?: Partial<MCPTokenExchangeConfig>): Partial<MCPTokenExchangeConfig> {
+export function tokenExchangeProfileFormValues(te?: Partial<TokenExchangeConfig>): Partial<TokenExchangeConfig> {
 	return {
 		profile: te?.profile ?? "",
 		resource: te?.resource,
@@ -74,10 +90,15 @@ interface TokenExchangeScopesFieldProps {
 }
 
 interface TokenExchangeFieldsProps {
-	// Loosely typed on purpose: shared between the create form (CreateMCPClientRequest)
-	// and the edit sheet (MCPClientUpdateSchema), which use identical token_exchange.*
-	// field names but different surrounding form types.
+	// Loosely typed on purpose: shared between forms whose surrounding types
+	// differ but which keep the block under the same field names.
 	control: Control<any>;
+	/** Form path the token exchange block is stored under. */
+	fieldPrefix?: string;
+	/** Prefix of the test IDs the component sets itself. */
+	testIdPrefix?: string;
+	/** Prefix of the DOM ids linking the scopes label to its field. */
+	idPrefix?: string;
 	disabled?: boolean;
 	/** Prose / dirty-state warning banners rendered above the field grid. */
 	beforeFields?: React.ReactNode;
@@ -85,6 +106,8 @@ interface TokenExchangeFieldsProps {
 	audienceLabel: React.ReactNode;
 	audienceTooltip?: React.ReactNode;
 	audienceTestId: string;
+	/** Defaults to the MCP server example. */
+	audiencePlaceholder?: string;
 	onAudienceTouched?: () => void;
 
 	/** Dedicated-app vs. identity-provider-app exchange source picker. Omit useIdPCredentialsLabel to hide it entirely (dedicated app is then the only option). */
@@ -119,6 +142,9 @@ interface TokenExchangeFieldsProps {
 	authServerUrlHelperText?: React.ReactNode;
 	authServerUrlTestId: string;
 
+	/** Placeholder of the id_jag client ID at the upstream server; defaults to the MCP wording. */
+	resourceClientIdPlaceholder?: string;
+
 	scopes: TokenExchangeScopesFieldProps;
 
 	/** Wrap the whole field set (e.g. in a grid) — defaults to a 2-column grid like the edit sheet. */
@@ -128,17 +154,21 @@ interface TokenExchangeFieldsProps {
 /** Audience/Exchange Client ID/Exchange Client Secret/Authorization Server URL/Scopes fields, shared by the MCP create form and edit sheet. */
 export function TokenExchangeFields({
 	control,
+	fieldPrefix = "token_exchange",
+	testIdPrefix = "token-exchange",
+	idPrefix = "mcp-token-exchange",
 	disabled,
 	beforeFields,
 	audienceLabel,
 	audienceTooltip,
 	audienceTestId,
+	audiencePlaceholder,
 	onAudienceTouched,
 	useIdPCredentialsLabel,
 	useIdPCredentialsDedicatedDescription,
 	useIdPCredentialsIdPDescription,
 	useIdPCredentialsRequiredWarning,
-	useIdPCredentialsTestId = "token-exchange-use-idp-credentials-picker",
+	useIdPCredentialsTestId,
 	onUseIdPCredentialsToggled,
 	clientIdLabel,
 	clientIdTooltip,
@@ -157,16 +187,21 @@ export function TokenExchangeFields({
 	authServerUrlTooltip,
 	authServerUrlHelperText,
 	authServerUrlTestId,
+	resourceClientIdPlaceholder,
 	scopes,
 	gridClassName = "grid grid-cols-1 gap-4 md:grid-cols-2",
 }: TokenExchangeFieldsProps) {
 	const { t } = useTranslation("mcp");
-	const useIdPCredentials = useWatch({ control, name: "token_exchange.use_idp_credentials" });
-	const profile = useWatch({ control, name: "token_exchange.profile" });
+	const { t: tc } = useTranslation("common");
+	const useIdPCredentials = useWatch({ control, name: `${fieldPrefix}.use_idp_credentials` });
+	const profile = useWatch({ control, name: `${fieldPrefix}.profile` });
 	const isIDJAG = profile === "id_jag";
 	// id_jag always exchanges as the SSO login application, so it has no exchange app to pick.
 	const credentialFieldsDisabled = disabled || !!useIdPCredentials || isIDJAG;
 	const fullRow = gridClassName.includes("grid-cols") ? "md:col-span-2" : "";
+	const idPickerTestId = useIdPCredentialsTestId ?? `${testIdPrefix}-use-idp-credentials-picker`;
+	const scopesFieldId = `${idPrefix}-scopes-field`;
+	const scopesLabelId = `${idPrefix}-scopes-label`;
 
 	return (
 		<>
@@ -176,20 +211,20 @@ export function TokenExchangeFields({
 				{(IS_ENTERPRISE || isIDJAG) && (
 					<FormField
 						control={control}
-						name="token_exchange.profile"
+						name={`${fieldPrefix}.profile`}
 						render={({ field }) => (
 							<FormItem className={`flex flex-col gap-2 ${fullRow}`}>
-								<FormLabel>{t("registry.tokenExchange.profileLabel")}</FormLabel>
+								<FormLabel>{tc("tokenExchange.profileLabel")}</FormLabel>
 								<FormControl>
 									<div
 										className="bg-muted inline-flex w-fit gap-0.5 rounded-md p-0.5"
 										role="radiogroup"
-										aria-label={t("registry.tokenExchange.profileAria")}
+										aria-label={tc("tokenExchange.profileAria")}
 									>
 										{(
 											[
-												["", t("registry.tokenExchange.profileDirect")],
-												["id_jag", t("registry.tokenExchange.profileIdJag")],
+												["", tc("tokenExchange.profileDirect")],
+												["id_jag", tc("tokenExchange.profileIdJag")],
 											] as const
 										).map(([value, label]) => {
 											const selected = (field.value ?? "") === value;
@@ -208,7 +243,7 @@ export function TokenExchangeFields({
 													onClick={() => field.onChange(value)}
 													role="radio"
 													aria-checked={selected}
-													data-testid={`token-exchange-profile-${value || "direct"}`}
+													data-testid={`${testIdPrefix}-profile-${value || "direct"}`}
 												>
 													{label}
 												</Button>
@@ -217,7 +252,7 @@ export function TokenExchangeFields({
 									</div>
 								</FormControl>
 								<p className="text-muted-foreground text-xs">
-									{isIDJAG ? t("registry.tokenExchange.profileIdJagDesc") : t("registry.tokenExchange.profileDirectDesc")}
+									{isIDJAG ? tc("tokenExchange.profileIdJagDesc") : tc("tokenExchange.profileDirectDesc")}
 								</p>
 							</FormItem>
 						)}
@@ -226,7 +261,7 @@ export function TokenExchangeFields({
 				{useIdPCredentialsLabel && !isIDJAG && (
 					<FormField
 						control={control}
-						name="token_exchange.use_idp_credentials"
+						name={`${fieldPrefix}.use_idp_credentials`}
 						render={({ field }) => {
 							const checked = !!field.value;
 							const select = (value: boolean) => {
@@ -255,9 +290,9 @@ export function TokenExchangeFields({
 												onClick={() => select(false)}
 												role="radio"
 												aria-checked={!checked}
-												data-testid={`${useIdPCredentialsTestId}-dedicated`}
+												data-testid={`${idPickerTestId}-dedicated`}
 											>
-												{t("registry.tokenExchange.dedicatedApplication")}
+												{tc("tokenExchange.dedicatedApplication")}
 											</Button>
 											<Button
 												type="button"
@@ -272,9 +307,9 @@ export function TokenExchangeFields({
 												onClick={() => select(true)}
 												role="radio"
 												aria-checked={checked}
-												data-testid={`${useIdPCredentialsTestId}-idp`}
+												data-testid={`${idPickerTestId}-idp`}
 											>
-												{t("registry.tokenExchange.idpApplication")}
+												{tc("tokenExchange.idpApplication")}
 											</Button>
 										</div>
 									</FormControl>
@@ -298,7 +333,7 @@ export function TokenExchangeFields({
 					<>
 						<FormField
 							control={control}
-							name="token_exchange.client_id"
+							name={`${fieldPrefix}.client_id`}
 							render={({ field }) => (
 								<FormItem className="flex flex-col gap-2">
 									<div className="flex items-center gap-2">
@@ -333,7 +368,7 @@ export function TokenExchangeFields({
 						/>
 						<FormField
 							control={control}
-							name="token_exchange.client_secret"
+							name={`${fieldPrefix}.client_secret`}
 							render={({ field }) => (
 								<FormItem className="flex flex-col gap-2">
 									<FormLabel>{clientSecretLabel}</FormLabel>
@@ -358,7 +393,7 @@ export function TokenExchangeFields({
 				)}
 				<FormField
 					control={control}
-					name="token_exchange.audience"
+					name={`${fieldPrefix}.audience`}
 					render={({ field }) => (
 						<FormItem className="flex flex-col gap-2">
 							<div className="flex items-center gap-2">
@@ -383,7 +418,7 @@ export function TokenExchangeFields({
 										field.onChange(e);
 										onAudienceTouched?.();
 									}}
-									placeholder={t("registry.tokenExchange.audiencePlaceholder")}
+									placeholder={audiencePlaceholder ?? t("registry.tokenExchange.audiencePlaceholder")}
 									data-testid={audienceTestId}
 								/>
 							</FormControl>
@@ -393,7 +428,7 @@ export function TokenExchangeFields({
 				/>
 				<FormField
 					control={control}
-					name="token_exchange.authorization_server_url"
+					name={`${fieldPrefix}.authorization_server_url`}
 					render={({ field }) => (
 						<FormItem className="flex flex-col gap-2">
 							<div className="flex items-center gap-2">
@@ -414,7 +449,7 @@ export function TokenExchangeFields({
 									{...field}
 									value={field.value ?? ""}
 									disabled={disabled}
-									placeholder={t("registry.tokenExchange.authServerUrlPlaceholder")}
+									placeholder={tc("tokenExchange.authServerUrlPlaceholder")}
 									data-testid={authServerUrlTestId}
 								/>
 							</FormControl>
@@ -427,14 +462,14 @@ export function TokenExchangeFields({
 					<>
 						<FormField
 							control={control}
-							name="token_exchange.resource_client_id"
+							name={`${fieldPrefix}.resource_client_id`}
 							render={({ field }) => (
 								<FormItem className="flex flex-col gap-2">
-									<FormLabel>{t("registry.tokenExchange.resourceClientId")}</FormLabel>
+									<FormLabel>{tc("tokenExchange.resourceClientId")}</FormLabel>
 									<FormControl>
 										<SecretVarInput
-											data-testid="token-exchange-resource-client-id-input"
-											placeholder={t("registry.tokenExchange.resourceClientIdPlaceholder")}
+											data-testid={`${testIdPrefix}-resource-client-id-input`}
+											placeholder={resourceClientIdPlaceholder ?? t("registry.tokenExchange.resourceClientIdPlaceholder")}
 											disabled={disabled}
 											redactNonEnvValue={clientIdRedactNonEnvValue}
 											value={field.value}
@@ -447,8 +482,16 @@ export function TokenExchangeFields({
 						/>
 						<UpstreamClientAuthFields
 							control={control}
-							names={idjagAuthNames}
-							testIdPrefix="token-exchange-resource"
+							names={{
+								mode: `${fieldPrefix}.resource_auth_mode`,
+								secret: `${fieldPrefix}.resource_client_secret`,
+								method: `${fieldPrefix}.resource_client_auth_method`,
+								key: `${fieldPrefix}.resource_private_key`,
+								keyId: `${fieldPrefix}.resource_key_id`,
+								alg: `${fieldPrefix}.resource_signing_algorithm`,
+								audience: `${fieldPrefix}.resource_assertion_audience`,
+							}}
+							testIdPrefix={`${testIdPrefix}-resource`}
 							disabled={disabled}
 							hideValueWhenEnv={clientSecretHideValueWhenEnv}
 							maskNonEnvValue={clientSecretMaskNonEnvValue}
@@ -456,37 +499,37 @@ export function TokenExchangeFields({
 						/>
 						<FormField
 							control={control}
-							name="token_exchange.resource_token_endpoint"
+							name={`${fieldPrefix}.resource_token_endpoint`}
 							render={({ field }) => (
 								<FormItem className="flex flex-col gap-2">
-									<FormLabel>{t("registry.tokenExchange.resourceTokenEndpoint")}</FormLabel>
+									<FormLabel>{tc("tokenExchange.resourceTokenEndpoint")}</FormLabel>
 									<FormControl>
 										<Input
 											{...field}
 											value={field.value ?? ""}
 											disabled={disabled}
-											placeholder={t("registry.tokenExchange.resourceTokenEndpointPlaceholder")}
-											data-testid="token-exchange-resource-token-endpoint-input"
+											placeholder={tc("tokenExchange.resourceTokenEndpointPlaceholder")}
+											data-testid={`${testIdPrefix}-resource-token-endpoint-input`}
 										/>
 									</FormControl>
-									<p className="text-muted-foreground text-xs">{t("registry.tokenExchange.resourceTokenEndpointHelp")}</p>
+									<p className="text-muted-foreground text-xs">{tc("tokenExchange.resourceTokenEndpointHelp")}</p>
 									<FormMessage />
 								</FormItem>
 							)}
 						/>
 						<FormField
 							control={control}
-							name="token_exchange.resource"
+							name={`${fieldPrefix}.resource`}
 							render={({ field }) => (
 								<FormItem className="flex flex-col gap-2">
-									<FormLabel>{t("registry.tokenExchange.resourceOptional")}</FormLabel>
+									<FormLabel>{tc("tokenExchange.resourceOptional")}</FormLabel>
 									<FormControl>
 										<Input
 											{...field}
 											value={field.value ?? ""}
 											disabled={disabled}
-											placeholder={t("registry.tokenExchange.resourcePlaceholder")}
-											data-testid="token-exchange-resource-input"
+											placeholder={tc("tokenExchange.resourcePlaceholder")}
+											data-testid={`${testIdPrefix}-resource-input`}
 										/>
 									</FormControl>
 									<FormMessage />
@@ -497,14 +540,14 @@ export function TokenExchangeFields({
 				)}
 				{scopes.variant === "input" ? (
 					<FormItem className="flex flex-col gap-2">
-						<FormLabel htmlFor="mcp-token-exchange-scopes-field">{scopes.label}</FormLabel>
+						<FormLabel htmlFor={scopesFieldId}>{scopes.label}</FormLabel>
 						<FormControl>
 							<Input
-								id="mcp-token-exchange-scopes-field"
+								id={scopesFieldId}
 								value={scopes.value}
 								disabled={scopes.disabled ?? disabled}
 								onChange={(e) => scopes.onChange(e.target.value)}
-								placeholder={t("registry.tokenExchange.scopesPlaceholder")}
+								placeholder={tc("tokenExchange.scopesPlaceholder")}
 								data-testid={scopes.testId}
 							/>
 						</FormControl>
@@ -513,15 +556,15 @@ export function TokenExchangeFields({
 				) : (
 					<div className="space-y-1 md:col-span-2">
 						<div className="space-y-0.5">
-							<div className="text-sm font-medium" id="mcp-token-exchange-scopes-label">
+							<div className="text-sm font-medium" id={scopesLabelId}>
 								{scopes.label}
 							</div>
 							{scopes.helperText && <p className="text-muted-foreground text-sm">{scopes.helperText}</p>}
 						</div>
 						<Textarea
-							aria-labelledby="mcp-token-exchange-scopes-label"
+							aria-labelledby={scopesLabelId}
 							className="h-20"
-							placeholder={t("registry.tokenExchange.scopesPlaceholder")}
+							placeholder={tc("tokenExchange.scopesPlaceholder")}
 							value={scopes.value}
 							disabled={scopes.disabled ?? disabled}
 							onChange={(e) => scopes.onChange(e.target.value)}
@@ -530,252 +573,6 @@ export function TokenExchangeFields({
 					</div>
 				)}
 			</div>
-		</>
-	);
-}
-
-// Radix Select can't hold an empty value; this stands in for "" (follow discovery,
-// or for the signing algorithm, choose from the key).
-const AUTO = "auto";
-
-/** The form field names one upstream client authentication is stored under. */
-export interface UpstreamClientAuthNames {
-	mode: string;
-	secret: string;
-	method: string;
-	key: string;
-	keyId: string;
-	alg: string;
-	audience: string;
-}
-
-const idjagAuthNames: UpstreamClientAuthNames = {
-	mode: "token_exchange.resource_auth_mode",
-	secret: "token_exchange.resource_client_secret",
-	method: "token_exchange.resource_client_auth_method",
-	key: "token_exchange.resource_private_key",
-	keyId: "token_exchange.resource_key_id",
-	alg: "token_exchange.resource_signing_algorithm",
-	audience: "token_exchange.resource_assertion_audience",
-};
-
-/** Labels that differ between surfaces; each defaults to the id_jag wording. */
-export interface UpstreamClientAuthLabels {
-	mode?: string;
-	secretOption?: string;
-	secret?: string;
-	secretPlaceholder?: string;
-	privateKeyHelp?: string;
-}
-
-interface UpstreamClientAuthFieldsProps {
-	control: Control<any>;
-	names: UpstreamClientAuthNames;
-	testIdPrefix: string;
-	labels?: UpstreamClientAuthLabels;
-	/** Offers "Automatic" for the signing algorithm, sent as "" so the server picks it from the key. */
-	autoAlgorithm?: boolean;
-	disabled?: boolean;
-	hideValueWhenEnv?: boolean;
-	maskNonEnvValue?: boolean;
-	redactNonEnvValue?: boolean;
-}
-
-/**
- * UpstreamClientAuthFields picks how Bifrost authenticates at an upstream token
- * endpoint: a client secret, or a client assertion signed with a private key
- * (private_key_jwt). Switching clears the other method's settings, since the
- * backend refuses both together. Shared by the id_jag profile of token exchange
- * and by client_credentials.
- */
-export function UpstreamClientAuthFields({
-	control,
-	names,
-	testIdPrefix,
-	labels,
-	autoAlgorithm,
-	disabled,
-	hideValueWhenEnv,
-	maskNonEnvValue,
-	redactNonEnvValue,
-}: UpstreamClientAuthFieldsProps) {
-	const { t } = useTranslation("mcp");
-	const { setValue } = useFormContext();
-	const key = useWatch({ control, name: names.key }) as SecretVar | undefined;
-	const mode = useWatch({ control, name: names.mode }) as MCPResourceAuthMode | undefined;
-	// The choice lives in the form so validation can require a key for it; a
-	// form seeded without one goes by whether a key is stored.
-	const method: MCPResourceAuthMode = mode ?? (isSecretVarSet(key) ? "private_key" : "secret");
-
-	const choose = (next: MCPResourceAuthMode) => {
-		setValue(names.mode, next, { shouldDirty: true });
-		const clear = (name: string) => setValue(name, undefined, { shouldDirty: true });
-		if (next === "private_key") {
-			[names.secret, names.method].forEach(clear);
-		} else {
-			[names.key, names.keyId, names.alg, names.audience].forEach(clear);
-		}
-	};
-
-	return (
-		<>
-			<FormItem className="flex flex-col gap-2">
-				<FormLabel>{labels?.mode ?? t("registry.tokenExchange.resourceAuth")}</FormLabel>
-				<Select value={method} onValueChange={(v) => choose(v as MCPResourceAuthMode)} disabled={disabled}>
-					<SelectTrigger className="w-full" data-testid={`${testIdPrefix}-auth-method-select`}>
-						<SelectValue />
-					</SelectTrigger>
-					<SelectContent>
-						<SelectItem value="secret">{labels?.secretOption ?? t("registry.tokenExchange.resourceAuthSecret")}</SelectItem>
-						<SelectItem value="private_key">{t("registry.tokenExchange.resourceAuthPrivateKey")}</SelectItem>
-					</SelectContent>
-				</Select>
-			</FormItem>
-			{method === "secret" ? (
-				<>
-					<FormField
-						control={control}
-						name={names.secret}
-						render={({ field }) => (
-							<FormItem className="flex flex-col gap-2">
-								<FormLabel>{labels?.secret ?? t("registry.tokenExchange.resourceClientSecret")}</FormLabel>
-								<FormControl>
-									<SecretVarInput
-										data-testid={`${testIdPrefix}-client-secret-input`}
-										placeholder={labels?.secretPlaceholder ?? t("registry.tokenExchange.resourceClientSecretPlaceholder")}
-										disabled={disabled}
-										hideValueWhenEnv={hideValueWhenEnv}
-										maskNonEnvValue={maskNonEnvValue}
-										redactNonEnvValue={redactNonEnvValue}
-										value={field.value}
-										onChange={field.onChange}
-									/>
-								</FormControl>
-								<FormMessage />
-							</FormItem>
-						)}
-					/>
-					<FormField
-						control={control}
-						name={names.method}
-						render={({ field }) => (
-							<FormItem className="flex flex-col gap-2">
-								<FormLabel>{t("registry.tokenExchange.sendSecret")}</FormLabel>
-								<Select value={field.value || AUTO} onValueChange={(v) => field.onChange(v === AUTO ? "" : v)} disabled={disabled}>
-									<FormControl>
-										<SelectTrigger className="w-full" data-testid={`${testIdPrefix}-client-auth-method-select`}>
-											<SelectValue />
-										</SelectTrigger>
-									</FormControl>
-									<SelectContent>
-										<SelectItem value={AUTO}>{t("registry.tokenExchange.authMethodAutomatic")}</SelectItem>
-										<SelectItem value="client_secret_basic">{t("registry.tokenExchange.authMethodBasic")}</SelectItem>
-										<SelectItem value="client_secret_post">{t("registry.tokenExchange.authMethodPost")}</SelectItem>
-									</SelectContent>
-								</Select>
-								<p className="text-muted-foreground text-xs">{t("registry.tokenExchange.authMethodHelp")}</p>
-								<FormMessage />
-							</FormItem>
-						)}
-					/>
-				</>
-			) : (
-				<>
-					<FormField
-						control={control}
-						name={names.key}
-						render={({ field }) => (
-							<FormItem className="flex flex-col gap-2">
-								<FormLabel>{t("registry.tokenExchange.privateKey")}</FormLabel>
-								<FormControl>
-									<SecretVarInput
-										data-testid={`${testIdPrefix}-private-key-input`}
-										variant="textarea"
-										rows={4}
-										placeholder={t("registry.tokenExchange.privateKeyPlaceholder")}
-										disabled={disabled}
-										hideValueWhenEnv={hideValueWhenEnv}
-										maskNonEnvValue={maskNonEnvValue}
-										redactNonEnvValue={redactNonEnvValue}
-										value={field.value}
-										onChange={field.onChange}
-									/>
-								</FormControl>
-								<p className="text-muted-foreground text-xs">{labels?.privateKeyHelp ?? t("registry.tokenExchange.privateKeyHelp")}</p>
-								<FormMessage />
-							</FormItem>
-						)}
-					/>
-					<FormField
-						control={control}
-						name={names.keyId}
-						render={({ field }) => (
-							<FormItem className="flex flex-col gap-2">
-								<FormLabel>{t("registry.tokenExchange.keyIdOptional")}</FormLabel>
-								<FormControl>
-									<Input
-										{...field}
-										value={field.value ?? ""}
-										disabled={disabled}
-										placeholder={t("registry.tokenExchange.keyIdPlaceholder")}
-										data-testid={`${testIdPrefix}-key-id-input`}
-									/>
-								</FormControl>
-								<FormMessage />
-							</FormItem>
-						)}
-					/>
-					<FormField
-						control={control}
-						name={names.alg}
-						render={({ field }) => (
-							<FormItem className="flex flex-col gap-2">
-								<FormLabel>{t("registry.tokenExchange.signingAlgorithm")}</FormLabel>
-								<Select
-									value={field.value || (autoAlgorithm ? AUTO : "RS256")}
-									onValueChange={(v) => field.onChange(v === AUTO ? "" : v)}
-									disabled={disabled}
-								>
-									<FormControl>
-										<SelectTrigger className="w-full" data-testid={`${testIdPrefix}-signing-algorithm-select`}>
-											<SelectValue />
-										</SelectTrigger>
-									</FormControl>
-									<SelectContent>
-										{autoAlgorithm && <SelectItem value={AUTO}>{t("registry.clientCredentials.algorithmFromKey")}</SelectItem>}
-										{OAuthSigningAlgorithms.map((alg) => (
-											<SelectItem key={alg} value={alg}>
-												{alg}
-											</SelectItem>
-										))}
-									</SelectContent>
-								</Select>
-								<FormMessage />
-							</FormItem>
-						)}
-					/>
-					<FormField
-						control={control}
-						name={names.audience}
-						render={({ field }) => (
-							<FormItem className="flex flex-col gap-2">
-								<FormLabel>{t("registry.tokenExchange.assertionAudience")}</FormLabel>
-								<FormControl>
-									<Input
-										{...field}
-										value={field.value ?? ""}
-										disabled={disabled}
-										placeholder={t("registry.tokenExchange.assertionAudiencePlaceholder")}
-										data-testid={`${testIdPrefix}-assertion-audience-input`}
-									/>
-								</FormControl>
-								<p className="text-muted-foreground text-xs">{t("registry.tokenExchange.assertionAudienceHelp")}</p>
-								<FormMessage />
-							</FormItem>
-						)}
-					/>
-				</>
-			)}
 		</>
 	);
 }
