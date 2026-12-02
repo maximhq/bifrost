@@ -1,6 +1,13 @@
 package schemas
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
+)
 
 type BifrostTranscriptionRequest struct {
 	Provider       ModelProvider            `json:"provider"`
@@ -78,14 +85,27 @@ func (r BifrostTranscriptionResponse) MarshalJSON() ([]byte, error) {
 // one, which is exactly why new writes always include the marker.
 func (r *BifrostTranscriptionResponse) UnmarshalJSON(data []byte) error {
 	type Alias BifrostTranscriptionResponse
-	aux := &struct {
+	type auxShape struct {
 		Segments   json.RawMessage `json:"segments"`
 		IsDiarized bool            `json:"is_diarized,omitempty"`
 		*Alias
-	}{Alias: (*Alias)(r)}
+	}
+	newAux := func() *auxShape { return &auxShape{Alias: (*Alias)(r)} }
+	aux := newAux()
 
 	if err := json.Unmarshal(data, aux); err != nil {
-		return err
+		// Some providers send diarization speaker labels as numbers. The strict
+		// decode above fails on the first one; rewrite those labels to the string
+		// form and retry once. The common response takes the strict path above and
+		// pays nothing for this fallback.
+		normalized, changed := normalizeTranscriptionSpeakers(data)
+		if !changed {
+			return err
+		}
+		aux = newAux()
+		if retryErr := json.Unmarshal(normalized, aux); retryErr != nil {
+			return retryErr
+		}
 	}
 
 	if len(aux.Segments) == 0 || string(aux.Segments) == "null" {
@@ -116,6 +136,109 @@ func (r *BifrostTranscriptionResponse) UnmarshalJSON(data []byte) error {
 	}
 	r.DiarizedSegments = diarized
 	return nil
+}
+
+// normalizeTranscriptionSpeakers rewrites numeric diarization speaker labels in a
+// transcription body to the string form. Providers disagree on the type: ElevenLabs
+// sends strings ("speaker_id"), OpenRouter's diarization sends numbers (0, 1). It
+// returns the original body and false when no label changed, so a caller only retries
+// a decode that can actually succeed.
+func normalizeTranscriptionSpeakers(data []byte) ([]byte, bool) {
+	if !bytes.Contains(data, []byte(`"speaker"`)) {
+		return data, false
+	}
+	normalized := data
+	changed := false
+	for _, collection := range []string{"words", "segments"} {
+		items := gjson.GetBytes(normalized, collection)
+		if !items.IsArray() {
+			continue
+		}
+		rewritten, ok := normalizeSpeakerItems(items)
+		if !ok {
+			continue
+		}
+		next, err := sjson.SetRawBytes(normalized, collection, rewritten)
+		if err != nil {
+			continue
+		}
+		normalized, changed = next, true
+	}
+	return normalized, changed
+}
+
+// normalizeSpeakerItems rewrites the numeric speaker label of every item in an array,
+// copying each item once. It reports false when none needed rewriting.
+func normalizeSpeakerItems(items gjson.Result) ([]byte, bool) {
+	var out bytes.Buffer
+	out.WriteByte('[')
+	first := true
+	changed := false
+	items.ForEach(func(_, item gjson.Result) bool {
+		if !first {
+			out.WriteByte(',')
+		}
+		first = false
+		if item.Get("speaker").Type == gjson.Number {
+			if writeQuotedSpeaker(&out, item.Raw) {
+				changed = true
+				return true
+			}
+		}
+		out.WriteString(item.Raw)
+		return true
+	})
+	out.WriteByte(']')
+	if !changed {
+		return nil, false
+	}
+	return out.Bytes(), true
+}
+
+// writeQuotedSpeaker copies a JSON object, wrapping its numeric "speaker" value in
+// quotes. It reports false, without writing, when the field cannot be located.
+func writeQuotedSpeaker(out *bytes.Buffer, raw string) bool {
+	const key = `"speaker"`
+	idx := strings.Index(raw, key)
+	if idx < 0 {
+		return false
+	}
+	i := skipJSONSpace(raw, idx+len(key))
+	if i >= len(raw) || raw[i] != ':' {
+		return false
+	}
+	i = skipJSONSpace(raw, i+1)
+	start := i
+	for i < len(raw) && isJSONNumberByte(raw[i]) {
+		i++
+	}
+	if start == i || raw[start] == '"' {
+		return false
+	}
+	out.WriteString(raw[:start])
+	out.WriteByte('"')
+	out.WriteString(raw[start:i])
+	out.WriteByte('"')
+	out.WriteString(raw[i:])
+	return true
+}
+
+// skipJSONSpace advances past JSON whitespace.
+func skipJSONSpace(s string, i int) int {
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// isJSONNumberByte reports whether b can be part of a JSON number token.
+func isJSONNumberByte(b byte) bool {
+	return b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E' || (b >= '0' && b <= '9')
 }
 
 func (r *BifrostTranscriptionResponse) BackfillParams(req *BifrostTranscriptionRequest) {
@@ -209,25 +332,6 @@ type TranscriptionWord struct {
 	Speaker *string `json:"speaker,omitempty"` // Speaker label/id when diarization is enabled (e.g. ElevenLabs' speaker_id)
 }
 
-// UnmarshalJSON accepts a speaker label as either a string or a number; see
-// parseTranscriptionSpeaker.
-func (w *TranscriptionWord) UnmarshalJSON(data []byte) error {
-	type wordAlias TranscriptionWord
-	aux := &struct {
-		*wordAlias
-		Speaker json.RawMessage `json:"speaker"`
-	}{wordAlias: (*wordAlias)(w)}
-	if err := json.Unmarshal(data, aux); err != nil {
-		return err
-	}
-	speaker, err := parseTranscriptionSpeaker(aux.Speaker)
-	if err != nil {
-		return err
-	}
-	w.Speaker = speaker
-	return nil
-}
-
 // TranscriptionSegment represents segment-level transcription information
 type TranscriptionSegment struct {
 	ID               int     `json:"id"`
@@ -241,48 +345,6 @@ type TranscriptionSegment struct {
 	CompressionRatio float64 `json:"compression_ratio"`
 	NoSpeechProb     float64 `json:"no_speech_prob"`
 	Speaker          *string `json:"speaker,omitempty"` // Speaker label/id when diarization is enabled
-}
-
-// UnmarshalJSON accepts a speaker label as either a string or a number; see
-// parseTranscriptionSpeaker. A string id still fails, which is what lets
-// BifrostTranscriptionResponse tell verbose_json segments from diarized ones.
-func (s *TranscriptionSegment) UnmarshalJSON(data []byte) error {
-	type segmentAlias TranscriptionSegment
-	aux := &struct {
-		*segmentAlias
-		Speaker json.RawMessage `json:"speaker"`
-	}{segmentAlias: (*segmentAlias)(s)}
-	if err := json.Unmarshal(data, aux); err != nil {
-		return err
-	}
-	speaker, err := parseTranscriptionSpeaker(aux.Speaker)
-	if err != nil {
-		return err
-	}
-	s.Speaker = speaker
-	return nil
-}
-
-// parseTranscriptionSpeaker normalizes a diarization label. Providers send it
-// as a string ("speaker_1", "A") or as a number (OpenRouter's 0, 1); both
-// become the string form so one normalized label reaches clients.
-func parseTranscriptionSpeaker(raw json.RawMessage) (*string, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil, nil
-	}
-	var label string
-	if raw[0] == '"' {
-		if err := json.Unmarshal(raw, &label); err != nil {
-			return nil, err
-		}
-		return &label, nil
-	}
-	var number json.Number
-	if err := json.Unmarshal(raw, &number); err != nil {
-		return nil, err
-	}
-	label = number.String()
-	return &label, nil
 }
 
 // TranscriptionDiarizedSegment represents a speaker-diarized segment of transcript

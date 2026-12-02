@@ -2,6 +2,7 @@ package schemas
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -269,50 +270,41 @@ func TestBifrostTranscriptionResponse_UnmarshalJSON_LegacyDiarizedNoMarker(t *te
 // Providers send the diarization speaker label either as a string
 // ("speaker_id": "speaker_1") or as a number (OpenRouter's "speaker": 0). Both
 // normalize to the string form, so a numeric label does not fail the response.
-func TestTranscriptionWord_SpeakerLabelTypes(t *testing.T) {
+func TestBifrostTranscriptionResponse_SpeakerLabelTypes(t *testing.T) {
 	for name, tt := range map[string]struct {
-		raw  string
-		want *string
+		speaker string
+		want    *string
 	}{
-		"number": {raw: `{"word":"Hi","start":0,"end":1,"speaker":0}`, want: transcriptionPtr("0")},
-		"string": {raw: `{"word":"Hi","start":0,"end":1,"speaker":"speaker_1"}`, want: transcriptionPtr("speaker_1")},
-		"null":   {raw: `{"word":"Hi","start":0,"end":1,"speaker":null}`},
-		"absent": {raw: `{"word":"Hi","start":0,"end":1}`},
+		"number": {speaker: `,"speaker":0`, want: transcriptionPtr("0")},
+		"string": {speaker: `,"speaker":"speaker_1"`, want: transcriptionPtr("speaker_1")},
+		"null":   {speaker: `,"speaker":null`},
+		"absent": {},
 	} {
 		t.Run(name, func(t *testing.T) {
-			var word TranscriptionWord
-			if err := json.Unmarshal([]byte(tt.raw), &word); err != nil {
+			body := `{"text":"Hi","words":[{"word":"Hi","start":0,"end":1` + tt.speaker + `}],` +
+				`"segments":[{"id":1,"start":0,"end":1,"text":"Hi"` + tt.speaker + `}]}`
+			var resp BifrostTranscriptionResponse
+			if err := json.Unmarshal([]byte(body), &resp); err != nil {
 				t.Fatalf("unmarshal error: %v", err)
 			}
-			if tt.want == nil {
-				if word.Speaker != nil {
-					t.Fatalf("expected no speaker, got %q", *word.Speaker)
+			if len(resp.Words) != 1 || len(resp.Segments) != 1 {
+				t.Fatalf("expected one word and one segment, got %+v / %+v", resp.Words, resp.Segments)
+			}
+			for _, got := range []*string{resp.Words[0].Speaker, resp.Segments[0].Speaker} {
+				if tt.want == nil {
+					if got != nil {
+						t.Fatalf("expected no speaker, got %q", *got)
+					}
+					continue
 				}
-				return
+				if got == nil || *got != *tt.want {
+					t.Fatalf("expected speaker %q, got %+v", *tt.want, got)
+				}
 			}
-			if word.Speaker == nil || *word.Speaker != *tt.want {
-				t.Fatalf("expected speaker %q, got %+v", *tt.want, word.Speaker)
-			}
-			if word.Word != "Hi" || word.Start != 0 || word.End != 1 {
-				t.Fatalf("other fields changed: %+v", word)
+			if resp.Words[0].Word != "Hi" || resp.Segments[0].Text != "Hi" {
+				t.Fatalf("other fields changed: %+v / %+v", resp.Words[0], resp.Segments[0])
 			}
 		})
-	}
-}
-
-// A segment carries the same number-or-string label as a word, plus its own
-// timing and text fields.
-func TestTranscriptionSegment_SpeakerLabelTypes(t *testing.T) {
-	var segment TranscriptionSegment
-	raw := `{"id":1,"seek":0,"start":3.4,"end":5.0,"text":"Almost.","speaker":1}`
-	if err := json.Unmarshal([]byte(raw), &segment); err != nil {
-		t.Fatalf("unmarshal error: %v", err)
-	}
-	if segment.Speaker == nil || *segment.Speaker != "1" {
-		t.Fatalf("expected speaker %q, got %+v", "1", segment.Speaker)
-	}
-	if segment.ID != 1 || segment.Start != 3.4 || segment.End != 5.0 || segment.Text != "Almost." {
-		t.Fatalf("other fields changed: %+v", segment)
 	}
 }
 
@@ -332,3 +324,56 @@ func TestTranscriptionSpeaker_MarshalsAsString(t *testing.T) {
 }
 
 func transcriptionPtr(s string) *string { return &s }
+
+// BenchmarkBifrostTranscriptionResponse_Unmarshal measures decoding a realistic
+// verbose_json transcript (200 words, 20 segments) with and without numeric speaker
+// labels. The no-speaker case is the common path and is comparable across the change;
+// the numeric case takes the rewrite-and-retry fallback and only decodes after it.
+func BenchmarkBifrostTranscriptionResponse_Unmarshal(b *testing.B) {
+	cases := []struct {
+		name       string
+		speakerTag string
+	}{
+		{name: "no-speakers"},
+		{name: "numeric-speakers", speakerTag: `,"speaker":0`},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			body := benchmarkTranscriptionBody(tc.speakerTag)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			b.ResetTimer()
+			for b.Loop() {
+				var resp BifrostTranscriptionResponse
+				_ = json.Unmarshal(body, &resp)
+			}
+		})
+	}
+}
+
+// benchmarkTranscriptionBody builds a verbose_json body with 200 words and 20
+// segments. speakerTag appends a raw speaker field to every element.
+func benchmarkTranscriptionBody(speakerTag string) []byte {
+	var b strings.Builder
+	b.WriteString(`{"task":"transcribe","language":"english","duration":120,"text":"hello there",`)
+	b.WriteString(`"words":[`)
+	for i := 0; i < 200; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"word":"hello","start":0.1,"end":0.2`)
+		b.WriteString(speakerTag)
+		b.WriteByte('}')
+	}
+	b.WriteString(`],"segments":[`)
+	for i := 0; i < 20; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"id":0,"seek":0,"start":0.1,"end":1.2,"text":"hello there","tokens":[1,2],"temperature":0,"avg_logprob":-0.1,"compression_ratio":1,"no_speech_prob":0`)
+		b.WriteString(speakerTag)
+		b.WriteByte('}')
+	}
+	b.WriteString(`]}`)
+	return []byte(b.String())
+}
