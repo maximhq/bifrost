@@ -401,11 +401,15 @@ func (bifrost *Bifrost) UpstreamHealthSnapshot(now time.Time) []schemas.Upstream
 // upstreamPoolShared reports whether a provider attempt chain runs on the provider's shared key
 // pool, the keys any request for the pair can be served from. It does not when the request
 // brings its own credential (a direct key, or its own token with key selection skipped), is
-// pinned to one key by ID or name (by the caller, a routing rule or a fallback), or is limited
-// by governance to some of the keys. Every reader sees the same tracker, so only a chain on the
+// pinned to one key by ID or name (by the caller, a routing rule or a fallback), is limited
+// by governance to some of the keys, or is a batch or file request, whose pool holds only the
+// keys enabled for the batch APIs. Every reader sees the same tracker, so only a chain on the
 // shared pool is recorded: a request-scoped pool being refused says nothing about the keys
 // other requests are served from.
 func upstreamPoolShared(ctx *schemas.BifrostContext, baseProvider schemas.ModelProvider, requestType schemas.RequestType) bool {
+	if isBatchRequestType(requestType) || isFileRequestType(requestType) {
+		return false
+	}
 	if ctx == nil {
 		return true
 	}

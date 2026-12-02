@@ -8447,6 +8447,9 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// poolSize is the number of keys the attempt chain may rotate across; the upstream health
 		// tracker starts a cooldown only once a refusal has come back from every one of them.
 		poolSize := 0
+		// poolNarrowed is set when the pool was cut down for this request alone (a Responses
+		// continuation that only some keys reach), so its refusals say nothing about the pair.
+		poolNarrowed := false
 		// keyProvider is passed to executeRequestWithRetries to manage key selection and rotation.
 		// It is nil when no key is required (e.g. providerRequiresKey=false) or for multi-key
 		// batch/file/container operations that manage their own key lists.
@@ -8564,6 +8567,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					}
 
 					var placeErr *schemas.BifrostError
+					poolKeys := len(supportedKeys)
 					if supportedKeys, placeErr = narrowContinuationKeys(req.Context, provider, &req.BifrostRequest, supportedKeys); placeErr != nil {
 						placeErr.ExtraFields.Provider = provider.GetProviderKey()
 						placeErr.ExtraFields.RequestType = req.RequestType
@@ -8573,6 +8577,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						continue
 					}
 
+					poolNarrowed = len(supportedKeys) < poolKeys
 					poolSize = len(supportedKeys)
 					if len(supportedKeys) == 0 {
 						// SkipKeySelection path — keyProvider stays nil, zero Key is used.
@@ -8653,7 +8658,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		var streamEnded atomic.Bool
 		// Whether this provider's attempt chain speaks for the provider/model pair every reader
 		// of the upstream health tracker sees: only one on the shared key pool does.
-		recordHealth := model != "" && req.RequestType != schemas.ListModelsRequest &&
+		recordHealth := model != "" && req.RequestType != schemas.ListModelsRequest && !poolNarrowed &&
 			upstreamPoolShared(req.Context, baseProvider, req.RequestType)
 
 		// Execute request with retries. For streaming, the plugin pipeline,

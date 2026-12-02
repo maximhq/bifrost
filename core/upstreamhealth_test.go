@@ -670,3 +670,17 @@ func TestUpstreamHealthHintlessKeyUsesDefaultCooldown(t *testing.T) {
 		}
 	}
 }
+
+// Batch and file requests run on the keys enabled for the batch APIs only, so a refusal on that
+// pool must not mark the pair unavailable for requests the other keys serve.
+func TestUpstreamPoolSharedExcludesBatchAndFilePools(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+	for _, rt := range []schemas.RequestType{schemas.BatchCreateRequest, schemas.FileUploadRequest} {
+		if upstreamPoolShared(ctx, schemas.OpenAI, rt) {
+			t.Fatalf("expected a %s pool to be request-scoped", rt)
+		}
+	}
+	if !upstreamPoolShared(ctx, schemas.OpenAI, schemas.ChatCompletionRequest) {
+		t.Fatal("expected a chat request on the shared pool to be recorded")
+	}
+}
