@@ -552,12 +552,12 @@ type cleanupOrderingStore struct {
 }
 
 // ResetExpiredRateLimitsInMemory resets nothing, so the cleanup ordering is all the test observes.
-func (s *cleanupOrderingStore) ResetExpiredRateLimitsInMemory(context.Context, ...string) []*RateLimitReset {
+func (s *cleanupOrderingStore) ResetExpiredRateLimitsInMemory(context.Context, bool, ...string) []*RateLimitReset {
 	return nil
 }
 
 // ResetExpiredBudgetsInMemory resets nothing, so the cleanup ordering is all the test observes.
-func (s *cleanupOrderingStore) ResetExpiredBudgetsInMemory(context.Context, ...string) []*configstoreTables.TableBudget {
+func (s *cleanupOrderingStore) ResetExpiredBudgetsInMemory(context.Context, bool, ...string) []*configstoreTables.TableBudget {
 	return nil
 }
 

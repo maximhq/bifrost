@@ -503,6 +503,59 @@ func TestAgentOAuthTokensAreScopedByAgentAndPhase(t *testing.T) {
 	require.Equal(t, int64(4), calls.Load())
 }
 
+func TestAgentOAuthTokenAccepts2xxStatusCodes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		require.Equal(t, "client_credentials", r.Form.Get("grant_type"))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "created-token", "expires_in": 3600})
+	}))
+	defer server.Close()
+
+	m := &Manager{privateAllowlistFn: func() []string { return []string{"127.0.0.1"} }, httpClient: server.Client(), oauthTokens: make(map[string]oauthToken)}
+	auth := &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeOauth, OAuth: &schemas.UpstreamOAuthConfig{
+		TokenURL: server.URL, ClientID: schemas.NewSecretVar("client"), ClientSecret: schemas.NewSecretVar("secret"),
+	}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	headers, err := m.resolveAuthHeaders(ctx, auth, upstreamCredentialID("agent-201", "runtime"))
+	require.NoError(t, err)
+	require.Equal(t, "Bearer created-token", headers.Get("Authorization"))
+}
+
+func TestAgentA2APostRejectsNon200StatusCodes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"1","result":{}}`))
+	}))
+	defer server.Close()
+
+	m := &Manager{privateAllowlistFn: func() []string { return []string{"127.0.0.1"} }, httpClient: server.Client()}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	client, err := m.clientForContext(ctx, nil, nil, false)
+	require.NoError(t, err)
+	defer client.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(
+		context.WithValue(ctx, schemas.BifrostContextKeyA2AUpstreamTransport, string(a2a.TransportProtocolJSONRPC)),
+		http.MethodPost,
+		server.URL,
+		strings.NewReader(`{"jsonrpc":"2.0","id":"1","method":"message/send"}`),
+	)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	var statusErr *upstreamHTTPStatusError
+	require.ErrorAs(t, err, &statusErr)
+	require.Equal(t, http.StatusCreated, statusErr.StatusCode)
+}
+
 func TestAgentOAuthFetchesAreScopedAndCancellable(t *testing.T) {
 	var slowCalls, sharedCalls atomic.Int64
 	slowStarted := make(chan struct{})
@@ -3071,6 +3124,63 @@ func BenchmarkHTTPJSONErrorResponse(b *testing.B) {
 			b.ResetTimer()
 			for b.Loop() {
 				isHTTPJSONErrorResponse(req, resp)
+			}
+		})
+	}
+}
+
+type staticStatusRoundTripper struct {
+	resp *http.Response
+}
+
+func (s staticStatusRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return s.resp, nil
+}
+
+// BenchmarkCredentialTransportRoundTrip measures the outbound POST status-guard
+// path in credentialTransport.RoundTrip for both the OAuth token client (any 2xx)
+// and the default A2A client (200 only).
+func BenchmarkCredentialTransportRoundTrip(b *testing.B) {
+	for _, tc := range []struct {
+		name         string
+		statusCode   int
+		status       string
+		acceptAny2xx bool
+		wantErr      bool
+	}{
+		{"TokenClient_StatusOK", http.StatusOK, "200 OK", true, false},
+		{"TokenClient_StatusCreated", http.StatusCreated, "201 Created", true, false},
+		{"A2ADefault_StatusOK", http.StatusOK, "200 OK", false, false},
+		{"A2ADefault_StatusCreated", http.StatusCreated, "201 Created", false, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			req, err := http.NewRequest(http.MethodPost, "http://agent.example/oauth2/token", nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			transport := &credentialTransport{
+				base: staticStatusRoundTripper{
+					resp: &http.Response{
+						StatusCode: tc.statusCode,
+						Status:     tc.status,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       http.NoBody,
+					},
+				},
+				headers:      http.Header{"Authorization": []string{"Bearer token"}},
+				acceptAny2xx: tc.acceptAny2xx,
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_, err := transport.RoundTrip(req)
+				if tc.wantErr {
+					if err == nil {
+						b.Fatal("expected error, got nil")
+					}
+				} else if err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

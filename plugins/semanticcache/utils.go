@@ -148,6 +148,29 @@ func putIfSet[T any](m map[string]any, key string, v *T) {
 	}
 }
 
+// putPromptCacheOptions keys the prompt_cache_options fields that change the response.
+func putPromptCacheOptions(m map[string]any, opts *schemas.PromptCacheOptions) {
+	if opts == nil {
+		return
+	}
+	if opts.Prewarm != nil && *opts.Prewarm {
+		m["prompt_cache_options.prewarm"] = true
+	}
+	putIfSet(m, "prompt_cache_options.comparison_response_id", opts.ComparisonResponseID)
+}
+
+// isPrewarmRequest reports a prewarm, which must reach the provider to warm its cache.
+func isPrewarmRequest(req *schemas.BifrostRequest) bool {
+	var opts *schemas.PromptCacheOptions
+	switch {
+	case req.ResponsesRequest != nil && req.ResponsesRequest.Params != nil:
+		opts = req.ResponsesRequest.Params.PromptCacheOptions
+	case req.ChatRequest != nil && req.ChatRequest.Params != nil:
+		opts = req.ChatRequest.Params.PromptCacheOptions
+	}
+	return opts != nil && opts.Prewarm != nil && *opts.Prewarm
+}
+
 // putSortedSetIfNonEmpty writes m[key] = sortedStringSet(values) when values
 // has any entries — otherwise leaves the key absent so the resulting metadata
 // hash treats "unset" and "empty" identically.
@@ -447,6 +470,50 @@ func responsesOutputHasToolCalls(output []schemas.ResponsesMessage) bool {
 		if item.Type != nil && isResponsesToolCallItem(*item.Type) {
 			return true
 		}
+	}
+	return false
+}
+
+// isAgentTurn reports whether a chat or Responses request offers tools or carries tool calls or tool
+// results in its input. A chat request also offers tools through the parameters a provider runs as
+// tools: web search options and MCP servers.
+func isAgentTurn(req *schemas.BifrostRequest) bool {
+	switch {
+	case req.ChatRequest != nil:
+		if params := req.ChatRequest.Params; params != nil &&
+			(len(params.Tools) > 0 || params.WebSearchOptions != nil || len(params.MCPServers) > 0) {
+			return true
+		}
+		for _, msg := range req.ChatRequest.Input {
+			if msg.Role == schemas.ChatMessageRoleTool ||
+				(msg.ChatAssistantMessage != nil && len(msg.ChatAssistantMessage.ToolCalls) > 0) {
+				return true
+			}
+		}
+	case req.ResponsesRequest != nil:
+		if req.ResponsesRequest.Params != nil && len(req.ResponsesRequest.Params.Tools) > 0 {
+			return true
+		}
+		for _, item := range req.ResponsesRequest.Input {
+			if item.ResponsesToolMessage != nil || (item.Type != nil && !isResponsesConversationItem(*item.Type)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isResponsesConversationItem reports whether t is an input item that carries conversation text or
+// state and no tool declaration, tool call or tool result. Every other type marks an agent turn.
+func isResponsesConversationItem(t schemas.ResponsesMessageType) bool {
+	switch t {
+	case schemas.ResponsesMessageTypeMessage,
+		schemas.ResponsesMessageTypeReasoning,
+		schemas.ResponsesMessageTypeRefusal,
+		schemas.ResponsesMessageTypeCompaction,
+		schemas.ResponsesMessageTypeItemReference,
+		schemas.ResponsesMessageTypeConfigurationUpdate:
+		return true
 	}
 	return false
 }
@@ -1030,6 +1097,7 @@ func (plugin *Plugin) extractChatParametersToMetadata(params *schemas.ChatParame
 	putIfSet(metadata, "logprobs", params.LogProbs)
 	putSortedSetIfNonEmpty(metadata, "modalities", params.Modalities)
 	putIfSet(metadata, "prompt_cache_key", params.PromptCacheKey)
+	putPromptCacheOptions(metadata, params.PromptCacheOptions)
 	if params.Reasoning != nil {
 		putIfSet(metadata, "reasoning_enabled", params.Reasoning.Enabled)
 		putIfSet(metadata, "reasoning_effort", params.Reasoning.Effort)
@@ -1090,6 +1158,7 @@ func (plugin *Plugin) extractResponsesParametersToMetadata(params *schemas.Respo
 	putIfSet(metadata, "max_tool_calls", params.MaxToolCalls)
 	putIfSet(metadata, "previous_response_id", params.PreviousResponseID)
 	putIfSet(metadata, "prompt_cache_key", params.PromptCacheKey)
+	putPromptCacheOptions(metadata, params.PromptCacheOptions)
 	if params.Reasoning != nil {
 		putIfSet(metadata, "reasoning_effort", params.Reasoning.Effort)
 		putIfSet(metadata, "reasoning_max_tokens", params.Reasoning.MaxTokens)
