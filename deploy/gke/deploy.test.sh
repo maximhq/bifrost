@@ -244,6 +244,14 @@ grep -q 'workload_identity_config' "$SCRIPT_DIR/../../terraform/modules/bifrost/
 grep -q 'create_private_services_connection' "$SCRIPT_DIR/../../terraform/modules/bifrost/gcp/main.tf" \
   || fail "gcp/main.tf: add a create_private_services_connection variable; applying with existing_vpc_id fails if the VPC already has a Cloud SQL private peering and a duplicate is created"
 
+# 7. GKE cluster must set deletion_protection = false so that terraform destroy works.
+# The google provider defaults deletion_protection to true; destroy fails with:
+# "Error: cluster has deletion protection enabled" unless it is explicitly disabled.
+# Match only an active assignment, not a comment that mentions the attribute name.
+grep -Eq '^[[:space:]]*deletion_protection[[:space:]]*=[[:space:]]*false([[:space:]]|$)' \
+  "$SCRIPT_DIR/../../terraform/modules/bifrost/gcp/services/gke/main.tf" \
+  || fail "gke/services/gke/main.tf: google_container_cluster must set deletion_protection = false; the provider defaults to true and terraform destroy fails with 'cluster has deletion protection enabled'"
+
 if [[ $FAILED -ne 0 ]]; then
   exit 1
 fi
