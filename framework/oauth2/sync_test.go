@@ -326,30 +326,35 @@ func (s *testConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(_ contex
 	if mode != schemas.MCPAuthModeAdmin && identity == "" {
 		return nil, nil
 	}
+	var best *tables.TableMCPOauthFlow
 	for _, flow := range s.oauthFlows {
 		if flow.MCPClientID != mcpClientID {
 			continue
 		}
+		matched := false
 		switch mode {
 		case schemas.MCPAuthModeUser:
-			if flow.UserID != nil && *flow.UserID == identity {
-				return bifrost.Ptr(*flow), nil
-			}
+			matched = flow.UserID != nil && *flow.UserID == identity
 		case schemas.MCPAuthModeVK:
-			if flow.VirtualKeyID != nil && *flow.VirtualKeyID == identity {
-				return bifrost.Ptr(*flow), nil
-			}
+			matched = flow.VirtualKeyID != nil && *flow.VirtualKeyID == identity
 		case schemas.MCPAuthModeSession:
-			if flow.SessionID == identity {
-				return bifrost.Ptr(*flow), nil
-			}
+			matched = flow.SessionID == identity
 		case schemas.MCPAuthModeAdmin:
-			if flow.FlowMode == "admin" {
-				return bifrost.Ptr(*flow), nil
-			}
+			matched = flow.FlowMode == "admin"
+		}
+		if !matched {
+			continue
+		}
+		if best == nil ||
+			(flow.Status == "pending" && best.Status != "pending") ||
+			((flow.Status == "pending") == (best.Status == "pending") && flow.ExpiresAt.After(best.ExpiresAt)) {
+			best = flow
 		}
 	}
-	return nil, nil
+	if best == nil {
+		return nil, nil
+	}
+	return bifrost.Ptr(*best), nil
 }
 
 // GetOauthFlowByID is the test-double equivalent of the real store's
@@ -1547,6 +1552,30 @@ func TestInitiateUserOAuthFlow_PreservesPendingUserAttempt(t *testing.T) {
 		assert.NotEqual(t, flowID1, flowID2)
 		assert.NotEqual(t, init1.State, init2.State)
 		assert.Equal(t, "claiming", store.oauthFlows[flowID1].Status)
+	})
+
+	t.Run("pending_row_is_preferred_over_existing_claiming_row", func(t *testing.T) {
+		store := newTestConfigStore()
+		seedAdminOauthConfig(store, "oauth-cfg-1")
+		provider, err := NewOAuth2Provider(store, testLiveStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+		require.NoError(t, err)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
+
+		_, flowID1, err := provider.InitiateUserOAuthFlow(ctx, "oauth-cfg-1", "mcp-client-1", redirectURI, schemas.MCPAuthModeUser, "")
+		require.NoError(t, err)
+		store.oauthFlows[flowID1].Status = "claiming"
+
+		init2, flowID2, err := provider.InitiateUserOAuthFlow(ctx, "oauth-cfg-1", "mcp-client-1", redirectURI, schemas.MCPAuthModeUser, "")
+		require.NoError(t, err)
+		require.NotEqual(t, flowID1, flowID2)
+
+		init3, flowID3, err := provider.InitiateUserOAuthFlow(ctx, "oauth-cfg-1", "mcp-client-1", redirectURI, schemas.MCPAuthModeUser, "")
+		require.NoError(t, err)
+		assert.Equal(t, flowID2, flowID3)
+		assert.Equal(t, init2.State, init3.State)
+		assert.Equal(t, init2.ExpiresAt, init3.ExpiresAt)
+		assert.Equal(t, 2, len(store.oauthFlows))
 	})
 }
 
