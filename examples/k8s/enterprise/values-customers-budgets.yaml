@@ -8,6 +8,8 @@ bifrost:
       - id: "budget-org-global"
         max_limit: 5000
         reset_duration: "1M"
+        owner_type: "customer"
+        owner_id: "customer-enterprise-org"
       - id: "budget-bu-platform"
         max_limit: 2000
         reset_duration: "1M"
@@ -17,9 +19,13 @@ bifrost:
       - id: "budget-customer-gold"
         max_limit: 10000
         reset_duration: "1M"
+        owner_type: "customer"
+        owner_id: "customer-gold-acme"
       - id: "budget-customer-silver"
         max_limit: 4000
         reset_duration: "1M"
+        owner_type: "customer"
+        owner_id: "customer-silver-beta"
 
     # Rate limit definitions used by customers in this overlay.
     rateLimits:
@@ -44,17 +50,17 @@ bifrost:
         request_max_limit: 30000
         request_reset_duration: "1h"
 
-    # Customer records and their linked budget/rate-limit policies.
-    customers:
-      - id: "customer-enterprise-org"
+    # Customer records. Each budget above names its customer as owner.
+    entities:
+      - type: "customer"
+        id: "customer-enterprise-org"
         name: "Enterprise Org"
-        budget_id: "budget-org-global"
         rate_limit_id: "rl-org-default"
-      - id: "customer-gold-acme"
+      - type: "customer"
+        id: "customer-gold-acme"
         name: "Acme Gold"
-        budget_id: "budget-customer-gold"
         rate_limit_id: "rl-customer-gold"
-      - id: "customer-silver-beta"
+      - type: "customer"
+        id: "customer-silver-beta"
         name: "Beta Silver"
-        budget_id: "budget-customer-silver"
         rate_limit_id: "rl-customer-silver"

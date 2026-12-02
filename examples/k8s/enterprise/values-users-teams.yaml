@@ -1,25 +1,13 @@
 # Enterprise overlay: team-oriented governance examples.
 # Purpose:
-# - Demonstrates customer -> team relationships
+# - Demonstrates customer -> team relationships (team records with a customer parent)
 # - Demonstrates team budgets/rate limits
 # - Demonstrates team-level business units
 # - Demonstrates virtual key assignment to different teams
 bifrost:
   governance:
-    # Budget pools referenced by teams.
+    # Team budgets are declared on each team record below.
     budgets:
-      - id: "budget-team-data-science"
-        max_limit: 1200
-        reset_duration: "1M"
-      - id: "budget-team-platform-ops"
-        max_limit: 1800
-        reset_duration: "1M"
-      - id: "budget-team-security-research"
-        max_limit: 1500
-        reset_duration: "1M"
-      - id: "budget-team-finops"
-        max_limit: 1000
-        reset_duration: "1M"
       # Virtual-key-owned budget (requires runtime with VK-budget sync ordering fix).
       - id: "budget-vk-platform-ops"
         max_limit: 900
@@ -49,47 +37,74 @@ bifrost:
         request_max_limit: 6000
         request_reset_duration: "1h"
 
-    # Minimal customer registry for team ownership.
-    customers:
-      - id: "customer-enterprise-org"
-        name: "Enterprise Org"
-
-    # Team definitions:
-    # - customer_id links team to a customer
-    # - budget_id/rate_limit_id applies spend/throttle policy to that team
+    # Organization records:
+    # - a minimal customer that owns the teams
+    # - teams whose primary parent is that customer
+    # - budgets/rate_limit_id apply spend/throttle policy to each team
     # - profile/config blocks are extensible metadata used by enterprise workflows
-    teams:
-      - id: "team-data-science"
+    entities:
+      - type: "customer"
+        id: "customer-enterprise-org"
+        name: "Enterprise Org"
+      - type: "team"
+        id: "team-data-science"
         name: "Data Science Team"
-        customer_id: "customer-enterprise-org"
-        budget_id: "budget-team-data-science"
+        parents:
+          - type: "customer"
+            id: "customer-enterprise-org"
+            primary: true
+        budgets:
+          - id: "budget-team-data-science"
+            max_limit: 1200
+            reset_duration: "1M"
         rate_limit_id: "rl-team-data-science"
         profile:
           business_units:
             - id: "bu-data"
               name: "Data Business Unit"
-      - id: "team-platform-ops"
+      - type: "team"
+        id: "team-platform-ops"
         name: "Platform Ops Team"
-        customer_id: "customer-enterprise-org"
-        budget_id: "budget-team-platform-ops"
+        parents:
+          - type: "customer"
+            id: "customer-enterprise-org"
+            primary: true
+        budgets:
+          - id: "budget-team-platform-ops"
+            max_limit: 1800
+            reset_duration: "1M"
         rate_limit_id: "rl-team-platform-ops"
         profile:
           business_units:
             - id: "bu-platform-ops"
               name: "Platform Operations"
-      - id: "team-security-research"
+      - type: "team"
+        id: "team-security-research"
         name: "Security Research Team"
-        customer_id: "customer-enterprise-org"
-        budget_id: "budget-team-security-research"
+        parents:
+          - type: "customer"
+            id: "customer-enterprise-org"
+            primary: true
+        budgets:
+          - id: "budget-team-security-research"
+            max_limit: 1500
+            reset_duration: "1M"
         rate_limit_id: "rl-team-security-research"
         profile:
           business_units:
             - id: "bu-security"
               name: "Security Business Unit"
-      - id: "team-finops"
+      - type: "team"
+        id: "team-finops"
         name: "FinOps Team"
-        customer_id: "customer-enterprise-org"
-        budget_id: "budget-team-finops"
+        parents:
+          - type: "customer"
+            id: "customer-enterprise-org"
+            primary: true
+        budgets:
+          - id: "budget-team-finops"
+            max_limit: 1000
+            reset_duration: "1M"
         rate_limit_id: "rl-team-finops"
         profile:
           business_units:
@@ -97,14 +112,16 @@ bifrost:
               name: "Finance Operations"
 
     # Virtual keys mapped to specific teams.
-    # Team mapping is the practical way to scope budget policy per key.
+    # A team owner is the practical way to scope budget policy per key.
     virtualKeys:
       - id: "vk-data-science-primary"
         name: "Data Science Team Key"
         description: "Virtual key for data science workloads"
         value: "sk-bf-data-science-key"
         is_active: true
-        team_id: "team-data-science"
+        owner:
+          type: "team"
+          id: "team-data-science"
         rate_limit_id: "rl-team-data-science"
         provider_configs:
           - provider: "openai"
@@ -123,7 +140,9 @@ bifrost:
         description: "Second virtual key assigned to a different team"
         value: "sk-bf-platform-ops-key"
         is_active: true
-        team_id: "team-platform-ops"
+        owner:
+          type: "team"
+          id: "team-platform-ops"
         rate_limit_id: "rl-team-platform-ops"
         provider_configs:
           - provider: "openai"

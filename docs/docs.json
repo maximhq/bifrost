@@ -2596,6 +2596,7 @@
             "pages": [
               "changelogs/helm-v2.1.55",
               "changelogs/helm-v2.1.54",
+              "changelogs/helm-v2.2.0",
               "changelogs/helm-v2.1.53",
               "changelogs/helm-v2.1.52",
               "changelogs/helm-v2.1.51",

@@ -40,6 +40,8 @@ bifrost:
         max_limit: 250
         reset_duration: "1M"
         calendar_aligned: true
+        owner_type: "team"
+        owner_id: "team-platform"
       - id: "budget-vk-premium"
         max_limit: 1000
         reset_duration: "1M"
@@ -83,17 +85,18 @@ bifrost:
         request_reset_duration: "1h"
 
     # Optional business hierarchy for governance scoping.
-    customers:
-      - id: "customer-acme"
+    entities:
+      - type: "customer"
+        id: "customer-acme"
         name: "Acme Corp"
-        budget_id: "budget-team-default"
         rate_limit_id: "rl-team-default"
-
-    teams:
-      - id: "team-platform"
+      - type: "team"
+        id: "team-platform"
         name: "Platform Team"
-        customer_id: "customer-acme"
-        budget_id: "budget-team-default"
+        parents:
+          - type: "customer"
+            id: "customer-acme"
+            primary: true
         rate_limit_id: "rl-team-default"
 
     # Example virtual keys with explicit VK -> provider_config relationships.
@@ -103,7 +106,9 @@ bifrost:
         description: "VK used to test model-limited provider_configs + routing."
         value: "sk-bf-demo-routing-key"
         is_active: true
-        team_id: "team-platform"
+        owner:
+          type: "team"
+          id: "team-platform"
         rate_limit_id: "rl-team-default"
         provider_configs:
           - provider: "openai"
@@ -123,7 +128,9 @@ bifrost:
         description: "VK with multiple provider_configs to stress Helm/config sync."
         value: "sk-bf-demo-multiprovider-key"
         is_active: true
-        team_id: "team-platform"
+        owner:
+          type: "team"
+          id: "team-platform"
         rate_limit_id: "rl-team-default"
         provider_configs:
           - provider: "openai"
