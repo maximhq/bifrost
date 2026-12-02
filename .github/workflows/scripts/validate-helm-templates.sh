@@ -1786,6 +1786,107 @@ check_docs "licenseCheck: binding follows a custom serviceAccount.name" \
 assert subjects == [{"kind": "ServiceAccount", "name": "gateway-sa", "namespace": "bf-ns"}], "subjects: %r" % subjects' \
   --namespace bf-ns --set serviceAccount.name=gateway-sa
 
+# check_httproute renders the chart and runs a Python assertion against the single
+# HTTPRoute document (bound to `route`).
+check_httproute() {
+  local test_name=$1
+  local assertion=$2
+  shift 2
+  if ! helm template bifrost ./helm-charts/bifrost --set image.tag=v1.0.0 "$@" \
+    > /tmp/helm-template-output.yaml 2>&1; then
+    report_result "$test_name" 1
+    echo -e "${YELLOW}  Error output:${NC}"
+    head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+    return
+  fi
+  local reason
+  reason=$(ASSERTION="$assertion" python3 -c '
+import os, yaml
+docs = [d for d in yaml.safe_load_all(open("/tmp/helm-template-output.yaml")) if d]
+routes = [d for d in docs if d.get("kind") == "HTTPRoute"]
+if len(routes) != 1:
+    print("expected exactly one HTTPRoute, got %d" % len(routes))
+else:
+    route = routes[0]
+    try:
+        exec(os.environ["ASSERTION"])
+    except AssertionError as e:
+        print(e or "assertion failed")
+    except Exception as e:
+        print("%s: %s" % (type(e).__name__, e))
+' 2>&1 || true)
+  if [ -z "$reason" ]; then
+    report_result "$test_name" 0
+  else
+    report_result "$test_name" 1
+    echo -e "${YELLOW}  $reason${NC}"
+  fi
+}
+
+test_name="httpRoute: omitted by default"
+if helm template bifrost ./helm-charts/bifrost --set image.tag=v1.0.0 \
+  > /tmp/helm-template-output.yaml 2>&1; then
+  if grep -q '^kind: HTTPRoute' /tmp/helm-template-output.yaml; then
+    report_result "$test_name" 1
+    echo -e "${YELLOW}  HTTPRoute rendered without being enabled${NC}"
+  else
+    report_result "$test_name" 0
+  fi
+else
+  report_result "$test_name" 1
+  head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+fi
+
+check_httproute "httpRoute: no rules routes every path to the service" \
+  'spec = route["spec"]
+assert spec["parentRefs"] == [{"name": "gw", "namespace": "gateway-system", "sectionName": "https"}], spec["parentRefs"]
+assert spec["hostnames"] == ["bifrost.example.com"], spec["hostnames"]
+assert spec["rules"] == [{"matches": [{"path": {"type": "PathPrefix", "value": "/"}}], "backendRefs": [{"name": "bifrost", "port": 8080}]}], spec["rules"]' \
+  --set httpRoute.enabled=true \
+  --set httpRoute.parentRefs[0].name=gw --set httpRoute.parentRefs[0].namespace=gateway-system \
+  --set httpRoute.parentRefs[0].sectionName=https --set httpRoute.hostnames[0]=bifrost.example.com
+
+cat > "$VALUES_DIR/httproute-rules.yaml" << 'VALS'
+httpRoute:
+  enabled: true
+  labels:
+    team: platform
+  annotations:
+    example.com/owner: platform
+  parentRefs:
+    - name: gw
+  hostnames:
+    - bifrost.example.com
+  rules:
+    - matches:
+        - path: {type: Exact, value: /}
+        - path: {type: PathPrefix, value: /workspace}
+      timeouts:
+        request: "0s"
+    - matches:
+        - path: {type: PathPrefix, value: /api}
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set:
+              - {name: X-Route, value: api}
+VALS
+
+check_httproute "httpRoute: rules keep matches, filters and timeouts, all sent to the service" \
+  'meta = route["metadata"]
+assert meta["labels"]["team"] == "platform" and meta["labels"]["app.kubernetes.io/name"] == "bifrost", meta["labels"]
+assert meta["annotations"] == {"example.com/owner": "platform"}, meta.get("annotations")
+rules = route["spec"]["rules"]
+assert len(rules) == 2, rules
+assert [m["path"] for m in rules[0]["matches"]] == [{"type": "Exact", "value": "/"}, {"type": "PathPrefix", "value": "/workspace"}], rules[0]
+assert rules[0]["timeouts"] == {"request": "0s"} and "filters" not in rules[0], rules[0]
+assert rules[1]["filters"][0]["type"] == "RequestHeaderModifier" and "timeouts" not in rules[1], rules[1]
+assert all(r["backendRefs"] == [{"name": "bifrost", "port": 8080}] for r in rules), rules' \
+  -f "$VALUES_DIR/httproute-rules.yaml"
+
+expect_render_failure "httpRoute: parentRefs need a name" "name" \
+  --set httpRoute.enabled=true --set httpRoute.parentRefs[0].namespace=gateway-system
+
 # Cleanup
 rm -f /tmp/helm-template-output.yaml
 

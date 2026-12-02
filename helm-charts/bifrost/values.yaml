@@ -188,6 +188,31 @@ ingress:
 #             pathType: Prefix
 #     tls: []
 
+
+# Gateway API HTTPRoute (alternative to the Ingress above). Requires the Gateway API
+# CRDs and a Gateway that accepts routes from this namespace.
+httpRoute:
+  enabled: false
+  # apiVersion: gateway.networking.k8s.io/v1
+  annotations: {}
+  labels: {}
+  # Gateways (and optionally their listeners) to attach to.
+  parentRefs: []
+  #   - name: shared-gateway
+  #     namespace: gateway-system
+  #     sectionName: https
+  hostnames: []
+  #   - bifrost.example.com
+  # Rules sent to the Bifrost service. Empty: one rule matching every path
+  # (PathPrefix "/"). Each rule takes Gateway API matches, filters and timeouts.
+  rules: []
+  #   - matches:
+  #       - path:
+  #           type: PathPrefix
+  #           value: /
+  #     timeouts:
+  #       request: "0s"   # no total timeout, for streamed responses and /ws
+
 resources:
   limits:
     cpu: 2000m

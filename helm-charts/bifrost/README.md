@@ -37,6 +37,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 ### 2.1.50
 
+- Added `httpRoute` to expose Bifrost with a Gateway API `HTTPRoute` instead of an `Ingress`: `parentRefs`, `hostnames`, `labels`, `annotations` and `rules`, each rule taking `matches`, `filters` and `timeouts`. With no rules, one `PathPrefix /` rule is rendered. Builds on #3649.
 - Added `bifrost.relays[].body_overrides` and `bifrost.relays[].routes[].body_overrides` (`relays[].body_overrides`, `relays[].routes[].body_overrides`): JSON fields forced into every request body, whatever the caller sent. A route's value replaces the relay's for the same path.
 - Added `bifrost.relays[].routes[].inherit_body_overrides` (`relays[].routes[].inherit_body_overrides`): `false` leaves the relay's `body_overrides` out of that route.
 - Added `bifrost.relays[].routes[].job` (`relays[].routes[].job`): the route starts an upstream async job, such as AWS Textract's StartDocumentAnalysis, which Bifrost polls and charges once when it finishes instead of on every status check.
@@ -1331,6 +1332,32 @@ ingress:
     - secretName: bifrost-tls
       hosts:
         - bifrost.example.com
+```
+
+### Gateway API (HTTPRoute) Configuration
+
+An alternative to the Ingress, for clusters running a Gateway API implementation
+(Envoy Gateway, Istio, Cilium, Traefik, ...). TLS is terminated by the Gateway
+listener. Every rule is sent to the Bifrost service; with no `rules`, the route
+matches every path. Use `matches` to expose only some paths (for example the UI and
+management API, not inference or `/metrics`), and `timeouts` for streamed responses.
+
+```yaml
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: shared-gateway
+      namespace: gateway-system
+      sectionName: https
+  hostnames:
+    - bifrost.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      timeouts:
+        request: "0s"
 ```
 
 ### Auto-scaling Configuration

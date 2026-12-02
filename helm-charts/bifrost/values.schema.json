@@ -336,6 +336,51 @@
         }
       ]
     },
+    "httpRoute": {
+      "type": "object",
+      "description": "Gateway API HTTPRoute, an alternative to the Ingress. Rendered when enabled; every rule sends its matches to the Bifrost service.",
+      "properties": {
+        "enabled": { "type": "boolean", "description": "Render the HTTPRoute." },
+        "apiVersion": { "type": "string", "description": "HTTPRoute API version. Default gateway.networking.k8s.io/v1." },
+        "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
+        "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+        "parentRefs": {
+          "type": "array",
+          "description": "Gateways (and optional listeners via sectionName) the route attaches to.",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "group": { "type": "string" },
+              "kind": { "type": "string" },
+              "name": { "type": "string" },
+              "namespace": { "type": "string" },
+              "sectionName": { "type": "string" },
+              "port": { "type": "integer" }
+            }
+          }
+        },
+        "hostnames": { "type": "array", "items": { "type": "string" } },
+        "rules": {
+          "type": "array",
+          "description": "Rules routed to the Bifrost service. Empty: a single PathPrefix / rule. Use matches to expose only some paths, as ingress hosts[].paths does.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "matches": { "type": "array", "items": { "type": "object" } },
+              "filters": { "type": "array", "items": { "type": "object" } },
+              "timeouts": {
+                "type": "object",
+                "properties": {
+                  "request": { "type": "string" },
+                  "backendRequest": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "resources": {
       "type": "object",
       "properties": {
