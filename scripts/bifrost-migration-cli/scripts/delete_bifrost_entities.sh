@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 #
 # delete_bifrost_entities.sh — delete all migration entities from a running Bifrost
-# instance: virtual keys, model configs, teams, customers, users, provider keys 
-# and providers.
+# instance: virtual keys, model configs, team and customer records, users,
+# provider keys and providers.
 #
-# Deletion order matters: virtual keys belong to teams/customers/users, model
-# configs own budgets/rate limits, teams belong to customers, and provider keys
+# Deletion order matters: virtual keys belong to records and users, model
+# configs own budgets/rate limits, teams sit under customers, and provider keys
 # belong to providers, so children are removed first. Deleting a user cascades
-# its own governance settings, team memberships and access profiles.
+# its own governance settings, record memberships and access profiles.
 #
 # Usage:
 #   BIFROST_URL=http://localhost:8080 BIFROST_API_KEY=<token> ./delete_bifrost_entities.sh
@@ -15,8 +15,8 @@
 #   DRY_RUN=1 ./delete_bifrost_entities.sh              # list what would be deleted, delete nothing
 #   DELETE_VKS=0 ./delete_bifrost_entities.sh           # skip virtual keys (default: 1)
 #   DELETE_MODEL_CONFIGS=0 ./delete_bifrost_entities.sh # skip model configs
-#   DELETE_TEAMS=0 ./delete_bifrost_entities.sh        # skip teams
-#   DELETE_CUSTOMERS=0 ./delete_bifrost_entities.sh     # skip customers
+#   DELETE_TEAMS=0 ./delete_bifrost_entities.sh         # skip team records
+#   DELETE_CUSTOMERS=0 ./delete_bifrost_entities.sh     # skip customer records
 #   DELETE_USERS=0 ./delete_bifrost_entities.sh         # skip users
 #   DELETE_KEYS=0 ./delete_bifrost_entities.sh          # skip provider keys
 #   DELETE_PROVIDERS=0 ./delete_bifrost_entities.sh     # skip providers
@@ -24,8 +24,8 @@
 # Endpoints used (Bifrost management API, all require a management bearer token):
 #   GET    {url}/api/governance/virtual-keys        DELETE {url}/api/governance/virtual-keys/{id}
 #   GET    {url}/api/governance/model-configs       DELETE {url}/api/governance/model-configs/{id}
-#   GET    {url}/api/governance/teams               DELETE {url}/api/governance/teams/{id}
-#   GET    {url}/api/governance/customers           DELETE {url}/api/governance/customers/{id}
+#   GET    {url}/api/governance/entities/team       DELETE {url}/api/governance/entities/team/{id}
+#   GET    {url}/api/governance/entities/customer   DELETE {url}/api/governance/entities/customer/{id}
 #   GET    {url}/api/users                          DELETE {url}/api/users/{id}
 #   GET    {url}/api/providers                      DELETE {url}/api/providers/{provider}
 #   GET    {url}/api/providers/{provider}/keys      DELETE {url}/api/providers/{provider}/keys/{key_id}
@@ -145,35 +145,30 @@ delete_all_model_configs() {
   return 0
 }
 
-# delete_all_teams deletes every team. /api/governance/teams returns the full
-# list (no pagination).
-delete_all_teams() {
-  echo "==> Listing teams"
-  local ids count
-  ids="$(get "/api/governance/teams" | jq -r '.teams[]?.id')"
+# delete_all_records pages through /api/governance/entities/{type} (limit /
+# offset) and deletes every record of that entity type individually.
+delete_all_records() {
+  local type="$1" label="$2"
+  echo "==> Listing ${label} records"
+  local ids limit=100 offset=0 page batch type_path
+  type_path="$(urlenc "${type}")"
+  ids=""
+  while :; do
+    page="$(get "/api/governance/entities/${type_path}?limit=${limit}&offset=${offset}")"
+    batch="$(jq -r '.entities[]?.id' <<<"${page}")"
+    [[ -z "${batch}" ]] && break
+    ids+="${batch}"$'\n'
+    offset=$((offset + limit))
+  done
+
+  local count
   count="$(grep -c . <<<"${ids}" || true)"
-  echo "    found ${count} team(s)"
+  echo "    found ${count} ${label} record(s)"
   [[ "${count}" -eq 0 ]] && return 0
 
   local failed=0
-  delete_ids "team" "/api/governance/teams/" <<<"${ids}" || failed=$?
-  [[ "${failed}" -gt 0 ]] && { echo "    ${failed} team(s) failed"; return 1; }
-  return 0
-}
-
-# delete_all_customers deletes every customer. /api/governance/customers returns
-# the full list (no pagination).
-delete_all_customers() {
-  echo "==> Listing customers"
-  local ids count
-  ids="$(get "/api/governance/customers" | jq -r '.customers[]?.id')"
-  count="$(grep -c . <<<"${ids}" || true)"
-  echo "    found ${count} customer(s)"
-  [[ "${count}" -eq 0 ]] && return 0
-
-  local failed=0
-  delete_ids "customer" "/api/governance/customers/" <<<"${ids}" || failed=$?
-  [[ "${failed}" -gt 0 ]] && { echo "    ${failed} customer(s) failed"; return 1; }
+  delete_ids "${label}" "/api/governance/entities/${type_path}/" <<<"${ids}" || failed=$?
+  [[ "${failed}" -gt 0 ]] && { echo "    ${failed} ${label} record(s) failed"; return 1; }
   return 0
 }
 
@@ -268,8 +263,8 @@ main() {
 
   [[ "${DELETE_VKS}" == "1" ]] && { delete_all_virtual_keys || true; echo; }
   [[ "${DELETE_MODEL_CONFIGS}" == "1" ]] && { delete_all_model_configs || true; echo; }
-  [[ "${DELETE_TEAMS}" == "1" ]] && { delete_all_teams || true; echo; }
-  [[ "${DELETE_CUSTOMERS}" == "1" ]] && { delete_all_customers || true; echo; }
+  [[ "${DELETE_TEAMS}" == "1" ]] && { delete_all_records team team || true; echo; }
+  [[ "${DELETE_CUSTOMERS}" == "1" ]] && { delete_all_records customer customer || true; echo; }
   [[ "${DELETE_USERS}" == "1" ]] && { delete_all_users || true; echo; }
   [[ "${DELETE_KEYS}" == "1" ]] && { delete_all_provider_keys || true; echo; }
   [[ "${DELETE_PROVIDERS}" == "1" ]] && { delete_all_providers || true; echo; }

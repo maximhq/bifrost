@@ -83,8 +83,10 @@ func DefaultOptions() Options {
 		ConfigDialect:   "postgres",
 		LogsDialect:     "postgres",
 		LogRowsPerShape: 30,
-		BatchSize:       1000,
-		OutputEnvPath:   "tmp/e2e-seed.env",
+		// Postgres allows 65535 bind parameters per statement, and every log row binds
+		// one per column, so this has to leave room for the log tables to grow.
+		BatchSize:     200,
+		OutputEnvPath: "tmp/e2e-seed.env",
 	}
 }
 
@@ -322,7 +324,7 @@ func SeedEnv(prefix string) map[string]string {
 //
 // The VirtualKey value for each tiggings shape is teamVK when the team
 // dimension is present without a user, so the team-only VK ownership path
-// (governance_virtual_keys.team_id) gets exercised. Every other VK-bearing
+// (a VK owned by the team record) gets exercised. Every other VK-bearing
 // shape uses userVK so the user-attached VK ownership path is exercised too.
 func BuildShapes(prefix string) []Shape {
 	tiggingsUser := prefix + "-user-tiggings"
@@ -336,6 +338,20 @@ func BuildShapes(prefix string) []Shape {
 	userVK := prefix + "-vk-user-team"
 	teamVK := prefix + "-vk-team-only"
 	outsideVK := prefix + "-vk-outside"
+
+	ids := dacFixtureIDs{
+		tiggingsUser:     tiggingsUser,
+		outsideUser:      outsideUser,
+		tiggingsTeam:     tiggingsTeam,
+		outsideTeam:      outsideTeam,
+		tiggingsCustomer: tiggingsCustomer,
+		outsideCustomer:  outsideCustomer,
+		tiggingsBU:       tiggingsBU,
+		outsideBU:        outsideBU,
+		userVK:           userVK,
+		teamVK:           teamVK,
+		outsideVK:        outsideVK,
+	}
 
 	shapes := make([]Shape, 0, 18)
 	for mask := 1; mask <= 15; mask++ {
@@ -363,20 +379,22 @@ func BuildShapes(prefix string) []Shape {
 			shape.CustomerID = tiggingsCustomer
 		}
 		shape.Marker = prefix + "-shape-" + shape.Name
-		shape.VisibleTo = computeVisibleTo(shape, tiggingsUser, outsideUser, tiggingsTeam, outsideTeam, userVK, teamVK, outsideVK)
+		shape.VisibleTo = computeVisibleTo(shape, ids)
 		shapes = append(shapes, shape)
 	}
 
-	shapes = append(shapes,
-		Shape{
+	// Negative shapes derive their visibility too. Hardcoding them is what hid the
+	// missing customer/BU dimensions: the hand-written outside lists happened to be
+	// right, so only the computed tiggings side disagreed with the server.
+	negatives := []Shape{
+		{
 			Name:           "user-not-in-tiggings",
 			UserID:         outsideUser,
 			CustomerID:     outsideCustomer,
 			BusinessUnitID: outsideBU,
 			Marker:         prefix + "-shape-user-not-in-tiggings",
-			VisibleTo:      []string{"all_data_admin", "own_reader_outside", "team_reader_outside"},
 		},
-		Shape{
+		{
 			Name:           "outside-team-virtual-key",
 			UserID:         outsideUser,
 			TeamID:         outsideTeam,
@@ -384,14 +402,16 @@ func BuildShapes(prefix string) []Shape {
 			BusinessUnitID: outsideBU,
 			VirtualKeyID:   outsideVK,
 			Marker:         prefix + "-shape-outside-team-vk",
-			VisibleTo:      []string{"all_data_admin", "own_reader_outside", "team_reader_outside"},
 		},
-		Shape{
-			Name:      "legacy-unowned",
-			Marker:    prefix + "-shape-legacy-unowned",
-			VisibleTo: []string{"all_data_admin"},
+		{
+			Name:   "legacy-unowned",
+			Marker: prefix + "-shape-legacy-unowned",
 		},
-	)
+	}
+	for _, shape := range negatives {
+		shape.VisibleTo = computeVisibleTo(shape, ids)
+		shapes = append(shapes, shape)
+	}
 	return shapes
 }
 
@@ -418,37 +438,69 @@ func shapeNameFromDims(hasVK, hasU, hasT, hasB bool) string {
 	return strings.Join(parts, "-")
 }
 
+// dacFixtureIDs carries the seeded values computeVisibleTo matches shapes against.
+// A struct rather than positional strings: the dimensions come in tiggings/outside
+// pairs, and swapping two would look like a server bug rather than a manifest one.
+type dacFixtureIDs struct {
+	tiggingsUser, outsideUser         string
+	tiggingsTeam, outsideTeam         string
+	tiggingsCustomer, outsideCustomer string
+	tiggingsBU, outsideBU             string
+	userVK, teamVK, outsideVK         string
+}
+
 // computeVisibleTo returns the sorted set of personas that can see rows of the
 // given shape, derived directly from the shape's DAC dimensions and the
 // well-known seeded principal/VK values.
-func computeVisibleTo(s Shape, tigU, outU, tigT, outT, userVK, teamVK, outVK string) []string {
+//
+// Mirrors the enterprise log scope (framework/logstore/dacscope.go); keep the two
+// in step, since a dimension the scope ORs in but this ignores makes the manifest
+// under-predict and the tests blame the server. Only team-data personas are widened
+// by the org dimensions, hence the team_reader_* -only customer/BU branches.
+func computeVisibleTo(s Shape, ids dacFixtureIDs) []string {
 	set := map[string]struct{}{"all_data_admin": {}}
 
 	switch s.UserID {
-	case tigU:
+	case ids.tiggingsUser:
 		set["own_reader_tiggings"] = struct{}{}
 		set["team_reader_tiggings"] = struct{}{}
-	case outU:
+	case ids.outsideUser:
 		set["own_reader_outside"] = struct{}{}
 		set["team_reader_outside"] = struct{}{}
 	}
 
 	switch s.TeamID {
-	case tigT:
+	case ids.tiggingsTeam:
 		set["team_reader_tiggings"] = struct{}{}
-	case outT:
+	case ids.outsideTeam:
+		set["team_reader_outside"] = struct{}{}
+	}
+
+	// BuildShapes sets customer and BU as a pair, so either branch alone would do
+	// today; both are modelled in case that pairing is relaxed.
+	switch s.CustomerID {
+	case ids.tiggingsCustomer:
+		set["team_reader_tiggings"] = struct{}{}
+	case ids.outsideCustomer:
+		set["team_reader_outside"] = struct{}{}
+	}
+
+	switch s.BusinessUnitID {
+	case ids.tiggingsBU:
+		set["team_reader_tiggings"] = struct{}{}
+	case ids.outsideBU:
 		set["team_reader_outside"] = struct{}{}
 	}
 
 	switch s.VirtualKeyID {
-	case userVK:
+	case ids.userVK:
 		set["vk_user_owned"] = struct{}{}
 		set["own_reader_tiggings"] = struct{}{}
 		set["team_reader_tiggings"] = struct{}{}
-	case teamVK:
+	case ids.teamVK:
 		set["vk_team_owned"] = struct{}{}
 		set["team_reader_tiggings"] = struct{}{}
-	case outVK:
+	case ids.outsideVK:
 		set["own_reader_outside"] = struct{}{}
 		set["team_reader_outside"] = struct{}{}
 	}
@@ -531,7 +583,7 @@ func WriteJSONFile(path string, value any) error {
 // CountKnownTables returns row counts for tables touched by the shared seed.
 func CountKnownTables(ctx context.Context, configDB, logsDB *gorm.DB) (map[string]int64, error) {
 	out := map[string]int64{}
-	for _, table := range []string{"config_providers", "config_keys", "config_models", "governance_customers", "governance_teams", "governance_virtual_keys", "governance_virtual_key_provider_configs", "governance_budgets", "governance_rate_limits", "folders", "prompts", "prompt_versions", "config_mcp_clients"} {
+	for _, table := range []string{"config_providers", "config_keys", "config_models", "governance_entities", "governance_entity_links", "governance_virtual_keys", "governance_virtual_key_provider_configs", "governance_budgets", "governance_rate_limits", "folders", "prompts", "prompt_versions", "config_mcp_clients"} {
 		var count int64
 		if err := configDB.WithContext(ctx).Table(table).Count(&count).Error; err != nil {
 			return nil, fmt.Errorf("count table %s: %w", table, err)
@@ -596,26 +648,38 @@ func seedProviders(ctx context.Context, db *gorm.DB, prefix string, now time.Tim
 	return nil
 }
 
-// seedGovernance writes customers, teams, budgets, rate limits, VKs, and VK provider configs.
+// seedGovernance writes customer and team records, budgets, rate limits, VKs, and VK provider configs.
 func seedGovernance(ctx context.Context, db *gorm.DB, prefix string, now time.Time) error {
 	tiggingsCustomer := prefix + "-customer-tiggings"
 	outsideCustomer := prefix + "-customer-outside"
 	tiggingsTeam := prefix + "-team-tiggings"
 	outsideTeam := prefix + "-team-outside"
-	for _, customer := range []tables.TableCustomer{{ID: tiggingsCustomer, Name: "Tiggings Customer", CreatedAt: now, UpdatedAt: now}, {ID: outsideCustomer, Name: "Outside Customer", CreatedAt: now, UpdatedAt: now}} {
-		if err := db.WithContext(ctx).Where("id = ?", customer.ID).Assign(customer).FirstOrCreate(&customer).Error; err != nil {
+	for _, entity := range []tables.TableEntity{
+		{EntityType: tables.EntityTypeCustomer, ID: tiggingsCustomer, Name: "Tiggings Customer", CreatedAt: now, UpdatedAt: now},
+		{EntityType: tables.EntityTypeCustomer, ID: outsideCustomer, Name: "Outside Customer", CreatedAt: now, UpdatedAt: now},
+		{EntityType: tables.EntityTypeTeam, ID: tiggingsTeam, Name: "Tiggings", CreatedAt: now, UpdatedAt: now},
+		{EntityType: tables.EntityTypeTeam, ID: outsideTeam, Name: "Outside Team", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := db.WithContext(ctx).Where("entity_type = ? AND id = ?", entity.EntityType, entity.ID).Assign(entity).FirstOrCreate(&entity).Error; err != nil {
 			return err
 		}
 	}
-	for _, team := range []tables.TableTeam{{ID: tiggingsTeam, Name: "Tiggings", CustomerID: &tiggingsCustomer, CreatedAt: now, UpdatedAt: now}, {ID: outsideTeam, Name: "Outside Team", CustomerID: &outsideCustomer, CreatedAt: now, UpdatedAt: now}} {
-		if err := db.WithContext(ctx).Where("id = ?", team.ID).Assign(team).FirstOrCreate(&team).Error; err != nil {
+	// A team's customer is its primary link into a customer record.
+	for teamID, customerID := range map[string]string{tiggingsTeam: tiggingsCustomer, outsideTeam: outsideCustomer} {
+		link := tables.TableEntityLink{ChildType: tables.EntityTypeTeam, ChildID: teamID, ParentType: tables.EntityTypeCustomer, ParentID: customerID, IsPrimary: true, Source: tables.EntityLinkSourceManual, CreatedAt: now}
+		if err := db.WithContext(ctx).Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "child_type"}, {Name: "child_id"}, {Name: "parent_type"}, {Name: "parent_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"is_primary", "source"}),
+		}).Create(&link).Error; err != nil {
 			return err
 		}
 	}
+	teamType := tables.EntityTypeTeam
+	active := new(true)
 	for _, vk := range []tables.TableVirtualKey{
-		{ID: prefix + "-vk-user-team", Name: "E2E User Team VK", Value: *schemas.NewSecretVar(prefix + "-vk-user-team-secret"), IsActive: bifrost.Ptr(true), TeamID: &tiggingsTeam, CreatedAt: now, UpdatedAt: now},
-		{ID: prefix + "-vk-team-only", Name: "E2E Team Only VK", Value: *schemas.NewSecretVar(prefix + "-vk-team-only-secret"), IsActive: bifrost.Ptr(true), TeamID: &tiggingsTeam, CreatedAt: now, UpdatedAt: now},
-		{ID: prefix + "-vk-outside", Name: "E2E Outside VK", Value: *schemas.NewSecretVar(prefix + "-vk-outside-secret"), IsActive: bifrost.Ptr(true), TeamID: &outsideTeam, CreatedAt: now, UpdatedAt: now},
+		{ID: prefix + "-vk-user-team", Name: "E2E User Team VK", Value: *schemas.NewSecretVar(prefix + "-vk-user-team-secret"), IsActive: active, OwnerType: &teamType, OwnerID: &tiggingsTeam, CreatedAt: now, UpdatedAt: now},
+		{ID: prefix + "-vk-team-only", Name: "E2E Team Only VK", Value: *schemas.NewSecretVar(prefix + "-vk-team-only-secret"), IsActive: active, OwnerType: &teamType, OwnerID: &tiggingsTeam, CreatedAt: now, UpdatedAt: now},
+		{ID: prefix + "-vk-outside", Name: "E2E Outside VK", Value: *schemas.NewSecretVar(prefix + "-vk-outside-secret"), IsActive: active, OwnerType: &teamType, OwnerID: &outsideTeam, CreatedAt: now, UpdatedAt: now},
 	} {
 		if err := db.WithContext(ctx).Where("id = ?", vk.ID).Assign(vk).FirstOrCreate(&vk).Error; err != nil {
 			return err
@@ -739,7 +803,7 @@ func buildMCPLog(prefix string, shape Shape, index int) logstore.MCPToolLog {
 	if index%19 == 0 {
 		status = "error"
 	}
-	return logstore.MCPToolLog{
+	row := logstore.MCPToolLog{
 		ID:              fmt.Sprintf("%s-mcp-log-%06d", prefix, index),
 		RequestID:       fmt.Sprintf("%s-mcp-req-%06d", prefix, index),
 		Timestamp:       timestamp,
@@ -759,6 +823,9 @@ func buildMCPLog(prefix string, shape Shape, index int) logstore.MCPToolLog {
 		MetadataParsed:  map[string]any{"seed_prefix": prefix, "shape": shape.Name, "marker": shape.Marker},
 		CreatedAt:       timestamp,
 	}
+	// The gateway records the row's team, customer and business unit in entity_ids too.
+	row.ApplyEntityContext(nil)
+	return row
 }
 
 // buildLog returns one deterministic log row.
@@ -776,10 +843,12 @@ func buildLog(prefix string, shape Shape, index int) logstore.Log {
 	if index%17 == 0 {
 		status = "error"
 	}
-	return logstore.Log{
+	// Object is the request type, as the gateway's logging plugin writes it - not
+	// the OpenAI response object "chat.completion", which no objects filter matches.
+	row := logstore.Log{
 		ID:               fmt.Sprintf("%s-log-%06d", prefix, index),
 		Timestamp:        timestamp,
-		Object:           "chat.completion",
+		Object:           string(schemas.ChatCompletionRequest),
 		Provider:         "openai",
 		Model:            "gpt-4o-mini",
 		SelectedKeyID:    prefix + "-openai-key",
@@ -810,6 +879,9 @@ func buildLog(prefix string, shape Shape, index int) logstore.Log {
 		RoutingEnginesUsed:  []string{"governance"},
 		CreatedAt:           timestamp,
 	}
+	// The gateway records the row's team, customer and business unit in entity_ids too.
+	row.ApplyEntityContext(nil)
+	return row
 }
 
 // defaultModel returns a model for a provider.

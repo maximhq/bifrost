@@ -50,17 +50,15 @@ type BifrostCreateUserRequest struct {
 	Email string `json:"email"`
 }
 
-// BifrostCreateVirtualKeyRequest is the body for
-// POST /api/governance/virtual-keys. TeamID and CustomerID are mutually
-// exclusive (VK ownership is team XOR customer). The key value is
-// server-generated; the LiteLLM token is not carried.
 // BifrostOwnerRef names the record that owns a virtual key, by entity type and id.
 type BifrostOwnerRef struct {
 	Type string `json:"type"`
 	ID   string `json:"id"`
 }
 
-// BifrostCreateVirtualKeyRequest mirrors the create-virtual-key request body.
+// BifrostCreateVirtualKeyRequest is the body for POST /api/governance/virtual-keys.
+// A key has at most one owner record. The key value is server-generated; the
+// LiteLLM token is not carried.
 type BifrostCreateVirtualKeyRequest struct {
 	Name            string                           `json:"name"`
 	ProviderConfigs []BifrostVKProviderConfigRequest `json:"provider_configs,omitempty"`
