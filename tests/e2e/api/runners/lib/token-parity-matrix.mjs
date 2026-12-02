@@ -442,6 +442,7 @@ var lines = raw.split("\\n");
 var promptCount = 0, candCount = 0, thoughtsCount = 0, cachedCount = 0, totalCount = 0;
 var textContent = "";
 var fc = null;
+var fcSignature = null;
 for (var i = 0; i < lines.length; i++) {
   var line = lines[i];
   if (line.indexOf("data: ") !== 0) continue;
@@ -461,13 +462,15 @@ for (var i = 0; i < lines.length; i++) {
   if (parts) {
     parts.forEach(function (p) {
       if (p.text) textContent += p.text;
-      if (p.functionCall) fc = p.functionCall;
+      if (p.functionCall) { fc = p.functionCall; fcSignature = p.thoughtSignature || fcSignature; }
     });
   }
 }
 // See extractNonStream above: Bifrost folds thoughtsTokenCount into CompletionTokens.
 var usage = { prompt: promptCount, completion: candCount + thoughtsCount, cached: cachedCount, total: totalCount };
-var contentParts = fc ? [{ functionCall: fc }] : [{ text: textContent }];
+var fcPart = { functionCall: fc };
+if (fcSignature) fcPart.thoughtSignature = fcSignature;
+var contentParts = fc ? [fcPart] : [{ text: textContent }];
 var assistantTurn = { role: "model", parts: contentParts };
 var toolCall = fc ? { name: fc.name } : null;`.trim(),
 };
@@ -947,6 +950,9 @@ function buildAnthropicDirect(modality) {
   });
 }
 
+// gemini-2.5-flash on the Gemini API is now served by a Gemini 3 model, so the Gemini backend names one directly.
+const geminiParityModel = (backendKey) => (backendKey === "vertex" ? "gemini-2.5-flash" : "gemini-3.8-flash");
+
 function buildGeminiFamilyDirect(backendKey, backendLabel, modality) {
   const isVertex = backendKey === "vertex";
   const urlFor = (stream) => {
@@ -954,7 +960,7 @@ function buildGeminiFamilyDirect(backendKey, backendLabel, modality) {
     if (isVertex) {
       return `https://{{vertexLocation}}-aiplatform.googleapis.com/v1/projects/{{vertexProject}}/locations/{{vertexLocation}}/publishers/google/models/gemini-2.5-flash:${method}`;
     }
-    return `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:${method}`;
+    return `https://generativelanguage.googleapis.com/v1beta/models/${geminiParityModel(backendKey)}:${method}`;
   };
   const headerFor = () =>
     isVertex
@@ -970,7 +976,7 @@ function buildGeminiFamilyDirect(backendKey, backendLabel, modality) {
     headerFor,
     model: null,
     modelField: null,
-    modelExpr: J("gemini-2.5-flash"),
+    modelExpr: J(geminiParityModel(backendKey)),
     extraParams: extraParamsFor(geminiShape, modality),
   });
 }
@@ -1110,7 +1116,7 @@ function buildGeminiFamilyBifrost(backendKey, backendLabel, modality) {
   const isVertex = backendKey === "vertex";
   const urlFor = (stream) => {
     const method = stream ? "streamGenerateContent?alt=sse" : "generateContent";
-    return `{{baseUrl}}/genai/v1beta/models/gemini-2.5-flash:${method}`;
+    return `{{baseUrl}}/genai/v1beta/models/${geminiParityModel(backendKey)}:${method}`;
   };
   const headerFor = () =>
     isVertex
@@ -1126,7 +1132,7 @@ function buildGeminiFamilyBifrost(backendKey, backendLabel, modality) {
     headerFor,
     model: null,
     modelField: null,
-    modelExpr: J("gemini-2.5-flash"),
+    modelExpr: J(geminiParityModel(backendKey)),
     extraParams: extraParamsFor(geminiShape, modality),
   });
 }

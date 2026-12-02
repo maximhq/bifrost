@@ -1568,7 +1568,7 @@
                       }
                     },
                     {
-                      "name": "anthropic/claude-sonnet-4-5",
+                      "name": "anthropic/claude-sonnet-4-6",
                       "request": {
                         "method": "POST",
                         "header": [
@@ -1579,7 +1579,7 @@
                         ],
                         "body": {
                           "mode": "raw",
-                          "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-5\",\n  \"messages\": [{ \"role\": \"user\", \"content\": \"Hello\" }]\n}"
+                          "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-6\",\n  \"messages\": [{ \"role\": \"user\", \"content\": \"Hello\" }]\n}"
                         },
                         "url": {
                           "raw": "{{baseUrl}}/v1/chat/completions",
@@ -1649,7 +1649,7 @@
                       }
                     },
                     {
-                      "name": "anthropic/claude-sonnet-4-5",
+                      "name": "anthropic/claude-sonnet-4-6",
                       "request": {
                         "method": "POST",
                         "header": [
@@ -1660,7 +1660,7 @@
                         ],
                         "body": {
                           "mode": "raw",
-                          "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-5\",\n  \"messages\": [{ \"role\": \"user\", \"content\": \"Hello\" }]\n}"
+                          "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-6\",\n  \"messages\": [{ \"role\": \"user\", \"content\": \"Hello\" }]\n}"
                         },
                         "url": {
                           "raw": "{{baseUrl}}/v1/chat/completions",
@@ -18840,7 +18840,7 @@
                 ],
                 "body": {
                   "mode": "raw",
-                  "raw": "{\n  \"model\": \"claude-sonnet-4-5\",\n  \"max_tokens\": 256,\n  \"tools\": [\n    {\n      \"name\": \"harness_probe\",\n      \"description\": \"Harness probe tool\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"q\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"q\"\n        ],\n        \"additionalProperties\": false\n      }\n    },\n    {\n      \"type\": \"computer_20250124\",\n      \"name\": \"computer\",\n      \"display_width_px\": 1024,\n      \"display_height_px\": 768\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+                  "raw": "{\n  \"model\": \"claude-haiku-4-5\",\n  \"max_tokens\": 256,\n  \"tools\": [\n    {\n      \"name\": \"harness_probe\",\n      \"description\": \"Harness probe tool\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"q\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"q\"\n        ],\n        \"additionalProperties\": false\n      }\n    },\n    {\n      \"type\": \"computer_20250124\",\n      \"name\": \"computer\",\n      \"display_width_px\": 1024,\n      \"display_height_px\": 768\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
                 },
                 "url": {
                   "raw": "{{baseUrl}}/anthropic/v1/messages",
@@ -39250,7 +39250,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\": \"openrouter/google/gemini-2.5-pro\", \"max_tokens\": 2048, \"messages\": [{\"role\": \"system\", \"content\": [{\"type\": \"text\", \"text\": \"You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant.\", \"cache_control\": {\"type\": \"ephemeral\"}}]}, {\"role\": \"user\", \"content\": \"Reply with one word.\"}]}"
+              "raw": "{\"model\": \"openrouter/google/gemini-3.1-pro-preview\", \"max_tokens\": 2048, \"messages\": [{\"role\": \"system\", \"content\": [{\"type\": \"text\", \"text\": \"You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant. You are a meticulous assistant.\", \"cache_control\": {\"type\": \"ephemeral\"}}]}, {\"role\": \"user\", \"content\": \"Reply with one word.\"}]}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -43950,7 +43950,7 @@
       "description": "Regression coverage for PR #5094 (fixes #5093): Anthropic returns safety-flagged reasoning as redacted_thinking blocks (an encrypted data payload, arriving complete in content_block_start with no deltas) and requires them to be replayed unmodified in multi-turn tool use - dropping them is the documented top cause of the 400 'thinking or redacted_thinking blocks in the latest assistant message cannot be modified'. Pre-fix, the responses surface lost the blocks twice: ToBifrostResponsesStream had no content_block_start case for redacted_thinking (streaming clients received zero encrypted_content items), and convertBifrostReasoningToAnthropicThinking gated on Summary != nil, so items carrying an empty summary list next to encrypted_content were never converted back on replay. Cases use Anthropic's documented magic string to deterministically trigger redacted thinking. Case 1 pins the streaming emission; case 2 pins the non-streaming baseline and captures the replay input into a collection variable; case 3 replays the tool-use continuation, which 400s pre-fix.",
       "item": [
         {
-          "name": "anthropic/claude-sonnet-4-5 /v1/responses streaming carries redacted_thinking as encrypted reasoning items - #5093",
+          "name": "anthropic/claude-sonnet-4-6 /v1/responses streaming carries redacted_thinking as encrypted reasoning items - #5093",
           "event": [
             {
               "listen": "test",
@@ -43980,7 +43980,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-sonnet-4-5\",\"input\":\"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB Think about why the sky is blue, then answer in one word.\",\"reasoning\":{\"max_tokens\":2048},\"max_output_tokens\":4096,\"stream\":true}"
+              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"input\":\"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB Think about why the sky is blue, then answer in one word.\",\"reasoning\":{\"max_tokens\":2048},\"max_output_tokens\":4096,\"stream\":true}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -43995,7 +43995,7 @@
           }
         },
         {
-          "name": "anthropic/claude-sonnet-4-5 /v1/responses non-streaming preserves redacted_thinking + captures replay input - #5093",
+          "name": "anthropic/claude-sonnet-4-6 /v1/responses non-streaming preserves redacted_thinking + captures replay input - #5093",
           "event": [
             {
               "listen": "test",
@@ -44043,7 +44043,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-sonnet-4-5\",\"input\":\"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB What time is it? Use the get_time tool.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_time\",\"description\":\"Get the current time\",\"parameters\":{\"type\":\"object\",\"properties\":{\"timezone\":{\"type\":\"string\"}},\"required\":[]}}],\"reasoning\":{\"max_tokens\":2048},\"max_output_tokens\":4096}"
+              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"input\":\"ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB What time is it? Use the get_time tool.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_time\",\"description\":\"Get the current time\",\"parameters\":{\"type\":\"object\",\"properties\":{\"timezone\":{\"type\":\"string\"}},\"required\":[]}}],\"reasoning\":{\"max_tokens\":2048},\"max_output_tokens\":4096}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -44058,7 +44058,7 @@
           }
         },
         {
-          "name": "anthropic/claude-sonnet-4-5 /v1/responses replay of redacted_thinking accepted on tool-use continuation - #5093",
+          "name": "anthropic/claude-sonnet-4-6 /v1/responses replay of redacted_thinking accepted on tool-use continuation - #5093",
           "event": [
             {
               "listen": "test",
@@ -44089,7 +44089,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\": \"anthropic/claude-sonnet-4-5\", \"input\": {{redactedReplayInput5093}}, \"tools\": [{\"type\":\"function\",\"name\":\"get_time\",\"description\":\"Get the current time\",\"parameters\":{\"type\":\"object\",\"properties\":{\"timezone\":{\"type\":\"string\"}},\"required\":[]}}], \"reasoning\": {\"max_tokens\": 2048}, \"max_output_tokens\": 4096}"
+              "raw": "{\"model\": \"anthropic/claude-sonnet-4-6\", \"input\": {{redactedReplayInput5093}}, \"tools\": [{\"type\":\"function\",\"name\":\"get_time\",\"description\":\"Get the current time\",\"parameters\":{\"type\":\"object\",\"properties\":{\"timezone\":{\"type\":\"string\"}},\"required\":[]}}], \"reasoning\": {\"max_tokens\": 2048}, \"max_output_tokens\": 4096}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -49708,7 +49708,7 @@
       "description": "Expands multi-turn reasoning/thinking replay coverage across the criss-cross matrix, which was previously single-turn-only for every provider/shape combo in section 8.6.4. Unlike folder 38, every case here is expected to ALREADY PASS today - this is breadth/non-regression insurance, not a red-to-green bug pin, and a failure here means something else broke, not a #5186 regression. Group A covers the reverse direction (OpenAI-shaped /openai/v1/responses request served by an Anthropic model) which had zero coverage anywhere in the collection: Anthropic's wire has no signature field on the OpenAI side, so a Claude-origin signature never reaches the client and StripEmptyThinkingBlocks drops the resulting empty block before replay - this direction is not exposed to the same hard-failure OpenAI enforces, by the issue author's own account. Group B covers native /v1/chat/completions Anthropic-origin reasoning_details replay, fixed by the already-merged PR #4943 but never harness-covered until now.",
       "item": [
         {
-          "name": "anthropic/claude-sonnet-4-5 /openai/v1/responses (drop-in) reasoning single-turn + capture",
+          "name": "anthropic/claude-sonnet-4-6 /openai/v1/responses (drop-in) reasoning single-turn + capture",
           "event": [
             {
               "listen": "test",
@@ -49745,7 +49745,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-sonnet-4-5\",\"input\":\"Think hard: which two of Alpha, Beta, Gamma, Delta are adjacent Greek letters whose English spellings share no vowels? Just name them.\",\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096}"
+              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"input\":\"Think hard: which two of Alpha, Beta, Gamma, Delta are adjacent Greek letters whose English spellings share no vowels? Just name them.\",\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096}"
             },
             "url": {
               "raw": "{{baseUrl}}/openai/v1/responses",
@@ -49761,7 +49761,7 @@
           }
         },
         {
-          "name": "anthropic/claude-sonnet-4-5 /openai/v1/responses (drop-in) reasoning replay accepted without corruption",
+          "name": "anthropic/claude-sonnet-4-6 /openai/v1/responses (drop-in) reasoning replay accepted without corruption",
           "event": [
             {
               "listen": "test",
@@ -49788,7 +49788,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-sonnet-4-5\",\"input\":{{anthropicReasoningReplayInput39}},\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096}"
+              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"input\":{{anthropicReasoningReplayInput39}},\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096}"
             },
             "url": {
               "raw": "{{baseUrl}}/openai/v1/responses",
@@ -49804,7 +49804,7 @@
           }
         },
         {
-          "name": "anthropic/claude-sonnet-4-5 /openai/v1/responses (drop-in) reasoning streaming",
+          "name": "anthropic/claude-sonnet-4-6 /openai/v1/responses (drop-in) reasoning streaming",
           "event": [
             {
               "listen": "test",
@@ -49831,7 +49831,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-sonnet-4-5\",\"input\":\"Think hard: which two of Alpha, Beta, Gamma, Delta are adjacent Greek letters whose English spellings share no vowels? Just name them.\",\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096,\"stream\":true}"
+              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"input\":\"Think hard: which two of Alpha, Beta, Gamma, Delta are adjacent Greek letters whose English spellings share no vowels? Just name them.\",\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096,\"stream\":true}"
             },
             "url": {
               "raw": "{{baseUrl}}/openai/v1/responses",
@@ -54564,7 +54564,7 @@
           }
         },
         {
-          "name": "anthropic/claude-sonnet-4-5 /openai/v1/responses turn 1: reasoning + tool call captured",
+          "name": "anthropic/claude-sonnet-4-6 /openai/v1/responses turn 1: reasoning + tool call captured",
           "event": [
             {
               "listen": "test",
@@ -54623,7 +54623,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-sonnet-4-5\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}},{\"type\":\"function\",\"name\":\"get_flight_time\",\"description\":\"Flight duration between two airports\",\"parameters\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\"]}}],\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"Plan a trip for me, thinking it through before you act. First, what is the weather in Tokyo right now? Use the get_weather tool.\"}]}"
+              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}},{\"type\":\"function\",\"name\":\"get_flight_time\",\"description\":\"Flight duration between two airports\",\"parameters\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\"]}}],\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"Plan a trip for me, thinking it through before you act. First, what is the weather in Tokyo right now? Use the get_weather tool.\"}]}"
             },
             "url": {
               "raw": "{{baseUrl}}/openai/v1/responses",
@@ -54639,7 +54639,7 @@
           }
         },
         {
-          "name": "anthropic/claude-sonnet-4-5 /openai/v1/responses turn 2: reasoning replayed across a tool result",
+          "name": "anthropic/claude-sonnet-4-6 /openai/v1/responses turn 2: reasoning replayed across a tool result",
           "event": [
             {
               "listen": "test",
@@ -54692,7 +54692,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-sonnet-4-5\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}},{\"type\":\"function\",\"name\":\"get_flight_time\",\"description\":\"Flight duration between two airports\",\"parameters\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\"]}}],\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096,\"input\":{{anthropicViaOpenaiResponsesTurn2Input46}}}"
+              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}},{\"type\":\"function\",\"name\":\"get_flight_time\",\"description\":\"Flight duration between two airports\",\"parameters\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\"]}}],\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096,\"input\":{{anthropicViaOpenaiResponsesTurn2Input46}}}"
             },
             "url": {
               "raw": "{{baseUrl}}/openai/v1/responses",
@@ -54708,7 +54708,7 @@
           }
         },
         {
-          "name": "anthropic/claude-sonnet-4-5 /openai/v1/responses turn 3: full interleaved history replays cleanly",
+          "name": "anthropic/claude-sonnet-4-6 /openai/v1/responses turn 3: full interleaved history replays cleanly",
           "event": [
             {
               "listen": "test",
@@ -54748,7 +54748,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-sonnet-4-5\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}},{\"type\":\"function\",\"name\":\"get_flight_time\",\"description\":\"Flight duration between two airports\",\"parameters\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\"]}}],\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096,\"input\":{{anthropicViaOpenaiResponsesTurn3Input46}}}"
+              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Current weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}},{\"type\":\"function\",\"name\":\"get_flight_time\",\"description\":\"Flight duration between two airports\",\"parameters\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\"]}}],\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":4096,\"input\":{{anthropicViaOpenaiResponsesTurn3Input46}}}"
             },
             "url": {
               "raw": "{{baseUrl}}/openai/v1/responses",
@@ -150309,7 +150309,7 @@
           ]
         },
         {
-          "name": "anthropic/claude-sonnet-4-5 /v1/responses streaming: reasoning_summary_text events carry summary_index - reasoning-summary-fields",
+          "name": "anthropic/claude-sonnet-4-6 /v1/responses streaming: reasoning_summary_text events carry summary_index - reasoning-summary-fields",
           "request": {
             "method": "POST",
             "header": [
@@ -150320,7 +150320,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-5\",\n  \"input\": \"A farmer has 17 sheep and all but 9 run away. Think it through step by step, then answer.\",\n  \"reasoning\": {\n    \"effort\": \"medium\",\n    \"summary\": \"auto\"\n  },\n  \"max_output_tokens\": 1024,\n  \"stream\": true\n}",
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-6\",\n  \"input\": \"A farmer has 17 sheep and all but 9 run away. Think it through step by step, then answer.\",\n  \"reasoning\": {\n    \"effort\": \"medium\",\n    \"summary\": \"auto\"\n  },\n  \"max_output_tokens\": 1024,\n  \"stream\": true\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -150814,7 +150814,7 @@
           ]
         },
         {
-          "name": "anthropic/claude-sonnet-4-5 /genai streaming: thought text and thoughtSignature travel on one part - reasoning-summary-fields",
+          "name": "anthropic/claude-sonnet-4-6 /genai streaming: thought text and thoughtSignature travel on one part - reasoning-summary-fields",
           "request": {
             "method": "POST",
             "header": [
@@ -150833,7 +150833,7 @@
               }
             },
             "url": {
-              "raw": "{{baseUrl}}/genai/v1beta/models/anthropic/claude-sonnet-4-5:streamGenerateContent?alt=sse",
+              "raw": "{{baseUrl}}/genai/v1beta/models/anthropic/claude-sonnet-4-6:streamGenerateContent?alt=sse",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -150841,7 +150841,7 @@
                 "genai",
                 "v1beta",
                 "models",
-                "anthropic/claude-sonnet-4-5:streamGenerateContent"
+                "anthropic/claude-sonnet-4-6:streamGenerateContent"
               ],
               "query": [
                 {
@@ -156781,7 +156781,7 @@
       "description": "Codex declares local MCP functions inside additional_tools input items. On namespace-incompatible provider wires these declarations must be promoted before namespace flattening, so Anthropic receives callable schemas and the caller receives its original namespace/name. Both cases force the embedded function: before the fix the tool declaration is missing. Streaming also checks completed output-item events and terminal response restoration. Tools execute locally in the client; these fixtures do not connect to an MCP server.",
       "item": [
         {
-          "name": "90.1 anthropic/claude-sonnet-4-5 codex-local-mcp-hoist non-stream",
+          "name": "90.1 anthropic/claude-sonnet-4-6 codex-local-mcp-hoist non-stream",
           "request": {
             "method": "POST",
             "header": [
@@ -156792,7 +156792,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-5\",\n  \"input\": [\n    {\n      \"type\": \"additional_tools\",\n      \"role\": \"developer\",\n      \"tools\": [\n        {\n          \"type\": \"namespace\",\n          \"name\": \"mcp__local\",\n          \"description\": \"Tools executed by the caller's local MCP server.\",\n          \"tools\": [\n            {\n              \"type\": \"function\",\n              \"name\": \"read\",\n              \"description\": \"Read a local note.\",\n              \"parameters\": {\n                \"type\": \"object\",\n                \"properties\": {\n                  \"path\": {\n                    \"type\": \"string\"\n                  }\n                },\n                \"required\": [\n                  \"path\"\n                ],\n                \"additionalProperties\": false\n              }\n            }\n          ]\n        }\n      ]\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"Use the read tool to read note.txt.\"\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"read\"\n  },\n  \"max_output_tokens\": 256,\n  \"stream\": false\n}"
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-6\",\n  \"input\": [\n    {\n      \"type\": \"additional_tools\",\n      \"role\": \"developer\",\n      \"tools\": [\n        {\n          \"type\": \"namespace\",\n          \"name\": \"mcp__local\",\n          \"description\": \"Tools executed by the caller's local MCP server.\",\n          \"tools\": [\n            {\n              \"type\": \"function\",\n              \"name\": \"read\",\n              \"description\": \"Read a local note.\",\n              \"parameters\": {\n                \"type\": \"object\",\n                \"properties\": {\n                  \"path\": {\n                    \"type\": \"string\"\n                  }\n                },\n                \"required\": [\n                  \"path\"\n                ],\n                \"additionalProperties\": false\n              }\n            }\n          ]\n        }\n      ]\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"Use the read tool to read note.txt.\"\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"read\"\n  },\n  \"max_output_tokens\": 256,\n  \"stream\": false\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/openai/v1/responses",
@@ -156832,7 +156832,7 @@
           ]
         },
         {
-          "name": "90.2 anthropic/claude-sonnet-4-5 codex-local-mcp-hoist stream",
+          "name": "90.2 anthropic/claude-sonnet-4-6 codex-local-mcp-hoist stream",
           "request": {
             "method": "POST",
             "header": [
@@ -156843,7 +156843,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-5\",\n  \"input\": [\n    {\n      \"type\": \"additional_tools\",\n      \"role\": \"developer\",\n      \"tools\": [\n        {\n          \"type\": \"namespace\",\n          \"name\": \"mcp__local\",\n          \"description\": \"Tools executed by the caller's local MCP server.\",\n          \"tools\": [\n            {\n              \"type\": \"function\",\n              \"name\": \"read\",\n              \"description\": \"Read a local note.\",\n              \"parameters\": {\n                \"type\": \"object\",\n                \"properties\": {\n                  \"path\": {\n                    \"type\": \"string\"\n                  }\n                },\n                \"required\": [\n                  \"path\"\n                ],\n                \"additionalProperties\": false\n              }\n            }\n          ]\n        }\n      ]\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"Use the read tool to read note.txt.\"\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"read\"\n  },\n  \"max_output_tokens\": 256,\n  \"stream\": true\n}"
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-6\",\n  \"input\": [\n    {\n      \"type\": \"additional_tools\",\n      \"role\": \"developer\",\n      \"tools\": [\n        {\n          \"type\": \"namespace\",\n          \"name\": \"mcp__local\",\n          \"description\": \"Tools executed by the caller's local MCP server.\",\n          \"tools\": [\n            {\n              \"type\": \"function\",\n              \"name\": \"read\",\n              \"description\": \"Read a local note.\",\n              \"parameters\": {\n                \"type\": \"object\",\n                \"properties\": {\n                  \"path\": {\n                    \"type\": \"string\"\n                  }\n                },\n                \"required\": [\n                  \"path\"\n                ],\n                \"additionalProperties\": false\n              }\n            }\n          ]\n        }\n      ]\n    },\n    {\n      \"type\": \"message\",\n      \"role\": \"user\",\n      \"content\": \"Use the read tool to read note.txt.\"\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"function\",\n    \"name\": \"read\"\n  },\n  \"max_output_tokens\": 256,\n  \"stream\": true\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/openai/v1/responses",
@@ -164176,6 +164176,10 @@
               {
                 "key": "Content-Type",
                 "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Bedrock API Key"
               }
             ],
             "url": {
@@ -164231,6 +164235,10 @@
               {
                 "key": "Content-Type",
                 "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Bedrock API Key"
               }
             ],
             "url": {
@@ -164284,6 +164292,10 @@
               {
                 "key": "Content-Type",
                 "value": "application/json"
+              },
+              {
+                "key": "x-bf-api-key",
+                "value": "Bedrock API Key"
               }
             ],
             "url": {
@@ -195135,7 +195147,7 @@
           ]
         },
         {
-          "name": "147.2 gemini-2.5-flash toolConfig mode NONE suppresses a requested tool call (tool config)",
+          "name": "147.2 gemini-3.8-flash toolConfig mode NONE suppresses a requested tool call (tool config)",
           "request": {
             "method": "POST",
             "header": [
@@ -195153,7 +195165,7 @@
               "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"What is the weather in Paris? Use get_weather.\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"functionDeclarations\": [\n        {\n          \"name\": \"get_weather\",\n          \"description\": \"Get the weather for a city\",\n          \"parameters\": {\n            \"type\": \"OBJECT\",\n            \"properties\": {\n              \"city\": {\n                \"type\": \"STRING\"\n              }\n            },\n            \"required\": [\n              \"city\"\n            ]\n          }\n        }\n      ]\n    }\n  ],\n  \"toolConfig\": {\n    \"functionCallingConfig\": {\n      \"mode\": \"NONE\"\n    }\n  },\n  \"generationConfig\": {\n    \"maxOutputTokens\": 128,\n    \"thinkingConfig\": {\n      \"thinkingBudget\": 0\n    }\n  }\n}"
             },
             "url": {
-              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-2.5-flash:generateContent",
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-3.8-flash:generateContent",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -195161,7 +195173,7 @@
                 "genai",
                 "v1beta",
                 "models",
-                "gemini-2.5-flash:generateContent"
+                "gemini-3.8-flash:generateContent"
               ]
             }
           },
@@ -195369,7 +195381,7 @@
           ]
         },
         {
-          "name": "147.7 gemini-2.5-flash candidateCount=2 returns two candidates (candidate count)",
+          "name": "[EXPECT-400] 147.7 gemini-3.8-flash candidateCount=2 reaches Gemini, which no longer serves multiple candidates (candidate count)",
           "request": {
             "method": "POST",
             "header": [
@@ -195387,7 +195399,7 @@
               "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Name one colour.\"\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"candidateCount\": 2,\n    \"temperature\": 1,\n    \"maxOutputTokens\": 16,\n    \"thinkingConfig\": {\n      \"thinkingBudget\": 0\n    }\n  }\n}"
             },
             "url": {
-              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-2.5-flash:generateContent",
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-3.8-flash:generateContent",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -195395,7 +195407,7 @@
                 "genai",
                 "v1beta",
                 "models",
-                "gemini-2.5-flash:generateContent"
+                "gemini-3.8-flash:generateContent"
               ]
             }
           },
@@ -195405,8 +195417,11 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var j = pm.response.json();",
-                  "pm.test('two candidates came back', function () { pm.expect(j.candidates, pm.response.text()).to.be.an('array'); pm.expect(j.candidates.length, pm.response.text()).to.equal(2); });"
+                  "var text = pm.response.text() || '';",
+                  "pm.test('Gemini answers the forwarded candidateCount with its own 400', function () {",
+                  "  pm.expect(pm.response.code, 'expected Gemini to refuse candidateCount=2: ' + text).to.equal(400);",
+                  "  pm.expect(text, 'the 400 must be Gemini refusing multiple candidates, which proves candidateCount reached it').to.contain('Multiple candidates is not enabled');",
+                  "});"
                 ]
               }
             }
@@ -195454,7 +195469,7 @@
           ]
         },
         {
-          "name": "147.9 gemini/gemini-2.5-flash https mp4 video input is described (video input)",
+          "name": "147.9 gemini/gemini-3-flash-preview https mp4 video input is described (video input)",
           "request": {
             "method": "POST",
             "header": [
@@ -195465,7 +195480,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"file\",\n          \"file\": {\n            \"file_url\": \"https://storage.googleapis.com/cloud-samples-data/generative-ai/video/animals.mp4\",\n            \"file_type\": \"video/mp4\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"Describe this in one short sentence.\"\n        }\n      ]\n    }\n  ],\n  \"max_tokens\": 256\n}"
+              "raw": "{\n  \"model\": \"gemini/gemini-3-flash-preview\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"file\",\n          \"file\": {\n            \"file_url\": \"https://storage.googleapis.com/cloud-samples-data/generative-ai/video/animals.mp4\",\n            \"file_type\": \"video/mp4\"\n          }\n        },\n        {\n          \"type\": \"text\",\n          \"text\": \"Describe this in one short sentence.\"\n        }\n      ]\n    }\n  ],\n  \"max_tokens\": 256\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -198209,7 +198224,7 @@
           ]
         },
         {
-          "name": "152.14 gemini-2.5-flash native urlContext retrieves the page (url context)",
+          "name": "152.14 gemini-3.8-flash native urlContext retrieves the page (url context)",
           "request": {
             "method": "POST",
             "header": [
@@ -198224,10 +198239,10 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"In one sentence, what is https://www.wikipedia.org/ about?\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"urlContext\": {}\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Use the URL context tool to read https://www.wikipedia.org/ and say in one sentence what it is about.\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"urlContext\": {}\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
             },
             "url": {
-              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-2.5-flash:generateContent",
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-3.8-flash:generateContent",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -198235,7 +198250,7 @@
                 "genai",
                 "v1beta",
                 "models",
-                "gemini-2.5-flash:generateContent"
+                "gemini-3.8-flash:generateContent"
               ]
             }
           },
@@ -198258,7 +198273,7 @@
           ]
         },
         {
-          "name": "152.14b gemini-2.5-flash native urlContext streamGenerateContent reports urlContextMetadata in a chunk (url context)",
+          "name": "152.14b gemini-3.8-flash native urlContext streamGenerateContent reports urlContextMetadata in a chunk (url context)",
           "request": {
             "method": "POST",
             "header": [
@@ -198273,10 +198288,10 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"In one sentence, what is https://www.wikipedia.org/ about?\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"urlContext\": {}\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Use the URL context tool to read https://www.wikipedia.org/ and say in one sentence what it is about.\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"urlContext\": {}\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 1024\n  }\n}"
             },
             "url": {
-              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -198284,7 +198299,7 @@
                 "genai",
                 "v1beta",
                 "models",
-                "gemini-2.5-flash:streamGenerateContent"
+                "gemini-3.8-flash:streamGenerateContent"
               ],
               "query": [
                 {
@@ -209935,7 +209950,7 @@
           }
         },
         {
-          "name": "deepseek/deepseek-v4-flash-anthropic chat non-stream reports served model",
+          "name": "deepseek/deepseek-v4-flash-served-anthropic chat non-stream reports served model",
           "event": [
             {
               "listen": "test",
@@ -209969,7 +209984,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Hello\"\n    }\n  ],\n  \"max_tokens\": 16\n}"
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-served-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Hello\"\n    }\n  ],\n  \"max_tokens\": 16\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -209985,7 +210000,7 @@
           }
         },
         {
-          "name": "deepseek/deepseek-v4-flash-anthropic chat stream reports served model",
+          "name": "deepseek/deepseek-v4-flash-served-anthropic chat stream reports served model",
           "event": [
             {
               "listen": "test",
@@ -210027,7 +210042,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Hello\"\n    }\n  ],\n  \"max_tokens\": 16,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-served-anthropic\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Hello\"\n    }\n  ],\n  \"max_tokens\": 16,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -210043,7 +210058,7 @@
           }
         },
         {
-          "name": "deepseek/deepseek-v4-flash-anthropic responses non-stream reports served model",
+          "name": "deepseek/deepseek-v4-flash-served-anthropic responses non-stream reports served model",
           "event": [
             {
               "listen": "test",
@@ -210077,7 +210092,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"input\": \"Hello\",\n  \"max_output_tokens\": 16\n}"
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-served-anthropic\",\n  \"input\": \"Hello\",\n  \"max_output_tokens\": 16\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -210092,7 +210107,7 @@
           }
         },
         {
-          "name": "deepseek/deepseek-v4-flash-anthropic responses stream reports served model",
+          "name": "deepseek/deepseek-v4-flash-served-anthropic responses stream reports served model",
           "event": [
             {
               "listen": "test",
@@ -210134,7 +210149,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-anthropic\",\n  \"input\": \"Hello\",\n  \"max_output_tokens\": 16,\n  \"stream\": true\n}"
+              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash-served-anthropic\",\n  \"input\": \"Hello\",\n  \"max_output_tokens\": 16,\n  \"stream\": true\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -210982,7 +210997,7 @@
           ]
         },
         {
-          "name": "177.4 anthropic/claude-sonnet-4-5 shell_call replay renders commands and output - PR #7292",
+          "name": "177.4 anthropic/claude-sonnet-4-6 shell_call replay renders commands and output - PR #7292",
           "request": {
             "method": "POST",
             "header": [
@@ -210997,7 +211012,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-5\",\n  \"max_output_tokens\": 80,\n  \"input\": [\n    { \"role\": \"user\", \"content\": \"Run the shell command for this task.\" },\n    {\n      \"type\": \"shell_call\",\n      \"id\": \"sh_0c7ec83a3f9f79b9006aba4e8d2aa887d1846340548460f6c4\",\n      \"call_id\": \"call_MNMSVtf0On9YFk4qVS1Jwiry\",\n      \"status\": \"completed\",\n      \"action\": { \"commands\": [\"echo SHELLCMD7292\"] }\n    },\n    {\n      \"type\": \"shell_call_output\",\n      \"call_id\": \"call_MNMSVtf0On9YFk4qVS1Jwiry\",\n      \"output\": [\n        { \"stdout\": \"SHELLOUT7292\\n\", \"stderr\": \"\", \"outcome\": { \"type\": \"exit\", \"exit_code\": 0 } }\n      ]\n    },\n    { \"role\": \"user\", \"content\": \"What did that command print? Reply with the exact text.\" }\n  ]\n}"
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-6\",\n  \"max_output_tokens\": 80,\n  \"input\": [\n    { \"role\": \"user\", \"content\": \"Run the shell command for this task.\" },\n    {\n      \"type\": \"shell_call\",\n      \"id\": \"sh_0c7ec83a3f9f79b9006aba4e8d2aa887d1846340548460f6c4\",\n      \"call_id\": \"call_MNMSVtf0On9YFk4qVS1Jwiry\",\n      \"status\": \"completed\",\n      \"action\": { \"commands\": [\"echo SHELLCMD7292\"] }\n    },\n    {\n      \"type\": \"shell_call_output\",\n      \"call_id\": \"call_MNMSVtf0On9YFk4qVS1Jwiry\",\n      \"output\": [\n        { \"stdout\": \"SHELLOUT7292\\n\", \"stderr\": \"\", \"outcome\": { \"type\": \"exit\", \"exit_code\": 0 } }\n      ]\n    },\n    { \"role\": \"user\", \"content\": \"What did that command print? Reply with the exact text.\" }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -211049,7 +211064,7 @@
           ]
         },
         {
-          "name": "177.5 anthropic/claude-sonnet-4-5 programmatic caller becomes code_execution_20260120 - PR #7293",
+          "name": "177.5 anthropic/claude-sonnet-4-6 programmatic caller becomes code_execution_20260120 - PR #7293",
           "request": {
             "method": "POST",
             "header": [
@@ -211064,7 +211079,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-5\",\n  \"max_output_tokens\": 256,\n  \"input\": \"Write Python that calls get_price for 'AAPL' and prints the result.\",\n  \"tools\": [\n    { \"type\": \"code_interpreter\", \"container\": { \"type\": \"auto\" } },\n    {\n      \"type\": \"function\",\n      \"name\": \"get_price\",\n      \"description\": \"Get the current price for a stock ticker.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": { \"ticker\": { \"type\": \"string\" } },\n        \"required\": [\"ticker\"],\n        \"additionalProperties\": false\n      },\n      \"allowed_callers\": [\"programmatic\"]\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-6\",\n  \"max_output_tokens\": 256,\n  \"input\": \"Write Python that calls get_price for 'AAPL' and prints the result.\",\n  \"tools\": [\n    { \"type\": \"code_interpreter\", \"container\": { \"type\": \"auto\" } },\n    {\n      \"type\": \"function\",\n      \"name\": \"get_price\",\n      \"description\": \"Get the current price for a stock ticker.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": { \"ticker\": { \"type\": \"string\" } },\n        \"required\": [\"ticker\"],\n        \"additionalProperties\": false\n      },\n      \"allowed_callers\": [\"programmatic\"]\n    }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -211183,7 +211198,7 @@
           ]
         },
         {
-          "name": "177.7 anthropic/claude-sonnet-4-5 mcp toolset drops allowed_callers instead of failing - PR #7293",
+          "name": "177.7 anthropic/claude-sonnet-4-6 mcp toolset drops allowed_callers instead of failing - PR #7293",
           "request": {
             "method": "POST",
             "header": [
@@ -211198,7 +211213,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-5\",\n  \"max_output_tokens\": 128,\n  \"input\": \"In one sentence, what is the deepwiki MCP server for?\",\n  \"tools\": [\n    { \"type\": \"code_interpreter\", \"container\": { \"type\": \"auto\" } },\n    {\n      \"type\": \"mcp\",\n      \"server_label\": \"deepwiki\",\n      \"server_url\": \"https://mcp.deepwiki.com/mcp\",\n      \"require_approval\": \"never\",\n      \"allowed_callers\": [\"programmatic\"]\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-6\",\n  \"max_output_tokens\": 128,\n  \"input\": \"In one sentence, what is the deepwiki MCP server for?\",\n  \"tools\": [\n    { \"type\": \"code_interpreter\", \"container\": { \"type\": \"auto\" } },\n    {\n      \"type\": \"mcp\",\n      \"server_label\": \"deepwiki\",\n      \"server_url\": \"https://mcp.deepwiki.com/mcp\",\n      \"require_approval\": \"never\",\n      \"allowed_callers\": [\"programmatic\"]\n    }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -211376,7 +211391,7 @@
           ]
         },
         {
-          "name": "177.10 anthropic/claude-sonnet-4-5 apply_patch_call replay renders its operation - PR #7301",
+          "name": "177.10 anthropic/claude-sonnet-4-6 apply_patch_call replay renders its operation - PR #7301",
           "request": {
             "method": "POST",
             "header": [
@@ -211391,7 +211406,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-5\",\n  \"max_output_tokens\": 80,\n  \"input\": [\n    { \"role\": \"user\", \"content\": \"Create the file for this task.\" },\n    {\n      \"type\": \"apply_patch_call\",\n      \"id\": \"apc_054da914d98d8080006aba4e8f801487d19b3c559f1a8ff0f9\",\n      \"call_id\": \"call_OhbEqFoiKuPF755zLe78FJaT\",\n      \"status\": \"completed\",\n      \"operation\": { \"type\": \"create_file\", \"path\": \"greet-7301.txt\", \"diff\": \"+PATCHBODY7301\\n\" }\n    },\n    {\n      \"type\": \"apply_patch_call_output\",\n      \"call_id\": \"call_OhbEqFoiKuPF755zLe78FJaT\",\n      \"status\": \"completed\",\n      \"output\": \"Done\"\n    },\n    { \"role\": \"user\", \"content\": \"What file did you create? Name only.\" }\n  ]\n}"
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-6\",\n  \"max_output_tokens\": 80,\n  \"input\": [\n    { \"role\": \"user\", \"content\": \"Create the file for this task.\" },\n    {\n      \"type\": \"apply_patch_call\",\n      \"id\": \"apc_054da914d98d8080006aba4e8f801487d19b3c559f1a8ff0f9\",\n      \"call_id\": \"call_OhbEqFoiKuPF755zLe78FJaT\",\n      \"status\": \"completed\",\n      \"operation\": { \"type\": \"create_file\", \"path\": \"greet-7301.txt\", \"diff\": \"+PATCHBODY7301\\n\" }\n    },\n    {\n      \"type\": \"apply_patch_call_output\",\n      \"call_id\": \"call_OhbEqFoiKuPF755zLe78FJaT\",\n      \"status\": \"completed\",\n      \"output\": \"Done\"\n    },\n    { \"role\": \"user\", \"content\": \"What file did you create? Name only.\" }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -211441,7 +211456,7 @@
           ]
         },
         {
-          "name": "177.11 anthropic/claude-sonnet-4-5 failed apply_patch_call_output replays its error - PR #7301",
+          "name": "177.11 anthropic/claude-sonnet-4-6 failed apply_patch_call_output replays its error - PR #7301",
           "request": {
             "method": "POST",
             "header": [
@@ -211456,7 +211471,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-5\",\n  \"max_output_tokens\": 80,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Apply the patch for this task.\"\n    },\n    {\n      \"type\": \"apply_patch_call\",\n      \"id\": \"apc_054da914d98d8080006aba4e8f801487d19b3c55aa\",\n      \"call_id\": \"call_FailedPatch7301\",\n      \"status\": \"completed\",\n      \"operation\": {\n        \"type\": \"create_file\",\n        \"path\": \"failpatch-7301.txt\",\n        \"diff\": \"+PATCHBODY7301\\n\"\n      }\n    },\n    {\n      \"type\": \"apply_patch_call_output\",\n      \"call_id\": \"call_FailedPatch7301\",\n      \"status\": \"failed\",\n      \"error\": \"PATCHFAIL7301 context lines did not match\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Did the edit succeed? One word.\"\n    }\n  ]\n}"
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-6\",\n  \"max_output_tokens\": 80,\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Apply the patch for this task.\"\n    },\n    {\n      \"type\": \"apply_patch_call\",\n      \"id\": \"apc_054da914d98d8080006aba4e8f801487d19b3c55aa\",\n      \"call_id\": \"call_FailedPatch7301\",\n      \"status\": \"completed\",\n      \"operation\": {\n        \"type\": \"create_file\",\n        \"path\": \"failpatch-7301.txt\",\n        \"diff\": \"+PATCHBODY7301\\n\"\n      }\n    },\n    {\n      \"type\": \"apply_patch_call_output\",\n      \"call_id\": \"call_FailedPatch7301\",\n      \"status\": \"failed\",\n      \"error\": \"PATCHFAIL7301 context lines did not match\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Did the edit succeed? One word.\"\n    }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -211593,7 +211608,7 @@
           ]
         },
         {
-          "name": "177.13 anthropic/claude-sonnet-4-5 apply_patch_call_output before function_call_output keeps tool_result first - PR #7301",
+          "name": "177.13 anthropic/claude-sonnet-4-6 apply_patch_call_output before function_call_output keeps tool_result first - PR #7301",
           "request": {
             "method": "POST",
             "header": [
@@ -211608,7 +211623,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-5\",\n  \"max_output_tokens\": 80,\n  \"tools\": [\n    { \"type\": \"function\", \"name\": \"get_time\", \"description\": \"Get the current time.\", \"parameters\": { \"type\": \"object\", \"properties\": {} } }\n  ],\n  \"input\": [\n    { \"role\": \"user\", \"content\": \"What time is it? Also create hello.txt.\" },\n    { \"type\": \"function_call\", \"call_id\": \"call_time_7301\", \"name\": \"get_time\", \"arguments\": \"{}\" },\n    {\n      \"type\": \"apply_patch_call\",\n      \"call_id\": \"call_patch_7301\",\n      \"status\": \"completed\",\n      \"operation\": { \"type\": \"create_file\", \"path\": \"hello-7301.txt\", \"diff\": \"+hi\\n\" }\n    },\n    { \"type\": \"apply_patch_call_output\", \"call_id\": \"call_patch_7301\", \"status\": \"completed\", \"output\": \"Created hello-7301.txt\" },\n    { \"type\": \"function_call_output\", \"call_id\": \"call_time_7301\", \"output\": \"12:00\" }\n  ]\n}"
+              "raw": "{\n  \"model\": \"anthropic/claude-sonnet-4-6\",\n  \"max_output_tokens\": 80,\n  \"tools\": [\n    { \"type\": \"function\", \"name\": \"get_time\", \"description\": \"Get the current time.\", \"parameters\": { \"type\": \"object\", \"properties\": {} } }\n  ],\n  \"input\": [\n    { \"role\": \"user\", \"content\": \"What time is it? Also create hello.txt.\" },\n    { \"type\": \"function_call\", \"call_id\": \"call_time_7301\", \"name\": \"get_time\", \"arguments\": \"{}\" },\n    {\n      \"type\": \"apply_patch_call\",\n      \"call_id\": \"call_patch_7301\",\n      \"status\": \"completed\",\n      \"operation\": { \"type\": \"create_file\", \"path\": \"hello-7301.txt\", \"diff\": \"+hi\\n\" }\n    },\n    { \"type\": \"apply_patch_call_output\", \"call_id\": \"call_patch_7301\", \"status\": \"completed\", \"output\": \"Created hello-7301.txt\" },\n    { \"type\": \"function_call_output\", \"call_id\": \"call_time_7301\", \"output\": \"12:00\" }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -211951,7 +211966,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"gemini/gemini-2.5-flash\",\n  \"input\": \"First say in one sentence what you will do. Then run Python code that prints the sum of the first 10 primes. Then state the answer in one sentence.\",\n  \"tools\": [\n    {\n      \"type\": \"code_interpreter\",\n      \"container\": {\n        \"type\": \"auto\"\n      }\n    }\n  ],\n  \"stream\": true,\n  \"max_output_tokens\": 1024\n}"
+              "raw": "{\n  \"model\": \"gemini/gemini-3.8-flash\",\n  \"input\": \"First say in one sentence what you will do. Then run Python code that prints the sum of the first 10 primes. Then state the answer in one sentence.\",\n  \"tools\": [\n    {\n      \"type\": \"code_interpreter\",\n      \"container\": {\n        \"type\": \"auto\"\n      }\n    }\n  ],\n  \"stream\": true,\n  \"max_output_tokens\": 1024\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/responses",
@@ -255624,7 +255639,7 @@
           }
         },
         {
-          "name": "gemini gemini/does-not-exist-model-123 -> gemini/gemini-2.5-flash fallback /v1/chat/completions reasoning.max_tokens fitted on the fallback attempt - convert params budget",
+          "name": "gemini gemini/does-not-exist-model-123 -> gemini/gemini-3.8-flash fallback /v1/chat/completions reasoning.max_tokens fitted on the fallback attempt - convert params budget",
           "event": [
             {
               "listen": "test",
@@ -255632,7 +255647,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('fallback: served, not rejected for an out-of-range thinking budget', function () {",
-                  "  // Before: the cap was clamped but the budget became cap-1 (65534), above gemini-2.5-flash's",
+                  "  // Before: the cap was clamped but the budget became cap-1 (65534), above gemini-3.8-flash's",
                   "  // 24576 thinking-budget maximum, so Bifrost's own budget validation failed the request.",
                   "  pm.expect(pm.response.code, 'expected 200, got ' + pm.response.code + ': ' + pm.response.text()).to.eql(200);",
                   "});",
@@ -255653,14 +255668,14 @@
                   "  // 100000 of 1000000 is a tenth of the output; the fitted budget keeps that share of the lowered cap.",
                   "  pm.expect(tc.thinkingBudget, 'generationConfig: ' + gcs).to.eql(Math.floor(100000 * gc.maxOutputTokens / 1000000));",
                   "});",
-                  "pm.test('fallback: thinkingBudget inside gemini-2.5-flash range and under the cap', function () {",
+                  "pm.test('fallback: thinkingBudget inside gemini-3.8-flash range and under the cap', function () {",
                   "  pm.expect(tc.thinkingBudget, 'generationConfig: ' + gcs).to.be.within(1, 24576);",
                   "  pm.expect(tc.thinkingBudget, 'generationConfig: ' + gcs).to.be.below(gc.maxOutputTokens);",
                   "});",
                   "pm.test('Fallback attempt served the request (convert params budget)', function () {",
                   "  var ri = (body.extra_fields || {}).routing_info || {};",
                   "  pm.expect(ri.is_fallback, 'primary did not fall back: ' + JSON.stringify(body.extra_fields || {})).to.eql(true);",
-                  "  pm.expect(body.model || ri.model || '', 'served by an unexpected model: ' + pm.response.text().slice(0, 400)).to.match(/gemini-2\\.5-flash/);",
+                  "  pm.expect(body.model || ri.model || '', 'served by an unexpected model: ' + pm.response.text().slice(0, 400)).to.match(/gemini-3\\.8-flash/);",
                   "});",
                   "pm.test('Chat message carries text (convert params budget)', function () {",
                   "  var msg = body.choices && body.choices[0] && body.choices[0].message;",
@@ -255689,7 +255704,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"gemini/does-not-exist-model-123\",\"fallbacks\":[\"gemini/gemini-2.5-flash\"],\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok\"}],\"max_tokens\":1000000,\"reasoning\":{\"max_tokens\":100000}}"
+              "raw": "{\"model\":\"gemini/does-not-exist-model-123\",\"fallbacks\":[\"gemini/gemini-3.8-flash\"],\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok\"}],\"max_tokens\":1000000,\"reasoning\":{\"max_tokens\":100000}}"
             },
             "url": {
               "raw": "{{baseUrl}}/v1/chat/completions",
@@ -265635,7 +265650,7 @@
           }
         },
         {
-          "name": "bedrock/us.amazon.nova-pro-v1:0 /v1/chat/completions root oneOf forwarded unchanged (non-Claude) - tool-schema-compat",
+          "name": "bedrock/us.amazon.nova-pro-v1:0 /v1/chat/completions root oneOf reaches Nova flattened (non-Claude) - tool-schema-compat",
           "event": [
             {
               "listen": "test",
@@ -265643,14 +265658,15 @@
                 "type": "text/javascript",
                 "exec": [
                   "var text = pm.response.text() || '';",
-                  "pm.test('Nova accepts the root oneOf tool schema', function () {",
+                  "pm.test('Nova accepts the tool schema', function () {",
                   "  pm.expect(pm.response.code, 'failed: ' + text).to.equal(200);",
                   "});",
-                  "pm.test('Non-Claude Converse toolSpec keeps the root oneOf', function () {",
+                  "pm.test('Non-Claude Converse toolSpec gets the root oneOf flattened into one object', function () {",
                   "  var raw = pm.response.json().extra_fields.raw_request;",
                   "  if (typeof raw === 'string') { raw = JSON.parse(raw); }",
                   "  var schema = raw.toolConfig.tools[0].toolSpec.inputSchema.json;",
-                  "  pm.expect(schema.oneOf, 'raw_request: ' + JSON.stringify(raw)).to.be.an('array').with.lengthOf(2);",
+                  "  pm.expect(schema.oneOf, 'Nova answers 424 to a root union: ' + JSON.stringify(raw)).to.equal(undefined);",
+                  "  pm.expect(schema.properties, 'flattened schema lost its properties: ' + JSON.stringify(schema)).to.be.an('object').that.is.not.empty;",
                   "});"
                 ]
               }
@@ -274322,7 +274338,7 @@
           }
         },
         {
-          "name": "anthropic/claude-sonnet-4-5 /anthropic/v1/messages replay of client tool_use named web_search/web_fetch keeps tool_result paired - #8078",
+          "name": "anthropic/claude-sonnet-4-6 /anthropic/v1/messages replay of client tool_use named web_search/web_fetch keeps tool_result paired - #8078",
           "event": [
             {
               "listen": "test",
@@ -274350,7 +274366,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"model\":\"anthropic/claude-sonnet-4-5\",\"max_tokens\":64,\"tools\":[{\"name\":\"web_search\",\"description\":\"Client-defined search function\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}},{\"name\":\"web_fetch\",\"description\":\"Client-defined fetch function\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}}}}],\"messages\":[{\"role\":\"user\",\"content\":\"Search for bifrost and fetch https://example.com, then summarize in one word.\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_client_ws\",\"name\":\"web_search\",\"input\":{\"query\":\"bifrost\"}},{\"type\":\"tool_use\",\"id\":\"toolu_client_wf\",\"name\":\"web_fetch\",\"input\":{\"url\":\"https://example.com\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_client_ws\",\"content\":\"Bifrost is an AI gateway.\"},{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_client_wf\",\"content\":\"Example Domain\"}]}]}"
+              "raw": "{\"model\":\"anthropic/claude-sonnet-4-6\",\"max_tokens\":64,\"tools\":[{\"name\":\"web_search\",\"description\":\"Client-defined search function\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}},{\"name\":\"web_fetch\",\"description\":\"Client-defined fetch function\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}}}}],\"messages\":[{\"role\":\"user\",\"content\":\"Search for bifrost and fetch https://example.com, then summarize in one word.\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_client_ws\",\"name\":\"web_search\",\"input\":{\"query\":\"bifrost\"}},{\"type\":\"tool_use\",\"id\":\"toolu_client_wf\",\"name\":\"web_fetch\",\"input\":{\"url\":\"https://example.com\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_client_ws\",\"content\":\"Bifrost is an AI gateway.\"},{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_client_wf\",\"content\":\"Example Domain\"}]}]}"
             },
             "url": {
               "raw": "{{baseUrl}}/anthropic/v1/messages",
@@ -333503,7 +333519,7 @@
           ]
         },
         {
-          "name": "342.4 gemini gemini-2.5-flash /genai generateContent parallel same-name calls without ids (genai missing call ids)",
+          "name": "342.4 gemini gemini-3.8-flash /genai generateContent parallel same-name calls without ids (genai missing call ids)",
           "request": {
             "method": "POST",
             "header": [
@@ -333518,10 +333534,10 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Read a.txt and b.txt, then reply with both file contents verbatim.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"model\",\n      \"parts\": [\n        {\n          \"functionCall\": {\n            \"name\": \"read_file\",\n            \"args\": {\n              \"Path\": \"a.txt\"\n            }\n          }\n        },\n        {\n          \"functionCall\": {\n            \"name\": \"read_file\",\n            \"args\": {\n              \"Path\": \"b.txt\"\n            }\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"functionResponse\": {\n            \"name\": \"read_file\",\n            \"response\": {\n              \"output\": \"1: FIRST_FILE_AAA\"\n            }\n          }\n        },\n        {\n          \"functionResponse\": {\n            \"name\": \"read_file\",\n            \"response\": {\n              \"output\": \"1: SECOND_FILE_BBB\"\n            }\n          }\n        },\n        {\n          \"text\": \"Both files have been read above. Answer now from these results; do not call read_file again.\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"functionDeclarations\": [\n        {\n          \"name\": \"read_file\",\n          \"description\": \"Read a file\",\n          \"parameters\": {\n            \"type\": \"OBJECT\",\n            \"properties\": {\n              \"Path\": {\n                \"type\": \"STRING\"\n              }\n            },\n            \"required\": [\n              \"Path\"\n            ]\n          }\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 200\n  }\n}"
+              "raw": "{\n  \"contents\": [\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"text\": \"Read a.txt and b.txt, then reply with both file contents verbatim.\"\n        }\n      ]\n    },\n    {\n      \"role\": \"model\",\n      \"parts\": [\n        {\n          \"functionCall\": {\n            \"name\": \"read_file\",\n            \"args\": {\n              \"Path\": \"a.txt\"\n            }\n          },\n          \"thoughtSignature\": \"skip_thought_signature_validator\"\n        },\n        {\n          \"functionCall\": {\n            \"name\": \"read_file\",\n            \"args\": {\n              \"Path\": \"b.txt\"\n            }\n          }\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"parts\": [\n        {\n          \"functionResponse\": {\n            \"name\": \"read_file\",\n            \"response\": {\n              \"output\": \"1: FIRST_FILE_AAA\"\n            }\n          }\n        },\n        {\n          \"functionResponse\": {\n            \"name\": \"read_file\",\n            \"response\": {\n              \"output\": \"1: SECOND_FILE_BBB\"\n            }\n          }\n        },\n        {\n          \"text\": \"Both files have been read above. Answer now from these results; do not call read_file again.\"\n        }\n      ]\n    }\n  ],\n  \"tools\": [\n    {\n      \"functionDeclarations\": [\n        {\n          \"name\": \"read_file\",\n          \"description\": \"Read a file\",\n          \"parameters\": {\n            \"type\": \"OBJECT\",\n            \"properties\": {\n              \"Path\": {\n                \"type\": \"STRING\"\n              }\n            },\n            \"required\": [\n              \"Path\"\n            ]\n          }\n        }\n      ]\n    }\n  ],\n  \"generationConfig\": {\n    \"maxOutputTokens\": 200\n  }\n}"
             },
             "url": {
-              "raw": "{{baseUrl}}/genai/v1beta/models/gemini/gemini-2.5-flash:generateContent",
+              "raw": "{{baseUrl}}/genai/v1beta/models/gemini/gemini-3.8-flash:generateContent",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -333530,7 +333546,7 @@
                 "v1beta",
                 "models",
                 "gemini",
-                "gemini-2.5-flash:generateContent"
+                "gemini-3.8-flash:generateContent"
               ]
             }
           },
@@ -348824,7 +348840,7 @@
       "description": "A key alias is a client-facing name for a provider model (here deepseek-v4-flash-anthropic stands for deepseek-v4-flash). Key aliases are resolved only at key selection, after governance has checked the request, so governance compared the alias name against allowed_models and refused a request for the alias even when the virtual key allowed the model it stands for (403 model_blocked, #6620). The check now also accepts a name that every enabled key of the provider maps to an allowed model; a key without the alias would send the name through as written, so one key mapping it is not enough, and the match is one way. A virtual key allows only deepseek-v4-flash. Requesting the alias of that model must be admitted; requesting the model by name still is; requesting the alias of a model the key does not allow (deepseek-v4-pro-anthropic) must still be refused with model_blocked. Red before the change: the alias request returned 403 model_blocked. The cases make two small live DeepSeek calls, and the run-scoped virtual key is deleted at the end.",
       "item": [
         {
-          "name": "deepseek alias-allowlist setup: create a virtual key that allows only deepseek-v4-flash - alias-allowlist - #6620",
+          "name": "deepseek alias-allowlist setup: create a virtual key that allows only deepseek-flash - alias-allowlist - #6620",
           "event": [
             {
               "listen": "prerequest",
@@ -348889,7 +348905,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\"name\":\"{{aliasAllowVkName}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"deepseek\",\"key_ids\":[\"*\"],\"allowed_models\":[\"deepseek-v4-flash\"]}]}",
+              "raw": "{\"name\":\"{{aliasAllowVkName}}\",\"is_active\":true,\"provider_configs\":[{\"provider\":\"deepseek\",\"key_ids\":[\"*\"],\"allowed_models\":[\"deepseek-flash\"]}]}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -348952,7 +348968,7 @@
           }
         },
         {
-          "name": "deepseek/deepseek-v4-flash is still admitted by name (control) - alias-allowlist - #6620",
+          "name": "deepseek/deepseek-flash is still admitted by name (control) - alias-allowlist - #6620",
           "event": [
             {
               "listen": "prerequest",
@@ -348993,7 +349009,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"deepseek/deepseek-v4-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 1000,\n  \"reasoning\": {\n    \"effort\": \"none\"\n  }\n}",
+              "raw": "{\n  \"model\": \"deepseek/deepseek-flash\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in exactly one word.\"\n    }\n  ],\n  \"max_tokens\": 1000,\n  \"reasoning\": {\n    \"effort\": \"none\"\n  }\n}",
               "options": {
                 "raw": {
                   "language": "json"

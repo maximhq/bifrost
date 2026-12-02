@@ -892,6 +892,10 @@
               "model_id": "deepseek-flash",
               "use_anthropic_endpoints": true
             },
+            "deepseek-v4-flash-served-anthropic": {
+              "model_id": "deepseek-v4-flash",
+              "use_anthropic_endpoints": true
+            },
             "deepseek-v4-pro-anthropic": {
               "model_id": "deepseek-v4-pro",
               "use_anthropic_endpoints": true
