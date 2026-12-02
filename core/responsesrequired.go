@@ -49,10 +49,23 @@ func chatServableViaResponses(ctx *schemas.BifrostContext, provider schemas.Prov
 }
 
 // routeLearnedChatViaResponses marks a chat request for the Responses conversion
-// when an earlier request proved its provider and model need it.
+// when an earlier request proved its provider and model need it. Until a first
+// model is learned it only reads a flag, so most deployments never pay the lookup.
 func (bifrost *Bifrost) routeLearnedChatViaResponses(ctx *schemas.BifrostContext, provider schemas.Provider, req *schemas.BifrostChatRequest) {
+	if !bifrost.responsesOnlyChatLearned.Load() {
+		return
+	}
 	if _, learned := bifrost.responsesOnlyChatModels.Load(responsesOnlyChatModel{provider.GetProviderKey(), req.Model}); learned && chatServableViaResponses(ctx, provider, req) {
 		ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, schemas.ResponsesRequest)
+	}
+}
+
+// learnResponsesOnlyChatModel remembers a provider and model whose chat requests
+// go through the Responses API.
+func (bifrost *Bifrost) learnResponsesOnlyChatModel(provider schemas.ModelProvider, model string) {
+	if _, loaded := bifrost.responsesOnlyChatModels.LoadOrStore(responsesOnlyChatModel{provider, model}, struct{}{}); !loaded {
+		bifrost.responsesOnlyChatLearned.Store(true)
+		bifrost.logger.Info("model %s (%s) requires the Responses API for this chat request; serving its chat requests through Responses", model, provider)
 	}
 }
 
@@ -65,9 +78,7 @@ func (bifrost *Bifrost) replayChatViaResponses(ctx *schemas.BifrostContext, prov
 	if !isResponsesRequiredError(err) || !chatServableViaResponses(ctx, provider, req) {
 		return false
 	}
-	if _, loaded := bifrost.responsesOnlyChatModels.LoadOrStore(responsesOnlyChatModel{provider.GetProviderKey(), req.Model}, struct{}{}); !loaded {
-		bifrost.logger.Info("model %s (%s) requires the Responses API for this chat request; serving its chat requests through Responses", req.Model, provider.GetProviderKey())
-	}
+	bifrost.learnResponsesOnlyChatModel(provider.GetProviderKey(), req.Model)
 	ctx.SetValue(schemas.BifrostContextKeyChangeRequestType, schemas.ResponsesRequest)
 	return true
 }

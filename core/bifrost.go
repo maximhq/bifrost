@@ -149,6 +149,7 @@ type Bifrost struct {
 	providerLifecycleMu        sync.RWMutex                          // prevents provider updates from racing with shutdown cleanup waits
 	providerMutexes            sync.Map                              // mutexes for each provider to prevent concurrent updates (thread-safe)
 	responsesOnlyChatModels    sync.Map                              // provider+model pairs whose chat requests go through the Responses API, learned from provider 400s
+	responsesOnlyChatLearned   atomic.Bool                           // set once responsesOnlyChatModels holds an entry; chat dispatch skips the lookup until then
 	channelMessagePool         sync.Pool                             // Pool for ChannelMessage objects, initial pool size is set in Init
 	responseChannelPool        sync.Pool                             // Pool for response channels, initial pool size is set in Init
 	errorChannelPool           sync.Pool                             // Pool for error channels, initial pool size is set in Init
