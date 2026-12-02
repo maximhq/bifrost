@@ -1,0 +1,72 @@
+---
+title: "IteraCompute"
+description: "IteraCompute API integration guide - unified OpenAI-compatible gateway for Claude, GPT, Gemini, DeepSeek, Qwen, Kimi, MiniMax, and GLM models"
+icon: "i"
+---
+
+## Overview
+
+[IteraCompute](https://iteracompute.com/) is a unified OpenAI-compatible AI model gateway (`https://api.iteracompute.com`) providing pay-as-you-go access to frontier LLMs under a single API key. Key characteristics:
+
+- **OpenAI Chat Completions & Responses API** — Native `/v1/chat/completions` and `/v1/responses` support with streaming (SSE) and usage reporting
+- **Dynamic model catalog** — Live model discovery via `GET /v1/models` (`Auto`, Claude 5.5 / Fable 5, GPT-6 / 6.1 / 6.2, Gemini 4 / 3.8, DeepSeek V4 / V4.1, Qwen 4 / 3.8 / 3.7, Kimi K3 / K2.x, MiniMax M3, GLM-5.3)
+- **Tool calling & reasoning** — Full function calling, structured outputs, and reasoning effort controls
+
+### Supported Operations
+
+| Operation | Non-Streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/v1/responses` |
+| List Models | ✅ | - | `/v1/models` |
+| Text Completions | ❌ | ❌ | - |
+| Embeddings | ❌ | - | - |
+| Image Generation | ❌ | ❌ | - |
+| Speech (TTS) | ❌ | ❌ | - |
+| Transcriptions (STT) | ❌ | ❌ | - |
+| Files / Batch | ❌ | ❌ | - |
+
+## Setup & Configuration
+
+<Tabs>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "iteracompute": {
+      "keys": [
+        {
+          "name": "iteracompute-key-1",
+          "value": "env.ITERACOMPUTE_API_KEY",
+          "models": ["*"],
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.IteraCompute:
+    return []schemas.Key{
+        {
+            Value:  *schemas.NewSecretVar("env.ITERACOMPUTE_API_KEY"),
+            Models: []string{"*"},
+            Weight: 1.0,
+        },
+    }, nil
+```
+
+</Tab>
+</Tabs>
+
+## References
+
+- [IteraCompute Models & Pricing](https://iteracompute.com/models/)
+- [IteraCompute Pricing Overview](https://iteracompute.com/pricing/)
+- Live catalog: `https://api.iteracompute.com/v1/models`
