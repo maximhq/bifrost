@@ -2946,7 +2946,7 @@ func nativeOutputConfig(ctx *schemas.BifrostContext, model string, schema json.R
 	} else if gjson.GetBytes(schema, "type").String() != "object" {
 		// Non-Claude models answer a non-object schema with unconstrained text.
 		return nil
-	} else if bytes.Contains(schema, []byte(`"$ref"`)) && !localRefsResolve(gjson.ParseBytes(schema)) {
+	} else if !localRefsResolve(gjson.ParseBytes(schema)) {
 		return nil
 	} else if schemas.IsOpenAIModelFamily(ctx, model) && !gptStrictSchemaAccepted(gjson.ParseBytes(schema)) {
 		return nil
@@ -3080,7 +3080,7 @@ func prepareClaudeNativeSchema(schema []byte, load claudeSchemaLoad) ([]byte, bo
 	}
 	walk := claudeSchemaWalk{schema: schema}
 	if !walk.node(root, root.Get("properties").Exists()) || walk.optional+load.optional > claudeSchemaMaxOptionalProperties ||
-		walk.unions+load.unions > claudeSchemaMaxUnionProperties || (bytes.Contains(schema, []byte(`"$ref"`)) && schemaRefsRejected(root)) {
+		walk.unions+load.unions > claudeSchemaMaxUnionProperties || schemaRefsRejected(root) {
 		return nil, false
 	}
 	if len(walk.closeAt) == 0 {
@@ -3312,6 +3312,9 @@ func isObjectSchema(typ, properties gjson.Result) bool {
 // schemaRefsRejected reports whether a $ref is one Claude rejects: anything but a literal
 // #/$defs/<name> or #/definitions/<name> entry (verified live), or a recursive one.
 func schemaRefsRejected(root gjson.Result) bool {
+	if !strings.Contains(root.Raw, `"$ref"`) {
+		return false
+	}
 	defs := map[string]gjson.Result{}
 	for _, container := range []string{"$defs", "definitions"} {
 		root.Get(gjson.Escape(container)).ForEach(func(name, def gjson.Result) bool {
@@ -3322,54 +3325,24 @@ func schemaRefsRejected(root gjson.Result) bool {
 			return true
 		})
 	}
-	var rootRefs []string
-	collectSchemaRefs(root, &rootRefs)
-	for _, ref := range rootRefs {
+	for _, ref := range schemas.CollectToolSchemaReferences(root) {
 		if _, known := defs[ref]; !known {
 			return true
 		}
 	}
 	edges := make(map[string][]string, len(defs))
 	for ref, def := range defs {
-		var refs []string
-		collectSchemaRefs(def, &refs)
-		edges[ref] = refs
+		edges[ref] = schemas.CollectToolSchemaReferences(def)
 	}
-	const (
-		visiting = 1
-		done     = 2
-	)
-	state := map[string]int{}
-	var cyclic func(string) bool
-	cyclic = func(ref string) bool {
-		switch state[ref] {
-		case visiting:
-			return true
-		case done:
-			return false
-		}
-		state[ref] = visiting
-		for _, next := range edges[ref] {
-			if _, known := defs[next]; known && cyclic(next) {
-				return true
-			}
-		}
-		state[ref] = done
-		return false
-	}
-	for ref := range defs {
-		if cyclic(ref) {
-			return true
-		}
-	}
-	return false
+	return schemas.ToolSchemaReferenceGraphHasCycle(edges)
 }
 
 // localRefsResolve reports whether every $ref is a local JSON Pointer that resolves within root.
 func localRefsResolve(root gjson.Result) bool {
-	var refs []string
-	collectSchemaRefs(root, &refs)
-	for _, ref := range refs {
+	if !strings.Contains(root.Raw, `"$ref"`) {
+		return true
+	}
+	for _, ref := range schemas.CollectToolSchemaReferences(root) {
 		if ref == "#" {
 			continue
 		}
@@ -3385,18 +3358,6 @@ func localRefsResolve(root gjson.Result) bool {
 		}
 	}
 	return true
-}
-
-// collectSchemaRefs appends every $ref string found under n.
-func collectSchemaRefs(n gjson.Result, refs *[]string) {
-	n.ForEach(func(k, v gjson.Result) bool {
-		if k.String() == "$ref" && v.Type == gjson.String {
-			*refs = append(*refs, v.String())
-		} else if v.IsObject() || v.IsArray() {
-			collectSchemaRefs(v, refs)
-		}
-		return true
-	})
 }
 
 // convertResponseFormatToTool converts a response_format parameter to a Bedrock tool

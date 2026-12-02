@@ -1,11 +1,15 @@
 package schemas
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
+
+	"github.com/tidwall/gjson"
 )
 
 // ErrToolSchemaTooComplex reports a root composition FlattenRootComposition will not expand.
@@ -281,6 +285,19 @@ func resolveCompositionRootRef(schema *OrderedMap, defs, definitions *OrderedMap
 	if unescaped, err := url.PathUnescape(ref); err == nil {
 		pointer = unescaped
 	}
+	resolved := resolveToolSchemaDefinitionPointer(pointer, defs, definitions)
+	if resolved == nil {
+		return schema, nil
+	}
+	// A target that is itself a $ref with constraining siblings stops here, so the caller expands
+	// it through the sibling-aware path instead of skipping to the end of the chain.
+	if refSiblings(resolved) != nil {
+		return resolved, nil
+	}
+	return resolveCompositionRootRef(resolved, defs, definitions, seen, depth+1, steps)
+}
+
+func resolveToolSchemaDefinitionPointer(pointer string, defs, definitions *OrderedMap) *OrderedMap {
 	var collection *OrderedMap
 	var name string
 	switch {
@@ -291,26 +308,17 @@ func resolveCompositionRootRef(schema *OrderedMap, defs, definitions *OrderedMap
 		collection = definitions
 		name = strings.TrimPrefix(pointer, "#/definitions/")
 	default:
-		return schema, nil
+		return nil
 	}
-	name, ok = refPointerToken(name)
+	name, ok := refPointerToken(name)
 	if !ok {
-		return schema, nil
+		return nil
 	}
 	value, ok := collection.Get(name)
 	if !ok {
-		return schema, nil
+		return nil
 	}
-	resolved := compositionOrderedMap(value)
-	if resolved == nil {
-		return schema, nil
-	}
-	// A target that is itself a $ref with constraining siblings stops here, so the caller expands
-	// it through the sibling-aware path instead of skipping to the end of the chain.
-	if refSiblings(resolved) != nil {
-		return resolved, nil
-	}
-	return resolveCompositionRootRef(resolved, defs, definitions, seen, depth+1, steps)
+	return compositionOrderedMap(value)
 }
 
 // combineCompositionBranches computes the combinations imposed by two
@@ -562,4 +570,314 @@ func unionCompositionStrings(left, right []string) []string {
 		}
 	}
 	return union
+}
+
+const (
+	maxRecursiveToolSchemaDepth = 64
+	maxRecursiveToolSchemaSteps = 1024
+	maxRecursiveToolSchemaBytes = 4 << 20 // definition bytes inlined across all $ref expansions
+)
+
+// BoundRecursiveToolSchemaMaps expands local references through additionalProperties
+// to a finite depth when an anyOf supplies a terminating branch. It returns the
+// original bytes when the schema cannot be safely rewritten.
+func BoundRecursiveToolSchemaMaps(raw []byte) []byte {
+	if !bytes.Contains(raw, []byte(`"$ref"`)) {
+		return raw
+	}
+	var root OrderedMap
+	if err := Unmarshal(raw, &root); err != nil {
+		return raw
+	}
+	walk := recursiveMapSchemaWalk{
+		root:        &root,
+		path:        make(map[*OrderedMap]recursiveMapSchemaRef),
+		sizes:       make(map[*OrderedMap]int),
+		remaining:   maxRecursiveToolSchemaSteps,
+		bytesLeft:   maxRecursiveToolSchemaBytes,
+		defs:        rootOrderedMap(&root, "$defs"),
+		definitions: rootOrderedMap(&root, "definitions"),
+	}
+	// If a finite rewrite would exceed the budget, lose a required branch or leave a
+	// dangling $ref, let the provider validate the original.
+	expanded := walk.expand(&root, 0, recursiveSchemaEdges{})
+	if !walk.bounded || walk.exhausted || expanded == nil || !toolSchemaRewritable(gjson.ParseBytes(raw)) {
+		return raw
+	}
+	out, err := MarshalSorted(expanded)
+	if err != nil {
+		return raw
+	}
+	if !bytes.Contains(out, []byte(`"$ref"`)) {
+		return out
+	}
+	if _, found := collectToolSchemaReferences(gjson.ParseBytes(out), nil); found {
+		return raw
+	}
+	return out
+}
+
+type recursiveMapSchemaWalk struct {
+	root              *OrderedMap
+	defs, definitions *OrderedMap
+	path              map[*OrderedMap]recursiveMapSchemaRef // references on the current path only
+	sizes             map[*OrderedMap]int                   // serialized size per expanded definition
+	remaining         int
+	bytesLeft         int
+	oneOf             int // oneOf branches enclosing the current node
+	bounded           bool
+	exhausted         bool // a budget ran out or pruning could broaden a oneOf
+}
+
+type recursiveMapSchemaRef struct {
+	edges    recursiveSchemaEdges
+	repeated bool
+}
+
+// recursiveSchemaEdges counts the additionalProperties and items edges on the current path.
+type recursiveSchemaEdges struct {
+	maps, arrays int
+}
+
+// expand returns nil when a recursive branch must end; an anyOf can discard such a
+// branch if another alternative survives. A loop through items is bounded too, since
+// definitions are dropped, but only a loop through additionalProperties makes the rewrite apply.
+func (w *recursiveMapSchemaWalk) expand(value any, depth int, edges recursiveSchemaEdges) any {
+	w.remaining--
+	if depth > maxRecursiveToolSchemaDepth || w.remaining < 0 {
+		w.exhausted = true
+		return nil
+	}
+	node, ok := value.(*OrderedMap)
+	if !ok {
+		return value
+	}
+	if _, scoped := node.Get("$id"); scoped && node != w.root {
+		return node
+	}
+	if value, ok := node.Get("$ref"); ok {
+		ref, _ := value.(string)
+		target := w.resolve(ref)
+		if target == nil || refSiblings(node) != nil {
+			return node
+		}
+		if w.bytesLeft -= w.size(target); w.bytesLeft < 0 {
+			w.exhausted = true
+			return nil
+		}
+		first, found := w.path[target]
+		w.path[target] = recursiveMapSchemaRef{edges: edges}
+		defer func() {
+			if found {
+				w.path[target] = first
+			} else {
+				delete(w.path, target)
+			}
+		}()
+		if found {
+			if edges.maps+edges.arrays <= first.edges.maps+first.edges.arrays {
+				return node // leave recursion through other schema shapes alone
+			}
+			w.bounded = w.bounded || edges.maps > first.edges.maps
+			if first.repeated {
+				return nil // keep one nested level before choosing a terminal branch
+			}
+			w.path[target] = recursiveMapSchemaRef{edges: edges, repeated: true}
+		}
+		return withRefAnnotations(w.expand(target, depth+1, edges), node)
+	}
+
+	out := NewOrderedMapWithCapacity(node.Len())
+	for _, key := range node.Keys() {
+		child, _ := node.Get(key)
+		switch key {
+		case "$defs", "definitions":
+			continue // all supported local references are inlined
+		case "properties", "patternProperties", "dependentSchemas":
+			group, ok := child.(*OrderedMap)
+			if !ok {
+				break
+			}
+			expanded := NewOrderedMapWithCapacity(group.Len())
+			for _, name := range group.Keys() {
+				property, _ := group.Get(name)
+				schema := w.expand(property, depth+1, edges)
+				if schema == nil {
+					return nil
+				}
+				expanded.Set(name, schema)
+			}
+			child = expanded
+		case "anyOf", "oneOf", "allOf", "prefixItems":
+			branches, ok := child.([]interface{})
+			if !ok {
+				break
+			}
+			if key == "oneOf" {
+				w.oneOf++
+			}
+			expanded := make([]interface{}, 0, len(branches))
+			for _, branch := range branches {
+				if schema := w.expand(branch, depth+1, edges); schema != nil {
+					expanded = append(expanded, schema)
+				} else if key != "anyOf" || w.oneOf > 0 {
+					w.exhausted = w.exhausted || key == "anyOf" // narrowing a oneOf branch can broaden the oneOf
+					expanded = nil
+					break
+				}
+			}
+			if key == "oneOf" {
+				w.oneOf--
+			}
+			if expanded == nil {
+				return nil
+			}
+			if len(expanded) == 0 && len(branches) != 0 {
+				return nil
+			}
+			child = expanded
+		case "additionalProperties", "items", "contains", "propertyNames":
+			next := edges
+			switch key {
+			case "additionalProperties":
+				next.maps++
+			case "items":
+				next.arrays++
+			}
+			if child = w.expand(child, depth+1, next); child == nil {
+				return nil
+			}
+		}
+		out.Set(key, child)
+	}
+	return out
+}
+
+// size returns the serialized size of a definition, computed once per definition.
+func (w *recursiveMapSchemaWalk) size(target *OrderedMap) int {
+	if n, ok := w.sizes[target]; ok {
+		return n
+	}
+	data, err := Marshal(target)
+	n := len(data)
+	if err != nil {
+		n = w.bytesLeft + 1
+	}
+	w.sizes[target] = n
+	return n
+}
+
+// withRefAnnotations copies the annotations written beside a $ref onto its expansion.
+func withRefAnnotations(expanded any, ref *OrderedMap) any {
+	schema, ok := expanded.(*OrderedMap)
+	if !ok || ref.Len() == 1 {
+		return expanded
+	}
+	out := NewOrderedMapWithCapacity(schema.Len() + ref.Len() - 1)
+	schema.Range(func(key string, value interface{}) bool {
+		out.Set(key, value)
+		return true
+	})
+	ref.Range(func(key string, value interface{}) bool {
+		if key != "$ref" {
+			out.Set(key, value)
+		}
+		return true
+	})
+	return out
+}
+
+// toolSchemaRewritable rejects documents a rewrite would alter beyond its references: a $ref that is
+// not a string, or an integer that a float64 decode would round.
+func toolSchemaRewritable(n gjson.Result) bool {
+	ok := true
+	n.ForEach(func(key, value gjson.Result) bool {
+		switch {
+		case key.Str == "$ref" && value.Type != gjson.String:
+			ok = false
+		case value.Type == gjson.Number && !strings.ContainsAny(value.Raw, ".eE"):
+			i, err := strconv.ParseInt(value.Raw, 10, 64)
+			ok = err == nil && i <= 1<<53 && i >= -(1<<53)
+		case value.IsObject() || value.IsArray():
+			ok = toolSchemaRewritable(value)
+		}
+		return ok
+	})
+	return ok
+}
+
+func (w *recursiveMapSchemaWalk) resolve(ref string) *OrderedMap {
+	pointer, err := url.PathUnescape(ref)
+	if err != nil {
+		return nil
+	}
+	return resolveToolSchemaDefinitionPointer(pointer, w.defs, w.definitions)
+}
+
+func rootOrderedMap(root *OrderedMap, key string) *OrderedMap {
+	value, _ := root.Get(key)
+	m, _ := value.(*OrderedMap)
+	return m
+}
+
+// ToolSchemaReferenceGraphHasCycle checks references between known definitions.
+// Edges to unknown definitions are ignored; callers decide which refs are valid.
+func ToolSchemaReferenceGraphHasCycle(edges map[string][]string) bool {
+	const (
+		visiting = 1
+		done     = 2
+	)
+	state := make(map[string]int, len(edges))
+	var cyclic func(string) bool
+	cyclic = func(ref string) bool {
+		switch state[ref] {
+		case visiting:
+			return true
+		case done:
+			return false
+		}
+		state[ref] = visiting
+		for _, next := range edges[ref] {
+			if _, known := edges[next]; known && cyclic(next) {
+				return true
+			}
+		}
+		state[ref] = done
+		return false
+	}
+	for ref := range edges {
+		if cyclic(ref) {
+			return true
+		}
+	}
+	return false
+}
+
+// CollectToolSchemaReferences returns string-valued $ref entries throughout the
+// JSON document, including those inside definitions and annotations.
+func CollectToolSchemaReferences(root gjson.Result) []string {
+	refs, _ := collectToolSchemaReferences(root, nil)
+	return refs
+}
+
+// collectToolSchemaReferences appends string $ref values under n to refs and reports
+// whether any $ref key, string-valued or not, was found.
+func collectToolSchemaReferences(n gjson.Result, refs []string) ([]string, bool) {
+	found := false
+	n.ForEach(func(key, value gjson.Result) bool {
+		if key.Str == "$ref" {
+			found = true
+			if value.Type == gjson.String {
+				refs = append(refs, value.Str)
+				return true
+			}
+		}
+		if value.IsObject() || value.IsArray() {
+			var nested bool
+			refs, nested = collectToolSchemaReferences(value, refs)
+			found = found || nested
+		}
+		return true
+	})
+	return refs, found
 }
