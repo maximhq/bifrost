@@ -4,6 +4,7 @@ package logstore
 import (
 	"encoding/json"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/maximhq/bifrost/framework/objectstore"
 )
@@ -21,7 +22,9 @@ type Config struct {
 	ObjectStorageExcludeFields []string `json:"object_storage_exclude_fields,omitempty"`
 	// ObjectStorageExcludeRequestTypes lists request types (log object_type values) whose logs stay fully in the database and are never offloaded.
 	ObjectStorageExcludeRequestTypes []string `json:"object_storage_exclude_request_types,omitempty"`
-	CaptureClientIP                  bool     `json:"capture_client_ip,omitempty"` // records client_ip on LLM, MCP and relay logs; off by default
+	// ObjectStoragePeers are other nodes' buckets this node reads and deletes from but never writes to, picked per row by object_store_id.
+	ObjectStoragePeers []*objectstore.Config `json:"object_storage_peers,omitempty"`
+	CaptureClientIP    bool                  `json:"capture_client_ip,omitempty"` // records client_ip on LLM, MCP and relay logs; off by default
 }
 
 const (
@@ -69,15 +72,16 @@ func (c *WriterConfig) WithDefaults() WriterConfig {
 func (c *Config) UnmarshalJSON(data []byte) error {
 	// First, unmarshal into a temporary struct to get the basic fields
 	type TempConfig struct {
-		Enabled                          bool                `json:"enabled"`
-		Type                             LogStoreType        `json:"type"`
-		Config                           json.RawMessage     `json:"config"` // Keep as raw JSON
-		RetentionDays                    int                 `json:"retention_days"`
-		Writer                           *WriterConfig       `json:"writer,omitempty"`
-		ObjectStorage                    *objectstore.Config `json:"object_storage,omitempty"`
-		ObjectStorageExcludeFields       []string            `json:"object_storage_exclude_fields,omitempty"`
-		ObjectStorageExcludeRequestTypes []string            `json:"object_storage_exclude_request_types,omitempty"`
-		CaptureClientIP                  bool                `json:"capture_client_ip,omitempty"`
+		Enabled                          bool                  `json:"enabled"`
+		Type                             LogStoreType          `json:"type"`
+		Config                           json.RawMessage       `json:"config"` // Keep as raw JSON
+		RetentionDays                    int                   `json:"retention_days"`
+		Writer                           *WriterConfig         `json:"writer,omitempty"`
+		ObjectStorage                    *objectstore.Config   `json:"object_storage,omitempty"`
+		ObjectStorageExcludeFields       []string              `json:"object_storage_exclude_fields,omitempty"`
+		ObjectStorageExcludeRequestTypes []string              `json:"object_storage_exclude_request_types,omitempty"`
+		ObjectStoragePeers               []*objectstore.Config `json:"object_storage_peers,omitempty"`
+		CaptureClientIP                  bool                  `json:"capture_client_ip,omitempty"`
 	}
 
 	var temp TempConfig
@@ -93,6 +97,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 	c.ObjectStorage = temp.ObjectStorage
 	c.ObjectStorageExcludeFields = temp.ObjectStorageExcludeFields
 	c.ObjectStorageExcludeRequestTypes = temp.ObjectStorageExcludeRequestTypes
+	c.ObjectStoragePeers = temp.ObjectStoragePeers
 	c.CaptureClientIP = temp.CaptureClientIP
 	if !temp.Enabled {
 		c.Config = nil
@@ -125,6 +130,39 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		c.Config = &clickhouseConfig
 	default:
 		return fmt.Errorf("unknown log store type: %s", temp.Type)
+	}
+	return nil
+}
+
+// maxObjectStoreIDLen is the width of the object_store_id column.
+const maxObjectStoreIDLen = 64
+
+// ValidateObjectStoragePeers checks that peers come with a local store and that every store has its own id.
+func (c *Config) ValidateObjectStoragePeers() error {
+	if c.ObjectStorage != nil && utf8.RuneCountInString(c.ObjectStorage.ID) > maxObjectStoreIDLen {
+		return fmt.Errorf("logstore: object_storage.id is longer than %d characters", maxObjectStoreIDLen)
+	}
+	if len(c.ObjectStoragePeers) == 0 {
+		return nil
+	}
+	if c.ObjectStorage == nil {
+		return fmt.Errorf("logstore: object_storage_peers needs object_storage")
+	}
+	if c.ObjectStorage.ID == "" {
+		return fmt.Errorf("logstore: object_storage.id is required when object_storage_peers is set")
+	}
+	seen := map[string]struct{}{c.ObjectStorage.ID: {}}
+	for i, peer := range c.ObjectStoragePeers {
+		if peer == nil || peer.ID == "" {
+			return fmt.Errorf("logstore: object_storage_peers[%d].id is required", i)
+		}
+		if utf8.RuneCountInString(peer.ID) > maxObjectStoreIDLen {
+			return fmt.Errorf("logstore: object_storage_peers[%d].id is longer than %d characters", i, maxObjectStoreIDLen)
+		}
+		if _, dup := seen[peer.ID]; dup {
+			return fmt.Errorf("logstore: object store id %q is used more than once", peer.ID)
+		}
+		seen[peer.ID] = struct{}{}
 	}
 	return nil
 }
