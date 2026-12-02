@@ -1,8 +1,11 @@
 package fixture
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"iter"
 	"net"
 	"net/http"
@@ -228,15 +231,23 @@ type Server struct {
 	headers atomic.Pointer[http.Header]
 
 	recordAuthorizations bool
-	authorizationsMu     sync.Mutex
-	authorizations       []string
+	callsMu              sync.Mutex
+	calls                []Call
+	rejectNext           int
+}
+
+// Call is one protocol call the fixture recorded: its JSON-RPC method ("" when
+// the body names none) and the Authorization header it carried.
+type Call struct {
+	Method        string
+	Authorization string
 }
 
 // Option configures a fixture server.
 type Option func(*Server)
 
-// WithAuthorizationLog records the Authorization header of every protocol
-// call, read back with Authorizations.
+// WithAuthorizationLog records the method and Authorization header of every
+// protocol call, read back with Calls and Authorizations.
 func WithAuthorizationLog() Option {
 	return func(s *Server) { s.recordAuthorizations = true }
 }
@@ -244,9 +255,63 @@ func WithAuthorizationLog() Option {
 // Authorizations returns the Authorization header of every protocol call
 // received so far, in order; empty unless started WithAuthorizationLog.
 func (s *Server) Authorizations() []string {
-	s.authorizationsMu.Lock()
-	defer s.authorizationsMu.Unlock()
-	return slices.Clone(s.authorizations)
+	s.callsMu.Lock()
+	defer s.callsMu.Unlock()
+	out := make([]string, len(s.calls))
+	for i, call := range s.calls {
+		out[i] = call.Authorization
+	}
+	return out
+}
+
+// Calls returns every protocol call received so far, in order, rejected ones
+// included; empty unless started WithAuthorizationLog.
+func (s *Server) Calls() []Call {
+	s.callsMu.Lock()
+	defer s.callsMu.Unlock()
+	return slices.Clone(s.calls)
+}
+
+// RejectNext makes the next n protocol calls answer 401 with
+// WWW-Authenticate: Bearer error="invalid_token", as an agent that refuses the
+// caller's token does, without running them. A non-positive n rejects none.
+func (s *Server) RejectNext(n int) {
+	s.callsMu.Lock()
+	defer s.callsMu.Unlock()
+	s.rejectNext = max(n, 0)
+}
+
+// ResetCalls forgets the recorded calls and any rejections still pending.
+func (s *Server) ResetCalls() {
+	s.callsMu.Lock()
+	defer s.callsMu.Unlock()
+	s.calls, s.rejectNext = nil, 0
+}
+
+// admit records a protocol call when the log is on and reports whether it
+// must be rejected. The JSON-RPC method is read from the body, which is put
+// back for the handler.
+func (s *Server) admit(r *http.Request) bool {
+	var call Call
+	if s.recordAuthorizations {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var envelope struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(body, &envelope)
+		call = Call{Method: envelope.Method, Authorization: r.Header.Get("Authorization")}
+	}
+	s.callsMu.Lock()
+	defer s.callsMu.Unlock()
+	if s.recordAuthorizations {
+		s.calls = append(s.calls, call)
+	}
+	if s.rejectNext == 0 {
+		return false
+	}
+	s.rejectNext--
+	return true
 }
 
 // ReleaseCheckpoint lets a held stream proceed to its second checkpoint. Call
@@ -288,10 +353,10 @@ func Start(bind, host string, options ...Option) (*Server, error) {
 	mux.Handle("/jsonrpc", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		headers := r.Header.Clone()
 		server.headers.Store(&headers)
-		if server.recordAuthorizations {
-			server.authorizationsMu.Lock()
-			server.authorizations = append(server.authorizations, r.Header.Get("Authorization"))
-			server.authorizationsMu.Unlock()
+		if server.admit(r) {
+			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+			http.Error(w, "invalid token", http.StatusUnauthorized)
+			return
 		}
 		jsonrpc.ServeHTTP(w, r)
 	}))
