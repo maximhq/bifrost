@@ -175,7 +175,9 @@ trap stop_fixture EXIT
 
 if [ -n "$BIFROST_BINARY" ]; then
     source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
-    trap 'code=$?; stop_fixture; (exit $code); stop_clean_bifrost "$API_DIR/$REPORT_DIR"' EXIT
+    # set +e: with errexit on, the (exit $code) that hands a failed run's status to
+    # stop_clean_bifrost would end the trap before the server is stopped and its log saved.
+    trap 'code=$?; set +e; stop_fixture; (exit $code); stop_clean_bifrost "$API_DIR/$REPORT_DIR"; exit $code' EXIT
     boot_clean_bifrost "$BIFROST_BINARY" "$PORT" || exit 1
     BIFROST_BASE_URL="http://localhost:$PORT"
 fi
