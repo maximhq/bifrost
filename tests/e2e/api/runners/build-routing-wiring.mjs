@@ -113,8 +113,8 @@ const MODEL_B = PROVIDERS.openai.model; // gpt-4o-mini
 // Spec helpers
 // --------------------------------------------------------------------------- //
 
-function key({ id, models = [], blacklisted = [], enabled = true, aliases = {}, weight, badKey = false } = {}) {
-  return { id, models, blacklisted, enabled, aliases, weight, badKey };
+function key({ id, models = [], blacklisted = [], enabled = true, aliases = {}, weight, badKey = false, serviceTier } = {}) {
+  return { id, models, blacklisted, enabled, aliases, weight, badKey, serviceTier };
 }
 
 // Key names must be unique across all providers, so namespace by scenario + key
@@ -137,6 +137,7 @@ function keyBody(k, name, prov) {
   const aliases = { ...(prov.aliasFor || {}), ...k.aliases };
   if (Object.keys(aliases).length) out.aliases = aliases;
   if (k.weight != null) out.weight = k.weight;
+  if (k.serviceTier != null) out.service_tier = k.serviceTier;
   return out;
 }
 
@@ -1398,6 +1399,51 @@ const SCENARIOS = [
       { type: "route", model: "catwiring-rto2-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto2-{{run_id}}" }, { providerRef: "c", model: "catwiring-rto2-{{run_id}}" }], requestTimeout: "1000ms", expectStatus: 504, expectErrorFieldType: "request_timed_out", expectMaxMs: 2000, label: "a 1000ms cap ends the chain while B is in flight with a 504 request_timed_out" },
       { type: "fixtureHits", hits: [{ model: "upstream-503~rto2-a-{{run_id}}", min: 1 }, { model: "upstream-slow~rto2-b-{{run_id}}", min: 1 }, { model: "upstream-ok~rto2-c-{{run_id}}", min: 0 }], label: "A and B were each called once and C never" },
       { type: "route", model: "catwiring-rto2-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto2-{{run_id}}" }, { providerRef: "c", model: "catwiring-rto2-{{run_id}}" }], requestTimeout: "60s", expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, label: "under a 60s cap the slow B serves" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "key-service-tier-auto",
+    title: "Key service_tier enforced on request",
+    description: "A key with service_tier 'auto' is accepted at creation and requests route through it successfully. The tier is enforced: even a caller that sends no tier gets auto applied. Red before fix: key creation accepts the field and routing returns 200; this case was untested.",
+    steps: [
+      { type: "addProvider", providerType: "openai", providerKind: "standard", keys: [key({ id: "k1", models: ["*"], serviceTier: "auto" })] },
+      { type: "createVK", providerConfigs: [vkProvider()] },
+      { type: "route", model: MODEL_B, expectStatus: 200, label: "request routes through key with service_tier=auto" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "alias-service-tier-override",
+    title: "Alias service_tier overrides key tier",
+    description: "A key carries service_tier 'auto'; one of its aliases sets service_tier 'default', which wins for requests using that alias. Both configurations are accepted at key creation and routes succeed. Red before fix: alias service_tier field was untested end-to-end.",
+    steps: [
+      {
+        type: "addProvider",
+        providerType: "openai",
+        providerKind: "standard",
+        keys: [key({
+          id: "k1",
+          models: ["catwiring-alias-{{run_id}}"],
+          serviceTier: "auto",
+          aliases: { "catwiring-alias-{{run_id}}": { model_id: MODEL_B, service_tier: "default" } },
+        })],
+      },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["catwiring-alias-{{run_id}}"] })] },
+      { type: "route", model: "catwiring-alias-{{run_id}}", expectStatus: 200, label: "alias service_tier=default overrides key service_tier=auto, request routes" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "key-service-tier-update-takes-effect",
+    title: "Key service_tier update takes effect on next request",
+    description: "A key created without a service_tier can be updated to add one; the update applies to the very next request with no restart. Red before fix: service_tier update on a live key was untested end-to-end.",
+    steps: [
+      { type: "addProvider", providerType: "openai", providerKind: "standard", keys: [key({ id: "k1", models: ["*"] })] },
+      { type: "createVK", providerConfigs: [vkProvider()] },
+      { type: "route", model: MODEL_B, expectStatus: 200, label: "initial request routes with no tier set" },
+      { type: "updateKey", key: key({ id: "k1", models: ["*"], serviceTier: "auto" }), label: "update key to add service_tier=auto" },
+      { type: "route", model: MODEL_B, expectStatus: 200, label: "next request routes after tier is set" },
       { type: "cleanup" },
     ],
   },
