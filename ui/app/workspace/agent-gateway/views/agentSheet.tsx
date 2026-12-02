@@ -15,16 +15,40 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { VirtualKeyListItem } from "@/components/virtualKeyListItem";
 import { useToast } from "@/hooks/use-toast";
+import { useIdentityProviderStatus } from "@/hooks/useIdentityProviderStatus";
+import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { getErrorMessage, useGetCoreConfigQuery, useGetVirtualKeysQuery } from "@/lib/store";
 import { useCreateAgentMutation, useInspectAgentCardMutation, useUpdateAgentMutation } from "@/lib/store/apis/agentsApi";
 import type { AgentRegistrationView, AgentSecurityScheme, AgentUpstreamAuth, InspectAgentCardResponse } from "@/lib/types/agents";
+import type { TokenExchangeConfig } from "@/lib/types/mcp";
+import {
+	type AgentTokenExchangeForm,
+	agentTokenExchangeFormSchema,
+	resourceCredentialResendMessage,
+	resourceCredentialResendRequired,
+} from "@/lib/types/schemas";
+import { zodResolver } from "@hookform/resolvers/zod";
 import AgentAccessProfiles from "@enterprise/components/agent-gateway/agentAccessProfiles";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { AlertTriangle, ChevronDown, FileSearch, Info, Plus, RefreshCw, Trash2 } from "lucide-react";
 import type { TFunction } from "i18next";
 import { useRef, useState } from "react";
+import { useForm } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
-import { AuthFields, TLSFields, authSummary, emptyAuth, emptySecret, hasTLS, normalizeAuth } from "./agentAuthFields";
+import {
+	AgentTokenExchangeFields,
+	AuthFields,
+	TLSFields,
+	agentTokenExchangeFormValues,
+	agentTokenExchangePayload,
+	authSummary,
+	canForwardedCredentialOverrideAuth,
+	emptyAuth,
+	emptySecret,
+	hasTLS,
+	normalizeAuth,
+	offersTokenExchange,
+} from "./agentAuthFields";
 import { AgentCardPreview } from "@/components/agents/agentCardPreview";
 import { AgentEndpoints } from "./agentEndpoints";
 import { parseListWithRegexEntriesFromText } from "@/lib/utils/array";
@@ -204,6 +228,18 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 	const [agentCardUrlError, setAgentCardUrlError] = useState<string | null>(null);
 	const [cardAuth, setCardAuth] = useState<AgentUpstreamAuth>(agent?.discovery_auth ?? emptyAuth());
 	const [runtimeAuth, setRuntimeAuth] = useState<AgentUpstreamAuth>(agent?.runtime_auth ?? emptyAuth());
+	const storedTokenExchange = agent?.runtime_auth?.type === "token_exchange" ? agent.runtime_auth.token_exchange : undefined;
+	const tokenExchangeForm = useForm<AgentTokenExchangeForm>({
+		resolver: zodResolver(agentTokenExchangeFormSchema),
+		defaultValues: agentTokenExchangeFormValues(storedTokenExchange),
+	});
+	const storedTokenExchangeScopesText = (storedTokenExchange?.scopes ?? []).join(", ");
+	const [tokenExchangeScopesText, setTokenExchangeScopesText] = useState(storedTokenExchangeScopesText);
+	// Every saved edit of the block evicts the agent's cached exchanged tokens.
+	const tokenExchangeEdited =
+		!!storedTokenExchange && (tokenExchangeForm.formState.isDirty || tokenExchangeScopesText !== storedTokenExchangeScopesText);
+	const { idpConfigured, isEntraIdp } = useIdentityProviderStatus();
+	const overridesAuthAllowed = canForwardedCredentialOverrideAuth(runtimeAuth);
 	const [inspection, setInspection] = useState<InspectAgentCardResponse | null>(null);
 	const [inspectionError, setInspectionError] = useState<string | null>(null);
 	const [selectedRequirement, setSelectedRequirement] = useState(0);
@@ -337,13 +373,33 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 			}
 			return;
 		}
+		let tokenExchange: TokenExchangeConfig | undefined;
+		if (runtimeAuth.type === "token_exchange") {
+			if (!(await tokenExchangeForm.trigger())) {
+				scrollTo(authRef);
+				return;
+			}
+			const values = tokenExchangeForm.getValues();
+			// The server refuses an id_jag edit that moves where the upstream credential
+			// is sent while keeping its saved mask, so ask for it again beside the field.
+			const resendField =
+				values.token_exchange.profile === "id_jag"
+					? resourceCredentialResendRequired(storedTokenExchange, values.token_exchange)
+					: undefined;
+			if (resendField) {
+				tokenExchangeForm.setError(`token_exchange.${resendField}`, { message: resourceCredentialResendMessage() });
+				scrollTo(authRef);
+				return;
+			}
+			tokenExchange = agentTokenExchangePayload(values, tokenExchangeScopesText);
+		}
 		const payload = {
 			agent_card_url: agentCardUrl.trim(),
 			allow_by_default: allowByDefault,
 			forward_accepted_credential: forwardAcceptedCredential,
-			forward_accepted_credential_overrides_auth: forwardAcceptedCredentialOverridesAuth,
+			forward_accepted_credential_overrides_auth: forwardAcceptedCredentialOverridesAuth && overridesAuthAllowed,
 			discovery_auth: normalizeAuth(cardAuth),
-			runtime_auth: normalizeAuth({ ...runtimeAuth, advanced: manualMode }),
+			runtime_auth: normalizeAuth({ ...runtimeAuth, advanced: manualMode, token_exchange: tokenExchange }),
 			virtual_key_ids: virtualKeyIds,
 			credential_origins: credentialOrigins.map((origin) => origin.value.trim()).filter(Boolean),
 			// An unchanged list is omitted on edit so the server keeps it as stored: the
@@ -541,6 +597,19 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 								readOnlyAuth={!manualMode}
 								disabled={authLocked}
 								requiredHeaderKeys={manualMode ? [] : requiredHeaderKeys}
+								testIdPrefix="agent-runtime-auth"
+								tokenExchangeFields={
+									offersTokenExchange(runtimeAuth, IS_ENTERPRISE, idpConfigured) && (
+										<AgentTokenExchangeFields
+											form={tokenExchangeForm}
+											scopesText={tokenExchangeScopesText}
+											onScopesTextChange={setTokenExchangeScopesText}
+											isEntraIdp={isEntraIdp}
+											showEvictWarning={tokenExchangeEdited}
+											disabled={authLocked}
+										/>
+									)
+								}
 							/>
 						)}
 						<OptionGroup
@@ -704,12 +773,13 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 								<>
 									<Label>{t("agentGateway.sheet.sameHeader")}</Label>
 									<Select
-										value={forwardAcceptedCredentialOverridesAuth ? "incoming" : "configured"}
+										value={forwardAcceptedCredentialOverridesAuth && overridesAuthAllowed ? "incoming" : "configured"}
 										onValueChange={(value) => setForwardAcceptedCredentialOverridesAuth(value === "incoming")}
+										disabled={!overridesAuthAllowed}
 									>
-										<SelectTrigger className="w-full">
+										<SelectTrigger className="w-full" data-testid="agent-forward-credential-override-select">
 											<SelectValue>
-												{forwardAcceptedCredentialOverridesAuth
+												{forwardAcceptedCredentialOverridesAuth && overridesAuthAllowed
 													? t("agentGateway.sheet.useIncoming")
 													: t("agentGateway.sheet.keepConfigured")}
 											</SelectValue>
@@ -729,6 +799,11 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 											</SelectItem>
 										</SelectContent>
 									</Select>
+									{!overridesAuthAllowed && (
+										<p className="text-muted-foreground text-xs" data-testid="agent-forward-credential-override-unavailable">
+											{t("agentGateway.sheet.overrideUnavailableTokenExchange")}
+										</p>
+									)}
 								</>
 							)}
 						</SettingRow>
