@@ -695,7 +695,8 @@ func (p *RoutingPlugin) persistComplexityTurnTier(ctx *schemas.BifrostContext) {
 		return
 	}
 	sessionID, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string)
-	if sessionID == "" {
+	// Only a turn of the conversation sets the turn's tier; a side request routes on its own.
+	if sessionID == "" || claudeCodeSideRequest(ctx) {
 		return
 	}
 	// One request can be classified for a routing rule's complexity_tier and
