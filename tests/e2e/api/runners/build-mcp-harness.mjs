@@ -5940,7 +5940,7 @@ const inf85NoMedia = (expr) => [
   `pm.expect(${expr}).to.not.include(${lit(INF85_WAV)});`,
   `pm.expect(${expr}).to.not.include('Attached media:');`,
 ];
-const INF85 = folder("INF-85 Code mode nested media", `Setup: cm serves capture (text "capture complete", a 69-byte PNG, a 48-byte WAV, structuredContent {"title": "Fixture capture"}) and capture_fail (the same blocks with isError true and text "capture failed"); cm registered as a code-mode client, auth none, per call, tools_to_execute ["*"], tools_to_auto_execute ["*"]; ${LLM_TEXT}.`, [
+const INF85 = folder("INF-85 Code mode nested media", `Setup: cm serves capture (text "capture complete", a 69-byte PNG, a 48-byte WAV, structuredContent {"title": "Fixture capture"}) and capture_fail (the same blocks with isError true and text "capture failed"); cm registered as a code-mode client, auth none, per call, tools_to_execute ["*"], tools_to_auto_execute ["*"]; ${LLM_TEXT}. Gateway replies are read on /mcp and on cm's own slug /mcp/cm; the agent loop runs on /v1/chat/completions and /v1/responses.`, [
   ...serveTools("INF-85", "cm", [
     { name: "capture", reply: { content: [{ type: "text", text: "capture complete" }, ...INF85_MEDIA], structuredContent: { title: "Fixture capture" } } },
     { name: "capture_fail", reply: { content: [{ type: "text", text: "capture failed" }, ...INF85_MEDIA], structuredContent: { title: "Fixture capture" }, isError: true } },
@@ -5957,6 +5957,14 @@ const INF85 = folder("INF-85 Code mode nested media", `Setup: cm serves capture 
     `pm.expect(text).to.not.include(${lit(INF85_PNG)});`,
     `pm.expect(text).to.not.include(${lit(INF85_WAV)});`,
   ])] }),
+  rpc("INF-85", "/mcp/cm: the same script on cm's own slug attaches the PNG and the WAV after its text", call("executeToolCode", { code: INF85_READ }), { path: "/mcp/cm", asserts: [A.status(200), A.custom("content is the text, then the PNG and the WAV", [
+    "var r = pm.response.json().result;",
+    "pm.expect(r && r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+    "pm.expect(r.content.map(function (c) { return c.type; })).to.eql(['text', 'image', 'audio']);",
+    `pm.expect(r.content.slice(1)).to.eql(${lit(INF85_MEDIA)});`,
+    `pm.expect(r.content[0].text).to.include(${lit(INF85_RETURN)});`,
+    `pm.expect(r.content[0].text).to.include(${lit(`Attached media: ${INF85_IMAGE} ${INF85_AUDIO}`)});`,
+  ])] }),
   rpc("INF-85", "/mcp: a nested call that answers isError attaches nothing", call("executeToolCode", { code: "r = cm.capture_fail()\nresult = r.error" }), { asserts: [A.status(200), A.custom("one text block naming the failure, no media", [
     "var r = pm.response.json().result;",
     "pm.expect(r && r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
@@ -5972,22 +5980,38 @@ const INF85 = folder("INF-85 Code mode nested media", `Setup: cm serves capture 
     "pm.expect(r.content[0].text).to.include('seen: Fixture capture');",
     ...inf85NoMedia("r.content[0].text"),
   ])] }),
-  mockCalls("INF-85", "cm", "capture", 2),
+  mockCalls("INF-85", "cm", "capture", 3),
   execBody("INF-85", "/v1/mcp/tool/execute: the Return value names the media under _media and nothing is attached", toolCall("executeToolCode", { code: INF85_READ }), [A.status(200), noIsError(), contentHas(INF85_RETURN), A.custom("no media bytes and no attachment line", [
     "var text = pm.response.json().content;",
     ...inf85NoMedia("text"),
   ])]),
-  execBody("INF-85", "/v1/mcp/tool/execute in the Responses format: the same", { call_id: "inf85-call", name: "executeToolCode", arguments: lit({ code: INF85_READ }) }, [A.status(200), A.custom("the output names the media and attaches nothing", [
-    "var raw = pm.response.text();",
-    `pm.expect(raw).to.include(${lit(INF85_IMAGE)});`,
-    `pm.expect(raw).to.include(${lit(INF85_AUDIO)});`,
-    ...inf85NoMedia("raw"),
+  execBody("INF-85", "/v1/mcp/tool/execute in the Responses format: the same", { call_id: "inf85-call", name: "executeToolCode", arguments: lit({ code: INF85_READ }) }, [A.status(200), A.custom("a function_call_output for inf85-call, not incomplete, whose string output names the media and attaches nothing", [
+    "var b = pm.response.json();",
+    "pm.expect(b.type, 'body: ' + pm.response.text()).to.equal('function_call_output');",
+    "pm.expect(b.call_id).to.equal('inf85-call');",
+    "pm.expect(b.status).to.not.equal('incomplete');",
+    "pm.expect(b.output).to.be.a('string');",
+    `pm.expect(b.output).to.include(${lit(INF85_RETURN)});`,
+    ...inf85NoMedia("b.output"),
   ])], { query: "?format=responses" }),
   llmScript("INF-85", "inf85", { turns: [{ tool_calls: [llmCall("c1", "executeToolCode", { code: INF85_READ })] }, { text: "done" }] }),
   infPost("INF-85", "agent mode: the model calls executeToolCode, then answers \"done\"", "/v1/chat/completions", chatBody("inf85"), [A.status(200), chatContent("done")]),
   llmCaptured("INF-85", "turn 2's tool result names the media under _media and carries no media", "inf85", [reqCount(2), A.custom("tool message c1 has the Return value and no media", [REQS, TOOL_MSGS(1),
     "var c = typeof tm.c1 === 'string' ? tm.c1 : JSON.stringify(tm.c1);",
     `pm.expect(c, JSON.stringify(reqs[1].json.messages)).to.include(${lit(INF85_RETURN)});`,
+    ...inf85NoMedia("c"),
+  ])]),
+  llmScript("INF-85", "inf85-resp", { turns: [{ tool_calls: [llmCall("c1", "executeToolCode", { code: INF85_READ })] }, { text: "done" }] }),
+  infResponses("INF-85", "agent mode on /v1/responses: the model calls executeToolCode, then answers \"done\"", "inf85-resp", [A.status(200), A.custom("the output is the final message and no function_call", [
+    "var out = pm.response.json().output || [];",
+    "pm.expect(out.map(function (o) { return o.type; }), 'body: ' + pm.response.text()).to.eql(['message']);",
+    "pm.expect(out[0].content[0].text).to.equal('done');",
+  ])]),
+  llmCaptured("INF-85", "turn 2's function_call_output for c1 names the media under _media and carries no media", "inf85-resp", [reqCount(2), A.custom("function_call_output c1 has the Return value and no media", [REQS,
+    "var outs = (reqs[1].json.input || []).filter(function (i) { return i.type === 'function_call_output'; });",
+    "pm.expect(outs.map(function (o) { return o.call_id; }), JSON.stringify(reqs[1].json.input)).to.eql(['c1']);",
+    "var c = typeof outs[0].output === 'string' ? outs[0].output : JSON.stringify(outs[0].output);",
+    `pm.expect(c).to.include(${lit(INF85_RETURN)});`,
     ...inf85NoMedia("c"),
   ])]),
   deleteClient("INF-85", "inf-85-cm"),
