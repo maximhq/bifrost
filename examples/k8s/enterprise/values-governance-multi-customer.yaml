@@ -11,17 +11,23 @@ bifrost:
       - id: "budget-customer-acme"
         max_limit: 12000
         reset_duration: "1M"
+        owner_type: "customer"
+        owner_id: "customer-acme-gold"
       - id: "budget-customer-beta"
         max_limit: 6000
         reset_duration: "1M"
+        owner_type: "customer"
+        owner_id: "customer-beta-silver"
       - id: "budget-team-acme-platform"
         max_limit: 4000
         reset_duration: "1M"
-        team_id: "team-acme-platform"
+        owner_type: "team"
+        owner_id: "team-acme-platform"
       - id: "budget-team-beta-research"
         max_limit: 2200
         reset_duration: "1M"
-        team_id: "team-beta-research"
+        owner_type: "team"
+        owner_id: "team-beta-research"
       - id: "budget-vk-acme-platform-primary"
         max_limit: 1300
         reset_duration: "1M"
@@ -54,40 +60,44 @@ bifrost:
         request_max_limit: 7000
         request_reset_duration: "1h"
 
-    customers:
-      - id: "customer-acme-gold"
-        name: "Acme Gold"
-        budget_id: "budget-customer-acme"
-        rate_limit_id: "rl-customer-acme"
-      - id: "customer-beta-silver"
-        name: "Beta Silver"
-        budget_id: "budget-customer-beta"
-        rate_limit_id: "rl-customer-beta"
-
     providers:
       - name: "openai"
         budget_id: "budget-provider-openai"
         rate_limit_id: "rl-provider-openai"
 
-    teams:
-      - id: "team-acme-platform"
+    # Customers, teams and business units are records in entities.
+    # Business units take people, so teams are not listed under them.
+    entities:
+      - type: "customer"
+        id: "customer-acme-gold"
+        name: "Acme Gold"
+        rate_limit_id: "rl-customer-acme"
+      - type: "customer"
+        id: "customer-beta-silver"
+        name: "Beta Silver"
+        rate_limit_id: "rl-customer-beta"
+      - type: "team"
+        id: "team-acme-platform"
         name: "Acme Platform Team"
-        customer_id: "customer-acme-gold"
+        parents:
+          - type: "customer"
+            id: "customer-acme-gold"
+            primary: true
         rate_limit_id: "rl-team-acme-platform"
-      - id: "team-beta-research"
+      - type: "team"
+        id: "team-beta-research"
         name: "Beta Research Team"
-        customer_id: "customer-beta-silver"
+        parents:
+          - type: "customer"
+            id: "customer-beta-silver"
+            primary: true
         rate_limit_id: "rl-team-beta-research"
-
-    businessUnits:
-      - id: "bu-acme-platform"
+      - type: "business_unit"
+        id: "bu-acme-platform"
         name: "Acme Platform BU"
-        teamIds:
-          - "team-acme-platform"
-      - id: "bu-beta-ai-research"
+      - type: "business_unit"
+        id: "bu-beta-ai-research"
         name: "Beta AI Research BU"
-        teamIds:
-          - "team-beta-research"
 
     virtualKeys:
       - id: "vk-acme-platform-primary"
@@ -95,7 +105,9 @@ bifrost:
         description: "VK for Acme platform workloads"
         value: "sk-bf-acme-platform-primary"
         is_active: true
-        team_id: "team-acme-platform"
+        owner:
+          type: "team"
+          id: "team-acme-platform"
         rate_limit_id: "rl-team-acme-platform"
         provider_configs:
           - provider: "openai"
@@ -108,7 +120,9 @@ bifrost:
         description: "VK for Beta research workloads"
         value: "sk-bf-beta-research-primary"
         is_active: true
-        team_id: "team-beta-research"
+        owner:
+          type: "team"
+          id: "team-beta-research"
         rate_limit_id: "rl-team-beta-research"
         provider_configs:
           - provider: "anthropic"

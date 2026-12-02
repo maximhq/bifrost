@@ -807,30 +807,17 @@ false
 {{- if .token_reset_duration }}{{- $_ := set $rl "token_reset_duration" .token_reset_duration }}{{- end }}
 {{- if .request_max_limit }}{{- $_ := set $rl "request_max_limit" .request_max_limit }}{{- end }}
 {{- if .request_reset_duration }}{{- $_ := set $rl "request_reset_duration" .request_reset_duration }}{{- end }}
+{{- if .owner_type }}{{- $_ := set $rl "owner_type" .owner_type }}{{- end }}
+{{- if .owner_id }}{{- $_ := set $rl "owner_id" .owner_id }}{{- end }}
 {{- $rateLimits = append $rateLimits $rl }}
 {{- end }}
 {{- $_ := set $governance "rate_limits" $rateLimits }}
 {{- end }}
-{{- if .Values.bifrost.governance.customers }}
-{{- $_ := set $governance "customers" .Values.bifrost.governance.customers }}
+{{- if .Values.bifrost.governance.entityTypes }}
+{{- $_ := set $governance "entity_types" .Values.bifrost.governance.entityTypes }}
 {{- end }}
-{{- if .Values.bifrost.governance.teams }}
-{{- $_ := set $governance "teams" .Values.bifrost.governance.teams }}
-{{- end }}
-{{- if .Values.bifrost.governance.businessUnits }}
-{{- $businessUnits := list }}
-{{- range .Values.bifrost.governance.businessUnits }}
-{{- $bu := dict "id" .id "name" .name }}
-{{- if .budget_id }}{{- $_ := set $bu "budget_id" .budget_id }}{{- end }}
-{{- if .rate_limit_id }}{{- $_ := set $bu "rate_limit_id" .rate_limit_id }}{{- end }}
-{{- if .profile }}{{- $_ := set $bu "profile" .profile }}{{- end }}
-{{- if .config }}{{- $_ := set $bu "config" .config }}{{- end }}
-{{- if .claims }}{{- $_ := set $bu "claims" .claims }}{{- end }}
-{{- if .access_profile }}{{- $_ := set $bu "access_profile" .access_profile }}{{- end }}
-{{- if .teamIds }}{{- $_ := set $bu "team_ids" .teamIds }}{{- end }}
-{{- $businessUnits = append $businessUnits $bu }}
-{{- end }}
-{{- $_ := set $governance "business_units" $businessUnits }}
+{{- if .Values.bifrost.governance.entities }}
+{{- $_ := set $governance "entities" .Values.bifrost.governance.entities }}
 {{- end }}
 {{- if .Values.bifrost.governance.roles }}
 {{- $roles := list }}
@@ -860,9 +847,7 @@ false
 {{- if hasKey . "delete_after_expire" }}{{- $_ := set $vk "delete_after_expire" .delete_after_expire }}{{- end }}
 {{- if hasKey . "disable_content_logging" }}{{- $_ := set $vk "disable_content_logging" .disable_content_logging }}{{- end }}
 {{- if hasKey . "metadata" }}{{- $_ := set $vk "metadata" .metadata }}{{- end }}
-{{- if .team_id }}{{- $_ := set $vk "team_id" .team_id }}{{- end }}
-{{- if .customer_id }}{{- $_ := set $vk "customer_id" .customer_id }}{{- end }}
-{{- if .business_unit_id }}{{- $_ := set $vk "business_unit_id" .business_unit_id }}{{- end }}
+{{- if .owner }}{{- $_ := set $vk "owner" (dict "type" .owner.type "id" .owner.id) }}{{- end }}
 {{- if hasKey . "access_profile_id" }}{{- $_ := set $vk "access_profile_id" .access_profile_id }}{{- end }}
 {{- if .rate_limit_id }}{{- $_ := set $vk "rate_limit_id" .rate_limit_id }}{{- end }}
 {{- if hasKey . "calendar_aligned" }}{{- $_ := set $vk "calendar_aligned" .calendar_aligned }}{{- end }}
@@ -916,7 +901,7 @@ false
 {{- $_ := set $governance "auth_config" $authConfig }}
 {{- end }}
 {{- end }}
-{{- if or $governance.budgets $governance.rate_limits $governance.customers $governance.teams $governance.business_units $governance.roles $governance.virtual_keys (hasKey $governance "projects") $governance.routing_rules $governance.model_configs $governance.providers $governance.pricing_overrides $governance.complexity_analyzer_config $governance.auth_config }}
+{{- if or $governance.budgets $governance.rate_limits $governance.entity_types $governance.entities $governance.roles $governance.virtual_keys (hasKey $governance "projects") $governance.routing_rules $governance.model_configs $governance.providers $governance.pricing_overrides $governance.complexity_analyzer_config $governance.auth_config }}
 {{- $_ := set $config "governance" $governance }}
 {{- end }}
 {{- end }}
@@ -2998,6 +2983,11 @@ Call this template at the beginning of deployment/stateful templates
 {{- if not $budget.reset_duration }}
 {{- fail (printf "ERROR: bifrost.governance.budgets[%d].reset_duration is required for budget '%s'. Example values: 30s, 5m, 1h, 1d, 1w, 1M, 1Y" $idx $budget.id) }}
 {{- end }}
+{{- range $field := list "team_id" "customer_id" "business_unit_id" }}
+{{- if hasKey $budget $field }}
+{{- fail (printf "ERROR: bifrost.governance.budgets[%d].%s was removed; name the owning record with owner_type and owner_id." $idx $field) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -3010,38 +3000,29 @@ Call this template at the beginning of deployment/stateful templates
 {{- end }}
 {{- end }}
 
-{{/* Validate governance customers */}}
-{{- if .Values.bifrost.governance.customers }}
-{{- range $idx, $customer := .Values.bifrost.governance.customers }}
-{{- if not $customer.id }}
-{{- fail (printf "ERROR: bifrost.governance.customers[%d].id is required." $idx) }}
+{{/* Validate governance entity types */}}
+{{- if .Values.bifrost.governance.entityTypes }}
+{{- range $idx, $et := .Values.bifrost.governance.entityTypes }}
+{{- if not $et.slug }}
+{{- fail (printf "ERROR: bifrost.governance.entityTypes[%d].slug is required." $idx) }}
 {{- end }}
-{{- if not $customer.name }}
-{{- fail (printf "ERROR: bifrost.governance.customers[%d].name is required for customer '%s'." $idx $customer.id) }}
+{{- if not $et.name }}
+{{- fail (printf "ERROR: bifrost.governance.entityTypes[%d].name is required for entity type '%s'." $idx $et.slug) }}
 {{- end }}
-{{- end }}
-{{- end }}
-
-{{/* Validate governance teams */}}
-{{- if .Values.bifrost.governance.teams }}
-{{- range $idx, $team := .Values.bifrost.governance.teams }}
-{{- if not $team.id }}
-{{- fail (printf "ERROR: bifrost.governance.teams[%d].id is required." $idx) }}
-{{- end }}
-{{- if not $team.name }}
-{{- fail (printf "ERROR: bifrost.governance.teams[%d].name is required for team '%s'." $idx $team.id) }}
+{{- if not $et.attachment }}
+{{- fail (printf "ERROR: bifrost.governance.entityTypes[%d].attachment is required for entity type '%s'. Values: users, entities" $idx $et.slug) }}
 {{- end }}
 {{- end }}
 {{- end }}
 
-{{/* Validate governance business units */}}
-{{- if .Values.bifrost.governance.businessUnits }}
-{{- range $idx, $bu := .Values.bifrost.governance.businessUnits }}
-{{- if not $bu.id }}
-{{- fail (printf "ERROR: bifrost.governance.businessUnits[%d].id is required." $idx) }}
+{{/* Validate governance entities */}}
+{{- if .Values.bifrost.governance.entities }}
+{{- range $idx, $entity := .Values.bifrost.governance.entities }}
+{{- if not $entity.type }}
+{{- fail (printf "ERROR: bifrost.governance.entities[%d].type is required." $idx) }}
 {{- end }}
-{{- if not $bu.name }}
-{{- fail (printf "ERROR: bifrost.governance.businessUnits[%d].name is required for business unit '%s'." $idx $bu.id) }}
+{{- if not $entity.name }}
+{{- fail (printf "ERROR: bifrost.governance.entities[%d].name is required for %s record '%s'." $idx $entity.type (default "" $entity.id)) }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -3054,6 +3035,14 @@ Call this template at the beginning of deployment/stateful templates
 {{- end }}
 {{- if not $vk.name }}
 {{- fail (printf "ERROR: bifrost.governance.virtualKeys[%d].name is required for virtual key '%s'." $idx $vk.id) }}
+{{- end }}
+{{- range $field := list "team_id" "customer_id" "business_unit_id" "owner_type" "owner_id" }}
+{{- if hasKey $vk $field }}
+{{- fail (printf "ERROR: bifrost.governance.virtualKeys[%d].%s was removed; name the owning record with owner: {type, id}." $idx $field) }}
+{{- end }}
+{{- end }}
+{{- if and $vk.owner (not (and $vk.owner.type $vk.owner.id)) }}
+{{- fail (printf "ERROR: bifrost.governance.virtualKeys[%d].owner needs both type and id." $idx) }}
 {{- end }}
 {{- end }}
 {{- end }}

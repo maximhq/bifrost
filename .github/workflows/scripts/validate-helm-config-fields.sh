@@ -377,7 +377,7 @@ assert_field_value 'providers.bedrock.keys[0].bedrock_key_config.session_token' 
 assert_field_value 'providers.bedrock.keys[0].bedrock_key_config.arn' '.providers.bedrock.keys.[0].bedrock_key_config.arn' '"arn:aws:iam::role/test"'
 
 ###############################################################################
-# 4. Governance (budgets, rate_limits, customers, teams, virtual_keys, routing_rules, auth_config)
+# 4. Governance (budgets, rate_limits, entity_types, entities, virtual_keys, routing_rules, auth_config)
 ###############################################################################
 echo ""
 echo -e "${CYAN}🏛️  4/10 - Governance Configuration${NC}"
@@ -396,23 +396,49 @@ bifrost:
         max_limit: 50
         reset_duration: "1M"
         virtual_key_id: "vk-1"
+      - id: "budget-team-1"
+        max_limit: 25
+        reset_duration: "1M"
+        owner_type: "team"
+        owner_id: "team-1"
     rateLimits:
       - id: "rl-1"
         token_max_limit: 50000
         token_reset_duration: "1d"
         request_max_limit: 1000
         request_reset_duration: "1h"
-    customers:
-      - id: "cust-1"
+        owner_type: "customer"
+        owner_id: "cust-1"
+    entityTypes:
+      - slug: "department"
+        name: "Department"
+        icon: "building"
+        attachment: "entities"
+        member_types: ["team"]
+        display_order: 3
+    entities:
+      - type: "customer"
+        id: "cust-1"
         name: "Acme Corp"
-        budget_id: "budget-1"
         rate_limit_id: "rl-1"
-    teams:
-      - id: "team-1"
+        budgets:
+          - id: "budget-cust-1"
+            max_limit: 500
+            reset_duration: "1M"
+      - type: "team"
+        id: "team-1"
         name: "Engineering"
-        customer_id: "cust-1"
-        budget_id: "budget-1"
-        rate_limit_id: "rl-1"
+        source_id: "idp-eng"
+        parents:
+          - type: "customer"
+            id: "cust-1"
+            primary: true
+        rate_limit:
+          id: "rl-team-1"
+          request_max_limit: 10
+          request_reset_duration: "1h"
+        calendar_aligned: true
+        disable_content_logging: true
         profile:
           department: "eng"
         config:
@@ -425,7 +451,9 @@ bifrost:
         value: "vk-test-value"
         description: "A test virtual key"
         is_active: true
-        team_id: "team-1"
+        owner:
+          type: "team"
+          id: "team-1"
         rate_limit_id: "rl-1"
         provider_configs:
           - provider: "openai"
@@ -445,7 +473,9 @@ bifrost:
       - id: "vk-2"
         name: "Customer VK"
         value: "vk-customer-value"
-        customer_id: "cust-1"
+        owner:
+          type: "customer"
+          id: "cust-1"
     modelConfigs:
       - id: "mc-1"
         model_name: "gpt-4o"
@@ -506,21 +536,36 @@ assert_field_value 'governance.rate_limits[0].token_reset_duration' '.governance
 assert_field_value 'governance.rate_limits[0].request_max_limit' '.governance.rate_limits.[0].request_max_limit' '1000'
 assert_field_value 'governance.rate_limits[0].request_reset_duration' '.governance.rate_limits.[0].request_reset_duration' '"1h"'
 
-# Customers
-assert_field_value 'governance.customers[0].id' '.governance.customers.[0].id' '"cust-1"'
-assert_field_value 'governance.customers[0].name' '.governance.customers.[0].name' '"Acme Corp"'
-assert_field_value 'governance.customers[0].budget_id' '.governance.customers.[0].budget_id' '"budget-1"'
-assert_field_value 'governance.customers[0].rate_limit_id' '.governance.customers.[0].rate_limit_id' '"rl-1"'
+# Budget and rate limit owners
+assert_field_value 'governance.budgets[2].owner_type' '.governance.budgets.[2].owner_type' '"team"'
+assert_field_value 'governance.budgets[2].owner_id' '.governance.budgets.[2].owner_id' '"team-1"'
+assert_field_value 'governance.rate_limits[0].owner_type' '.governance.rate_limits.[0].owner_type' '"customer"'
+assert_field_value 'governance.rate_limits[0].owner_id' '.governance.rate_limits.[0].owner_id' '"cust-1"'
 
-# Teams
-assert_field_value 'governance.teams[0].id' '.governance.teams.[0].id' '"team-1"'
-assert_field_value 'governance.teams[0].name' '.governance.teams.[0].name' '"Engineering"'
-assert_field_value 'governance.teams[0].customer_id' '.governance.teams.[0].customer_id' '"cust-1"'
-assert_field_value 'governance.teams[0].budget_id' '.governance.teams.[0].budget_id' '"budget-1"'
-assert_field_value 'governance.teams[0].rate_limit_id' '.governance.teams.[0].rate_limit_id' '"rl-1"'
-assert_field 'governance.teams[0].profile' '.governance.teams.[0].profile'
-assert_field 'governance.teams[0].config' '.governance.teams.[0].config'
-assert_field 'governance.teams[0].claims' '.governance.teams.[0].claims'
+# Entity types
+assert_field_value 'governance.entity_types[0].slug' '.governance.entity_types.[0].slug' '"department"'
+assert_field_value 'governance.entity_types[0].name' '.governance.entity_types.[0].name' '"Department"'
+assert_field_value 'governance.entity_types[0].icon' '.governance.entity_types.[0].icon' '"building"'
+assert_field_value 'governance.entity_types[0].attachment' '.governance.entity_types.[0].attachment' '"entities"'
+assert_field_value 'governance.entity_types[0].member_types' '.governance.entity_types.[0].member_types' '["team"]'
+assert_field_value 'governance.entity_types[0].display_order' '.governance.entity_types.[0].display_order' '3'
+
+# Entities
+assert_field_value 'governance.entities[0].type' '.governance.entities.[0].type' '"customer"'
+assert_field_value 'governance.entities[0].id' '.governance.entities.[0].id' '"cust-1"'
+assert_field_value 'governance.entities[0].name' '.governance.entities.[0].name' '"Acme Corp"'
+assert_field_value 'governance.entities[0].rate_limit_id' '.governance.entities.[0].rate_limit_id' '"rl-1"'
+assert_field_value 'governance.entities[0].budgets[0].id' '.governance.entities.[0].budgets.[0].id' '"budget-cust-1"'
+assert_field_value 'governance.entities[1].type' '.governance.entities.[1].type' '"team"'
+assert_field_value 'governance.entities[1].source_id' '.governance.entities.[1].source_id' '"idp-eng"'
+assert_field_value 'governance.entities[1].parents[0].id' '.governance.entities.[1].parents.[0].id' '"cust-1"'
+assert_field_value 'governance.entities[1].parents[0].primary' '.governance.entities.[1].parents.[0].primary' 'true'
+assert_field_value 'governance.entities[1].rate_limit.id' '.governance.entities.[1].rate_limit.id' '"rl-team-1"'
+assert_field_value 'governance.entities[1].calendar_aligned' '.governance.entities.[1].calendar_aligned' 'true'
+assert_field_value 'governance.entities[1].disable_content_logging' '.governance.entities.[1].disable_content_logging' 'true'
+assert_field 'governance.entities[1].profile' '.governance.entities.[1].profile'
+assert_field 'governance.entities[1].config' '.governance.entities.[1].config'
+assert_field 'governance.entities[1].claims' '.governance.entities.[1].claims'
 
 # Virtual keys
 assert_field_value 'governance.virtual_keys[0].id' '.governance.virtual_keys.[0].id' '"vk-1"'
@@ -528,8 +573,8 @@ assert_field_value 'governance.virtual_keys[0].name' '.governance.virtual_keys.[
 assert_field_value 'governance.virtual_keys[0].value' '.governance.virtual_keys.[0].value' '"vk-test-value"'
 assert_field_value 'governance.virtual_keys[0].description' '.governance.virtual_keys.[0].description' '"A test virtual key"'
 assert_field_value 'governance.virtual_keys[0].is_active' '.governance.virtual_keys.[0].is_active' 'true'
-assert_field_value 'governance.virtual_keys[0].team_id' '.governance.virtual_keys.[0].team_id' '"team-1"'
-assert_field_value 'governance.virtual_keys[1].customer_id' '.governance.virtual_keys.[1].customer_id' '"cust-1"'
+assert_field_value 'governance.virtual_keys[0].owner' '.governance.virtual_keys.[0].owner' '{"id": "team-1", "type": "team"}'
+assert_field_value 'governance.virtual_keys[1].owner' '.governance.virtual_keys.[1].owner' '{"id": "cust-1", "type": "customer"}'
 assert_field_value 'governance.virtual_keys[0].rate_limit_id' '.governance.virtual_keys.[0].rate_limit_id' '"rl-1"'
 assert_field 'governance.virtual_keys[0].provider_configs' '.governance.virtual_keys.[0].provider_configs'
 assert_field_value 'governance.virtual_keys[0].provider_configs[0].provider' '.governance.virtual_keys.[0].provider_configs.[0].provider' '"openai"'
@@ -1832,7 +1877,9 @@ bifrost:
         expires_at: "2026-12-31T23:59:59Z"
         delete_after_expire: false
         disable_content_logging: true
-        business_unit_id: "bu-1"
+        owner:
+          type: "business_unit"
+          id: "bu-1"
         metadata:
           cost_center: "cc-42"
       - id: "vk-sync-empty"
@@ -1885,7 +1932,7 @@ assert_field_value 'client.oauth2_server_config.allowed_redirect_uris' '.client.
 assert_field_value 'mcp.client_configs[0].require_public_target' '.mcp.client_configs.[0].require_public_target' 'true'
 assert_field_value 'governance.virtual_keys[0].delete_after_expire' '.governance.virtual_keys.[0].delete_after_expire' 'false'
 assert_field_value 'governance.virtual_keys[0].disable_content_logging' '.governance.virtual_keys.[0].disable_content_logging' 'true'
-assert_field_value 'governance.virtual_keys[0].business_unit_id' '.governance.virtual_keys.[0].business_unit_id' '"bu-1"'
+assert_field_value 'governance.virtual_keys[0].owner.id' '.governance.virtual_keys.[0].owner.id' '"bu-1"'
 assert_field_value 'governance.virtual_keys[0].metadata.cost_center' '.governance.virtual_keys.[0].metadata.cost_center' '"cc-42"'
 # An explicitly empty map must survive: config sync leaves metadata alone when the
 # field is absent, so dropping it would silently keep whatever was stored before.
@@ -1912,29 +1959,41 @@ else
   head -5 "$TMPDIR/render-err.txt" | sed 's/^/      /'
 fi
 
-# config.schema.json allows a virtual key at most one owner; the values schema must refuse a pair.
-for pair in "team_id customer_id" "team_id business_unit_id" "customer_id business_unit_id"; do
-  set -- $pair
+# The per-kind owner fields were removed; the chart must refuse them rather than drop the owner.
+for field in team_id customer_id business_unit_id owner_type owner_id; do
   if helm template bifrost "$CHART_DIR" --set image.tag=v1.0.0 \
-       --set 'bifrost.governance.virtualKeys[0].id=vk-two-owners' \
-       --set 'bifrost.governance.virtualKeys[0].name=vk-two-owners' \
-       --set "bifrost.governance.virtualKeys[0].$1=owner-a" \
-       --set "bifrost.governance.virtualKeys[0].$2=owner-b" \
+       --set 'bifrost.governance.virtualKeys[0].id=vk-old-owner' \
+       --set 'bifrost.governance.virtualKeys[0].name=vk-old-owner' \
+       --set "bifrost.governance.virtualKeys[0].$field=owner-a" \
        > "$TMPDIR/render-err.txt" 2>&1; then
-    report_result "governance.virtual_keys[] with both $1 and $2 is rejected" 1
-    echo -e "${YELLOW}    render succeeded; expected the values schema to reject two owners${NC}"
+    report_result "governance.virtual_keys[] with removed $field is rejected" 1
+    echo -e "${YELLOW}    render succeeded; expected the chart to reject $field${NC}"
   else
-    report_result "governance.virtual_keys[] with both $1 and $2 is rejected" 0
+    report_result "governance.virtual_keys[] with removed $field is rejected" 0
+  fi
+done
+for field in team_id customer_id business_unit_id; do
+  if helm template bifrost "$CHART_DIR" --set image.tag=v1.0.0 \
+       --set 'bifrost.governance.budgets[0].id=b-old-owner' \
+       --set 'bifrost.governance.budgets[0].max_limit=1' \
+       --set 'bifrost.governance.budgets[0].reset_duration=1M' \
+       --set "bifrost.governance.budgets[0].$field=owner-a" \
+       > "$TMPDIR/render-err.txt" 2>&1; then
+    report_result "governance.budgets[] with removed $field is rejected" 1
+    echo -e "${YELLOW}    render succeeded; expected the chart to reject $field${NC}"
+  else
+    report_result "governance.budgets[] with removed $field is rejected" 0
   fi
 done
 if helm template bifrost "$CHART_DIR" --set image.tag=v1.0.0 \
      --set 'bifrost.governance.virtualKeys[0].id=vk-one-owner' \
      --set 'bifrost.governance.virtualKeys[0].name=vk-one-owner' \
-     --set 'bifrost.governance.virtualKeys[0].business_unit_id=bu-1' \
+     --set 'bifrost.governance.virtualKeys[0].owner.type=business_unit' \
+     --set 'bifrost.governance.virtualKeys[0].owner.id=bu-1' \
      > "$TMPDIR/render-err.txt" 2>&1; then
-  report_result 'governance.virtual_keys[] with a single owner renders' 0
+  report_result 'governance.virtual_keys[] with an owner renders' 0
 else
-  report_result 'governance.virtual_keys[] with a single owner renders' 1
+  report_result 'governance.virtual_keys[] with an owner renders' 1
   head -5 "$TMPDIR/render-err.txt" | sed 's/^/      /'
 fi
 
