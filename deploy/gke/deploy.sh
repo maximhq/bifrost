@@ -166,30 +166,37 @@ log "Fetching cluster credentials"
 CLUSTER_NAME=$(terraform output -raw cluster_name)
 CLUSTER_REGION=$(terraform output -raw cluster_region)
 CLUSTER_PROJECT=$(terraform output -raw cluster_project)
+# One kubeconfig file serves gcloud, kubectl and the Terraform provider.
+# KUBECONFIG can be a colon-separated list; take the first entry (or the
+# default) so all three tools agree on which file to read and write.
+KUBE_CONFIG_FILE="${KUBECONFIG%%:*}"
+KUBE_CONFIG_FILE="${KUBE_CONFIG_FILE:-$HOME/.kube/config}"
+export KUBECONFIG="$KUBE_CONFIG_FILE"
 gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$CLUSTER_REGION" --project "$CLUSTER_PROJECT"
-# Pin the kubernetes provider to the context we just wrote so a stale
-# kubeconfig_context in a kept terraform.tfvars does not point phase 2 at
-# the wrong cluster.
+# Pin the kubernetes provider to the context and file we just wrote so a stale
+# kubeconfig_context or kubeconfig_path in a kept terraform.tfvars does not
+# point phase 2 at the wrong cluster.
 export TF_VAR_kubeconfig_context
 TF_VAR_kubeconfig_context=$(kubectl config current-context)
 kubectl get nodes
 
 log "Phase 2: database, secrets and Bifrost (Cloud SQL takes about 10 minutes)"
-# Pass kubeconfig_context as a command-line -var so it takes precedence over a
-# stale value in a kept terraform.tfvars (Terraform gives -var highest priority,
-# above .tfvars files and TF_VAR_* environment variables).
-KUBECONFIG_VAR="-var=kubeconfig_context=$TF_VAR_kubeconfig_context"
+# Pass kubeconfig_path and kubeconfig_context as command-line -var flags so
+# they take precedence over stale values in a kept terraform.tfvars (Terraform
+# gives -var highest priority, above .tfvars files and TF_VAR_* env variables).
+# Use an array so paths that contain spaces remain a single argument.
+KUBECONFIG_ARGS=(-var "kubeconfig_path=$KUBE_CONFIG_FILE" -var "kubeconfig_context=$TF_VAR_kubeconfig_context")
 if [ "${BIFROST_AUTO_APPROVE:-0}" = "1" ]; then
-  terraform apply -input=false -auto-approve $KUBECONFIG_VAR
+  terraform apply -input=false -auto-approve "${KUBECONFIG_ARGS[@]}"
 else
-  terraform apply $KUBECONFIG_VAR
+  terraform apply "${KUBECONFIG_ARGS[@]}"
 fi
 
 log "Waiting for the public load balancer address"
 for _ in $(seq 1 30); do
   SERVICE_URL=$(terraform output -raw service_url 2>/dev/null || true)
   if [ -n "$SERVICE_URL" ] && [ "$SERVICE_URL" != "null" ]; then break; fi
-  terraform refresh -input=false $KUBECONFIG_VAR >/dev/null 2>&1 || true
+  terraform refresh -input=false "${KUBECONFIG_ARGS[@]}" >/dev/null 2>&1 || true
   sleep 10
 done
 SETUP_TOKEN=$(terraform output -raw setup_token)
@@ -207,5 +214,5 @@ Next steps:
      or an ingress controller) before production traffic.
 
 State lives in $EXAMPLE_DIR. Keep it, or move it to a GCS backend.
-Tear down with: cd $EXAMPLE_DIR && terraform destroy
+Tear down with: cd "$EXAMPLE_DIR" && terraform destroy -var "kubeconfig_path=$KUBE_CONFIG_FILE" -var "kubeconfig_context=$TF_VAR_kubeconfig_context"
 NEXT

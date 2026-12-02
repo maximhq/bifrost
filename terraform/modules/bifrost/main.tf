@@ -99,6 +99,14 @@ locals {
     } : k => v if v != null
   }
 
+  # Skip the managed disk only when PostgreSQL handles both stores.  When either
+  # effective store is null (Bifrost defaults to SQLite) or explicitly typed as
+  # something other than postgres, the disk must be preserved.
+  effective_azure_volume_gb = (
+    local.effective_config_store != null && try(local.effective_config_store.type, "") == "postgres" &&
+    local.effective_logs_store   != null && try(local.effective_logs_store.type,   "") == "postgres"
+  ) ? 0 : var.volume_size_gb
+
   # Merge: base config + overrides (overrides win at top-level key)
   config_json = jsonencode(merge(local.base_config, local.overrides))
 
@@ -220,8 +228,9 @@ module "gcp" {
   database_storage_gb          = var.database_storage_gb
   database_deletion_protection = var.database_deletion_protection
   generate_secrets             = var.generate_secrets
-  service_type                 = var.service_type
-  setup_token                  = var.setup_token
+  service_type                       = var.service_type
+  setup_token                        = var.setup_token
+  create_private_services_connection = var.create_private_services_connection
 }
 
 # --- Azure ---
@@ -255,7 +264,7 @@ module "azure" {
   kubernetes_namespace         = var.kubernetes_namespace
   node_count                   = var.node_count
   node_machine_type            = var.node_machine_type
-  volume_size_gb               = var.volume_size_gb
+  volume_size_gb               = local.effective_azure_volume_gb
   resource_group_name          = var.azure_resource_group_name
   create_database              = var.create_database
   database_name                = var.database_name
