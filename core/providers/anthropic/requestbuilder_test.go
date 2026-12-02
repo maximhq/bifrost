@@ -1803,6 +1803,130 @@ func TestBuildAnthropicRequestBody_DefaultEagerInputStreaming(t *testing.T) {
 	}
 }
 
+// Anthropic rejects the fine-grained-tool-streaming beta beside a computer_toolset_20260801
+// entry with a 400, and accepts eager_input_streaming there without it. So a request that
+// carries the toolset keeps the flag on its tools and gets no derived beta. The same request
+// without the toolset still gets the beta.
+func TestComputerToolset_NoFineGrainedBetaDerived(t *testing.T) {
+	const (
+		toolset    = `{"type":"computer_toolset_20260801"}`
+		browser    = `{"type":"browser_toolset_20260801"}`
+		eagerTool  = `{"name":"Eager","input_schema":{"type":"object"},"eager_input_streaming":true}`
+		toolChange = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":`
+	)
+	rawBody := func(model, tools, system string) []byte {
+		messages := `{"role":"user","content":"take a screenshot"}`
+		if system != "" {
+			messages += `,{"role":"system","content":[` + system + `]}`
+		}
+		return []byte(`{"model":"` + model + `","max_tokens":1024,"tools":[` + tools + `],"messages":[` + messages + `]}`)
+	}
+	hosts := []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+	}{
+		{"bedrock opus 5.5", schemas.Bedrock, "us.anthropic.claude-opus-5-5"},
+		{"bedrock sonnet 5.5", schemas.Bedrock, "global.anthropic.claude-sonnet-5-5"},
+		{"vertex opus 5.5", schemas.Vertex, "claude-opus-5-5"},
+		{"anthropic opus 5.5", schemas.Anthropic, "claude-opus-5-5"},
+	}
+	type testCase struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+		raw      []byte
+		chat     bool
+		toolset  bool
+		browser  bool
+		wantBeta bool
+	}
+	var cases []testCase
+	for _, h := range hosts {
+		cases = append(cases,
+			testCase{name: h.name + "/responses/toolset", provider: h.provider, model: h.model, toolset: true},
+			testCase{name: h.name + "/responses/no toolset", provider: h.provider, model: h.model, wantBeta: true},
+			testCase{name: h.name + "/messages/toolset", provider: h.provider, model: h.model, raw: rawBody(h.model, toolset+`,`+eagerTool, ""), toolset: true},
+			testCase{name: h.name + "/messages/no toolset", provider: h.provider, model: h.model, raw: rawBody(h.model, eagerTool, ""), wantBeta: true},
+		)
+	}
+	const opus = "claude-opus-5-5"
+	cases = append(cases,
+		testCase{name: "chat completions/toolset", provider: schemas.Anthropic, model: opus, chat: true, toolset: true},
+		testCase{name: "chat completions/no toolset", provider: schemas.Anthropic, model: opus, chat: true, wantBeta: true},
+		testCase{name: "inline definition beside the toolset", provider: schemas.Anthropic, model: opus,
+			raw: rawBody(opus, toolset, toolChange+eagerTool+`}}`), toolset: true},
+		testCase{name: "toolset defined by value", provider: schemas.Anthropic, model: opus,
+			raw: rawBody(opus, eagerTool, toolChange+toolset+`}}`), toolset: true},
+		testCase{name: "browser toolset/messages", provider: schemas.Anthropic, model: opus,
+			raw: rawBody(opus, browser+`,`+eagerTool, ""), toolset: true, browser: true},
+		testCase{name: "browser toolset/bedrock messages", provider: schemas.Bedrock, model: "us.anthropic.claude-opus-5-5",
+			raw: rawBody("us.anthropic.claude-opus-5-5", browser+`,`+eagerTool, ""), toolset: true, browser: true},
+	)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			cfg := AnthropicRequestBuildConfig{Provider: tc.provider, IsStreaming: true}
+			if tc.provider != schemas.Anthropic {
+				cfg.Model = tc.model
+			}
+			toolsetType := AnthropicToolTypeComputerToolset20260801
+			if tc.browser {
+				toolsetType = AnthropicToolTypeBrowserToolset20260801
+			}
+			var body []byte
+			var bErr *schemas.BifrostError
+			if tc.chat {
+				tools := []schemas.ChatTool{{
+					Type:                schemas.ChatToolTypeFunction,
+					Function:            &schemas.ChatToolFunction{Name: "Eager", Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+					EagerInputStreaming: schemas.Ptr(true),
+				}}
+				if tc.toolset {
+					tools = append(tools, schemas.ChatTool{Type: schemas.ChatToolType(toolsetType)})
+				}
+				body, bErr = BuildAnthropicChatRequestBody(ctx, &schemas.BifrostChatRequest{
+					Provider: tc.provider, Model: tc.model,
+					Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("take a screenshot")}}},
+					Params: &schemas.ChatParameters{Tools: tools},
+				}, cfg)
+			} else {
+				request := &schemas.BifrostResponsesRequest{Provider: tc.provider, Model: tc.model, Input: makeSimpleInput("take a screenshot")}
+				if tc.raw != nil {
+					ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+					request.RawRequestBody = tc.raw
+				} else {
+					request.Params = &schemas.ResponsesParameters{Tools: []schemas.ResponsesTool{
+						responsesToolFromJSON(t, `{"type":"function","name":"Eager","parameters":{"type":"object"},"eager_input_streaming":true}`),
+					}}
+					if tc.toolset {
+						request.Params.Tools = append(request.Params.Tools, responsesToolFromJSON(t, `{"type":"computer"}`))
+					}
+				}
+				body, bErr = BuildAnthropicResponsesRequestBody(ctx, request, cfg)
+			}
+			if bErr != nil {
+				t.Fatalf("building request body: %v", bErr.Error.Message)
+			}
+
+			if got := strings.Contains(string(body), string(toolsetType)); got != tc.toolset {
+				t.Fatalf("toolset in body = %v, want %v: %s", got, tc.toolset, body)
+			}
+			if !strings.Contains(string(body), `"eager_input_streaming":true`) {
+				t.Errorf("the tool lost eager_input_streaming: %s", body)
+			}
+			betas := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), tc.provider)
+			for _, b := range providerUtils.GetJSONField(body, "anthropic_beta").Array() {
+				betas = append(betas, b.String())
+			}
+			if got := slices.Contains(betas, AnthropicEagerInputStreamingBetaHeader); got != tc.wantBeta {
+				t.Errorf("betas %v, fine-grained beta present = %v, want %v", betas, got, tc.wantBeta)
+			}
+		})
+	}
+}
+
 func TestDefaultEagerInputStreaming(t *testing.T) {
 	cases := []struct {
 		provider schemas.ModelProvider
@@ -3888,6 +4012,106 @@ func TestBuildAnthropicResponsesRequestBody_UnsignedThinkingReplay(t *testing.T)
 	}
 }
 
+// TestBuildAnthropicRequestBody_SignedOmittedThinkingReplay pins that a signed
+// thinking block with empty text, as returned under thinking.display "omitted",
+// reaches every host built from these builders on every inbound route.
+func TestBuildAnthropicRequestBody_SignedOmittedThinkingReplay(t *testing.T) {
+	const model = "claude-opus-5-5"
+	const signature = "EpYBCkYIBxgCKkD-omitted"
+	nativeBody := []byte(`{"model":"` + model + `","max_tokens":4096,"thinking":{"type":"adaptive","display":"omitted"},"messages":[` +
+		`{"role":"user","content":"What is 27 * 453?"},` +
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"` + signature + `"},{"type":"text","text":"12231"}]},` +
+		`{"role":"user","content":"Now divide that by 9."}]}`)
+
+	chatInput := []schemas.ChatMessage{
+		{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("What is 27 * 453?")}},
+		{
+			Role:    schemas.ChatMessageRoleAssistant,
+			Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("12231")},
+			ChatAssistantMessage: &schemas.ChatAssistantMessage{ReasoningDetails: []schemas.ChatReasoningDetails{
+				{Type: schemas.BifrostReasoningDetailsTypeText, Text: schemas.Ptr(""), Signature: schemas.Ptr(signature)},
+			}},
+		},
+		{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("Now divide that by 9.")}},
+	}
+	// A streaming client rebuilds omitted thinking from the signature delta alone, so the detail has no text.
+	chatStreamInput := slices.Clone(chatInput)
+	chatStreamInput[1].ChatAssistantMessage = &schemas.ChatAssistantMessage{ReasoningDetails: []schemas.ChatReasoningDetails{
+		{Type: schemas.BifrostReasoningDetailsTypeText, Signature: schemas.Ptr(signature)},
+	}}
+
+	userRole, assistantRole := schemas.ResponsesInputMessageRoleUser, schemas.ResponsesInputMessageRoleAssistant
+	responsesInput := []schemas.ResponsesMessage{
+		{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: &userRole, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("What is 27 * 453?")}},
+		{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+			Role: &assistantRole,
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+				{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr(""), Signature: schemas.Ptr(signature)},
+			}},
+		},
+		{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: &assistantRole, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("12231")}},
+		{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: &userRole, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Now divide that by 9.")}},
+	}
+
+	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Bedrock, schemas.Vertex, schemas.Azure} {
+		for _, route := range []string{"anthropic_messages", "anthropic_messages_raw", "chat_completions", "chat_completions_stream", "responses"} {
+			t.Run(fmt.Sprintf("%s/%s", provider, route), func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				cfg := AnthropicRequestBuildConfig{Provider: provider, Model: model}
+				var out []byte
+				var bErr *schemas.BifrostError
+				switch route {
+				case "anthropic_messages", "anthropic_messages_raw":
+					var req AnthropicMessageRequest
+					if err := json.Unmarshal(nativeBody, &req); err != nil {
+						t.Fatalf("unmarshal: %v", err)
+					}
+					request := req.ToBifrostResponsesRequest(ctx)
+					request.Provider = provider
+					if route == "anthropic_messages_raw" {
+						ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+						request.RawRequestBody = nativeBody
+					}
+					out, bErr = BuildAnthropicResponsesRequestBody(ctx, request, cfg)
+				case "chat_completions":
+					out, bErr = BuildAnthropicChatRequestBody(ctx, &schemas.BifrostChatRequest{Provider: provider, Model: model, Input: chatInput}, cfg)
+				case "chat_completions_stream":
+					out, bErr = BuildAnthropicChatRequestBody(ctx, &schemas.BifrostChatRequest{Provider: provider, Model: model, Input: chatStreamInput}, cfg)
+				case "responses":
+					out, bErr = BuildAnthropicResponsesRequestBody(ctx, &schemas.BifrostResponsesRequest{Provider: provider, Model: model, Input: responsesInput}, cfg)
+				}
+				if bErr != nil {
+					t.Fatalf("build: %v", bErr.Error.Message)
+				}
+				block := gjson.GetBytes(out, `messages.#(role=="assistant").content.#(type=="thinking")`)
+				if !block.Exists() || block.Get("signature").String() != signature ||
+					!block.Get("thinking").Exists() || block.Get("thinking").String() != "" {
+					t.Fatalf("signed omitted thinking block not replayed unchanged; body=%s", out)
+				}
+			})
+		}
+	}
+
+	// A Gemini thought signature has no thinking text and is not Anthropic's to verify:
+	// it must still be stripped, not sent for Anthropic to reject.
+	t.Run("gemini_thought_signature_still_stripped", func(t *testing.T) {
+		geminiInput := slices.Clone(chatInput)
+		geminiInput[1].ChatAssistantMessage = &schemas.ChatAssistantMessage{ReasoningDetails: []schemas.ChatReasoningDetails{
+			{Type: schemas.BifrostReasoningDetailsTypeEncrypted, Signature: schemas.Ptr("gemini-thought-sig")},
+		}}
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		out, bErr := BuildAnthropicChatRequestBody(ctx, &schemas.BifrostChatRequest{Provider: schemas.Anthropic, Model: model, Input: geminiInput},
+			AnthropicRequestBuildConfig{Provider: schemas.Anthropic, Model: model})
+		if bErr != nil {
+			t.Fatalf("build: %v", bErr.Error.Message)
+		}
+		if gjson.GetBytes(out, `messages.#(role=="assistant").content.#(type=="thinking")`).Exists() {
+			t.Fatalf("gemini thought signature reached Anthropic as a thinking block; body=%s", out)
+		}
+	})
+}
+
 // topLevelKeys returns the top-level keys of a JSON object in wire order.
 func topLevelKeys(b []byte) []string {
 	var ks []string
@@ -3977,6 +4201,43 @@ func TestMoveCachePrefixKeysLast(t *testing.T) {
 			}
 			if json.Valid([]byte(tc.in)) && !json.Valid(got) {
 				t.Fatalf("produced invalid JSON: %s", got)
+			}
+		})
+	}
+}
+
+func BenchmarkBuildAnthropicResponsesRequestBody_EagerTools(b *testing.B) {
+	for _, toolset := range []bool{false, true} {
+		name := "no toolset"
+		if toolset {
+			name = "computer toolset"
+		}
+		b.Run(name, func(b *testing.B) {
+			var tools []schemas.ResponsesTool
+			for _, raw := range []string{
+				`{"type":"function","name":"Read","parameters":{"type":"object"},"eager_input_streaming":true}`,
+				`{"type":"function","name":"Write","parameters":{"type":"object"},"eager_input_streaming":true}`,
+				`{"type":"computer"}`,
+			} {
+				var tool schemas.ResponsesTool
+				if err := json.Unmarshal([]byte(raw), &tool); err != nil {
+					b.Fatal(err)
+				}
+				if tool.Type != schemas.ResponsesToolTypeComputer || toolset {
+					tools = append(tools, tool)
+				}
+			}
+			request := &schemas.BifrostResponsesRequest{
+				Provider: schemas.Anthropic, Model: "claude-opus-5-5", Input: makeSimpleInput("take a screenshot"),
+				Params: &schemas.ResponsesParameters{Tools: tools},
+			}
+			cfg := AnthropicRequestBuildConfig{Provider: schemas.Anthropic, IsStreaming: true}
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				if _, bErr := BuildAnthropicResponsesRequestBody(ctx, request, cfg); bErr != nil {
+					b.Fatal(bErr.Error.Message)
+				}
 			}
 		})
 	}
@@ -4179,4 +4440,83 @@ func TestThinkingBlockBindingPassthroughExtraParamsDerivesBeta(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestRawBodyServiceTier pins that a key or alias service tier reaches a raw-body request (Claude
+// Code on /anthropic sends the client's bytes as-is): the attempt's tier is written in Anthropic's
+// form, overriding the client's, a request with no tier keeps its bytes, and a host that takes no
+// service_tier still drops it.
+func TestRawBodyServiceTier(t *testing.T) {
+	const body = `{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[{"role":"user","content":"hello"}]}`
+	const bodyWithAuto = `{"model":"claude-sonnet-4-6","max_tokens":1024,"service_tier":"auto","messages":[{"role":"user","content":"hello"}]}`
+	priority, standard := schemas.BifrostServiceTierPriority, schemas.BifrostServiceTierDefault
+	buildResponses := func(t *testing.T, provider schemas.ModelProvider, raw string, tier *schemas.BifrostServiceTier) []byte {
+		t.Helper()
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+		request := &schemas.BifrostResponsesRequest{Provider: provider, Model: "claude-sonnet-4-6", RawRequestBody: []byte(raw)}
+		if tier != nil {
+			request.Params = &schemas.ResponsesParameters{ServiceTier: tier}
+		}
+		cfg := AnthropicRequestBuildConfig{Provider: provider}
+		if provider == schemas.Vertex {
+			cfg.Model = "claude-sonnet-4-6"
+		}
+		out, err := BuildAnthropicResponsesRequestBody(ctx, request, cfg)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return out
+	}
+
+	t.Run("key_tier_written_when_the_client_sent_none", func(t *testing.T) {
+		out := buildResponses(t, schemas.Anthropic, body, &standard)
+		if got := providerUtils.GetJSONField(out, "service_tier").String(); got != "standard_only" {
+			t.Fatalf("service_tier = %q, want standard_only; body=%s", got, out)
+		}
+	})
+	t.Run("key_tier_overrides_the_client_tier", func(t *testing.T) {
+		out := buildResponses(t, schemas.Anthropic, bodyWithAuto, &standard)
+		if got := providerUtils.GetJSONField(out, "service_tier").String(); got != "standard_only" {
+			t.Fatalf("service_tier = %q, want standard_only; body=%s", got, out)
+		}
+	})
+	t.Run("priority_maps_to_auto", func(t *testing.T) {
+		out := buildResponses(t, schemas.Anthropic, body, &priority)
+		if got := providerUtils.GetJSONField(out, "service_tier").String(); got != "auto" {
+			t.Fatalf("service_tier = %q, want auto; body=%s", got, out)
+		}
+	})
+	t.Run("no_tier_keeps_the_client_bytes", func(t *testing.T) {
+		withTier := buildResponses(t, schemas.Anthropic, bodyWithAuto, nil)
+		if got := providerUtils.GetJSONField(withTier, "service_tier").String(); got != "auto" {
+			t.Fatalf("the client's service_tier must pass through, got %q", got)
+		}
+		if out := buildResponses(t, schemas.Anthropic, body, nil); providerUtils.JSONFieldExists(out, "service_tier") {
+			t.Fatalf("no tier must add no service_tier; body=%s", out)
+		}
+	})
+	t.Run("matching_client_tier_is_left_as_sent", func(t *testing.T) {
+		auto := schemas.BifrostServiceTierAuto
+		if a, b := buildResponses(t, schemas.Anthropic, bodyWithAuto, &auto), buildResponses(t, schemas.Anthropic, bodyWithAuto, nil); string(a) != string(b) {
+			t.Fatalf("a tier equal to the client's must leave the bytes alone:\n%s\n%s", a, b)
+		}
+	})
+	t.Run("host_without_service_tier_still_drops_it", func(t *testing.T) {
+		if out := buildResponses(t, schemas.Vertex, body, &standard); providerUtils.JSONFieldExists(out, "service_tier") {
+			t.Fatalf("Claude on Vertex takes no service_tier; body=%s", out)
+		}
+	})
+	t.Run("chat_builder", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+		request := &schemas.BifrostChatRequest{Provider: schemas.Anthropic, Model: "claude-sonnet-4-6", RawRequestBody: []byte(body), Params: &schemas.ChatParameters{ServiceTier: &standard}}
+		out, err := BuildAnthropicChatRequestBody(ctx, request, AnthropicRequestBuildConfig{Provider: schemas.Anthropic})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := providerUtils.GetJSONField(out, "service_tier").String(); got != "standard_only" {
+			t.Fatalf("service_tier = %q, want standard_only; body=%s", got, out)
+		}
+	})
 }
