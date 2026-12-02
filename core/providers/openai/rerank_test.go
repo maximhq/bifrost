@@ -206,6 +206,54 @@ func TestCustomOpenAIRerankPreservesUpstreamDocument(t *testing.T) {
 	}
 }
 
+// Voyage's rerank endpoint returns the ranked list under "data" instead of "results". The call
+// succeeds upstream, so the converted response must carry those results rather than an empty list.
+func TestCustomOpenAIRerankReadsVoyageDataResults(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"object":"list",
+			"data":[
+				{"relevance_score":0.25,"index":0,"document":"doc A"},
+				{"relevance_score":0.875,"index":1,"document":"doc B"}
+			],
+			"model":"rerank-2.5",
+			"usage":{"total_tokens":26}
+		}`))
+	}))
+	defer server.Close()
+
+	provider := NewOpenAIProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL},
+		CustomProviderConfig: &schemas.CustomProviderConfig{
+			CustomProviderKey: "voyage-compat",
+			BaseProviderType:  schemas.OpenAI,
+			AllowedRequests:   &schemas.AllowedRequests{Rerank: true},
+		},
+	}, testNoopLogger{})
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+
+	returnDocuments := true
+	response, bifrostErr := provider.Rerank(ctx, schemas.Key{Value: *schemas.NewSecretVar("test-key")}, &schemas.BifrostRerankRequest{
+		Model:     "rerank-2.5",
+		Query:     "What is Bifrost?",
+		Documents: []schemas.RerankDocument{{Text: "doc A"}, {Text: "doc B"}},
+		Params:    &schemas.RerankParameters{ReturnDocuments: &returnDocuments},
+	})
+	if bifrostErr != nil {
+		t.Fatalf("expected rerank to succeed, got %v", bifrostErr)
+	}
+	if response == nil || len(response.Results) != 2 {
+		t.Fatalf("expected two rerank results from the data array, got %#v", response)
+	}
+	if response.Results[0].Index != 1 || response.Results[0].RelevanceScore != 0.875 {
+		t.Fatalf("expected index 1 (score 0.875) first, got %#v", response.Results[0])
+	}
+	if response.Results[0].Document == nil || response.Results[0].Document.Text != "doc B" {
+		t.Fatalf("expected the upstream document for index 1, got %#v", response.Results[0].Document)
+	}
+}
+
 func TestCustomOpenAIRerankLargeResponseThresholdReturnsResults(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
