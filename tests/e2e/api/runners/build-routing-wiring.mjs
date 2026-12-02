@@ -96,6 +96,9 @@ const PROVIDERS = {
       bedrock_key_config: { access_key: "env.AWS_ACCESS_KEY_ID", secret_key: "env.AWS_SECRET_ACCESS_KEY", region: "env.AWS_REGION" },
     },
   },
+  // Typesafe: its native /typesafe/v1/systemone route is the one whose own provider can be a
+  // bare decision model's candidate.
+  typesafe: { base: "typesafe", env: "TYPESAFE_API_KEY", model: "jev-1.13.0" },
 };
 const DEFAULT_PROVIDER = "openai";
 
@@ -171,10 +174,15 @@ function routeHeaderLines(step, jsNameOf) {
 }
 
 // The decision routes take one predicate question and answer with one typed answer.
-const DECISION_ENDPOINTS = new Set(["decisions", "openai-decisions"]);
+const DECISION_ENDPOINTS = new Set(["decisions", "openai-decisions", "typesafe-systemone"]);
 const DECISION_BODY = {
   input: "Customer message: I was double charged last month and want a refund.",
   questions: [{ type: "predicate", name: "is_frustrated", instructions: "Is the customer frustrated?" }],
+};
+// Typesafe's native systemone body asks the same question: a map of questions and a state.
+const SYSTEMONE_BODY = {
+  state: DECISION_BODY.input,
+  questions: { is_frustrated: { type: "noul", instructions: DECISION_BODY.questions[0].instructions } },
 };
 
 function routeAssertLines(sid, step, jsNameOf) {
@@ -183,12 +191,24 @@ function routeAssertLines(sid, step, jsNameOf) {
     const lines = [
       "if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
       "var body = pm.response.json();",
-      "if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
+      step.endpoint === "typesafe-systemone"
+        ? "if (!body.answers || !body.answers.is_frustrated || body.answers.is_frustrated.type !== 'noul') { throw new Error('not one noul answer: ' + pm.response.text()); }"
+        : "if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
       "var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
     ];
     const refs = step.expectProviderOneOf || [step.routeRef];
     lines.push(`var allowedProviders = [${refs.map((r) => jsNameOf(r)).join(", ")}];`);
     lines.push("if (allowedProviders.indexOf(served) < 0) { throw new Error('x-bifrost-routing-info-provider=' + served + ' not in ' + JSON.stringify(allowedProviders)); }");
+    if (step.expectKeyId != null) {
+      lines.push(`var expectedKey = ${jsKeyName(sid, step.expectKeyId)};`);
+      lines.push("var servedKey = pm.response.headers.get('x-bifrost-routing-info-key');");
+      lines.push("if (servedKey !== expectedKey) { throw new Error('x-bifrost-routing-info-key=' + servedKey + ' expected ' + expectedKey); }");
+    }
+    if (step.expectIsFallback != null) {
+      // The header is set only on a fallback answer (absent = false).
+      lines.push("var isFallback = pm.response.headers.get('x-bifrost-routing-info-is-fallback') === 'true';");
+      lines.push(`if (isFallback !== ${JSON.stringify(step.expectIsFallback)}) { throw new Error('x-bifrost-routing-info-is-fallback=' + pm.response.headers.get('x-bifrost-routing-info-is-fallback')); }`);
+    }
     return [...lines, ...routeHeaderLines(step, jsNameOf)];
   }
   if (step.expectStatus === 200 && step.endpoint === "anthropic") {
@@ -244,7 +264,8 @@ function routeAssertLines(sid, step, jsNameOf) {
   const lines = [
     `if (pm.response.code !== ${step.expectStatus}) { throw new Error('expected status ${step.expectStatus} got ' + pm.response.code + ' body ' + pm.response.text()); }`,
     "var body = pm.response.json();",
-    "var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
+    // /typesafe answers errors in Typesafe's native {"detail": {"message"}} shape.
+    "var msg = (body.error && (body.error.message || body.error)) || (body.detail && body.detail.message) || body.message || '';",
   ];
   if (step.expectErrorSubstr) {
     // Run variables such as {{run_id}} are not substituted inside script source, so resolve them here.
@@ -258,6 +279,13 @@ function routeAssertLines(sid, step, jsNameOf) {
       lines.push(`var expectedSubstr = pm.variables.replaceIn(${JSON.stringify(step.expectErrorSubstr)});`);
       lines.push("if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }");
     }
+  }
+  if (step.expectCandidateRefs) {
+    // The resolver names the candidates sorted, comma-separated, in parentheses: match the whole list,
+    // so a message that leaves one out (or adds another) fails.
+    lines.push(`var candidates = [${step.expectCandidateRefs.map((r) => jsNameOf(r)).join(", ")}].sort();`);
+    lines.push("var expectedList = '(' + candidates.join(', ') + ');';");
+    lines.push("if (String(msg).indexOf(expectedList) < 0) { throw new Error('error message=' + msg + ' expected candidate list ' + expectedList); }");
   }
   if (step.expectErrorType) {
     lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
@@ -541,9 +569,11 @@ function expandScenario(sc) {
         // layer (governance LB) resolves the provider. routeRef targets a
         // specific provider in a multi-provider scenario (default: self).
         const model = step.bareModel ? step.model : `${nameOf(step.routeRef)}/${step.model}`;
-        const body = DECISION_ENDPOINTS.has(step.endpoint)
-          ? { model, ...DECISION_BODY }
-          : { model, messages: [{ role: "user", content: "Reply with the single word: ok." }], max_tokens: 5 };
+        const body = step.endpoint === "typesafe-systemone"
+          ? { model, ...SYSTEMONE_BODY }
+          : DECISION_ENDPOINTS.has(step.endpoint)
+            ? { model, ...DECISION_BODY }
+            : { model, messages: [{ role: "user", content: "Reply with the single word: ok." }], max_tokens: 5 };
         // Request-level fallbacks. The /v1 OpenAI-compatible endpoint takes the
         // string "provider/model" form (not the {provider,model} object form).
         if (step.fallbacks) {
@@ -558,6 +588,7 @@ function expandScenario(sc) {
           anthropic: ["anthropic", "v1", "messages"],
           decisions: ["v1", "decisions"],
           "openai-decisions": ["openai", "v1", "decisions"],
+          "typesafe-systemone": ["typesafe", "v1", "systemone"],
         }[step.endpoint || "v1"];
         // requestId sends a known x-request-id, kept as reqid_<sid>, so later steps can read this
         // request's own log row (its id) and its fallback attempts' rows (their parent_request_id).
@@ -1374,15 +1405,16 @@ const SCENARIOS = [
   {
     id: "decisions-ambiguous-bare-model",
     title: "A bare decision model that several providers serve is refused on /v1/decisions",
-    description: "Two run-scoped OpenAI-backed providers map a run-scoped alias to gpt-6-luna. A bare /v1/decisions request for the alias is not sent to the alphabetically first one: it gets a 400 naming both candidates. /openai/v1/decisions refuses it too, since neither candidate is the route's own provider. Named as provider/model, or routed by a rule that sets the provider, the same model is served (#10009).",
+    description: "Two run-scoped OpenAI-backed providers map a run-scoped alias to gpt-6-luna. A bare /v1/decisions request for the alias is not sent to the alphabetically first one: it gets a 400 naming both candidates. /openai/v1/decisions and /typesafe/v1/systemone refuse it too, since neither candidate is the route's own provider. Named as provider/model, or routed by a rule that sets the provider, the same model is served by that provider's key as the primary attempt (#10009).",
     steps: [
       { type: "addProvider", ref: "self", keys: [key({ id: "ka", models: ["catwiring-dam-{{run_id}}"], aliases: { "catwiring-dam-{{run_id}}": "gpt-6-luna" } })] },
       { type: "addProvider", ref: "b", keys: [key({ id: "kb", models: ["catwiring-dam-{{run_id}}"], aliases: { "catwiring-dam-{{run_id}}": "gpt-6-luna" } })] },
-      { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: ["decision model catwiring-dam-{{run_id}} is served by more than one provider (", "catwiring-rt-decisions-ambiguous-bare-model-{{run_id}}", "catwiring-rt-decisions-ambiguous-bare-model-b-{{run_id}}", "send it as provider/model"], label: "/v1/decisions: the bare model is refused with 400 naming both candidates" },
-      { type: "route", endpoint: "openai-decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dam-{{run_id}} is served by more than one provider (", label: "/openai/v1/decisions: refused too, openai is not a candidate" },
-      { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", routeRef: "b", useVk: false, expectStatus: 200, label: "/v1/decisions: provider/model for B is served by B" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: ["decision model catwiring-dam-{{run_id}} is served by more than one provider (", "send it as provider/model"], expectCandidateRefs: ["self", "b"], label: "/v1/decisions: the bare model is refused with 400 naming both candidates" },
+      { type: "route", endpoint: "openai-decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dam-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/openai/v1/decisions: refused too, openai is not a candidate" },
+      { type: "route", endpoint: "typesafe-systemone", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dam-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/typesafe/v1/systemone: refused too in Typesafe's error shape, typesafe is not a candidate" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", routeRef: "b", useVk: false, expectStatus: 200, expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions: provider/model for B is served by B's key" },
       { type: "createRule", cel: "model == 'catwiring-dam-{{run_id}}'", targets: [{ providerRef: "b", model: "catwiring-dam-{{run_id}}" }], label: "create the rule: the bare alias goes to B" },
-      { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["b"], label: "/v1/decisions: the rule's provider serves the bare model" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions: the rule's provider serves the bare model" },
       { type: "cleanup" },
     ],
   },
@@ -1393,10 +1425,10 @@ const SCENARIOS = [
     steps: [
       { type: "addProvider", ref: "self", keys: [key({ id: "ka", models: ["catwiring-dgc-{{run_id}}"], aliases: { "catwiring-dgc-{{run_id}}": "gpt-6-luna" } })] },
       { type: "addProvider", ref: "b", allowedRequests: { list_models: true, decisions: false }, keys: [key({ id: "kb", models: ["catwiring-dgc-{{run_id}}"], aliases: { "catwiring-dgc-{{run_id}}": "gpt-6-luna" } })] },
-      { type: "route", endpoint: "decisions", model: "catwiring-dgc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], label: "/v1/decisions: the gated provider does not make the model ambiguous; A serves" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dgc-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions: the gated provider does not make the model ambiguous; A serves" },
       { type: "addProvider", ref: "c", allowedRequests: { list_models: true, decisions: false }, keys: [key({ id: "kc", models: ["catwiring-dgc2-{{run_id}}"], aliases: { "catwiring-dgc2-{{run_id}}": "gpt-6-luna" } })] },
       { type: "addProvider", ref: "d", allowedRequests: { list_models: true, decisions: false }, keys: [key({ id: "kd", models: ["catwiring-dgc2-{{run_id}}"], aliases: { "catwiring-dgc2-{{run_id}}": "gpt-6-luna" } })] },
-      { type: "route", endpoint: "decisions", model: "catwiring-dgc2-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: ["decision model catwiring-dgc2-{{run_id}} is served only by providers whose allowed_requests forbid decisions (", "catwiring-rt-decisions-gated-candidates-c-{{run_id}}", "catwiring-rt-decisions-gated-candidates-d-{{run_id}}"], label: "/v1/decisions: every candidate gated off decisions is refused with 400" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dgc2-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dgc2-{{run_id}} is served only by providers whose allowed_requests forbid decisions (", expectCandidateRefs: ["c", "d"], label: "/v1/decisions: every candidate gated off decisions is refused with 400" },
       { type: "cleanup" },
     ],
   },
@@ -1407,8 +1439,20 @@ const SCENARIOS = [
     steps: [
       { type: "addProvider", ref: "self", providerKind: "standard", providerType: "openai", keys: [key({ id: "ko", models: ["catwiring-dir-{{run_id}}"], aliases: { "catwiring-dir-{{run_id}}": "gpt-6-luna" } })] },
       { type: "addProvider", ref: "b", keys: [key({ id: "kb", models: ["catwiring-dir-{{run_id}}"], aliases: { "catwiring-dir-{{run_id}}": "gpt-6-luna" } })] },
-      { type: "route", endpoint: "openai-decisions", model: "catwiring-dir-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], label: "/openai/v1/decisions: openai, the route's provider, serves the bare model" },
-      { type: "route", endpoint: "decisions", model: "catwiring-dir-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: ["decision model catwiring-dir-{{run_id}} is served by more than one provider (catwiring-rt-decisions-integration-route-provider-b-{{run_id}}, openai);"], label: "/v1/decisions: the same bare model is refused with 400 naming both" },
+      { type: "route", endpoint: "openai-decisions", model: "catwiring-dir-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ko", expectIsFallback: false, label: "/openai/v1/decisions: openai, the route's provider, serves the bare model as the primary attempt" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dir-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dir-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions: the same bare model is refused with 400 naming both" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "decisions-typesafe-route-provider",
+    title: "/typesafe/v1/systemone serves a bare decision model by typesafe when typesafe is a candidate",
+    description: "The standard typesafe provider maps a run-scoped alias to jev-1.13.0 and a run-scoped OpenAI-backed provider B maps it to gpt-6-luna. On /typesafe/v1/systemone the route's own provider is a candidate, so typesafe's key serves the bare alias as the primary attempt; on /v1/decisions, which names no provider, the same request is refused with a 400 naming both. Serial-only (global provider) (#10009).",
+    steps: [
+      { type: "addProvider", ref: "self", providerKind: "standard", providerType: "typesafe", keys: [key({ id: "kt", models: ["catwiring-dts-{{run_id}}"], aliases: { "catwiring-dts-{{run_id}}": "jev-1.13.0" } })] },
+      { type: "addProvider", ref: "b", keys: [key({ id: "kb", models: ["catwiring-dts-{{run_id}}"], aliases: { "catwiring-dts-{{run_id}}": "gpt-6-luna" } })] },
+      { type: "route", endpoint: "typesafe-systemone", model: "catwiring-dts-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "kt", expectIsFallback: false, label: "/typesafe/v1/systemone: typesafe, the route's provider, serves the bare model" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dts-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dts-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions: the same bare model is refused with 400 naming both" },
       { type: "cleanup" },
     ],
   },
