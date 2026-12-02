@@ -1,11 +1,43 @@
 package schemas
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDocumentCitationsDeepCopyIsolation(t *testing.T) {
+	const content = `[{"type":"text","text":"Budget: $4.2M."}]`
+	chat := ChatMessage{Role: ChatMessageRoleUser, Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{{
+		Type: ChatContentBlockTypeFile, File: &ChatInputFile{FileContent: json.RawMessage(content)},
+		Citations: &Citations{Enabled: Ptr(true)},
+	}}}}
+	copiedChat := DeepCopyChatMessage(chat)
+	require.Equal(t, chat, copiedChat)
+	copiedChat.Content.ContentBlocks[0].File.FileContent[0] = ' '
+	require.Equal(t, content, string(chat.Content.ContentBlocks[0].File.FileContent))
+
+	responses := chat.ToResponsesMessages()[0]
+	copiedResponses := DeepCopyResponsesMessage(responses)
+	require.Equal(t, responses, copiedResponses)
+	copiedResponses.Content.ContentBlocks[0].FileContent[0] = ' '
+	require.Equal(t, content, string(responses.Content.ContentBlocks[0].FileContent))
+
+	output := ResponsesMessage{Content: &ResponsesMessageContent{ContentBlocks: []ResponsesMessageContentBlock{{
+		Type: ResponsesOutputMessageContentTypeText,
+		ResponsesOutputMessageContentText: &ResponsesOutputMessageContentText{Annotations: []ResponsesOutputMessageContentTextAnnotation{{
+			Type: "content_block_location", Index: Ptr(0), StartBlockIndex: Ptr(0), EndBlockIndex: Ptr(1),
+			SourceContent: []string{"Budget: ", "$4.2M."}, Source: Ptr("pack"),
+		}}},
+	}}}}
+	copiedOutput := DeepCopyResponsesMessage(output)
+	require.Equal(t, output, copiedOutput)
+	annotation := &copiedOutput.Content.ContentBlocks[0].Annotations[0]
+	annotation.SourceContent[0] = "changed"
+	require.Equal(t, []string{"Budget: ", "$4.2M."}, output.Content.ContentBlocks[0].Annotations[0].SourceContent)
+}
 
 func TestSanitizeImageURLDefaultRejectsNonHTTPSchemes(t *testing.T) {
 	// The no-args overload must keep the historical http/https-only policy. Providers
@@ -333,4 +365,19 @@ func TestDeepCopy_PromptCacheBreakpointTTL(t *testing.T) {
 	require.NotNil(t, gotResp.TTL)
 	assert.Equal(t, "12h", *gotResp.TTL)
 	assert.NotSame(t, resp.Content.ContentBlocks[0].PromptCacheBreakpoint.TTL, gotResp.TTL)
+}
+
+// TestModelSupportsRootSchemaComposition pins the name-based cutoff probed on OpenAI,
+// Azure and OpenRouter 2026-11-27: gpt-5 and later take a root oneOf in function
+// parameters, gpt-4.x, gpt-4o and o3 answer 400, and every other model falls back to
+// flattening.
+func TestModelSupportsRootSchemaComposition(t *testing.T) {
+	for _, model := range []string{"gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5.1", "gpt-5.2", "gpt-5.3-codex", "gpt-5.4-mini",
+		"gpt-5.6-luna", "openai.gpt-5.6-luna", "us.openai.gpt-5.6-luna", "azure/gpt-5.4", "openai/gpt-5", "databricks-gpt-5", "gpt-6-luna"} {
+		assert.True(t, ModelSupportsRootSchemaComposition(model), model)
+	}
+	for _, model := range []string{"gpt-4o-mini", "gpt-4o", "gpt-4.1", "gpt-4.1-mini", "gpt-35-turbo", "chatgpt-4o-latest", "o3", "o4-mini",
+		"gpt-oss-20b", "openai/gpt-oss-120b", "claude-sonnet-4-6", "gemini-2.5-flash", ""} {
+		assert.False(t, ModelSupportsRootSchemaComposition(model), model)
+	}
 }
