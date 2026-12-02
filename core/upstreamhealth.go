@@ -153,52 +153,45 @@ func keyAnsweredLater(trail []schemas.KeyAttemptRecord, j int) bool {
 	return false
 }
 
-// soonestTrailHint is the smallest Retry-After left at now among the keys whose latest answer in
-// the trail is of class, or 0 when none carried one. Only each key's latest answer counts: a key
-// retried after a short hint that then asked for longer is free only once the longer wait ends.
-// Each hint counts from when its answer arrived, so a cooldown starting at now ends no later than
-// that answer plus its hint; a hint whose wait has already passed leaves 1 ms, so it still stands
-// for the provider's wait rather than the hintless cooldown.
-func soonestTrailHint(trail []schemas.KeyAttemptRecord, class schemas.FailureClass, now time.Time) int64 {
-	hint := int64(0)
-	for j := range trail {
-		if trail[j].FailureClass != class || trail[j].RetryAfter <= 0 || keyAnsweredLater(trail, j) {
-			continue
-		}
-		left := trail[j].RetryAfter
-		if !trail[j].AnsweredAt.IsZero() {
-			// Elapsed time rounds up to the millisecond, so the cooldown never outlasts the hint.
-			elapsed := (now.Sub(trail[j].AnsweredAt) + time.Millisecond - 1) / time.Millisecond
-			left = max(left-int64(elapsed), 1)
-		}
-		if hint == 0 || left < hint {
-			hint = left
-		}
+// trailHintLeft is the Retry-After the answer in rec still asks for at now, or 0 when it carried
+// none. The hint counts from when the answer arrived, so a cooldown starting at now ends no later
+// than that answer plus its hint; a hint whose wait has already passed leaves 1 ms, so it still
+// stands for the provider's wait rather than the hintless cooldown.
+func trailHintLeft(rec schemas.KeyAttemptRecord, now time.Time) int64 {
+	if rec.RetryAfter <= 0 {
+		return 0
 	}
-	return hint
+	left := rec.RetryAfter
+	if !rec.AnsweredAt.IsZero() {
+		// Elapsed time rounds up to the millisecond, so the cooldown never outlasts the hint.
+		elapsed := (now.Sub(rec.AnsweredAt) + time.Millisecond - 1) / time.Millisecond
+		left = max(left-int64(elapsed), 1)
+	}
+	return left
 }
 
 // upstreamPoolCooldown is how long a pool whose every key was refused stays unavailable after a
 // chain that ended on a failure of class carrying retryAfterMs: until its soonest key is free
-// again. Each key's latest per-key refusal in the trail gives that key's cooldown by its own
-// class, from the smallest hint left among the keys refused for that class (see
-// soonestTrailHint), so a key rate limited for 15 seconds frees the pool then even when the last
-// key's credential was rejected. A failure that is no per-key refusal, or a trail that holds none,
-// cools down by the final failure alone.
+// again. Each key's latest per-key refusal in the trail gives that key's own cooldown, by its own
+// class and its own hint (see trailHintLeft), or the class's hintless cooldown when that answer
+// carried none. Only each key's latest answer counts: a key retried after a short hint that then
+// asked for longer is free only once the longer wait ends. So a key rate limited for 15 seconds
+// frees the pool then even when the last key's credential was rejected, and a hintless rate limit
+// frees it after the default cooldown even when another key asked for longer. A failure that is
+// no per-key refusal, or a trail that holds none, cools down by the final failure alone.
 func upstreamPoolCooldown(trail []schemas.KeyAttemptRecord, class schemas.FailureClass, retryAfterMs int64, consecutive int, now time.Time) (time.Duration, bool) {
 	if !class.IsPerKey() {
 		return upstreamCooldown(class, retryAfterMs, consecutive)
 	}
 	soonest, found := time.Duration(0), false
-	// The trail is bounded by the retry budget, so recomputing a class's hint for each of its keys
-	// costs less than collecting the distinct classes first.
 	for j := range trail {
 		keyClass := trail[j].FailureClass
 		if !keyClass.IsPerKey() || keyAnsweredLater(trail, j) {
 			continue
 		}
-		hint := soonestTrailHint(trail, keyClass, now)
-		if hint == 0 && keyClass == class {
+		hint := trailHintLeft(trail[j], now)
+		// The final failure's own hint belongs to the trail's last answer only.
+		if hint == 0 && j == len(trail)-1 && keyClass == class {
 			hint = retryAfterMs
 		}
 		if d, ok := upstreamCooldown(keyClass, hint, consecutive); ok && (!found || d < soonest) {

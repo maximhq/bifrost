@@ -649,3 +649,24 @@ func TestUpstreamHealthRecordsStreamOutcome(t *testing.T) {
 		t.Fatalf("expected the completed stream to clear the pair, got %+v", h)
 	}
 }
+
+// Each key cools down by its own answer: a key rate limited without a hint frees the pool after the
+// default cooldown even when another key asked for longer, whichever of them answered last.
+func TestUpstreamHealthHintlessKeyUsesDefaultCooldown(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	hintless := schemas.KeyAttemptRecord{KeyID: "key-a", FailureClass: schemas.FailureClassRateLimit, StatusCode: schemas.Ptr(429), AnsweredAt: now}
+	hinted := schemas.KeyAttemptRecord{KeyID: "key-b", FailureClass: schemas.FailureClassRateLimit, StatusCode: schemas.Ptr(429), RetryAfter: 120_000, AnsweredAt: now}
+	for _, tc := range []struct {
+		name  string
+		trail []schemas.KeyAttemptRecord
+		final int64
+	}{
+		{name: "hinted key last", trail: []schemas.KeyAttemptRecord{hintless, hinted}, final: 120_000},
+		{name: "hintless key last", trail: []schemas.KeyAttemptRecord{hinted, hintless}, final: 0},
+	} {
+		d, ok := upstreamPoolCooldown(tc.trail, schemas.FailureClassRateLimit, tc.final, 1, now)
+		if !ok || d != upstreamRateLimitCooldown {
+			t.Fatalf("%s: expected the hintless key's %s default cooldown, got %s (ok=%v)", tc.name, upstreamRateLimitCooldown, d, ok)
+		}
+	}
+}
