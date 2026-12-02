@@ -3,7 +3,6 @@ package schemas
 import (
 	"bytes"
 	"encoding/json"
-	"strings"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -130,6 +129,18 @@ func (r *BifrostTranscriptionResponse) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 
+	// Segments arrive as a raw sub-document, so a numeric segment speaker never fails
+	// the top-level decode and never reaches its retry. Normalize this array and try
+	// the verbose shape once more before falling back to diarized.
+	if items := gjson.ParseBytes(aux.Segments); items.IsArray() {
+		if rewritten, ok := normalizeSpeakerItems(items); ok {
+			if err := json.Unmarshal(rewritten, &verbose); err == nil {
+				r.Segments = verbose
+				return nil
+			}
+		}
+	}
+
 	var diarized []TranscriptionDiarizedSegment
 	if err := json.Unmarshal(aux.Segments, &diarized); err != nil {
 		return err
@@ -179,8 +190,8 @@ func normalizeSpeakerItems(items gjson.Result) ([]byte, bool) {
 			out.WriteByte(',')
 		}
 		first = false
-		if item.Get("speaker").Type == gjson.Number {
-			if writeQuotedSpeaker(&out, item.Raw) {
+		if speaker := item.Get("speaker"); speaker.Type == gjson.Number {
+			if writeQuotedSpeaker(&out, item.Raw, item.Index, speaker) {
 				changed = true
 				return true
 			}
@@ -195,50 +206,23 @@ func normalizeSpeakerItems(items gjson.Result) ([]byte, bool) {
 	return out.Bytes(), true
 }
 
-// writeQuotedSpeaker copies a JSON object, wrapping its numeric "speaker" value in
-// quotes. It reports false, without writing, when the field cannot be located.
-func writeQuotedSpeaker(out *bytes.Buffer, raw string) bool {
-	const key = `"speaker"`
-	idx := strings.Index(raw, key)
-	if idx < 0 {
-		return false
-	}
-	i := skipJSONSpace(raw, idx+len(key))
-	if i >= len(raw) || raw[i] != ':' {
-		return false
-	}
-	i = skipJSONSpace(raw, i+1)
-	start := i
-	for i < len(raw) && isJSONNumberByte(raw[i]) {
-		i++
-	}
-	if start == i || raw[start] == '"' {
+// writeQuotedSpeaker copies a JSON object, wrapping the numeric speaker value at the
+// position gjson reported in quotes. Splicing on the parsed value's offset keeps a word
+// whose text is "speaker" from being mistaken for the field. gjson reports the value's
+// offset relative to the parsed array, so the item's own offset is subtracted.
+func writeQuotedSpeaker(out *bytes.Buffer, raw string, itemStart int, speaker gjson.Result) bool {
+	start := speaker.Index - itemStart
+	end := start + len(speaker.Raw)
+	// Offset 0 means gjson did not report one; an object value is never at offset 0.
+	if start <= 0 || end > len(raw) || raw[start:end] != speaker.Raw {
 		return false
 	}
 	out.WriteString(raw[:start])
 	out.WriteByte('"')
-	out.WriteString(raw[start:i])
+	out.WriteString(speaker.Raw)
 	out.WriteByte('"')
-	out.WriteString(raw[i:])
+	out.WriteString(raw[end:])
 	return true
-}
-
-// skipJSONSpace advances past JSON whitespace.
-func skipJSONSpace(s string, i int) int {
-	for i < len(s) {
-		switch s[i] {
-		case ' ', '\t', '\n', '\r':
-			i++
-		default:
-			return i
-		}
-	}
-	return i
-}
-
-// isJSONNumberByte reports whether b can be part of a JSON number token.
-func isJSONNumberByte(b byte) bool {
-	return b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E' || (b >= '0' && b <= '9')
 }
 
 func (r *BifrostTranscriptionResponse) BackfillParams(req *BifrostTranscriptionRequest) {

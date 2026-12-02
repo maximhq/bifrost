@@ -308,6 +308,33 @@ func TestBifrostTranscriptionResponse_SpeakerLabelTypes(t *testing.T) {
 	}
 }
 
+// A response that carries numeric speakers only on segments still has to decode: the
+// top-level decode succeeds because segments are raw at that point, so the segment
+// shape gets its own normalization before the diarized fallback.
+func TestBifrostTranscriptionResponse_SegmentOnlyNumericSpeaker(t *testing.T) {
+	body := `{"text":"Hi","segments":[{"id":0,"start":0,"end":1,"text":"Hi","speaker":1}]}`
+	var resp BifrostTranscriptionResponse
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("unmarshal error: %v", err)
+	}
+	if len(resp.Segments) != 1 || resp.Segments[0].Speaker == nil || *resp.Segments[0].Speaker != "1" {
+		t.Fatalf("expected one segment with speaker %q, got %+v", "1", resp.Segments)
+	}
+}
+
+// A word whose text is "speaker" must not be mistaken for the speaker field; the
+// rewrite splices the parsed value's offset, not the first matching text.
+func TestBifrostTranscriptionResponse_WordNamedSpeaker(t *testing.T) {
+	body := `{"text":"speaker","words":[{"word":"speaker","start":0,"end":1,"speaker":0}]}`
+	var resp BifrostTranscriptionResponse
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("unmarshal error: %v", err)
+	}
+	if len(resp.Words) != 1 || resp.Words[0].Word != "speaker" || resp.Words[0].Speaker == nil || *resp.Words[0].Speaker != "0" {
+		t.Fatalf("expected the word text and speaker %q to survive, got %+v", "0", resp.Words)
+	}
+}
+
 // The normalized label is emitted as a string, whichever form the provider used.
 func TestTranscriptionSpeaker_MarshalsAsString(t *testing.T) {
 	data, err := json.Marshal(TranscriptionSegment{ID: 0, Text: "Hi", Speaker: transcriptionPtr("0")})
