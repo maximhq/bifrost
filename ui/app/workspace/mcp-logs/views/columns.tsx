@@ -133,10 +133,33 @@ export const createMCPColumns = (
 			const appKey = row.original.app || row.original.app_key;
 			const app = appKey ? mapAppToClientApp(appKey) : mapUserAgentToApp(row.original.user_agent);
 			const icon = appKey ? customAppIcons[appKey] || app.icon : app.icon;
+			const userAgent = row.original.user_agent;
 			return (
-				<div className="flex min-w-0 items-center gap-2" title={row.original.user_agent || undefined}>
-					{icon ? <img src={icon} alt={app.name} width={20} height={20} loading="lazy" decoding="async" className="shrink-0" /> : null}
-					<span className="truncate text-[12px]">{app.name}</span>
+				<div className="flex min-w-0 items-center gap-2">
+					{icon ? (
+						<img
+							src={icon}
+							alt={app.name}
+							title={userAgent || undefined}
+							width={20}
+							height={20}
+							loading="lazy"
+							decoding="async"
+							className="shrink-0"
+						/>
+					) : null}
+					<TruncatedLabel
+						className="text-[12px]"
+						tooltipSide="top"
+						tooltip={
+							<div className="flex max-w-xs flex-col gap-0.5">
+								<span>{app.name}</span>
+								{userAgent ? <span className="text-muted-foreground font-mono text-[11px] break-all">{userAgent}</span> : null}
+							</div>
+						}
+					>
+						{app.name}
+					</TruncatedLabel>
 				</div>
 			);
 		},
