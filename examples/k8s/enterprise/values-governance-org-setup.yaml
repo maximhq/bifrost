@@ -7,9 +7,13 @@ bifrost:
       - id: "budget-org-global"
         max_limit: 5000
         reset_duration: "1M"
+        owner_type: "customer"
+        owner_id: "customer-enterprise-org"
       - id: "budget-bu-platform"
         max_limit: 2000
         reset_duration: "1M"
+        owner_type: "team"
+        owner_id: "team-platform-core"
       - id: "budget-bu-security"
         max_limit: 1500
         reset_duration: "1M"
@@ -27,21 +31,21 @@ bifrost:
         request_max_limit: 15000
         request_reset_duration: "1h"
 
-    # Top-level business customer record.
-    customers:
-      - id: "customer-enterprise-org"
-        name: "Enterprise Org"
-        budget_id: "budget-org-global"
-        rate_limit_id: "rl-org-default"
-
-    # Team structure under the customer.
+    # Organization records: the customer, and a team under it.
     # profile/config/claims are metadata blocks frequently used with SSO/SCIM mappings.
     # This file intentionally avoids implying users can be created from config.json.
-    teams:
-      - id: "team-platform-core"
+    entities:
+      - type: "customer"
+        id: "customer-enterprise-org"
+        name: "Enterprise Org"
+        rate_limit_id: "rl-org-default"
+      - type: "team"
+        id: "team-platform-core"
         name: "Platform Core"
-        customer_id: "customer-enterprise-org"
-        budget_id: "budget-bu-platform"
+        parents:
+          - type: "customer"
+            id: "customer-enterprise-org"
+            primary: true
         rate_limit_id: "rl-power-users"
         profile:
           business_units:
@@ -57,7 +61,9 @@ bifrost:
         description: "Governance-specific virtual key bound to platform team"
         value: "sk-bf-enterprise-platform"
         is_active: true
-        team_id: "team-platform-core"
+        owner:
+          type: "team"
+          id: "team-platform-core"
         rate_limit_id: "rl-power-users"
         provider_configs:
           - provider: "openai"
