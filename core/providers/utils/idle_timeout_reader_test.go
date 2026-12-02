@@ -859,13 +859,18 @@ func TestSetupStreamCancellation_DisarmedDeadlineStillHonoursCtx(t *testing.T) {
 // down mid-read can surface that way (net/http over TLS, observed on a loaded runner)
 // instead of an error, so the reader must classify it from the close it performed.
 type eofOnCloseBody struct {
-	closed chan struct{}
-	once   sync.Once
+	closed    chan struct{}
+	started   chan struct{}
+	once      sync.Once
+	startOnce sync.Once
 }
 
-func newEOFOnCloseBody() *eofOnCloseBody { return &eofOnCloseBody{closed: make(chan struct{})} }
+func newEOFOnCloseBody() *eofOnCloseBody {
+	return &eofOnCloseBody{closed: make(chan struct{}), started: make(chan struct{})}
+}
 
 func (b *eofOnCloseBody) Read([]byte) (int, error) {
+	b.startOnce.Do(func() { close(b.started) })
 	<-b.closed
 	return 0, io.EOF
 }
@@ -904,7 +909,10 @@ func TestIdleTimeoutReader_EOFAfterCancellationCloseIsStreamClosed(t *testing.T)
 	defer stopCancellation()
 
 	go func() {
-		time.Sleep(30 * time.Millisecond)
+		// Cancel only once the wrapper has passed its pre-read close check and is
+		// blocked inside the body, so this exercises the post-read classification
+		// rather than a scheduling-dependent early return from that guard.
+		<-body.started
 		ctx.Cancel()
 	}()
 
@@ -916,16 +924,19 @@ func TestIdleTimeoutReader_EOFAfterCancellationCloseIsStreamClosed(t *testing.T)
 
 // dataThenEOFOnCloseBody delivers its last bytes together with the EOF that follows a close.
 type dataThenEOFOnCloseBody struct {
-	closed chan struct{}
-	once   sync.Once
-	served atomic.Bool
+	closed    chan struct{}
+	started   chan struct{}
+	once      sync.Once
+	startOnce sync.Once
+	served    atomic.Bool
 }
 
 func newDataThenEOFOnCloseBody() *dataThenEOFOnCloseBody {
-	return &dataThenEOFOnCloseBody{closed: make(chan struct{})}
+	return &dataThenEOFOnCloseBody{closed: make(chan struct{}), started: make(chan struct{})}
 }
 
 func (b *dataThenEOFOnCloseBody) Read(p []byte) (int, error) {
+	b.startOnce.Do(func() { close(b.started) })
 	<-b.closed
 	if b.served.Swap(true) {
 		return 0, io.EOF
@@ -944,8 +955,16 @@ func TestIdleTimeoutReader_BytesWithEOFAfterTimerFiredAreDelivered(t *testing.T)
 	t.Parallel()
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	body := newDataThenEOFOnCloseBody()
-	wrapped, cleanup := NewIdleTimeoutReader(body, body, 50*time.Millisecond, ctx)
+	// Start with a timeout far beyond the test, then arm the short one only once Read
+	// is blocked inside the body. A scheduling pause before Read cannot then let the
+	// pre-read guard consume the close instead of the EOF-bearing read.
+	wrapped, cleanup := NewIdleTimeoutReader(body, body, 10*time.Second, ctx)
 	defer cleanup()
+	reader := wrapped.(*idleTimeoutReader)
+	go func() {
+		<-body.started
+		reader.timer.Reset(50 * time.Millisecond)
+	}()
 
 	buf := make([]byte, 16)
 	n, err := wrapped.Read(buf)
@@ -956,3 +975,38 @@ func TestIdleTimeoutReader_BytesWithEOFAfterTimerFiredAreDelivered(t *testing.T)
 		t.Fatalf("the next Read should report the idle timeout, got %v", err)
 	}
 }
+
+// BenchmarkIdleTimeoutReader_Read measures the per-read cost on the hot path and on a
+// clean EOF. The EOF case is the one whose post-read classification consults the close
+// owners; the data case shows the hot path is unchanged.
+func BenchmarkIdleTimeoutReader_Read(b *testing.B) {
+	cases := []struct {
+		name   string
+		reader io.Reader
+	}{
+		{name: "data", reader: benchmarkInfiniteReader{}},
+		{name: "eof", reader: benchmarkEOFReader{}},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			wrapped, cleanup := NewIdleTimeoutReader(tc.reader, tc.reader, time.Hour, nil)
+			defer cleanup()
+			buf := make([]byte, 4096)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_, _ = wrapped.Read(buf)
+			}
+		})
+	}
+}
+
+// benchmarkInfiniteReader always supplies data, keeping the benchmark on the timer-reset path.
+type benchmarkInfiniteReader struct{}
+
+func (benchmarkInfiniteReader) Read(p []byte) (int, error) { return len(p), nil }
+
+// benchmarkEOFReader always ends the read cleanly.
+type benchmarkEOFReader struct{}
+
+func (benchmarkEOFReader) Read([]byte) (int, error) { return 0, io.EOF }
