@@ -8504,6 +8504,16 @@
           "type": "boolean",
           "default": false,
           "description": "Export the per-component overhead histogram bifrost_overhead_component_microseconds (overhead latency split by the overhead_component attribute). Off by default. Requires metrics_enabled and an active trace, since the breakdown is computed from completed spans."
+        },
+        "virtual_key_labels_enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Add virtual_key_id and virtual_key_name to this profile's metrics. Off by default: the metrics SDK keeps a limited number of label sets per metric (2,000 by default) and merges every further one into a single series with no labels, so with many virtual keys the per-provider and per-model breakdowns are lost as well."
+        },
+        "user_labels_enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Add user_id and user_name to this profile's LLM metrics. Off by default, for the same reason as virtual_key_labels_enabled: label sets then grow with the number of users."
         }
       },
       "allOf": [

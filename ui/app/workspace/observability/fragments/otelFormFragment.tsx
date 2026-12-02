@@ -39,6 +39,8 @@ interface StoredOtelProfile {
 	insecure?: boolean;
 	metrics_enabled?: boolean;
 	overhead_breakdown_enabled?: boolean;
+	virtual_key_labels_enabled?: boolean;
+	user_labels_enabled?: boolean;
 	metrics_endpoint?: string | SecretVar;
 	metrics_push_interval?: number;
 	export_timeout?: number;
@@ -112,6 +114,8 @@ const emptyProfile = (): ProfileForm => ({
 	insecure: true,
 	metrics_enabled: false,
 	overhead_breakdown_enabled: false,
+	virtual_key_labels_enabled: false,
+	user_labels_enabled: false,
 	metrics_endpoint: emptySecretVar(),
 	metrics_push_interval: 15,
 	export_timeout: 5,
@@ -138,6 +142,8 @@ const toProfileForm = (p?: StoredOtelProfile): ProfileForm => ({
 	insecure: p?.insecure ?? true,
 	metrics_enabled: p?.metrics_enabled ?? false,
 	overhead_breakdown_enabled: p?.overhead_breakdown_enabled ?? false,
+	virtual_key_labels_enabled: p?.virtual_key_labels_enabled ?? false,
+	user_labels_enabled: p?.user_labels_enabled ?? false,
 	metrics_endpoint: toSecretVarFormValue(p?.metrics_endpoint),
 	metrics_push_interval: p?.metrics_push_interval ?? 15,
 	export_timeout: p?.export_timeout ?? 5,
@@ -842,6 +848,54 @@ function OtelProfileSection({ form, control, index, hasOtelAccess, canRemove, op
 												<Switch
 													aria-label={t("connectors.otel.enableOverheadBreakdown")}
 													data-testid={index === 0 ? "otel-overhead-breakdown-toggle" : `otel-profile-${index}-overhead-breakdown-toggle`}
+													checked={field.value}
+													onCheckedChange={field.onChange}
+													disabled={!hasOtelAccess}
+												/>
+											</div>
+										</div>
+									</FormItem>
+								)}
+							/>
+
+							<FormField
+								control={control}
+								name={`${base}.virtual_key_labels_enabled`}
+								render={({ field }) => (
+									<FormItem className="flex flex-row items-center gap-2">
+										<div className="flex w-full flex-row items-center gap-2">
+											<div className="flex flex-col gap-1">
+												<h3 className="text-sm font-medium">{t("connectors.prometheus.virtualKeyLabels")}</h3>
+												<p className="text-muted-foreground text-xs">{t("connectors.otel.virtualKeyLabelsHelp")}</p>
+											</div>
+											<div className="ml-auto">
+												<Switch
+													aria-label={t("connectors.otel.enableVirtualKeyLabels")}
+													data-testid={index === 0 ? "otel-virtual-key-labels-toggle" : `otel-profile-${index}-virtual-key-labels-toggle`}
+													checked={field.value}
+													onCheckedChange={field.onChange}
+													disabled={!hasOtelAccess}
+												/>
+											</div>
+										</div>
+									</FormItem>
+								)}
+							/>
+
+							<FormField
+								control={control}
+								name={`${base}.user_labels_enabled`}
+								render={({ field }) => (
+									<FormItem className="flex flex-row items-center gap-2">
+										<div className="flex w-full flex-row items-center gap-2">
+											<div className="flex flex-col gap-1">
+												<h3 className="text-sm font-medium">{t("connectors.prometheus.userLabels")}</h3>
+												<p className="text-muted-foreground text-xs">{t("connectors.otel.userLabelsHelp")}</p>
+											</div>
+											<div className="ml-auto">
+												<Switch
+													aria-label={t("connectors.otel.enableUserLabels")}
+													data-testid={index === 0 ? "otel-user-labels-toggle" : `otel-profile-${index}-user-labels-toggle`}
 													checked={field.value}
 													onCheckedChange={field.onChange}
 													disabled={!hasOtelAccess}

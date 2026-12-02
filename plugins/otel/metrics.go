@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/maximhq/bifrost/core/network"
@@ -15,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
 	"google.golang.org/grpc"
@@ -31,12 +35,18 @@ type MetricsConfig struct {
 	TLSCACert    string
 	Insecure     bool // Skip TLS when true; ignored if TLSCACert is set
 	PushInterval int  // in seconds
+
+	VirtualKeyLabels bool // keep virtual_key_id and virtual_key_name on the metrics
+	UserLabels       bool // keep user_id and user_name on the metrics
 }
 
 // MetricsExporter handles OTEL metrics export
 type MetricsExporter struct {
 	provider *sdkmetric.MeterProvider
 	meter    metric.Meter
+
+	virtualKeyLabels bool // keep virtual_key_id and virtual_key_name
+	userLabels       bool // add user_id and user_name to the LLM metrics
 
 	// Bifrost metrics - counters
 	upstreamRequestsTotal *syncInt64Counter
@@ -257,7 +267,7 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 		sdkmetric.WithResource(res),
 		sdkmetric.WithReader(
 			sdkmetric.NewPeriodicReader(
-				exporter,
+				&overflowWarner{Exporter: exporter, serviceName: config.ServiceName},
 				sdkmetric.WithInterval(time.Duration(config.PushInterval)*time.Second),
 			),
 		),
@@ -273,8 +283,10 @@ func NewMetricsExporter(ctx context.Context, config *MetricsConfig) (*MetricsExp
 
 	// Create metrics exporter
 	m := &MetricsExporter{
-		provider: provider,
-		meter:    meter,
+		provider:         provider,
+		meter:            meter,
+		virtualKeyLabels: config.VirtualKeyLabels,
+		userLabels:       config.UserLabels,
 	}
 
 	// Initialize metrics with lazy loading wrappers
@@ -770,6 +782,67 @@ func BuildBifrostAttributes(l BifrostMetricLabels) []attribute.KeyValue {
 		attribute.Int("fallback_index", l.FallbackIndex),
 		attribute.String("bifrost_instance_id", serviceInstanceID),
 	}
+}
+
+// overflowWarnEvery is how many overflowing exports pass between repeated warnings.
+const overflowWarnEvery = 240
+
+// overflowWarner wraps a metrics exporter and logs when the SDK has reached its limit on label
+// sets for a metric, after which it merges every new label set into one series with no labels.
+type overflowWarner struct {
+	sdkmetric.Exporter
+	serviceName string
+	overflowing atomic.Int64 // exports that carried an overflow series
+}
+
+func (w *overflowWarner) Export(ctx context.Context, rm *metricdata.ResourceMetrics) error {
+	if names := overflowedMetrics(rm); len(names) > 0 && w.overflowing.Add(1)%overflowWarnEvery == 1 {
+		logger.Warn("otel metrics for service %s: %d metrics reached the SDK limit on label sets (%s); further label sets are merged into one series with no labels. Turning off virtual_key_labels_enabled or user_labels_enabled on the profile reduces the label sets",
+			w.serviceName, len(names), strings.Join(names, ", "))
+	}
+	return w.Exporter.Export(ctx, rm)
+}
+
+// overflowedMetrics names the metrics in rm that carry the SDK's overflow series.
+func overflowedMetrics(rm *metricdata.ResourceMetrics) []string {
+	const overflowKey = "otel.metric.overflow"
+	var names []string
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			overflowed := false
+			switch data := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				overflowed = slices.ContainsFunc(data.DataPoints, func(dp metricdata.DataPoint[int64]) bool { return dp.Attributes.HasValue(overflowKey) })
+			case metricdata.Sum[float64]:
+				overflowed = slices.ContainsFunc(data.DataPoints, func(dp metricdata.DataPoint[float64]) bool { return dp.Attributes.HasValue(overflowKey) })
+			case metricdata.Histogram[float64]:
+				overflowed = slices.ContainsFunc(data.DataPoints, func(dp metricdata.HistogramDataPoint[float64]) bool { return dp.Attributes.HasValue(overflowKey) })
+			}
+			if overflowed {
+				names = append(names, m.Name)
+			}
+		}
+	}
+	return names
+}
+
+// labels returns attrs as this exporter records them: without the virtual key labels unless the
+// profile enabled them. It reuses attrs, so the caller must own it.
+func (m *MetricsExporter) labels(attrs []attribute.KeyValue) []attribute.KeyValue {
+	if m.virtualKeyLabels {
+		return attrs
+	}
+	return slices.DeleteFunc(attrs, func(kv attribute.KeyValue) bool {
+		return kv.Key == "virtual_key_id" || kv.Key == "virtual_key_name"
+	})
+}
+
+// userAttrs appends the user labels to attrs when the profile enabled them.
+func (m *MetricsExporter) userAttrs(attrs []attribute.KeyValue, userID, userName string) []attribute.KeyValue {
+	if !m.userLabels {
+		return attrs
+	}
+	return append(attrs, attribute.String("user_id", userID), attribute.String("user_name", userName))
 }
 
 // BuildHTTPAttributes builds common HTTP metric attributes

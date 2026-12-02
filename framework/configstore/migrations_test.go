@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"reflect"
 	"strconv"
@@ -6545,6 +6546,67 @@ func TestKeepVirtualKeyMetricLabelsMigration(t *testing.T) {
 				require.False(t, plugin.Enabled, "the stored enabled flag is kept")
 				require.Equal(t, "file-hash", plugin.ConfigHash, "the config.json baseline is kept")
 			}
+		})
+	}
+}
+
+// Stored otel profiles keep their virtual key labels only in a database that already holds
+// virtual keys, and only where a profile never stored the setting.
+func TestKeepVirtualKeyOtelMetricLabelsMigration(t *testing.T) {
+	ctx := context.Background()
+	profile := func(name string, extra map[string]any) map[string]any {
+		out := map[string]any{"service_name": name, "metrics_enabled": true}
+		maps.Copy(out, extra)
+		return out
+	}
+	on, off := map[string]any{"virtual_key_labels_enabled": true}, map[string]any{"virtual_key_labels_enabled": false}
+	for _, tc := range []struct {
+		name   string
+		keys   bool
+		config map[string]any // the stored otel config; nil for no plugin row
+		want   map[string]any
+	}{
+		{name: "no virtual keys, no row"},
+		{name: "virtual keys, no row", keys: true},
+		{
+			name:   "no virtual keys, profiles",
+			config: map[string]any{"profiles": []any{profile("a", nil)}},
+			want:   map[string]any{"profiles": []any{profile("a", nil)}},
+		},
+		{
+			name: "virtual keys, profiles", keys: true,
+			config: map[string]any{"profiles": []any{profile("a", nil), profile("b", off), profile("c", on)}, "export_overhead_spans": true},
+			want:   map[string]any{"profiles": []any{profile("a", on), profile("b", off), profile("c", on)}, "export_overhead_spans": true},
+		},
+		{name: "virtual keys, a single profile object", keys: true, config: profile("a", nil), want: profile("a", on)},
+		{name: "virtual keys, a single profile object with the setting off", keys: true, config: profile("a", off), want: profile("a", off)},
+		{name: "virtual keys, no profiles", keys: true, config: map[string]any{"profiles": []any{}}, want: map[string]any{"profiles": []any{}}},
+		{name: "virtual keys, an empty config", keys: true, config: map[string]any{}, want: map[string]any{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTestDB(t)
+			require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}, &tables.TablePlugin{}))
+			if tc.keys {
+				require.NoError(t, db.Table("governance_virtual_keys").Create(map[string]any{
+					"id": "vk-1", "name": "vk-1", "value": "sk-bf-1", "is_active": true, "created_at": time.Now(), "updated_at": time.Now(),
+				}).Error)
+			}
+			if tc.config != nil {
+				require.NoError(t, db.Create(&tables.TablePlugin{Name: "otel", Enabled: true, Config: tc.config, ConfigHash: "file-hash"}).Error)
+			}
+			// Twice: the second run must change nothing.
+			for range 2 {
+				require.NoError(t, migrationKeepVirtualKeyOtelMetricLabels(ctx, db, testMigrationLogger))
+			}
+			var plugins []tables.TablePlugin
+			require.NoError(t, db.Where("name = ?", "otel").Find(&plugins).Error)
+			if tc.config == nil {
+				require.Empty(t, plugins, "no otel row is created")
+				return
+			}
+			require.Len(t, plugins, 1)
+			require.Equal(t, tc.want, plugins[0].Config)
+			require.Equal(t, "file-hash", plugins[0].ConfigHash, "the config.json baseline is kept")
 		})
 	}
 }

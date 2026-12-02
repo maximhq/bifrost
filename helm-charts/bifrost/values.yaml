@@ -1067,6 +1067,8 @@ bifrost:
         #     excluded_attributes: []     # Span attribute names to drop before export, matched exactly (e.g. "gen_ai.request.tools")
         #     export_raw_payloads: false  # Raw provider request/response bodies on spans; needs raw storage on the provider
         #     overhead_breakdown_enabled: false # Export the per-component overhead histogram bifrost_overhead_component_microseconds (requires metrics_enabled and an active trace)
+        #     virtual_key_labels_enabled: false # Add virtual_key_id / virtual_key_name to the metrics; label sets then grow with the number of virtual keys
+        #     user_labels_enabled: false        # Add user_id / user_name to the LLM metrics; label sets then grow with the number of users
         #
         # Single-profile shape:
         service_name: "bifrost"
@@ -1108,6 +1110,12 @@ bifrost:
         # (overhead latency split by the overhead_component attribute). Requires metrics_enabled
         # and an active trace, since the breakdown is computed from completed spans (default: false)
         # overhead_breakdown_enabled: false
+        # Add virtual_key_id and virtual_key_name to the metrics. The metrics SDK keeps a limited
+        # number of label sets per metric and merges the rest into one unlabelled series, so
+        # leave this off with many virtual keys (default: false)
+        # virtual_key_labels_enabled: false
+        # Add user_id and user_name to the LLM metrics, with the same limit (default: false)
+        # user_labels_enabled: false
       # Cap on concurrent in-flight trace injects the tracer will send this plugin;
       # a saturated cap drops new traces for this plugin only, not process-wide (default: 10000)
       # semaphore_size: 10000
