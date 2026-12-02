@@ -732,5 +732,45 @@
 		"requestTimeout": "Время ожидания запроса истекло",
 		"network": "Ошибка сети"
 	},
-	"valueOrEnvVar": "{{value}} или {{env}}"
+	"valueOrEnvVar": "{{value}} или {{env}}",
+	"tokenExchange": {
+		"profileLabel": "Как получается upstream-токен",
+		"profileAria": "Профиль обмена токенов",
+		"profileDirect": "Выпускает провайдер удостоверений",
+		"profileIdJag": "Cross App Access (ID-JAG)",
+		"profileDirectDesc": "Провайдер удостоверений обменивает токен вызывающей стороны на токен, ограниченный audience. Подходит для внутренних серверов, которые доверяют вашему провайдеру удостоверений.",
+		"profileIdJagDesc": "Cross App Access (ID-JAG), например Okta XAA: провайдер удостоверений выпускает утверждение удостоверения (ID-JAG) для upstream-сервера авторизации, указанного в Audience, а тот обменивает его на собственный токен. Пользователи должны были войти в Bifrost через провайдера удостоверений. Bifrost обращается от имени приложения входа SSO, единственного приложения, от которого провайдер удостоверений принимает токен входа пользователя.",
+		"dedicatedApplication": "Выделенное приложение",
+		"idpApplication": "Приложение провайдера идентичности",
+		"authServerUrlPlaceholder": "https://your-domain.okta.com/oauth2/your-auth-server-id",
+		"resourceClientId": "Client ID на upstream-сервере",
+		"resourceTokenEndpoint": "Upstream token endpoint (необязательно)",
+		"resourceTokenEndpointPlaceholder": "Определяется по audience",
+		"resourceTokenEndpointHelp": "Оставьте пустым, чтобы определить его по audience; сервер должен поддерживать grant jwt-bearer.",
+		"resourceOptional": "Ресурс (необязательно)",
+		"resourcePlaceholder": "Только если ваше подключение IdP задаёт его",
+		"scopesPlaceholder": "jira.read, jira.write, offline_access"
+	},
+	"upstreamClientAuth": {
+		"resourceAuth": "Аутентификация на upstream-сервере",
+		"resourceAuthSecret": "Client secret или без него для публичного клиента",
+		"resourceAuthPrivateKey": "Закрытый ключ (private_key_jwt)",
+		"resourceClientSecret": "Client secret на upstream-сервере",
+		"resourceClientSecretPlaceholder": "Оставьте пустым для публичного клиента",
+		"sendSecret": "Отправлять секрет",
+		"authMethodAutomatic": "Автоматически",
+		"authMethodBasic": "HTTP Basic (client_secret_basic)",
+		"authMethodPost": "Тело запроса (client_secret_post)",
+		"authMethodHelp": "Автоматический режим использует тело запроса, если в метаданных сервера указан только client_secret_post, иначе HTTP Basic. Выберите вариант вручную, если token endpoint задаёте вы.",
+		"privateKey": "Закрытый ключ",
+		"privateKeyPlaceholder": "-----BEGIN PRIVATE KEY----- или env.UPSTREAM_PRIVATE_KEY",
+		"privateKeyHelp": "Ключ RSA или EC в формате PEM. Bifrost подписывает им client assertion при каждом обмене; зарегистрируйте открытый ключ на upstream-сервере.",
+		"keyIdOptional": "Key ID (необязательно)",
+		"keyIdPlaceholder": "Значение kid, зарегистрированное upstream-сервером для этого ключа",
+		"signingAlgorithm": "Алгоритм подписи",
+		"algorithmFromKey": "Автоматически (по ключу)",
+		"assertionAudience": "Assertion audience (необязательно)",
+		"assertionAudiencePlaceholder": "По умолчанию upstream token endpoint",
+		"assertionAudienceHelp": "Задавайте, только если upstream-сервер ожидает другое значение aud, например URL своего издателя."
+	}
 }

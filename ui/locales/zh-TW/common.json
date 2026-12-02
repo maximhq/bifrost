@@ -698,5 +698,45 @@
 		"requestTimeout": "請求逾時",
 		"network": "網路錯誤"
 	},
-	"valueOrEnvVar": "{{value}} 或 {{env}}"
+	"valueOrEnvVar": "{{value}} 或 {{env}}",
+	"tokenExchange": {
+		"profileLabel": "取得上游權杖的方式",
+		"profileAria": "權杖交換設定檔",
+		"profileDirect": "由身分提供者簽發",
+		"profileIdJag": "Cross App Access（ID-JAG）",
+		"profileDirectDesc": "身分提供者會將呼叫端的權杖交換為限定於該受眾的權杖。適用於信任您身分提供者的內部伺服器。",
+		"profileIdJagDesc": "Cross App Access（ID-JAG），例如 Okta XAA：身分提供者會為「受眾」中指定的上游授權伺服器簽發身分斷言（ID-JAG），該伺服器再將其交換為自己的權杖。使用者必須已透過身分提供者登入 Bifrost。Bifrost 會以您的 SSO 登入應用程式身分提出請求，這是身分提供者唯一接受使用者登入權杖的應用程式。",
+		"dedicatedApplication": "專用應用",
+		"idpApplication": "身分提供方應用",
+		"authServerUrlPlaceholder": "https://your-domain.okta.com/oauth2/your-auth-server-id",
+		"resourceClientId": "上游伺服器的用戶端 ID",
+		"resourceTokenEndpoint": "上游權杖端點（選填）",
+		"resourceTokenEndpointPlaceholder": "從受眾探索",
+		"resourceTokenEndpointHelp": "留空則從受眾探索；伺服器必須支援 jwt-bearer 授權。",
+		"resourceOptional": "資源（選填）",
+		"resourcePlaceholder": "僅在您的 IdP 連線有定義時才需填寫",
+		"scopesPlaceholder": "jira.read, jira.write, offline_access"
+	},
+	"upstreamClientAuth": {
+		"resourceAuth": "上游伺服器的驗證",
+		"resourceAuthSecret": "用戶端密鑰，公開用戶端則不需要",
+		"resourceAuthPrivateKey": "私密金鑰（private_key_jwt）",
+		"resourceClientSecret": "上游伺服器的用戶端密鑰",
+		"resourceClientSecretPlaceholder": "公開用戶端請留空",
+		"sendSecret": "傳送密鑰",
+		"authMethodAutomatic": "自動",
+		"authMethodBasic": "HTTP Basic（client_secret_basic）",
+		"authMethodPost": "請求本文（client_secret_post）",
+		"authMethodHelp": "當伺服器中繼資料只列出 client_secret_post 時，自動會使用請求本文，否則使用 HTTP Basic。若您自行設定權杖端點，請擇一選擇。",
+		"privateKey": "私密金鑰",
+		"privateKeyPlaceholder": "-----BEGIN PRIVATE KEY----- 或 env.UPSTREAM_PRIVATE_KEY",
+		"privateKeyHelp": "PEM 格式的 RSA 或 EC 金鑰。Bifrost 每次兌換都會用它簽署用戶端斷言；請向上游伺服器註冊對應的公開金鑰。",
+		"keyIdOptional": "金鑰 ID（選填）",
+		"keyIdPlaceholder": "上游伺服器為此金鑰註冊的 kid",
+		"signingAlgorithm": "簽章演算法",
+		"algorithmFromKey": "自動（依據金鑰）",
+		"assertionAudience": "斷言受眾（選填）",
+		"assertionAudiencePlaceholder": "預設為上游權杖端點",
+		"assertionAudienceHelp": "僅在上游伺服器預期不同的 aud（例如其簽發者 URL）時才需設定。"
+	}
 }

@@ -698,5 +698,45 @@
 		"requestTimeout": "请求超时",
 		"network": "网络错误"
 	},
-	"valueOrEnvVar": "{{value}} 或 {{env}}"
+	"valueOrEnvVar": "{{value}} 或 {{env}}",
+	"tokenExchange": {
+		"profileLabel": "如何获取上游令牌",
+		"profileAria": "令牌交换配置",
+		"profileDirect": "由身份提供方签发",
+		"profileIdJag": "Cross App Access (ID-JAG)",
+		"profileDirectDesc": "身份提供方将调用方的令牌换成限定在该 audience 范围内的令牌。适用于信任你身份提供方的内部服务器。",
+		"profileIdJagDesc": "Cross App Access (ID-JAG)，例如 Okta XAA：身份提供方为 Audience 中指定的上游授权服务器签发身份断言 (ID-JAG)，该服务器再将其换成自己的令牌。用户必须已通过身份提供方登录 Bifrost。Bifrost 以你的 SSO 登录应用身份发起请求，这是身份提供方唯一接受用户登录令牌的应用。",
+		"dedicatedApplication": "专用应用",
+		"idpApplication": "身份提供方应用",
+		"authServerUrlPlaceholder": "https://your-domain.okta.com/oauth2/your-auth-server-id",
+		"resourceClientId": "上游服务器上的 Client ID",
+		"resourceTokenEndpoint": "上游令牌端点（可选）",
+		"resourceTokenEndpointPlaceholder": "从 audience 发现",
+		"resourceTokenEndpointHelp": "留空则从 audience 发现；服务器必须支持 jwt-bearer 授权。",
+		"resourceOptional": "Resource（可选）",
+		"resourcePlaceholder": "仅当你的 IdP 连接定义了它时填写",
+		"scopesPlaceholder": "jira.read, jira.write, offline_access"
+	},
+	"upstreamClientAuth": {
+		"resourceAuth": "在上游服务器上的认证",
+		"resourceAuthSecret": "客户端密钥，公共客户端则不填",
+		"resourceAuthPrivateKey": "私钥 (private_key_jwt)",
+		"resourceClientSecret": "上游服务器上的客户端密钥",
+		"resourceClientSecretPlaceholder": "公共客户端请留空",
+		"sendSecret": "发送密钥",
+		"authMethodAutomatic": "自动",
+		"authMethodBasic": "HTTP Basic (client_secret_basic)",
+		"authMethodPost": "请求正文 (client_secret_post)",
+		"authMethodHelp": "当服务器元数据仅列出 client_secret_post 时，自动模式使用请求正文，否则使用 HTTP Basic。自行设置令牌端点时请选择其一。",
+		"privateKey": "私钥",
+		"privateKeyPlaceholder": "-----BEGIN PRIVATE KEY----- 或 env.UPSTREAM_PRIVATE_KEY",
+		"privateKeyHelp": "PEM 格式的 RSA 或 EC 密钥。每次兑换时 Bifrost 都会用它签署客户端断言；请将公钥注册到上游服务器。",
+		"keyIdOptional": "Key ID（可选）",
+		"keyIdPlaceholder": "上游服务器为此密钥注册的 kid",
+		"signingAlgorithm": "签名算法",
+		"algorithmFromKey": "自动（根据密钥）",
+		"assertionAudience": "断言 audience（可选）",
+		"assertionAudiencePlaceholder": "默认为上游令牌端点",
+		"assertionAudienceHelp": "仅当上游服务器期望不同的 aud（例如其 issuer URL）时才设置。"
+	}
 }

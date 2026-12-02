@@ -698,5 +698,45 @@
 		"requestTimeout": "Zeitüberschreitung der Anfrage",
 		"network": "Netzwerkfehler"
 	},
-	"valueOrEnvVar": "{{value}} oder {{env}}"
+	"valueOrEnvVar": "{{value}} oder {{env}}",
+	"tokenExchange": {
+		"profileLabel": "Wie das Upstream-Token bezogen wird",
+		"profileAria": "Token-Exchange-Profil",
+		"profileDirect": "Vom Identitätsanbieter ausgestellt",
+		"profileIdJag": "Cross App Access (ID-JAG)",
+		"profileDirectDesc": "Der Identitätsanbieter tauscht das Token des Aufrufers gegen eines ein, das auf die Audience beschränkt ist. Verwende dies für interne Server, die deinem Identitätsanbieter vertrauen.",
+		"profileIdJagDesc": "Cross App Access (ID-JAG), zum Beispiel Okta XAA: Der Identitätsanbieter stellt eine Identitätsassertion (ID-JAG) für den im Feld Audience genannten Upstream-Autorisierungsserver aus, und dieser Server tauscht sie gegen sein eigenes Token ein. Benutzer müssen sich über den Identitätsanbieter bei Bifrost angemeldet haben. Bifrost fragt als deine SSO-Login-Anwendung an, die einzige App, von der der Identitätsanbieter das Anmeldetoken des Benutzers akzeptiert.",
+		"dedicatedApplication": "Dedizierte Anwendung",
+		"idpApplication": "Identity-Anbieter-Anwendung",
+		"authServerUrlPlaceholder": "https://your-domain.okta.com/oauth2/your-auth-server-id",
+		"resourceClientId": "Client-ID am Upstream-Server",
+		"resourceTokenEndpoint": "Upstream-Token-Endpunkt (optional)",
+		"resourceTokenEndpointPlaceholder": "Aus der Audience ermittelt",
+		"resourceTokenEndpointHelp": "Leer lassen, um ihn aus der Audience zu ermitteln; der Server muss den jwt-bearer-Grant unterstützen.",
+		"resourceOptional": "Ressource (optional)",
+		"resourcePlaceholder": "Nur wenn deine IdP-Verbindung eine definiert",
+		"scopesPlaceholder": "jira.read, jira.write, offline_access"
+	},
+	"upstreamClientAuth": {
+		"resourceAuth": "Authentifizierung am Upstream-Server",
+		"resourceAuthSecret": "Client-Secret, oder keines bei einem öffentlichen Client",
+		"resourceAuthPrivateKey": "Privater Schlüssel (private_key_jwt)",
+		"resourceClientSecret": "Client-Secret am Upstream-Server",
+		"resourceClientSecretPlaceholder": "Bei einem öffentlichen Client leer lassen",
+		"sendSecret": "Secret senden",
+		"authMethodAutomatic": "Automatisch",
+		"authMethodBasic": "HTTP Basic (client_secret_basic)",
+		"authMethodPost": "Anfrage-Body (client_secret_post)",
+		"authMethodHelp": "Automatisch verwendet den Anfrage-Body, wenn die Metadaten des Servers nur client_secret_post auflisten, sonst HTTP Basic. Wähle eine Methode, wenn du den Token-Endpunkt selbst festlegst.",
+		"privateKey": "Privater Schlüssel",
+		"privateKeyPlaceholder": "-----BEGIN PRIVATE KEY----- oder env.UPSTREAM_PRIVATE_KEY",
+		"privateKeyHelp": "RSA- oder EC-Schlüssel im PEM-Format. Bifrost signiert damit bei jeder Einlösung eine Client-Assertion; registriere den öffentlichen Schlüssel beim Upstream-Server.",
+		"keyIdOptional": "Schlüssel-ID (optional)",
+		"keyIdPlaceholder": "Die kid, die der Upstream-Server für diesen Schlüssel registriert hat",
+		"signingAlgorithm": "Signaturalgorithmus",
+		"algorithmFromKey": "Automatisch (aus dem Schlüssel)",
+		"assertionAudience": "Assertion-Audience (optional)",
+		"assertionAudiencePlaceholder": "Standardmäßig der Upstream-Token-Endpunkt",
+		"assertionAudienceHelp": "Setze dies nur, wenn der Upstream-Server eine andere aud erwartet, etwa seine Issuer-URL."
+	}
 }
