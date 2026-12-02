@@ -5996,6 +5996,37 @@ const DR_FAIL = { error: { status: 500, message: "mock outage" } };
 const drQuery = (id, title, key, R, asserts) => execBody(id, title, toolCall("listToolFiles", { query: `${marker(key)} find old chat messages` }),
   [A.status(200), ...asserts], { headers: [inc("clients", "dr"), reqId(R)] });
 const DR_LISTING = "var text = pm.response.json().content; var lines = text.split('\\n').filter(function (l) { return l.indexOf('servers/') === 0; });";
+// DR_NARROW is the answer for the narrowed candidates search_messages and send_message; INF86_VK grants exactly those
+// two of dr's tools; drQueryWith is drQuery with extra headers on top of the dr include-clients filter.
+const DR_NARROW = drAnswer("servers/dr/search_messages.pyi", { "servers/dr/search_messages.pyi": 0.8, "servers/dr/send_message.pyi": 0.2 });
+const DR_NARROW_LINES = ["servers/dr/search_messages.pyi  # relevance=0.80", "servers/dr/send_message.pyi  # relevance=0.20"];
+const INF86_VK = { key: "x-bf-vk", value: "{{inf86_vk}}" };
+const drQueryWith = (id, title, key, R, headers, asserts) => execBody(id, title, toolCall("listToolFiles", { query: `${marker(key)} find old chat messages` }),
+  [A.status(200), ...asserts], { headers: [inc("clients", "dr"), reqId(R), ...headers] });
+// drNarrowed asserts a ranker shortlist of exactly search_messages and send_message, from the listing text (ES5).
+const drNarrowed = (textExpr) => A.custom("a ranker shortlist of exactly search_messages and send_message", [
+  `var text = ${textExpr}; var lines = text.split('\\n').filter(function (l) { return l.indexOf('servers/') === 0; });`,
+  "pm.expect(text.indexOf('# Ranked shortlist for this query (discovery ranker): 2 of 2 tools visible to this caller were ranked.'), 'body: ' + pm.response.text()).to.equal(0);",
+  `pm.expect(lines).to.eql(${lit(DR_NARROW_LINES)});`,
+]);
+// drOffered asserts the one decision request offered search_messages and send_message and never create_issue.
+const drOffered = A.custom("one openai.responses decision request naming search_messages and send_message, and not create_issue", [REQS,
+  "pm.expect(reqs[0].format, 'body: ' + pm.response.text()).to.equal('openai.responses');",
+  "var body = JSON.stringify(reqs[0].json);",
+  "pm.expect(body).to.include('servers/dr/search_messages.pyi');",
+  "pm.expect(body).to.include('servers/dr/send_message.pyi');",
+  "pm.expect(body).to.not.include('create_issue');",
+]);
+// rankerRowUnattributed asserts the decision row carries no trace of the caller's virtual key.
+const rankerRowUnattributed = [
+  "pm.expect(rows[0].status).to.equal('success');",
+  "pm.expect(rows[0].metadata.internal_request).to.equal('code_mode_discovery_ranker');",
+  "pm.expect(rows[0].virtual_key_id || null).to.equal(null);",
+  "pm.expect(rows[0].virtual_key_name || null).to.equal(null);",
+  "var row = JSON.stringify(rows[0]);",
+  "pm.expect(row).to.not.include(pm.collectionVariables.get('inf86_vk_id'));",
+  "pm.expect(row).to.not.include('INF-86 narrowed key');",
+];
 // rankerRows polls GET /api/logs for the decision rows of tool call R, then asserts on them (oldest first) as `rows`.
 const rankerRows = (id, title, R, n, asserts) => request(id, title, "GET", `/api/logs?objects=decisions&metadata_mcp_request_id=${R}`, {
   pre: [
@@ -6041,6 +6072,24 @@ const INF86 = folder("INF-86 Decision-model discovery ranker", `Setup: the runne
     "pm.expect(rows[0].metadata.internal_request).to.equal('code_mode_discovery_ranker');",
     "pm.expect(rows[0].virtual_key_id || null).to.equal(null);",
   ]),
+  // Per-tool filters narrow what the decision model ranks: an include-tools filter, a VK grant, and both together
+  // each leave dr's search_messages and send_message, and create_issue is never offered to the model.
+  vkCreate("INF-86", "setup: create a VK granting dr's search_messages and send_message", { name: "INF-86 narrowed key", mcp_configs: [{ mcp_client_name: "dr", tools_to_execute: ["search_messages", "send_message"] }] }, "inf86_vk"),
+  llmScript("INF-86", "inf86t", { turns: [DR_NARROW] }),
+  drQueryWith("INF-86", "include-tools dr-search_messages,dr-send_message: the shortlist ranks only those two", "inf86t", "inf86-t", [inc("tools", "dr-search_messages,dr-send_message")], [drNarrowed("pm.response.json().content")]),
+  llmCaptured("INF-86", "include-tools: the decision model is offered only those two", "inf86t", [reqCount(1), drOffered]),
+  llmScript("INF-86", "inf86v", { turns: [DR_NARROW] }),
+  drQueryWith("INF-86", "the VK's grant: the shortlist ranks only search_messages and send_message", "inf86v", "inf86-v", [INF86_VK], [drNarrowed("pm.response.json().content")]),
+  llmCaptured("INF-86", "the VK's grant: the decision model is offered only those two", "inf86v", [reqCount(1), drOffered]),
+  rankerRows("INF-86", "the VK-attributed query's decision row names no virtual key", "inf86-v", 1, rankerRowUnattributed),
+  llmScript("INF-86", "inf86w", { turns: [DR_NARROW] }),
+  drQueryWith("INF-86", "the VK's grant with include-tools naming create_issue too: create_issue stays out", "inf86w", "inf86-w", [INF86_VK, inc("tools", "dr-search_messages,dr-send_message,dr-create_issue")], [drNarrowed("pm.response.json().content")]),
+  llmCaptured("INF-86", "the VK's grant with include-tools: the decision model is offered only those two", "inf86w", [reqCount(1), drOffered]),
+  llmScript("INF-86", "inf86m", { turns: [DR_NARROW] }),
+  rpc("INF-86", "/mcp with the VK: the shortlist ranks only search_messages and send_message", call("listToolFiles", { query: `${marker("inf86m")} find old chat messages` }), { headers: [MCP_ACCEPT, INF86_VK, inc("clients", "dr"), reqId("inf86-m")], asserts: [A.status(200), drNarrowed("pm.response.json().result.content[0].text")] }),
+  llmCaptured("INF-86", "/mcp with the VK: the decision model is offered only those two", "inf86m", [reqCount(1), drOffered]),
+  rankerRows("INF-86", "/mcp with the VK: the decision row names no virtual key", "inf86-m", 1, rankerRowUnattributed),
+  vkDelete("INF-86", "teardown: delete the narrowed VK", "inf86_vk"),
   // An answer that does not fit the questions is rejected and the fallback model is asked.
   llmScript("INF-86", "inf86b", { turns: [DR_BAD, DR_GOOD] }),
   drQuery("INF-86", "a rejected answer moves to the fallback model, whose answer ranks the shortlist", "inf86b", "inf86-b", [A.custom("a ranker shortlist with search_messages first", [DR_LISTING,
