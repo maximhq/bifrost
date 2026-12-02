@@ -16,7 +16,7 @@ const (
 )
 
 // cachedUserToken is the trimmed value cached per (auth mode, identity,
-// mcp client) binding. Only the fields the request path needs are kept:
+// target) binding. Only the fields the request path needs are kept:
 // the row ID (for targeted eviction), the sanitized access token, and the
 // expiry used to treat a stale hit as a miss. Refresh tokens are never
 // cached; anything needing one goes back to the database row.
@@ -30,8 +30,8 @@ type cachedUserToken struct {
 // lookups: it owns the binding-key scheme, registers each entry under its
 // token row ID for targeted eviction (refresh, revoke, needs_reauth), treats
 // expired entries as misses via the validator so the database path keeps
-// every expiry and refresh decision, and provides the scoped bulk evictions
-// the credential lifecycle needs (by MCP client, virtual key, and user).
+// every expiry and refresh decision, and provides the scoped bulk eviction
+// the credential lifecycle needs (by target); a caller's removal drops its entries by label.
 //
 // Locking: the cache owns its consistency and must never be guarded by the
 // provider's own lock. The provider's lock is held across token-endpoint
@@ -41,8 +41,10 @@ type userTokenCache struct {
 	cache *livestore.Cache[cachedUserToken]
 }
 
-// userTokenCacheKey builds the cache key for a (mode, identity, mcp client)
-// binding, plus an optional subject discriminator. identity is a
+// userTokenCacheKey builds the cache key for a (mode, identity, target)
+// binding, plus an optional subject discriminator. The target is named by
+// kind and ID, so an MCP client and an agent sharing an ID never share an
+// entry; per-user OAuth tokens are always bound to an MCP client. identity is a
 // caller-asserted string (see the doc comment above) with no charset
 // restriction, so this goes through livestore.EncodeKey rather than a plain
 // separator join — see its doc comment for why a naive join lets an
@@ -55,22 +57,27 @@ type userTokenCache struct {
 // presenting the same virtual key but different (e.g. different end users')
 // bearer tokens would collide on one cache entry and one caller's exchanged
 // upstream token would be served to the other. Callers outside token
-// exchange pass "" here; every existing (mode, identity, mcpClientID)
-// binding keeps its exact same key, and the scoped eviction predicates
+// exchange pass "" here, and the scoped eviction predicates
 // below ignore this component so VK-/user-level bulk eviction still matches
 // every subject sharing that identity.
-func userTokenCacheKey(mode schemas.MCPAuthMode, identity, mcpClientID, subjectDiscriminator string) string {
-	return livestore.EncodeKey(string(mode), identity, mcpClientID, subjectDiscriminator)
+func userTokenCacheKey(mode schemas.MCPAuthMode, identity string, kind schemas.TokenExchangeTargetKind, targetID, subjectDiscriminator string) string {
+	return livestore.EncodeKey(string(mode), identity, string(kind), targetID, subjectDiscriminator)
+}
+
+// userTokenBinding is a decoded cache key without its subject discriminator,
+// for the scoped eviction predicates.
+type userTokenBinding struct {
+	mode, identity, kind, targetID string
 }
 
 // splitUserTokenCacheKey is userTokenCacheKey's inverse, for the scoped
 // eviction predicates.
-func splitUserTokenCacheKey(key string) (mode, identity, clientID, subjectDiscriminator string, ok bool) {
-	parts, ok := livestore.DecodeKey(key, 4)
+func splitUserTokenCacheKey(key string) (userTokenBinding, bool) {
+	parts, ok := livestore.DecodeKey(key, 5)
 	if !ok {
-		return "", "", "", "", false
+		return userTokenBinding{}, false
 	}
-	return parts[0], parts[1], parts[2], parts[3], true
+	return userTokenBinding{mode: parts[0], identity: parts[1], kind: parts[2], targetID: parts[3]}, true
 }
 
 // newUserTokenCache creates the token cache in live. An expired token is a miss: the caller falls
@@ -103,25 +110,25 @@ func newUserTokenCache(live *livestore.Store) (*userTokenCache, error) {
 	return &userTokenCache{cache: cache}, nil
 }
 
-// userTokenLabels files a cached token under its MCP client and, when the key names one, its caller,
+// userTokenLabels files a cached token under its target and, when the key names one, its caller,
 // read from its key, so the caller's removal (Store.DeleteByLabel with registry.CallerLabel) and a
-// client-level change (EvictByMCPClient) drop it without a sweep.
+// target-level change (EvictByTarget) drop it without a sweep.
 func userTokenLabels(key string, _ cachedUserToken) []string {
-	mode, identity, clientID, _, ok := splitUserTokenCacheKey(key)
+	b, ok := splitUserTokenCacheKey(key)
 	if !ok {
 		return nil
 	}
-	labels := []string{mcpClientLabel(clientID)}
-	if identity != "" {
-		labels = append(labels, registry.CallerLabel(schemas.MCPAuthMode(mode), identity))
+	labels := []string{exchangeTargetLabel(schemas.TokenExchangeTargetKind(b.kind), b.targetID)}
+	if b.identity != "" {
+		labels = append(labels, registry.CallerLabel(schemas.MCPAuthMode(b.mode), b.identity))
 	}
 	return labels
 }
 
-// mcpClientLabel is the label of the tokens and Cross App Access grants held for one MCP client,
-// which a client-level change drops together.
-func mcpClientLabel(mcpClientID string) string {
-	return livestore.EncodeKey("oauth_mcp_client", mcpClientID)
+// exchangeTargetLabel is the label of the tokens and Cross App Access grants held for one token
+// exchange target, which a change to the target drops together.
+func exchangeTargetLabel(kind schemas.TokenExchangeTargetKind, id string) string {
+	return livestore.EncodeKey("oauth_exchange_target", string(kind), id)
 }
 
 // Get returns the cached value for key. A hit whose expiry has passed is
@@ -153,30 +160,28 @@ func (c *userTokenCache) EvictByTokenID(tokenID string) {
 	c.cache.EvictByIndex(tokenID)
 }
 
-// EvictByMCPClient removes every cached entry bound to the given MCP client,
-// across all auth modes and identities. Used when a client-level change
-// invalidates its tokens as a set, such as credential rotation or client
-// deletion.
-func (c *userTokenCache) EvictByMCPClient(mcpClientID string) {
-	if mcpClientID == "" {
+// EvictByTarget removes every cached entry bound to the given target, across
+// all auth modes and identities. Used when a target-level change invalidates
+// its tokens as a set, such as credential rotation or deletion.
+func (c *userTokenCache) EvictByTarget(kind schemas.TokenExchangeTargetKind, targetID string) {
+	if targetID == "" {
 		return
 	}
-	c.cache.EvictByLabel(mcpClientLabel(mcpClientID))
+	c.cache.EvictByLabel(exchangeTargetLabel(kind, targetID))
 }
 
-// EvictByBinding removes every cached entry for a (mode, identity,
-// mcpClientID) binding, across every subjectDiscriminator. Used for
-// token_exchange's force-refresh, which knows the binding but not the
-// specific bearer token's fingerprint (and, for auth_type token_exchange,
-// several distinct subject tokens can be cached under the same binding —
-// see userTokenCacheKey's doc comment).
-func (c *userTokenCache) EvictByBinding(mode schemas.MCPAuthMode, identity, mcpClientID string) {
-	if identity == "" || mcpClientID == "" {
+// EvictByBinding removes every cached entry for a (mode, identity, target)
+// binding, across every subjectDiscriminator. Used for token_exchange's
+// eviction after an upstream rejection, which knows the binding but not the
+// specific bearer token's fingerprint (several distinct subject tokens can be
+// cached under the same binding — see userTokenCacheKey's doc comment).
+func (c *userTokenCache) EvictByBinding(mode schemas.MCPAuthMode, identity string, kind schemas.TokenExchangeTargetKind, targetID string) {
+	if identity == "" || targetID == "" {
 		return
 	}
 	c.cache.EvictWhere(func(key string) bool {
-		keyMode, keyIdentity, keyClientID, _, ok := splitUserTokenCacheKey(key)
-		return ok && keyMode == string(mode) && keyIdentity == identity && keyClientID == mcpClientID
+		b, ok := splitUserTokenCacheKey(key)
+		return ok && b.mode == string(mode) && b.identity == identity && b.kind == string(kind) && b.targetID == targetID
 	})
 }
 

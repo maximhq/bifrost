@@ -11,9 +11,11 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -58,7 +60,7 @@ type fakeIdPResolver struct {
 
 func (f *fakeIdPResolver) Available() bool { return f.available }
 
-func (f *fakeIdPResolver) Resolve(ctx context.Context, config *schemas.MCPClientConfig) (*schemas.TokenExchangeIdP, error) {
+func (f *fakeIdPResolver) Resolve(context.Context, *schemas.TokenExchangeConfig) (*schemas.TokenExchangeIdP, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -88,7 +90,7 @@ func exchangeTestClientConfig() *schemas.MCPClientConfig {
 		ID:       "client-1",
 		Name:     "Exchange Client",
 		AuthType: schemas.MCPAuthTypeTokenExchange,
-		TokenExchange: &schemas.MCPTokenExchangeConfig{
+		TokenExchange: &schemas.TokenExchangeConfig{
 			Audience:     "api://client-1",
 			ClientID:     schemas.NewSecretVar("exchange-client"),
 			ClientSecret: schemas.NewSecretVar("exchange-secret"),
@@ -99,7 +101,7 @@ func exchangeTestClientConfig() *schemas.MCPClientConfig {
 
 // newExchangeProvider builds a provider wired to a resolver pointing at
 // tokenURL, with fast retries so failure tests stay quick.
-func newExchangeProvider(t *testing.T, tokenURL string, shape schemas.TokenExchangeGrantShape) *OAuth2Provider {
+func newExchangeProvider(t testing.TB, tokenURL string, shape schemas.TokenExchangeGrantShape) *OAuth2Provider {
 	t.Helper()
 	p := newCachingProvider(t, nil, nil)
 	p.retryBaseDelay = time.Millisecond
@@ -117,12 +119,12 @@ func userExchangeContext(subjectToken string) *schemas.BifrostContext {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyUserID, "user-1")
 	if subjectToken != "" {
-		ctx.SetValue(schemas.BifrostContextKeyMCPInboundBearer, subjectToken)
+		ctx.SetValue(schemas.BifrostContextKeyExchangeSubjectToken, subjectToken)
 	}
 	return ctx
 }
 
-func tokenEndpointStub(t *testing.T, hits *atomic.Int64, capture *url.Values, accessToken string, expiresIn int) *httptest.Server {
+func tokenEndpointStub(t testing.TB, hits *atomic.Int64, capture *url.Values, accessToken string, expiresIn int) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -148,7 +150,7 @@ func TestGetExchangedAccessTokenRFC8693Form(t *testing.T) {
 	defer server.Close()
 
 	p := newExchangeProvider(t, server.URL, schemas.TokenExchangeGrantRFC8693)
-	token, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), exchangeTestClientConfig())
+	token, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), exchangeTestClientConfig().TokenExchangeTarget())
 	if err != nil {
 		t.Fatalf("GetExchangedAccessToken returned error: %v", err)
 	}
@@ -182,7 +184,7 @@ func TestGetExchangedAccessTokenJWTBearerOBOForm(t *testing.T) {
 	config.TokenExchange.Scopes = nil // exercise the audience/.default fallback
 
 	p := newExchangeProvider(t, server.URL, schemas.TokenExchangeGrantJWTBearerOBO)
-	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config); err != nil {
+	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config.TokenExchangeTarget()); err != nil {
 		t.Fatalf("GetExchangedAccessToken returned error: %v", err)
 	}
 
@@ -218,7 +220,7 @@ func TestGetExchangedAccessTokenJWTBearerOBOOfflineAccessCombinesWithDefault(t *
 	config.TokenExchange.Scopes = []string{"offline_access"}
 
 	p := newExchangeProvider(t, server.URL, schemas.TokenExchangeGrantJWTBearerOBO)
-	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config); err != nil {
+	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config.TokenExchangeTarget()); err != nil {
 		t.Fatalf("GetExchangedAccessToken returned error: %v", err)
 	}
 	if got, want := form.Get("scope"), "api://client-1/.default offline_access"; got != want {
@@ -240,7 +242,7 @@ func TestGetExchangedAccessTokenJWTBearerOBOCustomScopeReplacesDefault(t *testin
 	config.TokenExchange.Scopes = []string{"api://client-1/access_as_user"}
 
 	p := newExchangeProvider(t, server.URL, schemas.TokenExchangeGrantJWTBearerOBO)
-	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config); err != nil {
+	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config.TokenExchangeTarget()); err != nil {
 		t.Fatalf("GetExchangedAccessToken returned error: %v", err)
 	}
 	if got, want := form.Get("scope"), "api://client-1/access_as_user"; got != want {
@@ -256,7 +258,7 @@ func TestGetExchangedAccessTokenCachesUntilExpiry(t *testing.T) {
 	p := newExchangeProvider(t, server.URL, schemas.TokenExchangeGrantRFC8693)
 	config := exchangeTestClientConfig()
 	for range 3 {
-		if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config); err != nil {
+		if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config.TokenExchangeTarget()); err != nil {
 			t.Fatalf("GetExchangedAccessToken returned error: %v", err)
 		}
 	}
@@ -267,8 +269,8 @@ func TestGetExchangedAccessTokenCachesUntilExpiry(t *testing.T) {
 	// A distinct identity misses the cache and exchanges again.
 	otherCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	otherCtx.SetValue(schemas.BifrostContextKeyUserID, "user-2")
-	otherCtx.SetValue(schemas.BifrostContextKeyMCPInboundBearer, "subject-jwt-2")
-	if _, err := p.GetExchangedAccessToken(otherCtx, config); err != nil {
+	otherCtx.SetValue(schemas.BifrostContextKeyExchangeSubjectToken, "subject-jwt-2")
+	if _, err := p.GetExchangedAccessToken(otherCtx, config.TokenExchangeTarget()); err != nil {
 		t.Fatalf("GetExchangedAccessToken returned error: %v", err)
 	}
 	if got := hits.Load(); got != 2 {
@@ -286,11 +288,11 @@ func TestGetExchangedAccessTokenShortExpiryIsMiss(t *testing.T) {
 
 	p := newExchangeProvider(t, server.URL, schemas.TokenExchangeGrantRFC8693)
 	config := exchangeTestClientConfig()
-	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config); err != nil {
+	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config.TokenExchangeTarget()); err != nil {
 		t.Fatalf("GetExchangedAccessToken returned error: %v", err)
 	}
 	time.Sleep(1100 * time.Millisecond)
-	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config); err != nil {
+	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config.TokenExchangeTarget()); err != nil {
 		t.Fatalf("GetExchangedAccessToken returned error: %v", err)
 	}
 	if got := hits.Load(); got != 2 {
@@ -302,15 +304,15 @@ func TestGetExchangedAccessTokenMissingSubject(t *testing.T) {
 	p := newExchangeProvider(t, "http://unused.invalid", schemas.TokenExchangeGrantRFC8693)
 	config := exchangeTestClientConfig()
 
-	if _, err := p.GetExchangedAccessToken(userExchangeContext(""), config); !errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
+	if _, err := p.GetExchangedAccessToken(userExchangeContext(""), config.TokenExchangeTarget()); !errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
 		t.Fatalf("err = %v, want ErrExchangeSubjectTokenMissing (no bearer)", err)
 	}
 
 	// Session-mode identity never anchors an exchange.
 	sessionCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	sessionCtx.SetValue(schemas.BifrostContextKeyMCPSessionID, "sess-1")
-	sessionCtx.SetValue(schemas.BifrostContextKeyMCPInboundBearer, "subject-jwt")
-	if _, err := p.GetExchangedAccessToken(sessionCtx, config); !errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
+	sessionCtx.SetValue(schemas.BifrostContextKeyExchangeSubjectToken, "subject-jwt")
+	if _, err := p.GetExchangedAccessToken(sessionCtx, config.TokenExchangeTarget()); !errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
 		t.Fatalf("err = %v, want ErrExchangeSubjectTokenMissing (session mode)", err)
 	}
 }
@@ -318,7 +320,7 @@ func TestGetExchangedAccessTokenMissingSubject(t *testing.T) {
 func TestGetExchangedAccessTokenUnavailable(t *testing.T) {
 	p := newCachingProvider(t, nil, nil)
 	config := exchangeTestClientConfig()
-	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config); !errors.Is(err, schemas.ErrTokenExchangeUnavailable) {
+	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config.TokenExchangeTarget()); !errors.Is(err, schemas.ErrTokenExchangeUnavailable) {
 		t.Fatalf("err = %v, want ErrTokenExchangeUnavailable (no resolver)", err)
 	}
 	if p.TokenExchangeAvailable() {
@@ -326,7 +328,7 @@ func TestGetExchangedAccessTokenUnavailable(t *testing.T) {
 	}
 
 	p.SetTokenExchangeIdPResolver(&fakeIdPResolver{available: false})
-	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config); !errors.Is(err, schemas.ErrTokenExchangeUnavailable) {
+	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config.TokenExchangeTarget()); !errors.Is(err, schemas.ErrTokenExchangeUnavailable) {
 		t.Fatalf("err = %v, want ErrTokenExchangeUnavailable (unavailable resolver)", err)
 	}
 }
@@ -338,7 +340,7 @@ type validatingIdPResolver struct {
 }
 
 // ValidateTokenExchangeConfig returns the scripted verdict.
-func (v *validatingIdPResolver) ValidateTokenExchangeConfig(context.Context, *schemas.MCPTokenExchangeConfig) error {
+func (v *validatingIdPResolver) ValidateTokenExchangeConfig(context.Context, *schemas.TokenExchangeConfig) error {
 	return v.validateErr
 }
 
@@ -368,7 +370,7 @@ func TestValidateTokenExchangeConfig(t *testing.T) {
 func vkExchangeContext(vkID, subjectToken string) *schemas.BifrostContext {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, vkID)
-	ctx.SetValue(schemas.BifrostContextKeyMCPInboundBearer, subjectToken)
+	ctx.SetValue(schemas.BifrostContextKeyExchangeSubjectToken, subjectToken)
 	return ctx
 }
 
@@ -401,11 +403,11 @@ func TestGetExchangedAccessToken_VKMode_DifferentSubjectsDoNotCollide(t *testing
 	p := newExchangeProvider(t, server.URL, schemas.TokenExchangeGrantRFC8693)
 	config := exchangeTestClientConfig()
 
-	aliceToken, err := p.GetExchangedAccessToken(vkExchangeContext("vk-shared-123", "alice-jwt"), config)
+	aliceToken, err := p.GetExchangedAccessToken(vkExchangeContext("vk-shared-123", "alice-jwt"), config.TokenExchangeTarget())
 	if err != nil {
 		t.Fatalf("alice exchange failed: %v", err)
 	}
-	bobToken, err := p.GetExchangedAccessToken(vkExchangeContext("vk-shared-123", "bob-jwt"), config)
+	bobToken, err := p.GetExchangedAccessToken(vkExchangeContext("vk-shared-123", "bob-jwt"), config.TokenExchangeTarget())
 	if err != nil {
 		t.Fatalf("bob exchange failed: %v", err)
 	}
@@ -424,7 +426,7 @@ func TestGetExchangedAccessToken_VKMode_DifferentSubjectsDoNotCollide(t *testing
 	}
 
 	// A repeat call with alice's own token must still hit her cached entry.
-	aliceAgain, err := p.GetExchangedAccessToken(vkExchangeContext("vk-shared-123", "alice-jwt"), config)
+	aliceAgain, err := p.GetExchangedAccessToken(vkExchangeContext("vk-shared-123", "alice-jwt"), config.TokenExchangeTarget())
 	if err != nil {
 		t.Fatalf("alice repeat exchange failed: %v", err)
 	}
@@ -445,7 +447,7 @@ func TestGetExchangedAccessTokenRejected(t *testing.T) {
 	defer server.Close()
 
 	p := newExchangeProvider(t, server.URL, schemas.TokenExchangeGrantRFC8693)
-	_, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), exchangeTestClientConfig())
+	_, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), exchangeTestClientConfig().TokenExchangeTarget())
 
 	var rejected *schemas.TokenExchangeRejectedError
 	if !errors.As(err, &rejected) {
@@ -456,7 +458,7 @@ func TestGetExchangedAccessTokenRejected(t *testing.T) {
 	}
 
 	// Rejections are never cached: a subsequent call re-attempts.
-	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), exchangeTestClientConfig()); err == nil {
+	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), exchangeTestClientConfig().TokenExchangeTarget()); err == nil {
 		t.Fatal("expected the retry to hit the endpoint and fail again")
 	}
 }
@@ -472,7 +474,7 @@ func TestGetExchangedAccessTokenRejected_FormEncodedBody(t *testing.T) {
 	defer server.Close()
 
 	p := newExchangeProvider(t, server.URL, schemas.TokenExchangeGrantRFC8693)
-	_, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), exchangeTestClientConfig())
+	_, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), exchangeTestClientConfig().TokenExchangeTarget())
 
 	var rejected *schemas.TokenExchangeRejectedError
 	if !errors.As(err, &rejected) {
@@ -497,7 +499,7 @@ func TestGetExchangedAccessTokenRejected_NonStandardBodyNotLeaked(t *testing.T) 
 	defer server.Close()
 
 	p := newExchangeProvider(t, server.URL, schemas.TokenExchangeGrantRFC8693)
-	_, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), exchangeTestClientConfig())
+	_, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), exchangeTestClientConfig().TokenExchangeTarget())
 
 	var rejected *schemas.TokenExchangeRejectedError
 	if !errors.As(err, &rejected) {
@@ -517,7 +519,7 @@ func TestForceRefreshEvictsAndReExchanges(t *testing.T) {
 	config := exchangeTestClientConfig()
 	ctx := userExchangeContext("subject-jwt")
 
-	if _, err := p.GetExchangedAccessToken(ctx, config); err != nil {
+	if _, err := p.GetExchangedAccessToken(ctx, config.TokenExchangeTarget()); err != nil {
 		t.Fatalf("initial exchange failed: %v", err)
 	}
 	if err := p.ForceRefreshAccessToken(ctx, config); err != nil {
@@ -538,7 +540,7 @@ func TestExchangeAdminCredentialUncached(t *testing.T) {
 	config := exchangeTestClientConfig()
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyMCPInboundBearer, "sample-jwt")
+	ctx.SetValue(schemas.BifrostContextKeyExchangeSubjectToken, "sample-jwt")
 	for range 2 {
 		response, err := p.ExchangeAdminCredential(ctx, config)
 		if err != nil {
@@ -558,7 +560,7 @@ func TestExchangeAdminCredentialUncached(t *testing.T) {
 	// No subject token: nothing to exchange — the admin bootstrap is itself
 	// a delegated exchange, always.
 	blank := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	blank.SetValue(schemas.BifrostContextKeyMCPInboundBearer, "  ")
+	blank.SetValue(schemas.BifrostContextKeyExchangeSubjectToken, "  ")
 	if _, err := p.ExchangeAdminCredential(blank, config); !errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
 		t.Fatalf("err = %v, want ErrExchangeSubjectTokenMissing for blank subject", err)
 	}
@@ -687,33 +689,33 @@ func TestValidateExchangeConfig(t *testing.T) {
 
 	wrongType := exchangeTestClientConfig()
 	wrongType.AuthType = schemas.MCPAuthTypePerUserOauth
-	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), wrongType); err == nil {
+	if _, err := p.ExchangeAdminCredential(userExchangeContext("subject-jwt"), wrongType); err == nil {
 		t.Fatal("expected error for non-token_exchange auth type")
 	}
 
 	noAudience := exchangeTestClientConfig()
-	noAudience.TokenExchange = &schemas.MCPTokenExchangeConfig{ClientID: schemas.NewSecretVar("exchange-client")}
-	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), noAudience); err == nil {
+	noAudience.TokenExchange = &schemas.TokenExchangeConfig{ClientID: schemas.NewSecretVar("exchange-client")}
+	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), noAudience.TokenExchangeTarget()); err == nil {
 		t.Fatal("expected error for missing audience")
 	}
 
 	noClientID := exchangeTestClientConfig()
 	noClientID.TokenExchange.ClientID = nil
-	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), noClientID); err == nil {
+	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), noClientID.TokenExchangeTarget()); err == nil {
 		t.Fatal("expected error for missing client_id")
 	}
 }
 
 // useIdPCredentialsClientConfig builds a client that reuses the SSO login
 // application's credentials instead of a dedicated exchange app — audience
-// only, no client_id/client_secret of its own (validateExchangeConfig allows
+// only, no client_id/client_secret of its own (validateExchangeTarget allows
 // this; the resolved IdP is expected to supply the client ID instead).
 func useIdPCredentialsClientConfig() *schemas.MCPClientConfig {
 	return &schemas.MCPClientConfig{
 		ID:       "client-idp",
 		Name:     "IdP-Credentialed Exchange Client",
 		AuthType: schemas.MCPAuthTypeTokenExchange,
-		TokenExchange: &schemas.MCPTokenExchangeConfig{
+		TokenExchange: &schemas.TokenExchangeConfig{
 			Audience:          "api://client-idp",
 			UseIdPCredentials: true,
 		},
@@ -742,7 +744,7 @@ func TestGetExchangedAccessTokenUseIdPCredentialsMissingClientID(t *testing.T) {
 	})
 
 	config := useIdPCredentialsClientConfig()
-	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config); err == nil {
+	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), config.TokenExchangeTarget()); err == nil {
 		t.Fatal("expected error when use_idp_credentials is set but the resolved IdP has no client ID")
 	}
 	if got := hits.Load(); got != 0 {
@@ -936,7 +938,7 @@ func storedSubjectGateCases() []storedSubjectGateCase {
 			name: "identity-provider token that failed validation",
 			ctx: func() *schemas.BifrostContext {
 				ctx := storedSubjectContext(grant.CredentialEdgeSession)
-				ctx.SetValue(schemas.BifrostContextKeyMCPInboundBearerOmitted, schemas.MCPInboundBearerRejected)
+				ctx.SetValue(schemas.BifrostContextKeyExchangeSubjectTokenOmitted, schemas.ExchangeSubjectTokenInvalid)
 				return ctx
 			},
 		},
@@ -972,7 +974,7 @@ func TestGetExchangedAccessTokenStoredSubjectGate(t *testing.T) {
 			resolver := &fakeIdPResolver{stored: "stored-access-token"}
 			p := newStoredSubjectProvider(t, server.URL, resolver)
 
-			token, err := p.GetExchangedAccessToken(tt.ctx(), exchangeTestClientConfig())
+			token, err := p.GetExchangedAccessToken(tt.ctx(), exchangeTestClientConfig().TokenExchangeTarget())
 			if !tt.stored {
 				if !errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
 					t.Fatalf("err = %v, want ErrExchangeSubjectTokenMissing", err)
@@ -1003,8 +1005,8 @@ func TestGetExchangedAccessTokenRequestTokenWinsOverStored(t *testing.T) {
 	p := newStoredSubjectProvider(t, server.URL, resolver)
 
 	ctx := storedSubjectContext(grant.CredentialEdgeSession)
-	ctx.SetValue(schemas.BifrostContextKeyMCPInboundBearer, "request-jwt")
-	if _, err := p.GetExchangedAccessToken(ctx, exchangeTestClientConfig()); err != nil {
+	ctx.SetValue(schemas.BifrostContextKeyExchangeSubjectToken, "request-jwt")
+	if _, err := p.GetExchangedAccessToken(ctx, exchangeTestClientConfig().TokenExchangeTarget()); err != nil {
 		t.Fatalf("GetExchangedAccessToken returned error: %v", err)
 	}
 	if got := subjects(); !slices.Equal(got, []string{"request-jwt"}) {
@@ -1026,7 +1028,7 @@ func TestGetExchangedAccessTokenStoredSubjectCachedAndForceRefreshed(t *testing.
 	config := exchangeTestClientConfig()
 
 	for range 3 {
-		if _, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialEdgeSession), config); err != nil {
+		if _, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialEdgeSession), config.TokenExchangeTarget()); err != nil {
 			t.Fatalf("GetExchangedAccessToken returned error: %v", err)
 		}
 	}
@@ -1057,7 +1059,7 @@ func TestGetExchangedAccessTokenStoredSubjectConcurrentFill(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialEdgeSession), config); err != nil {
+			if _, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialEdgeSession), config.TokenExchangeTarget()); err != nil {
 				errs <- err
 			}
 		}()
@@ -1131,7 +1133,7 @@ func TestGetExchangedAccessTokenStoredSubjectRejected(t *testing.T) {
 			defer server.Close()
 			p := newStoredSubjectProvider(t, server.URL, tt.resolver)
 
-			token, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialEdgeSession), exchangeTestClientConfig())
+			token, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialEdgeSession), exchangeTestClientConfig().TokenExchangeTarget())
 			switch {
 			case tt.wantToken != "":
 				if err != nil || token != tt.wantToken {
@@ -1166,7 +1168,7 @@ func TestGetExchangedAccessTokenStoredSubjectRetryTransient(t *testing.T) {
 	resolver := &fakeIdPResolver{stored: "a1", refreshed: "a2"}
 	p := newStoredSubjectProvider(t, server.URL, resolver)
 
-	_, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialEdgeSession), exchangeTestClientConfig())
+	_, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialEdgeSession), exchangeTestClientConfig().TokenExchangeTarget())
 	var rejected *schemas.TokenExchangeRejectedError
 	if err == nil || errors.As(err, &rejected) || errors.Is(err, schemas.ErrStoredSignInExpired) {
 		t.Fatalf("err = %T %v, want a plain error", err, err)
@@ -1195,7 +1197,7 @@ func TestGetExchangedAccessTokenStoredSignInExpired(t *testing.T) {
 			p := newStoredSubjectProvider(t, server.URL, tt.resolver)
 
 			for range 2 {
-				_, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialEdgeSession), exchangeTestClientConfig())
+				_, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialEdgeSession), exchangeTestClientConfig().TokenExchangeTarget())
 				if !errors.Is(err, schemas.ErrStoredSignInExpired) {
 					t.Fatalf("err = %v, want ErrStoredSignInExpired", err)
 				}
@@ -1218,7 +1220,7 @@ func TestGetExchangedAccessTokenStoredSubjectUnavailable(t *testing.T) {
 	p := newCachingProvider(t, nil, nil)
 	p.SetTokenExchangeIdPResolver(resolver) // available is false
 
-	_, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialEdgeSession), exchangeTestClientConfig())
+	_, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialEdgeSession), exchangeTestClientConfig().TokenExchangeTarget())
 	if !errors.Is(err, schemas.ErrTokenExchangeUnavailable) {
 		t.Fatalf("err = %v, want ErrTokenExchangeUnavailable", err)
 	}
@@ -1242,7 +1244,7 @@ func TestExchangeAdminCredentialSubject(t *testing.T) {
 		name: "request token",
 		ctx: func() *schemas.BifrostContext {
 			ctx := storedSubjectContext(grant.CredentialSessionToken)
-			ctx.SetValue(schemas.BifrostContextKeyMCPInboundBearer, "request-jwt")
+			ctx.SetValue(schemas.BifrostContextKeyExchangeSubjectToken, "request-jwt")
 			return ctx
 		},
 		wantSubject: "request-jwt",
@@ -1526,7 +1528,7 @@ type idjagLegs struct {
 }
 
 // newIDJAGLegs starts both token endpoints plus an MCP server whose discovery points at the AS.
-func newIDJAGLegs(t *testing.T) *idjagLegs {
+func newIDJAGLegs(t testing.TB) *idjagLegs {
 	t.Helper()
 	l := &idjagLegs{issuedTokenType: "urn:ietf:params:oauth:token-type:id-jag", asStatus: http.StatusOK, asExpiresIn: 3600,
 		asGrantTypes: []string{"authorization_code", "urn:ietf:params:oauth:grant-type:jwt-bearer"}}
@@ -1584,7 +1586,7 @@ func (l *idjagLegs) idjagClientConfig(withOverride bool) *schemas.MCPClientConfi
 	cfg := &schemas.MCPClientConfig{
 		ID: "client-xaa", Name: "Linear", AuthType: schemas.MCPAuthTypeTokenExchange,
 		ConnectionString: schemas.NewSecretVar(l.upstreamDiscovery.URL + "/mcp"),
-		TokenExchange: &schemas.MCPTokenExchangeConfig{
+		TokenExchange: &schemas.TokenExchangeConfig{
 			Audience: l.as.URL, UseIdPCredentials: true, Profile: schemas.TokenExchangeProfileIDJAG,
 			Scopes: []string{"issues.read"}, ResourceClientID: schemas.NewSecretVar("bifrost-at-linear"),
 			ResourceClientSecret: schemas.NewSecretVar("linear-secret"),
@@ -1620,7 +1622,7 @@ func (l *idjagLegs) newIDJAGProviderWithStore(t testing.TB, resolver *idjagSubje
 func idjagUserContext() *schemas.BifrostContext {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyUserID, "user-1")
-	ctx.SetValue(schemas.BifrostContextKeyMCPInboundBearer, "inbound-access-token")
+	ctx.SetValue(schemas.BifrostContextKeyExchangeSubjectToken, "inbound-access-token")
 	return ctx
 }
 
@@ -1636,7 +1638,7 @@ func TestIDJAGExchange_BothLegsAndCaching(t *testing.T) {
 	cfg := l.idjagClientConfig(true)
 	ctx := idjagUserContext()
 
-	token, err := p.GetExchangedAccessToken(ctx, cfg)
+	token, err := p.GetExchangedAccessToken(ctx, cfg.TokenExchangeTarget())
 	if err != nil || token != "saas-token" {
 		t.Fatalf("token=%q err=%v, want saas-token", token, err)
 	}
@@ -1671,7 +1673,7 @@ func TestIDJAGExchange_BothLegsAndCaching(t *testing.T) {
 		t.Fatal("the inbound access token must never be sent on either leg")
 	}
 
-	if _, err := p.GetExchangedAccessToken(ctx, cfg); err != nil {
+	if _, err := p.GetExchangedAccessToken(ctx, cfg.TokenExchangeTarget()); err != nil {
 		t.Fatalf("second call: %v", err)
 	}
 	if l.idpHits.Load() != 1 || l.asHits.Load() != 1 {
@@ -1688,10 +1690,10 @@ func TestIDJAGExchange_ReusesGrantUntilExpiry(t *testing.T) {
 	p := l.newIDJAGProvider(t, resolver)
 	cfg := l.idjagClientConfig(true)
 	ctx := idjagUserContext()
-	key := idjagGrantKey{userID: "user-1", clientID: cfg.ID}
+	key := idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID}
 	call := func(wantIdP, wantAS int64, step string) {
 		t.Helper()
-		if _, err := p.GetExchangedAccessToken(ctx, cfg); err != nil {
+		if _, err := p.GetExchangedAccessToken(ctx, cfg.TokenExchangeTarget()); err != nil {
 			t.Fatalf("%s: %v", step, err)
 		}
 		if l.idpHits.Load() != wantIdP || l.asHits.Load() != wantAS {
@@ -1705,7 +1707,7 @@ func TestIDJAGExchange_ReusesGrantUntilExpiry(t *testing.T) {
 
 	// The upstream token lapsed: the held grant is re-presented and the
 	// identity provider is not asked again, nor is the stored session loaded.
-	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", cfg.ID)
+	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", schemas.TokenExchangeTargetMCPClient, cfg.ID)
 	call(1, 2, "re-present held grant")
 	if resolver.calls.Load() != 1 {
 		t.Fatalf("subject resolved %d times, want once: reusing the grant must not load the stored session", resolver.calls.Load())
@@ -1714,12 +1716,12 @@ func TestIDJAGExchange_ReusesGrantUntilExpiry(t *testing.T) {
 	// An expired grant is replaced.
 	held, _ := p.idjagGrants.load(key)
 	held.expiresAt = time.Now().Add(-time.Second)
-	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", cfg.ID)
+	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", schemas.TokenExchangeTargetMCPClient, cfg.ID)
 	call(2, 3, "expired grant")
 
 	// A forced refresh after an upstream rejection drops the grant so the
 	// identity provider re-evaluates its policy.
-	p.EvictExchangedToken(schemas.MCPAuthModeUser, "user-1", cfg.ID)
+	p.EvictExchangedToken(idjagUserContext(), cfg.TokenExchangeTarget())
 	call(3, 4, "forced refresh")
 
 	// Client- and user-level evictions drop the grant too.
@@ -1739,17 +1741,17 @@ func TestIDJAGExchange_RejectedGrantIsReplaced(t *testing.T) {
 	p := l.newIDJAGProvider(t, subjectResolver("okta-refresh", schemas.TokenTypeRefreshToken))
 	cfg := l.idjagClientConfig(true)
 	ctx := idjagUserContext()
-	key := idjagGrantKey{userID: "user-1", clientID: cfg.ID}
-	if _, err := p.GetExchangedAccessToken(ctx, cfg); err != nil {
+	key := idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID}
+	if _, err := p.GetExchangedAccessToken(ctx, cfg.TokenExchangeTarget()); err != nil {
 		t.Fatal(err)
 	}
 
 	// The upstream refuses the held grant: one fresh grant is tried, and when
 	// that is refused too nothing stays held.
-	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", cfg.ID)
+	p.userTokens.EvictByBinding(schemas.MCPAuthModeUser, "user-1", schemas.TokenExchangeTargetMCPClient, cfg.ID)
 	l.asStatus = http.StatusBadRequest
 	var rejected *schemas.TokenExchangeRejectedError
-	if _, err := p.GetExchangedAccessToken(ctx, cfg); !errors.As(err, &rejected) {
+	if _, err := p.GetExchangedAccessToken(ctx, cfg.TokenExchangeTarget()); !errors.As(err, &rejected) {
 		t.Fatalf("err = %v, want TokenExchangeRejectedError", err)
 	}
 	if l.idpHits.Load() != 2 || l.asHits.Load() != 3 {
@@ -1760,7 +1762,7 @@ func TestIDJAGExchange_RejectedGrantIsReplaced(t *testing.T) {
 	}
 
 	l.asStatus = http.StatusOK
-	if _, err := p.GetExchangedAccessToken(ctx, cfg); err != nil {
+	if _, err := p.GetExchangedAccessToken(ctx, cfg.TokenExchangeTarget()); err != nil {
 		t.Fatal(err)
 	}
 	if l.idpHits.Load() != 3 {
@@ -1810,7 +1812,7 @@ func TestIDJAGExchange_ClientSecretPostWhenOnlyAdvertised(t *testing.T) {
 			p := l.newIDJAGProvider(t, subjectResolver("t", schemas.TokenTypeIDToken))
 			cfg := l.idjagClientConfig(tc.configured)
 			cfg.TokenExchange.ResourceClientAuthMethod = tc.method
-			if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg); err != nil {
+			if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg.TokenExchangeTarget()); err != nil {
 				t.Fatalf("GetExchangedAccessToken: %v", err)
 			}
 			if tc.wantBasic {
@@ -1827,7 +1829,7 @@ func TestIDJAGExchange_ClientSecretPostWhenOnlyAdvertised(t *testing.T) {
 }
 
 // TestIDJAGGrantCache_Expiring checks a held ID-JAG is reused until it expires, an expired one is a
-// miss, and evictWhere drops matching grants.
+// miss, and evictByTarget drops a target's grants.
 func TestIDJAGGrantCache_Expiring(t *testing.T) {
 	c := newTestGrantCache(t)
 	live := time.Now().Add(time.Minute)
@@ -1838,18 +1840,18 @@ func TestIDJAGGrantCache_Expiring(t *testing.T) {
 		}
 	}
 	for _, user := range []string{"u1", "u2", "u3"} {
-		hold(idjagGrantKey{userID: user, clientID: "c"}, &idjagGrant{assertion: user, expiresAt: live})
+		hold(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: user, id: "c"}, &idjagGrant{assertion: user, expiresAt: live})
 	}
-	if _, ok := c.load(idjagGrantKey{userID: "u1", clientID: "c"}); !ok {
+	if _, ok := c.load(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "u1", id: "c"}); !ok {
 		t.Fatal("a live grant must be held")
 	}
-	hold(idjagGrantKey{userID: "old", clientID: "c"}, &idjagGrant{expiresAt: time.Now().Add(-time.Second)})
-	if _, ok := c.load(idjagGrantKey{userID: "old", clientID: "c"}); ok {
+	hold(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "old", id: "c"}, &idjagGrant{expiresAt: time.Now().Add(-time.Second)})
+	if _, ok := c.load(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "old", id: "c"}); ok {
 		t.Fatal("an expired grant is a miss")
 	}
-	c.evictByMCPClient("c")
-	if _, ok := c.load(idjagGrantKey{userID: "u3", clientID: "c"}); ok {
-		t.Fatal("evictByMCPClient must drop the client's grants")
+	c.evictByTarget(schemas.TokenExchangeTargetMCPClient, "c")
+	if _, ok := c.load(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "u3", id: "c"}); ok {
+		t.Fatal("evictByTarget must drop the target's grants")
 	}
 }
 
@@ -1858,7 +1860,7 @@ func TestIDJAGExchange_SendsConfiguredResource(t *testing.T) {
 	p := l.newIDJAGProvider(t, subjectResolver("t", schemas.TokenTypeIDToken))
 	cfg := l.idjagClientConfig(true)
 	cfg.TokenExchange.Resource = "https://linear.app/mcp"
-	if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg); err != nil {
+	if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg.TokenExchangeTarget()); err != nil {
 		t.Fatalf("GetExchangedAccessToken: %v", err)
 	}
 	if got := l.idpForm.Get("resource"); got != "https://linear.app/mcp" {
@@ -1876,7 +1878,7 @@ func TestIDJAGExchange_AlwaysUsesSSOApplication(t *testing.T) {
 	cfg := l.idjagClientConfig(true)
 	cfg.TokenExchange.UseIdPCredentials = false
 	cfg.TokenExchange.ClientID = nil
-	if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg); err != nil {
+	if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg.TokenExchangeTarget()); err != nil {
 		t.Fatalf("GetExchangedAccessToken without a dedicated app: %v", err)
 	}
 	if got := l.idpForm.Get("client_id"); got != "sso-app" {
@@ -1888,7 +1890,7 @@ func TestIDJAGExchange_AlwaysUsesSSOApplication(t *testing.T) {
 	cfg = l.idjagClientConfig(true)
 	cfg.TokenExchange.UseIdPCredentials = false
 	cfg.TokenExchange.ClientID = schemas.NewSecretVar("dedicated-app")
-	if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg); err != nil {
+	if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg.TokenExchangeTarget()); err != nil {
 		t.Fatalf("GetExchangedAccessToken with a stale dedicated app: %v", err)
 	}
 	if got := l.idpForm.Get("client_id"); got != "sso-app" {
@@ -1900,7 +1902,7 @@ func TestIDJAGExchange_DiscoversUpstreamTokenEndpoint(t *testing.T) {
 	l := newIDJAGLegs(t)
 	p := l.newIDJAGProvider(t, subjectResolver("okta-id-token", schemas.TokenTypeIDToken))
 	ctx := idjagUserContext()
-	if _, err := p.GetExchangedAccessToken(ctx, l.idjagClientConfig(false)); err != nil {
+	if _, err := p.GetExchangedAccessToken(ctx, l.idjagClientConfig(false).TokenExchangeTarget()); err != nil {
 		t.Fatalf("GetExchangedAccessToken: %v", err)
 	}
 	if l.asHits.Load() != 1 {
@@ -1911,19 +1913,19 @@ func TestIDJAGExchange_DiscoversUpstreamTokenEndpoint(t *testing.T) {
 	// exchange discovers again and sees the upstream no longer offers the grant.
 	l.asGrantTypes = []string{"authorization_code"}
 	p.EvictUserTokensByMCPClient("client-xaa")
-	if _, err := p.GetExchangedAccessToken(ctx, l.idjagClientConfig(false)); err == nil || !strings.Contains(err.Error(), "jwt-bearer") {
+	if _, err := p.GetExchangedAccessToken(ctx, l.idjagClientConfig(false).TokenExchangeTarget()); err == nil || !strings.Contains(err.Error(), "jwt-bearer") {
 		t.Fatalf("err = %v, want rediscovery after the client is evicted", err)
 	}
 
 	p2 := l.newIDJAGProvider(t, subjectResolver("okta-id-token", schemas.TokenTypeIDToken))
-	if _, err := p2.GetExchangedAccessToken(ctx, l.idjagClientConfig(false)); err == nil || !strings.Contains(err.Error(), "jwt-bearer") {
+	if _, err := p2.GetExchangedAccessToken(ctx, l.idjagClientConfig(false).TokenExchangeTarget()); err == nil || !strings.Contains(err.Error(), "jwt-bearer") {
 		t.Fatalf("err = %v, want a jwt-bearer support error", err)
 	}
 
 	// No grant list at all means the default grants only (RFC 8414), not jwt-bearer.
 	l.asGrantTypes = nil
 	p3 := l.newIDJAGProvider(t, subjectResolver("okta-id-token", schemas.TokenTypeIDToken))
-	if _, err := p3.GetExchangedAccessToken(ctx, l.idjagClientConfig(false)); err == nil || !strings.Contains(err.Error(), "jwt-bearer") {
+	if _, err := p3.GetExchangedAccessToken(ctx, l.idjagClientConfig(false).TokenExchangeTarget()); err == nil || !strings.Contains(err.Error(), "jwt-bearer") {
 		t.Fatalf("err = %v, want a jwt-bearer support error for metadata without grant_types_supported", err)
 	}
 }
@@ -1952,7 +1954,7 @@ func TestIDJAGExchange_DiscoversFromTheAudience(t *testing.T) {
 	t.Cleanup(evil.Close)
 	l.prmAuthServers = []string{evil.URL}
 	p := l.newIDJAGProvider(t, subjectResolver("t", schemas.TokenTypeIDToken))
-	token, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(false))
+	token, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(false).TokenExchangeTarget())
 	if err != nil || token != "saas-token" {
 		t.Fatalf("token=%q err=%v, want the audience's own token endpoint used", token, err)
 	}
@@ -1968,7 +1970,7 @@ func TestIDJAGExchange_DiscoversJWTBearerOnlyServer(t *testing.T) {
 	l := newIDJAGLegs(t)
 	l.asNoAuthorize = true
 	p := l.newIDJAGProvider(t, subjectResolver("t", schemas.TokenTypeIDToken))
-	if token, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(false)); err != nil || token != "saas-token" {
+	if token, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(false).TokenExchangeTarget()); err != nil || token != "saas-token" {
 		t.Fatalf("token=%q err=%v, want the discovered token endpoint used", token, err)
 	}
 }
@@ -1980,7 +1982,7 @@ func TestIDJAGExchange_RefusesIssuerMismatch(t *testing.T) {
 	l := newIDJAGLegs(t)
 	l.asIssuer = "https://elsewhere.example"
 	p := l.newIDJAGProvider(t, subjectResolver("t", schemas.TokenTypeIDToken))
-	_, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(false))
+	_, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(false).TokenExchangeTarget())
 	if err == nil || !strings.Contains(err.Error(), "resource_token_endpoint") {
 		t.Fatalf("err = %v, want an issuer mismatch naming resource_token_endpoint", err)
 	}
@@ -1997,10 +1999,10 @@ func TestIDJAGExchange_EvictionDuringIssueWins(t *testing.T) {
 	p := l.newIDJAGProvider(t, subjectResolver("t", schemas.TokenTypeIDToken))
 	cfg := l.idjagClientConfig(true)
 	l.duringIdP = func() { p.EvictUserTokensByMCPClient(cfg.ID) }
-	if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg); err != nil {
+	if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg.TokenExchangeTarget()); err != nil {
 		t.Fatalf("GetExchangedAccessToken: %v", err)
 	}
-	if p.cachedIDJAG(idjagGrantKey{userID: "user-1", clientID: cfg.ID}) != nil {
+	if p.cachedIDJAG(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID}) != nil {
 		t.Fatal("a grant evicted while it was being issued came back")
 	}
 }
@@ -2022,7 +2024,7 @@ func TestIDJAGAdminCredential_VerificationAsksTheIdP(t *testing.T) {
 	}
 	userDone := make(chan error, 1)
 	go func() {
-		_, err := p.GetExchangedAccessToken(idjagUserContext(), cfg)
+		_, err := p.GetExchangedAccessToken(idjagUserContext(), cfg.TokenExchangeTarget())
 		userDone <- err
 	}()
 	<-entered
@@ -2054,7 +2056,7 @@ func TestIDJAGExchange_RejectsPlainHTTPDiscoveredEndpoint(t *testing.T) {
 	l := newIDJAGLegs(t)
 	l.asTokenEndpoint = "http://saas.example.com/token"
 	p := l.newIDJAGProvider(t, subjectResolver("okta-id-token", schemas.TokenTypeIDToken))
-	_, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(false))
+	_, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(false).TokenExchangeTarget())
 	if err == nil || !strings.Contains(err.Error(), "not https") {
 		t.Fatalf("err = %v, want a non-https token endpoint refusal", err)
 	}
@@ -2067,7 +2069,7 @@ func TestIDJAGExchange_SubjectResolution(t *testing.T) {
 	l := newIDJAGLegs(t)
 	resolver := subjectResolver("stored-refresh", schemas.TokenTypeRefreshToken)
 	p := l.newIDJAGProvider(t, resolver)
-	if _, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(true)); err != nil {
+	if _, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(true).TokenExchangeTarget()); err != nil {
 		t.Fatalf("stored-session exchange: %v", err)
 	}
 	if resolver.calls.Load() != 1 || l.idpForm.Get("subject_token") != "stored-refresh" {
@@ -2075,13 +2077,13 @@ func TestIDJAGExchange_SubjectResolution(t *testing.T) {
 	}
 
 	empty := l.newIDJAGProvider(t, &idjagSubjectResolver{})
-	if _, err := empty.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(true)); !errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
+	if _, err := empty.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(true).TokenExchangeTarget()); !errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
 		t.Fatalf("err = %v, want ErrExchangeSubjectTokenMissing", err)
 	}
 
 	// Only a user identity can anchor an id_jag exchange; no identity is refused.
 	noIdentity := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	if _, err := p.GetExchangedAccessToken(noIdentity, l.idjagClientConfig(true)); !errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
+	if _, err := p.GetExchangedAccessToken(noIdentity, l.idjagClientConfig(true).TokenExchangeTarget()); !errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
 		t.Fatalf("no identity: err = %v, want ErrExchangeSubjectTokenMissing", err)
 	}
 }
@@ -2091,7 +2093,7 @@ func TestIDJAGExchange_Rejections(t *testing.T) {
 		l := newIDJAGLegs(t)
 		l.issuedTokenType = "urn:ietf:params:oauth:token-type:access_token"
 		p := l.newIDJAGProvider(t, subjectResolver("t", schemas.TokenTypeIDToken))
-		_, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(true))
+		_, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(true).TokenExchangeTarget())
 		if err == nil || l.asHits.Load() != 0 {
 			t.Fatalf("err=%v as hits=%d, want refusal before leg 2", err, l.asHits.Load())
 		}
@@ -2100,7 +2102,7 @@ func TestIDJAGExchange_Rejections(t *testing.T) {
 		l := newIDJAGLegs(t)
 		l.asStatus = http.StatusBadRequest
 		p := l.newIDJAGProvider(t, subjectResolver("t", schemas.TokenTypeIDToken))
-		_, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(true))
+		_, err := p.GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(true).TokenExchangeTarget())
 		var rejected *schemas.TokenExchangeRejectedError
 		if !errors.As(err, &rejected) || !strings.Contains(rejected.Detail, "user not linked") {
 			t.Fatalf("err = %v, want TokenExchangeRejectedError naming the upstream reason", err)
@@ -2168,7 +2170,7 @@ func TestIDJAGAdminCredential_RenewsFromLiveSession(t *testing.T) {
 	// The admin's session rotated its refresh token: renewal must use the
 	// live session, not the retained copy, and keep the row current.
 	resolver.subject = &schemas.IDJAGSubjectToken{Token: "rotated-refresh", TokenType: schemas.TokenTypeRefreshToken}
-	p.idjagGrants.delete(idjagGrantKey{userID: "user-1", clientID: cfg.ID})
+	p.idjagGrants.delete(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID})
 	time.Sleep(1100 * time.Millisecond)
 	if token, err := p.GetAdminAccessToken(context.Background(), cfg.ID); err != nil || token != "saas-token" {
 		t.Fatalf("renewal: token=%q err=%v", token, err)
@@ -2182,7 +2184,7 @@ func TestIDJAGAdminCredential_RenewsFromLiveSession(t *testing.T) {
 
 	// With no live session the retained copy still renews.
 	resolver.subject = nil
-	p.idjagGrants.delete(idjagGrantKey{userID: "user-1", clientID: cfg.ID})
+	p.idjagGrants.delete(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID})
 	time.Sleep(1100 * time.Millisecond)
 	if _, err := p.GetAdminAccessToken(context.Background(), cfg.ID); err != nil {
 		t.Fatalf("fallback renewal: %v", err)
@@ -2194,7 +2196,7 @@ func TestIDJAGAdminCredential_RenewsFromLiveSession(t *testing.T) {
 	// A failed session lookup is not "no session": the retained copy may be
 	// stale, so nothing is sent and the row stays usable for a later retry.
 	resolver.err = errors.New("session store unavailable")
-	p.idjagGrants.delete(idjagGrantKey{userID: "user-1", clientID: cfg.ID})
+	p.idjagGrants.delete(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID})
 	idpHits := l.idpHits.Load()
 	time.Sleep(1100 * time.Millisecond)
 	if _, err := p.GetAdminAccessToken(context.Background(), cfg.ID); err == nil {
@@ -2215,7 +2217,7 @@ func TestIDJAGAdminCredential_RenewsFromLiveSession(t *testing.T) {
 	// with a retained refresh token the identity provider would still honour.
 	resolver.inactive = true
 	resolver.subject = nil
-	p.idjagGrants.delete(idjagGrantKey{userID: "user-1", clientID: cfg.ID})
+	p.idjagGrants.delete(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID})
 	idpHits = l.idpHits.Load()
 	time.Sleep(1100 * time.Millisecond)
 	if _, err := p.GetAdminAccessToken(context.Background(), cfg.ID); err == nil {
@@ -2265,7 +2267,7 @@ func TestIDJAGExchange_PrivateKeyJWTClientAuth(t *testing.T) {
 			cfg.TokenExchange.ResourceSigningAlgorithm = tc.alg
 			cfg.TokenExchange.ResourceAssertionAudience = tc.audience
 			wantAud := cmp.Or(tc.audience, l.as.URL+"/token")
-			if token, err := p.GetExchangedAccessToken(idjagUserContext(), cfg); err != nil || token != "saas-token" {
+			if token, err := p.GetExchangedAccessToken(idjagUserContext(), cfg.TokenExchangeTarget()); err != nil || token != "saas-token" {
 				t.Fatalf("token=%q err=%v", token, err)
 			}
 			if l.asForm.Has("client_secret") {
@@ -2292,7 +2294,7 @@ func TestIDJAGExchange_PrivateKeyJWTClientAuth(t *testing.T) {
 		cfg := l.idjagClientConfig(true)
 		cfg.TokenExchange.ResourceClientSecret = nil
 		cfg.TokenExchange.ResourcePrivateKey = schemas.NewSecretVar("not a pem")
-		if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg); err == nil || !strings.Contains(err.Error(), "client assertion") {
+		if _, err := p.GetExchangedAccessToken(idjagUserContext(), cfg.TokenExchangeTarget()); err == nil || !strings.Contains(err.Error(), "client assertion") {
 			t.Fatalf("err = %v, want a client assertion signing error", err)
 		}
 		if l.idpHits.Load() != 0 || l.asHits.Load() != 0 {
@@ -2309,10 +2311,10 @@ func TestIDJAGExchange_CallerSignedInAsThemselves(t *testing.T) {
 	l := newIDJAGLegs(t)
 	p := l.newIDJAGProvider(t, subjectResolver("t", schemas.TokenTypeIDToken))
 	cfg := l.idjagClientConfig(true)
-	if _, err := p.GetExchangedAccessToken(userExchangeContext(""), cfg); !errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
+	if _, err := p.GetExchangedAccessToken(userExchangeContext(""), cfg.TokenExchangeTarget()); !errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
 		t.Fatalf("err = %v, want ErrExchangeSubjectTokenMissing for a request not signed in as the user", err)
 	}
-	if _, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialSessionToken), cfg); err != nil {
+	if _, err := p.GetExchangedAccessToken(storedSubjectContext(grant.CredentialSessionToken), cfg.TokenExchangeTarget()); err != nil {
 		t.Fatalf("a dashboard session of the user qualifies: %v", err)
 	}
 	if _, err := p.ExchangeAdminCredential(userExchangeContext(""), cfg); !errors.Is(err, schemas.ErrExchangeSubjectTokenMissing) {
@@ -2328,19 +2330,19 @@ func TestIDJAGExchange_ClientRefusalKeepsGrant(t *testing.T) {
 	p := l.newIDJAGProvider(t, subjectResolver("okta-refresh", schemas.TokenTypeRefreshToken))
 	cfg := l.idjagClientConfig(true)
 	ctx := idjagUserContext()
-	key := idjagGrantKey{userID: "user-1", clientID: cfg.ID}
+	key := idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: cfg.ID}
 
 	// A fresh grant refused for the client: the ID-JAG stays held.
 	l.asStatus, l.asError = http.StatusUnauthorized, "invalid_client"
 	var rejected *schemas.TokenExchangeRejectedError
-	if _, err := p.GetExchangedAccessToken(ctx, cfg); !errors.As(err, &rejected) || rejected.SubjectRejected {
+	if _, err := p.GetExchangedAccessToken(ctx, cfg.TokenExchangeTarget()); !errors.As(err, &rejected) || rejected.SubjectRejected {
 		t.Fatalf("err = %v, want a client refusal", err)
 	}
 	if _, ok := p.idjagGrants.load(key); !ok {
 		t.Fatal("a client refusal must keep the issued ID-JAG")
 	}
 	// The held grant refused for the client again: no new ID-JAG is requested.
-	if _, err := p.GetExchangedAccessToken(ctx, cfg); err == nil {
+	if _, err := p.GetExchangedAccessToken(ctx, cfg.TokenExchangeTarget()); err == nil {
 		t.Fatal("want the client refusal again")
 	}
 	if l.idpHits.Load() != 1 {
@@ -2348,7 +2350,7 @@ func TestIDJAGExchange_ClientRefusalKeepsGrant(t *testing.T) {
 	}
 	// Once the client credentials are fixed, the held grant redeems.
 	l.asStatus, l.asError = http.StatusOK, ""
-	if _, err := p.GetExchangedAccessToken(ctx, cfg); err != nil {
+	if _, err := p.GetExchangedAccessToken(ctx, cfg.TokenExchangeTarget()); err != nil {
 		t.Fatalf("after the fix: %v", err)
 	}
 	if l.idpHits.Load() != 1 {
@@ -2358,8 +2360,8 @@ func TestIDJAGExchange_ClientRefusalKeepsGrant(t *testing.T) {
 
 // TestValidateProfile pins the id_jag field rules and the https-or-loopback URL check.
 func TestValidateProfile(t *testing.T) {
-	base := func() *schemas.MCPTokenExchangeConfig {
-		return &schemas.MCPTokenExchangeConfig{Audience: "a", Profile: schemas.TokenExchangeProfileIDJAG, ResourceClientID: schemas.NewSecretVar("c")}
+	base := func() *schemas.TokenExchangeConfig {
+		return &schemas.TokenExchangeConfig{Audience: "a", Profile: schemas.TokenExchangeProfileIDJAG, ResourceClientID: schemas.NewSecretVar("c")}
 	}
 	if err := base().ValidateProfile(); err != nil {
 		t.Fatalf("valid id_jag config: %v", err)
@@ -2427,16 +2429,16 @@ func TestValidateProfile(t *testing.T) {
 	if err := withKey.ValidateProfile(); err != nil {
 		t.Fatalf("a private key with kid, ES256 and an issuer audience is valid: %v", err)
 	}
-	for name, mutate := range map[string]func(*schemas.MCPTokenExchangeConfig){
-		"audience without a key": func(c *schemas.MCPTokenExchangeConfig) { c.ResourceAssertionAudience = "https://as.example.com" },
-		"plain-http audience": func(c *schemas.MCPTokenExchangeConfig) {
+	for name, mutate := range map[string]func(*schemas.TokenExchangeConfig){
+		"audience without a key": func(c *schemas.TokenExchangeConfig) { c.ResourceAssertionAudience = "https://as.example.com" },
+		"plain-http audience": func(c *schemas.TokenExchangeConfig) {
 			c.ResourcePrivateKey, c.ResourceAssertionAudience = keyPEM, "http://as.example.com"
 		},
-		"auth method without a secret": func(c *schemas.MCPTokenExchangeConfig) { c.ResourceClientAuthMethod = schemas.ClientSecretPost },
-		"auth method with a key": func(c *schemas.MCPTokenExchangeConfig) {
+		"auth method without a secret": func(c *schemas.TokenExchangeConfig) { c.ResourceClientAuthMethod = schemas.ClientSecretPost },
+		"auth method with a key": func(c *schemas.TokenExchangeConfig) {
 			c.ResourcePrivateKey, c.ResourceClientAuthMethod = keyPEM, schemas.ClientSecretPost
 		},
-		"unknown auth method": func(c *schemas.MCPTokenExchangeConfig) {
+		"unknown auth method": func(c *schemas.TokenExchangeConfig) {
 			c.ResourceClientSecret, c.ResourceClientAuthMethod = schemas.NewSecretVar("s"), "private_key_jwt"
 		},
 	} {
@@ -2456,7 +2458,7 @@ func TestValidateProfile(t *testing.T) {
 	if unknown.ValidateProfile() == nil {
 		t.Fatal("unknown profile must fail")
 	}
-	if (&schemas.MCPTokenExchangeConfig{Audience: "a"}).ValidateProfile() != nil {
+	if (&schemas.TokenExchangeConfig{Audience: "a"}).ValidateProfile() != nil {
 		t.Fatal("the direct profile needs no id_jag fields")
 	}
 }
@@ -2482,5 +2484,321 @@ func TestResourceEndpointGoesWithItsMCPClient(t *testing.T) {
 	}
 	if _, ok := p.resourceEndpoints.Get("client-1"); ok {
 		t.Fatal("removing the MCP client must drop its cached endpoint")
+	}
+}
+
+// The exchange's own refusals name the MCP client they were made for.
+func TestTokenExchangeErrorsNameTheMCPClient(t *testing.T) {
+	p := newExchangeProvider(t, "http://unused.invalid", schemas.TokenExchangeGrantRFC8693)
+	ctx := userExchangeContext("subject-jwt")
+
+	// The auth type is checked where an MCP client is exchanged for as a whole.
+	wrongType := exchangeTestClientConfig()
+	wrongType.AuthType = schemas.MCPAuthTypePerUserOauth
+	if _, err := p.ExchangeAdminCredential(ctx, wrongType); err == nil || err.Error() != "MCP client Exchange Client does not use token exchange auth" {
+		t.Fatalf("err = %v, want the auth type refusal", err)
+	}
+
+	noAudience := exchangeTestClientConfig()
+	noAudience.TokenExchange.Audience = ""
+	noBlock := exchangeTestClientConfig()
+	noBlock.TokenExchange = nil
+	noClientID := exchangeTestClientConfig()
+	noClientID.TokenExchange.ClientID = nil
+	for _, test := range []struct {
+		config *schemas.MCPClientConfig
+		want   string
+	}{
+		{noAudience, "MCP client Exchange Client is missing its token_exchange audience"},
+		{noBlock, "MCP client Exchange Client is missing its token_exchange audience"},
+		{noClientID, "MCP client Exchange Client is missing its token_exchange client_id"},
+	} {
+		if _, err := p.GetExchangedAccessToken(ctx, test.config.TokenExchangeTarget()); err == nil || err.Error() != test.want {
+			t.Fatalf("err = %v, want %q", err, test.want)
+		}
+	}
+
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer failing.Close()
+	p = newExchangeProvider(t, failing.URL, schemas.TokenExchangeGrantRFC8693)
+	if _, err := p.GetExchangedAccessToken(ctx, exchangeTestClientConfig().TokenExchangeTarget()); err == nil || !strings.HasPrefix(err.Error(), "token exchange for MCP client Exchange Client failed: ") {
+		t.Fatalf("err = %v, want the transient failure to name the MCP client", err)
+	}
+
+	l := newIDJAGLegs(t)
+	l.issuedTokenType = "urn:ietf:params:oauth:token-type:access_token"
+	_, err := l.newIDJAGProvider(t, subjectResolver("t", schemas.TokenTypeIDToken)).GetExchangedAccessToken(idjagUserContext(), l.idjagClientConfig(true).TokenExchangeTarget())
+	if want := `identity provider issued "urn:ietf:params:oauth:token-type:access_token" instead of an ID-JAG for MCP client Linear`; err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+}
+
+// BenchmarkGetExchangedAccessToken measures a cached exchange, the cost every
+// tool call on a token_exchange client pays once its caller has a token.
+func BenchmarkGetExchangedAccessToken(b *testing.B) {
+	b.Run("direct", func(b *testing.B) {
+		var hits atomic.Int64
+		server := tokenEndpointStub(b, &hits, nil, "exchanged", 3600)
+		defer server.Close()
+		p := newExchangeProvider(b, server.URL, schemas.TokenExchangeGrantRFC8693)
+		ctx, config := userExchangeContext("subject-jwt"), exchangeTestClientConfig()
+		if _, err := p.GetExchangedAccessToken(ctx, config.TokenExchangeTarget()); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := p.GetExchangedAccessToken(ctx, config.TokenExchangeTarget()); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("id_jag", func(b *testing.B) {
+		l := newIDJAGLegs(b)
+		p := l.newIDJAGProvider(b, subjectResolver("t", schemas.TokenTypeIDToken))
+		ctx, config := idjagUserContext(), l.idjagClientConfig(true)
+		if _, err := p.GetExchangedAccessToken(ctx, config.TokenExchangeTarget()); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := p.GetExchangedAccessToken(ctx, config.TokenExchangeTarget()); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+// agentTarget is an agent target sharing exchangeTestClientConfig's ID and
+// name, so any key that ignored the kind would collide with the MCP client's.
+func agentTarget(config *schemas.TokenExchangeConfig) schemas.TokenExchangeTarget {
+	return schemas.TokenExchangeTarget{Kind: schemas.TokenExchangeTargetAgent, ID: "client-1", Name: "Exchange Client", Config: config}
+}
+
+// An MCP client and an agent exchange the same way and fail the same way, with
+// only the label in the message naming which one it was.
+func TestTokenExchangeTargetKindsBehaveAlike(t *testing.T) {
+	var hits atomic.Int64
+	var form url.Values
+	server := tokenEndpointStub(t, &hits, &form, "exchanged", 3600)
+	defer server.Close()
+	p := newExchangeProvider(t, server.URL, schemas.TokenExchangeGrantRFC8693)
+
+	mcp := exchangeTestClientConfig().TokenExchangeTarget()
+	agent := agentTarget(exchangeTestClientConfig().TokenExchange)
+	var forms []url.Values
+	for _, target := range []schemas.TokenExchangeTarget{mcp, agent} {
+		token, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), target)
+		if err != nil || token != "exchanged" {
+			t.Fatalf("%s: token=%q err=%v", target.Kind, token, err)
+		}
+		forms = append(forms, form)
+	}
+	if !reflect.DeepEqual(forms[0], forms[1]) {
+		t.Fatalf("the exchange request differs by kind:\nmcp:   %v\nagent: %v", forms[0], forms[1])
+	}
+
+	for _, test := range []struct {
+		name   string
+		ctx    *schemas.BifrostContext
+		config func(*schemas.TokenExchangeConfig) *schemas.TokenExchangeConfig
+		is     error
+		want   string
+	}{
+		{name: "no subject", ctx: userExchangeContext(""), is: schemas.ErrExchangeSubjectTokenMissing},
+		{name: "no audience", ctx: userExchangeContext("subject-jwt"), config: func(c *schemas.TokenExchangeConfig) *schemas.TokenExchangeConfig {
+			c.Audience = ""
+			return c
+		}, want: "%s is missing its token_exchange audience"},
+		{name: "no block", ctx: userExchangeContext("subject-jwt"), config: func(*schemas.TokenExchangeConfig) *schemas.TokenExchangeConfig { return nil }, want: "%s is missing its token_exchange audience"},
+		{name: "no client id", ctx: userExchangeContext("subject-jwt"), config: func(c *schemas.TokenExchangeConfig) *schemas.TokenExchangeConfig {
+			c.ClientID = nil
+			return c
+		}, want: "%s is missing its token_exchange client_id"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, target := range []schemas.TokenExchangeTarget{mcp, agent} {
+				if test.config != nil {
+					target.Config = test.config(exchangeTestClientConfig().TokenExchange)
+				}
+				_, err := p.GetExchangedAccessToken(test.ctx, target)
+				if test.is != nil && !errors.Is(err, test.is) {
+					t.Fatalf("%s: err = %v, want %v", target.Kind, err, test.is)
+				}
+				if test.want != "" && (err == nil || err.Error() != fmt.Sprintf(test.want, target.Kind.Label(target.Name))) {
+					t.Fatalf("%s: err = %v, want %q", target.Kind, err, fmt.Sprintf(test.want, target.Kind.Label(target.Name)))
+				}
+			}
+		})
+	}
+
+	// A target an eviction could never find is refused before any exchange.
+	unknownKind, noID := mcp, agent
+	unknownKind.Kind = ""
+	noID.ID = ""
+	before := hits.Load()
+	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), unknownKind); err == nil || err.Error() != `token exchange target kind "" is not supported` {
+		t.Fatalf("unknown kind: err = %v", err)
+	}
+	if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), noID); err == nil || err.Error() != "agent "+agent.Name+" has no ID to bind its exchanged tokens to" {
+		t.Fatalf("no ID: err = %v", err)
+	}
+	if hits.Load() != before {
+		t.Fatal("a refused target reached the token endpoint")
+	}
+
+	rejecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"subject token revoked"}`))
+	}))
+	defer rejecting.Close()
+	p = newExchangeProvider(t, rejecting.URL, schemas.TokenExchangeGrantRFC8693)
+	for _, target := range []schemas.TokenExchangeTarget{mcp, agent} {
+		var rejected *schemas.TokenExchangeRejectedError
+		if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), target); !errors.As(err, &rejected) || !rejected.SubjectRejected || rejected.Detail != "invalid_grant: subject token revoked" {
+			t.Fatalf("%s: err = %v, want the subject rejection", target.Kind, err)
+		}
+	}
+}
+
+// Each kind has its own cache entries, and evicting one kind's target leaves
+// the other kind's target with the same ID cached.
+func TestTokenExchangeTargetKindsCacheSeparately(t *testing.T) {
+	var hits atomic.Int64
+	server := tokenEndpointStub(t, &hits, nil, "exchanged", 3600)
+	defer server.Close()
+	p := newExchangeProvider(t, server.URL, schemas.TokenExchangeGrantRFC8693)
+	mcp := exchangeTestClientConfig().TokenExchangeTarget()
+	agent := agentTarget(exchangeTestClientConfig().TokenExchange)
+	exchange := func(target schemas.TokenExchangeTarget, wantHits int64, step string) {
+		t.Helper()
+		if _, err := p.GetExchangedAccessToken(userExchangeContext("subject-jwt"), target); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		if got := hits.Load(); got != wantHits {
+			t.Fatalf("%s: exchanges = %d, want %d", step, got, wantHits)
+		}
+	}
+
+	exchange(mcp, 1, "MCP client first call")
+	exchange(agent, 2, "agent with the same ID has its own entry")
+	exchange(mcp, 2, "MCP client cached")
+	exchange(agent, 2, "agent cached")
+
+	p.EvictUserTokensByAgent("client-1")
+	exchange(mcp, 2, "evicting the agent keeps the MCP client's token")
+	exchange(agent, 3, "evicting the agent drops its token")
+
+	p.EvictUserTokensByMCPClient("client-1")
+	exchange(agent, 3, "evicting the MCP client keeps the agent's token")
+	exchange(mcp, 4, "evicting the MCP client drops its token")
+
+	p.EvictExchangedToken(userExchangeContext("subject-jwt"), agent)
+	exchange(mcp, 4, "evicting the agent binding keeps the MCP client's token")
+	exchange(agent, 5, "evicting the agent binding drops its token")
+
+	// A caller's label reaches both kinds, for a user and for a virtual key.
+	p.userTokens.cache.EvictByLabel(registry.CallerLabel(schemas.MCPAuthModeUser, "user-1"))
+	exchange(mcp, 6, "user eviction drops the MCP client's token")
+	exchange(agent, 7, "user eviction drops the agent's token")
+	vkCtx := vkExchangeContext("vk-1", "subject-jwt")
+	for _, target := range []schemas.TokenExchangeTarget{mcp, agent} {
+		if _, err := p.GetExchangedAccessToken(vkCtx, target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.userTokens.cache.EvictByLabel(registry.CallerLabel(schemas.MCPAuthModeVK, "vk-1"))
+	if p.userTokens.Len() != 2 {
+		t.Fatalf("cached entries = %d, want the two user-mode ones left after the virtual key eviction", p.userTokens.Len())
+	}
+}
+
+// ID-JAG grants and discovered endpoints are held per kind too.
+func TestTokenExchangeTargetKindsHoldIDJAGGrantsSeparately(t *testing.T) {
+	l := newIDJAGLegs(t)
+	p := l.newIDJAGProvider(t, subjectResolver("t", schemas.TokenTypeIDToken))
+	config := l.idjagClientConfig(false)
+	mcp := config.TokenExchangeTarget()
+	agent := schemas.TokenExchangeTarget{Kind: schemas.TokenExchangeTargetAgent, ID: config.ID, Name: "Linear", Config: config.TokenExchange}
+	for _, target := range []schemas.TokenExchangeTarget{mcp, agent} {
+		if _, err := p.GetExchangedAccessToken(idjagUserContext(), target); err != nil {
+			t.Fatalf("%s: %v", target.Kind, err)
+		}
+	}
+	if got := l.idpHits.Load(); got != 2 {
+		t.Fatalf("ID-JAGs issued = %d, want one per kind", got)
+	}
+	mcpKey := idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "user-1", id: config.ID}
+	agentKey := idjagGrantKey{kind: schemas.TokenExchangeTargetAgent, userID: "user-1", id: config.ID}
+	for _, key := range []idjagGrantKey{mcpKey, agentKey} {
+		if _, ok := p.idjagGrants.load(key); !ok {
+			t.Fatalf("no grant held for %s", key.kind)
+		}
+	}
+	if _, ok := p.resourceEndpoints.Get(config.ID); !ok {
+		t.Fatal("the MCP client's discovered endpoint is not cached")
+	}
+	if _, ok := p.agentResourceEndpoints.Get(config.ID); !ok {
+		t.Fatal("the agent's discovered endpoint is not cached")
+	}
+
+	p.EvictUserTokensByAgent(config.ID)
+	if _, ok := p.idjagGrants.load(agentKey); ok {
+		t.Fatal("evicting the agent must drop its grant")
+	}
+	if _, ok := p.agentResourceEndpoints.Get(config.ID); ok {
+		t.Fatal("evicting the agent must drop its endpoint")
+	}
+	if _, ok := p.idjagGrants.load(mcpKey); !ok {
+		t.Fatal("evicting the agent must keep the MCP client's grant")
+	}
+	if _, ok := p.resourceEndpoints.Get(config.ID); !ok {
+		t.Fatal("evicting the agent must keep the MCP client's endpoint")
+	}
+}
+
+func TestResourceEndpointGoesWithItsAgent(t *testing.T) {
+	live := livestoretest.New(t)
+	p, err := NewOAuth2Provider(nil, live, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := live.LoadRecords(context.Background(), []livestore.Record{livestore.Rec(live.Collections.Agents, &registry.Agent{Name: "planner"})}); err != nil {
+		t.Fatal(err)
+	}
+	p.agentResourceEndpoints.Put("planner", &resourceEndpoint{issuer: "https://as.example", endpoint: "https://as.example/token", fetchedAt: time.Now()})
+	if err := live.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindAgent, ID: "planner", Remove: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.agentResourceEndpoints.Get("planner"); ok {
+		t.Fatal("removing the agent must drop its cached endpoint")
+	}
+}
+
+// A token endpoint error matches ErrTokenExchangeRefused only when no retry of
+// the same request can change the answer.
+func TestTokenEndpointErrorIsRefused(t *testing.T) {
+	for _, test := range []struct {
+		status int
+		body   string
+		want   bool
+	}{
+		{status: http.StatusBadRequest, body: `{"error":"invalid_request"}`, want: true},
+		{status: http.StatusBadRequest, body: `{"error":"invalid_scope"}`, want: true},
+		{status: http.StatusForbidden, body: `{"error":"invalid_target"}`, want: true},
+		{status: http.StatusForbidden, body: `<html>proxy</html>`},
+		{status: http.StatusTooManyRequests},
+		{status: http.StatusBadRequest, body: `{"error":"temporarily_unavailable"}`},
+		{status: http.StatusServiceUnavailable},
+		{status: http.StatusOK, body: `{}`},
+	} {
+		err := fmt.Errorf("wrapped: %w", &TokenEndpointError{StatusCode: test.status, Body: test.body})
+		if got := errors.Is(err, schemas.ErrTokenExchangeRefused); got != test.want {
+			t.Errorf("status %d body %q: Is(ErrTokenExchangeRefused) = %v, want %v", test.status, test.body, got, test.want)
+		}
 	}
 }
