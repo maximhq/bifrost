@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -2138,4 +2139,192 @@ func TestCancelDuringAFallbackStopsTheChain(t *testing.T) {
 	if n := lastHits.Load(); n != 0 {
 		t.Fatalf("the last fallback ran %d time(s) after the caller cancelled", n)
 	}
+}
+
+// panickingChunkTracer panics while tracing the streamed chunk that carries trigger, the
+// way a faulty tracer or chunk converter would on a provider's stream goroutine.
+type panickingChunkTracer struct {
+	schemas.NoOpTracer
+	trigger string
+}
+
+func (t *panickingChunkTracer) CreateTrace(_ string, _ ...string) string { return "panic-trace" }
+
+func (t *panickingChunkTracer) AddStreamingChunk(_ string, resp *schemas.BifrostResponse) {
+	if resp == nil || resp.ChatResponse == nil {
+		return
+	}
+	for _, choice := range resp.ChatResponse.Choices {
+		if d := choice.ChatStreamResponseChoice; d != nil && d.Delta != nil && d.Delta.Content != nil && *d.Delta.Content == t.trigger {
+			panic("tracing the chunk")
+		}
+	}
+}
+
+// A stream attempt that panics after an earlier attempt of the same request failed on
+// its first chunk still ends with its own terminal error through the post-hooks. The
+// earlier attempt's terminal bookkeeping belongs to that attempt; before the fix it
+// survived the retry or fallback, so the recovered panic sent nothing and plugins never
+// saw the served attempt end.
+func TestStreamPanicAfterRetryOrFallbackReachesPostHooks(t *testing.T) {
+	served := sseHandler(
+		`{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"he"}}]}`,
+		`{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"llo"}}]}`,
+		`{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`,
+	)
+	cases := []struct {
+		name       string
+		maxRetries int
+		fallbacks  []schemas.Fallback
+	}{
+		{name: "retry", maxRetries: 1},
+		{name: "fallback", fallbacks: []schemas.Fallback{{Provider: schemas.OpenAI, Model: "gpt-4o"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if hits.Add(1) == 1 {
+					sseHandler(streamRateLimitEvent)(w, r)
+					return
+				}
+				served(w, r)
+			}))
+			defer server.Close()
+
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, server.URL)
+			account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = tc.maxRetries
+			account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffInitial = time.Millisecond
+			account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+				{ID: "panic-key", Value: *schemas.NewSecretVar("sk-panic"), Models: schemas.WhiteList{"*"}, Weight: 100},
+			})
+			recorder := &streamHookRecorder{}
+			client, err := Init(context.Background(), schemas.BifrostConfig{
+				Account:    account,
+				Logger:     NewDefaultLogger(schemas.LogLevelError),
+				Tracer:     &panickingChunkTracer{trigger: "llo"},
+				LLMPlugins: []schemas.LLMPlugin{recorder},
+			})
+			if err != nil {
+				t.Fatalf("failed to initialize bifrost: %v", err)
+			}
+			t.Cleanup(client.Shutdown)
+
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+			stream, bifrostErr := client.ChatCompletionStreamRequest(ctx, &schemas.BifrostChatRequest{
+				Provider:  schemas.OpenAI,
+				Model:     "gpt-4o-mini",
+				Input:     []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}},
+				Fallbacks: tc.fallbacks,
+			})
+			if bifrostErr != nil {
+				t.Fatalf("stream failed before output (server hit %d time(s)): %s", hits.Load(), bifrostErr.GetErrorString())
+			}
+			_, chunkErrs := drainChatStream(stream)
+			if hits.Load() != 2 {
+				t.Fatalf("server hits = %d, want 2", hits.Load())
+			}
+			if len(chunkErrs) != 1 || chunkErrs[0] != providerUtils.ErrStreamPanicMessage {
+				t.Errorf("client error chunks = %v, want one %q", chunkErrs, providerUtils.ErrStreamPanicMessage)
+			}
+			_, errs, _, _ := recorder.snapshot()
+			if n := countContaining(errs, providerUtils.ErrStreamPanicMessage); n != 1 {
+				t.Errorf("error post-hooks = %v, want the served attempt's panic error exactly once", errs)
+			}
+		})
+	}
+}
+
+// trackedRunPlugin settles runs, as logging does with a job store, and keeps the errors it is shown.
+type trackedRunPlugin struct {
+	fakeRoutingPlugin
+	mu     sync.Mutex
+	errors []*schemas.BifrostError
+}
+
+func (p *trackedRunPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	ctx.SetValue(schemas.BifrostContextKeyJobAccounting, true)
+	return req, nil, nil
+}
+
+func (p *trackedRunPlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if err != nil {
+		p.mu.Lock()
+		p.errors = append(p.errors, err)
+		p.mu.Unlock()
+	}
+	return resp, err, nil
+}
+
+// TestInterruptedBackgroundRunReachesPlugins pins that the plugins are shown the run a background stream left going,
+// and no usage to bill beside it, when the stream goes idle after output and when it fails before any.
+func TestInterruptedBackgroundRunReachesPlugins(t *testing.T) {
+	const created = `{"event_type":"interaction.created","interaction":{"id":"v1_idle","status":"in_progress","usage":{"total_tokens":8,"total_input_tokens":8}}}`
+	for name, frames := range map[string][]string{
+		"idle after output": {created, `{"event_type":"step.start","index":0,"step":{"type":"model_output"}}`, `{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"hello"}}`},
+		"failed at startup": {created, `{"event_type":"error","error":{"code":"internal","message":"boom"}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				for _, frame := range frames {
+					fmt.Fprintf(w, "data: %s\n\n", frame)
+				}
+				w.(http.Flusher).Flush()
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			}))
+			defer server.Close()
+			defer close(release)
+			account := NewMockAccount()
+			account.AddProviderWithBaseURL(schemas.Gemini, 1, 1, server.URL+"/v1beta")
+			account.configs[schemas.Gemini].NetworkConfig.MaxRetries = 0
+			account.configs[schemas.Gemini].NetworkConfig.StreamIdleTimeoutInSeconds = 1
+			account.SetKeysForProvider(schemas.Gemini, []schemas.Key{{ID: "k", Value: *schemas.NewSecretVar("k"), Models: schemas.WhiteList{"*"}, Weight: 1}})
+			plugin := &trackedRunPlugin{}
+			client := newStreamTestClient(t, account, plugin)
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(20*time.Second))
+			stream, bifrostErr := client.ResponsesStreamRequest(ctx, &schemas.BifrostResponsesRequest{
+				Provider: schemas.Gemini, Model: "gemini-3.8-flash",
+				Input:  []schemas.ResponsesMessage{{Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage), Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")}}},
+				Params: &schemas.ResponsesParameters{Background: schemas.Ptr(true)},
+			})
+			if bifrostErr == nil {
+				for range stream {
+				}
+			}
+			plugin.mu.Lock()
+			defer plugin.mu.Unlock()
+			if len(plugin.errors) == 0 {
+				t.Fatal("the plugins saw no error")
+			}
+			for i, err := range plugin.errors {
+				if err.ExtraFields.BilledUsage != nil {
+					t.Errorf("error %d bills %+v beside the run", i, err.ExtraFields.BilledUsage)
+				}
+				if job := err.ExtraFields.ProviderJob; job == nil || job.ID != "v1_idle" || !job.Created {
+					t.Errorf("error %d reports run %+v", i, job)
+				}
+			}
+			if calls.Load() != 1 {
+				t.Errorf("the run was created %d times", calls.Load())
+			}
+		})
+	}
+}
+
+func countContaining(list []string, sub string) int {
+	n := 0
+	for _, s := range list {
+		if strings.Contains(s, sub) {
+			n++
+		}
+	}
+	return n
 }
