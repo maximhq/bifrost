@@ -36,7 +36,15 @@ Entity record scopes (Team, then Customer, then any other entity type)
 Global Scope (Lowest Priority, applies to all)
 ```
 
-A rule can be scoped to a record of any entity type, not just a team or customer. Set `scope` to the type's slug (for example `region`) and `scope_id` to the record's ID. A request matches it when it belongs to that record. Record scopes are ordered by how close their type sits to people: a type that people join directly comes first, then the types that contain it, outward. Team and customer keep their usual place, so a type at the same depth as Team comes right after the request's team. When a request belongs to several records of one type, each is checked in turn.
+A rule can be scoped to a record of any entity type, not just a team or customer. Set `scope` to the type's slug (for example `region`) and `scope_id` to the record's ID. A request matches it when it belongs to that record.
+
+Every record a request belongs to is its own scope level, teams and customers included. A user in two teams is checked against the first team's rules, then the second team's, then the customers above them. Record levels are ordered by:
+
+1. **Type depth**: how close the type sits to people. A type people join directly (Team) comes first, then the types that contain it (for example a division, then Customer), outward. A type the organization does not place comes after every placed type.
+2. **Type order**: types at the same depth keep the order they first appear on the request, and Team leads its depth.
+3. **Membership order**: records of one type keep the order they appear on the request. The team that owns the virtual key, or the user's first team when the key has no team, comes first, and the same holds for the customer.
+
+The first matching rule still wins, so when both of a user's teams have a matching rule, the first team's rule is used.
 
 Custom entity type scopes are set through the API and UI; `config.json` rules support global, team, customer and virtual key scopes.
 
@@ -59,6 +67,22 @@ Evaluation order:
 2. Check Team scope rules (team-456)
 3. Check Customer scope rules (cust-789)
 4. Check Global scope rules
+
+First match → Decision
+```
+
+**Example with several records:**
+```
+User (user-1) belongs to Team A (team-a) and Team B (team-b).
+Team A belongs to Customer X (cust-x), Team B to Customer Y (cust-y).
+
+Evaluation order:
+1. Check User scope rules (user-1)
+2. Check Team scope rules (team-a)
+3. Check Team scope rules (team-b)
+4. Check Customer scope rules (cust-x)
+5. Check Customer scope rules (cust-y)
+6. Check Global scope rules
 
 First match → Decision
 ```

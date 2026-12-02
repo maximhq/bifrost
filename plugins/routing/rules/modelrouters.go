@@ -194,8 +194,8 @@ func (m *ModelRouterMatcher) HasRoutes() bool {
 }
 
 // Match returns the id of the first enabled router whose condition holds,
-// walking the routing rules' scope order (virtual key, user, team, customer,
-// global) and priority within a scope; "" when none does. Only the first
+// walking the routing rules' scope order (virtual key, user, every record the
+// request belongs to, global) and priority within a scope; "" when none does. Only the first
 // match counts. A condition that fails to evaluate is logged on the request
 // and skipped.
 func (m *ModelRouterMatcher) Match(ctx *schemas.BifrostContext, evaluation *EvaluationContext) (string, error) {

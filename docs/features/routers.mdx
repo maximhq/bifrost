@@ -26,7 +26,7 @@ A router needs no routing rules. Once it is on, it classifies the requests its r
 ## How a request is routed
 
 1. **Routing rules run first.** A router picks up the request as the [routing rules](/providers/routing-rules) left it, including any provider or model a rule changed.
-2. **Routers are tried in scope order**: virtual key, user, team, customer, then global. Within a scope, a lower priority is tried first. Only routers that are on are tried.
+2. **Routers are tried in scope order**: virtual key, user, every team, customer and other record the request belongs to (in the [routing rules order](/providers/routing-rules)), then global. Within a scope, a lower priority is tried first. Only routers that are on are tried.
 3. **The first router whose condition holds takes the request.** No other router is tried, whatever happens next.
 4. **The router classifies the request** with its classifier. Each router classifies a request at most once.
 5. **The router sends it to the tier's model.** When the tier has several models, one is picked by weight.
