@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -355,30 +356,40 @@ func BenchmarkPoolRoundTrip(b *testing.B) {
 }
 
 // On net/http transports an https:// proxy is dialed outside net/http's connection pool
-// keys, so a pool refuses it instead of letting exits share tunnels.
+// keys, so a pool refuses it instead of letting exits share tunnels. Only the requests routed
+// to that exit fail.
 func TestNetHTTPPoolRefusesHTTPSExits(t *testing.T) {
-	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
-		{Type: schemas.NoProxy},
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Strategy: schemas.PoolRoundRobin, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://a.example:3128")},
 		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("https://127.0.0.1:3129")},
 	}}
-	if _, _, _, err := NetHTTPProxyWithHopTLS(pool); err == nil || !strings.Contains(err.Error(), "https://") {
-		t.Fatalf("err = %v, want an https proxy refusal", err)
+	proxy, _, _, err := NetHTTPProxyWithHopTLS(pool)
+	if err != nil {
+		t.Fatalf("building the pool: %v", err)
 	}
+	assertPoolExitPicks(t, proxy, "a.example:3128", "https://")
 }
 
-// An exit that names a proxy but has no URL fails on the net/http and fetch paths, as it
-// does on the fasthttp stack, instead of sending from this host.
+// An exit that names a proxy but has no URL fails the requests routed to it on the net/http
+// and fetch paths, as it does on the fasthttp stack, instead of sending them from this host;
+// the other exits keep working.
 func TestPoolExitWithoutURLFailsClosed(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "direct")
 	}))
 	t.Cleanup(target.Close)
-	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{{Type: schemas.HTTPProxy}}}
 
-	if _, _, _, err := NetHTTPProxyWithHopTLS(pool); err == nil || !strings.Contains(err.Error(), "did not set up its proxy") {
-		t.Fatalf("net/http: err = %v, want a set-up failure", err)
+	mixed := &schemas.ProxyConfig{Type: schemas.PoolProxy, Strategy: schemas.PoolRoundRobin, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://a.example:3128")},
+		{Type: schemas.HTTPProxy},
+	}}
+	proxy, _, _, err := NetHTTPProxyWithHopTLS(mixed)
+	if err != nil {
+		t.Fatalf("net/http: one broken exit failed the whole pool: %v", err)
 	}
+	assertPoolExitPicks(t, proxy, "a.example:3128", "did not set up its proxy")
 
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{{Type: schemas.HTTPProxy}}}
 	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyProviderProxyConfig, pool)
 	client, err := fetchClientFor(ctx)
 	if err != nil {
@@ -391,5 +402,30 @@ func TestPoolExitWithoutURLFailsClosed(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "did not set up its proxy") {
 		t.Fatalf("fetch: err = %v, want a set-up failure", err)
+	}
+}
+
+// assertPoolExitPicks runs two round-robin picks of a two-exit net/http pool selector and
+// requires one to reach okHost and the other to fail with an error containing wantErr.
+func assertPoolExitPicks(t *testing.T, proxy func(*http.Request) (*url.URL, error), okHost, wantErr string) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, "https://target.example/resource", nil)
+	var hosts, errs []string
+	for range 2 {
+		u, err := proxy(req)
+		switch {
+		case err != nil:
+			errs = append(errs, err.Error())
+		case u != nil:
+			hosts = append(hosts, u.Host)
+		default:
+			hosts = append(hosts, "direct")
+		}
+	}
+	if len(hosts) != 1 || hosts[0] != okHost {
+		t.Fatalf("picks reached %v, want only %s", hosts, okHost)
+	}
+	if len(errs) != 1 || !strings.Contains(errs[0], wantErr) {
+		t.Fatalf("picks failed with %v, want one error containing %q", errs, wantErr)
 	}
 }
