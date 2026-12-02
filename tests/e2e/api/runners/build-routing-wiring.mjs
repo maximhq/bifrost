@@ -192,7 +192,7 @@ function routeAssertLines(sid, step, jsNameOf) {
       "if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
       "var body = pm.response.json();",
       step.endpoint === "typesafe-systemone"
-        ? "if (!body.answers || !body.answers.is_frustrated || body.answers.is_frustrated.type !== 'noul') { throw new Error('not one noul answer: ' + pm.response.text()); }"
+        ? "if (!body.answers || Object.keys(body.answers).length !== 1 || !body.answers.is_frustrated || body.answers.is_frustrated.type !== 'noul' || typeof body.answers.is_frustrated.noul !== 'number') { throw new Error('not one noul answer with a numeric noul: ' + pm.response.text()); }"
         : "if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
       "var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
     ];
@@ -565,6 +565,8 @@ function expandScenario(sc) {
         if (step.pinKey) {
           headers.push({ key: "x-bf-api-key-id", value: keyId(step.pinKey) });
         }
+        // headers adds request headers as they are, e.g. an x-bf-compat override.
+        for (const h of step.headers || []) headers.push(h);
         // bareModel routes without a provider prefix so an upstream routing
         // layer (governance LB) resolves the provider. routeRef targets a
         // specific provider in a multi-provider scenario (default: self).
@@ -1413,6 +1415,8 @@ const SCENARIOS = [
       { type: "route", endpoint: "openai-decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dam-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/openai/v1/decisions: refused too, openai is not a candidate" },
       { type: "route", endpoint: "typesafe-systemone", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dam-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/typesafe/v1/systemone: refused too in Typesafe's error shape, typesafe is not a candidate" },
       { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", routeRef: "b", useVk: false, expectStatus: 200, expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions: provider/model for B is served by B's key" },
+      { type: "createVK", providerConfigs: [vkProvider({ providerRef: "b", weight: null })] },
+      { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions: a weightless virtual key allowing only B leaves one candidate; B serves" },
       { type: "createRule", cel: "model == 'catwiring-dam-{{run_id}}'", targets: [{ providerRef: "b", model: "catwiring-dam-{{run_id}}" }], label: "create the rule: the bare alias goes to B" },
       { type: "route", endpoint: "decisions", model: "catwiring-dam-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: false, label: "/v1/decisions: the rule's provider serves the bare model" },
       { type: "cleanup" },
@@ -1429,6 +1433,18 @@ const SCENARIOS = [
       { type: "addProvider", ref: "c", allowedRequests: { list_models: true, decisions: false }, keys: [key({ id: "kc", models: ["catwiring-dgc2-{{run_id}}"], aliases: { "catwiring-dgc2-{{run_id}}": "gpt-6-luna" } })] },
       { type: "addProvider", ref: "d", allowedRequests: { list_models: true, decisions: false }, keys: [key({ id: "kd", models: ["catwiring-dgc2-{{run_id}}"], aliases: { "catwiring-dgc2-{{run_id}}": "gpt-6-luna" } })] },
       { type: "route", endpoint: "decisions", model: "catwiring-dgc2-{{run_id}}", bareModel: true, useVk: false, expectStatus: 400, expectErrorSubstr: "decision model catwiring-dgc2-{{run_id}} is served only by providers whose allowed_requests forbid decisions (", expectCandidateRefs: ["c", "d"], label: "/v1/decisions: every candidate gated off decisions is refused with 400" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "decisions-emulation-responses-only-candidate",
+    title: "Under decision emulation a responses-only provider counts as a bare decision model's candidate",
+    description: "A serves a run-scoped alias as gpt-6-luna and may serve decisions; B maps it to gpt-4o-mini and its allowed_requests allow responses but not decisions. Without decision emulation B cannot answer, so A serves the bare alias. With the x-bf-compat convert_decision_to_responses override core could answer it through B's Responses API, so B is a candidate too and the bare alias is refused with a 400 naming both (#10009).",
+    steps: [
+      { type: "addProvider", ref: "self", keys: [key({ id: "ka", models: ["catwiring-dem-{{run_id}}"], aliases: { "catwiring-dem-{{run_id}}": "gpt-6-luna" } })] },
+      { type: "addProvider", ref: "b", allowedRequests: { list_models: true, decisions: false, responses: true }, keys: [key({ id: "kb", models: ["catwiring-dem-{{run_id}}"], aliases: { "catwiring-dem-{{run_id}}": "gpt-4o-mini" } })] },
+      { type: "route", endpoint: "decisions", model: "catwiring-dem-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions without emulation: B cannot answer, A serves" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dem-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 400, expectErrorSubstr: "decision model catwiring-dem-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions with the emulation override: B can answer through Responses, so the bare alias is ambiguous" },
       { type: "cleanup" },
     ],
   },
