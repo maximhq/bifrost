@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Exercise deploy/fly/deploy.sh offline with a stubbed fly CLI that keeps
+# state between invocations: first deployment, a rerun that reuses the apps
+# and keeps the encryption key, and a failed deploy followed by a rerun that
+# still hands the operator a usable setup token.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/bin" "$WORK/state" "$WORK/repo/deploy/fly" "$WORK/repo/deploy"
+cp "$SCRIPT_DIR/deploy.sh" "$SCRIPT_DIR/fly.toml" "$WORK/repo/deploy/fly/"
+cp "$SCRIPT_DIR/../config.postgres.json" "$WORK/repo/deploy/config.postgres.json"
+
+cat > "$WORK/bin/fly" <<'STUB'
+#!/usr/bin/env bash
+# Minimal flyctl: records every call and keeps apps and secret names in $STATE.
+set -euo pipefail
+echo "fly $*" >> "$STATE/calls"
+case "$1 ${2:-}" in
+  "auth whoami") echo dev@example.com ;;
+  "apps list")
+    echo "["; [ -f "$STATE/apps" ] && while read -r a; do echo "  {\"Name\": \"$a\"},"; done < "$STATE/apps"; echo "  {\"Name\": \"-\"}]" ;;
+  "apps create") echo "$3" >> "$STATE/apps" ;;
+  "postgres create")
+    shift 2; while [ $# -gt 0 ]; do case "$1" in --name) echo "$2" >> "$STATE/apps"; shift 2 ;; *) shift ;; esac; done ;;
+  "postgres attach")
+    app=""; shift 2; while [ $# -gt 0 ]; do case "$1" in --app) app="$2"; shift 2 ;; *) shift ;; esac; done
+    echo "DATABASE_URL" >> "$STATE/secrets.$app" ;;
+  "secrets list")
+    app=""; shift 2; while [ $# -gt 0 ]; do case "$1" in --app) app="$2"; shift 2 ;; *) shift ;; esac; done
+    echo "NAME DIGEST CREATED"
+    # Lines starting with "* " or "! " are staged/partial; output them with their prefix preserved.
+    [ -f "$STATE/secrets.$app" ] && awk '{
+      if (NF >= 2 && ($1 == "*" || $1 == "!")) printf "%s %s abcd 1m ago\n", $1, $2;
+      else printf "%s abcd 1m ago\n", $1;
+    }' "$STATE/secrets.$app" || true ;;
+  "secrets set")
+    app=""; shift 2; while [ $# -gt 0 ]; do case "$1" in --app) app="$2"; shift 2 ;; --stage) shift ;; *) echo "${1%%=*}" >> "$STATE/secrets.$app"; echo "$1" >> "$STATE/values.$app"; shift ;; esac; done ;;
+  "secrets import")
+    app=""; shift 2; while [ $# -gt 0 ]; do case "$1" in --app) app="$2"; shift 2 ;; --stage) shift ;; *) shift ;; esac; done
+    while IFS='=' read -r k v; do
+      [ -n "$k" ] || continue
+      echo "$k" >> "$STATE/secrets.$app"
+      printf '%s=%s\n' "$k" "$v" >> "$STATE/values.$app"
+    done ;;
+  "deploy "*|"deploy")
+    if [ "${TEST_DEPLOY_FAIL:-0}" = 1 ]; then echo "Error: deploy failed" >&2; exit 1; fi ;;
+  *) echo "unexpected: fly $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/bin/fly"
+
+FAILED=0
+fail() { echo "FAIL: $*" >&2; FAILED=1; }
+
+run() {
+  : > "$WORK/state/calls"
+  PATH="$WORK/bin:$PATH" STATE="$WORK/state" FLY_APP_NAME=acme-bifrost FLY_ORG=acme \
+    bash "$WORK/repo/deploy/fly/deploy.sh" > "$WORK/log" 2>&1
+}
+calls() { awk -v p="$1" 'index($0,p)==1' "$WORK/state/calls" | wc -l | tr -d ' '; }
+staged_value() { awk -F= -v k="$1" '$1==k {sub(/^[^=]*=/,""); v=$0} END {print v}' "$WORK/state/values.acme-bifrost"; }
+printed_token() { awk '/^Setup token:/ {print $3}' "$WORK/log"; }
+
+# 1. First run: apps and Postgres created, attached, three secrets staged, deploy runs, token printed.
+if run; then
+  [[ "$(calls 'fly apps create acme-bifrost')" == 1 ]] || fail "first run: app not created"
+  [[ "$(calls 'fly postgres create')" == 1 ]] || fail "first run: postgres not created"
+  [[ "$(calls 'fly postgres attach acme-bifrost-db')" == 1 ]] || fail "first run: postgres not attached"
+  [[ "$(calls 'fly deploy')" == 1 ]] || fail "first run: deploy not called"
+  [[ -n "$(staged_value BIFROST_ENCRYPTION_KEY)" ]] || fail "first run: encryption key not staged"
+  [[ "$(printed_token)" == "$(staged_value BIFROST_SETUP_TOKEN)" ]] || fail "first run: printed token '$(printed_token)' differs from staged '$(staged_value BIFROST_SETUP_TOKEN)'"
+else
+  cat "$WORK/log" >&2; fail "first run: script exited non-zero"
+fi
+FIRST_KEY="$(staged_value BIFROST_ENCRYPTION_KEY)"
+FIRST_TOKEN="$(staged_value BIFROST_SETUP_TOKEN)"
+
+# 2. Rerun: apps reused, encryption key kept, a fresh setup token staged and printed.
+if run; then
+  [[ "$(calls 'fly apps create')" == 0 ]] || fail "rerun: app created again"
+  [[ "$(calls 'fly postgres attach')" == 0 ]] || fail "rerun: postgres attached again"
+  [[ "$(staged_value BIFROST_ENCRYPTION_KEY)" == "$FIRST_KEY" ]] || fail "rerun: encryption key changed"
+  [[ -n "$(printed_token)" && "$(printed_token)" != "$FIRST_TOKEN" ]] || fail "rerun: expected a fresh setup token to be printed, got '$(printed_token)'"
+  [[ "$(printed_token)" == "$(staged_value BIFROST_SETUP_TOKEN)" ]] || fail "rerun: printed token is not the staged one"
+else
+  cat "$WORK/log" >&2; fail "rerun: script exited non-zero"
+fi
+
+# 3. A failed deploy exits non-zero; the following rerun still prints a usable token.
+if TEST_DEPLOY_FAIL=1 run; then
+  fail "failed deploy: script should exit non-zero"
+fi
+if run; then
+  [[ -n "$(printed_token)" && "$(printed_token)" == "$(staged_value BIFROST_SETUP_TOKEN)" ]] || fail "recovery rerun: no usable setup token printed"
+  [[ "$(staged_value BIFROST_ENCRYPTION_KEY)" == "$FIRST_KEY" ]] || fail "recovery rerun: encryption key changed"
+else
+  cat "$WORK/log" >&2; fail "recovery rerun: script exited non-zero"
+fi
+
+# 4. A failed secrets lookup for an existing app is a hard error (not silent empty).
+# If fly secrets list exits non-zero for an existing app, the script must die
+# instead of treating the error as "no secrets" and regenerating the encryption key.
+mkdir -p "$WORK/fail-bin"
+cat > "$WORK/fail-bin/fly" <<'FAIL_STUB'
+#!/usr/bin/env bash
+case "$1 ${2:-}" in
+  "secrets list") echo "Error: could not connect to Fly.io API" >&2; exit 1 ;;
+  *) exec "$REAL_FLY" "$@" ;;
+esac
+FAIL_STUB
+chmod +x "$WORK/fail-bin/fly"
+if REAL_FLY="$WORK/bin/fly" PATH="$WORK/fail-bin:$WORK/bin:$PATH" STATE="$WORK/state" \
+   FLY_APP_NAME=acme-bifrost FLY_ORG=acme \
+   bash "$WORK/repo/deploy/fly/deploy.sh" > "$WORK/log" 2>&1; then
+  fail "failed secrets lookup: script should exit non-zero when secrets list fails for an existing app"
+else
+  grep -qi "secret\|credential" "$WORK/log" || fail "failed secrets lookup: no error message mentioning secrets in output, got: $(tail -3 "$WORK/log")"
+fi
+
+# 5. Staged secrets (fly secrets list outputs "* NAME ...") must be recognised as
+#    already-set so the script does not call postgres attach again on a rerun.
+#    Scenario: DATABASE_URL was staged during a failed first deploy.
+rm -f "$WORK/state/secrets.acme-bifrost" "$WORK/state/values.acme-bifrost"
+printf '* DATABASE_URL\n' > "$WORK/state/secrets.acme-bifrost"
+: > "$WORK/state/calls"
+if run; then
+  grep -q '^fly postgres attach' "$WORK/state/calls" \
+    && fail "staged secret: postgres attach called again when DATABASE_URL is staged (would fail: secret already exists)" \
+    || true
+else
+  cat "$WORK/log" >&2; fail "staged secret: script exited non-zero"
+fi
+
+# 6. The setup token message must tell the operator the token stays active until
+#    dashboard auth is enabled, not just until the first admin account is created.
+grep -q 'dashboard auth' "$WORK/log" \
+  || fail "setup-token-docs: printed message must mention dashboard auth (token is active until auth is enabled in Settings, not just until an admin exists)"
+
+# 7. Sensitive values (BIFROST_ENCRYPTION_KEY, BIFROST_SETUP_TOKEN) must NOT be
+#    passed as fly secrets set arguments (visible in ps on Linux); they must reach
+#    fly via fly secrets import --stage read from stdin instead.
+#    Inspect the recorded calls file: fly secrets set args appear on the command line there.
+run || { cat "$WORK/log" >&2; fail "stdin-secrets: fresh run exited non-zero"; }
+grep -F 'BIFROST_ENCRYPTION_KEY=' "$WORK/state/calls" \
+  && fail "stdin-secrets: BIFROST_ENCRYPTION_KEY must not appear in fly secrets set command-line args" || true
+grep -F 'BIFROST_SETUP_TOKEN=' "$WORK/state/calls" \
+  && fail "stdin-secrets: BIFROST_SETUP_TOKEN must not appear in fly secrets set command-line args" || true
+grep -q '^fly secrets import' "$WORK/state/calls" \
+  || fail "stdin-secrets: fly secrets import must be called (sensitive values must go via stdin)"
+
+if [[ $FAILED -ne 0 ]]; then
+  exit 1
+fi
+echo "PASS: deploy/fly/deploy.sh"
