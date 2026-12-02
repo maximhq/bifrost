@@ -4740,6 +4740,293 @@ func TestNovaReasoningEffortClamped(t *testing.T) {
 	}
 }
 
+func TestConverseFlatReasoningEffort(t *testing.T) {
+	for _, tc := range []struct {
+		model, effort, want string
+	}{
+		{"global.moonshotai.kimi-k3.1", "minimal", "low"},
+		{"global.moonshotai.kimi-k3.1", "max", "max"},
+		{"global.moonshotai.Kimi-K3.1", "high", "high"},
+		{"global.zai.glm-5.3", "xhigh", "xhigh"},
+		{"global.zai.glm-5.3", "minimal", "low"},
+		{"global.zai.glm-5.3", "none", ""},
+		{"global.zai.glm-5.3", "", ""},
+		{"kimi-next", "none", "none"},
+		// Leave K2 Thinking effort out until its Bedrock support is verified.
+		{"moonshot.kimi-k2-thinking", "high", ""},
+		{"moonshot.Kimi-K2-Thinking", "high", ""},
+		{"moonshot.kimi-k2-thinking", "none", ""},
+		{"moonshot.kimi-k2-thinking", "", ""},
+		{"glm-next", "high", "high"},
+	} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		t.Run("chat/"+tc.model+"/"+tc.effort, func(t *testing.T) {
+			req := converseEffortChatRequest(t, ctx, tc.model, tc.effort)
+			out, err := bedrock.ToBedrockChatCompletionRequest(ctx, req)
+			require.NoError(t, err)
+			assertConverseFlatReasoningEffort(t, out, tc.want)
+		})
+		t.Run("responses/"+tc.model+"/"+tc.effort, func(t *testing.T) {
+			req := converseEffortResponsesRequest(t, ctx, tc.model, tc.effort)
+			out, err := bedrock.ToBedrockResponsesRequest(ctx, req)
+			require.NoError(t, err)
+			assertConverseFlatReasoningEffort(t, out, tc.want)
+		})
+	}
+
+	t.Run("chat/reasoning without effort", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := converseEffortChatRequest(t, ctx, "global.zai.glm-5.3", "")
+		req.Params.Reasoning = &schemas.ChatReasoning{}
+		out, err := bedrock.ToBedrockChatCompletionRequest(ctx, req)
+		require.NoError(t, err)
+		assertConverseFlatReasoningEffort(t, out, "")
+	})
+
+	t.Run("responses/summary without effort", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := converseEffortResponsesRequest(t, ctx, "global.zai.glm-5.3", "")
+		req.Params.Reasoning = &schemas.ResponsesParametersReasoning{Summary: new("auto")}
+		out, err := bedrock.ToBedrockResponsesRequest(ctx, req)
+		require.NoError(t, err)
+		assertConverseFlatReasoningEffort(t, out, "")
+	})
+
+	t.Run("empty string effort omitted", func(t *testing.T) {
+		for _, model := range []string{"global.zai.glm-5.3", "global.moonshotai.kimi-k3.1"} {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			chatReq := converseEffortChatRequest(t, ctx, model, "")
+			chatReq.Params.Reasoning = &schemas.ChatReasoning{Effort: schemas.Ptr("")}
+			chatOut, err := bedrock.ToBedrockChatCompletionRequest(ctx, chatReq)
+			require.NoError(t, err)
+			assertConverseFlatReasoningEffort(t, chatOut, "")
+
+			responsesReq := converseEffortResponsesRequest(t, ctx, model, "")
+			responsesReq.Params.Reasoning = &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("")}
+			responsesOut, err := bedrock.ToBedrockResponsesRequest(ctx, responsesReq)
+			require.NoError(t, err)
+			assertConverseFlatReasoningEffort(t, responsesOut, "")
+		}
+	})
+
+	t.Run("datasheet supports_reasoning_disable overrides family default", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			model      string
+			canDisable bool
+			want       string
+		}{
+			{"glm allows none via datasheet", "global.zai.glm-5.3", true, "none"},
+			{"kimi forbids none via datasheet", "global.moonshotai.kimi-k3.1", false, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				schemas.SetCapabilityResolver(func(_ schemas.ModelProvider, model string) *schemas.ModelCapabilities {
+					if model == tc.model {
+						return &schemas.ModelCapabilities{SupportsReasoningDisable: schemas.Ptr(tc.canDisable)}
+					}
+					return nil
+				})
+				t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				chatOut, err := bedrock.ToBedrockChatCompletionRequest(ctx, converseEffortChatRequest(t, ctx, tc.model, "none"))
+				require.NoError(t, err)
+				assertConverseFlatReasoningEffort(t, chatOut, tc.want)
+
+				responsesOut, err := bedrock.ToBedrockResponsesRequest(ctx, converseEffortResponsesRequest(t, ctx, tc.model, "none"))
+				require.NoError(t, err)
+				assertConverseFlatReasoningEffort(t, responsesOut, tc.want)
+			})
+		}
+	})
+
+	for _, tc := range []struct {
+		alias, model, wire, want string
+	}{
+		{"coding-model", "global.moonshotai.kimi-k3.1", "opaque-profile-id", "low"},
+		{"gpt-4o", "global.moonshotai.kimi-k3.1", "global.moonshotai.kimi-k3.1", "low"},
+		{"gpt-4o", "global.zai.glm-5.3", "global.zai.glm-5.3", "low"},
+		{"gpt-4o", "moonshot.kimi-k2-thinking", "opaque-profile-id", ""},
+	} {
+		t.Run("alias/"+tc.alias+"/"+tc.model, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{
+				Key: tc.alias,
+				Config: &schemas.AliasConfig{
+					ModelID: tc.wire, ModelName: &tc.model,
+				},
+			})
+			chat, err := bedrock.ToBedrockChatCompletionRequest(ctx, converseEffortChatRequest(t, ctx, tc.alias, "minimal"))
+			require.NoError(t, err)
+			assertConverseFlatReasoningEffort(t, chat, tc.want)
+			responses, err := bedrock.ToBedrockResponsesRequest(ctx, converseEffortResponsesRequest(t, ctx, tc.alias, "minimal"))
+			require.NoError(t, err)
+			assertConverseFlatReasoningEffort(t, responses, tc.want)
+		})
+	}
+
+	for _, model := range []struct {
+		name, budgetWant, noneWant string
+	}{
+		{"global.moonshotai.kimi-k3.1", "medium", "none"},
+		{"global.zai.glm-5.3", "medium", ""},
+		{"moonshot.kimi-k2-thinking", "", ""},
+	} {
+		for _, tc := range []struct {
+			name   string
+			effort *string
+			budget int
+			want   string
+		}{
+			{"budget only", nil, 2048, model.budgetWant},
+			{"none with budget", schemas.Ptr("none"), 2048, model.noneWant},
+			{"none with dynamic budget", schemas.Ptr("none"), -1, model.noneWant},
+			{"zero budget", nil, 0, model.noneWant},
+			{"none with zero budget", schemas.Ptr("none"), 0, model.noneWant},
+			{"high with zero budget", schemas.Ptr("high"), 0, model.noneWant},
+		} {
+			t.Run(model.name+"/"+tc.name, func(t *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				chatReq := converseEffortChatRequest(t, ctx, model.name, "")
+				chatReq.Params.MaxCompletionTokens = new(4096)
+				chatReq.Params.Reasoning = &schemas.ChatReasoning{Effort: tc.effort, MaxTokens: &tc.budget}
+				chat, err := bedrock.ToBedrockChatCompletionRequest(ctx, chatReq)
+				require.NoError(t, err)
+				assertConverseFlatReasoningEffort(t, chat, tc.want)
+				responsesReq := converseEffortResponsesRequest(t, ctx, model.name, "")
+				responsesReq.Params.MaxOutputTokens = new(4096)
+				responsesReq.Params.Reasoning = &schemas.ResponsesParametersReasoning{Effort: tc.effort, MaxTokens: &tc.budget}
+				responses, err := bedrock.ToBedrockResponsesRequest(ctx, responsesReq)
+				require.NoError(t, err)
+				assertConverseFlatReasoningEffort(t, responses, tc.want)
+			})
+		}
+	}
+
+	t.Run("anthropic/messages", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		var req anthropic.AnthropicMessageRequest
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"model":"bedrock/global.zai.glm-5.3","max_tokens":256,
+			"messages":[{"role":"user","content":"Say ok."}],"output_config":{"effort":"low"}
+		}`), &req))
+		out, err := bedrock.ToBedrockResponsesRequest(ctx, req.ToBifrostResponsesRequest(ctx))
+		require.NoError(t, err)
+		assertConverseFlatReasoningEffort(t, out, "low")
+	})
+
+	t.Run("native converse preserves flat effort", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		req := bedrock.BedrockConverseRequest{ModelID: "bedrock/global.zai.glm-5.3"}
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"messages":[{"role":"user","content":[{"text":"Say ok."}]}],
+			"additionalModelRequestFields":{"reasoning_effort":"max"}
+		}`), &req))
+		neutral, err := req.ToBifrostResponsesRequest(ctx)
+		require.NoError(t, err)
+		out, err := bedrock.ToBedrockResponsesRequest(ctx, neutral)
+		require.NoError(t, err)
+		assertConverseFlatReasoningEffort(t, out, "max")
+	})
+}
+
+func assertConverseFlatReasoningEffort(t *testing.T, req *bedrock.BedrockConverseRequest, want string) {
+	t.Helper()
+	body, err := providerUtils.MarshalSorted(req)
+	require.NoError(t, err)
+	fields := gjson.GetBytes(body, "additionalModelRequestFields")
+	if want == "" {
+		assert.False(t, fields.Get("reasoning_effort").Exists(), "outbound body: %s", body)
+	} else {
+		effort := fields.Get("reasoning_effort")
+		assert.Equal(t, gjson.String, effort.Type, "outbound body: %s", body)
+		assert.Equal(t, want, effort.String(), "outbound body: %s", body)
+	}
+	assert.False(t, fields.Get("reasoning.effort").Exists(), "outbound body: %s", body)
+}
+
+func converseEffortChatRequest(tb testing.TB, ctx *schemas.BifrostContext, model, effort string) *schemas.BifrostChatRequest {
+	tb.Helper()
+	var req openai.OpenAIChatRequest
+	payload := `{"model":"bedrock/` + model + `","messages":[{"role":"user","content":"Say ok."}]`
+	if effort != "" {
+		payload += `,"reasoning_effort":"` + effort + `"`
+	}
+	require.NoError(tb, json.Unmarshal([]byte(payload+"}"), &req))
+	return req.ToBifrostChatRequest(ctx)
+}
+
+func converseEffortResponsesRequest(tb testing.TB, ctx *schemas.BifrostContext, model, effort string) *schemas.BifrostResponsesRequest {
+	tb.Helper()
+	var req openai.OpenAIResponsesRequest
+	payload := `{"model":"bedrock/` + model + `","input":"Say ok."`
+	if effort != "" {
+		payload += `,"reasoning":{"effort":"` + effort + `"}`
+	}
+	require.NoError(tb, json.Unmarshal([]byte(payload+"}"), &req))
+	return req.ToBifrostResponsesRequest(ctx)
+}
+
+func BenchmarkConverseReasoningEffort(b *testing.B) {
+	for _, tc := range []struct {
+		name, model, effort string
+		reasoningOnly       bool
+		budget              *int
+	}{
+		{"omitted", "global.zai.glm-5.3", "", false, nil},
+		{"existing", "openai.gpt-oss-120b-1:0", "high", false, nil},
+		{"flat", "global.zai.glm-5.3", "high", false, nil},
+		{"flat-none", "global.zai.glm-5.3", "none", false, nil},
+		{"openai-default", "global.openai.gpt-5.6-luna", "", true, nil},
+		{"grok-default", "us.xai.grok-4.6", "", true, nil},
+		{"flat-budget", "global.zai.glm-5.3", "", false, new(2048)},
+		{"flat-none-budget", "global.zai.glm-5.3", "none", false, new(2048)},
+		{"flat-zero-budget", "global.zai.glm-5.3", "", false, new(0)},
+		{"kimi", "global.moonshotai.kimi-k3.1", "high", false, nil},
+		{"kimi-thinking", "moonshot.kimi-k2-thinking", "high", false, nil},
+		{"kimi-thinking-budget", "moonshot.kimi-k2-thinking", "", false, new(2048)},
+	} {
+		b.Run("chat/"+tc.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := converseEffortChatRequest(b, ctx, tc.model, tc.effort)
+			if tc.reasoningOnly {
+				req.Params.Reasoning = &schemas.ChatReasoning{}
+			}
+			if tc.budget != nil {
+				if req.Params.Reasoning == nil {
+					req.Params.Reasoning = &schemas.ChatReasoning{}
+				}
+				req.Params.Reasoning.MaxTokens = tc.budget
+				req.Params.MaxCompletionTokens = new(4096)
+			}
+			for b.Loop() {
+				if _, err := bedrock.ToBedrockChatCompletionRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("responses/"+tc.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			req := converseEffortResponsesRequest(b, ctx, tc.model, tc.effort)
+			if tc.reasoningOnly {
+				req.Params.Reasoning = &schemas.ResponsesParametersReasoning{Summary: new("auto")}
+			}
+			if tc.budget != nil {
+				if req.Params.Reasoning == nil {
+					req.Params.Reasoning = &schemas.ResponsesParametersReasoning{}
+				}
+				req.Params.Reasoning.MaxTokens = tc.budget
+				req.Params.MaxOutputTokens = new(4096)
+			}
+			for b.Loop() {
+				if _, err := bedrock.ToBedrockResponsesRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // TestReasoningSignatureEchoedOnlyWhenNonEmpty verifies that an empty reasoning
 // signature is dropped before sending to Bedrock (MiniMax emits ""), while a real
 // signature is preserved. Runs on a Nova id: on Claude an unsigned block is not
@@ -9285,6 +9572,39 @@ func TestGuardTagSuffixValidation_ConversePath(t *testing.T) {
 // burst, and aborted on its idle watchdog. Claude Code sends no flag at all when
 // pointed at a gateway, so Bifrost must default it on for the models Claude Code
 // itself enables on Bedrock.
+func BenchmarkBedrockConverseChatRequest_EagerTools(b *testing.B) {
+	for _, toolset := range []bool{false, true} {
+		name := "no toolset"
+		if toolset {
+			name = "computer toolset"
+		}
+		b.Run(name, func(b *testing.B) {
+			req := &schemas.BifrostChatRequest{
+				Model:  "global.anthropic.claude-opus-5-5",
+				Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("write the file")}}},
+				Params: &schemas.ChatParameters{},
+			}
+			for _, toolName := range []string{"Read", "Write"} {
+				req.Params.Tools = append(req.Params.Tools, schemas.ChatTool{
+					Type:                schemas.ChatToolTypeFunction,
+					Function:            &schemas.ChatToolFunction{Name: toolName, Parameters: &schemas.ToolFunctionParameters{Type: "object"}},
+					EagerInputStreaming: schemas.Ptr(true),
+				})
+			}
+			if toolset {
+				req.Params.Tools = append(req.Params.Tools, schemas.ChatTool{Type: "computer_toolset_20260801"})
+			}
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				if _, err := bedrock.ToBedrockChatCompletionRequest(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestBedrockConverseFineGrainedToolStreaming(t *testing.T) {
 	const beta = "fine-grained-tool-streaming-2025-05-14"
 	params := func() *schemas.ToolFunctionParameters {
@@ -9301,6 +9621,7 @@ func TestBedrockConverseFineGrainedToolStreaming(t *testing.T) {
 		noTools    bool
 		clientBeta string
 		serverTool bool
+		toolset    string
 		wantBeta   bool
 	}{
 		{name: "opus 5 tool without flag gets the default", model: "global.anthropic.claude-opus-5", wantBeta: true},
@@ -9312,6 +9633,8 @@ func TestBedrockConverseFineGrainedToolStreaming(t *testing.T) {
 		{name: "no custom tools", model: "global.anthropic.claude-opus-5", noTools: true, wantBeta: false},
 		{name: "non-Anthropic model", model: "amazon.nova-pro-v1:0", eager: schemas.Ptr(true), wantBeta: false},
 		{name: "dedupes against server-tool betas", model: "global.anthropic.claude-opus-5", serverTool: true, wantBeta: true},
+		{name: "beside the computer toolset", model: "global.anthropic.claude-opus-5-5", eager: schemas.Ptr(true), toolset: "computer_toolset_20260801", wantBeta: false},
+		{name: "beside the browser toolset", model: "global.anthropic.claude-opus-5-5", eager: schemas.Ptr(true), toolset: "browser_toolset_20260801", wantBeta: false},
 	}
 
 	for _, tc := range cases {
@@ -9337,6 +9660,9 @@ func TestBedrockConverseFineGrainedToolStreaming(t *testing.T) {
 		}
 
 		t.Run(tc.name+"/responses", func(t *testing.T) {
+			if tc.toolset != "" {
+				t.Skip("a Responses request with a computer tool goes to InvokeModel, not Converse")
+			}
 			req := &schemas.BifrostResponsesRequest{
 				Model:  tc.model,
 				Input:  []schemas.ResponsesMessage{{Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser), Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("write the file")}}},
@@ -9372,9 +9698,17 @@ func TestBedrockConverseFineGrainedToolStreaming(t *testing.T) {
 			if tc.serverTool {
 				req.Params.Tools = append(req.Params.Tools, schemas.ChatTool{Type: "memory_20250818", Name: "memory"})
 			}
+			if tc.toolset != "" {
+				req.Params.Tools = append(req.Params.Tools, schemas.ChatTool{Type: schemas.ChatToolType(tc.toolset)})
+			}
 			bedrockReq, err := bedrock.ToBedrockChatCompletionRequest(newCtx(), req)
 			require.NoError(t, err)
 			assertBeta(t, bedrockReq.AdditionalModelRequestFields)
+			if tc.toolset != "" {
+				tunneled, err := json.Marshal(bedrockReq.AdditionalModelRequestFields)
+				require.NoError(t, err)
+				assert.Contains(t, string(tunneled), tc.toolset, "toolset was not tunneled")
+			}
 			if tc.serverTool {
 				raw, ok := bedrockReq.AdditionalModelRequestFields.Get("anthropic_beta")
 				require.True(t, ok)
