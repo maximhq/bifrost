@@ -1284,6 +1284,9 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 	if err := ApplyMCPOAuthPrivateAllowlist(config.ClientConfig.MCPOAuthPrivateAllowlist); err != nil {
 		return nil, fmt.Errorf("mcp_oauth_private_allowlist: %w", err)
 	}
+	if err := logstore.ApplyObjectStorageTags(config.ClientConfig.ObjectStorageTags, logger); err != nil {
+		return nil, fmt.Errorf("object_storage_tags: %w", err)
+	}
 	if oc := config.ClientConfig.OAuth2ServerConfig; oc != nil && slices.Contains(oc.AllowedRedirectURIs, configstoreTables.AllowAnyRedirectURI) {
 		logger.Warn(`oauth2_server_config.allowed_redirect_uris contains "*": any MCP OAuth client may register any https callback, so only the consent page stands between a user and a phishing client`)
 	}
@@ -1641,6 +1644,12 @@ func validateClientConfig(cc *configstore.ClientConfig) error {
 		return fmt.Errorf("vk_rotation_cooldown %s must not be negative", cd)
 	} else if cd > configstore.MaxVKRotationCooldown {
 		return fmt.Errorf("vk_rotation_cooldown %s exceeds the maximum of %s (30 days)", cd, configstore.MaxVKRotationCooldown)
+	}
+	// Object storage tags are applied after the client config is stored, so a config the
+	// upload path would refuse is rejected here first and never reaches the store, where it
+	// would fail every later startup too. The check tolerates an env.VAR this node lacks.
+	if err := logstore.CheckObjectStorageTags(cc.ObjectStorageTags); err != nil {
+		return fmt.Errorf("object_storage_tags: %w", err)
 	}
 	// When OAuth discovery is enabled, every issuer reference (the discovery
 	// documents' issuer/token_endpoint/jwks_uri, the authorize redirect, JWT

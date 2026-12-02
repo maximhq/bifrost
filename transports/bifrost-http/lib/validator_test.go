@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -202,6 +203,71 @@ func TestValidateConfigSchema_RelayBodyOverrides(t *testing.T) {
 				t.Fatal("expected body_overrides to fail validation")
 			}
 		})
+	}
+}
+
+// TestValidateConfigSchema_ObjectStorageTags pins that the schema rejects the tag specs the loader refuses,
+// in every table.
+func TestValidateConfigSchema_ObjectStorageTags(t *testing.T) {
+	for _, table := range []string{"logs", "mcp_logs", "agent_logs", "relay_logs"} {
+		for _, tc := range []struct {
+			name  string
+			tag   string
+			valid bool
+		}{
+			{"field", `{"key": "team", "field": "status"}`, true},
+			{"literal value", `{"key": "team", "value": "platform"}`, true},
+			{"env value", `{"key": "env", "value": "env.DEPLOY_ENV"}`, true},
+			{"neither field nor value", `{"key": "team"}`, false},
+			{"both field and value", `{"key": "team", "field": "status", "value": "platform"}`, false},
+			{"empty key", `{"key": "", "field": "status"}`, false},
+			{"blank key", `{"key": "   ", "field": "status"}`, false},
+			{"aws prefix", `{"key": "AWS:team", "value": "x"}`, false},
+			{"value over the limit", `{"key": "team", "value": "` + strings.Repeat("v", 257) + `"}`, false},
+			{"allowed punctuation", `{"key": "cost+center=a.b_c:d/e@f-g", "value": "a b+c=d.e_f:g/h@i-j"}`, true},
+			{"unicode key", `{"key": "équipe", "value": "plateforme"}`, true},
+			{"hash in key", `{"key": "cost#center", "value": "platform"}`, false},
+			{"comma in value", `{"key": "team", "value": "a,b"}`, false},
+			{"tab in key", "{\"key\": \"cost\\tcenter\", \"value\": \"x\"}", false},
+			{"unknown field", `{"key": "team", "field": "typo_provider"}`, false},
+		} {
+			t.Run(table+"/"+tc.name, func(t *testing.T) {
+				config := `{"client": {"object_storage_tags": {"` + table + `": [` + tc.tag + `]}}}`
+				err := ValidateConfigSchema([]byte(config), loadLocalSchema(t))
+				if tc.valid && err != nil {
+					t.Fatalf("expected the tag to pass validation: %v", err)
+				}
+				if !tc.valid && err == nil {
+					t.Fatal("expected the tag to fail validation")
+				}
+			})
+		}
+	}
+}
+
+// TestValidateConfigSchema_ObjectStorageTagFieldsMatchTheCatalog pins each table's field list in the schema to the
+// loader's catalog: every catalog field passes on its own table, and a field of another table fails.
+func TestValidateConfigSchema_ObjectStorageTagFieldsMatchTheCatalog(t *testing.T) {
+	catalog := logstore.ObjectStorageTagCatalog()
+	validate := func(table, field string) error {
+		config := `{"client": {"object_storage_tags": {"` + table + `": [{"key": "k", "field": "` + field + `"}]}}}`
+		return ValidateConfigSchema([]byte(config), loadLocalSchema(t))
+	}
+	for table, entry := range catalog {
+		own := make(map[string]bool, len(entry.Fields))
+		for _, f := range entry.Fields {
+			own[f.Name] = true
+			if err := validate(table, f.Name); err != nil {
+				t.Errorf("%s field %s fails schema validation: %v", table, f.Name, err)
+			}
+		}
+		for other, otherEntry := range catalog {
+			for _, f := range otherEntry.Fields {
+				if !own[f.Name] && validate(table, f.Name) == nil {
+					t.Errorf("%s accepts %s, a field of %s only", table, f.Name, other)
+				}
+			}
+		}
 	}
 }
 

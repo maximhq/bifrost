@@ -159,6 +159,33 @@
           "description": "When content logging is disabled, offload the full content to object storage as hidden instead of dropping it. Hidden content is never served back through the API/UI \u2014 the database row stays metadata-only and is only readable with direct access to the storage bucket. Requires object storage to be configured on the logs store.",
           "default": false
         },
+        "object_storage_tags": {
+          "type": "object",
+          "description": "Tags written on log objects in object storage, per log table. A table left out keeps its default tags; an empty list writes no tags. At most 10 tags per table. Each tag sets exactly one of field or value.",
+          "properties": {
+            "logs": {
+              "type": "array",
+              "maxItems": 10,
+              "items": { "$ref": "#/$defs/object_storage_tag_logs" }
+            },
+            "mcp_logs": {
+              "type": "array",
+              "maxItems": 10,
+              "items": { "$ref": "#/$defs/object_storage_tag_mcp_logs" }
+            },
+            "agent_logs": {
+              "type": "array",
+              "maxItems": 10,
+              "items": { "$ref": "#/$defs/object_storage_tag_agent_logs" }
+            },
+            "relay_logs": {
+              "type": "array",
+              "maxItems": 10,
+              "items": { "$ref": "#/$defs/object_storage_tag_relay_logs" }
+            }
+          },
+          "additionalProperties": false
+        },
         "allow_per_request_content_storage_override": {
           "type": "boolean",
           "description": "Allow individual requests to override content storage via the x-bf-disable-content-logging header or context key, and to opt in to raw-byte persistence in logs via x-bf-store-raw-request-response. When false (default), the global disable_content_logging setting is authoritative and per-request storage overrides are ignored. Does not control sending raw bytes back to callers \u2014 see allow_per_request_raw_override.",
@@ -5823,6 +5850,54 @@
   },
   "additionalProperties": false,
   "$defs": {
+    "object_storage_tag_logs": {
+      "allOf": [{ "$ref": "#/$defs/object_storage_tag" }],
+      "properties": { "field": { "enum": ["provider", "model", "status", "object_type", "virtual_key_id", "virtual_key_name", "selected_key_id", "selected_key_name", "routing_rule_id", "routing_rule_name", "alias", "app", "stream", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] } }
+    },
+    "object_storage_tag_mcp_logs": {
+      "allOf": [{ "$ref": "#/$defs/object_storage_tag" }],
+      "properties": { "field": { "enum": ["tool_name", "server_label", "status", "virtual_key_id", "virtual_key_name", "app", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] } }
+    },
+    "object_storage_tag_agent_logs": {
+      "allOf": [{ "$ref": "#/$defs/object_storage_tag" }],
+      "properties": { "field": { "enum": ["agent_name", "operation", "record_kind", "status", "virtual_key_id", "virtual_key_name", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] } }
+    },
+    "object_storage_tag_relay_logs": {
+      "allOf": [{ "$ref": "#/$defs/object_storage_tag" }],
+      "properties": { "field": { "enum": ["relay_name", "kind", "status", "method", "model", "app", "virtual_key_id", "virtual_key_name", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] } }
+    },
+    "object_storage_tag": {
+      "type": "object",
+      "description": "One tag on a stored log object. Set exactly one of field or value.",
+      "properties": {
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "allOf": [{ "pattern": "\\S" }, { "pattern": "^[^\\x00-\\x1f!\"#$%&'()*,;<>?\\[\\\\\\]^`{|}~\\x7f]*$" }],
+          "not": { "pattern": "^\\s*[aA][wW][sS]:" },
+          "description": "Tag key. Letters, digits, spaces and + - = . _ : / @; must not start with aws:. Keys that differ only in case or in characters Azure metadata names cannot hold collide. S3 counts characters outside the Basic Multilingual Plane twice."
+        },
+        "field": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Log field the tag value is read from, for example provider, model, virtual_key_name or team_name."
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^\\x00-\\x1f!\"#$%&'()*,;<>?\\[\\\\\\]^`{|}~\\x7f]*$",
+          "description": "Static tag value, or \"env.MY_VAR\" to read it from each node's environment. Letters, digits, spaces and + - = . _ : / @."
+        }
+      },
+      "required": ["key"],
+      "oneOf": [
+        { "required": ["field"], "not": { "required": ["value"] } },
+        { "required": ["value"], "not": { "required": ["field"] } }
+      ],
+      "additionalProperties": false
+    },
     "identity_source": {
       "type": "object",
       "description": "Where a federated key gets the OIDC identity token it exchanges. Shared by every provider that supports workload identity federation.",
