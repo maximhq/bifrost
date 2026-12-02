@@ -69,6 +69,9 @@ type upstreamHealthState struct {
 type upstreamHealthTracker struct {
 	mu      sync.RWMutex
 	entries map[upstreamHealthKey]*upstreamHealthState
+	// nextPruneAt is the earliest time a full tracker can free an entry: no tracked pair is idle
+	// before it, so a new pair arriving earlier is dropped without scanning every entry.
+	nextPruneAt time.Time
 }
 
 // upstreamCooldownEffect is what a recorded failure does to the pair's cooldown.
@@ -260,7 +263,7 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 			t.entries = make(map[upstreamHealthKey]*upstreamHealthState)
 		}
 		if st = t.entries[key]; st == nil {
-			if len(t.entries) >= upstreamHealthMaxEntries {
+			if len(t.entries) >= upstreamHealthMaxEntries && !now.Before(t.nextPruneAt) {
 				t.pruneLocked(now)
 			}
 			if len(t.entries) >= upstreamHealthMaxEntries {
@@ -318,26 +321,58 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 }
 
 // pruneLocked drops pairs whose cooldown has passed and that saw no failure within the idle
-// TTL. Callers hold t.mu for writing.
+// TTL, and sets nextPruneAt to when the soonest remaining pair can become idle (a later failure
+// only moves that further out). Callers hold t.mu for writing.
 func (t *upstreamHealthTracker) pruneLocked(now time.Time) {
+	var next time.Time
 	for key, st := range t.entries {
 		st.mu.Lock()
+		idleAt := st.lastFailureAt.Add(upstreamHealthIdleTTL)
+		if st.cooldownUntil.After(idleAt) {
+			idleAt = st.cooldownUntil
+		}
 		idle := now.After(st.cooldownUntil) && now.Sub(st.lastFailureAt) > upstreamHealthIdleTTL
 		st.mu.Unlock()
 		if idle {
+			delete(t.entries, key)
+		} else if next.IsZero() || idleAt.Before(next) {
+			next = idleAt
+		}
+	}
+	// Both idle conditions are strict, so the pair frees just after idleAt.
+	t.nextPruneAt = next.Add(time.Nanosecond)
+}
+
+// removeProvider drops every tracked pair of provider, so a provider that is removed (and maybe
+// added again under the same name) reports no state from before.
+func (t *upstreamHealthTracker) removeProvider(provider schemas.ModelProvider) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for key := range t.entries {
+		if key.provider == provider {
 			delete(t.entries, key)
 		}
 	}
 }
 
 // snapshot returns every tracked pair, sorted by provider then model. EffectiveRemainingFraction
-// reflects only the upstream state (0 or 1); callers fold their own static limits into it.
+// reflects only the upstream state (0 or 1); callers fold their own static limits into it. Each
+// pair is read at now, or at its latest recorded outcome when one was recorded after now (a
+// chain that finished while the caller was about to read), so its counts, remaining cooldown and
+// last outcome come from one observation.
 func (t *upstreamHealthTracker) snapshot(now time.Time) []schemas.UpstreamHealth {
-	nowSec := now.Unix()
 	t.mu.RLock()
 	out := make([]schemas.UpstreamHealth, 0, len(t.entries))
 	for key, st := range t.entries {
 		st.mu.Lock()
+		obs := now
+		if st.lastFailureAt.After(obs) {
+			obs = st.lastFailureAt
+		}
+		if st.lastSuccessAt.After(obs) {
+			obs = st.lastSuccessAt
+		}
+		nowSec := obs.Unix()
 		h := schemas.UpstreamHealth{
 			Provider:            key.provider,
 			Model:               key.model,
@@ -365,13 +400,13 @@ func (t *upstreamHealthTracker) snapshot(now time.Time) []schemas.UpstreamHealth
 			}
 		}
 		switch {
-		case now.Before(st.cooldownUntil):
+		case obs.Before(st.cooldownUntil):
 			until := st.cooldownUntil
 			h.Status = schemas.UpstreamHealthCoolingDown
 			h.Available = false
 			h.CooldownUntil = &until
-			h.RetryAfterMs = until.Sub(now).Milliseconds()
-		case st.consecutiveFailures > 0 && now.Sub(st.lastFailureAt) <= schemas.UpstreamHealthWindow:
+			h.RetryAfterMs = until.Sub(obs).Milliseconds()
+		case st.consecutiveFailures > 0 && obs.Sub(st.lastFailureAt) <= schemas.UpstreamHealthWindow:
 			h.Status = schemas.UpstreamHealthDegraded
 		}
 		if h.Available {

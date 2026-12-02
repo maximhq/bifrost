@@ -4244,6 +4244,9 @@ func (bifrost *Bifrost) RemoveProvider(providerKey schemas.ModelProvider) error 
 
 	// Step 4: Remove the provider from the request queues.
 	bifrost.requestQueues.Delete(providerKey)
+	// Every worker has stopped, so no chain can record for the provider again; drop what it
+	// recorded so a removed provider no longer reports health, nor a re-added one the old state.
+	bifrost.upstreamHealth.removeProvider(providerKey)
 
 	// Step 5: Remove the provider from the wait groups.
 	bifrost.waitGroups.Delete(providerKey)

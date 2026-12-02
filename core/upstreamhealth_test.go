@@ -342,24 +342,41 @@ func upstreamHealthChatRequest() *schemas.BifrostChatRequest {
 func TestUpstreamHealthRecordsOnlySharedPoolChains(t *testing.T) {
 	scoped := []struct {
 		name  string
+		auth  string // the credential the scoped chain must reach the upstream with
 		scope func(ctx *schemas.BifrostContext)
 	}{
-		{"key id", func(ctx *schemas.BifrostContext) { ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "key-a") }},
-		{"key name", func(ctx *schemas.BifrostContext) { ctx.SetValue(schemas.BifrostContextKeyAPIKeyName, "key-a") }},
-		{"direct key", func(ctx *schemas.BifrostContext) {
+		{"key id", "Bearer sk-a", func(ctx *schemas.BifrostContext) { ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, "key-a") }},
+		{"key name", "Bearer sk-a", func(ctx *schemas.BifrostContext) { ctx.SetValue(schemas.BifrostContextKeyAPIKeyName, "key-a") }},
+		{"direct key", "Bearer sk-direct", func(ctx *schemas.BifrostContext) {
 			ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{ID: "direct", Value: *schemas.NewSecretVar("sk-direct")})
 		}},
-		{"governance key restriction", func(ctx *schemas.BifrostContext) {
+		{"governance key restriction", "Bearer sk-a", func(ctx *schemas.BifrostContext) {
 			ctx.SetValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys, []string{"key-a"})
 		}},
 	}
 	for _, tc := range scoped {
 		t.Run(tc.name, func(t *testing.T) {
-			client := newUpstreamHealthTestClient(t, 1, rateLimitedHandler)
+			var calls atomic.Int32
+			var firstAuth atomic.Value
+			client := newUpstreamHealthTestClient(t, 1, func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					firstAuth.Store(r.Header.Get("Authorization"))
+				}
+				rateLimitedHandler(w, r)
+			})
 			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
 			tc.scope(ctx)
-			if _, err := client.ChatCompletionRequest(ctx, upstreamHealthChatRequest()); err == nil {
+			_, err := client.ChatCompletionRequest(ctx, upstreamHealthChatRequest())
+			if err == nil {
 				t.Fatal("expected the rate-limited upstream to fail the request")
+			}
+			// The chain must have been refused by the upstream, starting with the scoped credential,
+			// not failed before dispatch: only then does an empty snapshot prove it went unrecorded.
+			if calls.Load() == 0 || err.StatusCode == nil || *err.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("expected the upstream's 429 after reaching it, got %d calls and %+v", calls.Load(), err)
+			}
+			if got, _ := firstAuth.Load().(string); got != tc.auth {
+				t.Fatalf("expected the first attempt to use %q, it used %q", tc.auth, got)
 			}
 			if snap := client.UpstreamHealthSnapshot(time.Now()); len(snap) != 0 {
 				t.Fatalf("a request-scoped pool's refusal must not be recorded for every reader, got %+v", snap)
@@ -695,5 +712,54 @@ func TestUpstreamPoolSharedExcludesVertexLocationPools(t *testing.T) {
 	}
 	if !upstreamPoolShared(ctx, schemas.OpenAI, schemas.ResponsesRequest) {
 		t.Fatal("expected the location to scope only Vertex pools")
+	}
+}
+
+// A full tracker whose pairs are all recent drops a new pair without scanning them again until
+// the soonest one can be idle, and admits a new pair once one is.
+func TestUpstreamHealthFullTrackerAdmitsOnceAPairIsIdle(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var tracker upstreamHealthTracker
+	for i := range upstreamHealthMaxEntries {
+		tracker.recordFailure(schemas.OpenAI, fmt.Sprintf("model-%d", i), schemas.FailureClassTransient, nil, 0, cooldownKeep, t0)
+	}
+	tracker.recordFailure(schemas.OpenAI, "late-a", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(time.Second))
+	if len(tracker.entries) != upstreamHealthMaxEntries || tracker.nextPruneAt.Before(t0.Add(upstreamHealthIdleTTL)) {
+		t.Fatalf("expected the new pair dropped and no prune before %s, got %d entries and next prune %s", t0.Add(upstreamHealthIdleTTL), len(tracker.entries), tracker.nextPruneAt)
+	}
+	tracker.recordFailure(schemas.OpenAI, "late-b", schemas.FailureClassTransient, nil, 0, cooldownKeep, t0.Add(upstreamHealthIdleTTL+time.Second))
+	if _, ok := tracker.entries[upstreamHealthKey{schemas.OpenAI, "late-b"}]; !ok {
+		t.Fatal("expected a new pair admitted once the old pairs went idle")
+	}
+}
+
+// A refusal recorded after the reader took its time is read as of that refusal: its cooldown is
+// its own hint, not the hint plus the gap, and it is among the recent failures it is the last of.
+func TestUpstreamHealthSnapshotReadsAPairAtItsLatestOutcome(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var tracker upstreamHealthTracker
+	tracker.recordFailure(schemas.OpenAI, "gpt-x", schemas.FailureClassRateLimit, schemas.Ptr(429), 20_000, cooldownStart, now.Add(time.Second))
+	h := findUpstreamHealth(t, tracker.snapshot(now), schemas.OpenAI, "gpt-x")
+	if h.RetryAfterMs != 20_000 || h.RecentFailures != 1 || h.RecentRateLimits != 1 {
+		t.Fatalf("expected a 20s wait and the refusal counted, got %+v", h)
+	}
+}
+
+// Removing a provider drops what it recorded, so the quota endpoint no longer reports it and a
+// provider added again under the same name starts clean.
+func TestUpstreamHealthRemoveProviderDropsItsPairs(t *testing.T) {
+	client := newUpstreamHealthTestClient(t, 0, rateLimitedHandler)
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(10*time.Second))
+	if _, err := client.ChatCompletionRequest(ctx, upstreamHealthChatRequest()); err == nil {
+		t.Fatal("expected the rate-limited upstream to fail the request")
+	}
+	if len(client.UpstreamHealthSnapshot(time.Now())) == 0 {
+		t.Fatal("expected the refusal recorded before the provider is removed")
+	}
+	if err := client.RemoveProvider(schemas.OpenAI); err != nil {
+		t.Fatalf("remove provider: %v", err)
+	}
+	if snap := client.UpstreamHealthSnapshot(time.Now()); len(snap) != 0 {
+		t.Fatalf("expected no pairs of a removed provider, got %+v", snap)
 	}
 }
