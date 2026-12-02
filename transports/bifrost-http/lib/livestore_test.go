@@ -888,10 +888,10 @@ func TestLoadConfigLoadsGovernanceInBothModes(t *testing.T) {
 		{"id": "k1", "name": "first", "value": "sk-1", "models": ["*"], "weight": 1}
 	]}},
 	"governance": {
-		"budgets": [{"id": "budget-team", "max_limit": 50, "reset_duration": "1d", "team_id": "team-1"}],
+		"budgets": [{"id": "budget-team", "max_limit": 50, "reset_duration": "1d", "owner_type": "team", "owner_id": "team-1"}],
 		"rate_limits": [{"id": "rl-mc", "request_max_limit": 10, "request_reset_duration": "1m"}],
-		"teams": [{"id": "team-1", "name": "platform"}],
-		"virtual_keys": [{"id": "vk-1", "name": "app", "value": "sk-bf-app", "is_active": true, "team_id": "team-1",
+		"entities": [{"type": "team", "id": "team-1", "name": "platform"}],
+		"virtual_keys": [{"id": "vk-1", "name": "app", "value": "sk-bf-app", "is_active": true, "owner": {"type": "team", "id": "team-1"},
 			"provider_configs": [{"provider": "openai", "weight": 1, "allowed_models": ["*"]}]}],
 		"model_configs": [{"id": "mc-1", "model_name": "gpt-4o", "provider": "openai", "rate_limit_id": "rl-mc"}]
 	}`)

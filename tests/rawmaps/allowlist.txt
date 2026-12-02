@@ -191,6 +191,7 @@ atomicmaps	transports/bifrost-http/lib	Config.ConfigMarshallers	decided: derived
 atomicmaps	transports/bifrost-http/lib	Config.headerMatcher	decided: compiled header matcher, a memo once client config is a store singleton
 lockedmap	transports/bifrost-http/lib	Config.pluginOrderMap	decided: plugin ordering metadata, kept as a map
 lockedmap	transports/bifrost-http/lib	Config.pluginStatus	decided: process-local plugin status, kept as a map
+pkgmap	transports/bifrost-http/lib	entityTypeEnsurers	registry: built-in entity type ensurers a build registers at boot
 lockedmap	transports/bifrost-http/server	BifrostHTTPServer.refreshInFlight	inflight: provider refreshes in flight
 lockedmap	transports/bifrost-http/websocket	Pool.idle	handle: idle upstream connections
 lockedmap	transports/bifrost-http/websocket	Pool.probingPerKey	handle: connection probes in flight

@@ -6560,6 +6560,10 @@ func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context) (*GovernanceCo
 	if err != nil {
 		return nil, err
 	}
+	entityTypes, err := s.GetEntityTypes(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if err := s.DB().WithContext(ctx).Find(&budgets).Error; err != nil {
 		return nil, err
 	}
@@ -6663,10 +6667,10 @@ func (s *RDBConfigStore) GetGovernanceConfig(ctx context.Context) (*GovernanceCo
 	}
 	return &GovernanceConfig{
 		VirtualKeys:              virtualKeys,
-		Entities:                 entities,
-		EntityLinks:              entityLinks,
-		Teams:                    teamConfigsOf(entities, entityLinks),
-		Customers:                customerConfigsOf(entities),
+		EntityTypes:              entityTypeConfigsOf(entityTypes),
+		Entities:                 entityConfigsOf(entities, entityLinks),
+		Records:                  entities,
+		RecordLinks:              entityLinks,
 		Budgets:                  budgets,
 		RateLimits:               rateLimits,
 		ModelConfigs:             modelConfigs,
@@ -11061,24 +11065,20 @@ func deleteDiscoveriesOfCredentials(tx *gorm.DB, credentials *gorm.DB, table str
 	return nil
 }
 
-// teamConfigsOf reads the stored team records in the config shape, for the config.json merge.
-func teamConfigsOf(records []tables.TableEntity, links []tables.TableEntityLink) []TeamConfig {
-	var out []TeamConfig
+// entityConfigsOf reads the stored records in the config shape, for the config.json merge.
+func entityConfigsOf(records []tables.TableEntity, links []tables.TableEntityLink) []EntityConfig {
+	out := make([]EntityConfig, 0, len(records))
 	for _, record := range records {
-		if record.EntityType == tables.EntityTypeTeam {
-			out = append(out, TeamConfigFromRecord(record, links))
-		}
+		out = append(out, EntityConfigFromRecord(record, links))
 	}
 	return out
 }
 
-// customerConfigsOf reads the stored customer records in the config shape.
-func customerConfigsOf(records []tables.TableEntity) []CustomerConfig {
-	var out []CustomerConfig
-	for _, record := range records {
-		if record.EntityType == tables.EntityTypeCustomer {
-			out = append(out, CustomerConfigFromRecord(record))
-		}
+// entityTypeConfigsOf reads the stored entity types in the config shape.
+func entityTypeConfigsOf(rows []tables.TableEntityType) []EntityTypeConfig {
+	out := make([]EntityTypeConfig, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, EntityTypeConfigFromRow(row))
 	}
 	return out
 }

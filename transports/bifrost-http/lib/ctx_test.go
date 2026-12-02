@@ -1873,10 +1873,10 @@ func gwKey(name string, weight float64) schemas.Key {
 	return schemas.Key{ID: name, Name: name, Value: *schemas.NewSecretVar("sk-" + name), Models: schemas.WhiteList{"*"}, Weight: weight}
 }
 
-// storeGovernance writes gov's rate limits, customers, teams, virtual keys (with their provider
-// configs, allowed keys resolved by key ID) and budgets to c's config store, as the governance API
-// would, and refreshes the keys, teams and customers into c's live store, which reads their limits
-// with them. Limits nested under a key, team or customer are written once, by ID.
+// storeGovernance writes gov's rate limits, records with their parent links, virtual keys (with their
+// provider configs, allowed keys resolved by key ID) and budgets to c's config store, as the governance
+// API would, and refreshes the keys and records into c's live store, which reads their limits with
+// them. Limits nested under a key are written once, by ID.
 func storeGovernance(t *testing.T, c *Config, gov configstore.GovernanceConfig) {
 	t.Helper()
 	must := func(err error, what string) {
@@ -1910,18 +1910,16 @@ func storeGovernance(t *testing.T, c *Config, gov configstore.GovernanceConfig) 
 		must(store.CreateRateLimit(ctx, &rl), "rate limit "+rl.ID)
 	}
 	var refs []livestore.Ref
-	// Customers and teams are entity records; a team's customer is its primary link.
-	for _, customer := range gov.Customers {
-		must(store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeCustomer, ID: customer.ID, Name: customer.Name}), "customer "+customer.ID)
-		refs = append(refs, livestore.Ref{Kind: livestore.KindEntity, ID: registry.EntityKey(configstoreTables.EntityTypeCustomer, customer.ID)})
+	// Every record first, then the links into its parents, so a parent exists whatever the order.
+	for _, record := range gov.Entities {
+		must(store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: record.Type, ID: record.ID, Name: record.Name}), record.Key())
+		refs = append(refs, livestore.Ref{Kind: livestore.KindEntity, ID: registry.EntityKey(record.Type, record.ID)})
 	}
-	for _, team := range gov.Teams {
-		must(store.CreateEntity(ctx, &configstoreTables.TableEntity{EntityType: configstoreTables.EntityTypeTeam, ID: team.ID, Name: team.Name}), "team "+team.ID)
-		refs = append(refs, livestore.Ref{Kind: livestore.KindEntity, ID: registry.EntityKey(configstoreTables.EntityTypeTeam, team.ID)})
-		if team.CustomerID != nil {
-			must(store.UpsertEntityLink(ctx, &configstoreTables.TableEntityLink{ChildType: configstoreTables.EntityTypeTeam, ChildID: team.ID,
-				ParentType: configstoreTables.EntityTypeCustomer, ParentID: *team.CustomerID, IsPrimary: true,
-				Source: configstoreTables.EntityLinkSourceManual, CreatedAt: time.Now()}), "link of team "+team.ID)
+	for _, record := range gov.Entities {
+		for _, parent := range record.Parents {
+			must(store.UpsertEntityLink(ctx, &configstoreTables.TableEntityLink{ChildType: record.Type, ChildID: record.ID,
+				ParentType: parent.Type, ParentID: parent.ID, IsPrimary: parent.Primary,
+				Source: configstoreTables.EntityLinkSourceManual, CreatedAt: time.Now()}), "link of "+record.Key())
 		}
 	}
 	for _, vk := range gov.VirtualKeys {
@@ -1994,7 +1992,7 @@ type gateway struct {
 }
 
 // gwSetup is what a scenario's gateway starts with: each provider's keys, the governance state
-// (virtual keys, teams, customers), and the routing rules.
+// (virtual keys and records), and the routing rules.
 type gwSetup struct {
 	keys       map[schemas.ModelProvider][]schemas.Key
 	governance configstore.GovernanceConfig
@@ -2492,13 +2490,13 @@ func TestGatewayRuleScopePrecedence(t *testing.T) {
 		gwB: {gwKey("b1", 1)},
 		gwC: {gwKey("c1", 1)},
 	}
-	customer := configstore.CustomerConfig{ID: "cust1", Name: "cust1"}
-	team := configstore.TeamConfig{ID: "team1", Name: "team1", CustomerID: schemas.Ptr("cust1")}
+	customer := configstore.EntityConfig{Type: schemas.EntityTypeCustomer, ID: "cust1", Name: "cust1"}
+	team := configstore.EntityConfig{Type: schemas.EntityTypeTeam, ID: "team1", Name: "team1", Parents: customerParent("cust1")}
 	vk := gwVK("vk1", gwVKProvider(gwA, nil), gwVKProvider(gwB, nil), gwVKProvider(gwC, nil))
 	vk.OwnerType, vk.OwnerID = schemas.Ptr(schemas.EntityTypeTeam), schemas.Ptr("team1")
 	g := newGateway(t, u, gwSetup{
 		keys:       keys,
-		governance: configstore.GovernanceConfig{VirtualKeys: []configstoreTables.TableVirtualKey{vk}, Teams: []configstore.TeamConfig{team}, Customers: []configstore.CustomerConfig{customer}},
+		governance: configstore.GovernanceConfig{VirtualKeys: []configstoreTables.TableVirtualKey{vk}, Entities: []configstore.EntityConfig{customer, team}},
 		rules: []*configstoreTables.TableRoutingRule{
 			gwRule(t, "global", "", "", gwTarget(gwA, "m", ""), nil),
 			gwRule(t, "customer", "customer", "cust1", gwTarget(gwB, "m", ""), nil),

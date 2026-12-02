@@ -75,12 +75,6 @@ var ignoreSchemaProps = map[string]string{
 	"/properties/load_balancer_config":       "enterprise-only; defined in bifrost-enterprise/transports/bifrost-http/lib/config.go",
 	"/properties/scim_config":                "enterprise-only; defined in bifrost-enterprise/transports/bifrost-http/lib/config.go",
 	"/properties/circuit_breaker_config":     "enterprise-only; defined in bifrost-enterprise/transports/bifrost-http/lib/config.go",
-	// Enterprise governance extensions not yet in OSS structs.
-	"/properties/governance/properties/business_units":                          "enterprise-only; business unit governance",
-	"/properties/governance/properties/teams/items/properties/business_unit_id": "enterprise-only; team→business unit association",
-	// Stale schema field: TableTeam uses a budgets[] relationship (team_id FK on
-	// TableBudget), never a singular budget_id foreign key.
-	"/properties/governance/properties/teams/items/properties/budget_id": "stale; teams use budgets[] relation not budget_id",
 	// MCP tool groups are an enterprise governance feature; OSS MCPConfig has no tool_groups field.
 	"/properties/mcp/properties/tool_groups": "enterprise-only; MCP tool group governance",
 	// Enterprise-only blocks parsed by bifrost-enterprise/transports/bifrost-http/lib/config.go.
@@ -174,10 +168,6 @@ var ignoreGoFields = map[string]string{
 	"/properties/mcp/properties/client_configs/items/properties/openapi_config|spec_title":      "server-computed from the parsed spec; informational on read, not user-configurable via config.json",
 	"/properties/mcp/properties/client_configs/items/properties/openapi_config|openapi_version": "server-computed from the parsed spec; informational on read, not user-configurable via config.json",
 	"/properties/mcp/properties/client_configs/items/properties/openapi_config|operation_count": "server-computed from the parsed spec; informational on read, not user-configurable via config.json",
-	// source_id is a stable external identifier for teams provisioned by an
-	// integrating system (PR #3395). It is assigned through the API by that
-	// system, never authored in config.json.
-	"/properties/governance/properties/teams/items|source_id": "external identifier set via API by integrating systems; not authored in config.json",
 	// created_by_user_id is DB ownership metadata set by the API/session layer,
 	// never authored in config.json.
 	"/properties/governance/properties/virtual_keys/items|created_by_user_id": "DB ownership metadata; set by API/session layer, not authored in config.json",
@@ -187,20 +177,15 @@ var ignoreGoFields = map[string]string{
 	// scope_name is a non-persisted (gorm:"-"), API-only display label populated by the
 	// HTTP layer on read (the scope target's human-readable name); never config.json input.
 	"/properties/governance/properties/model_configs/items|scope_name": "response-only; populated on GET as the scope target's display name, not user-configurable via config.json",
-	// virtual_key_count is a non-persisted (gorm:"-"), derived count populated by the
-	// read paths so list responses can report it without loading the full VirtualKeys
-	// relation; never config.json input.
-	"/properties/governance/properties/customers/items|virtual_key_count": "response-only; derived count populated on read (TableCustomer.VirtualKeyCount), not user-configurable via config.json",
-	// team_count is the same class: a non-persisted (gorm:"-") count the customer list read
-	// path sets so the table can show it without loading the Teams relation.
-	"/properties/governance/properties/customers/items|team_count": "response-only; derived count populated on read (TableCustomer.TeamCount), not user-configurable via config.json",
 	// business_unit is a non-persisted (gorm:"-") display object the governance read paths fill
-	// from the enterprise resolver; config.json links a key to a unit through business_unit_id.
-	"/properties/governance/properties/virtual_keys/items|business_unit": "response-only; resolved on read from business_unit_id (TableVirtualKey.BusinessUnit), not user-configurable via config.json",
-	// A business unit declares its budgets on business_units[] itself; the loader clears this owner FK
-	// on governance.budgets with a warning (ignoreBudgetBusinessUnitIDs). Mirrors excludedGoFields in
-	// transports/bifrost-http/lib/config_test.go.
-	"/properties/governance/properties/budgets/items|business_unit_id": "owner FK set from business_units[]; the loader clears it on governance.budgets (ignoreBudgetBusinessUnitIDs)",
+	// from a downstream resolver; config.json names a key's owner with owner {type, id}.
+	"/properties/governance/properties/virtual_keys/items|business_unit": "response-only; resolved on read (TableVirtualKey.BusinessUnit), not user-configurable via config.json",
+	// owner_type/owner_id are the stored owner pair; config.json names the owner with owner {type, id},
+	// which the loader turns into the pair.
+	"/properties/governance/properties/virtual_keys/items|owner_type": "stored owner pair; config.json names the owner with owner {type, id}",
+	"/properties/governance/properties/virtual_keys/items|owner_id":   "stored owner pair; config.json names the owner with owner {type, id}",
+	// owner is read from config.json as {type, id}; name is the display name the read paths fill.
+	"/properties/governance/properties/virtual_keys/items/properties/owner|name": "response-only; display name filled on read, not authored in config.json",
 	// Runtime reset evidence: reconcileFileResetEpochs overwrites file values with the stored epoch.
 	// Mirrors excludedGoFields in transports/bifrost-http/lib/config_test.go.
 	"/properties/governance/properties/budgets/items|usage_reset_epoch":             "runtime reset evidence; reconcileFileResetEpochs ignores file values",
@@ -209,28 +194,33 @@ var ignoreGoFields = map[string]string{
 	// relay_grants shares TableVirtualKeyRelayGrant with relay_configs, but the deprecated shape only names a relay.
 	"/properties/governance/properties/virtual_keys/items/properties/relay_grants/items|virtual_key_id": "owner FK filled from the enclosing virtual key, not user-configurable via config.json",
 	"/properties/governance/properties/virtual_keys/items/properties/relay_grants/items|routes":         "deprecated relay_grants grant every route; per-route access is configured through relay_configs",
-	// owner is the display form of the owner pair, filled by the read paths; config.json names the
-	// owner with owner_type/owner_id (or the deprecated per-kind ids).
-	"/properties/governance/properties/virtual_keys/items|owner": "response-only; resolved on read from owner_type/owner_id (TableVirtualKey.Owner), not user-configurable via config.json",
 }
 
-// inlineRecordBudgetFields are TableBudget fields that an inline budget under a config.json team or
-// customer never authors: the record it sits under is its owner (ownBudget overwrites every owner
-// column), and usage and overrides are runtime accounting. budget_line documents the inline shape.
+// inlineRecordBudgetFields are TableBudget fields that an inline budget under a config.json record
+// never authors: the record it sits under is its owner (ownBudget overwrites every owner column), and
+// usage and overrides are runtime accounting. budget_line documents the inline shape.
 var inlineRecordBudgetFields = []string{
-	"owner_type", "owner_id", "team_id", "customer_id", "business_unit_id", "virtual_key_id",
-	"provider_config_id", "model_config_id", "current_usage", "last_reset", "override_amount",
-	"override_mode", "override_cycles_remaining", "override_cycles_total", "override_anchor_reset",
+	"owner_type", "owner_id", "virtual_key_id", "provider_config_id", "model_config_id", "current_usage",
+	"last_reset", "usage_reset_epoch", "override_amount", "override_mode", "override_cycles_remaining",
+	"override_cycles_total", "override_anchor_reset",
 }
 
-// init registers inlineRecordBudgetFields for every config.json block that declares records with
-// inline budgets.
+// inlineRecordRateLimitFields are TableRateLimit fields an inline rate limit under a config.json
+// record never authors: its owner is the record, and usage is runtime accounting. rate_limit_line
+// documents the inline shape.
+var inlineRecordRateLimitFields = []string{
+	"owner_type", "owner_id", "token_current_usage", "token_last_reset", "token_usage_reset_epoch",
+	"request_current_usage", "request_last_reset", "request_usage_reset_epoch",
+}
+
+// init registers the inline budget and rate limit fields of governance.entities records.
 func init() {
-	for _, block := range []string{"teams", "customers"} {
-		path := "/properties/governance/properties/" + block + "/items/properties/budgets/items"
-		for _, field := range inlineRecordBudgetFields {
-			ignoreGoFields[path+"|"+field] = "inline record budget: owned by the enclosing record, runtime fields not authored"
-		}
+	records := "/properties/governance/properties/entities/items/properties/"
+	for _, field := range inlineRecordBudgetFields {
+		ignoreGoFields[records+"budgets/items|"+field] = "inline record budget: owned by the enclosing record, runtime fields not authored"
+	}
+	for _, field := range inlineRecordRateLimitFields {
+		ignoreGoFields[records+"rate_limit|"+field] = "inline record rate limit: owned by the enclosing record, runtime fields not authored"
 	}
 }
 

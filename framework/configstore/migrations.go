@@ -4328,7 +4328,7 @@ func migrationAddAdditionalConfigHashColumns(ctx context.Context, db *gorm.DB, l
 				logger.Info("[configstore] %s: processing %d customers", migrationName, len(customers))
 				for _, customer := range customers {
 					if customer.ConfigHash == "" {
-						hash, err := GenerateCustomerHash(legacyCustomerConfig(customer))
+						hash, err := generateRetiredCustomerHash(legacyCustomerConfig(customer))
 						if err != nil {
 							return fmt.Errorf("failed to generate hash for customer %s: %w", customer.ID, err)
 						}
@@ -4352,7 +4352,7 @@ func migrationAddAdditionalConfigHashColumns(ctx context.Context, db *gorm.DB, l
 				logger.Info("[configstore] %s: processing %d teams", migrationName, len(teams))
 				for _, team := range teams {
 					if team.ConfigHash == "" {
-						hash, err := GenerateTeamHash(legacyTeamConfig(team))
+						hash, err := generateRetiredTeamHash(legacyTeamConfig(team))
 						if err != nil {
 							return fmt.Errorf("failed to generate hash for team %s: %w", team.ID, err)
 						}
@@ -9141,7 +9141,7 @@ func migrationAddTeamBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB, log
 				}
 			}
 
-			// Refresh config_hash for teams whose budgets just got linked. GenerateTeamHash
+			// Refresh config_hash for teams whose budgets just got linked. generateRetiredTeamHash
 			// now includes sorted budget IDs, so hashes written by the earlier
 			// migrationAddConfigHashColumn (which ran before budgets were associated)
 			// are stale and would cause phantom drift on the next config.json sync.
@@ -9154,7 +9154,7 @@ func migrationAddTeamBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB, log
 				if len(team.Budgets) == 0 {
 					continue // hash did not change; skip
 				}
-				hash, err := GenerateTeamHash(legacyTeamConfig(team))
+				hash, err := generateRetiredTeamHash(legacyTeamConfig(team))
 				if err != nil {
 					return fmt.Errorf("failed to generate hash for team %s: %w", team.ID, err)
 				}
@@ -11916,7 +11916,7 @@ func migrationAddCustomerBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB,
 				}
 			}
 
-			// Refresh config_hash for customers whose budgets just got linked. GenerateCustomerHash
+			// Refresh config_hash for customers whose budgets just got linked. generateRetiredCustomerHash
 			// now includes sorted budget IDs, so hashes written before multi-budget support are stale.
 			var customersToRehash []tables.LegacyCustomer
 			if err := tx.Preload("Budgets").Find(&customersToRehash).Error; err != nil {
@@ -11927,7 +11927,7 @@ func migrationAddCustomerBudgetsToBudgetsTable(ctx context.Context, db *gorm.DB,
 				if len(c.Budgets) == 0 {
 					continue
 				}
-				hash, err := GenerateCustomerHash(legacyCustomerConfig(c))
+				hash, err := generateRetiredCustomerHash(legacyCustomerConfig(c))
 				if err != nil {
 					return fmt.Errorf("failed to generate hash for customer %s: %w", c.ID, err)
 				}
@@ -11998,7 +11998,7 @@ func migrationNullLegacyCustomerBudgetID(ctx context.Context, db *gorm.DB, logge
 				return nil
 			}
 			// Customers the defensive backfill below will attach a budget to.
-			// GenerateCustomerHash includes sorted budget IDs, so their stored
+			// generateRetiredCustomerHash includes sorted budget IDs, so their stored
 			// config_hash goes stale once the budget is linked and must be refreshed.
 			var affectedCustomerIDs []string
 			if err := tx.Raw(`
@@ -12037,7 +12037,7 @@ func migrationNullLegacyCustomerBudgetID(ctx context.Context, db *gorm.DB, logge
 				if err := tx.Preload("Budgets").First(&customer, "id = ?", customerID).Error; err != nil {
 					return fmt.Errorf("failed to reload customer %s for hash refresh: %w", customerID, err)
 				}
-				hash, err := GenerateCustomerHash(legacyCustomerConfig(customer))
+				hash, err := generateRetiredCustomerHash(legacyCustomerConfig(customer))
 				if err != nil {
 					return fmt.Errorf("failed to generate hash for customer %s: %w", customerID, err)
 				}

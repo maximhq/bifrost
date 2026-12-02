@@ -6363,7 +6363,7 @@ func TestMigrationAddTeamDisableContentLoggingColumn(t *testing.T) {
 	off := tables.LegacyTeam{ID: "team-dcl-off", Name: "team-dcl-off", DisableContentLogging: new(true)}
 	on := tables.LegacyTeam{ID: "team-dcl-on", Name: "team-dcl-on", DisableContentLogging: new(false)}
 	for _, team := range []*tables.LegacyTeam{&inherit, &off, &on} {
-		hash, err := GenerateTeamHash(TeamConfig{ID: team.ID, Name: team.Name, DisableContentLogging: team.DisableContentLogging})
+		hash, err := generateRetiredTeamHash(retiredTeamConfig{ID: team.ID, Name: team.Name, DisableContentLogging: team.DisableContentLogging})
 		require.NoError(t, err)
 		team.ConfigHash = hash
 		require.NoError(t, db.Create(team).Error)
@@ -6381,10 +6381,10 @@ func TestMigrationAddTeamDisableContentLoggingColumn(t *testing.T) {
 	require.NotNil(t, storedOn.DisableContentLogging)
 	assert.False(t, *storedOn.DisableContentLogging, "an explicit false is a decision, not an absence")
 
-	same := TeamConfig{ID: inherit.ID, Name: inherit.Name}
+	same := retiredTeamConfig{ID: inherit.ID, Name: inherit.Name}
 	hashWith := func(decision *bool) string {
 		same.DisableContentLogging = decision
-		hash, err := GenerateTeamHash(same)
+		hash, err := generateRetiredTeamHash(same)
 		require.NoError(t, err)
 		return hash
 	}

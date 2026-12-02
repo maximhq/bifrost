@@ -227,8 +227,8 @@ func TestGovernanceStore_CheckBudget_HierarchyValidation(t *testing.T) {
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*vkBudget, *teamBudget, *customerBudget},
-		Entities:    []configstoreTables.TableEntity{*team, *customer},
-		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
+		Records:     []configstoreTables.TableEntity{*team, *customer},
+		RecordLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 	}, nil, nil)
 	require.NoError(t, err)
 
@@ -662,7 +662,7 @@ func TestGovernanceStore_NestedLimitsLoadWithoutConfigStore(t *testing.T) {
 	customerRateLimit := buildRateLimit("customer-nested-rate-limit", 100, 100)
 	store, err := newTestGovernanceStore(t, NewMockLogger(), &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Entities: []configstoreTables.TableEntity{{
+		Records: []configstoreTables.TableEntity{{
 			EntityType: schemas.EntityTypeCustomer, ID: "customer-nested", Name: "nested customer", CalendarAligned: true,
 			RateLimit: customerRateLimit,
 		}},
@@ -732,7 +732,7 @@ func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
 	}
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
-		Entities:   []configstoreTables.TableEntity{team},
+		Records:    []configstoreTables.TableEntity{team},
 		Budgets:    []configstoreTables.TableBudget{dailyBudget, weeklyBudget},
 		RateLimits: []configstoreTables.TableRateLimit{*rateLimit},
 	}, nil, nil)
@@ -1794,8 +1794,8 @@ func TestGovernanceStore_Customer_CalendarAligned_UpdateInMemory(t *testing.T) {
 	customer.RateLimit = rl
 
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Entities: []configstoreTables.TableEntity{*customer},
-		Budgets:  []configstoreTables.TableBudget{*budget},
+		Records: []configstoreTables.TableEntity{*customer},
+		Budgets: []configstoreTables.TableBudget{*budget},
 	}, nil)
 	store := h.mustGovernanceStore(logger, nil)
 
@@ -1909,8 +1909,8 @@ func TestSettledLimitsAreWhatIsAccounted(t *testing.T) {
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
-		Entities:     []configstoreTables.TableEntity{*team, *customer},
-		EntityLinks:  []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
+		Records:      []configstoreTables.TableEntity{*team, *customer},
+		RecordLinks:  []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 		Providers:    []configstoreTables.TableProvider{*buildProviderWithGovernance("openai", providerBudget, nil)},
 		ModelConfigs: []configstoreTables.TableModelConfig{*buildModelConfig("mc1", "gpt-4o", nil, modelBudget, nil)},
 		Budgets: []configstoreTables.TableBudget{
@@ -1990,7 +1990,7 @@ func TestResolveLimits(t *testing.T) {
 
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys:  []configstoreTables.TableVirtualKey{*vk},
-		Entities:     []configstoreTables.TableEntity{*team},
+		Records:      []configstoreTables.TableEntity{*team},
 		Providers:    []configstoreTables.TableProvider{*buildProviderWithGovernance("openai", providerBudget, nil)},
 		ModelConfigs: []configstoreTables.TableModelConfig{*buildModelConfig("mc1", "gpt-4o", nil, modelBudget, nil)},
 		Budgets: []configstoreTables.TableBudget{
@@ -2168,7 +2168,7 @@ func TestGetBudgetAndRateLimitStatusReachesEverySource(t *testing.T) {
 				budget := fortyPercent("b-team")
 				team := buildTeam("team1", "Team 1", budget)
 				ownedBy(vk, team)
-				cfg.Entities = []configstoreTables.TableEntity{*team}
+				cfg.Records = []configstoreTables.TableEntity{*team}
 				cfg.Budgets = append(cfg.Budgets, *budget)
 			},
 		},
@@ -2179,8 +2179,8 @@ func TestGetBudgetAndRateLimitStatusReachesEverySource(t *testing.T) {
 				customer := buildCustomer("cust1", "Customer 1", budget)
 				team := buildTeam("team1", "Team 1", nil)
 				ownedBy(vk, team)
-				cfg.Entities = []configstoreTables.TableEntity{*team, *customer}
-				cfg.EntityLinks = []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)}
+				cfg.Records = []configstoreTables.TableEntity{*team, *customer}
+				cfg.RecordLinks = []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)}
 				cfg.Budgets = append(cfg.Budgets, *budget)
 			},
 		},
@@ -2964,8 +2964,8 @@ func TestGovernanceStore_TeamCustomerChange_MovesKeysToNewCustomer(t *testing.T)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*budgetA, *budgetB},
-		Entities:    []configstoreTables.TableEntity{*team, *customerA, *customerB},
-		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customerA.ID)},
+		Records:     []configstoreTables.TableEntity{*team, *customerA, *customerB},
+		RecordLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customerA.ID)},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
@@ -2995,12 +2995,12 @@ func TestGovernanceStore_TeamCustomerChange_MovesKeysToNewCustomer(t *testing.T)
 	require.Equal(t, []string{"budget-a"}, charged)
 	require.Equal(t, "customer-a", stamped)
 
-	h.putTeam(&configstore.TeamConfig{ID: team.ID, Name: team.Name, CustomerID: &customerB.ID})
+	h.putTeam(&configstore.EntityConfig{Type: schemas.EntityTypeTeam, ID: team.ID, Name: team.Name, Parents: customerParents(&customerB.ID)})
 	charged, stamped = chargedAndStamped()
 	require.Equal(t, []string{"budget-b"}, charged, "the new customer is charged, the old one is not")
 	require.Equal(t, "customer-b", stamped)
 
-	h.putTeam(&configstore.TeamConfig{ID: team.ID, Name: team.Name})
+	h.putTeam(&configstore.EntityConfig{Type: schemas.EntityTypeTeam, ID: team.ID, Name: team.Name})
 	charged, stamped = chargedAndStamped()
 	require.Empty(t, charged, "a team with no customer charges none")
 	require.Empty(t, stamped)
@@ -3016,7 +3016,7 @@ func TestGovernanceStore_TeamChangesReachGracePeriodAlias(t *testing.T) {
 	ownedBy(vk, team)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Entities:    []configstoreTables.TableEntity{*team, *customer},
+		Records:     []configstoreTables.TableEntity{*team, *customer},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
@@ -3044,7 +3044,7 @@ func TestGovernanceStore_DeleteBeatsConcurrentTeamRefresh(t *testing.T) {
 	ctx := context.Background()
 	team := buildTeam("team", "Team", nil)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Entities: []configstoreTables.TableEntity{*team},
+		Records: []configstoreTables.TableEntity{*team},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
@@ -3089,8 +3089,8 @@ func TestGovernanceStore_ConcurrentTeamAndKeyRefreshesStayConsistent(t *testing.
 	ownedBy(vk, team)
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Entities:    []configstoreTables.TableEntity{*team, *customerA, *customerB},
-		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customerA.ID)},
+		Records:     []configstoreTables.TableEntity{*team, *customerA, *customerB},
+		RecordLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customerA.ID)},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
@@ -3098,7 +3098,7 @@ func TestGovernanceStore_ConcurrentTeamAndKeyRefreshesStayConsistent(t *testing.
 	customers := []string{customerA.ID, customerB.ID}
 	for round := 0; round < 50; round++ {
 		// Rows change one at a time, as the gateway writes them; the refreshes that follow race.
-		require.NoError(t, h.writeTeam(&configstore.TeamConfig{ID: team.ID, Name: team.Name, CustomerID: &customers[round%2]}, nil, nil))
+		require.NoError(t, h.writeConfigRecord(&configstore.EntityConfig{Type: schemas.EntityTypeTeam, ID: team.ID, Name: team.Name, Parents: customerParents(&customers[round%2])}, nil, nil))
 		current, ok := store.GetVirtualKeyByID(ctx, "vk1")
 		require.True(t, ok)
 		rotatedFrom := current.Value
@@ -3154,11 +3154,11 @@ func TestGovernanceStore_TeamWrite_RefreshesKeysThatArrivedFirst(t *testing.T) {
 	ownedByPair(vk, schemas.EntityTypeTeam, "team")
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
-		Entities:    []configstoreTables.TableEntity{*customer},
+		Records:     []configstoreTables.TableEntity{*customer},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
-	h.putTeam(&configstore.TeamConfig{ID: "team", Name: "Team", CustomerID: &customer.ID})
+	h.putTeam(&configstore.EntityConfig{Type: schemas.EntityTypeTeam, ID: "team", Name: "Team", Parents: customerParents(&customer.ID)})
 
 	key, ok := store.GetVirtualKey(ctx, "sk-bf-key")
 	require.True(t, ok)
@@ -3776,8 +3776,10 @@ func TestOverlayLiveUsageCarriesMemoryState(t *testing.T) {
 // return their name, unknown or empty ids return "".
 func TestEntityName(t *testing.T) {
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Teams:     []configstore.TeamConfig{{ID: "team-1", Name: "Platform"}},
-		Customers: []configstore.CustomerConfig{{ID: "cust-1", Name: "ACME"}},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeTeam, ID: "team-1", Name: "Platform"},
+			{Type: schemas.EntityTypeCustomer, ID: "cust-1", Name: "ACME"},
+		},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 
@@ -3788,4 +3790,3 @@ func TestEntityName(t *testing.T) {
 	assert.Empty(t, store.EntityName(customerRef("team-1")), "ids are only unique within a type")
 	assert.Empty(t, store.EntityName(teamRef("")))
 }
-
