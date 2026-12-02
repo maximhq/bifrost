@@ -2930,6 +2930,67 @@ func TestPostLLMHookInterruptedStreamKeepsProviderResponseID(t *testing.T) {
 	}
 }
 
+// TestPostLLMHookInterruptedPassthroughStreamKeepsProviderResponseID is the passthrough form: a
+// forwarded chunk carries the ID the provider's stream observer has read so far, and the stream
+// is then cancelled, so no final response is ever built.
+func TestPostLLMHookInterruptedPassthroughStreamKeepsProviderResponseID(t *testing.T) {
+	store := newTestStore(t)
+	disabled := true
+	plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	const requestID = "req-interrupted-passthrough-stream"
+	const responseID = "resp_9f8e7d6c5b4a"
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
+	if _, _, err = plugin.PreLLMHook(ctx, &schemas.BifrostRequest{
+		RequestType: schemas.PassthroughStreamRequest,
+		PassthroughRequest: &schemas.BifrostPassthroughRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-5",
+			Method:   "POST",
+			Path:     "/v1/responses",
+		},
+	}); err != nil {
+		t.Fatalf("PreLLMHook() error = %v", err)
+	}
+
+	extra := schemas.BifrostResponseExtraFields{RequestType: schemas.PassthroughStreamRequest, Provider: schemas.OpenAI, PassthroughPath: "/v1/responses"}
+	for _, chunk := range []*schemas.BifrostPassthroughResponse{
+		{StatusCode: 200, Body: []byte("data: {\"type\":\"response.created\"}\n\n"), ExtraFields: extra},
+		{StatusCode: 200, Body: []byte("data: {\"type\":\"response.output_text.delta\"}\n\n"), ResponseID: responseID, ExtraFields: extra},
+	} {
+		if _, _, err = plugin.PostLLMHook(ctx, &schemas.BifrostResponse{PassthroughResponse: chunk}, nil); err != nil {
+			t.Fatalf("PostLLMHook(chunk) error = %v", err)
+		}
+	}
+
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	cancelled := &schemas.BifrostError{
+		Error:       &schemas.ErrorField{Message: "context canceled"},
+		ExtraFields: schemas.BifrostErrorExtraFields{RequestType: schemas.PassthroughStreamRequest, Provider: schemas.OpenAI},
+	}
+	if _, _, err = plugin.PostLLMHook(ctx, nil, cancelled); err != nil {
+		t.Fatalf("PostLLMHook(terminal) error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	row, err := store.FindByID(context.Background(), requestID)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if row.Status == "success" {
+		t.Fatalf("expected a non-success status for an interrupted stream, got %q", row.Status)
+	}
+	if row.ProviderResponseID == nil || *row.ProviderResponseID != responseID {
+		t.Fatalf("provider_response_id = %v, want %q", row.ProviderResponseID, responseID)
+	}
+}
+
 // TestEvictedStreamKeepsProviderResponseIDThroughCancellation covers a stream that idles past
 // pendingLogTTL after the provider named its response and is cancelled afterwards. The evicted
 // partial row must carry the ID, and the reconciling update from the terminal call, which runs

@@ -8850,6 +8850,7 @@ func (provider *OpenAIProvider) PassthroughStream(
 			EndsStream:       EndsOpenAIPassthroughStream,
 			Observe:          observer.Observe,
 			Finalize:         observer.Finalize,
+			ResponseID:       observer.ResponseID,
 		},
 	), nil
 }

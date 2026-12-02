@@ -3938,6 +3938,12 @@ func (provider *AzureProvider) PassthroughStream(
 					openaiObserver.Finalize(final)
 				}
 			},
+			ResponseID: func() string {
+				if openaiObserver != nil {
+					return openaiObserver.ResponseID()
+				}
+				return ""
+			},
 		},
 	), nil
 }

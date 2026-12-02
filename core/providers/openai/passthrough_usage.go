@@ -185,6 +185,13 @@ func (o *OpenAIPassthroughStreamObserver) Finalize(resp *schemas.BifrostPassthro
 	resp.ResponseID = o.responseID
 }
 
+// ResponseID returns the ID the stream has named so far, or "" before it has. It is the
+// PassthroughStreamParams.ResponseID hook, which stamps the ID on forwarded chunks so it survives
+// a stream that ends without a final response.
+func (o *OpenAIPassthroughStreamObserver) ResponseID() string {
+	return o.responseID
+}
+
 // EndsOpenAIPassthroughStream reports whether a passthrough SSE event ends a Responses API stream.
 // Chat Completions chunks carry no top-level type, so they never match.
 func EndsOpenAIPassthroughStream(event []byte) bool {

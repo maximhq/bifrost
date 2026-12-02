@@ -5305,6 +5305,7 @@ func (provider *VertexProvider) PassthroughStream(
 		return gemini.ExtractGeminiPassthroughUsage(req.Path, req.Body, event)
 	}
 	var finalize func(*schemas.BifrostPassthroughResponse)
+	var responseID func() string
 	switch PassthroughWireFormat(req.Path) {
 	case schemas.Anthropic:
 		messagesUsage := &anthropic.AnthropicPassthroughStreamUsage{}
@@ -5319,6 +5320,7 @@ func (provider *VertexProvider) PassthroughStream(
 		observer := openai.NewOpenAIPassthroughStreamObserver(req.Method, req.Path, req.Body)
 		observe, finalize = observer.Observe, observer.Finalize
 		hasUsage = observer.HasInfo
+		responseID = observer.ResponseID
 	default:
 		if gemini.IsInteractionsPassthroughPath(req.Path) {
 			observer := gemini.NewInteractionsStreamObserver(req)
@@ -5341,6 +5343,7 @@ func (provider *VertexProvider) PassthroughStream(
 			HasUsage:            hasUsage,
 			Observe:             observe,
 			Finalize:            finalize,
+			ResponseID:          responseID,
 		},
 	), nil
 }
