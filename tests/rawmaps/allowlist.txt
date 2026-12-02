@@ -50,8 +50,8 @@ syncmap	core/providers/utils	fasthttpRoundTripper.schemes	core: OSS core cannot 
 pkgsyncmap	core/providers/utils	fetchClients	core: OSS core cannot import livestore
 pkgsyncmap	core/providers/utils	requestContexts	core: OSS core cannot import livestore
 pkgsyncmap	core/providers/utils	streamPreambles	core: OSS core cannot import livestore
-pkgsyncmap	core/providers/utils/awsauth	assumeRoleProviders	core: OSS core cannot import livestore; registry: AWS AssumeRole credential cache per role+source, built on first use
-pkgsyncmap	core/providers/utils/awsauth	defaultChainProviders	core: OSS core cannot import livestore; registry: AWS default-chain credential cache per region, built on first use
+pkgsyncmap	core/providers/utils/awsauth	assumeRoleProviders	core: OSS core cannot import livestore; AWS AssumeRole credential provider per role and source credential, built on first use
+pkgsyncmap	core/providers/utils/awsauth	defaultChainProviders	core: OSS core cannot import livestore; AWS default-chain credential provider per region, built on first use and dropped when a fetch fails
 syncmap	core/providers/utils/tokencache	Cache.slots	core: OSS core cannot import livestore
 syncmap	core/providers/vertex	VertexProvider.tokenSources	core: OSS core cannot import livestore
 atomicmaps	core/relay	Manager.endpoints	decided: compiled relay endpoints, a handle map
@@ -122,18 +122,6 @@ lockedmap	framework/warp	ManagementCatalog.narrowed	config: built once from the 
 lockedmap	framework/warp	chartRegistry.charts	registry: chart specs registered at boot
 pkgsyncmap	framework/warp	managementWritePrompts	handle: prompt text built from code, one per combination of write kinds
 lockedmap	framework/webhooks	Dispatcher.perEndpoint	inflight: deliveries in flight per endpoint
-lockedmap	plugins/governance	LocalGovernanceStore.LastDBUsagesBudgets	fake: test hook exposing last DB-side budget baseline applied, for baseline-delta assertions
-lockedmap	plugins/governance	LocalGovernanceStore.LastDBUsagesRequestsRateLimits	fake: test hook exposing last DB-side request rate-limit baseline applied
-lockedmap	plugins/governance	LocalGovernanceStore.LastDBUsagesTokensRateLimits	fake: test hook exposing last DB-side token rate-limit baseline applied
-lockedmap	plugins/governance	LocalGovernanceStore.budgetResetGens	fake: test hook exposing per-budget reset-generation counters, for inline-reset assertions
-syncmap	plugins/governance	LocalGovernanceStore.budgets	inflight: in-memory peer-sync state for budget records, populated by CreateVirtualKeyInMemory and cleared by Delete
-syncmap	plugins/governance	LocalGovernanceStore.customers	inflight: in-memory peer-sync state for customer records mirroring broadcast state
-syncmap	plugins/governance	LocalGovernanceStore.providers	inflight: in-memory peer-sync state for provider-level config, used by status checks
-lockedmap	plugins/governance	LocalGovernanceStore.rateLimitResetGens	fake: test hook exposing per-rate-limit reset-generation counters, for inline-reset assertions
-syncmap	plugins/governance	LocalGovernanceStore.rateLimits	inflight: in-memory peer-sync state for rate-limit records, populated by CreateVirtualKeyInMemory and cleared by Delete
-syncmap	plugins/governance	LocalGovernanceStore.teams	inflight: in-memory peer-sync state for team records mirroring broadcast state
-syncmap	plugins/governance	LocalGovernanceStore.vkBudgetIDs	inflight: tracks budget IDs registered per virtual key so DeleteVirtualKeyInMemory can clean them up
-syncmap	plugins/governance	LocalGovernanceStore.vkRateLimitIDs	inflight: tracks rate-limit IDs registered per virtual key so DeleteVirtualKeyInMemory can clean them up
 lockedmap	plugins/governance	UsageTracker.batchBilled	inflight: billing dedupe for batches being reported, dropped when reported
 lockedmap	plugins/governance	UsageTracker.billed	inflight: billing dedupe for requests being reported, dropped when reported
 pkgmap	plugins/governance	datasheetBaseIndex	registry: datasheet base index built once from the embedded datasheet
