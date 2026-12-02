@@ -405,7 +405,7 @@
           "type": "integer",
           "minimum": 1,
           "description": "DEPRECATED: Timeout for individual MCP tool execution in seconds. Use mcp.tool_manager_config.tool_execution_timeout.",
-          "default": 30
+          "default": 180
         },
         "mcp_code_mode_binding_level": {
           "type": "string",

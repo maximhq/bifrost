@@ -595,8 +595,11 @@ func (c *MCPToolManagerConfig) UnmarshalJSON(data []byte) error {
 }
 
 const (
-	DefaultMaxAgentDepth        = 10
-	DefaultToolExecutionTimeout = 30 * time.Second
+	DefaultMaxAgentDepth = 10
+	// DefaultToolExecutionTimeout bounds one MCP tool call when neither tool_manager_config nor
+	// the client sets a timeout. Tools backed by mail, SSH or remote build servers routinely run
+	// past 30s; 3 minutes still bounds a hung server.
+	DefaultToolExecutionTimeout = 180 * time.Second
 
 	// Byte bounds on forwarded instructions. A gateway aggregating tens of upstreams can
 	// otherwise hand every caller an unbounded prefix, which on the inference path is billed

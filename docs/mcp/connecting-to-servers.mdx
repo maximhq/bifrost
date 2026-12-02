@@ -557,7 +557,7 @@ Tool-manager behaviour is configured once and applies to every MCP server. Three
 
 | Field                      | Type             | Default | Description                                                                                                                  |
 | -------------------------- | ---------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `tool_execution_timeout`   | integer / string | `30`    | Tool-call upstream timeout. Integer = seconds, string = Go duration (e.g. `"2m"`).                                           |
+| `tool_execution_timeout`   | integer / string | `180`   | Tool-call upstream timeout. Integer = seconds, string = Go duration (e.g. `"2m"`).                                           |
 | `max_agent_depth`          | integer          | `10`    | Maximum recursion depth in [agent mode](./agent-mode).                                                                       |
 | `code_mode_binding_level`  | string           | —       | `"server"` or `"tool"` — controls how tools are exposed in the [code-mode](./code-mode) VFS.                                 |
 | `disable_auto_tool_inject` | boolean          | `false` | When `true`, MCP tools are not auto-injected into requests; callers must opt in via `x-bf-mcp-include-tools` (for LLM calls) |

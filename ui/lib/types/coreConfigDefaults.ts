@@ -30,7 +30,7 @@ export const DefaultCoreConfig: CoreConfig = {
 		convert_decision_to_responses: false,
 	},
 	mcp_agent_depth: 10,
-	mcp_tool_execution_timeout: 30,
+	mcp_tool_execution_timeout: 180,
 	mcp_code_mode_binding_level: "server",
 	mcp_tool_sync_interval: 10,
 	mcp_disable_auto_tool_inject: false,
