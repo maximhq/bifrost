@@ -48,10 +48,12 @@ func TestProviderMemoInvalidatesOnWrite(t *testing.T) {
 	}
 }
 
-// TestProviderMemoSkipsEmptyResults pins that unknown models are never cached:
-// model strings are client-controlled, so caching misses would let junk names
-// grow the memo.
-func TestProviderMemoSkipsEmptyResults(t *testing.T) {
+// TestProviderMemoKeepsEmptyResultsBriefly pins that a name no provider serves is answered from the
+// memo, so repeated requests naming it do not ask every provider again, but only for
+// catalogNegativeTTL: model strings are client-controlled, so misses kept for the generation would
+// let invented names grow the memo. A provider with nothing to serve is kept the same way, and a
+// write that lets a provider serve the name is seen at once.
+func TestProviderMemoKeepsEmptyResultsBriefly(t *testing.T) {
 	liveModels, kc := stateStoresForTest(t)
 	kc.Replace(map[schemas.ModelProvider][]schemas.Key{
 		schemas.OpenAI: {{ID: "k1", Enabled: ptrBool(true), Models: schemas.WhiteList{"gpt-4o"}}},
@@ -64,11 +66,33 @@ func TestProviderMemoSkipsEmptyResults(t *testing.T) {
 	}
 	withTestCaches(t, mc)
 
+	keptBriefly := func(what string, expiry func() (time.Time, bool)) {
+		t.Helper()
+		at, expires := expiry()
+		if !expires || at.After(time.Now().Add(catalogNegativeTTL)) {
+			t.Fatalf("%s: expiry %v (expires %v), want within catalogNegativeTTL", what, at, expires)
+		}
+	}
+
 	if got := mc.GetProvidersForModel("junk-model-xyz"); len(got) != 0 {
 		t.Fatalf("expected no providers for junk model, got %v", got)
 	}
-	if _, cached := mc.providersForModel.Get("junk-model-xyz"); cached {
-		t.Fatalf("empty result was cached")
+	if _, cached := mc.providersForModel.Get("junk-model-xyz"); !cached {
+		t.Fatalf("empty providers answer was not kept")
+	}
+	keptBriefly("providers for junk-model-xyz", func() (time.Time, bool) { return mc.providersForModel.Expiry("junk-model-xyz") })
+
+	if got := mc.GetModelsForProvider(schemas.Anthropic); len(got) != 0 {
+		t.Fatalf("expected no models for anthropic, got %v", got)
+	}
+	if _, cached := mc.modelsForProvider.Get(string(schemas.Anthropic)); !cached {
+		t.Fatalf("empty models answer was not kept")
+	}
+	keptBriefly("models for anthropic", func() (time.Time, bool) { return mc.modelsForProvider.Expiry(string(schemas.Anthropic)) })
+
+	kc.SetProvider(schemas.OpenAI, []schemas.Key{{ID: "k1", Enabled: ptrBool(true), Models: schemas.WhiteList{"gpt-4o", "junk-model-xyz"}}})
+	if got := mc.GetProvidersForModel("junk-model-xyz"); !slices.Equal(got, []schemas.ModelProvider{schemas.OpenAI}) {
+		t.Fatalf("GetProvidersForModel(junk-model-xyz) after the write = %v, want [openai]", got)
 	}
 }
 
