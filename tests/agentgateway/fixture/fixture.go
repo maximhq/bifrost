@@ -6,6 +6,7 @@ import (
 	"iter"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -225,6 +226,27 @@ type Server struct {
 	gate    chan struct{}
 	once    sync.Once
 	headers atomic.Pointer[http.Header]
+
+	recordAuthorizations bool
+	authorizationsMu     sync.Mutex
+	authorizations       []string
+}
+
+// Option configures a fixture server.
+type Option func(*Server)
+
+// WithAuthorizationLog records the Authorization header of every protocol
+// call, read back with Authorizations.
+func WithAuthorizationLog() Option {
+	return func(s *Server) { s.recordAuthorizations = true }
+}
+
+// Authorizations returns the Authorization header of every protocol call
+// received so far, in order; empty unless started WithAuthorizationLog.
+func (s *Server) Authorizations() []string {
+	s.authorizationsMu.Lock()
+	defer s.authorizationsMu.Unlock()
+	return slices.Clone(s.authorizations)
 }
 
 // ReleaseCheckpoint lets a held stream proceed to its second checkpoint. Call
@@ -234,7 +256,7 @@ func (s *Server) ReleaseCheckpoint() { s.once.Do(func() { close(s.gate) }) }
 // Start serves the lifecycle fixture on bind (for example "127.0.0.1:0") and
 // advertises host in its Agent Card so a gateway that cannot reach loopback can
 // still dial it. Close shuts the listener down.
-func Start(bind, host string) (*Server, error) {
+func Start(bind, host string, options ...Option) (*Server, error) {
 	listener, err := net.Listen("tcp", bind)
 	if err != nil {
 		return nil, fmt.Errorf("listen for lifecycle fixture: %w", err)
@@ -257,12 +279,20 @@ func Start(bind, host string) (*Server, error) {
 		),
 	)
 	server := &Server{CardURL: baseURL + a2asrv.WellKnownAgentCardPath, gate: gate}
+	for _, option := range options {
+		option(server)
+	}
 	jsonrpc := a2asrv.NewJSONRPCHandler(handler)
 	mux := http.NewServeMux()
 	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(publicCard))
 	mux.Handle("/jsonrpc", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		headers := r.Header.Clone()
 		server.headers.Store(&headers)
+		if server.recordAuthorizations {
+			server.authorizationsMu.Lock()
+			server.authorizations = append(server.authorizations, r.Header.Get("Authorization"))
+			server.authorizationsMu.Unlock()
+		}
 		jsonrpc.ServeHTTP(w, r)
 	}))
 	server.server = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}

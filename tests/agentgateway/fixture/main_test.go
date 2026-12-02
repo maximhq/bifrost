@@ -3,6 +3,8 @@ package fixture
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -170,4 +172,48 @@ func messageTextFromParts(parts a2a.ContentParts) string {
 		return ""
 	}
 	return parts[0].Text()
+}
+
+// A server started WithAuthorizationLog records the Authorization header of
+// every protocol call in order; one started without it records none.
+func TestAuthorizationLogRecordsEveryProtocolCall(t *testing.T) {
+	call := func(t *testing.T, server *Server, authorization string) {
+		t.Helper()
+		endpoint := strings.TrimSuffix(server.CardURL, a2asrv.WellKnownAgentCardPath) + "/jsonrpc"
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"missing"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		if authorization != "" {
+			request.Header.Set("Authorization", authorization)
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+	}
+
+	logged, err := Start("127.0.0.1:0", "127.0.0.1", WithAuthorizationLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logged.Close() })
+	call(t, logged, "Bearer first")
+	call(t, logged, "")
+	call(t, logged, "Bearer second")
+	if got, want := logged.Authorizations(), []string{"Bearer first", "", "Bearer second"}; !slices.Equal(got, want) {
+		t.Fatalf("Authorizations() = %q, want %q", got, want)
+	}
+
+	plain, err := Start("127.0.0.1:0", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = plain.Close() })
+	call(t, plain, "Bearer ignored")
+	if got := plain.Authorizations(); len(got) != 0 {
+		t.Fatalf("Authorizations() without the option = %q, want none", got)
+	}
 }
