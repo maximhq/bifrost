@@ -2058,6 +2058,9 @@ func (m *Manager) fetchOAuthAccessToken(ctx context.Context, auth *schemas.Upstr
 	if err != nil {
 		return "", time.Time{}, err
 	}
+	if transport, ok := tokenClient.Transport.(*credentialTransport); ok {
+		transport.acceptAny2xx = true
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("create OAuth token request: %w", err)
@@ -2069,7 +2072,7 @@ func (m *Manager) fetchOAuthAccessToken(ctx context.Context, auth *schemas.Upstr
 	}
 	defer resp.Body.Close()
 	defer tokenClient.CloseIdleConnections()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return "", time.Time{}, fmt.Errorf("acquire OAuth access token: unexpected HTTP status %s", resp.Status)
 	}
 	var tokenResponse struct {
@@ -2203,6 +2206,14 @@ type credentialTransport struct {
 	networkPolicy outboundPolicy
 	policyValid   func() bool
 	allowedOrigin func(*url.URL) bool
+	acceptAny2xx  bool // only set by fetchOAuthAccessToken; A2A clients keep 200-only
+}
+
+func (t *credentialTransport) acceptsStatus(code int) bool {
+	if t.acceptAny2xx {
+		return code >= http.StatusOK && code < http.StatusMultipleChoices
+	}
+	return code == http.StatusOK
 }
 
 // RoundTrip sanitizes and credentials the outbound request. For HTTP+JSON, a
@@ -2247,7 +2258,7 @@ func (t *credentialTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	if capture != nil && resp != nil && resp.Body != nil {
 		resp.Body = &captureReadCloser{ReadCloser: resp.Body, capture: capture, expected: resp.ContentLength}
 	}
-	if err == nil && resp != nil && resp.StatusCode != http.StatusOK && clone.Method == http.MethodPost && !isHTTPJSONErrorResponse(clone, resp) {
+	if err == nil && resp != nil && !t.acceptsStatus(resp.StatusCode) && clone.Method == http.MethodPost && !isHTTPJSONErrorResponse(clone, resp) {
 		if capture != nil {
 			// Closing the HTTP body interrupts a stalled read. Capture must not
 			// delay a status-only SDK error indefinitely just to record its body.
