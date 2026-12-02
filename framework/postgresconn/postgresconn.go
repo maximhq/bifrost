@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +25,13 @@ import (
 )
 
 const defaultPasswordCommandTimeout = 10 * time.Second
+
+// connectCheckTimeout bounds the reachability check Open runs on a new pool.
+// pgx sets no connect timeout unless the DSN carries connect_timeout, so a
+// server that accepts TCP but never finishes the handshake (a hung proxy, a
+// half-dead instance) would otherwise stall startup indefinitely. A var so tests
+// can shorten it.
+var connectCheckTimeout = 10 * time.Second
 
 // defaultPasswordCommandCacheTTL is how long a resolved password is reused before
 // the command is run again. Without caching the command runs on every new physical
@@ -260,15 +268,32 @@ func BuildDSN(config *Config) string {
 // pool does not: configstore and logstore build their migration DSN by forcing
 // default_query_exec_mode=simple_protocol, and that is how Open tells the two
 // apart (see runtimeSessionSettingsSQL).
-func Open(dsn string, config *Config, logger gormlogger.Interface) (*gorm.DB, error) {
+//
+// Open checks the database is reachable before returning, bounded by ctx and by
+// connectCheckTimeout, whichever ends first. gorm's own automatic ping is turned
+// off because it runs with context.Background() and so ignores both.
+func Open(ctx context.Context, dsn string, config *Config, logger gormlogger.Interface) (*gorm.DB, error) {
 	sessionSQL, err := runtimeSessionSettingsSQL(dsn, config)
 	if err != nil {
 		return nil, err
 	}
 	if config.PasswordCommand == nil && sessionSQL == "" {
-		return gorm.Open(postgres.New(postgres.Config{DSN: dsn}), &gorm.Config{
-			Logger: logger,
+		db, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn}), &gorm.Config{
+			Logger:               logger,
+			DisableAutomaticPing: true,
 		})
+		if err != nil {
+			return nil, err
+		}
+		sqlDB, err := db.DB()
+		if err != nil {
+			return nil, err
+		}
+		if err := pingWithTimeout(ctx, sqlDB); err != nil {
+			_ = sqlDB.Close()
+			return nil, err
+		}
+		return db, nil
 	}
 
 	pgxConfig, err := pgx.ParseConfig(dsn)
@@ -302,7 +327,25 @@ func Open(dsn string, config *Config, logger gormlogger.Interface) (*gorm.DB, er
 	}
 	connector := stdlib.GetConnector(*pgxConfig, options...)
 	sqlDB := sql.OpenDB(poolConnector{connector})
+	if err := pingWithTimeout(ctx, sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, err
+	}
 	return openGormFromSQLDB(sqlDB, logger)
+}
+
+// pingWithTimeout opens one connection on sqlDB to check the database is
+// reachable, giving up when ctx ends or after connectCheckTimeout.
+func pingWithTimeout(ctx context.Context, sqlDB *sql.DB) error {
+	pingCtx, cancel := context.WithTimeout(ctx, connectCheckTimeout)
+	defer cancel()
+	if err := sqlDB.PingContext(pingCtx); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return fmt.Errorf("failed to reach postgres within %s: %w", connectCheckTimeout, err)
+		}
+		return fmt.Errorf("failed to reach postgres: %w", err)
+	}
+	return nil
 }
 
 // poolConnector opens a pool's connections. The driver it reports carries it,
@@ -435,7 +478,8 @@ func RestoreStatementTimeoutOrDiscard(ctx context.Context, conn rawConn, restore
 // openGormFromSQLDB opens a GORM connection over an existing sql.DB.
 func openGormFromSQLDB(sqlDB *sql.DB, logger gormlogger.Interface) (*gorm.DB, error) {
 	db, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{
-		Logger: logger,
+		Logger:               logger,
+		DisableAutomaticPing: true,
 	})
 	if err != nil {
 		_ = sqlDB.Close()
