@@ -27,9 +27,10 @@ Bifrost has been installed!
 
 {{- else if and .Values.httpRoute.enabled .Values.httpRoute.hostnames }}
 
-1. Access Bifrost through the Gateway (HTTPRoute) at:
+1. Access Bifrost through the Gateway (HTTPRoute), with the scheme of the listener
+   the route attaches to (https on a TLS listener, http otherwise), at:
 {{- range .Values.httpRoute.hostnames }}
-   https://{{ . }}{{ $basePath }}
+   {{ . }}{{ $basePath }}
 {{- end }}
 
 {{- else if eq .Values.service.type "LoadBalancer" }}
