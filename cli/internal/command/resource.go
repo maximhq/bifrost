@@ -464,6 +464,7 @@ var resourceRegistry = map[string]resourceDescriptor{
 		"update":             {Method: http.MethodPut, Path: "/api/agents/{name}", Auth: client.AuthManagement, Arguments: []string{"name"}, AcceptsBody: true, NeedsBody: true},
 		"delete":             {Method: http.MethodDelete, Path: "/api/agents/{name}", Auth: client.AuthManagement, Arguments: []string{"name"}, Destructive: true},
 		"inspect":            {Method: http.MethodPost, Path: "/api/agents/inspect", Auth: client.AuthManagement, AcceptsBody: true, NeedsBody: true},
+		"inspect-saved":      {Method: http.MethodPost, Path: "/api/agents/{name}/inspect", Auth: client.AuthManagement, Arguments: []string{"name"}, AcceptsBody: true, NeedsBody: true},
 		"push-configs":       {Method: http.MethodGet, Path: "/api/agents/push-configs", Auth: client.AuthManagement},
 		"delete-push-config": {Method: http.MethodDelete, Path: "/api/agents/push-configs/{agent}/{task}/{config}", Auth: client.AuthManagement, Arguments: []string{"agent", "task", "config"}, Destructive: true},
 	}},

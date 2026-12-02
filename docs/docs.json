@@ -1399,6 +1399,7 @@
                   "PUT /api/agents/{name}",
                   "DELETE /api/agents/{name}",
                   "POST /api/agents/inspect",
+                  "POST /api/agents/{name}/inspect",
                   "GET /api/agents/push-configs",
                   "DELETE /api/agents/push-configs/{agent}/{task}/{config}",
                   "GET /api/agents/history",
