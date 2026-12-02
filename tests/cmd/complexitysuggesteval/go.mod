@@ -3,7 +3,7 @@ module github.com/maximhq/bifrost/tests/cmd/complexitysuggesteval
 go 1.27.4
 
 replace (
-	github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261102181017-b7da3bc145a1
+	github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261201222051-03f9d89f8289
 	github.com/maximhq/bifrost/core => ../../../core
 	github.com/maximhq/bifrost/framework => ../../../framework
 	github.com/maximhq/bifrost/plugins/governance => ../../../plugins/governance
