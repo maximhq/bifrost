@@ -186,9 +186,9 @@ func TestModelScoreIndexFetch_WalksPagesAndFallsBackToFreeEndpoint(t *testing.T)
 		fmt.Fprint(w, scorePage((page-1)*200, 200, page, 3))
 	})
 
-	rows, err := idx.fetch()
-	if err != nil {
-		t.Fatalf("fetch must succeed through the free endpoint: %v", err)
+	rows, complete, err := idx.fetch()
+	if err != nil || !complete {
+		t.Fatalf("fetch must complete through the free endpoint: complete=%v err=%v", complete, err)
 	}
 	if len(rows) != 600 {
 		t.Fatalf("every page must be collected, got %d rows", len(rows))
@@ -201,10 +201,25 @@ func TestModelScoreIndexFetch_WalksPagesAndFallsBackToFreeEndpoint(t *testing.T)
 
 func TestModelScoreIndexRefresh_PublishesFullPayloadAndIgnoresShortOne(t *testing.T) {
 	idx := newTestScoreIndex(t, map[string]modelScore{"claude-opus-5": testScore(54.1, 47.3, 59.1)})
-	rows := 3
+	idx.fetchedAt = time.Time{}
+	rows, totalPages, failPage := 3, 1, 0
 	serveScores(t, idx, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, scorePage(0, rows, 1, 1))
+		page := 1
+		fmt.Sscanf(r.URL.Query().Get("page"), "%d", &page)
+		if page == failPage {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		fmt.Fprint(w, scorePage((page-1)*rows, rows, page, totalPages))
 	})
+	recorded := func() time.Time {
+		idx.mu.Lock()
+		defer idx.mu.Unlock()
+		if idx.refreshing {
+			t.Fatalf("refresh must clear the refreshing flag")
+		}
+		return idx.fetchedAt
+	}
 
 	idx.refresh()
 	if _, ok := idx.scores.Get("claude-opus-5"); !ok {
@@ -213,20 +228,30 @@ func TestModelScoreIndexRefresh_PublishesFullPayloadAndIgnoresShortOne(t *testin
 	if _, ok := idx.scores.Get("slug-0"); ok {
 		t.Fatalf("rows from a short payload must not be published")
 	}
+	if !recorded().IsZero() {
+		t.Fatalf("a short payload must not count as a refresh")
+	}
 
-	rows = aaScoresMinRows
+	// Page 2 of 2 fails: page 1 is published, but the walk is not fresh.
+	rows, totalPages, failPage = aaScoresMinRows, 2, 2
 	idx.refresh()
 	if got := idx.benchmarksFor("slug-63", nil); got == nil || got.Intelligence == nil || *got.Intelligence != 63 {
-		t.Fatalf("a full payload must be published, got %#v", got)
+		t.Fatalf("the pages read before a failure must be published, got %#v", got)
+	}
+	if !recorded().IsZero() {
+		t.Fatalf("a partial walk must not count as a refresh")
+	}
+
+	failPage = 0
+	idx.refresh()
+	if got := idx.benchmarksFor("slug-127", nil); got == nil || got.Intelligence == nil || *got.Intelligence != 127 {
+		t.Fatalf("a full walk must be published, got %#v", got)
 	}
 	if _, ok := idx.scores.Get("claude-opus-5"); !ok {
 		t.Fatalf("rows missing from a refresh stay until their expiry")
 	}
-	idx.mu.Lock()
-	fetchedAt, refreshing := idx.fetchedAt, idx.refreshing
-	idx.mu.Unlock()
-	if refreshing || time.Since(fetchedAt) > time.Minute {
-		t.Fatalf("a successful refresh must be recorded, fetchedAt=%v refreshing=%v", fetchedAt, refreshing)
+	if recorded().IsZero() {
+		t.Fatalf("a complete refresh must be recorded")
 	}
 }
 
@@ -368,7 +393,7 @@ func TestModelScoreIndexFetch_RejectsOversizedPage(t *testing.T) {
 	serveScores(t, idx, func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"data":[{"slug":"%s"}]}`, strings.Repeat("a", aaScoresMaxPageBytes))
 	})
-	if _, err := idx.fetch(); err == nil {
+	if _, _, err := idx.fetch(); err == nil {
 		t.Fatalf("a page over %d bytes must be rejected", aaScoresMaxPageBytes)
 	}
 }

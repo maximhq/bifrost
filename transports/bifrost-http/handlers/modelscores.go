@@ -293,9 +293,11 @@ func (idx *modelScoreIndex) ensureFresh() {
 
 // refresh fetches the score catalog and writes it to the table. A short
 // payload is a stub, a truncated mirror or an intercepted transport: it is
-// discarded and the rows already stored stay in place.
+// discarded and the rows already stored stay in place. A walk that lost a
+// later page publishes what it read but does not count as fresh, so the next
+// list-models request after aaScoresRetryWait tries again.
 func (idx *modelScoreIndex) refresh() {
-	rows, err := idx.fetch()
+	rows, complete, err := idx.fetch()
 	switch {
 	case err != nil:
 		logger.Warn("model capability scores: refresh failed, keeping stored scores: %v", err)
@@ -305,11 +307,14 @@ func (idx *modelScoreIndex) refresh() {
 		for key, score := range rows {
 			idx.scores.Put(key, score)
 		}
+		if !complete {
+			logger.Warn("model capability scores: a later page failed, published %d scored models and will retry", len(rows))
+		}
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	idx.refreshing = false
-	if err == nil && len(rows) >= aaScoresMinRows {
+	if err == nil && complete && len(rows) >= aaScoresMinRows {
 		idx.fetchedAt = time.Now()
 	}
 }
@@ -338,8 +343,8 @@ type aaPagination struct {
 }
 
 // fetch reads every page of the score catalog. The rows map is working state
-// of this one refresh.
-func (idx *modelScoreIndex) fetch() (map[string]modelScore, error) {
+// of this one refresh; complete is false when a later page failed.
+func (idx *modelScoreIndex) fetch() (rows map[string]modelScore, complete bool, err error) {
 	baseURL := idx.url
 	payload, err := idx.fetchPage(baseURL, 1)
 	// 403 means the key is valid but its tier does not cover this endpoint;
@@ -349,9 +354,9 @@ func (idx *modelScoreIndex) fetch() (map[string]modelScore, error) {
 		payload, err = idx.fetchPage(baseURL, 1)
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	rows := scoreRowsFromPayload(payload)
+	rows = scoreRowsFromPayload(payload)
 	// aaScoresMaxPages bounds the walk so a publisher-side pagination bug
 	// cannot spin the refresh.
 	for page := 2; page <= aaScoresMaxPages && morePages(payload, page); page++ {
@@ -359,7 +364,7 @@ func (idx *modelScoreIndex) fetch() (map[string]modelScore, error) {
 		if err != nil {
 			// Keep the pages already collected: a partial catalog still beats
 			// none, and the row floor rejects a truncated first page.
-			break
+			return rows, false, nil
 		}
 		for key, score := range scoreRowsFromPayload(next) {
 			if _, seen := rows[key]; !seen {
@@ -368,7 +373,7 @@ func (idx *modelScoreIndex) fetch() (map[string]modelScore, error) {
 		}
 		payload = next
 	}
-	return rows, nil
+	return rows, true, nil
 }
 
 func morePages(payload *aaModelsResponse, next int) bool {
