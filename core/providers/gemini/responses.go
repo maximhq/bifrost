@@ -5077,17 +5077,65 @@ func isAssistantPrefillMessage(msg *schemas.ResponsesMessage) bool {
 	return true
 }
 
-// trimTrailingAssistantPrefill drops the trailing run of assistant prefill turns so the
-// conversation ends on a user turn. Returns messages unchanged when the model declares prefill
-// support via the datasheet (ModelCaps.SupportsAssistantPrefill), which no Gemini model does
-// today -- the hook exists so a future model can opt back in without a code change.
+// isUnsignedTrailingReasoning reports whether msg is a standalone reasoning item carrying no
+// thought signature. During streaming, Bifrost emits a completed reasoning item per thought
+// part before the turn finishes; if the stream drops mid-thought, a Responses client that
+// persisted those output_item.done items retries with input ending on unsigned reasoning items.
+// Unlike signed thought blocks (which carry EncryptedContent / Signature and must be replayed
+// verbatim), trailing unsigned reasoning has no signature and no following user or tool turn,
+// so Gemini/Vertex rejects the request with 400 "Requests ending with a model turn are not
+// supported."
+func isUnsignedTrailingReasoning(msg *schemas.ResponsesMessage) bool {
+	if msg.Type == nil || *msg.Type != schemas.ResponsesMessageTypeReasoning {
+		return false
+	}
+	if msg.ResponsesToolMessage != nil {
+		return false
+	}
+	if msg.ResponsesReasoning != nil && msg.ResponsesReasoning.EncryptedContent != nil && *msg.ResponsesReasoning.EncryptedContent != "" {
+		return false
+	}
+	if msg.Content != nil {
+		for _, block := range msg.Content.ContentBlocks {
+			if block.Signature != nil && *block.Signature != "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// trimTrailingAssistantPrefill drops the trailing run of assistant prefill turns and unsigned
+// trailing reasoning items so the conversation ends on a user or tool turn. Signed reasoning
+// turns and trailing function calls are preserved. Returns messages unchanged when the model
+// declares prefill support via the datasheet (ModelCaps.SupportsAssistantPrefill), which no
+// Gemini model does today -- the hook exists so a future model can opt back in without a code
+// change.
 func trimTrailingAssistantPrefill(messages []schemas.ResponsesMessage, caps schemas.ModelCaps) []schemas.ResponsesMessage {
 	if caps.SupportsAssistantPrefill(false) {
 		return messages
 	}
 	trimmed := len(messages)
-	for trimmed > 0 && isAssistantPrefillMessage(&messages[trimmed-1]) {
-		trimmed--
+	trimmedReasoning := false
+	for trimmed > 0 {
+		last := &messages[trimmed-1]
+		if isAssistantPrefillMessage(last) {
+			trimmed--
+			continue
+		}
+		if isUnsignedTrailingReasoning(last) {
+			trimmed--
+			trimmedReasoning = true
+			continue
+		}
+		break
+	}
+	// Never trim a reasoning-only input down to an empty slice; fall back to plain prefill trim.
+	if trimmed == 0 && trimmedReasoning {
+		trimmed = len(messages)
+		for trimmed > 0 && isAssistantPrefillMessage(&messages[trimmed-1]) {
+			trimmed--
+		}
 	}
 	return messages[:trimmed]
 }
@@ -5308,6 +5356,11 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 			}
 
 			if len(parts) > 0 {
+				// Flush pending function responses before appending a model reasoning turn
+				// so tool outputs stay paired immediately after their function calls.
+				if len(pendingFunctionResponseParts) > 0 {
+					flushFunctionResponses()
+				}
 				contents = append(contents, Content{
 					Parts: parts,
 					Role:  "model",
@@ -5568,11 +5621,6 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 					}
 					pendingFunctionResponseParts = append(pendingFunctionResponseParts, part)
 
-					// If this is the last message, flush pending responses
-					if i == len(messages)-1 && len(pendingFunctionResponseParts) > 0 {
-						flushFunctionResponses()
-					}
-
 					continue // Skip normal content handling
 				}
 			}
@@ -5612,6 +5660,10 @@ func convertResponsesMessagesToGeminiContents(messages []schemas.ResponsesMessag
 			}
 			contents = append(contents, content)
 		}
+	}
+
+	if len(pendingFunctionResponseParts) > 0 {
+		flushFunctionResponses()
 	}
 
 	return contents, systemInstruction, nil
