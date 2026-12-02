@@ -8002,8 +8002,8 @@ const FAIL24 = folder("FAIL-24 State filter and failure record shape", "Setup: a
 
 // toolsListMethods is a fleet server's tools/list count, read from its control response.
 const toolsListMethods = "((pm.response.json().counters.methods || {})['tools/list'] || 0)";
-const toolsListAtMost = (varName, n) => A.custom(`at most ${n} tools/list since the fault`, [
-  `pm.expect(${toolsListMethods} - Number(pm.collectionVariables.get(${lit(varName)})), 'body: ' + pm.response.text()).to.be.within(1, ${n});`,
+const toolsListAtMost = (varName, n) => A.custom(`four to ${n} tools/list since the fault`, [
+  `pm.expect(${toolsListMethods} - Number(pm.collectionVariables.get(${lit(varName)})), 'body: ' + pm.response.text()).to.be.within(4, ${n});`,
 ]);
 const failureMentions = (text) => A.custom(`last_failure.message mentions ${lit(text)}`, [
   `pm.expect((pm.response.json().clients[0].last_failure || {}).message, 'body: ' + pm.response.text()).to.include(${lit(text)});`,
@@ -8024,8 +8024,8 @@ const FAIL29 = folder("FAIL-29 A failing tools/list in a sticky client's health 
     { pre: waitForClient("fail-29-a", "c.state === 'unstable'", 56) }),
   mockGet("FAIL-29", "alpha", "the check sent one tools/list per probe attempt: four, plus at most three from the reconnect it started", [toolsListAtMost("fail29_lists", 7)]),
   mockPost("FAIL-29", "alpha", "faults/clear", "setup: alpha answers tools/list again"),
-  getClient("FAIL-29", "fail-29-a", "the client recovers within 60s and its failure record is cleared", [clientState("healthy"), noLastFailure, toolNamesAre(["add_tool", "echo_tool"])],
-    { pre: waitForClient("fail-29-a", "c.state === 'healthy'", 240) }),
+  getClient("FAIL-29", "fail-29-a", "the client recovers within 40s and its failure record is cleared", [clientState("healthy"), noLastFailure, toolNamesAre(["add_tool", "echo_tool"])],
+    { pre: waitForClient("fail-29-a", "c.state === 'healthy'", 160) }),
   deleteClient("FAIL-29", "fail-29-a"),
 ]);
 
