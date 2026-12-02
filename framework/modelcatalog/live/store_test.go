@@ -469,3 +469,21 @@ func newTestStore(t testing.TB) *Store {
 	}
 	return s
 }
+
+// TestProvidersListsEachProviderOnce pins that Providers names every provider with an entry once,
+// whatever keys and modes it has entries for, in sorted order.
+func TestProvidersListsEachProviderOnce(t *testing.T) {
+	s := newTestStore(t)
+	upsertFiltered(s, openai, "k1", []string{"gpt-4o"})
+	upsertUnfiltered(s, openai, "k1", []string{"gpt-4o"})
+	upsertFiltered(s, openai, "k2", []string{"gpt-4o-mini"})
+	upsertFiltered(s, anthropic, "k1", []string{"claude"})
+
+	if got := s.Providers(); !slices.Equal(got, []schemas.ModelProvider{anthropic, openai}) {
+		t.Fatalf("Providers() = %v, want [anthropic openai]", got)
+	}
+	s.InvalidateProvider(anthropic)
+	if got := s.Providers(); !slices.Equal(got, []schemas.ModelProvider{openai}) {
+		t.Fatalf("Providers() after invalidating anthropic = %v, want [openai]", got)
+	}
+}
