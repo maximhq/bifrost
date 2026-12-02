@@ -481,3 +481,35 @@ func TestClientCredentialsAccepts2xxTokenResponses(t *testing.T) {
 	require.ErrorContains(t, err, "the token response has no access_token")
 	assert.Equal(t, 1, calls)
 }
+
+func BenchmarkCallTokenEndpoint(b *testing.B) {
+	body := []byte(`{"access_token":"bench-access-token","token_type":"Bearer","expires_in":3600}`)
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{name: "200_Token", status: http.StatusOK},
+		{name: "201_Token", status: http.StatusCreated},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write(body)
+			}))
+			defer server.Close()
+
+			provider := &OAuth2Provider{retryBaseDelay: time.Millisecond}
+			form := url.Values{"grant_type": {"client_credentials"}}
+			ctx := context.Background()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, err := provider.callTokenEndpoint(ctx, server.URL+"/token", form); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

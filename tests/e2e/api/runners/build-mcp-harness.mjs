@@ -12323,7 +12323,8 @@ const AUTH66 = folder("AUTH-66 OAuth client credentials", `Setup: ${ALLOWLIST_TE
   ] }),
   mockPost("AUTH-66", "auth66c", "auth/revoke", "setup: revoke cc-201-tok-b so Bifrost refreshes and receives 201 invalid_grant", { token: "cc-201-tok-b" }),
   execTool("AUTH-66", "execute when refresh answers 201 invalid_grant refuses the call", "auth66_201-echo_tool", [
-    A.custom("tool call is refused with invalid_grant", ["pm.expect(pm.response.text(), 'body: ' + pm.response.text()).to.include('invalid_grant');"]),
+    A.status(400),
+    A.msgContains("the token endpoint refused the client credentials of MCP client auth66_201: invalid_grant"),
   ]),
   deleteClient("AUTH-66", "auth66-201"),
   deleteClient("AUTH-66", "auth66-s"), deleteClient("AUTH-66", "auth66-p"), deleteClient("AUTH-66", "auth66-k"),
