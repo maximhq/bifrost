@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"testing"
+	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
@@ -27,7 +28,7 @@ func TestVKUpstreamHealthFiltersReachablePairsAndFoldsStaticLimits(t *testing.T)
 		}},
 	}}
 
-	got := vkUpstreamHealth(snapshot, configs, false, nil, nil, canonicalModelConfigMatch, literalModelAccess, nil)
+	got := vkUpstreamHealth(time.Now(), snapshot, configs, false, nil, nil, canonicalModelConfigMatch, literalModelAccess, nil)
 	if len(got) != 2 || got[0].Model != "claude-a" || got[1].Model != "claude-b" {
 		t.Fatalf("expected only the reachable anthropic pairs, got %+v", got)
 	}
@@ -37,7 +38,7 @@ func TestVKUpstreamHealthFiltersReachablePairsAndFoldsStaticLimits(t *testing.T)
 	if got[1].EffectiveRemainingFraction != 0.25 {
 		t.Fatalf("expected the per-model request limit (25%% left) to bound the pair, got %v", got[1].EffectiveRemainingFraction)
 	}
-	if len(vkUpstreamHealth(snapshot, nil, false, nil, nil, canonicalModelConfigMatch, literalModelAccess, nil)) != 0 {
+	if len(vkUpstreamHealth(time.Now(), snapshot, nil, false, nil, nil, canonicalModelConfigMatch, literalModelAccess, nil)) != 0 {
 		t.Fatal("a key with no provider configs reaches nothing")
 	}
 }
@@ -56,11 +57,11 @@ func TestVKUpstreamHealthAllowAllProvidersReachesUnnamedProviders(t *testing.T) 
 		AllowAllKeys:      true,
 		BlacklistedModels: schemas.BlackList{"claude-blocked"},
 	}}
-	got := vkUpstreamHealth(snapshot, configs, true, nil, nil, canonicalModelConfigMatch, literalModelAccess, nil)
+	got := vkUpstreamHealth(time.Now(), snapshot, configs, true, nil, nil, canonicalModelConfigMatch, literalModelAccess, nil)
 	if len(got) != 2 || got[0].Model != "gpt-x" || got[1].Model != "claude-a" {
 		t.Fatalf("expected the unnamed provider and the named provider's allowed model, got %+v", got)
 	}
-	if got := vkUpstreamHealth(snapshot, nil, true, nil, nil, canonicalModelConfigMatch, literalModelAccess, nil); len(got) != 3 {
+	if got := vkUpstreamHealth(time.Now(), snapshot, nil, true, nil, nil, canonicalModelConfigMatch, literalModelAccess, nil); len(got) != 3 {
 		t.Fatalf("a key allowing all providers with no configs reaches every pair, got %+v", got)
 	}
 }
@@ -85,7 +86,7 @@ func TestVKUpstreamHealthFoldsLimitsTheMatcherGoverns(t *testing.T) {
 	match := func(configModel string, _ *string, _ schemas.ModelProvider, model string, _ schemas.WhiteList) bool {
 		return configModel == "gpt-4o" && model == "gpt-4o-2024-08-06"
 	}
-	got := vkUpstreamHealth(snapshot, configs, false, models, nil, match, literalModelAccess, nil)
+	got := vkUpstreamHealth(time.Now(), snapshot, configs, false, models, nil, match, literalModelAccess, nil)
 	if len(got) != 2 || got[0].EffectiveRemainingFraction != 0 || got[1].EffectiveRemainingFraction != 1 {
 		t.Fatalf("expected the exhausted gpt-4o budget to bound only its dated model, got %+v", got)
 	}
@@ -110,7 +111,7 @@ func TestVKUpstreamHealthMatchesThroughTheConfigsKeys(t *testing.T) {
 		// key-opus maps claude-sonnet to opus; key-sonnet does not.
 		return configModel == "opus" && provider == schemas.Bedrock && keyIDs.IsAllowed("key-opus")
 	}
-	got := vkUpstreamHealth(snapshot, configs, true, models, nil, match, literalModelAccess, nil)
+	got := vkUpstreamHealth(time.Now(), snapshot, configs, true, models, nil, match, literalModelAccess, nil)
 	if len(got) != 2 || got[0].EffectiveRemainingFraction != 1 {
 		t.Fatalf("expected the key-sonnet route to keep its capacity, got %+v", got)
 	}
@@ -128,7 +129,7 @@ func TestVKUpstreamHealthFoldsProviderScopedLimitWithoutProviderConfig(t *testin
 		{Provider: schemas.Azure, Model: "gpt-4o", Status: schemas.UpstreamHealthDegraded, Available: true, EffectiveRemainingFraction: 1},
 	}
 	models := []quotaModelUsage{{ModelName: "gpt-4o", Provider: schemas.Ptr("openai"), Budgets: []configstoreTables.TableBudget{{MaxLimit: 10, CurrentUsage: 10}}}}
-	got := vkUpstreamHealth(snapshot, nil, true, models, nil, canonicalModelConfigMatch, literalModelAccess, nil)
+	got := vkUpstreamHealth(time.Now(), snapshot, nil, true, models, nil, canonicalModelConfigMatch, literalModelAccess, nil)
 	if len(got) != 2 || got[0].EffectiveRemainingFraction != 0 || got[1].EffectiveRemainingFraction != 1 {
 		t.Fatalf("expected the exhausted openai/gpt-4o limit to bound only the openai pair, got %+v", got)
 	}
@@ -146,7 +147,7 @@ func TestVKUpstreamHealthSkipsDenyAllProviderConfig(t *testing.T) {
 		{Provider: "openai", AllowedModels: schemas.WhiteList{"*"}},
 		{Provider: "anthropic", AllowedModels: schemas.WhiteList{"*"}, Keys: []configstoreTables.TableKey{{KeyID: "key-1"}}},
 	}
-	got := vkUpstreamHealth(snapshot, configs, true, nil, nil, canonicalModelConfigMatch, literalModelAccess, nil)
+	got := vkUpstreamHealth(time.Now(), snapshot, configs, true, nil, nil, canonicalModelConfigMatch, literalModelAccess, nil)
 	if len(got) != 1 || got[0].Provider != schemas.Anthropic {
 		t.Fatalf("expected only the provider whose config allows a key, got %+v", got)
 	}
@@ -165,7 +166,7 @@ func TestVKUpstreamHealthKeylessProviderIgnoresKeyRestriction(t *testing.T) {
 		{Provider: "openai", AllowedModels: schemas.WhiteList{"*"}},
 	}
 	keyless := func(provider schemas.ModelProvider) bool { return provider == keylessProvider }
-	got := vkUpstreamHealth(snapshot, configs, false, nil, nil, canonicalModelConfigMatch, literalModelAccess, keyless)
+	got := vkUpstreamHealth(time.Now(), snapshot, configs, false, nil, nil, canonicalModelConfigMatch, literalModelAccess, keyless)
 	if len(got) != 1 || got[0].Provider != keylessProvider {
 		t.Fatalf("expected only the keyless provider's pair, got %+v", got)
 	}
@@ -192,11 +193,11 @@ func TestVKUpstreamHealthDecidesModelsThroughTheAccessCheck(t *testing.T) {
 		target := targets[model]
 		return keyIDs.IsAllowed("key-1") && allowed.IsAllowed(target) && !blacklisted.IsBlocked(target)
 	}
-	got := vkUpstreamHealth(snapshot, configs, false, nil, nil, canonicalModelConfigMatch, access, nil)
+	got := vkUpstreamHealth(time.Now(), snapshot, configs, false, nil, nil, canonicalModelConfigMatch, access, nil)
 	if len(got) != 1 || got[0].Model != "friendly" {
 		t.Fatalf("expected the alias whose target is allowed to stay and the blacklisted target's alias to go, got %+v", got)
 	}
-	if got := vkUpstreamHealth(snapshot, configs, false, nil, nil, canonicalModelConfigMatch, literalModelAccess, nil); len(got) != 0 {
+	if got := vkUpstreamHealth(time.Now(), snapshot, configs, false, nil, nil, canonicalModelConfigMatch, literalModelAccess, nil); len(got) != 0 {
 		t.Fatalf("expected name-only matching to drop both aliases, got %+v", got)
 	}
 }
@@ -210,8 +211,44 @@ func TestVKUpstreamHealthFoldsProviderWideLimitWithoutProviderConfig(t *testing.
 		{Provider: schemas.Azure, Model: "gpt-4o", Status: schemas.UpstreamHealthDegraded, Available: true, EffectiveRemainingFraction: 1},
 	}
 	providerWide := []quotaModelUsage{{ModelName: configstoreTables.ModelConfigAllModels, Provider: schemas.Ptr("openai"), Budgets: []configstoreTables.TableBudget{{MaxLimit: 10, CurrentUsage: 10}}}}
-	got := vkUpstreamHealth(snapshot, nil, true, nil, providerWide, canonicalModelConfigMatch, literalModelAccess, nil)
+	got := vkUpstreamHealth(time.Now(), snapshot, nil, true, nil, providerWide, canonicalModelConfigMatch, literalModelAccess, nil)
 	if len(got) != 2 || got[0].EffectiveRemainingFraction != 0 || got[1].EffectiveRemainingFraction != 1 {
 		t.Fatalf("expected the exhausted openai \"*\" limit to bound only the openai pair, got %+v", got)
+	}
+}
+
+// A limit whose reset window has closed no longer limits inference, even before the reset sweep
+// zeroes its usage, so it must not hold effective_remaining_fraction at 0. A limit in an open
+// window still does, and a rate limit's token and request counters are judged separately.
+func TestVKUpstreamHealthIgnoresLimitsWhoseWindowClosed(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	// Hourly windows start on the half hour (09:30 + n h), so the current one opened at 11:30.
+	created := now.Add(-150 * time.Minute)
+	hour := "1h"
+	maxTokens, maxRequests := int64(100), int64(100)
+	closedBudget := configstoreTables.TableBudget{MaxLimit: 10, CurrentUsage: 10, ResetDuration: hour, CreatedAt: created, LastReset: created.Add(time.Hour)}
+	openBudget := configstoreTables.TableBudget{MaxLimit: 10, CurrentUsage: 10, ResetDuration: hour, CreatedAt: created, LastReset: created.Add(2 * time.Hour)}
+	// Tokens are exhausted in a window that closed; requests are half used in the open one.
+	rateLimit := &configstoreTables.TableRateLimit{
+		TokenMaxLimit: &maxTokens, TokenCurrentUsage: 100, TokenResetDuration: &hour, TokenLastReset: created.Add(time.Hour),
+		RequestMaxLimit: &maxRequests, RequestCurrentUsage: 50, RequestResetDuration: &hour, RequestLastReset: created.Add(2 * time.Hour),
+		CreatedAt: created,
+	}
+	snapshot := []schemas.UpstreamHealth{{Provider: schemas.OpenAI, Model: "gpt-4o", Status: schemas.UpstreamHealthDegraded, Available: true, EffectiveRemainingFraction: 1}}
+	for _, tc := range []struct {
+		name      string
+		budgets   []configstoreTables.TableBudget
+		rateLimit *configstoreTables.TableRateLimit
+		want      float64
+	}{
+		{name: "closed budget", budgets: []configstoreTables.TableBudget{closedBudget}, want: 1},
+		{name: "open budget", budgets: []configstoreTables.TableBudget{openBudget}, want: 0},
+		{name: "closed token window, open request window", rateLimit: rateLimit, want: 0.5},
+	} {
+		providerWide := []quotaModelUsage{{ModelName: configstoreTables.ModelConfigAllModels, Provider: schemas.Ptr("openai"), Budgets: tc.budgets, RateLimit: tc.rateLimit}}
+		got := vkUpstreamHealth(now, snapshot, nil, true, nil, providerWide, canonicalModelConfigMatch, literalModelAccess, nil)
+		if len(got) != 1 || got[0].EffectiveRemainingFraction != tc.want {
+			t.Fatalf("%s: expected effective_remaining_fraction %v, got %+v", tc.name, tc.want, got)
+		}
 	}
 }

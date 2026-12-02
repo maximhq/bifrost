@@ -6067,7 +6067,8 @@ func (h *GovernanceHandler) getVirtualKeyQuota(ctx *fasthttp.RequestCtx) {
 		if access == nil {
 			access = literalModelAccess
 		}
-		upstreamHealth = vkUpstreamHealth(source(time.Now()), vk.ProviderConfigs, vk.AllowAllProviders, models, providerWide, match, access, h.keylessProvider)
+		now := time.Now()
+		upstreamHealth = vkUpstreamHealth(now, source(now), vk.ProviderConfigs, vk.AllowAllProviders, models, providerWide, match, access, h.keylessProvider)
 	}
 	// The provider configs' keys are loaded only to resolve key aliases above; the response has
 	// never carried them, and a self-service caller has no use for provider key IDs.

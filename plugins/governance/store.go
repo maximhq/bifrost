@@ -3,6 +3,7 @@ package governance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -2818,8 +2819,18 @@ func (gs *LocalGovernanceStore) GetCustomerName(ctx context.Context, customerID 
 // target makes an immediate re-evaluation return nil, so a target can never be
 // perpetually due (issue #4851 class).
 func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.TableBudget, now time.Time) *time.Time {
+	target, err := budgetResetTargetAt(budget, now)
+	if err != nil {
+		gs.logger.Error("%s", err.Error())
+	}
+	return target
+}
+
+// budgetResetTargetAt is budgetResetTarget without the store: it returns an error, and no
+// target, for a duration that is invalid or not positive, so the store can log it.
+func budgetResetTargetAt(budget *configstoreTables.TableBudget, now time.Time) (*time.Time, error) {
 	if budget == nil || budget.ResetDuration == "" {
-		return nil
+		return nil, nil
 	}
 	// Sub-day durations have no calendar boundary; see rateLimitResetTarget.
 	// WindowStart applies the same guard, so validation here exists purely to
@@ -2827,12 +2838,10 @@ func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.Tabl
 	if !budget.IsCalendarAligned || !configstoreTables.IsCalendarAlignableDuration(budget.ResetDuration) {
 		duration, err := configstoreTables.ParseDuration(budget.ResetDuration)
 		if err != nil {
-			gs.logger.Error("invalid budget reset duration %s: %v", budget.ResetDuration, err)
-			return nil
+			return nil, fmt.Errorf("invalid budget reset duration %s: %v", budget.ResetDuration, err)
 		}
 		if duration <= 0 {
-			gs.logger.Error("non-positive budget reset duration %s: budget will not auto-reset", budget.ResetDuration)
-			return nil
+			return nil, fmt.Errorf("non-positive budget reset duration %s: budget will not auto-reset", budget.ResetDuration)
 		}
 		// WindowStart anchors a rolling window at CreatedAt, or LastReset when it is unset.
 		anchor := budget.CreatedAt
@@ -2841,15 +2850,35 @@ func (gs *LocalGovernanceStore) budgetResetTarget(budget *configstoreTables.Tabl
 		}
 		target := budget.WindowStart(now)
 		if configstoreTables.RollingResetDue(anchor, budget.LastReset, target, duration) {
-			return &target
+			return &target, nil
 		}
-		return nil
+		return nil, nil
 	}
 	target := budget.WindowStart(now)
 	if target.After(budget.LastReset) {
-		return &target
+		return &target, nil
 	}
-	return nil
+	return nil, nil
+}
+
+// BudgetWindowClosed reports whether budget's reset window has closed at now while its usage
+// still counts the closed window (the reset sweep has not run yet). CheckBudget skips such a
+// budget, so its usage does not limit a request; this is the predicate it uses.
+func BudgetWindowClosed(budget *configstoreTables.TableBudget, now time.Time) bool {
+	target, _ := budgetResetTargetAt(budget, now)
+	return target != nil
+}
+
+// RateLimitWindowsClosed reports, for the token and the request counter of rateLimit, whether
+// its reset window has closed at now while the counter still holds the closed window's usage.
+// checkRateLimit skips such a counter; this is the predicate it uses.
+func RateLimitWindowsClosed(rateLimit *configstoreTables.TableRateLimit, now time.Time) (tokens, requests bool) {
+	if rateLimit == nil {
+		return false, false
+	}
+	_, tokens, _ = rateLimitResetDueAt(rateLimit.TokenResetDuration, rateLimit.IsCalendarAligned, rateLimit.CreatedAt, rateLimit.TokenLastReset, now)
+	_, requests, _ = rateLimitResetDueAt(rateLimit.RequestResetDuration, rateLimit.IsCalendarAligned, rateLimit.CreatedAt, rateLimit.RequestLastReset, now)
+	return tokens, requests
 }
 
 // resetExpiredBudgetFromSnapshot applies the local side effects for an expired budget snapshot.
@@ -3017,39 +3046,50 @@ func (gs *LocalGovernanceStore) rateLimitResetTarget(resetDuration *string, cale
 // non-positive duration; checkRateLimit passes false so a misconfigured limit
 // is not logged on every request it checks.
 func (gs *LocalGovernanceStore) rateLimitResetDue(resetDuration *string, calendarAligned bool, anchor, lastReset time.Time, now time.Time, logInvalid bool) (time.Time, bool) {
+	target, due, err := rateLimitResetDueAt(resetDuration, calendarAligned, anchor, lastReset, now)
+	if err != nil && logInvalid {
+		if err == errNonPositiveResetDuration {
+			gs.logger.Error("non-positive rate limit reset duration %s: counter will not auto-reset", *resetDuration)
+		} else {
+			gs.logger.Error("invalid rate limit reset duration %s: %v", *resetDuration, err)
+		}
+	}
+	return target, due
+}
+
+// errNonPositiveResetDuration marks a reset duration that parses but is not positive.
+var errNonPositiveResetDuration = errors.New("non-positive reset duration")
+
+// rateLimitResetDueAt is rateLimitResetDue without the store: it returns the parse error, or
+// errNonPositiveResetDuration, for a duration that cannot reset, so the store can log it.
+func rateLimitResetDueAt(resetDuration *string, calendarAligned bool, anchor, lastReset time.Time, now time.Time) (time.Time, bool, error) {
 	if resetDuration == nil {
-		return time.Time{}, false
+		return time.Time{}, false, nil
 	}
 	if calendarAligned && configstoreTables.IsCalendarAlignableDuration(*resetDuration) {
 		period := configstoreTables.GetCalendarPeriodStart(*resetDuration, now, configstoreTables.QuarterStartNotApplicable)
 		if period.After(lastReset) {
-			return period, true
+			return period, true, nil
 		}
-		return time.Time{}, false
+		return time.Time{}, false, nil
 	}
 	duration, err := configstoreTables.ParseDuration(*resetDuration)
 	if err != nil {
-		if logInvalid {
-			gs.logger.Error("invalid rate limit reset duration %s: %v", *resetDuration, err)
-		}
-		return time.Time{}, false
+		return time.Time{}, false, err
 	}
 	// A non-positive duration would be perpetually due, spinning BumpRateLimitUsage
 	// forever (issue #4851 class); treat it as invalid, same as unparseable.
 	if duration <= 0 {
-		if logInvalid {
-			gs.logger.Error("non-positive rate limit reset duration %s: counter will not auto-reset", *resetDuration)
-		}
-		return time.Time{}, false
+		return time.Time{}, false, errNonPositiveResetDuration
 	}
 	if anchor.IsZero() {
 		anchor = lastReset
 	}
 	target := configstoreTables.RollingWindowStart(anchor, duration, now)
 	if configstoreTables.RollingResetDue(anchor, lastReset, target, duration) {
-		return target, true
+		return target, true, nil
 	}
-	return time.Time{}, false
+	return time.Time{}, false, nil
 }
 
 // rateLimitResetTargets returns reset targets for the token and request counters.

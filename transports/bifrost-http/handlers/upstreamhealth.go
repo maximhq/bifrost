@@ -79,8 +79,9 @@ var allProviderKeys = schemas.WhiteList{"*"}
 // or, when the key allows all providers, through any provider it names no config for: inference
 // grants those with every model. Every pair in the snapshot was dispatched to, so its provider is
 // configured. match decides which per-model limits govern a pair, through the keys the key's
-// provider config allows (every key on a provider granted by allow_all_providers).
-func vkUpstreamHealth(snapshot []schemas.UpstreamHealth, providerConfigs []configstoreTables.TableVirtualKeyProviderConfig, allowAllProviders bool, models, providerWide []quotaModelUsage, match ModelConfigMatcher, access ModelAccessCheck, keyless KeylessProviderCheck) []schemas.UpstreamHealth {
+// provider config allows (every key on a provider granted by allow_all_providers). Limits are
+// read at now, the snapshot's time.
+func vkUpstreamHealth(now time.Time, snapshot []schemas.UpstreamHealth, providerConfigs []configstoreTables.TableVirtualKeyProviderConfig, allowAllProviders bool, models, providerWide []quotaModelUsage, match ModelConfigMatcher, access ModelAccessCheck, keyless KeylessProviderCheck) []schemas.UpstreamHealth {
 	out := make([]schemas.UpstreamHealth, 0, len(snapshot))
 	for _, entry := range snapshot {
 		var pc *configstoreTables.TableVirtualKeyProviderConfig
@@ -107,10 +108,10 @@ func vkUpstreamHealth(snapshot []schemas.UpstreamHealth, providerConfigs []confi
 		}
 		if entry.Available {
 			if pc != nil {
-				entry.EffectiveRemainingFraction = min(entry.EffectiveRemainingFraction, staticRemainingFraction(pc.Budgets, pc.RateLimit))
+				entry.EffectiveRemainingFraction = min(entry.EffectiveRemainingFraction, staticRemainingFraction(pc.Budgets, pc.RateLimit, now))
 				for j := range pc.ModelBudgets {
 					if mb := &pc.ModelBudgets[j]; match(mb.ModelName, &pc.Provider, entry.Provider, entry.Model, keyIDs) {
-						entry.EffectiveRemainingFraction = min(entry.EffectiveRemainingFraction, staticRemainingFraction(mb.Budgets, mb.RateLimit))
+						entry.EffectiveRemainingFraction = min(entry.EffectiveRemainingFraction, staticRemainingFraction(mb.Budgets, mb.RateLimit, now))
 					}
 				}
 			} else {
@@ -118,7 +119,7 @@ func vkUpstreamHealth(snapshot []schemas.UpstreamHealth, providerConfigs []confi
 				// hydrates them into it); without one they live only in the "*" model configs.
 				for j := range providerWide {
 					if w := &providerWide[j]; *w.Provider == string(entry.Provider) {
-						entry.EffectiveRemainingFraction = min(entry.EffectiveRemainingFraction, staticRemainingFraction(w.Budgets, w.RateLimit))
+						entry.EffectiveRemainingFraction = min(entry.EffectiveRemainingFraction, staticRemainingFraction(w.Budgets, w.RateLimit, now))
 					}
 				}
 			}
@@ -127,7 +128,7 @@ func vkUpstreamHealth(snapshot []schemas.UpstreamHealth, providerConfigs []confi
 				// allow_all_providers grants); one that has a provider config is also in
 				// pc.ModelBudgets, and folding it twice changes nothing.
 				if m := &models[j]; (m.Provider == nil || *m.Provider == string(entry.Provider)) && match(m.ModelName, m.Provider, entry.Provider, entry.Model, keyIDs) {
-					entry.EffectiveRemainingFraction = min(entry.EffectiveRemainingFraction, staticRemainingFraction(m.Budgets, m.RateLimit))
+					entry.EffectiveRemainingFraction = min(entry.EffectiveRemainingFraction, staticRemainingFraction(m.Budgets, m.RateLimit, now))
 				}
 			}
 		}
@@ -136,9 +137,11 @@ func vkUpstreamHealth(snapshot []schemas.UpstreamHealth, providerConfigs []confi
 	return out
 }
 
-// staticRemainingFraction is the smallest remaining fraction across budgets and the token and
-// request dimensions of a rate limit; 1 when none is capped.
-func staticRemainingFraction(budgets []configstoreTables.TableBudget, rateLimit *configstoreTables.TableRateLimit) float64 {
+// staticRemainingFraction is the smallest remaining fraction at now across budgets and the token
+// and request dimensions of a rate limit; 1 when none is capped. A budget or counter whose reset
+// window has closed while its usage still counts that window is left out, as inference skips it
+// (governance.BudgetWindowClosed, governance.RateLimitWindowsClosed) until the reset sweep runs.
+func staticRemainingFraction(budgets []configstoreTables.TableBudget, rateLimit *configstoreTables.TableRateLimit, now time.Time) float64 {
 	remaining := 1.0
 	capped := func(used, limit float64) {
 		if limit <= 0 {
@@ -148,13 +151,17 @@ func staticRemainingFraction(budgets []configstoreTables.TableBudget, rateLimit 
 		remaining = min(remaining, max(0, 1-used/limit))
 	}
 	for i := range budgets {
+		if governance.BudgetWindowClosed(&budgets[i], now) {
+			continue
+		}
 		capped(budgets[i].CurrentUsage, budgets[i].EffectiveMaxLimit())
 	}
 	if rateLimit != nil {
-		if rateLimit.TokenMaxLimit != nil {
+		tokensClosed, requestsClosed := governance.RateLimitWindowsClosed(rateLimit, now)
+		if rateLimit.TokenMaxLimit != nil && !tokensClosed {
 			capped(float64(rateLimit.TokenCurrentUsage), float64(*rateLimit.TokenMaxLimit))
 		}
-		if rateLimit.RequestMaxLimit != nil {
+		if rateLimit.RequestMaxLimit != nil && !requestsClosed {
 			capped(float64(rateLimit.RequestCurrentUsage), float64(*rateLimit.RequestMaxLimit))
 		}
 	}

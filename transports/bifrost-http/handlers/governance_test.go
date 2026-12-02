@@ -2477,7 +2477,8 @@ func TestGetVirtualKeyQuota_UpstreamHealthFoldsAllProviderModelLimits(t *testing
 			Scope:     configstoreTables.ModelConfigScopeVirtualKey,
 			ScopeID:   schemas.Ptr("vk-1"),
 			ModelName: "gpt-4o",
-			Budgets:   []configstoreTables.TableBudget{{ID: "b-gpt4o", MaxLimit: 10, CurrentUsage: 10, ResetDuration: "1d"}},
+			// An exhausted budget in its current window (a stored row always has a window start).
+			Budgets: []configstoreTables.TableBudget{{ID: "b-gpt4o", MaxLimit: 10, CurrentUsage: 10, ResetDuration: "1d", CreatedAt: time.Now(), LastReset: time.Now()}},
 		}},
 	}
 	h := &GovernanceHandler{configStore: store}
