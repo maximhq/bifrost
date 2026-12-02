@@ -217,3 +217,51 @@ func TestAuthorizationLogRecordsEveryProtocolCall(t *testing.T) {
 		t.Fatalf("Authorizations() without the option = %q, want none", got)
 	}
 }
+
+// A server told to RejectNext answers that many protocol calls 401 with an
+// invalid_token challenge and records them with their method; later calls run
+// again, and ResetCalls drops the log and any rejection still pending.
+func TestRejectNextAnswersUnauthorizedAndRecordsTheCall(t *testing.T) {
+	server, err := Start("127.0.0.1:0", "127.0.0.1", WithAuthorizationLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	endpoint := strings.TrimSuffix(server.CardURL, a2asrv.WellKnownAgentCardPath) + "/jsonrpc"
+	call := func(t *testing.T, authorization string) (int, string) {
+		t.Helper()
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"missing"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", authorization)
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		return response.StatusCode, response.Header.Get("WWW-Authenticate")
+	}
+
+	server.RejectNext(1)
+	if status, challenge := call(t, "Bearer refused"); status != http.StatusUnauthorized || challenge != `Bearer error="invalid_token"` {
+		t.Fatalf("rejected call = %d %q, want 401 with an invalid_token challenge", status, challenge)
+	}
+	if status, _ := call(t, "Bearer accepted"); status != http.StatusOK {
+		t.Fatalf("call after the rejection = %d, want 200", status)
+	}
+	want := []Call{{Method: "GetTask", Authorization: "Bearer refused"}, {Method: "GetTask", Authorization: "Bearer accepted"}}
+	if got := server.Calls(); !slices.Equal(got, want) {
+		t.Fatalf("Calls() = %+v, want %+v", got, want)
+	}
+
+	server.RejectNext(2)
+	server.ResetCalls()
+	if status, _ := call(t, "Bearer after reset"); status != http.StatusOK {
+		t.Fatalf("call after ResetCalls = %d, want 200: the pending rejections were not dropped", status)
+	}
+	if got := server.Calls(); len(got) != 1 || got[0].Authorization != "Bearer after reset" {
+		t.Fatalf("Calls() after ResetCalls = %+v, want only the call made after it", got)
+	}
+}
