@@ -6753,7 +6753,9 @@ func TestPerUserDiscovery_KeepsToolDetailsResourcesAndPrompts(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, search.Annotations, got.Tools["search"].Annotations)
-	assert.Equal(t, search.MCP, got.Tools["search"].MCP)
+	expectedMetadata := *search.MCP
+	expectedMetadata.HasParamHeaders = schemas.Ptr(false)
+	assert.Equal(t, &expectedMetadata, got.Tools["search"].MCP)
 	require.Len(t, got.Resources, 1)
 	assert.Equal(t, "file:///handbook.md", got.Resources[0].URI)
 	require.Len(t, got.ResourceTemplates, 1)
