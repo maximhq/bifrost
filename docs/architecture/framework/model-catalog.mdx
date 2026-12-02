@@ -56,6 +56,35 @@ The Model Catalog maintains a pool of available models for each provider, popula
 - **Provider Discovery**: Finding all providers that support a specific model with intelligent cross-provider resolution (OpenRouter, Vertex, Groq, Bedrock)
 - **Model Validation**: Checking if a model is allowed for a provider based on allowed models lists (supports provider-prefixed entries)
 
+#### Capability scores on list models
+
+The HTTP gateway can add independent capability scores from [Artificial Analysis](https://artificialanalysis.ai) to every model returned by `GET /v1/models` and `GET /v1/models/{model}`. The feature is off by default: set the `BIFROST_ARTIFICIAL_ANALYSIS_API_KEY` environment variable on the Bifrost process to turn it on.
+
+```bash
+export BIFROST_ARTIFICIAL_ANALYSIS_API_KEY="aa_..."
+```
+
+Scored models then carry a `benchmarks` object:
+
+```json
+{
+  "id": "openai/gpt-4o",
+  "benchmarks": {
+    "intelligence": 41.2,
+    "coding": 33.0,
+    "agentic": 28.4,
+    "output_tokens_per_second": 120.5,
+    "source": "artificialanalysis.ai"
+  }
+}
+```
+
+- Scores are on the publisher's own scale and always name their `source`; compare them only with scores from the same source.
+- An index the publisher has not measured is omitted, never reported as `0`. Models without a score row have no `benchmarks` field.
+- The gateway refreshes the score catalog in the background every six hours (a few requests per refresh, well inside the daily quota), so a list-models request never waits on it. The first request after startup returns no scores yet.
+- If the key's tier does not cover the full endpoint, the gateway falls back to the free endpoint, which serves the headline indices.
+- Without the key, no request is sent to Artificial Analysis and the field is absent.
+
 ### **4. Intelligent Cache Cost Handling**
 
 It integrates with semantic caching to provide accurate cost calculations:
