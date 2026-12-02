@@ -175,6 +175,9 @@ const server = http.createServer((req, res) => {
 			} catch {
 				return send(400, {}, errorBody("invalid JSON body", "invalid_request_error", "invalid_json"));
 			}
+			if (body === null || typeof body !== "object" || Array.isArray(body)) {
+				return send(400, {}, errorBody("request body must be a JSON object", "invalid_request_error", "invalid_body"));
+			}
 			hits[body.model] = (hits[body.model] || 0) + 1;
 			if (req.headers.authorization !== "Bearer test-key") {
 				return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
