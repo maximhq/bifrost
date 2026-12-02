@@ -29,7 +29,7 @@ func (s *StarlarkCodeMode) createReadToolFileTool() schemas.ChatTool {
 			"Each tool can be accessed in code via: serverName.tool_name(param=value). " +
 			"If the compact signature is not enough to understand a tool, use getToolDocs for detailed documentation. " +
 			"Workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode. " +
-			"IMPORTANT: If the response header shows 'Total lines: X (this is the complete file)', " +
+			"IMPORTANT: If the response header shows 'Total lines: X (complete)', " +
 			"do NOT call this tool again with startLine/endLine - you already have the complete file."
 	} else {
 		fileNameDescription = "The virtual filename from listToolFiles in format: servers/<serverName>/<toolName>.pyi (e.g., 'servers/calculator/add.pyi')"
@@ -40,7 +40,7 @@ func (s *StarlarkCodeMode) createReadToolFileTool() schemas.ChatTool {
 			"The tool can be accessed in code via: serverName.tool_name(param=value) using the def name shown in the file. " +
 			"If the compact signature is not enough to understand the tool, use getToolDocs for detailed documentation. " +
 			"Workflow: listToolFiles -> readToolFile -> (optional) getToolDocs -> executeToolCode. " +
-			"IMPORTANT: If the response header shows 'Total lines: X (this is the complete file)', " +
+			"IMPORTANT: If the response header shows 'Total lines: X (complete)', " +
 			"do NOT call this tool again with startLine/endLine - you already have the complete file."
 	}
 
@@ -190,14 +190,13 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 
 	// Generate compact Python signatures
 	fileContent := generateCompactSignatures(matchedClientName, matchedTools, isToolLevel, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
-	lines := strings.Split(fileContent, "\n")
-	totalLines := len(lines)
+	// The generated content ends with a newline; count visible lines, then add
+	// one for the header itself so the number matches what the caller receives.
+	totalLines := strings.Count(strings.TrimSuffix(fileContent, "\n"), "\n") + 2
 
 	// Prepend total lines info so LLM knows the file size upfront
-	fileContent = fmt.Sprintf("# Total lines: %d (this is the complete file, no need to paginate)\n%s", totalLines+1, fileContent)
-	// Recalculate lines after prepending
-	lines = strings.Split(fileContent, "\n")
-	totalLines = len(lines)
+	fileContent = fmt.Sprintf("# Total lines: %d (complete)\n%s", totalLines, strings.TrimSuffix(fileContent, "\n"))
+	lines := strings.Split(fileContent, "\n")
 
 	// Handle line slicing if provided
 	var startLine, endLine *int
@@ -244,7 +243,7 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 		fileContent = strings.Join(selectedLines, "\n")
 	}
 
-	return createToolResponseMessage(toolCall, fileContent, false), nil
+	return createToolResponseMessage(toolCall, fencedText(fileContent, "python"), false), nil
 }
 
 // parseVFSFilePath parses a VFS file path and extracts the server name and optional tool name.

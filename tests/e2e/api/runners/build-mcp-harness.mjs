@@ -2935,14 +2935,16 @@ const INF50 = folder("INF-50 readToolFile errors", `Setup: ${CM_TEXT}.`, [
 
 const INF51 = folder("INF-51 readToolFile success and slicing", `Setup: ${CM_TEXT}.`, [
   ...cmSetup("INF-51"),
-  execBody("INF-51", "readToolFile servers/cm.pyi", toolCall("readToolFile", { fileName: "servers/cm.pyi" }), [A.status(200), noIsError(), A.custom("line 1 is \"# Total lines: N (this is the complete file, no need to paginate)\"", [
-    "var first = pm.response.json().content.split('\\n')[0];",
-    "pm.expect(first, 'body: ' + pm.response.text()).to.match(/^# Total lines: \\d+ \\(this is the complete file, no need to paginate\\)$/);",
-  ]), contentHas("# cm server tools")], { extraTests: ["pm.collectionVariables.set('inf51_line2', pm.response.json().content.split('\\n')[1]);"] }),
+  execBody("INF-51", "readToolFile servers/cm.pyi", toolCall("readToolFile", { fileName: "servers/cm.pyi" }), [A.status(200), noIsError(), A.custom("reply is a python fence whose line 1 is \"# Total lines: N (complete)\" with N the exact line count", [
+    "var lines = pm.response.json().content.split('\\n');",
+    "pm.expect(lines[0], 'body: ' + pm.response.text()).to.equal('```python');",
+    "pm.expect(lines[lines.length - 1]).to.equal('```');",
+    "pm.expect(lines[1]).to.equal('# Total lines: ' + (lines.length - 2) + ' (complete)');",
+  ]), contentHas("# cm server tools")], { extraTests: ["pm.collectionVariables.set('inf51_line2', pm.response.json().content.split('\\n')[2]);"] }),
   meta("INF-51", "readToolFile servers/cm.pyi lines 2 to 2", "readToolFile", { fileName: "servers/cm.pyi", startLine: 2, endLine: 2 }, [A.status(200), A.custom("content is exactly line 2 of the full read", [
     "var c = pm.response.json().content;",
     "pm.expect(c, 'body: ' + pm.response.text()).to.be.a('string').and.not.equal('');",
-    "pm.expect(c).to.equal(pm.collectionVariables.get('inf51_line2'));",
+    "pm.expect(c).to.equal('```python\\n' + pm.collectionVariables.get('inf51_line2') + '\\n```');",
   ])]),
   cmTeardown("INF-51"),
 ]);

@@ -409,6 +409,36 @@ func embeddedResourceText(resource mcp.ResourceContents) string {
 	return "[embedded resource returned by the tool, not shown]"
 }
 
+// fencedText wraps model-facing text in a Markdown code fence. Code mode output
+// is plain text: .pyi comments and listing headers start with "#", which
+// Markdown-rendering clients otherwise draw as headings. The fence never
+// collides with the content because it outgrows every backtick run.
+func fencedText(content, language string) string {
+	content = strings.TrimRight(content, "\n")
+	longest, run := 0, 0
+	for i := range len(content) {
+		if content[i] == '`' {
+			run++
+			if run > longest {
+				longest = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	fence := strings.Repeat("`", max(3, longest+1))
+	return fence + language + "\n" + content + "\n" + fence
+}
+
+// availableServersLine returns the one-line server footer for a failed
+// executeToolCode run, or "" when no server is bound.
+func availableServersLine(serverKeys []string) string {
+	if len(serverKeys) == 0 {
+		return ""
+	}
+	return "\n\nAvailable servers: " + strings.Join(serverKeys, ", ")
+}
+
 // createToolResponseMessage creates a tool response message with the execution result.
 // isError marks the result failed so a CodeMode lookup or sandbox failure is not
 // replayed to the model as a successful answer.
