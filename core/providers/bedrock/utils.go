@@ -1709,9 +1709,36 @@ func applyBedrockThinkingBlockBinding(fields *schemas.OrderedMap, binding *anthr
 	if !ok || (thinking["type"] != "adaptive" && thinking["type"] != "enabled") {
 		return
 	}
+	thinking = maps.Clone(thinking) // the merge copies only the top level; never write into the caller's map
 	thinking["block_binding"] = map[string]any{"prefix_mismatch_behavior": *binding.PrefixMismatchBehavior}
+	fields.Set("thinking", thinking)
 	appendAnthropicBetaToFields(fields, anthropic.AnthropicThinkingBindingControlsBetaHeader)
 }
+
+// applyBedrockDropBlockRetry gives a Converse request, on the retry after a "bound to a
+// different conversation" 400, the "drop_block" binding so the host drops only the bad block.
+// A model that thinks with no thinking config (Fable, Mythos) gets the adaptive default it
+// already ran, since Converse refuses the binding without thinking.type. A caller's own
+// binding is never replaced.
+func applyBedrockDropBlockRetry(ctx *schemas.BifrostContext, req *BedrockConverseRequest, model string) {
+	if req == nil || !anthropic.ThinkingDropBlockRetry(ctx) || !schemas.IsAnthropicModelFamily(ctx, model) {
+		return
+	}
+	if req.AdditionalModelRequestFields == nil {
+		req.AdditionalModelRequestFields = schemas.NewOrderedMap()
+	}
+	raw, ok := req.AdditionalModelRequestFields.Get("thinking")
+	if !ok {
+		req.AdditionalModelRequestFields.Set("thinking", map[string]any{"type": "adaptive"})
+	} else if thinking, isMap := raw.(map[string]any); isMap {
+		if _, set := thinking["block_binding"]; set {
+			return
+		}
+	}
+	applyBedrockThinkingBlockBinding(req.AdditionalModelRequestFields, dropBlockThinkingBinding)
+}
+
+var dropBlockThinkingBinding = &anthropic.AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new(anthropic.AnthropicPrefixMismatchDropBlock)}
 
 // applyBedrockFineGrainedToolStreaming opts a Claude Converse request into
 // fine-grained tool streaming. Without it Claude emits tool input one complete

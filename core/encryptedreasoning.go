@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 
+	"github.com/maximhq/bifrost/core/providers/anthropic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/tidwall/gjson"
@@ -198,6 +199,42 @@ func shouldStripReasoningAfterClientError(err *schemas.BifrostError) bool {
 		return false
 	}
 	return containsAnyMarker(message, reasoningTokenWords)
+}
+
+// shouldRetryThinkingWithDropBlock reports whether a "bound to a different conversation" 400
+// earns one resend of the unchanged request with thinking.block_binding "drop_block", so the
+// host drops only the block whose prefix changed and the turn answers. Unlike stripping every
+// thinking block, the reply is created against the history the client holds, so the next turn
+// carries no new bad block. The client still holds the old one, so each later turn of that
+// session repeats the 400 and this retry. Clients that cannot heal (claude-cli <= 2.1.250,
+// Codex) would otherwise get the same 400 on every turn.
+//
+// It fires once per request, only on a host that takes the binding beta, and never for token
+// counting or a caller that set block_binding itself: that caller asked for the 400.
+// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation
+func shouldRetryThinkingWithDropBlock(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, err *schemas.BifrostError, baseProvider schemas.ModelProvider) bool {
+	if err == nil || err.Error == nil || err.StatusCode == nil || *err.StatusCode != 400 || req == nil ||
+		!strings.Contains(strings.ToLower(err.Error.Message), thinkingPrefixBindingMismatchMarker) ||
+		!anthropic.ProviderFeatures[baseProvider].ThinkingBinding || anthropic.ThinkingDropBlockRetry(ctx) {
+		return false
+	}
+	var rawBody []byte
+	var extraParams map[string]interface{}
+	switch {
+	case req.ResponsesRequest != nil:
+		rawBody = req.ResponsesRequest.RawRequestBody
+		if req.ResponsesRequest.Params != nil {
+			extraParams = req.ResponsesRequest.Params.ExtraParams
+		}
+	case req.ChatRequest != nil:
+		rawBody = req.ChatRequest.RawRequestBody
+		if req.ChatRequest.Params != nil {
+			extraParams = req.ChatRequest.Params.ExtraParams
+		}
+	default:
+		return false
+	}
+	return !anthropic.CallerSetThinkingBlockBinding(ctx, rawBody, extraParams["thinking"])
 }
 
 // isEncryptedReasoningRejection reports whether err is an upstream refusal to accept

@@ -273,6 +273,7 @@
             "minimaxai/minimax-m2-maas",
             "gemini-3.6-flash",
             "claude-fable-5-1",
+            "claude-fable-5-2",
             "gemini-3-pro-image",
             "gemini-3.7-flash",
             "gemini-3.1-flash-lite",
@@ -304,6 +305,7 @@
             "moonshotai/kimi-k2-thinking-maas",
             "minimaxai/minimax-m2-maas",
             "claude-fable-5-1",
+            "claude-fable-5-2",
             "claude-opus-5-5",
             "claude-sonnet-5-5"
           ]

@@ -371414,7 +371414,7 @@
     },
     {
       "name": "390. Prefix-bound thinking reaches the client and binding controls reach Foundry (thinking prefix binding)",
-      "description": "Claude 5.5 binds each signed thinking block to the system prompt, tools and earlier content it was created after. When that prefix changes, the API refuses the block with 400 \"Invalid `signature` in `thinking` block. The block is bound to a different conversation.\" The fail-soft strip-and-retry treated that like a foreign signature: it removed every thinking block and retried, so the client got a 200 whose new block was bound to a prefix with no thinking. The client keeps the blocks it holds and replays that new block after them on the next turn, so every later turn failed again. The refusal now reaches the client on the first attempt with the request untouched; a foreign signature (no \"bound to a different conversation\") keeps the retry.\n\nTwo producers mint a block (native Anthropic shape and a /v1/responses reasoning item). Each consumer replays it under a changed system prompt with thinking.block_binding.prefix_mismatch_behavior \"error\", which makes Sonnet 5.5 return the 400 deterministically, and asserts that 400. Without the fix each consumer returns a stripped 200. /v1/responses forwards the thinking object only with x-bf-passthrough-extra-params.\n\nThe gateway used to remove the field and the beta for these hosts. Foundry, Vertex, Bedrock Mantle and Bedrock take thinking.block_binding with the thinking-binding-controls-2026-08-01 beta. The Foundry, Vertex and Mantle rows send the field and the beta and assert the input_transformations array that only a request carrying both gets back. The typed route renders the response itself when raw-response echo is off (x-bf-send-back-raw-response: false); those rows pin that input_transformations survives that rendering, streamed too, on every host including Bedrock InvokeModel. Bifrost's own /v1/responses returns the array to a caller that sent block_binding; the OpenAI-compatible /openai/v1/responses leaves it out. Bedrock serves the other requests on Converse, which honors the setting but returns no input_transformations, so its rows replay a Bedrock-minted block under a changed system prompt and assert the binding 400 under \"error\" and a 200 under \"drop_block\". The Azure forwarding rows run on Sonnet 5, which takes the setting but has no preserved thinking; the Azure Sonnet 5.5 rows replay a Foundry-minted block under a changed system prompt and assert the binding 400 under \"error\" and a single thinking_dropped entry under \"drop_block\".",
+      "description": "Claude 5.5 binds each signed thinking block to the system prompt, tools and earlier content it was created after. When that prefix changes, the API refuses the block with 400 \"Invalid `signature` in `thinking` block. The block is bound to a different conversation.\" The fail-soft strip-and-retry treated that like a foreign signature: it removed every thinking block and retried, so the client got a 200 whose new block was bound to a prefix with no thinking. The client keeps the blocks it holds and replays that new block after them on the next turn, so every later turn failed again. The refusal now reaches the client on the first attempt with the request untouched; a foreign signature (no \"bound to a different conversation\") keeps the retry.\n\nTwo producers mint a block (native Anthropic shape and a /v1/responses reasoning item). Each consumer replays it under a changed system prompt with thinking.block_binding.prefix_mismatch_behavior \"error\", which makes Sonnet 5.5 return the 400 deterministically, and asserts that 400. Without the fix each consumer returns a stripped 200. /v1/responses forwards the thinking object only with x-bf-passthrough-extra-params.\n\nThe gateway used to remove the field and the beta for these hosts. Foundry, Vertex, Bedrock Mantle and Bedrock take thinking.block_binding with the thinking-binding-controls-2026-08-01 beta. The Foundry, Vertex and Mantle rows send the field and the beta and assert the input_transformations array that only a request carrying both gets back. The typed route renders the response itself when raw-response echo is off (x-bf-send-back-raw-response: false); those rows pin that input_transformations survives that rendering, streamed too, on every host including Bedrock InvokeModel. Bifrost's own /v1/responses returns the array to a caller that sent block_binding; the OpenAI-compatible /openai/v1/responses leaves it out. A caller that sends no block_binding (claude-cli, Codex and other OpenAI-shaped clients cannot) and gets the 400 has the request resent once with prefix_mismatch_behavior \"drop_block\" and its beta; the first attempt is left as sent. Fable 5.2 refuses a bound block by default, so its \"recovers\" rows replay a turn minted on a stripped history and assert a 200 with exactly one thinking_dropped (the client sent no beta, so the report proves the retry), on the Claude Code, typed and /v1/responses routes, streamed too; a caller's own \"error\" still gets the 400. Sonnet and Opus 5.5 allow such a mismatch by default, so their \"answers\" rows only pin that the client gets a 200, and the Bedrock rows pin that a first attempt carries no block_binding. Fable thinks with no thinking object, and the binding is refused without thinking.type, so the \"thinking omitted\" rows pin that the retry sends adaptive thinking with drop_block. Bedrock serves the other requests on Converse, which honors the setting but returns no input_transformations, so its rows replay a Bedrock-minted block under a changed system prompt and assert the binding 400 under \"error\" and a 200 under \"drop_block\". The Azure forwarding rows run on Sonnet 5, which takes the setting but has no preserved thinking; the Azure Sonnet 5.5 rows replay a Foundry-minted block under a changed system prompt and assert the binding 400 under \"error\" and a single thinking_dropped entry under \"drop_block\".",
       "item": [
         {
           "name": "anthropic/claude-sonnet-5-5 /anthropic/v1/messages Claude Code passthrough mints a signed thinking block - thinking prefix binding",
@@ -373869,6 +373869,1688 @@
                 "anthropic",
                 "v1",
                 "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough mints turn 1 on Anthropic for the no-setting retry - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough mints turn 1 on Anthropic for the no-setting retry - thinking prefix binding: returned a signed thinking block', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var content = pm.response.json().content || [];",
+                  "  pm.expect(content.some(function (b) { return b.type === 'thinking' && b.signature; }), 'no signed thinking block: ' + raw.slice(0, 600)).to.equal(true);",
+                  "  var visible = content.filter(function (b) { return b.type !== 'thinking' && b.type !== 'redacted_thinking'; });",
+                  "  pm.expect(visible.length, 'no text to keep once thinking is stripped: ' + raw.slice(0, 600)).to.be.above(0);",
+                  "  pm.collectionVariables.set('prefixBindingFableT1', JSON.stringify(content));",
+                  "  pm.collectionVariables.set('prefixBindingFableT1Stripped', JSON.stringify(visible));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_tokens\":4000,\"system\":\"You are a careful math assistant.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough mints turn 2 on Anthropic with turn 1 thinking stripped - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough mints turn 2 on Anthropic with turn 1 thinking stripped - thinking prefix binding: returned a signed thinking block bound to the stripped history', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var content = pm.response.json().content || [];",
+                  "  pm.expect(content.some(function (b) { return b.type === 'thinking' && b.signature; }), 'no signed thinking block: ' + raw.slice(0, 600)).to.equal(true);",
+                  "  pm.collectionVariables.set('prefixBindingFableT2', JSON.stringify(content));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_tokens\":4000,\"system\":\"You are a careful math assistant.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableT1Stripped}}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough recovers a bound block on Anthropic with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough recovers a bound block on Anthropic with no client setting - thinking prefix binding: the gateway retried with drop_block and the turn answers', function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no setting: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  var dropped = (body.input_transformations || []).filter(function (t) { return t.type === 'thinking_dropped'; });",
+                  "  pm.expect(dropped.length, 'want exactly one thinking block dropped by the drop_block retry (the client sent no beta, so a report proves the retry): ' + JSON.stringify(body.input_transformations)).to.equal(1);",
+                  "  pm.expect(dropped[0].reason, 'dropped for the wrong reason: ' + JSON.stringify(body.input_transformations)).to.equal('prefix_binding_mismatch');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_tokens\":4000,\"system\":\"You are a careful math assistant.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableT1}}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableT2}}},{\"role\":\"user\",\"content\":\"And 1000037? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /anthropic/v1/messages stream Claude Code passthrough recovers a bound block on Anthropic with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-fable-5-2 /anthropic/v1/messages stream Claude Code passthrough recovers a bound block on Anthropic with no client setting - thinking prefix binding: the stream completes after the drop_block retry', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  pm.expect(raw, 'stream never completed: ' + raw.slice(-600)).to.include('message_stop');",
+                  "  pm.expect(raw, 'stream reported a failure: ' + raw.slice(0, 600)).to.not.match(/response\\.failed|event: error|bound to a different conversation/);",
+                  "  pm.expect(raw, 'no thinking_dropped report, so the drop_block retry did not run: ' + raw.slice(0, 600)).to.include('thinking_dropped');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_tokens\":4000,\"stream\":true,\"system\":\"You are a careful math assistant.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableT1}}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableT2}}},{\"role\":\"user\",\"content\":\"And 1000037? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /anthropic/v1/messages recovers a bound block on Anthropic with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-fable-5-2 /anthropic/v1/messages recovers a bound block on Anthropic with no client setting - thinking prefix binding: the gateway retried with drop_block and the turn answers', function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no setting: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  var dropped = (body.input_transformations || []).filter(function (t) { return t.type === 'thinking_dropped'; });",
+                  "  pm.expect(dropped.length, 'want exactly one thinking block dropped by the drop_block retry (the client sent no beta, so a report proves the retry): ' + JSON.stringify(body.input_transformations)).to.equal(1);",
+                  "  pm.expect(dropped[0].reason, 'dropped for the wrong reason: ' + JSON.stringify(body.input_transformations)).to.equal('prefix_binding_mismatch');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_tokens\":4000,\"system\":\"You are a careful math assistant.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableT1}}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableT2}}},{\"role\":\"user\",\"content\":\"And 1000037? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough keeps a caller block_binding error with no retry - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('[EXPECT-400] anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough keeps a caller block_binding error with no retry - thinking prefix binding: the caller asked for the 400 and gets it', function () {",
+                  "  pm.expect(pm.response.code, 'want 400; a 200 means the gateway overrode the caller\\'s error setting: ' + raw.slice(0, 600)).to.equal(400);",
+                  "  pm.expect(raw, 'want the prefix binding refusal: ' + raw.slice(0, 600)).to.include('bound to a different conversation');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "thinking-binding-controls-2026-08-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_tokens\":4000,\"system\":\"You are a careful math assistant.\",\"thinking\":{\"type\":\"adaptive\",\"block_binding\":{\"prefix_mismatch_behavior\":\"error\"}},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableT1}}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableT2}}},{\"role\":\"user\",\"content\":\"And 1000037? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /v1/responses mints turn 1 on Anthropic for the no-setting retry - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-fable-5-2 /v1/responses mints turn 1 on Anthropic for the no-setting retry - thinking prefix binding: returned a reasoning item', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var output = pm.response.json().output || [];",
+                  "  pm.expect(output.some(function (o) { return o.type === 'reasoning'; }), 'no reasoning item: ' + raw.slice(0, 600)).to.equal(true);",
+                  "  var visible = output.filter(function (o) { return o.type !== 'reasoning'; });",
+                  "  pm.expect(visible.length, 'no message to keep once reasoning is dropped: ' + raw.slice(0, 600)).to.be.above(0);",
+                  "  pm.collectionVariables.set('prefixBindingFableResp1', JSON.stringify(output).slice(1, -1));",
+                  "  pm.collectionVariables.set('prefixBindingFableResp1Stripped', JSON.stringify(visible).slice(1, -1));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "codex_cli_rs/0.160.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_output_tokens\":4000,\"instructions\":\"You are a careful math assistant.\",\"reasoning\":{\"effort\":\"medium\",\"summary\":\"detailed\"},\"input\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /v1/responses mints turn 2 on Anthropic with turn 1 reasoning dropped - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-fable-5-2 /v1/responses mints turn 2 on Anthropic with turn 1 reasoning dropped - thinking prefix binding: returned a reasoning item bound to the stripped history', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var output = pm.response.json().output || [];",
+                  "  pm.expect(output.some(function (o) { return o.type === 'reasoning'; }), 'no reasoning item: ' + raw.slice(0, 600)).to.equal(true);",
+                  "  pm.collectionVariables.set('prefixBindingFableResp2', JSON.stringify(output).slice(1, -1));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "codex_cli_rs/0.160.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_output_tokens\":4000,\"instructions\":\"You are a careful math assistant.\",\"reasoning\":{\"effort\":\"medium\",\"summary\":\"detailed\"},\"input\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{{prefixBindingFableResp1Stripped}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /v1/responses recovers a bound block on Anthropic with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-fable-5-2 /v1/responses recovers a bound block on Anthropic with no client setting - thinking prefix binding: the gateway retried with drop_block and the turn answers', function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no setting: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  var dropped = (body.input_transformations || []).filter(function (t) { return t.type === 'thinking_dropped'; });",
+                  "  pm.expect(dropped.length, 'want exactly one thinking block dropped by the drop_block retry (the client sent no beta, so a report proves the retry): ' + JSON.stringify(body.input_transformations)).to.equal(1);",
+                  "  pm.expect(dropped[0].reason, 'dropped for the wrong reason: ' + JSON.stringify(body.input_transformations)).to.equal('prefix_binding_mismatch');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "codex_cli_rs/0.160.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_output_tokens\":4000,\"instructions\":\"You are a careful math assistant.\",\"reasoning\":{\"effort\":\"medium\",\"summary\":\"detailed\"},\"input\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{{prefixBindingFableResp1}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"},{{prefixBindingFableResp2}},{\"role\":\"user\",\"content\":\"And 1000037? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /v1/responses stream recovers a bound block on Anthropic with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-fable-5-2 /v1/responses stream recovers a bound block on Anthropic with no client setting - thinking prefix binding: the stream completes after the drop_block retry', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  pm.expect(raw, 'stream never completed: ' + raw.slice(-600)).to.include('response.completed');",
+                  "  pm.expect(raw, 'stream reported a failure: ' + raw.slice(0, 600)).to.not.match(/response\\.failed|event: error|bound to a different conversation/);",
+                  "  pm.expect(raw, 'no thinking_dropped report, so the drop_block retry did not run: ' + raw.slice(0, 600)).to.include('thinking_dropped');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "codex_cli_rs/0.160.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_output_tokens\":4000,\"stream\":true,\"instructions\":\"You are a careful math assistant.\",\"reasoning\":{\"effort\":\"medium\",\"summary\":\"detailed\"},\"input\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{{prefixBindingFableResp1}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"},{{prefixBindingFableResp2}},{\"role\":\"user\",\"content\":\"And 1000037? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough mints turn 1 on Vertex for the no-setting retry - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('vertex/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough mints turn 1 on Vertex for the no-setting retry - thinking prefix binding: returned a signed thinking block', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var content = pm.response.json().content || [];",
+                  "  pm.expect(content.some(function (b) { return b.type === 'thinking' && b.signature; }), 'no signed thinking block: ' + raw.slice(0, 600)).to.equal(true);",
+                  "  var visible = content.filter(function (b) { return b.type !== 'thinking' && b.type !== 'redacted_thinking'; });",
+                  "  pm.expect(visible.length, 'no text to keep once thinking is stripped: ' + raw.slice(0, 600)).to.be.above(0);",
+                  "  pm.collectionVariables.set('prefixBindingVertexFableT1', JSON.stringify(content));",
+                  "  pm.collectionVariables.set('prefixBindingVertexFableT1Stripped', JSON.stringify(visible));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/claude-fable-5-2\",\"max_tokens\":4000,\"system\":\"You are a careful math assistant.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough mints turn 2 on Vertex with turn 1 thinking stripped - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('vertex/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough mints turn 2 on Vertex with turn 1 thinking stripped - thinking prefix binding: returned a signed thinking block bound to the stripped history', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var content = pm.response.json().content || [];",
+                  "  pm.expect(content.some(function (b) { return b.type === 'thinking' && b.signature; }), 'no signed thinking block: ' + raw.slice(0, 600)).to.equal(true);",
+                  "  pm.collectionVariables.set('prefixBindingVertexFableT2', JSON.stringify(content));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/claude-fable-5-2\",\"max_tokens\":4000,\"system\":\"You are a careful math assistant.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingVertexFableT1Stripped}}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough recovers a bound block on Vertex with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('vertex/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough recovers a bound block on Vertex with no client setting - thinking prefix binding: the gateway retried with drop_block and the turn answers', function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no setting: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  var dropped = (body.input_transformations || []).filter(function (t) { return t.type === 'thinking_dropped'; });",
+                  "  pm.expect(dropped.length, 'want exactly one thinking block dropped by the drop_block retry (the client sent no beta, so a report proves the retry): ' + JSON.stringify(body.input_transformations)).to.equal(1);",
+                  "  pm.expect(dropped[0].reason, 'dropped for the wrong reason: ' + JSON.stringify(body.input_transformations)).to.equal('prefix_binding_mismatch');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/claude-fable-5-2\",\"max_tokens\":4000,\"system\":\"You are a careful math assistant.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingVertexFableT1}}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingVertexFableT2}}},{\"role\":\"user\",\"content\":\"And 1000037? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/claude-fable-5-2 /anthropic/v1/messages stream Claude Code passthrough recovers a bound block on Vertex with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('vertex/claude-fable-5-2 /anthropic/v1/messages stream Claude Code passthrough recovers a bound block on Vertex with no client setting - thinking prefix binding: the stream completes after the drop_block retry', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  pm.expect(raw, 'stream never completed: ' + raw.slice(-600)).to.include('message_stop');",
+                  "  pm.expect(raw, 'stream reported a failure: ' + raw.slice(0, 600)).to.not.match(/response\\.failed|event: error|bound to a different conversation/);",
+                  "  pm.expect(raw, 'no thinking_dropped report, so the drop_block retry did not run: ' + raw.slice(0, 600)).to.include('thinking_dropped');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/claude-fable-5-2\",\"max_tokens\":4000,\"stream\":true,\"system\":\"You are a careful math assistant.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingVertexFableT1}}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingVertexFableT2}}},{\"role\":\"user\",\"content\":\"And 1000037? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/claude-fable-5-2 /anthropic/v1/messages recovers a bound block on Vertex with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('vertex/claude-fable-5-2 /anthropic/v1/messages recovers a bound block on Vertex with no client setting - thinking prefix binding: the gateway retried with drop_block and the turn answers', function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no setting: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  var dropped = (body.input_transformations || []).filter(function (t) { return t.type === 'thinking_dropped'; });",
+                  "  pm.expect(dropped.length, 'want exactly one thinking block dropped by the drop_block retry (the client sent no beta, so a report proves the retry): ' + JSON.stringify(body.input_transformations)).to.equal(1);",
+                  "  pm.expect(dropped[0].reason, 'dropped for the wrong reason: ' + JSON.stringify(body.input_transformations)).to.equal('prefix_binding_mismatch');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/claude-fable-5-2\",\"max_tokens\":4000,\"system\":\"You are a careful math assistant.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingVertexFableT1}}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingVertexFableT2}}},{\"role\":\"user\",\"content\":\"And 1000037? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /anthropic/v1/messages Claude Code passthrough answers a changed-system replay on Anthropic with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /anthropic/v1/messages Claude Code passthrough answers a changed-system replay on Anthropic with no client setting - thinking prefix binding: the turn answers', function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no setting: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  (pm.response.json().input_transformations || []).forEach(function (t) { pm.expect(t.reason, 'unexpected input transformation: ' + JSON.stringify(t)).to.equal('prefix_binding_mismatch'); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5-5\",\"max_tokens\":1024,\"system\":\"You are a careful math assistant. Be terse.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":[{{prefixBindingThinkingBlock}},{\"type\":\"text\",\"text\":\"Yes, it is prime.\"}]},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "azure/claude-sonnet-5-5 /anthropic/v1/messages Claude Code passthrough answers a changed-system replay on Foundry with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('azure/claude-sonnet-5-5 /anthropic/v1/messages Claude Code passthrough answers a changed-system replay on Foundry with no client setting - thinking prefix binding: the turn answers', function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no setting: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  (pm.response.json().input_transformations || []).forEach(function (t) { pm.expect(t.reason, 'unexpected input transformation: ' + JSON.stringify(t)).to.equal('prefix_binding_mismatch'); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"azure/claude-sonnet-5-5\",\"max_tokens\":1024,\"system\":\"You are a careful math assistant. Be terse.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":[{{prefixBindingAzureThinkingBlock}},{\"type\":\"text\",\"text\":\"Yes, it is prime.\"}]},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "azure/claude-sonnet-5-5 /anthropic/v1/messages answers a changed-system replay on Foundry with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('azure/claude-sonnet-5-5 /anthropic/v1/messages answers a changed-system replay on Foundry with no client setting - thinking prefix binding: the turn answers', function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no setting: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  (pm.response.json().input_transformations || []).forEach(function (t) { pm.expect(t.reason, 'unexpected input transformation: ' + JSON.stringify(t)).to.equal('prefix_binding_mismatch'); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"azure/claude-sonnet-5-5\",\"max_tokens\":1024,\"system\":\"You are a careful math assistant. Be terse.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":[{{prefixBindingAzureThinkingBlock}},{\"type\":\"text\",\"text\":\"Yes, it is prime.\"}]},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/claude-sonnet-5-5 /anthropic/v1/messages Claude Code passthrough answers a changed-system replay on Vertex with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('vertex/claude-sonnet-5-5 /anthropic/v1/messages Claude Code passthrough answers a changed-system replay on Vertex with no client setting - thinking prefix binding: the turn answers', function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no setting: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  (pm.response.json().input_transformations || []).forEach(function (t) { pm.expect(t.reason, 'unexpected input transformation: ' + JSON.stringify(t)).to.equal('prefix_binding_mismatch'); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/claude-sonnet-5-5\",\"max_tokens\":1024,\"system\":\"You are a careful math assistant. Be terse.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":[{{prefixBindingVertexThinkingBlock}},{\"type\":\"text\",\"text\":\"Yes, it is prime.\"}]},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock_mantle/anthropic.claude-opus-5-5 /anthropic/v1/messages Claude Code passthrough answers a changed-system replay on Bedrock Mantle with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('bedrock_mantle/anthropic.claude-opus-5-5 /anthropic/v1/messages Claude Code passthrough answers a changed-system replay on Bedrock Mantle with no client setting - thinking prefix binding: the turn answers', function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no setting: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  (pm.response.json().input_transformations || []).forEach(function (t) { pm.expect(t.reason, 'unexpected input transformation: ' + JSON.stringify(t)).to.equal('prefix_binding_mismatch'); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock_mantle/anthropic.claude-opus-5-5\",\"max_tokens\":1024,\"system\":\"You are a careful math assistant. Be terse.\",\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":[{{prefixBindingMantleThinkingBlock}},{\"type\":\"text\",\"text\":\"Yes, it is prime.\"}]},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /v1/responses answers a changed-instructions replay on Anthropic with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses answers a changed-instructions replay on Anthropic with no client setting - thinking prefix binding: the turn answers', function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no setting: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  (pm.response.json().input_transformations || []).forEach(function (t) { pm.expect(t.reason, 'unexpected input transformation: ' + JSON.stringify(t)).to.equal('prefix_binding_mismatch'); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "codex_cli_rs/0.160.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5-5\",\"max_output_tokens\":1024,\"instructions\":\"You are a careful math assistant. Be terse.\",\"reasoning\":{\"effort\":\"medium\",\"summary\":\"detailed\"},\"input\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{{prefixBindingResponsesOutput}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-sonnet-5-5 /v1/responses stream answers a changed-instructions replay on Anthropic with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('anthropic/claude-sonnet-5-5 /v1/responses stream answers a changed-instructions replay on Anthropic with no client setting - thinking prefix binding: the stream completes', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  pm.expect(raw, 'stream never completed: ' + raw.slice(-600)).to.include('response.completed');",
+                  "  pm.expect(raw, 'stream reported a failure: ' + raw.slice(0, 600)).to.not.match(/response\\.failed|event: error|bound to a different conversation/);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "codex_cli_rs/0.160.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-sonnet-5-5\",\"max_output_tokens\":1024,\"stream\":true,\"instructions\":\"You are a careful math assistant. Be terse.\",\"reasoning\":{\"effort\":\"medium\",\"summary\":\"detailed\"},\"input\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{{prefixBindingResponsesOutput}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "azure/claude-sonnet-5-5 /v1/responses mints a reasoning item on Foundry for the no-setting replay - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('azure/claude-sonnet-5-5 /v1/responses mints a reasoning item on Foundry for the no-setting replay - thinking prefix binding: returned a reasoning item', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var output = pm.response.json().output || [];",
+                  "  pm.expect(output.some(function (o) { return o.type === 'reasoning'; }), 'no reasoning item to replay: ' + raw.slice(0, 600)).to.equal(true);",
+                  "  pm.collectionVariables.set('prefixBindingAzureResponsesOutput', JSON.stringify(output).slice(1, -1));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "codex_cli_rs/0.160.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"azure/claude-sonnet-5-5\",\"max_output_tokens\":4000,\"instructions\":\"You are a careful math assistant.\",\"reasoning\":{\"effort\":\"medium\",\"summary\":\"detailed\"},\"input\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "azure/claude-sonnet-5-5 /v1/responses answers a changed-instructions replay on Foundry with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('azure/claude-sonnet-5-5 /v1/responses answers a changed-instructions replay on Foundry with no client setting - thinking prefix binding: the turn answers', function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no setting: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  (pm.response.json().input_transformations || []).forEach(function (t) { pm.expect(t.reason, 'unexpected input transformation: ' + JSON.stringify(t)).to.equal('prefix_binding_mismatch'); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "codex_cli_rs/0.160.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"azure/claude-sonnet-5-5\",\"max_output_tokens\":1024,\"instructions\":\"You are a careful math assistant. Be terse.\",\"reasoning\":{\"effort\":\"medium\",\"summary\":\"detailed\"},\"input\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{{prefixBindingAzureResponsesOutput}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "azure/claude-sonnet-5-5 /v1/responses stream answers a changed-instructions replay on Foundry with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('azure/claude-sonnet-5-5 /v1/responses stream answers a changed-instructions replay on Foundry with no client setting - thinking prefix binding: the stream completes', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  pm.expect(raw, 'stream never completed: ' + raw.slice(-600)).to.include('response.completed');",
+                  "  pm.expect(raw, 'stream reported a failure: ' + raw.slice(0, 600)).to.not.match(/response\\.failed|event: error|bound to a different conversation/);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "codex_cli_rs/0.160.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"azure/claude-sonnet-5-5\",\"max_output_tokens\":1024,\"stream\":true,\"instructions\":\"You are a careful math assistant. Be terse.\",\"reasoning\":{\"effort\":\"medium\",\"summary\":\"detailed\"},\"input\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{{prefixBindingAzureResponsesOutput}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses keeps a first attempt free of thinking.block_binding on Bedrock Converse with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/responses keeps a first attempt free of thinking.block_binding on Bedrock Converse with no client setting - thinking prefix binding: Converse carries thinking but no block_binding or its beta', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var rr = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  var fields = (rr || {}).additionalModelRequestFields || {};",
+                  "  pm.expect(fields.thinking, 'no thinking on the wire, so this row tests nothing: ' + JSON.stringify(fields).slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(fields.thinking.block_binding, 'a first attempt carried block_binding; drop_block belongs only on the retry after a binding 400: ' + JSON.stringify(fields).slice(0, 600)).to.equal(undefined);",
+                  "  pm.expect(JSON.stringify(fields.anthropic_beta || []), 'a first attempt carried the binding beta: ' + JSON.stringify(fields.anthropic_beta)).to.not.include('thinking-binding-controls-2026-08-01');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-5-5\",\"max_output_tokens\":512,\"reasoning\":{\"effort\":\"low\"},\"input\":\"Reply with the single word: ok\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions keeps a first attempt free of thinking.block_binding on Bedrock Converse with no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('bedrock/global.anthropic.claude-sonnet-5-5 /v1/chat/completions keeps a first attempt free of thinking.block_binding on Bedrock Converse with no client setting - thinking prefix binding: Converse carries thinking but no block_binding or its beta', function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var rr = (pm.response.json().extra_fields || {}).raw_request;",
+                  "  if (typeof rr === 'string') { rr = JSON.parse(rr); }",
+                  "  var fields = (rr || {}).additionalModelRequestFields || {};",
+                  "  pm.expect(fields.thinking, 'no thinking on the wire, so this row tests nothing: ' + JSON.stringify(fields).slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(fields.thinking.block_binding, 'a first attempt carried block_binding; drop_block belongs only on the retry after a binding 400: ' + JSON.stringify(fields).slice(0, 600)).to.equal(undefined);",
+                  "  pm.expect(JSON.stringify(fields.anthropic_beta || []), 'a first attempt carried the binding beta: ' + JSON.stringify(fields.anthropic_beta)).to.not.include('thinking-binding-controls-2026-08-01');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"bedrock/global.anthropic.claude-sonnet-5-5\",\"max_tokens\":512,\"reasoning_effort\":\"low\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough mints turn 1 with thinking omitted for the retry - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(\"anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough mints turn 1 with thinking omitted for the retry - thinking prefix binding: a signed thinking block came back although no thinking settings were sent\", function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var content = pm.response.json().content || [];",
+                  "  pm.expect(content.some(function (b) { return b.type === 'thinking' && b.signature; }), 'no signed thinking block, so the model did not think by default: ' + raw.slice(0, 600)).to.equal(true);",
+                  "  var visible = content.filter(function (b) { return b.type !== 'thinking' && b.type !== 'redacted_thinking'; });",
+                  "  pm.expect(visible.length, 'no text to keep once thinking is stripped: ' + raw.slice(0, 600)).to.be.above(0);",
+                  "  pm.collectionVariables.set('prefixBindingFableOmitT1', JSON.stringify(content));",
+                  "  pm.collectionVariables.set('prefixBindingFableOmitT1Stripped', JSON.stringify(visible));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_tokens\":4000,\"system\":\"You are a careful math assistant.\",\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough mints turn 2 with thinking omitted on a stripped history - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(\"anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough mints turn 2 with thinking omitted on a stripped history - thinking prefix binding: a signed thinking block came back although no thinking settings were sent\", function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var content = pm.response.json().content || [];",
+                  "  pm.expect(content.some(function (b) { return b.type === 'thinking' && b.signature; }), 'no signed thinking block: ' + raw.slice(0, 600)).to.equal(true);",
+                  "  pm.collectionVariables.set('prefixBindingFableOmitT2', JSON.stringify(content));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_tokens\":4000,\"system\":\"You are a careful math assistant.\",\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableOmitT1Stripped}}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough recovers a bound block with thinking omitted and no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(\"anthropic/claude-fable-5-2 /anthropic/v1/messages Claude Code passthrough recovers a bound block with thinking omitted and no client setting - thinking prefix binding: the gateway retried with adaptive thinking and drop_block, and the turn answers\", function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no thinking settings: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  var dropped = (body.input_transformations || []).filter(function (t) { return t.type === 'thinking_dropped'; });",
+                  "  pm.expect(dropped.length, 'want exactly one thinking block dropped by the drop_block retry: ' + JSON.stringify(body.input_transformations)).to.equal(1);",
+                  "  pm.expect(dropped[0].reason, 'dropped for the wrong reason: ' + JSON.stringify(body.input_transformations)).to.equal('prefix_binding_mismatch');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_tokens\":4000,\"system\":\"You are a careful math assistant.\",\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableOmitT1}}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableOmitT2}}},{\"role\":\"user\",\"content\":\"And 1000037? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /anthropic/v1/messages stream Claude Code passthrough recovers a bound block with thinking omitted and no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(\"anthropic/claude-fable-5-2 /anthropic/v1/messages stream Claude Code passthrough recovers a bound block with thinking omitted and no client setting - thinking prefix binding: the stream completes after the retry\", function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  pm.expect(raw, 'stream never completed: ' + raw.slice(-600)).to.include('message_stop');",
+                  "  pm.expect(raw, 'stream reported a failure: ' + raw.slice(0, 600)).to.not.match(/response\\.failed|event: error|bound to a different conversation/);",
+                  "  pm.expect(raw, 'no thinking_dropped report, so the retry did not run: ' + raw.slice(0, 600)).to.include('thinking_dropped');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "claude-cli/2.1.250 (external, cli)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_tokens\":4000,\"stream\":true,\"system\":\"You are a careful math assistant.\",\"messages\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableOmitT1}}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"},{\"role\":\"assistant\",\"content\":{{prefixBindingFableOmitT2}}},{\"role\":\"user\",\"content\":\"And 1000037? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /v1/responses mints turn 1 with reasoning omitted for the retry - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(\"anthropic/claude-fable-5-2 /v1/responses mints turn 1 with reasoning omitted for the retry - thinking prefix binding: a reasoning item came back although no thinking settings were sent\", function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var output = pm.response.json().output || [];",
+                  "  pm.expect(output.some(function (o) { return o.type === 'reasoning'; }), 'no reasoning item, so the model did not think by default: ' + raw.slice(0, 600)).to.equal(true);",
+                  "  var visible = output.filter(function (o) { return o.type !== 'reasoning'; });",
+                  "  pm.expect(visible.length, 'no message to keep once reasoning is dropped: ' + raw.slice(0, 600)).to.be.above(0);",
+                  "  pm.collectionVariables.set('prefixBindingFableOmitResp1', JSON.stringify(output).slice(1, -1));",
+                  "  pm.collectionVariables.set('prefixBindingFableOmitResp1Stripped', JSON.stringify(visible).slice(1, -1));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "codex_cli_rs/0.160.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_output_tokens\":4000,\"instructions\":\"You are a careful math assistant.\",\"input\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /v1/responses mints turn 2 with reasoning omitted on a stripped history - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(\"anthropic/claude-fable-5-2 /v1/responses mints turn 2 with reasoning omitted on a stripped history - thinking prefix binding: a reasoning item came back although no thinking settings were sent\", function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var output = pm.response.json().output || [];",
+                  "  pm.expect(output.some(function (o) { return o.type === 'reasoning'; }), 'no reasoning item: ' + raw.slice(0, 600)).to.equal(true);",
+                  "  pm.collectionVariables.set('prefixBindingFableOmitResp2', JSON.stringify(output).slice(1, -1));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "codex_cli_rs/0.160.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_output_tokens\":4000,\"instructions\":\"You are a careful math assistant.\",\"input\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{{prefixBindingFableOmitResp1Stripped}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /v1/responses recovers a bound block with reasoning omitted and no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(\"anthropic/claude-fable-5-2 /v1/responses recovers a bound block with reasoning omitted and no client setting - thinking prefix binding: the gateway retried with adaptive thinking and drop_block, and the turn answers\", function () {",
+                  "  pm.expect(raw, 'the binding refusal reached the client although it sent no thinking settings: ' + raw.slice(0, 600)).to.not.include('bound to a different conversation');",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  var body = pm.response.json();",
+                  "  var dropped = (body.input_transformations || []).filter(function (t) { return t.type === 'thinking_dropped'; });",
+                  "  pm.expect(dropped.length, 'want exactly one thinking block dropped by the drop_block retry: ' + JSON.stringify(body.input_transformations)).to.equal(1);",
+                  "  pm.expect(dropped[0].reason, 'dropped for the wrong reason: ' + JSON.stringify(body.input_transformations)).to.equal('prefix_binding_mismatch');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "codex_cli_rs/0.160.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_output_tokens\":4000,\"instructions\":\"You are a careful math assistant.\",\"input\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{{prefixBindingFableOmitResp1}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"},{{prefixBindingFableOmitResp2}},{\"role\":\"user\",\"content\":\"And 1000037? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic/claude-fable-5-2 /v1/responses stream recovers a bound block with reasoning omitted and no client setting - thinking prefix binding",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test(\"anthropic/claude-fable-5-2 /v1/responses stream recovers a bound block with reasoning omitted and no client setting - thinking prefix binding: the stream completes after the retry\", function () {",
+                  "  pm.expect(pm.response.code, 'want 200: ' + raw.slice(0, 600)).to.equal(200);",
+                  "  pm.expect(raw, 'stream never completed: ' + raw.slice(-600)).to.include('response.completed');",
+                  "  pm.expect(raw, 'stream reported a failure: ' + raw.slice(0, 600)).to.not.match(/response\\.failed|event: error|bound to a different conversation/);",
+                  "  pm.expect(raw, 'no thinking_dropped report, so the retry did not run: ' + raw.slice(0, 600)).to.include('thinking_dropped');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "User-Agent",
+                "value": "codex_cli_rs/0.160.0"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"anthropic/claude-fable-5-2\",\"max_output_tokens\":4000,\"stream\":true,\"instructions\":\"You are a careful math assistant.\",\"input\":[{\"role\":\"user\",\"content\":\"Is 1000003 prime? Reason carefully, then answer in one short line.\"},{{prefixBindingFableOmitResp1}},{\"role\":\"user\",\"content\":\"Now is 1000033 prime? Reason carefully, one short line.\"},{{prefixBindingFableOmitResp2}},{\"role\":\"user\",\"content\":\"And 1000037? One short line.\"}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
               ]
             }
           }

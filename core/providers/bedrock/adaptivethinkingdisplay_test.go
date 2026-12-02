@@ -3,6 +3,7 @@ package bedrock
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
@@ -710,5 +711,221 @@ func TestInvokeBody_BlockBinding(t *testing.T) {
 	}
 	if !strings.Contains(providerUtils.GetJSONField(body, "anthropic_beta").Raw, anthropic.AnthropicThinkingBindingControlsBetaHeader) {
 		t.Errorf("anthropic_beta missing %s; body=%s", anthropic.AnthropicThinkingBindingControlsBetaHeader, body)
+	}
+}
+
+// On the retry after a "bound to a different conversation" 400, a Claude Converse request
+// whose caller set no thinking.block_binding gets prefix_mismatch_behavior "drop_block", with
+// its beta in additionalModelRequestFields, on the Responses and chat paths. The first attempt
+// is unchanged, a caller's own setting is kept, and thinking off and non-Claude models get none.
+func TestConverseDropBlockOnRetry(t *testing.T) {
+	binding := func(t *testing.T, req *BedrockConverseRequest) (string, bool) {
+		t.Helper()
+		if req == nil || req.AdditionalModelRequestFields == nil {
+			return "", false
+		}
+		raw, _ := req.AdditionalModelRequestFields.Get("thinking")
+		thinking, _ := raw.(map[string]any)
+		bb, _ := thinking["block_binding"].(map[string]any)
+		betas, _ := req.AdditionalModelRequestFields.Get("anthropic_beta")
+		v, _ := bb["prefix_mismatch_behavior"].(string)
+		return v, strings.Contains(fmt.Sprint(betas), anthropic.AnthropicThinkingBindingControlsBetaHeader)
+	}
+	newCtx := func(retry bool) *schemas.BifrostContext {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if retry {
+			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockRetry, true)
+		}
+		return ctx
+	}
+	native := func(t *testing.T, retry bool, model string, thinking *anthropic.AnthropicThinking) (*schemas.BifrostContext, *schemas.BifrostResponsesRequest) {
+		t.Helper()
+		ctx := newCtx(retry)
+		in := &anthropic.AnthropicMessageRequest{
+			Model:     model,
+			MaxTokens: 4096,
+			Messages: []anthropic.AnthropicMessage{{
+				Role:    anthropic.AnthropicMessageRoleUser,
+				Content: anthropic.AnthropicContent{ContentStr: schemas.Ptr("hi")},
+			}},
+			Thinking: thinking,
+		}
+		if thinking.Type == "adaptive" {
+			in.OutputConfig = &anthropic.AnthropicOutputConfig{Effort: schemas.Ptr("medium")}
+		}
+		req := in.ToBifrostResponsesRequest(ctx)
+		req.Provider = schemas.Bedrock
+		return ctx, req
+	}
+	chat := func(t *testing.T, retry bool, model string) *BedrockConverseRequest {
+		t.Helper()
+		out, err := ToBedrockChatCompletionRequest(newCtx(retry), &schemas.BifrostChatRequest{
+			Provider: schemas.Bedrock,
+			Model:    model,
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+			Params:   &schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr("high")}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	const sonnet55 = "global.anthropic.claude-sonnet-5-5"
+	for _, c := range []struct {
+		name     string
+		retry    bool
+		model    string
+		thinking *anthropic.AnthropicThinking
+		want     string
+	}{
+		{"responses first attempt unchanged", false, sonnet55, &anthropic.AnthropicThinking{Type: "adaptive"}, ""},
+		{"responses retry drops the block", true, sonnet55, &anthropic.AnthropicThinking{Type: "adaptive"}, "drop_block"},
+		{"responses caller error kept on retry", true, sonnet55, &anthropic.AnthropicThinking{Type: "adaptive", BlockBinding: &anthropic.AnthropicThinkingBlockBinding{PrefixMismatchBehavior: new("error")}}, "error"},
+		{"responses thinking disabled gets none", true, "global.anthropic.claude-sonnet-4-6", &anthropic.AnthropicThinking{Type: "disabled"}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, req := native(t, c.retry, c.model, c.thinking)
+			out, err := ToBedrockResponsesRequest(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, beta := binding(t, out); got != c.want || beta != (c.want != "") {
+				t.Fatalf("block_binding = %q, beta = %v; want %q with beta %v", got, beta, c.want, c.want != "")
+			}
+		})
+	}
+	for _, c := range []struct {
+		name  string
+		retry bool
+		model string
+		want  string
+	}{
+		{"chat first attempt unchanged", false, sonnet55, ""},
+		{"chat retry drops the block", true, sonnet55, "drop_block"},
+		{"chat non-claude gets none", true, "us.amazon.nova-pro-v1:0", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got, beta := binding(t, chat(t, c.retry, c.model)); got != c.want || beta != (c.want != "") {
+				t.Fatalf("block_binding = %q, beta = %v; want %q with beta %v", got, beta, c.want, c.want != "")
+			}
+		})
+	}
+}
+
+// Fable and Mythos think with no thinking config. Their binding 400 needs the retry to send the
+// adaptive default with the binding, since Converse refuses block_binding without thinking.type.
+func TestConverseDropBlockOnRetryWithThinkingOmitted(t *testing.T) {
+	const fable = "global.anthropic.claude-fable-5-2"
+	input := []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}
+	for _, retry := range []bool{false, true} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		if retry {
+			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockRetry, true)
+		}
+		responsesReq, err := ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: fable, Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chatReq, err := ToBedrockChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: fable, Input: input})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, req := range map[string]*BedrockConverseRequest{"responses": responsesReq, "chat": chatReq} {
+			var thinking map[string]any
+			var betas any
+			if req.AdditionalModelRequestFields != nil {
+				raw, _ := req.AdditionalModelRequestFields.Get("thinking")
+				thinking, _ = raw.(map[string]any)
+				betas, _ = req.AdditionalModelRequestFields.Get("anthropic_beta")
+			}
+			bb, _ := thinking["block_binding"].(map[string]any)
+			hasBeta := strings.Contains(fmt.Sprint(betas), anthropic.AnthropicThinkingBindingControlsBetaHeader)
+			if !retry {
+				if bb != nil || hasBeta {
+					t.Errorf("%s first attempt: thinking = %v, betas = %v; want no binding", name, thinking, betas)
+				}
+				continue
+			}
+			if thinking["type"] != "adaptive" || bb["prefix_mismatch_behavior"] != "drop_block" || !hasBeta {
+				t.Errorf("%s retry: thinking = %v, betas = %v; want adaptive with drop_block and its beta", name, thinking, betas)
+			}
+		}
+	}
+}
+
+// The retry's binding is written into this request's Converse fields, never into a thinking
+// map the caller passed in additionalModelRequestFieldPaths: the merge copies only the top
+// level, so writing in place would make a fallback or a reused params object send
+// block_binding on its first attempt without the beta.
+func TestConverseDropBlockRetryLeavesCallerThinkingMapAlone(t *testing.T) {
+	const sonnet55 = "global.anthropic.claude-sonnet-5-5"
+	callerThinking := map[string]any{"type": "adaptive"}
+	extra := map[string]any{"additionalModelRequestFieldPaths": map[string]any{"thinking": callerThinking}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockRetry, true)
+	for name, convert := range map[string]func() (*BedrockConverseRequest, error){
+		"responses": func() (*BedrockConverseRequest, error) {
+			return ToBedrockResponsesRequest(ctx, &schemas.BifrostResponsesRequest{Provider: schemas.Bedrock, Model: sonnet55, Input: []schemas.ResponsesMessage{{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+			}}, Params: &schemas.ResponsesParameters{ExtraParams: maps.Clone(extra)}})
+		},
+		"chat": func() (*BedrockConverseRequest, error) {
+			return ToBedrockChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.Bedrock, Model: sonnet55,
+				Input:  []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+				Params: &schemas.ChatParameters{ExtraParams: maps.Clone(extra)}})
+		},
+	} {
+		out, err := convert()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		raw, _ := out.AdditionalModelRequestFields.Get("thinking")
+		thinking, _ := raw.(map[string]any)
+		if bb, _ := thinking["block_binding"].(map[string]any); bb["prefix_mismatch_behavior"] != "drop_block" {
+			t.Errorf("%s: retry thinking = %v, want drop_block", name, thinking)
+		}
+		if _, leaked := callerThinking["block_binding"]; leaked {
+			t.Fatalf("%s: the retry wrote block_binding into the caller's thinking map: %v", name, callerThinking)
+		}
+	}
+}
+
+// InvokeModel bodies get drop_block from the shared Anthropic builder on the retry only.
+func TestInvokeBody_BlockBindingDropBlockOnRetry(t *testing.T) {
+	provider := &BedrockProvider{}
+	const model = "global.anthropic.claude-sonnet-5-5"
+	for _, retry := range []bool{false, true} {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
+		if retry {
+			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockRetry, true)
+		}
+		req := &schemas.BifrostResponsesRequest{
+			Provider: schemas.Bedrock,
+			Model:    model,
+			Input: []schemas.ResponsesMessage{{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+			}},
+			RawRequestBody: []byte(`{"model":"` + model + `","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"}}`),
+		}
+		body, bifrostErr := anthropic.BuildAnthropicResponsesRequestBody(ctx, req, provider.invokeBuildConfig(model, false, true, nil))
+		if bifrostErr != nil {
+			t.Fatalf("build invoke body failed: %v", bifrostErr.Error.Message)
+		}
+		want := ""
+		if retry {
+			want = "drop_block"
+		}
+		if got := providerUtils.GetJSONField(body, "thinking.block_binding.prefix_mismatch_behavior").String(); got != want {
+			t.Errorf("retry=%v: block_binding = %q, want %q; body=%s", retry, got, want, body)
+		}
+		if hasBeta := strings.Contains(providerUtils.GetJSONField(body, "anthropic_beta").Raw, anthropic.AnthropicThinkingBindingControlsBetaHeader); hasBeta != retry {
+			t.Errorf("retry=%v: anthropic_beta has %s = %v; body=%s", retry, anthropic.AnthropicThinkingBindingControlsBetaHeader, hasBeta, body)
+		}
 	}
 }
