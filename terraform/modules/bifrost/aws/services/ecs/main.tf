@@ -141,11 +141,12 @@ resource "aws_ecs_service" "bifrost" {
 resource "aws_lb" "bifrost" {
   count = var.create_load_balancer ? 1 : 0
 
-  name               = "${var.name_prefix}-alb"
-  internal           = false
-  load_balancer_type = "application"
-  security_groups    = var.security_group_ids
-  subnets            = var.subnet_ids
+  name                       = "${var.name_prefix}-alb"
+  internal                   = false
+  load_balancer_type         = "application"
+  security_groups            = var.load_balancer_security_group_ids != null ? var.load_balancer_security_group_ids : var.security_group_ids
+  subnets                    = var.subnet_ids
+  drop_invalid_header_fields = true
 
   tags = merge(var.tags, {
     Name = "${var.name_prefix}-alb"
