@@ -502,8 +502,8 @@ func (gs *LocalGovernanceStore) DeleteBudget(ctx context.Context, budgetID strin
 // SetBudgetDBBaseline records the DB-authoritative usage for a budget so that
 // gossip delta calculations (CurrentUsage - LastDBUsage) start from the correct
 // base. Must be called whenever a budget with non-zero usage is loaded into
-// memory outside of the initial loadFromDatabase path (e.g., access-profile
-// propagation that preserves usage under a new ID).
+// memory outside of the initial loadFromDatabase path (e.g., a usage-carrying
+// access-profile copy that arrives under an ID this node has not seen).
 func (gs *LocalGovernanceStore) SetBudgetDBBaseline(budgetID string, currentUsage float64) {
 	gs.LastDBUsagesBudgetsMu.Lock()
 	gs.LastDBUsagesBudgets[budgetID] = currentUsage
@@ -697,7 +697,8 @@ func (gs *LocalGovernanceStore) keepUnresetRateLimitRows(batch []rateLimitDumpRo
 // that gossip delta calculations (TokenCurrentUsage - LastDBTokenUsage) start
 // from the correct base. Must be called whenever a rate limit with non-zero
 // usage is loaded into memory outside of the initial loadFromDatabase path
-// (e.g., access-profile propagation that preserves usage under a new ID).
+// (e.g., a usage-carrying access-profile copy that arrives under an ID this node
+// has not seen).
 func (gs *LocalGovernanceStore) SetRateLimitDBBaseline(rateLimitID string, tokenUsage int64, requestUsage int64) {
 	gs.LastDBUsagesRateLimitsTokensMu.Lock()
 	gs.LastDBUsagesTokensRateLimits[rateLimitID] = tokenUsage
