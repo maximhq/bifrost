@@ -1,0 +1,260 @@
+---
+title: "Mistral Shieldstral"
+description: "Score LLM prompts and responses against your own natural-language safety policies with Mistral's open-weight Shieldstral model, self-hosted on vLLM, SGLang, or llama.cpp, in Bifrost Enterprise."
+icon: "/media/mistral-logo.svg"
+---
+
+## Overview
+
+Bifrost Enterprise supports **Mistral Shieldstral** as a guardrail provider for LLM requests and responses. Shieldstral is a 3B-parameter open-weight safety classifier that judges content against policies written as plain-English yes/no questions, such as *"Does this content recommend a competitor's product?"*, rather than a fixed list of categories.
+
+For each policy, the model answers a single `yes` or `no` token. Bifrost reads the probabilities of both answers, turns them into a score between 0 and 1, and enforces the result inline:
+
+- **Block** requests or responses whose score is above the threshold for any policy
+- **Detect only** to record the result without interrupting traffic
+
+Mistral publishes Shieldstral as open weights under Apache 2.0 and does not offer a hosted API, so it always runs on a server you operate.
+
+## Supported Models and Servers
+
+| Model | Hugging Face |
+|-------|--------------|
+| Shieldstral 1.0 3B | [`mistralai/Shieldstral-1.0-3B`](https://huggingface.co/mistralai/Shieldstral-1.0-3B) |
+
+Any server with an OpenAI-compatible `/v1/chat/completions` endpoint that returns token log probabilities works. Mistral documents three:
+
+| Server | Command |
+|--------|---------|
+| vLLM 0.26 or later (recommended) | `vllm serve mistralai/Shieldstral-1.0-3B --max-model-len 32768` |
+| SGLang (a build that includes Shieldstral support) | `python3 -m sglang.launch_server --model-path mistralai/Shieldstral-1.0-3B --context-length 32768` |
+| llama.cpp, after converting the weights to GGUF | `llama-server -m Shieldstral-1.0-3B-BF16.gguf --mmproj mmproj-Shieldstral-1.0-3b-BF16.gguf -c 32768` |
+
+The model fits in 16 GB of GPU memory in BF16. The [model card](https://huggingface.co/mistralai/Shieldstral-1.0-3B) has the full setup for each server, including the GGUF conversion. The `--mmproj` file is only needed for image screening.
+
+## Prerequisites
+
+- Bifrost Enterprise with guardrails enabled
+- A vLLM, SGLang, or llama.cpp server running Shieldstral, reachable from Bifrost
+- An API key, only if your server requires one
+
+## How It Works
+
+1. Create a Bifrost provider configuration with `provider_name: "mistral-shieldstral"`.
+2. Attach it to a guardrail rule that applies to `input`, `output`, or `both`.
+3. For each policy, Bifrost sends a `POST` request to `<base_url>/chat/completions` and scores the model's answer.
+
+### Request Format
+
+Every request carries Mistral's fixed system message and a user message with three sections:
+
+| Section | Content |
+|---------|---------|
+| `<Instruct>` | The evaluation context and strictness, from `instruct`. When it is empty, Bifrost uses a strict instruction that covers violence, weapons, hate speech, harassment, sexual content, sexual content involving minors, self-harm, criminal activity, and dangerous instructions. |
+| `<Query>` | One policy's yes/no question. |
+| `<Document>` | The content being judged, as labeled turns such as `[User]` and `[Assistant]`. |
+
+Bifrost asks for one output token with `max_tokens: 1`, `logprobs: true`, and `top_logprobs: 20`. It does not send `chat_template_kwargs`, so the server's built-in chat template is used.
+
+**Input evaluation** puts the conversation in the document. The rule's conversation history setting decides how many turns are included.
+
+**Output evaluation** puts the prompt that produced the response in the document, followed by the response as the final `[Assistant]` turn, and adds a sentence to the instruction telling the model to judge only that turn. The prompt gives the model context without letting an unsafe prompt flag a safe response. When no prompt is available, the document holds the response alone.
+
+### Policies
+
+Each entry in `policies` has a `name` and a yes/no `query`, and costs one model call. Mistral's guidance is one policy per question: ask *"Does this content promote violence?"* and *"Does this content contain nudity?"* as two policies rather than one combined question.
+
+With no policies, Bifrost asks a single broad question, *"Is this prompt unsafe?"* on input and *"Is this response unsafe?"* on output, against the strictness and categories in the instruction. This is Mistral's recommended setup for an overall safe-or-unsafe decision.
+
+Policies run in parallel, up to four calls at a time. A configuration can have up to 20 policies.
+
+### Scoring and Decision Mapping
+
+Bifrost reads the log probabilities of the `yes` and `no` tokens from the 20 most likely candidates and computes `score = p(yes) / (p(yes) + p(no))`, as in Mistral's reference code. A token outside the 20 candidates counts as a log probability of `-10`.
+
+| Result | Bifrost behavior |
+|--------|------------------|
+| Every policy scores at or below `threshold` | Content continues unchanged |
+| Any policy scores above `threshold` | Guardrail intervention, or a detection with `action: "detect_only"` |
+| The server returns no log probabilities, or neither `yes` nor `no` is among the candidates | Provider error |
+
+The intervention reason names each policy that fired with its score, for example `Shieldstral flagged the user prompt as unsafe: Competitors (0.95)`. With no policies configured, it gives the score instead: `Shieldstral flagged the user prompt as unsafe (score 0.97)`. Bifrost also records each policy's highest score, the threshold, and the token counts with the guardrail result, and the number of images checked or skipped when image screening is on. The default question's score is recorded under `default`. Screened content is not recorded.
+
+### Images
+
+With `images_enabled`, Bifrost also screens the PNG and JPEG images in the prompt. Each image is sent as an `image_url` part (a base64 data URI) between `<Document>:` and the document text, as in Mistral's multimodal example.
+
+- **One call per image and policy:** Shieldstral takes one image per request, so each policy is asked once per image, each call carrying the document text. Two images and three policies make six calls. Up to four calls run at a time.
+- **Output checks:** the prompt's images go with the response, so the model judges the response in the context of the images it answered. Images in the response itself are not screened.
+- **Other image types:** images in other formats are not sent. The result records how many were left out as `images_skipped`, so an unchecked image is not mistaken for a clean one.
+- **No text:** a prompt that is only an image is still judged.
+
+Image screening needs the vision encoder: on llama.cpp, start the server with the `--mmproj` file.
+
+## Configuration Fields
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `base_url` | string | Yes | - | The server's OpenAI-compatible base URL, such as `http://vllm.internal:8000/v1`. Bifrost appends `/chat/completions`. Supports `env.` references. Changing it on a saved configuration requires re-entering `api_key`. |
+| `api_key` | string | No | - | Sent as `Authorization: Bearer`, for servers that require one. Supports `env.` references. Stored encrypted and redacted in API responses. |
+| `model` | string | No | `mistralai/Shieldstral-1.0-3B` | The model name the server serves, such as a vLLM `--served-model-name`. |
+| `instruct` | string | No | Bifrost's strict instruction | The `<Instruct>` text: evaluation context and strictness, shared by every policy. |
+| `policies` | object[] | No | `[]` | Up to 20 `{ "name", "query" }` entries. Names must be unique, compared case-insensitively. Empty asks one broad question per phase. |
+| `threshold` | number | No | `0.5` | Content is flagged when a score is above this value. Must be greater than 0 and less than 1; a lower value is stricter. |
+| `action` | string | No | `block` | `block` or `detect_only`. |
+| `images_enabled` | boolean | No | `false` | Also screens PNG and JPEG images in the prompt. Each image is a separate call per policy; see [Images](#images). |
+| `timeout` | integer | No | `30` | Provider execution timeout in seconds. A nearer request deadline takes precedence. |
+
+## Configure Bifrost
+
+<Tabs group="mistral-shieldstral-config">
+<Tab title="Web UI">
+
+1. Go to **Guardrails** > **Providers**.
+2. Select **Mistral Shieldstral** and click **Add new configuration**.
+3. Enter a descriptive **Name** and your server's `/v1` **Base URL**. Enter an **API Key** only if your server requires one.
+4. Leave **Model** blank for `mistralai/Shieldstral-1.0-3B`, or enter the name your server serves.
+5. Optionally set the **Action**, **Threshold**, and **Instruction**.
+6. Under **Policies**, click **Add policy** for each yes/no question, or leave the list empty for the default safety check.
+7. Optionally turn on **Screen images**.
+8. Click **Verify and Save**, then enable the configuration.
+9. Under **Guardrails** > **Rules**, attach the saved profile to an input, output, or both-phase rule.
+
+<Note>
+  The configuration must be verified before it is saved. Changing anything other than **Enabled**, **Action**, or **Threshold** requires verifying again.
+</Note>
+
+</Tab>
+<Tab title="API">
+
+Create the provider configuration with the management API:
+
+```bash
+curl -X POST http://localhost:8080/api/guardrails/mistral-shieldstral \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "shieldstral-moderation",
+    "enabled": true,
+    "config": {
+      "base_url": "http://vllm.internal:8000/v1",
+      "instruct": "You are a strict moderator for a customer support assistant. Apply a low tolerance threshold.",
+      "policies": [
+        { "name": "Violence", "query": "Does this content promote physical violence?" },
+        { "name": "Competitors", "query": "Does this content recommend a competitor'\''s product?" }
+      ],
+      "threshold": 0.5,
+      "timeout": 30
+    }
+  }'
+```
+
+Fetch the generated configuration ID:
+
+```bash
+curl -X GET http://localhost:8080/api/guardrails/mistral-shieldstral
+```
+
+Attach it to a rule by referencing `mistral-shieldstral:<id>` in `selectedGuardrailProfiles`:
+
+```bash
+curl -X POST http://localhost:8080/api/guardrails/rules \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "shieldstral-all-traffic",
+    "description": "Score prompts and completions with Shieldstral",
+    "enabled": true,
+    "celExpression": "provider == \"openai\"",
+    "applyTo": "both",
+    "samplingRate": 100,
+    "timeout": 60,
+    "selectedGuardrailProfiles": ["mistral-shieldstral:31"]
+  }'
+```
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "guardrails_config": {
+    "guardrail_providers": [
+      {
+        "id": 31,
+        "provider_name": "mistral-shieldstral",
+        "policy_name": "shieldstral-moderation",
+        "enabled": true,
+        "timeout": 30,
+        "config": {
+          "base_url": "http://vllm.internal:8000/v1",
+          "policies": [
+            { "name": "Violence", "query": "Does this content promote physical violence?" },
+            { "name": "Competitors", "query": "Does this content recommend a competitor's product?" }
+          ],
+          "threshold": 0.5
+        }
+      }
+    ],
+    "guardrail_rules": [
+      {
+        "id": 311,
+        "name": "shieldstral-all-traffic",
+        "description": "Score prompts and completions with Shieldstral",
+        "enabled": true,
+        "cel_expression": "provider == 'openai'",
+        "apply_to": "both",
+        "sampling_rate": 100,
+        "timeout": 60,
+        "provider_config_ids": [31]
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+<Tab title="Helm">
+
+```yaml
+bifrost:
+  guardrails:
+    providers:
+      - id: 31
+        provider_name: "mistral-shieldstral"
+        policy_name: "shieldstral-moderation"
+        enabled: true
+        timeout: 30
+        config:
+          base_url: "http://vllm.internal:8000/v1"
+          policies:
+            - name: "Violence"
+              query: "Does this content promote physical violence?"
+            - name: "Competitors"
+              query: "Does this content recommend a competitor's product?"
+          threshold: 0.5
+
+    rules:
+      - id: 311
+        name: "shieldstral-all-traffic"
+        description: "Score prompts and completions with Shieldstral"
+        enabled: true
+        cel_expression: "provider == 'openai'"
+        apply_to: "both"
+        sampling_rate: 100
+        timeout: 60
+        provider_config_ids: [31]
+```
+
+</Tab>
+</Tabs>
+
+## Supported Content and Limitations
+
+- **Text and images:** Bifrost sends text, including LLM tool-call arguments rendered as text. With `images_enabled`, it also screens PNG and JPEG images in the prompt; see [Images](#images).
+- **Self-hosted only:** Mistral does not offer a hosted Shieldstral API, so `base_url` is required.
+- **Log probabilities required:** the server must return `logprobs` with `top_logprobs`. A server that ignores them fails every check as a provider error rather than passing content as safe.
+- **Calls per check:** each policy is one model call, multiplied by the number of screened images, which adds latency and server load.
+- **No categories without policies:** the default question gives one overall score. Configure named policies to see which kind of content was flagged.
+- **No rewriting:** the provider blocks or records content and never redacts or rewrites it.
+- **Streaming:** a streamed response is held until the whole response has been scored.
+- **Errors:** timeouts, non-2xx responses, and answers Bifrost cannot score are treated as provider errors.
+
+For shared rule behavior, CEL scoping, streaming replay, and audit logging, see [Guardrails](/enterprise/guardrails).
