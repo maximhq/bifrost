@@ -22,7 +22,7 @@ const DefaultChainMaxDepth = 10
 
 // ScopeLevel represents a level in the scope precedence hierarchy
 type ScopeLevel struct {
-	ScopeName string // "virtual_key", "team", "customer", or "global"
+	ScopeName string // "virtual_key", "user", an entity type such as "team" or "customer", or "global"
 	ScopeID   string // empty string for global scope
 }
 
@@ -49,8 +49,8 @@ type GovernanceScope struct {
 	Entities    []string
 	EntityNames []string
 	// EntityTypeDepth reports how far an entity type sits from people (1 holds people directly), so
-	// routers scoped to records of other types are tried most specific first. Nil, or false for a
-	// type, puts those records after every typed level, in the order they were stamped.
+	// routers scoped to records are tried most specific first. Nil, or false for a type, puts team at
+	// 1, customer at 2 and any other type after every typed level, in the order they were stamped.
 	EntityTypeDepth func(entityType string) (int, bool)
 }
 
@@ -81,11 +81,15 @@ type GovernanceStore interface {
 // buildScopeChain orders the scopes a request matches routers at, most specific first:
 // VirtualKey > User > organization records > Global. First match within an iteration wins.
 //
-// Organization records are the request's team and customer plus every record of another entity type
-// it belongs to, ordered by how far their type sits from people (team 1, customer 2 by default), so
-// team and customer keep their place and a custom type slots in by depth. A request can belong to
-// several records of one type; each is a level: the primary team (TeamID) and customer (CustomerID)
-// lead their type, then the rest in the order they were stamped.
+// Every organization record the request belongs to is its own level, team and customer records
+// included, so a member of two teams matches the first team's routers and then the second's. Records
+// are ordered by how far their type sits from people (team 1, customer 2 by default), then by the
+// order their type first arrives, then by the order the records arrive. The scalar team and customer
+// (the key owner's, or the user's first) lead their type, so a single-team request reads as before.
+//
+// A request attributed to several teams matches at each of them: the primary team (TeamID) first, then
+// the rest of TeamIDs in order, so a router for any of the request's teams is eligible and the winner
+// is deterministic. Customers are walked the same way: CustomerID first, then the rest of CustomerIDs.
 //
 // A scope is present when the request has an identifier for it, and every identifier arrives the same
 // way: the user level is independent of the others, so a session-authenticated request carrying no
@@ -102,46 +106,78 @@ func buildScopeChain(scope GovernanceScope) []ScopeLevel {
 	appendScope("virtual_key", scope.VirtualKeyID)
 	appendScope("user", scope.UserID)
 
+	chain = append(chain, recordLevels(scope)...)
+
+	// Global level (lowest precedence), and the only one every request matches at.
+	return append(chain, ScopeLevel{ScopeName: "global", ScopeID: ""})
+}
+
+// recordLevels lists one level per organization record the request belongs to, each once, ordered
+// by type depth, then by the type's first arrival, then by arrival. A type with no known depth sorts
+// after every typed one; without depths, team and customer default to 1 and 2.
+func recordLevels(scope GovernanceScope) []ScopeLevel {
 	type recordLevel struct {
-		level ScopeLevel
-		depth int
+		level     ScopeLevel
+		depth     int
+		typeOrder int
 	}
 	const unknownDepth = math.MaxInt
-	depthOf := func(entityType string, fallback int) int {
+	depthOf := func(entityType string) int {
 		if scope.EntityTypeDepth != nil {
 			if depth, ok := scope.EntityTypeDepth(entityType); ok {
 				return depth
 			}
 		}
-		return fallback
+		switch entityType {
+		case "team":
+			return 1
+		case "customer":
+			return 2
+		}
+		return unknownDepth
 	}
 	var records []recordLevel
-	addAll := func(entityType, primary string, ids []string, fallback int) {
-		if primary != "" {
-			records = append(records, recordLevel{ScopeLevel{entityType, primary}, depthOf(entityType, fallback)})
+	var typeOrder []string
+	add := func(entityType, id string) {
+		if entityType == "" || id == "" {
+			return
 		}
-		for _, id := range ids {
-			if id != "" && id != primary {
-				records = append(records, recordLevel{ScopeLevel{entityType, id}, depthOf(entityType, fallback)})
-			}
+		level := ScopeLevel{ScopeName: entityType, ScopeID: id}
+		if slices.ContainsFunc(records, func(r recordLevel) bool { return r.level == level }) {
+			return
 		}
+		order := slices.Index(typeOrder, entityType)
+		if order < 0 {
+			order = len(typeOrder)
+			typeOrder = append(typeOrder, entityType)
+		}
+		records = append(records, recordLevel{level, depthOf(entityType), order})
 	}
-	addAll("team", scope.TeamID, scope.TeamIDs, 1)
-	addAll("customer", scope.CustomerID, scope.CustomerIDs, 2)
+	add("team", scope.TeamID)
+	add("customer", scope.CustomerID)
+	// The rest of the request's teams and customers follow their primary one; the entity list below
+	// names them too, and add keeps each record once.
+	for _, id := range scope.TeamIDs {
+		add("team", id)
+	}
+	for _, id := range scope.CustomerIDs {
+		add("customer", id)
+	}
 	for _, key := range scope.Entities {
 		entityType, id, ok := strings.Cut(key, ":")
-		if !ok || id == "" || entityType == "team" || entityType == "customer" {
+		if !ok {
 			continue
 		}
-		records = append(records, recordLevel{ScopeLevel{entityType, id}, depthOf(entityType, unknownDepth)})
+		add(entityType, id)
 	}
-	slices.SortStableFunc(records, func(a, b recordLevel) int { return cmp.Compare(a.depth, b.depth) })
-	for _, r := range records {
-		chain = append(chain, r.level)
+	slices.SortStableFunc(records, func(a, b recordLevel) int {
+		return cmp.Or(cmp.Compare(a.depth, b.depth), cmp.Compare(a.typeOrder, b.typeOrder))
+	})
+	levels := make([]ScopeLevel, len(records))
+	for i, r := range records {
+		levels[i] = r.level
 	}
-
-	// Global level (lowest precedence), and the only one every request matches at.
-	return append(chain, ScopeLevel{ScopeName: "global", ScopeID: ""})
+	return levels
 }
 
 // evaluateCELExpression evaluates a compiled CEL program with given variables. A
