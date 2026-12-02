@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -244,4 +245,76 @@ func TestCallerHeaderListsAreApplied(t *testing.T) {
 
 	update(map[string]any{"allowed_caller_headers": []string{}})
 	forwarded(send())
+}
+
+// TestTokenExchangeIsRefusedOutsideEnterprise checks that an OSS gateway
+// refuses token-exchange runtime auth on create and on update, and keeps the
+// agent it already had.
+func TestTokenExchangeIsRefusedOutsideEnterprise(t *testing.T) {
+	gwURL := os.Getenv("AGENTGATEWAY_URL")
+	if gwURL == "" {
+		t.Skip("AGENTGATEWAY_URL is not set")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	token := os.Getenv("AGENTGATEWAY_ADMIN_TOKEN")
+	if user := os.Getenv("AGENTGATEWAY_ADMIN_USER"); token == "" && user != "" {
+		var err error
+		if token, err = driver.Login(ctx, gwURL, user, os.Getenv("AGENTGATEWAY_ADMIN_PASS")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gw := driver.NewGateway(gwURL, token)
+	fx, err := fixture.Start(envOr("AGENTGATEWAY_BIND", "127.0.0.1")+":0", envOr("AGENTGATEWAY_HOST", "127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fx.Close() })
+
+	runtimeAuth := map[string]any{
+		"type":     "token_exchange",
+		"advanced": true,
+		"token_exchange": map[string]any{
+			"audience":  "api://agent",
+			"client_id": map[string]any{"value": "exchange-app"},
+		},
+	}
+	const refusal = "auth_type 'token_exchange' is not supported"
+	refused := func(method, path string, body map[string]any) {
+		t.Helper()
+		status, respBody, err := gw.Do(ctx, method, path, body, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status != http.StatusBadRequest || !strings.Contains(string(respBody), refusal) {
+			t.Fatalf("%s %s: HTTP %d: %s, want 400 %q", method, path, status, respBody, refusal)
+		}
+	}
+
+	created := fmt.Sprintf("token-exchange-create-%d", time.Now().UnixNano())
+	refused(http.MethodPost, "/api/agents", map[string]any{"name": created, "agent_card_url": fx.CardURL, "runtime_auth": runtimeAuth})
+	if status, respBody, err := gw.Do(ctx, http.MethodGet, "/api/agents/"+created, nil, nil); err != nil || status != http.StatusNotFound {
+		t.Fatalf("refused create left an agent: HTTP %d: %s (%v)", status, respBody, err)
+	}
+
+	agent := fmt.Sprintf("token-exchange-update-%d", time.Now().UnixNano())
+	if err := gw.RegisterAgent(ctx, agent, fx.CardURL, true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := gw.DeleteAgent(c, agent); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
+	refused(http.MethodPut, "/api/agents/"+agent, map[string]any{"agent_card_url": fx.CardURL, "enabled": true, "runtime_auth": runtimeAuth})
+	status, respBody, err := gw.Do(ctx, http.MethodGet, "/api/agents/"+agent, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != http.StatusOK || strings.Contains(string(respBody), "token_exchange") {
+		t.Fatalf("refused update changed the agent: HTTP %d: %s", status, respBody)
+	}
 }
