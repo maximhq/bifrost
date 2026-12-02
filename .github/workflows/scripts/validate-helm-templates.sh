@@ -1884,6 +1884,26 @@ assert rules[1]["filters"][0]["type"] == "RequestHeaderModifier" and "timeouts" 
 assert all(r["backendRefs"] == [{"name": "bifrost", "port": 8080}] for r in rules), rules' \
   -f "$VALUES_DIR/httproute-rules.yaml"
 
+cat > "$VALUES_DIR/httproute-redirect.yaml" << 'VALS'
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: gw
+      sectionName: http
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+VALS
+
+check_httproute "httpRoute: a RequestRedirect rule has no backendRefs" \
+  'rule = route["spec"]["rules"][0]
+assert rule["filters"][0]["type"] == "RequestRedirect", rule
+assert "backendRefs" not in rule, rule' \
+  -f "$VALUES_DIR/httproute-redirect.yaml"
+
 expect_render_failure "httpRoute: parentRefs need a name" "name" \
   --set httpRoute.enabled=true --set httpRoute.parentRefs[0].namespace=gateway-system
 

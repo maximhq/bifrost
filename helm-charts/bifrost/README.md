@@ -1338,8 +1338,9 @@ ingress:
 
 An alternative to the Ingress, for clusters running a Gateway API implementation
 (Envoy Gateway, Istio, Cilium, Traefik, ...). TLS is terminated by the Gateway
-listener. Every rule is sent to the Bifrost service; with no `rules`, the route
-matches every path. Use `matches` to expose only some paths (for example the UI and
+listener. Every rule is sent to the Bifrost service, except a rule with a
+`RequestRedirect` filter, which redirects and has no backend; with no `rules`, the
+route matches every path. Use `matches` to expose only some paths (for example the UI and
 management API, not inference or `/metrics`), and `timeouts` for streamed responses.
 
 ```yaml

@@ -204,7 +204,8 @@ httpRoute:
   hostnames: []
   #   - bifrost.example.com
   # Rules sent to the Bifrost service. Empty: one rule matching every path
-  # (PathPrefix "/"). Each rule takes Gateway API matches, filters and timeouts.
+  # (PathPrefix "/"). Each rule takes Gateway API matches, filters and timeouts;
+  # a rule with a RequestRedirect filter redirects and gets no backend.
   rules: []
   #   - matches:
   #       - path:

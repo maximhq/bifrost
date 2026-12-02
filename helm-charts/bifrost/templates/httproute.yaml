@@ -1,7 +1,8 @@
 {{- if .Values.httpRoute.enabled }}
 {{- /*
   Gateway API HTTPRoute, as an alternative to the Ingress. Every rule sends its
-  matches to the Bifrost service; with no rules, a single PathPrefix "/" rule is
+  matches to the Bifrost service, except a rule with a RequestRedirect filter (it
+  redirects and has no backend); with no rules, a single PathPrefix "/" rule is
   rendered. Restrict paths with rules[].matches as the Ingress does with paths.
 */}}
 apiVersion: {{ .Values.httpRoute.apiVersion | default "gateway.networking.k8s.io/v1" }}
@@ -41,8 +42,13 @@ spec:
       timeouts:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- $redirect := false }}
+      {{- range .filters }}{{- if eq (.type | default "") "RequestRedirect" }}{{- $redirect = true }}{{- end }}{{- end }}
+      {{- /* Gateway API refuses backendRefs on a rule with a RequestRedirect filter */}}
+      {{- if not $redirect }}
       backendRefs:
         - name: {{ include "bifrost.fullname" $ }}
           port: {{ $.Values.service.port }}
+      {{- end }}
     {{- end }}
 {{- end }}
