@@ -1,2 +1,0 @@
-- fix: declare policy_access_denied on the credential-required refusal
-- chore: upgraded core to v1.18.0 and framework to v1.15.0

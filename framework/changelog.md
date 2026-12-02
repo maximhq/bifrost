@@ -1,7 +1,0 @@
-- feat: pgvector vector store backend
-- feat: group model rankings and the model histogram by model across providers (model_group_by)
-- feat: editable client name, client URL and logo URL for MCP OAuth Client ID Metadata Documents and dynamic client registration
-- feat: Warp virtual key for callers with no user identity
-- feat: virtual key list accepts an ID filter and can skip relation preloads
-- fix: send an audience on client_credentials token requests for Auth0
-- chore: upgraded core to v1.18.0 and updated mcp-go to the latest fork tag
