@@ -12,16 +12,18 @@ const ENTRA_PROVIDER_NAMES = ["entra", "azure", "azuread"];
  * identity provider, and whether it is Microsoft Entra ID. Providers are read
  * only on enterprise builds and with UserProvisioning:View; otherwise, or while
  * skip is set, none is configured. idpStatusPending is true while a lookup that
- * runs has not answered yet.
+ * runs has not answered yet; a failed lookup has answered, with no provider.
  */
 export function useIdentityProviderStatus({ skip = false }: { skip?: boolean } = {}) {
 	const hasUserProvisioningAccess = useRbac(RbacResource.UserProvisioning, RbacOperation.View);
 	const shouldSkip = skip || !IS_ENTERPRISE || !hasUserProvisioningAccess;
-	const { data: scimProviders } = useGetSCIMProvidersQuery(undefined, { skip: shouldSkip });
+	const { data, isError } = useGetSCIMProvidersQuery(undefined, { skip: shouldSkip });
+	// A skipped lookup still returns its last answer, which no longer applies.
+	const scimProviders = shouldSkip ? undefined : data;
 	const enabledProvider = scimProviders?.find((p) => (p as { enabled?: boolean }).enabled) as { name?: string } | undefined;
 	return {
 		idpConfigured: !!enabledProvider,
 		isEntraIdp: ENTRA_PROVIDER_NAMES.includes((enabledProvider?.name ?? "").toLowerCase()),
-		idpStatusPending: !shouldSkip && !scimProviders,
+		idpStatusPending: !shouldSkip && !scimProviders && !isError,
 	};
 }

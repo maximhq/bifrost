@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
 	enterprise: true,
 	canViewProvisioning: true,
 	providers: undefined as { name?: string; enabled?: boolean }[] | undefined,
+	failed: false,
 	// Records the skip option each lookup was made with.
 	skips: [] as boolean[],
 }));
@@ -27,7 +28,8 @@ vi.mock("@enterprise/lib/store/apis/scimApi", async (importOriginal) => ({
 	...(await importOriginal<typeof import("@enterprise/lib/store/apis/scimApi")>()),
 	useGetSCIMProvidersQuery: (_arg: unknown, options: { skip: boolean }) => {
 		mocks.skips.push(options.skip);
-		return { data: options.skip ? undefined : mocks.providers };
+		// RTK Query keeps the last answer when a lookup is later skipped.
+		return { data: mocks.providers, isError: mocks.failed };
 	},
 }));
 
@@ -50,6 +52,7 @@ describe("useIdentityProviderStatus", () => {
 		mocks.canViewProvisioning = true;
 		mocks.providers = [{ name: "okta", enabled: true }];
 		mocks.skips = [];
+		mocks.failed = false;
 	});
 
 	test("reports an enabled provider", () => {
@@ -72,6 +75,12 @@ describe("useIdentityProviderStatus", () => {
 	test("is pending while a lookup that runs has not answered", () => {
 		mocks.providers = undefined;
 		expect(readStatus()).toEqual({ ...none, idpStatusPending: true });
+	});
+
+	test("is not pending once a lookup has failed", () => {
+		mocks.providers = undefined;
+		mocks.failed = true;
+		expect(readStatus()).toEqual(none);
 	});
 
 	test("skips the lookup and reports none when skipped, on OSS, or without UserProvisioning:View", () => {
