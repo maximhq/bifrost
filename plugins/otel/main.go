@@ -1036,13 +1036,13 @@ func (t *otelTarget) recordPartialSuccess(ctx context.Context, result traceExpor
 	}
 }
 
-// ExportStats reports per-target export health: how many exports failed or were
-// suppressed by an open circuit breaker, and how many spans or exports the
-// collector acknowledged as partially rejected.
-func (p *OtelPlugin) ExportStats() map[string]struct{ Failed, Suppressed, RejectedSpans, PartialExports int64 } {
-	stats := make(map[string]struct{ Failed, Suppressed, RejectedSpans, PartialExports int64 }, len(p.targets))
+// ExportStats reports per-profile export health keyed by profile index: how many
+// exports failed or were suppressed by an open circuit breaker, and how many spans
+// or exports the collector acknowledged as partially rejected.
+func (p *OtelPlugin) ExportStats() map[int]struct{ Failed, Suppressed, RejectedSpans, PartialExports int64 } {
+	stats := make(map[int]struct{ Failed, Suppressed, RejectedSpans, PartialExports int64 }, len(p.targets))
 	for _, t := range p.targets {
-		stats[t.url] = struct{ Failed, Suppressed, RejectedSpans, PartialExports int64 }{
+		stats[t.profileIndex] = struct{ Failed, Suppressed, RejectedSpans, PartialExports int64 }{
 			Failed:         t.failedExports.Load(),
 			Suppressed:     t.suppressedExports.Load(),
 			RejectedSpans:  t.rejectedSpans.Load(),

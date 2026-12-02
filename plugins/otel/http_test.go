@@ -69,7 +69,7 @@ func TestTraceAcknowledgementHTTP(t *testing.T) {
 		{name: "plain OK 200 succeeds", body: []byte("OK"), wantAckWarning: "non-protobuf"},
 		{name: "html 200 succeeds", body: []byte("<html><body>ok</body></html>"), wantAckWarning: "non-protobuf"},
 		{name: "unsupported encoding 200 succeeds", contentEncoding: "br", body: []byte("compressed"), wantAckWarning: "unsupported OTLP trace acknowledgement encoding"},
-		{name: "oversized unsupported encoding is not reflected", contentEncoding: "br-" + strings.Repeat("s", 8192), body: []byte("compressed"), wantAckWarning: "unsupported OTLP trace acknowledgement encoding"},
+		{name: "oversized unsupported encoding is not reflected", contentEncoding: "br-reflected-secret-" + strings.Repeat("s", 8192), body: []byte("compressed"), wantAckWarning: "unsupported OTLP trace acknowledgement encoding"},
 		{name: "over 64KiB 200 succeeds without failing export", body: make([]byte, maxTraceResponseBytes+1), gzip: true, wantAckWarning: "exceeds"},
 		{name: "non-2xx fails export", status: http.StatusBadGateway, body: []byte("bad gateway"), wantError: "502"},
 	} {
@@ -107,8 +107,13 @@ func TestTraceAcknowledgementHTTP(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, tc.wantRejected, result.partialSuccess.GetRejectedSpans())
 				if tc.wantAckWarning != "" {
-					require.Contains(t, result.ackWarning, tc.wantAckWarning)
-				require.LessOrEqual(t, len(result.ackWarning), maxCollectorDiagnosticBytes)
+					if tc.contentEncoding != "" {
+						require.Equal(t, "unsupported OTLP trace acknowledgement encoding", result.ackWarning)
+						require.NotContains(t, result.ackWarning, "reflected-secret")
+					} else {
+						require.Contains(t, result.ackWarning, tc.wantAckWarning)
+					}
+					require.LessOrEqual(t, len(result.ackWarning), maxCollectorDiagnosticBytes)
 				} else {
 					require.Empty(t, result.ackWarning)
 				}
@@ -124,21 +129,36 @@ func TestTraceAcknowledgementHTTPBoundsCompressedInput(t *testing.T) {
 	var member bytes.Buffer
 	writer := gzip.NewWriter(&member)
 	require.NoError(t, writer.Close())
-	encoded := bytes.Repeat(member.Bytes(), maxTraceResponseBytes/member.Len()+1)
-	for _, headers := range []map[string]string{nil, {"Accept-Encoding": "gzip"}} {
-		receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.Copy(io.Discard, r.Body)
-			w.Header().Set("Content-Encoding", "gzip")
-			w.(http.Flusher).Flush()
-			_, _ = w.Write(encoded)
-		}))
-		t.Cleanup(receiver.Close)
-		client, err := NewOtelClientHTTP(receiver.URL, headers, "", false, 5*time.Second)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, client.Close()) })
-		result, err := client.emit(t.Context(), nil)
-		require.NoError(t, err, "oversized compressed 2xx ack must not fail the export")
-		require.Contains(t, result.ackWarning, "compressed OTLP trace acknowledgement exceeds")
+	var tail bytes.Buffer
+	tailPayload, err := proto.Marshal(&collectorpb.ExportTraceServiceResponse{
+		PartialSuccess: &collectorpb.ExportTracePartialSuccess{RejectedSpans: 1},
+	})
+	require.NoError(t, err)
+	tailWriter := gzip.NewWriter(&tail)
+	_, err = tailWriter.Write(tailPayload)
+	require.NoError(t, err)
+	require.NoError(t, tailWriter.Close())
+
+	// Exceed both maxTraceResponseBytes (64 KiB) and 4 MiB of compressed input while keeping
+	// the decompressed payload to a tiny 4-byte OTLP acknowledgement.
+	for _, minCompressedBytes := range []int{maxTraceResponseBytes + 1, (4 << 20) + 1} {
+		encoded := append(bytes.Repeat(member.Bytes(), minCompressedBytes/member.Len()+1), tail.Bytes()...)
+		for _, headers := range []map[string]string{nil, {"Accept-Encoding": "gzip"}} {
+			receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Encoding", "gzip")
+				w.(http.Flusher).Flush()
+				_, _ = w.Write(encoded)
+			}))
+			t.Cleanup(receiver.Close)
+			client, err := NewOtelClientHTTP(receiver.URL, headers, "", false, 5*time.Second)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, client.Close()) })
+			result, err := client.emit(t.Context(), nil)
+			require.NoError(t, err, "oversized compressed 2xx ack must not fail the export")
+			require.Zero(t, result.partialSuccess.GetRejectedSpans())
+			require.Contains(t, result.ackWarning, "compressed OTLP trace acknowledgement exceeds")
+		}
 	}
 }
 

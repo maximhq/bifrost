@@ -90,6 +90,14 @@ func (r traceExportResult) diagnostic() string {
 			matches = append(matches, match{start, start + len(value)})
 			offset = start + 1
 		}
+		if end < len(raw) && len(raw) < end+len(value)-1 {
+			for pos := max(0, len(raw)-len(value)+1); pos < end; pos++ {
+				if strings.HasPrefix(value, raw[pos:]) {
+					matches = append(matches, match{pos, len(raw)})
+					break
+				}
+			}
+		}
 	}
 	for _, secret := range secrets {
 		addMatches(secret)

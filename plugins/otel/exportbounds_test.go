@@ -2,6 +2,7 @@ package otel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -344,7 +345,7 @@ func TestInjectObservesPartialSuccess(t *testing.T) {
 				require.NoError(t, plugin.Inject(t.Context(), trace))
 			}
 			require.EqualValues(t, breakerFailureThreshold+1, calls.Load())
-			stats := plugin.ExportStats()[target.url]
+			stats := plugin.ExportStats()[target.profileIndex]
 			require.Zero(t, stats.Failed)
 			require.Zero(t, stats.Suppressed)
 			require.Zero(t, target.consecutiveFailures.Load())
@@ -407,7 +408,7 @@ func TestInject_NonProtobuf2xxAckDoesNotFailOrOpenBreaker(t *testing.T) {
 		require.NoError(t, plugin.Inject(t.Context(), trace))
 	}
 	require.EqualValues(t, totalExports, calls.Load())
-	stats := plugin.ExportStats()[target.url]
+	stats := plugin.ExportStats()[target.profileIndex]
 	require.Zero(t, stats.Failed)
 	require.Zero(t, stats.Suppressed)
 	require.Zero(t, stats.RejectedSpans)
@@ -500,21 +501,86 @@ func TestDiagnosticBoundsLargeMessageBeforeMatching(t *testing.T) {
 
 func TestDiagnosticRedactsRepeatedSecretsAcrossScanBoundary(t *testing.T) {
 	secret := "K" + strings.Repeat("x", 98) + "Z"
-	for _, message := range []string{
-		strings.Repeat(secret, 4),
-		strings.Repeat(secret, 40),
-		strings.Repeat(secret+" ", 40),
+	largeSecret := "K" + strings.Repeat("x", 4998) + "Z"
+	for _, tc := range []struct {
+		secret  string
+		message string
+	}{
+		{secret: secret, message: strings.Repeat(secret, 4)},
+		{secret: secret, message: strings.Repeat(secret, 40)},
+		{secret: secret, message: strings.Repeat(secret+" ", 40)},
+		{secret: largeSecret, message: strings.Repeat(largeSecret, 21) + largeSecret[:3000]},
 	} {
 		got := (traceExportResult{
 			partialSuccess: &collectorpb.ExportTracePartialSuccess{
 				RejectedSpans: 1,
-				ErrorMessage:  message,
+				ErrorMessage:  tc.message,
 			},
-			headers: map[string]string{"X-API-Key": secret},
+			headers: map[string]string{"X-API-Key": tc.secret},
 		}).diagnostic()
 		require.NotContains(t, got, "K")
 		require.NotContains(t, got, "xx")
 		require.NotContains(t, got, "Z")
 		require.LessOrEqual(t, len(got), maxCollectorDiagnosticBytes+len("..."))
 	}
+}
+
+func TestExportStatsPreservesProfilesSharingCollectorURL(t *testing.T) {
+	firstAck, err := proto.Marshal(&collectorpb.ExportTraceServiceResponse{
+		PartialSuccess: &collectorpb.ExportTracePartialSuccess{RejectedSpans: 2},
+	})
+	require.NoError(t, err)
+	secondAck, err := proto.Marshal(&collectorpb.ExportTraceServiceResponse{
+		PartialSuccess: &collectorpb.ExportTracePartialSuccess{RejectedSpans: 5},
+	})
+	require.NoError(t, err)
+
+	var secondCalls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch r.Header.Get("X-Profile") {
+		case "zero":
+			w.Header().Set("Content-Type", "application/x-protobuf")
+			_, _ = w.Write(firstAck)
+		case "one":
+			if secondCalls.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/x-protobuf")
+				_, _ = w.Write(secondAck)
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	rawCfg := fmt.Sprintf(`{"profiles":[
+		{"collector_url":%q,"trace_type":"genai_extension","protocol":"http","headers":{"X-Profile":"zero"}},
+		{"collector_url":%q,"trace_type":"genai_extension","protocol":"http","headers":{"X-Profile":"one"}}
+	]}`, server.URL, server.URL)
+	var cfg Config
+	require.NoError(t, json.Unmarshal([]byte(rawCfg), &cfg))
+
+	plugin, err := Init(t.Context(), &cfg, testLogger{}, nil, "")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, plugin.Cleanup()) })
+
+	trace := &schemas.Trace{
+		TraceID: "0af7651916cd43dd8448eb211c80319c",
+		Spans:   []*schemas.Span{{SpanID: "b7ad6b7169203331", Name: "first"}},
+	}
+	require.NoError(t, plugin.Inject(t.Context(), trace))
+	require.NoError(t, plugin.Inject(t.Context(), trace))
+
+	stats := plugin.ExportStats()
+	require.Len(t, stats, 2)
+	require.EqualValues(t, 0, stats[0].Failed)
+	require.EqualValues(t, 0, stats[0].Suppressed)
+	require.EqualValues(t, 4, stats[0].RejectedSpans)
+	require.EqualValues(t, 2, stats[0].PartialExports)
+	require.EqualValues(t, 1, stats[1].Failed)
+	require.EqualValues(t, 0, stats[1].Suppressed)
+	require.EqualValues(t, 5, stats[1].RejectedSpans)
+	require.EqualValues(t, 1, stats[1].PartialExports)
 }
