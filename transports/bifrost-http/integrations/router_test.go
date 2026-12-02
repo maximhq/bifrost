@@ -3042,6 +3042,8 @@ func BenchmarkAnthropicPassthroughDeploymentPaths(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			_ = cfg.NoPathModel("POST", "/v1/messages")
+			_ = cfg.ModelFreePath("POST", "/v1/messages")
+			_ = cfg.RunsUnseenModel("POST", "/v1/messages")
 		}
 	})
 	b.Run("deployment run", func(b *testing.B) {
