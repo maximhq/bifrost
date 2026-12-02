@@ -43,9 +43,10 @@ const (
 // TokenExchangeConfig configures delegated token exchange for one target,
 // such as an MCP client with AuthType token_exchange: which resource the
 // exchanged token must be scoped to, and the identity-provider application authorized to
-// perform the exchange for that resource. The endpoint and grant shape are
-// not configured here — they come from the deployment's identity-provider
-// integration at exchange time.
+// perform the exchange for that resource. The grant shape and the default
+// token endpoint come from the deployment's identity-provider integration at
+// exchange time; AuthorizationServerURL overrides the endpoint where that
+// integration supports it.
 type TokenExchangeConfig struct {
 	// Audience is the resource identifier the identity provider scopes the
 	// exchanged token to (e.g. "api://jira-mcp"). Required.
@@ -91,8 +92,9 @@ type TokenExchangeConfig struct {
 	AuthorizationServerURL *string `json:"authorization_server_url,omitempty"`
 
 	// Profile selects how the upstream token is obtained: "" (direct) has the
-	// identity provider issue it; any other value is performed by a
-	// TokenExchangeProfile registered for that name. See IsIDJAG.
+	// identity provider issue it, and "id_jag" obtains an identity assertion
+	// grant and redeems it at the resource's authorization server. No other
+	// value is accepted. See IsIDJAG.
 	Profile string `json:"profile,omitempty"`
 	// The fields below configure the id_jag profile.
 	Resource              string     `json:"resource,omitempty"`                // resource indicator sent to the IdP; omitted when empty

@@ -3,6 +3,7 @@ package schemas
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -244,4 +245,21 @@ func (a UpstreamClientAuth) validate(f upstreamClientAuthFields) error {
 		return fmt.Errorf("%s.%s must be one of %s", f.block, f.alg, strings.Join(OAuthSigningAlgorithms, ", "))
 	}
 	return nil
+}
+
+// IsHTTPSOrLoopbackURL reports whether raw is an https URL, or plain http on a
+// loopback host for local testing. It checks only the URL: whether the host may
+// be dialed is decided by the OAuth client's private-target guard.
+func IsHTTPSOrLoopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return false
+	}
+	switch u.Scheme {
+	case "https":
+		return true
+	case "http":
+		return isLoopbackHost(u.Hostname())
+	}
+	return false
 }
