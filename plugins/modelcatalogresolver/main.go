@@ -95,10 +95,12 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 
 	// A custom provider whose allowed_requests forbid decisions is refused by core on every
 	// attempt, so it is not a candidate: it neither makes the model ambiguous nor becomes the pick.
+	// With decision emulation on (compat convert_decision_to_responses), core may answer the
+	// decision through the provider's Responses API instead, so one that allows responses stays.
 	// When every candidate is gated none can serve the request, so none is recommended or picked,
 	// not even by the route's own provider: the 400 says why instead.
 	if req.RequestType == schemas.DecisionRequest && len(candidates) > 1 {
-		allowed := p.allowedFor(candidates, req.RequestType)
+		allowed := p.allowedForDecision(ctx, candidates)
 		if len(allowed) == 0 {
 			gated := make([]string, len(candidates))
 			for i, prov := range candidates {
@@ -230,17 +232,24 @@ func ResolveProviderFromCatalog(ctx *schemas.BifrostContext, catalog *modelcatal
 	return selected, candidates
 }
 
-// allowedFor returns the providers whose configuration lets them serve requestType: every
-// provider except a custom provider whose allowed_requests leave it out, the gate core applies
-// on each attempt. providers is not changed.
-func (p *Plugin) allowedFor(providers []schemas.ModelProvider, requestType schemas.RequestType) []schemas.ModelProvider {
+// allowedForDecision returns the providers whose configuration lets them serve a decision: every
+// provider except a custom provider whose allowed_requests leave decisions out, the gate core
+// applies on each attempt. When the request may be emulated through the Responses API
+// (BifrostContextKeyCompatConvertDecisionToResponses, set by the compat plugin from its
+// convert_decision_to_responses setting or by the per-request override), a custom provider that
+// allows responses can serve it too. providers is not changed.
+func (p *Plugin) allowedForDecision(ctx *schemas.BifrostContext, providers []schemas.ModelProvider) []schemas.ModelProvider {
 	if p.live == nil {
 		return providers
 	}
+	emulated, _ := ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool)
 	allowed := make([]schemas.ModelProvider, 0, len(providers))
 	for _, prov := range providers {
-		if stored, ok := p.live.Collections.Providers.Get(string(prov)); ok && !stored.Config.CustomProviderConfig.IsOperationAllowed(requestType) {
-			continue
+		if stored, ok := p.live.Collections.Providers.Get(string(prov)); ok {
+			custom := stored.Config.CustomProviderConfig
+			if !custom.IsOperationAllowed(schemas.DecisionRequest) && !(emulated && custom.IsOperationAllowed(schemas.ResponsesRequest)) {
+				continue
+			}
 		}
 		allowed = append(allowed, prov)
 	}

@@ -305,7 +305,11 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 		alsoServedBy schemas.ModelProvider // also serves shared-model, beyond testCatalog
 		// custom are custom providers that also serve shared-model, each with whether its
 		// allowed_requests permit decisions.
-		custom       map[schemas.ModelProvider]bool
+		custom map[schemas.ModelProvider]bool
+		// responses are custom providers whose allowed_requests also permit responses.
+		responses []schemas.ModelProvider
+		// emulated sets the compat decision-emulation flag (convert_decision_to_responses).
+		emulated     bool
 		allowed      []schemas.ModelProvider
 		wantProvider schemas.ModelProvider
 		wantReason   string
@@ -354,6 +358,31 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			wantReason: "decision model shared-model is served by more than one provider (anthropic, azure, openai, openai_custom); send it as provider/model, for example anthropic/shared-model, or add a routing rule that sets the provider",
 		},
 		{
+			name:         "a responses-only custom provider is not a candidate without decision emulation",
+			model:        "shared-model",
+			custom:       map[schemas.ModelProvider]bool{"aaa_gated": false},
+			responses:    []schemas.ModelProvider{"aaa_gated"},
+			allowed:      []schemas.ModelProvider{schemas.Azure, "aaa_gated"},
+			wantProvider: schemas.Azure,
+		},
+		{
+			name:       "under decision emulation a responses-only custom provider stays a candidate",
+			model:      "shared-model",
+			custom:     map[schemas.ModelProvider]bool{"aaa_gated": false},
+			responses:  []schemas.ModelProvider{"aaa_gated"},
+			emulated:   true,
+			allowed:    []schemas.ModelProvider{schemas.Azure, "aaa_gated"},
+			wantReason: "decision model shared-model is served by more than one provider (aaa_gated, azure); send it as provider/model, for example aaa_gated/shared-model, or add a routing rule that sets the provider",
+		},
+		{
+			name:         "decision emulation does not revive a provider that allows neither decisions nor responses",
+			model:        "shared-model",
+			custom:       map[schemas.ModelProvider]bool{"aaa_gated": false},
+			emulated:     true,
+			allowed:      []schemas.ModelProvider{schemas.Azure, "aaa_gated"},
+			wantProvider: schemas.Azure,
+		},
+		{
 			name:       "every candidate gated off decisions recommends none",
 			model:      "shared-model",
 			custom:     map[schemas.ModelProvider]bool{"aaa_gated": false, "bbb_gated": false},
@@ -368,7 +397,7 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			}
 			var live *livestore.Store
 			if tc.custom != nil {
-				live = customProvidersForTest(t, tc.custom)
+				live = customProvidersForTest(t, tc.custom, tc.responses...)
 				for prov := range tc.custom {
 					catalog.UpsertLive(prov, string(prov)+"-key", false, []string{"shared-model"})
 				}
@@ -383,6 +412,9 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 			}
 			if tc.integration != "" {
 				ctx.SetValue(schemas.BifrostContextKeyIntegrationType, tc.integration)
+			}
+			if tc.emulated {
+				ctx.SetValue(schemas.BifrostContextKeyCompatConvertDecisionToResponses, true)
 			}
 			req := &schemas.BifrostRequest{
 				RequestType:     schemas.DecisionRequest,
@@ -403,7 +435,7 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 				t.Fatalf("an unresolved decision request got fallbacks %v", fallbacks)
 			}
 			for _, fb := range fallbacks {
-				if allowsDecisions, custom := tc.custom[fb.Provider]; custom && !allowsDecisions {
+				if allowsDecisions, custom := tc.custom[fb.Provider]; custom && !allowsDecisions && !tc.emulated {
 					t.Fatalf("fallback %q is gated off decisions: %v", fb.Provider, fallbacks)
 				}
 			}
@@ -412,9 +444,9 @@ func TestPreRequestHookDecisionWithSeveralProviders(t *testing.T) {
 }
 
 // customProvidersForTest returns a live store holding a custom provider (base openai) for each
-// entry of custom, whose allowed_requests permit list-models and, when the value is true,
-// decisions.
-func customProvidersForTest(t *testing.T, custom map[schemas.ModelProvider]bool) *livestore.Store {
+// entry of custom, whose allowed_requests permit list-models, decisions when the value is true,
+// and responses when the provider is listed in responses.
+func customProvidersForTest(t *testing.T, custom map[schemas.ModelProvider]bool, responses ...schemas.ModelProvider) *livestore.Store {
 	t.Helper()
 	store, err := livestore.New()
 	if err != nil {
@@ -427,7 +459,7 @@ func customProvidersForTest(t *testing.T, custom map[schemas.ModelProvider]bool)
 			Name: name,
 			Config: configstore.ProviderConfig{CustomProviderConfig: &schemas.CustomProviderConfig{
 				BaseProviderType: schemas.OpenAI,
-				AllowedRequests:  &schemas.AllowedRequests{ListModels: true, Decision: decisions},
+				AllowedRequests:  &schemas.AllowedRequests{ListModels: true, Decision: decisions, Responses: slices.Contains(responses, name)},
 			}},
 		}))
 	}
