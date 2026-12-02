@@ -2970,7 +2970,16 @@ const INF83_MISS = (binding) => A.custom("the miss lists cm and cm2 as servers a
   "pm.expect(c).to.not.include('echo');",
   "pm.expect(c).to.not.include('def ');",
 ]);
-const INF83 = folder("INF-83 Code mode VFS path spellings", `Setup: ${CM_TEXT}; cm2 (echo, add) registered as a second code-mode client the same way. The tool spellings are then read again with mcp_code_mode_binding_level "tool".`, [
+// INF83_SLUG calls tool with args on the client slug /mcp/<slug>, where only that client's files are visible, and
+// asserts whether the result is an error, the text it includes and the text it must not include.
+const INF83_SLUG = (title, slug, tool, args, isErr, has, lacks = []) => rpc("INF-83", `on /mcp/${slug}: ${title}`, call(tool, args), { path: `/mcp/${slug}`, asserts: [A.status(200), A.custom(`the result ${isErr ? "is" : "is not"} an error and has the expected text`, [
+  "var r = pm.response.json().result;",
+  "pm.expect(r, 'body: ' + pm.response.text()).to.be.an('object');",
+  `pm.expect(r.isError === true, 'body: ' + pm.response.text()).to.equal(${isErr});`,
+  ...has.map((t) => `pm.expect(r.content[0].text, 'body: ' + pm.response.text()).to.include(${lit(t)});`),
+  ...lacks.map((t) => `pm.expect(r.content[0].text, 'body: ' + pm.response.text()).to.not.include(${lit(t)});`),
+])] });
+const INF83 = folder("INF-83 Code mode VFS path spellings", `Setup: ${CM_TEXT}; cm2 (echo, add) registered as a second code-mode client the same way. The spellings are read through /v1/mcp/tool/execute and through each client's own slug (/mcp/cm, /mcp/cm2), then again with mcp_code_mode_binding_level "tool".`, [
   ...cmSetup("INF-83"),
   ...freshServer("INF-83", "cm2", ["echo", "add"]),
   createClient("INF-83", httpClient("inf-83-cm2", "cm2", "cm2", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register cm2 as a code-mode client"),
@@ -2984,11 +2993,19 @@ const INF83 = folder("INF-83 Code mode VFS path spellings", `Setup: ${CM_TEXT}; 
   meta("INF-83", "getToolDocs cm, echo.pyi", "getToolDocs", { server: "cm", tool: "echo.pyi" }, [A.status(200), noIsError(), contentHas("# Documentation for cm.echo tool")]),
   meta("INF-83", "getToolDocs cm, servers/cm2/echo.pyi", "getToolDocs", { server: "cm", tool: "servers/cm2/echo.pyi" }, [A.status(200), isError(), contentHas("Tool 'servers/cm2/echo.pyi' not found in server 'cm'"), A.custom("no docs from cm2", ["pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.not.include('# Documentation for');"])]),
   meta("INF-83", "control: getToolDocs cm2, servers/cm2/echo.pyi", "getToolDocs", { server: "cm2", tool: "servers/cm2/echo.pyi" }, [A.status(200), noIsError(), contentHas("# Documentation for cm2.echo tool")]),
+  INF83_SLUG("readToolFile cm.echo()", "cm", "readToolFile", { fileName: "cm.echo()" }, false, ["# cm.echo tool", "def echo("]),
+  INF83_SLUG("getToolDocs cm, servers/cm/echo.pyi", "cm", "getToolDocs", { server: "cm", tool: "servers/cm/echo.pyi" }, false, ["# Documentation for cm.echo tool"]),
+  INF83_SLUG("readToolFile servers/nope.pyi names only cm", "cm", "readToolFile", { fileName: "servers/nope.pyi" }, true, ["No server found matching 'nope'. Available servers: cm\n"], ["cm2", "def "]),
+  INF83_SLUG("getToolDocs cm, servers/cm2/echo.pyi is refused", "cm", "getToolDocs", { server: "cm", tool: "servers/cm2/echo.pyi" }, true, ["Tool 'servers/cm2/echo.pyi' not found in server 'cm'"], ["# Documentation for"]),
+  INF83_SLUG("readToolFile cm.echo() does not reach cm", "cm2", "readToolFile", { fileName: "cm.echo()" }, true, ["No server found matching 'cm'. Available servers: cm2\n"], ["def "]),
+  INF83_SLUG("control: readToolFile cm2.echo()", "cm2", "readToolFile", { fileName: "cm2.echo()" }, false, ["# cm2.echo tool", "def echo("]),
   readConfig("INF-83"),
   putConfig("INF-83", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
   ...["cm.echo()", "servers/cm/echo.py", "/Servers/cm/echo.pyi"].map((fileName) =>
     meta("INF-83", `tool binding: readToolFile ${fileName}`, "readToolFile", { fileName }, [A.status(200), noIsError(), contentHas("# cm.echo tool"), contentHas("def echo(")])),
   meta("INF-83", "tool binding: readToolFile servers/nope/echo.pyi", "readToolFile", { fileName: "servers/nope/echo.pyi" }, [A.status(200), isError(), INF83_MISS("tool")]),
+  INF83_SLUG("tool binding: readToolFile servers/cm/echo.py", "cm", "readToolFile", { fileName: "servers/cm/echo.py" }, false, ["# cm.echo tool", "def echo("]),
+  INF83_SLUG("tool binding: readToolFile servers/cm2/echo.pyi does not reach cm2", "cm", "readToolFile", { fileName: "servers/cm2/echo.pyi" }, true, ["No server found matching 'cm2'. Available servers: cm\n"], ["def "]),
   restoreConfig("INF-83"),
   deleteClient("INF-83", "inf-83-cm2"),
   cmTeardown("INF-83"),
