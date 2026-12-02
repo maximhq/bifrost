@@ -2564,6 +2564,7 @@ func TestWarpToolsAcceptEveryLogsFilter(t *testing.T) {
 	notAnArgument := map[string]string{
 		"roots_only":     "a display mode of the Logs page (grouped), not a question about traffic",
 		"group_sessions": "a display mode of the Logs page (sessions collapsed), not a question about traffic",
+		"model_group_by": "controls aggregation in model rankings and histograms",
 		"ranking_limit":  "set from each tool's own limit argument",
 	}
 	var schema struct {
