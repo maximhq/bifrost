@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -666,6 +667,10 @@ func azureRESTError(w http.ResponseWriter, code string) {
 	if code == "BlobNotFound" || code == "ContainerNotFound" {
 		status = http.StatusNotFound
 	}
+	azureRESTErrorStatus(w, status, code)
+}
+
+func azureRESTErrorStatus(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("x-ms-error-code", code)
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(status)
@@ -734,9 +739,15 @@ func (f *azureRESTFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		metadata := make(map[string]string)
-		for name := range r.Header {
+		for name, values := range r.Header {
 			if strings.HasPrefix(strings.ToLower(name), "x-ms-meta-") {
-				metadata[strings.TrimPrefix(strings.ToLower(name), "x-ms-meta-")] = r.Header.Get(name)
+				// Azure rejects a metadata name that is not a C# identifier, and two names differing only in case.
+				metaName := strings.TrimPrefix(strings.ToLower(name), "x-ms-meta-")
+				if len(values) != 1 || !azureMetadataIdentifier.MatchString(metaName) {
+					azureRESTErrorStatus(w, http.StatusBadRequest, "InvalidMetadata")
+					return
+				}
+				metadata[metaName] = values[0]
 			}
 		}
 		f.objects[key] = azureRESTObject{
@@ -766,6 +777,54 @@ func (f *azureRESTFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 	default:
 		http.Error(w, "unexpected operation", http.StatusBadRequest)
+	}
+}
+
+var azureMetadataIdentifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+
+func TestAzureMetadataName(t *testing.T) {
+	for _, tc := range []struct{ key, want string }{
+		{"model", "model"},
+		{"virtual_key", "virtual_key"},
+		{"cost-center", "cost_center"},
+		{"team.name", "team_name"},
+		{"1st", "_1st"},
+		{"r\u00e9gion", "r_gion"},
+		{"", "_"},
+	} {
+		if got := azureMetadataName(tc.key); got != tc.want {
+			t.Errorf("azureMetadataName(%q) = %q, want %q", tc.key, got, tc.want)
+		}
+	}
+}
+
+func TestAzureObjectStoreMetadataNames(t *testing.T) {
+	store, fixture := newAzureRESTFixture(t, Config{}, false)
+	ctx := context.Background()
+	tags := map[string]string{"cost-center": "R&D / 研究", "1st": "a", "": "empty"}
+	if err := store.Put(ctx, "payload/names.json", []byte(`{}`), tags); err != nil {
+		t.Fatal(err)
+	}
+	fixture.mu.Lock()
+	wire := fixture.objects["payload/names.json"]
+	fixture.mu.Unlock()
+	for name, value := range map[string]string{"cost_center": "R&D / 研究", "_1st": "a", "_": "empty"} {
+		if wire.metadata[name] != url.QueryEscape(value) {
+			t.Errorf("metadata %s: got %q, want %q", name, wire.metadata[name], url.QueryEscape(value))
+		}
+	}
+
+	// Keys that differ only after mapping and case would be duplicate names; the key sorting first is kept.
+	for i := 0; i < 50; i++ {
+		if err := store.Put(ctx, "payload/collide.json", []byte(`{}`), map[string]string{"a-b": "lower", "A_b": "upper"}); err != nil {
+			t.Fatal(err)
+		}
+		fixture.mu.Lock()
+		got := fixture.objects["payload/collide.json"].metadata
+		fixture.mu.Unlock()
+		if len(got) != 1 || got["a_b"] != "upper" {
+			t.Fatalf("colliding names: got %v, want only a_b=upper", got)
+		}
 	}
 }
 

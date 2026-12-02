@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
@@ -86,19 +87,9 @@ func (a *AzureObjectStore) PutWithOptions(ctx context.Context, key string, data 
 		encoding := "gzip"
 		headers.BlobContentEncoding = &encoding
 	}
-	var metadata map[string]*string
-	if len(tags) > 0 {
-		metadata = make(map[string]*string, len(tags))
-		for key, value := range tags {
-			// Metadata avoids index-tag permissions and character restrictions.
-			// HTTP header values must be ASCII, even for Unicode log metadata.
-			encoded := url.QueryEscape(value)
-			metadata[key] = &encoded
-		}
-	}
 	_, err := a.client.UploadBuffer(ctx, a.container, key, body, &azblob.UploadBufferOptions{
 		HTTPHeaders: headers,
-		Metadata:    metadata,
+		Metadata:    azureMetadata(tags),
 	})
 	if err != nil {
 		return fmt.Errorf("objectstore: azure put %s: %w", key, err)
@@ -193,4 +184,54 @@ func (a *AzureObjectStore) Ping(ctx context.Context) error {
 // Close is a no-op; the Azure SDK client has no resources requiring closure.
 func (a *AzureObjectStore) Close() error {
 	return nil
+}
+
+// azureMetadata turns tags into blob metadata. Metadata avoids index-tag permissions and character
+// restrictions; values are query-escaped because HTTP header values must be ASCII. Azure compares names
+// case-insensitively and rejects duplicates, so when two keys map to the same name the key sorting first is
+// kept and the others are dropped.
+func azureMetadata(tags map[string]string) map[string]*string {
+	if len(tags) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(tags))
+	for k := range tags {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	metadata := make(map[string]*string, len(tags))
+	used := make(map[string]struct{}, len(tags))
+	for _, k := range keys {
+		name := azureMetadataName(k)
+		folded := strings.ToLower(name)
+		if _, dup := used[folded]; dup {
+			continue
+		}
+		used[folded] = struct{}{}
+		encoded := url.QueryEscape(tags[k])
+		metadata[name] = &encoded
+	}
+	return metadata
+}
+
+// azureMetadataName turns a tag key into a valid Azure metadata name (a C# identifier).
+func azureMetadataName(key string) string {
+	if key == "" {
+		return "_"
+	}
+	var b strings.Builder
+	for i, r := range key {
+		switch {
+		case r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			b.WriteRune(r)
+		case r >= '0' && r <= '9':
+			if i == 0 {
+				b.WriteByte('_')
+			}
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
 }
