@@ -116,6 +116,20 @@ func RollingWindowStart(anchor time.Time, duration time.Duration, now time.Time)
 	return anchor.Add((elapsed / duration) * duration)
 }
 
+// RollingResetDue reports whether a rolling window anchored at anchor, last reset at lastReset,
+// must reset at target, the RollingWindowStart of now. A row is anchored at its creation, which
+// the database stamps after the caller sets the opening LastReset, so a new row's LastReset is
+// slightly before its anchor and target is the anchor itself. Creation is not a boundary: the
+// window LastReset opened is still current, and only a later lattice point resets it. The anchor
+// does count as a boundary when LastReset is a full window or more before it, as on an imported
+// row whose window had already ended.
+func RollingResetDue(anchor, lastReset, target time.Time, duration time.Duration) bool {
+	if !target.After(lastReset) {
+		return false
+	}
+	return target.After(anchor) || anchor.Sub(lastReset) >= duration
+}
+
 // CountCalendarPeriods returns how many calendar-period boundaries the interval
 // (from, to] crosses for the given duration suffix. It counts exactly the
 // boundaries GetCalendarPeriodStart would produce, so "d" counts UTC days, "w"

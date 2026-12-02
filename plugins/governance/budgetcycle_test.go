@@ -66,8 +66,8 @@ func TestBudgetResetTargetIsDeterministicAcrossNodes(t *testing.T) {
 	// Two independent nodes, identical starting row, tickers ~7s out of phase.
 	nodeA := newStandaloneStore(t)
 	nodeB := newStandaloneStore(t)
-	nodeA.budgets.Store("shared-budget", newCycleTestBudget("shared-budget", 100, 10))
-	nodeB.budgets.Store("shared-budget", newCycleTestBudget("shared-budget", 100, 10))
+	putBudget(t, nodeA, "shared-budget", newCycleTestBudget("shared-budget", 100, 10))
+	putBudget(t, nodeB, "shared-budget", newCycleTestBudget("shared-budget", 100, 10))
 
 	// Node A's ticker lands 1s into each window, node B's lands 8s in.
 	phaseA := []time.Duration{61 * time.Second, 125 * time.Second, 181 * time.Second}
@@ -101,7 +101,7 @@ func TestBudgetResetTargetIsDeterministicAcrossNodes(t *testing.T) {
 func TestBudgetResetCadenceIsExactlyOneWindow(t *testing.T) {
 	anchor := cycleTestAnchor()
 	store := newStandaloneStore(t)
-	store.budgets.Store("cadence-budget", newCycleTestBudget("cadence-budget", 100, 10))
+	putBudget(t, store, "cadence-budget", newCycleTestBudget("cadence-budget", 100, 10))
 
 	// Deliberately ragged tick offsets inside each window, as a real 10s ticker
 	// produces.
@@ -144,7 +144,7 @@ func TestUpsertBudgetConfigDoesNotResurrectOverrideCycles(t *testing.T) {
 
 	budget := newCycleTestBudget("resurrect-budget", 100, 75)
 	require.NoError(t, budget.SetOverride(25, configstoreTables.BudgetOverrideModeCycles, 3))
-	store.budgets.Store(budget.ID, budget)
+	putBudget(t, store, budget.ID, budget)
 
 	// The snapshot a reload would carry: read before the reset, so it still
 	// holds the pre-reset cycle count. This is exactly what a database row looks
@@ -159,7 +159,7 @@ func TestUpsertBudgetConfigDoesNotResurrectOverrideCycles(t *testing.T) {
 	require.Equal(t, 2, reset.OverrideCyclesRemaining, "one window closed, so one cycle should be spent")
 
 	// Now the reload lands, carrying the stale pre-reset override state.
-	store.UpsertBudgetConfig(ctx, budget.ID, stale)
+	store.UpsertBudgetConfig(ctx, budget.ID, stale, false)
 
 	got := store.LoadBudget(ctx, budget.ID)
 	require.NotNil(t, got)
@@ -181,7 +181,7 @@ func TestBudgetCycleSurvivesInterleavedConfigReload(t *testing.T) {
 	const grantedCycles = 3
 	budget := newCycleTestBudget("reload-race-budget", 100, 0)
 	require.NoError(t, budget.SetOverride(25, configstoreTables.BudgetOverrideModeCycles, grantedCycles))
-	store.budgets.Store(budget.ID, budget)
+	putBudget(t, store, budget.ID, budget)
 
 	// The pristine row as the database holds it at grant time. A reload replays
 	// this same config every time, which is what makes the race reproducible.
@@ -196,7 +196,7 @@ func TestBudgetCycleSurvivesInterleavedConfigReload(t *testing.T) {
 		}
 		// A config reload lands mid window, carrying the pristine grant.
 		reloaded := pristine
-		store.UpsertBudgetConfig(ctx, budget.ID, &reloaded)
+		store.UpsertBudgetConfig(ctx, budget.ID, &reloaded, false)
 	}
 
 	got := store.LoadBudget(ctx, budget.ID)
@@ -218,7 +218,7 @@ func TestBudgetCycleGrantsExactlyNWindows(t *testing.T) {
 	const grantedCycles = 3
 	budget := newCycleTestBudget("exact-cycles-budget", 100, 0)
 	require.NoError(t, budget.SetOverride(25, configstoreTables.BudgetOverrideModeCycles, grantedCycles))
-	store.budgets.Store(budget.ID, budget)
+	putBudget(t, store, budget.ID, budget)
 
 	for window := 1; window <= grantedCycles+2; window++ {
 		sweepBudgetAt(t, store, budget.ID, anchor.Add(time.Duration(window)*cycleTestWindow+time.Second))
@@ -244,7 +244,7 @@ func TestBudgetCycleLongIdleSkipsToCurrentWindow(t *testing.T) {
 
 	budget := newCycleTestBudget("long-idle-budget", 100, 90)
 	require.NoError(t, budget.SetOverride(25, configstoreTables.BudgetOverrideModeCycles, 3))
-	store.budgets.Store(budget.ID, budget)
+	putBudget(t, store, budget.ID, budget)
 
 	// Ten days of downtime on a one minute window: 14400 windows elapsed.
 	const idleWindows = 14400
@@ -282,7 +282,7 @@ func TestCheckBudgetHonoursResetSemantics(t *testing.T) {
 		budget := buildBudgetWithUsage("zero-duration-budget", 10, 50, "0s")
 		budget.CreatedAt = cycleTestAnchor()
 		budget.LastReset = time.Now()
-		store.budgets.Store(budget.ID, budget)
+		putBudget(t, store, budget.ID, budget)
 
 		decision, err := store.CheckBudget(ctx, EntityWiseBudgets{
 			"virtual_key": {budget},
@@ -309,7 +309,7 @@ func TestCheckBudgetHonoursResetSemantics(t *testing.T) {
 		// rolled over, so the budget is expired and must not be enforced.
 		budget.LastReset = periodStart.Add(-time.Second)
 		budget.IsCalendarAligned = true
-		store.budgets.Store(budget.ID, budget)
+		putBudget(t, store, budget.ID, budget)
 
 		decision, _ := store.CheckBudget(ctx, EntityWiseBudgets{
 			"virtual_key": {budget},
@@ -345,7 +345,7 @@ func TestResetExpiredRateLimitsPersistsLastResetUnderTraffic(t *testing.T) {
 	rateLimit.RequestLastReset = anchor
 	require.NoError(t, configStore.CreateRateLimit(ctx, rateLimit))
 
-	store, err := NewLocalGovernanceStore(ctx, logger, configStore, nil, nil, nil)
+	store, err := newGovernanceStore(ctx, logger, configStore, nil, nil, nil)
 	require.NoError(t, err)
 
 	boundary := anchor.Add(cycleTestWindow)
@@ -355,9 +355,11 @@ func TestResetExpiredRateLimitsPersistsLastResetUnderTraffic(t *testing.T) {
 	// A request lands between the in-memory reset and the database write, which
 	// is the normal case for any rate limit that is actually carrying traffic.
 	raced := *reset
+	snapshot := *reset.TableRateLimit
+	raced.TableRateLimit = &snapshot
 	raced.TokenCurrentUsage = 5
 	raced.RequestCurrentUsage = 1
-	require.NoError(t, store.ResetExpiredRateLimits(ctx, []*configstoreTables.TableRateLimit{&raced}))
+	require.NoError(t, store.ResetExpiredRateLimits(ctx, []*RateLimitReset{&raced}))
 
 	persisted, err := configStore.GetRateLimit(ctx, rateLimit.ID)
 	require.NoError(t, err)
@@ -439,7 +441,7 @@ func TestUpsertBudgetConfigDoesNotAliasOrMutateCallerConfig(t *testing.T) {
 			testCase.seed(store, caller.ID)
 
 			before := *caller
-			store.UpsertBudgetConfig(ctx, caller.ID, caller)
+			store.UpsertBudgetConfig(ctx, caller.ID, caller, false)
 
 			assert.Equal(t, before.OverrideCyclesRemaining, caller.OverrideCyclesRemaining,
 				"UpsertBudgetConfig rewrote the caller's remaining count in place")
@@ -486,7 +488,7 @@ func TestDumpBudgetsPersistsUsageAndNeverRewindsBoundary(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, configStore.Close(ctx)) })
 		require.NoError(t, configStore.CreateBudget(ctx, seeded))
-		store, err := NewLocalGovernanceStore(ctx, logger, configStore, nil, nil, nil)
+		store, err := newGovernanceStore(ctx, logger, configStore, nil, nil, nil)
 		require.NoError(t, err)
 		return store, configStore
 	}
@@ -509,7 +511,7 @@ func TestDumpBudgetsPersistsUsageAndNeverRewindsBoundary(t *testing.T) {
 		live := store.LoadBudget(ctx, seeded.ID)
 		require.NotNil(t, live)
 		require.True(t, live.LastReset.Equal(now), "precondition: no sweep should have moved the boundary")
-		require.NoError(t, store.DumpBudgets(ctx, nil))
+		require.NoError(t, store.GetBudgetDumper(ctx, nil)(ctx))
 
 		persisted, err := configStore.GetBudget(ctx, seeded.ID)
 		require.NoError(t, err)
@@ -528,9 +530,9 @@ func TestDumpBudgetsPersistsUsageAndNeverRewindsBoundary(t *testing.T) {
 		rewound := *stale
 		rewound.LastReset = now.Add(-window)
 		rewound.CurrentUsage = 5
-		store.budgets.Store(seeded.ID, &rewound)
+		putBudget(t, store, seeded.ID, &rewound)
 
-		require.NoError(t, store.DumpBudgets(ctx, nil))
+		require.NoError(t, store.GetBudgetDumper(ctx, nil)(ctx))
 
 		persisted, err := configStore.GetBudget(ctx, seeded.ID)
 		require.NoError(t, err)
@@ -566,8 +568,8 @@ func TestQuarterlyBudgetResetTargetIsDeterministicAcrossNodes(t *testing.T) {
 		t.Run(quarterStart.String(), func(t *testing.T) {
 			nodeA := newStandaloneStore(t)
 			nodeB := newStandaloneStore(t)
-			nodeA.budgets.Store("shared-quarterly", newQuarterlyBudget("shared-quarterly", quarterStart, 250))
-			nodeB.budgets.Store("shared-quarterly", newQuarterlyBudget("shared-quarterly", quarterStart, 250))
+			putBudget(t, nodeA, "shared-quarterly", newQuarterlyBudget("shared-quarterly", quarterStart, 250))
+			putBudget(t, nodeB, "shared-quarterly", newQuarterlyBudget("shared-quarterly", quarterStart, 250))
 
 			// Sweep across two years. Node A's ticker lands early in each month,
 			// node B's lands late, so any dependence on wall-clock phase shows up.
@@ -606,7 +608,7 @@ func TestQuarterlyBudgetResetTargetIsDeterministicAcrossNodes(t *testing.T) {
 // which reads as "the budget never enforces" rather than as an error.
 func TestQuarterlyBudgetIsNotDueImmediatelyAfterReset(t *testing.T) {
 	store := newStandaloneStore(t)
-	store.budgets.Store("quarterly", newQuarterlyBudget("quarterly", time.February, 500))
+	putBudget(t, store, "quarterly", newQuarterlyBudget("quarterly", time.February, 500))
 
 	// First sweep well inside a quarter: the budget is due because LastReset is
 	// still on the 2025 boundary.
@@ -635,7 +637,7 @@ func TestQuarterlyBudgetResetsExactlyOncePerQuarter(t *testing.T) {
 	start := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	budget := newQuarterlyBudget("quarterly", time.April, 100)
 	budget.LastReset = configstoreTables.GetCalendarPeriodStart("1Q", start, time.April)
-	store.budgets.Store("quarterly", budget)
+	putBudget(t, store, "quarterly", budget)
 
 	resets := 0
 	for day := 1; day <= 365; day++ {
@@ -711,7 +713,7 @@ func TestQuarterDefinitionSurvivesVirtualKeyReload(t *testing.T) {
 		cached := store.LoadBudget(ctx, "vk-quarterly-budget")
 		require.NotNil(t, cached)
 		cached.CurrentUsage = 250
-		store.storeBudget(cached.ID, cached)
+		putBudget(t, store, cached.ID, cached)
 
 		store.UpdateVirtualKeyInMemory(ctx, newQuarterlyVK(time.February, 0), nil, nil, nil)
 		assertQuarterly(t, store.LoadBudget(ctx, "vk-quarterly-budget"), 250)
@@ -734,10 +736,10 @@ func TestResetBudgetUsageInMemory(t *testing.T) {
 	anchor := cycleTestAnchor()
 	budget := buildBudgetWithUsage("operator-reset", 1000, 425, "1M")
 	budget.LastReset = anchor
-	store.budgets.Store(budget.ID, budget)
-	store.LastDBUsagesBudgetsMu.Lock()
-	store.LastDBUsagesBudgets[budget.ID] = 300
-	store.LastDBUsagesBudgetsMu.Unlock()
+	putBudget(t, store, budget.ID, budget)
+	setUsage(store.budgetUsage, budget.ID, func(s *LimitState) {
+		s.LastDBUsage[BudgetSlot] = DollarCount(300)
+	})
 
 	reset, ok := store.ResetBudgetUsageInMemory(ctx, budget.ID)
 	require.True(t, ok, "reset should apply to a budget that exists")
@@ -751,9 +753,9 @@ func TestResetBudgetUsageInMemory(t *testing.T) {
 	assert.Zero(t, loaded.CurrentUsage, "the stored budget must reflect the reset")
 	assert.True(t, loaded.LastReset.Equal(anchor))
 
-	store.LastDBUsagesBudgetsMu.RLock()
-	baseline := store.LastDBUsagesBudgets[budget.ID]
-	store.LastDBUsagesBudgetsMu.RUnlock()
+	st, ok2 := store.budgetUsage.Get(budget.ID)
+	require.True(t, ok2, "budget usage entry must still exist")
+	baseline := st.LastDBUsage[BudgetSlot].Dollars()
 	assert.Zero(t, baseline, "a stale baseline would re-add the cleared spend on the next dump")
 }
 
@@ -792,7 +794,7 @@ func TestDumpBudgetsCannotUndoOperatorReset(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, configStore.Close(ctx)) })
 		require.NoError(t, configStore.CreateBudget(ctx, seeded))
-		store, err := NewLocalGovernanceStore(ctx, logger, configStore, nil, nil, nil)
+		store, err := newGovernanceStore(ctx, logger, configStore, nil, nil, nil)
 		require.NoError(t, err)
 		return store, configStore
 	}
@@ -835,7 +837,7 @@ func TestDumpBudgetsCannotUndoOperatorReset(t *testing.T) {
 	// The drop is scoped to the reset, not permanent: the next cycle persists the
 	// post-reset value normally.
 	require.NoError(t, store.BumpBudgetUsage(ctx, seed.ID, 7.5))
-	require.NoError(t, store.DumpBudgets(ctx, nil))
+	require.NoError(t, store.GetBudgetDumper(ctx, nil)(ctx))
 	persisted, err = configStore.GetBudget(ctx, seed.ID)
 	require.NoError(t, err)
 	assert.Equal(t, 7.5, persisted.CurrentUsage,
@@ -900,7 +902,7 @@ func TestEnablingCalendarAlignmentCanResetAtTheBoundaryAlreadyPassed(t *testing.
 		budget := alignedBudget(time.Date(2026, time.January, 10, 9, 0, 0, 0, time.UTC))
 		budget.ID = "align-boundary-request-path-budget"
 		openedAt := budget.LastReset
-		store.budgets.Store(budget.ID, budget)
+		putBudget(t, store, budget.ID, budget)
 
 		// No sweepBudgetAt call anywhere in this subtest: the bump is the only
 		// thing that touches the budget.
