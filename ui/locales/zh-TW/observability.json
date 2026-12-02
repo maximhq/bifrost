@@ -518,8 +518,7 @@
 			"guardrailActions": {
 				"allowed": "允許",
 				"blocked": "被阻止",
-				"redacted": "已編輯",
-				"transformed": "變身",
+				"redacted": "已遮蔽",
 				"monitored": "監控",
 				"detected": "檢測到"
 			},
@@ -565,11 +564,9 @@
 			"audioMeta": "編號：{{id}} |過期：{{expires}}",
 			"guardrailHints": {
 				"blocked": "該規則已阻止此請求。",
-				"redacted": "該規則已移除匹配的內容，請求繼續處理。",
-				"transformed": "該規則已改寫匹配的內容，請求繼續處理。",
+				"redacted": "該規則已遮蔽或改寫匹配的內容，請求繼續處理。",
 				"monitoredWouldBlock": "該規則僅作監控：本應阻止此請求，但請求未經更改繼續處理。",
 				"monitoredWouldRedact": "該規則僅作監控：本應移除相關內容，但請求未經更改繼續處理。",
-				"monitoredWouldTransform": "該規則僅作監控：本應改寫相關內容，但請求未經更改繼續處理。",
 				"monitored": "該規則僅作監控：請求未經更改繼續處理。",
 				"detected": "該規則已標記此請求，並讓其未經更改繼續處理。"
 			},
@@ -792,6 +789,7 @@
 			"toastExported_other": "已匯出 {{count}} 筆日誌",
 			"toastFailed": "匯出失敗：{{error}}",
 			"summary": {
+				"jobId": "作業 ID：{{value}}",
 				"search": "搜尋「{{value}}」",
 				"request": "請求「{{value}}」",
 				"providers": "供應商（{{total}}）",
@@ -818,6 +816,21 @@
 		"batchMixedModel": "混合"
 	},
 	"relayLogs": {
+		"jobReasons": {
+			"relay_job_row_missing": "結算列在扣款前已被刪除",
+			"relay_job_relay_deleted": "作業完成前中繼已被刪除或無法載入",
+			"relay_job_no_usage": "最終回覆中沒有可計價的用量",
+			"relay_job_rejected": "上游拒絕了作業 ID",
+			"relay_job_access_denied": "上游拒絕存取該作業",
+			"relay_job_gone": "上游已找不到該作業",
+			"relay_job_timeout": "未在逾時前完成",
+			"relay_job_params": "無法讀取作業設定"
+		},
+		"jobOutcome": {
+			"unpriced": "未計價",
+			"failed": "失敗",
+			"succeeded": "成功"
+		},
 		"fields": {
 			"relay": "轉送",
 			"kind": "類型",
@@ -836,6 +849,10 @@
 			"no": "否"
 		},
 		"columns": {
+			"startsJob": "啟動作業 {{id}}",
+			"jobUntracked": "作業未追蹤",
+			"jobUnpriced": "未計價：{{reason}}",
+			"jobFailed": "失敗：{{status}}",
 			"jobBadge": "作業",
 			"noRoute": "無路由",
 			"route": "路由 {{route}}",
@@ -876,6 +893,14 @@
 			"perRequest": "{{value}}/請求"
 		},
 		"detail": {
+			"jobStatusStat": "作業狀態",
+			"jobNotSettled": "尚未結算",
+			"jobSettlementFailed": "無法檢查結算。",
+			"jobSettlement": "作業結算",
+			"jobUntracked": "作業未追蹤",
+			"costUnpriced": "未計價",
+			"unpricedBody": "Bifrost 無法為此作業計價，因此其費用未知，作業本身未扣款。啟動呼叫保留其自身的扣款。",
+			"unpricedTitle": "未計價的作業",
 			"loadingDetails": "正在載入轉送日誌詳細資料",
 			"notFound": "找不到轉送日誌",
 			"loadFailed": "無法載入此轉送日誌。",
@@ -906,6 +931,11 @@
 			"tokensNotPricedValue": "輸入 {{input}} / 輸出 {{output}}",
 			"matchedRoute": "符合的路由",
 			"parentLog": "父日誌",
+			"jobLastStatus": "最後的作業狀態",
+			"jobLastHttpStatus": "最後一次輪詢的 HTTP 狀態",
+			"jobSettledAt": "結算時間",
+			"jobSettledBy": "由狀態查詢結算",
+			"jobLastError": "未計價結束的原因",
 			"responseBodyPreview": "回應內文（預覽）",
 			"filterByValue": "顯示具有此值的轉送呼叫",
 			"queryParameters": "查詢參數",
@@ -915,6 +945,7 @@
 			"contentHidden": "此請求已停用內容記錄。"
 		},
 		"filters": {
+			"unpriced": "未計價的作業",
 			"reset": "重設",
 			"searchRelays": "搜尋轉送",
 			"searchMethods": "搜尋方法",

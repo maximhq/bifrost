@@ -229,6 +229,7 @@
 			"descriptionHint": "사용자를 위한 참고 사항이에요. Bifrost에서는 사용되지 않어요.",
 			"descriptionPlaceholder": "이 배포는 어떤 용도로 사용되나요?",
 			"useKeySetting": "키 설정 사용",
+			"serviceTierHint": "이 배포에 대해 키의 서비스 티어를 재정의해요.",
 			"on": "켜기",
 			"off": "끄기",
 			"deploymentName": "배포 이름",
@@ -573,6 +574,9 @@
 		"keys": {
 			"useForBatch": "일괄 API에 사용",
 			"useForBatchHelp": "일괄 API 작업에 이 키를 활성화하세요. 이 기능이 활성화된 키만 일괄 요청에 사용돼요.",
+			"serviceTier": "서비스 티어",
+			"serviceTierHelp": "채팅 및 Responses 요청에서 요청이 지정한 서비스 티어 대신 전송돼요. 각 공급자는 해당 모델이 지원하는 티어만 전달해요.",
+			"serviceTierNotSet": "설정 안 함",
 			"vpcEndpointsOptional": "VPC 엔드포인트(선택 사항)",
 			"vpcEndpointsHelp": "퍼블릭 리전 엔드포인트 대신 인터페이스 VPC 엔드포인트를 통해 트래픽을 라우팅해요. ID가 아닌 VPC 콘솔의 각 엔드포인트 DNS 이름을 사용하세요. 지역은 여전히 ​​필수이에요. 요청 서명 범위를 설정해요.",
 			"vpc": {
@@ -1294,6 +1298,10 @@
 		"sharedBudgetUser": "{{name}}에게 할당된 모든 키가 공유해요. 지출은 해당 키들의 합계예요.",
 		"sharedBudgetUserUnnamed": "이 사용자에게 할당된 모든 키가 공유해요. 지출은 해당 키들의 합계예요.",
 		"sharedBudgetOwner": "이 키를 소유한 팀, 사업부 또는 고객의 모든 키가 공유해요. 지출은 해당 키들의 합계예요.",
+		"profileCount_one": "프로필 {{count}}개",
+		"profileCount_other": "프로필 {{count}}개",
+		"profileNoBudget": "예산 없음",
+		"profilesTotalNote": "이 프로필 중 어느 것이든 이 키의 요청 비용을 지불할 수 있습니다. 모두 소진되어야 키가 중지됩니다.",
 		"noRateLimits": "비율 제한이 구성되지 않았어요.",
 		"basePlusOverride": "기본 {{base}} + {{override}} 재정의",
 		"cyclesRemaining": "{{count}} 사이클 남음",
@@ -1373,7 +1381,22 @@
 		"leavesGoverningOwnerUnassigned": "아래에서 설정하세요. 설정하지 않으면 할당 해제된 후 요청이 거부됩니다.",
 		"ownerProfileNoticeUnnamed": "이 키는 {{owner}}의 액세스 프로필에 따라 관리됩니다. 프로필의 예산, 요청 한도 및 공급자가 이 키에 적용됩니다.",
 		"managedByProfileToggleHint": "이 가상 키는 액세스 프로필에서 관리됩니다. 프로필에서 활성화하거나 비활성화하세요.",
-		"noUpdatePermission": "가상 키를 업데이트할 권한이 없습니다."
+		"noUpdatePermission": "가상 키를 업데이트할 권한이 없습니다.",
+		"copyNameAria": "{{name}} 이름 복사",
+		"nameCopied": "키 이름이 복사되었습니다",
+		"secretKey": {
+			"title": "비밀 키입니다",
+			"warning": "이 키를 가진 사람은 누구나 해당 예산으로 요청을 보낼 수 있습니다.",
+			"shareName": "이 키를 알려 주려면 이름을 공유하세요:",
+			"confirmCopy": "키 복사",
+			"confirmReveal": "키 표시",
+			"cancel": "취소",
+			"copyAria": "비밀 키 복사",
+			"revealAria": "비밀 키 표시",
+			"hideAria": "비밀 키 숨기기",
+			"auditFailedReveal": "키를 표시하지 못했습니다. 다시 시도하세요.",
+			"auditFailedCopy": "키를 복사하지 못했습니다. 다시 시도하세요."
+		}
 	},
 	"modelLimits": {
 		"title": "예산 및 한도",

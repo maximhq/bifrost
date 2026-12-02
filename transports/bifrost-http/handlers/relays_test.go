@@ -17,6 +17,7 @@ import (
 
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/plugins/governance"
 
 	"fmt"
 
@@ -68,6 +69,11 @@ func TestRelaysHandlerCRUD(t *testing.T) {
 	invalid := pteRequest(fasthttp.MethodPost, `{"name":"nocred","base_url":"https://search.example.com"}`, "")
 	h.create(invalid)
 	assert.Equal(t, fasthttp.StatusBadRequest, invalid.Response.StatusCode(), "a bearer endpoint without a credential is refused")
+
+	repeated := pteRequest(fasthttp.MethodPost, `{"name":"repeated","base_url":"https://search.example.com","auth":{"type":"none"},"routes":[{"method":"GET","path":"/a"},{"method":"get","path":"/a"}]}`, "")
+	h.create(repeated)
+	assert.Equal(t, fasthttp.StatusBadRequest, repeated.Response.StatusCode(), "a route repeating an earlier one is refused")
+	assert.Contains(t, string(repeated.Response.Body()), "routes[1] repeats routes[0]")
 
 	exa := pteRequest(fasthttp.MethodPost, `{"name":"exa","base_url":"https://docs.example.com","auth":{"type":"none"}}`, "")
 	h.create(exa)
@@ -149,8 +155,90 @@ func (r *relayChangeRecorder) ReloadVirtualKey(_ context.Context, id string) (*t
 	return nil, nil
 }
 
+func (r *relayChangeRecorder) AdoptCalendarAlignmentInMemory(_ context.Context, _ BudgetUsageResetOwner, _ []string, _ []string) error {
+	return nil
+}
+
+func (r *relayChangeRecorder) GetGovernanceData(_ context.Context) *governance.GovernanceData { return nil }
+func (r *relayChangeRecorder) ResetBudgetUsageInMemory(_ context.Context, _ BudgetUsageResetOwner, _ []string) error {
+	return nil
+}
+func (r *relayChangeRecorder) RemoveVirtualKey(_ context.Context, _ string) error { return nil }
+func (r *relayChangeRecorder) ReloadTeam(_ context.Context, _ string) (*tables.TableTeam, error) {
+	return nil, nil
+}
+func (r *relayChangeRecorder) RemoveTeam(_ context.Context, _ string) error { return nil }
+func (r *relayChangeRecorder) ReloadCustomer(_ context.Context, _ string) (*tables.TableCustomer, error) {
+	return nil, nil
+}
+func (r *relayChangeRecorder) RemoveCustomer(_ context.Context, _ string) error { return nil }
+func (r *relayChangeRecorder) ReloadModelConfig(_ context.Context, _ string) (*tables.TableModelConfig, error) {
+	return nil, nil
+}
+func (r *relayChangeRecorder) RemoveModelConfig(_ context.Context, _ string) error { return nil }
+func (r *relayChangeRecorder) ModelConfigIndexKey(_ string, _ *string) string { return "" }
+func (r *relayChangeRecorder) ReloadProvider(_ context.Context, _ schemas.ModelProvider, _ bool) (*tables.TableProvider, error) {
+	return nil, nil
+}
+func (r *relayChangeRecorder) RemoveProvider(_ context.Context, _ schemas.ModelProvider) error {
+	return nil
+}
+func (r *relayChangeRecorder) UpsertPricingOverride(_ context.Context, _ *tables.TablePricingOverride) error {
+	return nil
+}
+func (r *relayChangeRecorder) DeletePricingOverride(_ context.Context, _ string) error { return nil }
+func (r *relayChangeRecorder) ReloadVirtualMCP(_ context.Context, _ uint) (*tables.TableVirtualMCP, error) {
+	return nil, nil
+}
+func (r *relayChangeRecorder) RemoveVirtualMCP(_ context.Context, _ uint) error { return nil }
+func (r *relayChangeRecorder) ReloadVirtualMCPAssignment(_ context.Context, _ string, _ uint, _ bool) error {
+	return nil
+}
+func (r *relayChangeRecorder) ReloadVirtualKeys(_ context.Context, _ []string) error { return nil }
+
+// The API reports the order the gateway tries routes in, so the dashboard need not rank them.
+func TestRelaysHandlerReportsMatchOrder(t *testing.T) {
+	h, _, _ := newRelaysTestHandler(t)
+	ordered := pteRequest(fasthttp.MethodPost, `{"name":"ordered","base_url":"https://api.example.com","auth":{"type":"none"},"routes":[{"method":"GET","path":"/**"},{"method":"GET","path":"/jobs/**"},{"method":"GET","path":"/jobs/metrics"}]}`, "")
+	h.create(ordered)
+	require.Equal(t, fasthttp.StatusCreated, ordered.Response.StatusCode(), string(ordered.Response.Body()))
+	var orderedView struct {
+		MatchOrder []int `json:"match_order"`
+	}
+	require.NoError(t, json.Unmarshal(ordered.Response.Body(), &orderedView))
+	assert.Equal(t, []int{2, 1, 0}, orderedView.MatchOrder)
+
+	// A paged list builds each returned relay's order the same way.
+	other := pteRequest(fasthttp.MethodPost, `{"name":"other","base_url":"https://api.example.com","auth":{"type":"none"}}`, "")
+	h.create(other)
+	require.Equal(t, fasthttp.StatusCreated, other.Response.StatusCode(), string(other.Response.Body()))
+	list := pteRequest(fasthttp.MethodGet, "", "")
+	list.Request.URI().SetQueryString("limit=1")
+	h.list(list)
+	var page struct {
+		Relays []struct {
+			Name       string `json:"name"`
+			MatchOrder []int  `json:"match_order"`
+		} `json:"relays"`
+		TotalCount int `json:"total_count"`
+	}
+	require.NoError(t, json.Unmarshal(list.Response.Body(), &page))
+	require.Len(t, page.Relays, 1)
+	assert.Equal(t, "ordered", page.Relays[0].Name)
+	assert.Equal(t, []int{2, 1, 0}, page.Relays[0].MatchOrder)
+	assert.Equal(t, 2, page.TotalCount, "the total still counts every match")
+
+	// Mid-update the live relay can already be the new version while the store still returns the old
+	// one; the order follows the config returned, never the live relay, even with the same route count.
+	stored := &schemas.RelayConfig{Name: "ordered", Routes: []schemas.RelayRouteConfig{
+		{Method: "GET", Path: "/jobs/metrics"}, {Method: "GET", Path: "/**"}, {Method: "GET", Path: "/jobs/**"},
+	}}
+	assert.Equal(t, []int{0, 2, 1}, h.view(stored).MatchOrder)
+}
+
 // A delete reloads every key whose grant it took away, and a failed reload does not fail the
 // delete or block the name, exactly as the Agent Gateway handler treats agent grants.
+
 func TestRelaysHandlerReloadsGrantedKeysOnDelete(t *testing.T) {
 	_, store, _ := newRelaysTestHandler(t)
 	recorder := &relayChangeRecorder{failReloads: true}
