@@ -11599,7 +11599,7 @@
           ],
           "description": "Tool execution timeout. Accepts a duration string (e.g. \"30s\", \"2m\") or an integer number of seconds (e.g. 30 means 30 seconds).",
           "minimum": 1,
-          "default": 30
+          "default": 180
         },
         "max_agent_depth": {
           "type": "integer",
