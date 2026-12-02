@@ -209,6 +209,25 @@ type TranscriptionWord struct {
 	Speaker *string `json:"speaker,omitempty"` // Speaker label/id when diarization is enabled (e.g. ElevenLabs' speaker_id)
 }
 
+// UnmarshalJSON accepts a speaker label as either a string or a number; see
+// parseTranscriptionSpeaker.
+func (w *TranscriptionWord) UnmarshalJSON(data []byte) error {
+	type wordAlias TranscriptionWord
+	aux := &struct {
+		*wordAlias
+		Speaker json.RawMessage `json:"speaker"`
+	}{wordAlias: (*wordAlias)(w)}
+	if err := json.Unmarshal(data, aux); err != nil {
+		return err
+	}
+	speaker, err := parseTranscriptionSpeaker(aux.Speaker)
+	if err != nil {
+		return err
+	}
+	w.Speaker = speaker
+	return nil
+}
+
 // TranscriptionSegment represents segment-level transcription information
 type TranscriptionSegment struct {
 	ID               int     `json:"id"`
@@ -221,6 +240,49 @@ type TranscriptionSegment struct {
 	AvgLogProb       float64 `json:"avg_logprob"`
 	CompressionRatio float64 `json:"compression_ratio"`
 	NoSpeechProb     float64 `json:"no_speech_prob"`
+	Speaker          *string `json:"speaker,omitempty"` // Speaker label/id when diarization is enabled
+}
+
+// UnmarshalJSON accepts a speaker label as either a string or a number; see
+// parseTranscriptionSpeaker. A string id still fails, which is what lets
+// BifrostTranscriptionResponse tell verbose_json segments from diarized ones.
+func (s *TranscriptionSegment) UnmarshalJSON(data []byte) error {
+	type segmentAlias TranscriptionSegment
+	aux := &struct {
+		*segmentAlias
+		Speaker json.RawMessage `json:"speaker"`
+	}{segmentAlias: (*segmentAlias)(s)}
+	if err := json.Unmarshal(data, aux); err != nil {
+		return err
+	}
+	speaker, err := parseTranscriptionSpeaker(aux.Speaker)
+	if err != nil {
+		return err
+	}
+	s.Speaker = speaker
+	return nil
+}
+
+// parseTranscriptionSpeaker normalizes a diarization label. Providers send it
+// as a string ("speaker_1", "A") or as a number (OpenRouter's 0, 1); both
+// become the string form so one normalized label reaches clients.
+func parseTranscriptionSpeaker(raw json.RawMessage) (*string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var label string
+	if raw[0] == '"' {
+		if err := json.Unmarshal(raw, &label); err != nil {
+			return nil, err
+		}
+		return &label, nil
+	}
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err != nil {
+		return nil, err
+	}
+	label = number.String()
+	return &label, nil
 }
 
 // TranscriptionDiarizedSegment represents a speaker-diarized segment of transcript

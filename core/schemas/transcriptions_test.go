@@ -265,3 +265,70 @@ func TestBifrostTranscriptionResponse_UnmarshalJSON_LegacyDiarizedNoMarker(t *te
 		t.Fatalf("expected legacy (unmarked) diarized data to still be sniffed correctly, got %+v", reloaded.DiarizedSegments)
 	}
 }
+
+// Providers send the diarization speaker label either as a string
+// ("speaker_id": "speaker_1") or as a number (OpenRouter's "speaker": 0). Both
+// normalize to the string form, so a numeric label does not fail the response.
+func TestTranscriptionWord_SpeakerLabelTypes(t *testing.T) {
+	for name, tt := range map[string]struct {
+		raw  string
+		want *string
+	}{
+		"number": {raw: `{"word":"Hi","start":0,"end":1,"speaker":0}`, want: transcriptionPtr("0")},
+		"string": {raw: `{"word":"Hi","start":0,"end":1,"speaker":"speaker_1"}`, want: transcriptionPtr("speaker_1")},
+		"null":   {raw: `{"word":"Hi","start":0,"end":1,"speaker":null}`},
+		"absent": {raw: `{"word":"Hi","start":0,"end":1}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var word TranscriptionWord
+			if err := json.Unmarshal([]byte(tt.raw), &word); err != nil {
+				t.Fatalf("unmarshal error: %v", err)
+			}
+			if tt.want == nil {
+				if word.Speaker != nil {
+					t.Fatalf("expected no speaker, got %q", *word.Speaker)
+				}
+				return
+			}
+			if word.Speaker == nil || *word.Speaker != *tt.want {
+				t.Fatalf("expected speaker %q, got %+v", *tt.want, word.Speaker)
+			}
+			if word.Word != "Hi" || word.Start != 0 || word.End != 1 {
+				t.Fatalf("other fields changed: %+v", word)
+			}
+		})
+	}
+}
+
+// A segment carries the same number-or-string label as a word, plus its own
+// timing and text fields.
+func TestTranscriptionSegment_SpeakerLabelTypes(t *testing.T) {
+	var segment TranscriptionSegment
+	raw := `{"id":1,"seek":0,"start":3.4,"end":5.0,"text":"Almost.","speaker":1}`
+	if err := json.Unmarshal([]byte(raw), &segment); err != nil {
+		t.Fatalf("unmarshal error: %v", err)
+	}
+	if segment.Speaker == nil || *segment.Speaker != "1" {
+		t.Fatalf("expected speaker %q, got %+v", "1", segment.Speaker)
+	}
+	if segment.ID != 1 || segment.Start != 3.4 || segment.End != 5.0 || segment.Text != "Almost." {
+		t.Fatalf("other fields changed: %+v", segment)
+	}
+}
+
+// The normalized label is emitted as a string, whichever form the provider used.
+func TestTranscriptionSpeaker_MarshalsAsString(t *testing.T) {
+	data, err := json.Marshal(TranscriptionSegment{ID: 0, Text: "Hi", Speaker: transcriptionPtr("0")})
+	if err != nil {
+		t.Fatalf("marshal error: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("unmarshal error: %v", err)
+	}
+	if decoded["speaker"] != "0" {
+		t.Fatalf("expected speaker %q, got %+v", "0", decoded["speaker"])
+	}
+}
+
+func transcriptionPtr(s string) *string { return &s }
