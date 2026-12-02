@@ -13,6 +13,7 @@ import (
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/stretchr/testify/require"
 )
 
 const resetBenchmarkVirtualKeys = 5000
@@ -139,6 +140,78 @@ func TestRequestTimeRateLimitResetSkipsReferenceRefresh(t *testing.T) {
 	// key to refresh: the mapping is all there is, and it must survive.
 	if vk.RateLimitID != rateLimitID {
 		t.Fatal("expected request-time reset to preserve owner-to-rate-limit ID mapping")
+	}
+}
+
+// TestRequestTimeBudgetResetClearsBaselineAndGeneration checks a charge that finds its budget's
+// window has passed: the budget resets first, so usage restarts from the charge, the window
+// advances, the baseline clears and the reset generation moves, which is what keeps a dump row
+// read before the reset from being written back.
+func TestRequestTimeBudgetResetClearsBaselineAndGeneration(t *testing.T) {
+	ctx := context.Background()
+	store := newStandaloneStore(t)
+	stale := time.Now().Add(-2 * time.Hour)
+	putBudget(t, store, "budget", &configstoreTables.TableBudget{ID: "budget", MaxLimit: 1000, CurrentUsage: 40, ResetDuration: "1h", LastReset: stale})
+	setBudgetBaseline(t, store, "budget", 40)
+	before, _ := store.BudgetState("budget")
+
+	require.NoError(t, store.BumpBudgetUsage(ctx, "budget", 2))
+
+	budget := store.LoadBudget(ctx, "budget")
+	require.Equal(t, 2.0, budget.CurrentUsage)
+	require.True(t, budget.LastReset.After(stale), "the charge did not advance the window")
+	baseline, _ := budgetBaseline(store, "budget")
+	require.Zero(t, baseline, "the reset kept the old window's baseline")
+	after, _ := store.BudgetState("budget")
+	require.NotEqual(t, before.ResetGen, after.ResetGen, "the reset did not move the reset generation")
+}
+
+// TestRequestTimeRateLimitResetClearsOnlyOverdueCounters checks a charge that finds a rate
+// limit's window has passed: each overdue counter restarts from the charge with its window
+// advanced and its baseline cleared, while a counter whose window is current keeps its usage,
+// window and baseline and takes the charge on top.
+func TestRequestTimeRateLimitResetClearsOnlyOverdueCounters(t *testing.T) {
+	for name, requestCurrent := range map[string]bool{"both overdue": false, "token overdue": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store := newStandaloneStore(t)
+			stale := time.Now().Add(-2 * time.Hour)
+			requestWindow := stale
+			if requestCurrent {
+				requestWindow = time.Now()
+			}
+			hour := "1h"
+			tokenMax, requestMax := int64(1_000_000), int64(1_000)
+			putRateLimit(t, store, "rate", &configstoreTables.TableRateLimit{
+				ID:                   "rate",
+				TokenMaxLimit:        &tokenMax,
+				TokenResetDuration:   &hour,
+				TokenCurrentUsage:    400,
+				TokenLastReset:       stale,
+				RequestMaxLimit:      &requestMax,
+				RequestResetDuration: &hour,
+				RequestCurrentUsage:  40,
+				RequestLastReset:     requestWindow,
+			})
+			setRateLimitBaselines(t, store, "rate", 400, 40)
+
+			require.NoError(t, store.BumpRateLimitUsage(ctx, "rate", 7, true, true))
+
+			rate := store.LoadRateLimit(ctx, "rate")
+			tokens, requests, _ := rateLimitBaselines(store, "rate")
+			require.Equal(t, int64(7), rate.TokenCurrentUsage)
+			require.True(t, rate.TokenLastReset.After(stale), "the charge did not advance the token window")
+			require.Zero(t, tokens, "the token reset kept the old window's baseline")
+			if requestCurrent {
+				require.Equal(t, int64(41), rate.RequestCurrentUsage, "the current request window lost its usage")
+				require.True(t, rate.RequestLastReset.Equal(requestWindow), "the charge moved the current request window")
+				require.Equal(t, int64(40), requests, "the charge cleared the current request window's baseline")
+				return
+			}
+			require.Equal(t, int64(1), rate.RequestCurrentUsage)
+			require.True(t, rate.RequestLastReset.After(stale), "the charge did not advance the request window")
+			require.Zero(t, requests, "the request reset kept the old window's baseline")
+		})
 	}
 }
 
