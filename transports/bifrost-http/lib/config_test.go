@@ -24482,6 +24482,38 @@ func TestLoadAgentsConfigMerge(t *testing.T) {
 	assert.Contains(t, names, "from-api")
 }
 
+// token_exchange runtime auth in config.json loads only on Enterprise and only
+// in a valid shape; any other declaration is skipped like any invalid one.
+func TestLoadAgentsConfigTokenExchangeNeedsEnterprise(t *testing.T) {
+	initTestLogger()
+	configData := parseConfigData(t, `{
+		"agents": [
+			{"name": "exchange", "agent_card_url": "https://example.com/card", "runtime_auth": {"type": "token_exchange", "token_exchange": {"audience": "api://agent", "client_id": "exchange-app"}}},
+			{"name": "no-audience", "agent_card_url": "https://example.com/card", "runtime_auth": {"type": "token_exchange", "token_exchange": {"client_id": "exchange-app"}}},
+			{"name": "no-client", "agent_card_url": "https://example.com/card", "runtime_auth": {"type": "token_exchange", "token_exchange": {"audience": "api://agent"}}},
+			{"name": "overridden", "agent_card_url": "https://example.com/card", "forward_accepted_credential": true, "forward_accepted_credential_overrides_auth": true, "runtime_auth": {"type": "token_exchange", "token_exchange": {"audience": "api://agent", "client_id": "exchange-app"}}},
+			{"name": "discovery", "agent_card_url": "https://example.com/card", "discovery_auth": {"type": "token_exchange", "token_exchange": {"audience": "api://agent", "client_id": "exchange-app"}}}
+		]
+	}`)
+	for _, isEnterprise := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enterprise=%t", isEnterprise), func(t *testing.T) {
+			store := createTestSQLiteConfigStore(t, t.TempDir())
+			ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyIsEnterprise, isEnterprise)
+			loadAgentsConfig(ctx, &Config{ConfigStore: store}, configData)
+			names := agentNamesInStore(t, store)
+			if !isEnterprise {
+				assert.Empty(t, names)
+				return
+			}
+			require.Len(t, names, 1)
+			require.Contains(t, names, "exchange")
+			stored, err := store.GetAgentRegistration(context.Background(), "exchange")
+			require.NoError(t, err)
+			assert.Equal(t, "api://agent", stored.RuntimeAuth.TokenExchange.Audience)
+		})
+	}
+}
+
 func TestLoadAgentsConfigDuplicateNamesAreSkipped(t *testing.T) {
 	initTestLogger()
 

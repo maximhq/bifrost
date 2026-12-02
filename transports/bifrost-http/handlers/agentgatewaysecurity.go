@@ -24,6 +24,9 @@ func rejectAgentSecretReferencesIfAuthBypassed(ctx *fasthttp.RequestCtx, auths .
 		if auth.OAuth != nil {
 			values = append(values, auth.OAuth.ClientID, auth.OAuth.ClientSecret)
 		}
+		if exchange := auth.TokenExchange; exchange != nil {
+			values = append(values, exchange.ClientID, exchange.ClientSecret, exchange.ResourceClientID, exchange.ResourceClientSecret, exchange.ResourcePrivateKey)
+		}
 		if auth.TLS != nil {
 			values = append(values, auth.TLS.CACertPEM, auth.TLS.ClientCertPEM, auth.TLS.ClientKeyPEM)
 		}

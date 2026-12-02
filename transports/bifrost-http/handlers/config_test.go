@@ -2383,3 +2383,49 @@ func TestUpdateConfig_UnchangedObjectStorageTagsSkipEnvCheck(t *testing.T) {
 	h.updateConfig(resent)
 	require.Equal(t, fasthttp.StatusOK, resent.Response.StatusCode(), string(resent.Response.Body()))
 }
+
+// agentListFailingStore is the real store with listing agent registrations failing.
+type agentListFailingStore struct {
+	configstore.ConfigStore
+}
+
+func (agentListFailingStore) ListAgentRegistrations(context.Context) ([]schemas.AgentRegistration, error) {
+	return nil, errors.New("database is locked")
+}
+
+// dual_credential_conflict_behavior 'error' is refused while an agent uses
+// token_exchange runtime auth, read from the config store, and the save fails
+// closed when the agents cannot be listed; other agents do not block it.
+func TestUpdateConfig_DualCredentialErrorRefusedWhileAgentExchanges(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	now := time.Now().UTC()
+	require.NoError(t, store.CreateAgentRegistration(bgCtx(), &schemas.AgentRegistration{Name: "plain", AgentCardURL: "https://plain.example/card", CreatedAt: now, UpdatedAt: now}))
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{config: cfg}}
+	const body = `{"client_config":{"log_retention_days":7,"dual_credential_conflict_behavior":"error"}}`
+
+	failingCfg := newTestOAuth2Config(t, agentListFailingStore{store}, configtables.MCPServerAuthModeHeaders, false)
+	failing := &ConfigHandler{store: failingCfg, manager: stubConfigManager{config: failingCfg}}
+	ctx := putConfigCtx(body)
+	failing.updateConfig(ctx)
+	require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Contains(t, string(ctx.Response.Body()), "Failed to load agents to validate dual_credential_conflict_behavior: database is locked")
+
+	require.NoError(t, store.CreateAgentRegistration(bgCtx(), &schemas.AgentRegistration{
+		Name: "exchange", AgentCardURL: "https://exchange.example/card", CreatedAt: now, UpdatedAt: now,
+		RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypeTokenExchange, TokenExchange: &schemas.TokenExchangeConfig{Audience: "api://agent", ClientID: schemas.NewSecretVar("exchange-app")}},
+	}))
+	ctx = putConfigCtx(body)
+	h.updateConfig(ctx)
+	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Contains(t, string(ctx.Response.Body()), `dual_credential_conflict_behavior cannot be set to 'error' while agent \"exchange\" uses auth_type 'token_exchange'; delete that agent first or choose 'prefer_idp'/'prefer_vk'`)
+	persisted, err := store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	require.True(t, persisted == nil || persisted.DualCredentialConflictBehavior != configtables.DualCredentialConflictBehaviorError, "nothing saved")
+
+	require.NoError(t, store.DeleteAgentRegistration(bgCtx(), "exchange"))
+	ctx = putConfigCtx(body)
+	h.updateConfig(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+}

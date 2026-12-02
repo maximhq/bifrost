@@ -2884,12 +2884,42 @@ func hashAgentUpstreamAuth(h hash.Hash, label string, auth *schemas.UpstreamAuth
 			writeHashField(h, label+":oauth:scope", scope)
 		}
 	}
+	if exchange := auth.TokenExchange; exchange != nil {
+		hashAgentTokenExchange(h, label+":token_exchange", exchange)
+	}
 	if auth.TLS != nil {
 		writeHashField(h, label+":tls:insecure_skip_verify", strconv.FormatBool(auth.TLS.InsecureSkipVerify))
 		hashAgentSecretVar(h, label+":tls:ca_cert_pem", auth.TLS.CACertPEM)
 		hashAgentSecretVar(h, label+":tls:client_cert_pem", auth.TLS.ClientCertPEM)
 		hashAgentSecretVar(h, label+":tls:client_key_pem", auth.TLS.ClientKeyPEM)
 	}
+}
+
+// hashAgentTokenExchange contributes a token_exchange block to an agent
+// registration hash. Scopes are sorted for deterministic hashing.
+func hashAgentTokenExchange(h hash.Hash, label string, exchange *schemas.TokenExchangeConfig) {
+	writeHashField(h, label+":audience", exchange.Audience)
+	hashAgentSecretVar(h, label+":client_id", exchange.ClientID)
+	hashAgentSecretVar(h, label+":client_secret", exchange.ClientSecret)
+	writeHashField(h, label+":use_idp_credentials", strconv.FormatBool(exchange.UseIdPCredentials))
+	scopes := slices.Clone(exchange.Scopes)
+	sort.Strings(scopes)
+	for _, scope := range scopes {
+		writeHashField(h, label+":scope", scope)
+	}
+	if exchange.AuthorizationServerURL != nil {
+		writeHashField(h, label+":authorization_server_url", *exchange.AuthorizationServerURL)
+	}
+	writeHashField(h, label+":profile", exchange.Profile)
+	writeHashField(h, label+":resource", exchange.Resource)
+	writeHashField(h, label+":resource_token_endpoint", exchange.ResourceTokenEndpointURL())
+	hashAgentSecretVar(h, label+":resource_client_id", exchange.ResourceClientID)
+	hashAgentSecretVar(h, label+":resource_client_secret", exchange.ResourceClientSecret)
+	hashAgentSecretVar(h, label+":resource_private_key", exchange.ResourcePrivateKey)
+	writeHashField(h, label+":resource_key_id", exchange.ResourceKeyID)
+	writeHashField(h, label+":resource_signing_algorithm", exchange.ResourceSigningAlgorithm)
+	writeHashField(h, label+":resource_assertion_audience", exchange.ResourceAssertionAudience)
+	writeHashField(h, label+":resource_client_auth_method", exchange.ResourceClientAuthMethod)
 }
 
 // GenerateAgentRegistrationHash generates a SHA256 hash of an Agent Gateway

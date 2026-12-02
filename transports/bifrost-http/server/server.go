@@ -2819,6 +2819,10 @@ func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, managers
 		}
 		return s.TracingMiddleware.GetTracer()
 	}
+	// A nil *OAuth2Provider stored in the interface would not compare equal to nil.
+	if s.Config.OAuthProvider != nil {
+		managerConfig.TokenExchanger = s.Config.OAuthProvider
+	}
 	manager, err := agent.NewManager(ctx, gatewayStore, logger, s.Config.GetA2AExternalClientURL(), nil, managerConfig)
 	if err != nil {
 		return fmt.Errorf("failed to initialize agent gateway: %v", err)

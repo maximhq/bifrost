@@ -36,6 +36,7 @@ func cloneUpstreamAuth(auth *schemas.UpstreamAuth) *schemas.UpstreamAuth {
 		oauth.Scopes = slices.Clone(auth.OAuth.Scopes)
 		clone.OAuth = &oauth
 	}
+	clone.TokenExchange = auth.TokenExchange.Clone()
 	if auth.TLS != nil {
 		tlsConfig := *auth.TLS
 		tlsConfig.CACertPEM = auth.TLS.CACertPEM.Clone()

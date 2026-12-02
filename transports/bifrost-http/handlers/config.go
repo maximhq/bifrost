@@ -753,6 +753,19 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("dual_credential_conflict_behavior cannot be set to 'error' while MCP client %q uses auth_type 'token_exchange'; delete that client first or choose 'prefer_idp'/'prefer_vk'", exchanging.Config.Name))
 			return
 		}
+		// An agent list that cannot be read refuses the change: an agent it
+		// would have shown could still be exchanging tokens.
+		agents, err := h.store.ConfigStore.ListAgentRegistrations(ctx)
+		if err != nil {
+			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load agents to validate dual_credential_conflict_behavior: %v", err))
+			return
+		}
+		for _, registration := range agents {
+			if usesTokenExchange(registration.RuntimeAuth) {
+				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("dual_credential_conflict_behavior cannot be set to 'error' while agent %q uses auth_type 'token_exchange'; delete that agent first or choose 'prefer_idp'/'prefer_vk'", registration.Name))
+				return
+			}
+		}
 	}
 
 	// Only an omitted field keeps the stored placement; an explicit "" or null is a supplied
