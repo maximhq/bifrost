@@ -210,3 +210,15 @@ variable "setup_token" {
   default     = null
   sensitive   = true
 }
+
+variable "service_type" {
+  description = "Kubernetes Service type for GKE (ClusterIP, LoadBalancer, NodePort)."
+  type        = string
+  default     = "ClusterIP"
+}
+
+variable "create_private_services_connection" {
+  description = "Create the private services connection (VPC peering range + servicenetworking connection) required for Cloud SQL on GKE. Set to false when the VPC already has a peering to servicenetworking.googleapis.com; GCP allows only one per VPC and returns an error if a second is created."
+  type        = bool
+  default     = true
+}
