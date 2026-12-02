@@ -268,6 +268,238 @@ func TestPrepareResponsesClientToolSearchForGeminiGenerateContent(test *testing.
 	assert.Same(test, &interactions, hoisted, "an Interactions turn keeps Google's own loading")
 }
 
+// TestPrepareResponsesClientToolSearchWithholdsDeferredToolsOnGenerateContent pins deferred tools on
+// generateContent, which has no tool search of its own: only the tools a client search loaded are
+// declared, so a large deferred catalog never counts toward Gemini's 512-declaration limit.
+func TestPrepareResponsesClientToolSearchWithholdsDeferredToolsOnGenerateContent(test *testing.T) {
+	const tools = `[
+		{"type":"tool_search","execution":"client","description":"Search the deferred tools","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
+		{"type":"function","name":"shell","parameters":{"type":"object","properties":{}}},
+		{"type":"function","name":"lookup","defer_loading":true,"parameters":{"type":"object","properties":{}}},
+		{"type":"namespace","name":"mcp__big","description":"Big MCP server","tools":[
+			{"type":"function","name":"alpha","defer_loading":true,"parameters":{"type":"object","properties":{"current":{"type":"string"}}}},
+			{"type":"function","name":"beta","defer_loading":true,"parameters":{"type":"object","properties":{}}}
+		]}
+	]`
+	const searched = `,
+		{"type":"tool_search_call","execution":"client","call_id":"call_ts_1","status":"completed","arguments":{"query":"alpha"}},
+		{"type":"tool_search_output","execution":"client","call_id":"call_ts_1","status":"completed","tools":[
+			{"type":"namespace","name":"mcp__big","description":"Big MCP server","tools":[
+				{"type":"function","name":"alpha","defer_loading":true,"parameters":{"type":"object","properties":{"stale":{"type":"string"}}}}
+			]}
+		]}`
+	for _, provider := range []schemas.ModelProvider{schemas.Gemini, schemas.Vertex} {
+		for _, testCase := range []struct {
+			name, history string
+			want          []string
+		}{
+			{name: "first turn", want: []string{"tool_search", "shell"}},
+			{name: "after a search", history: searched, want: []string{"tool_search", "shell", "mcp__big__alpha"}},
+		} {
+			test.Run(string(provider)+"/"+testCase.name, func(test *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				var incoming openai.OpenAIResponsesRequest
+				require.NoError(test, schemas.Unmarshal([]byte(`{"model":"gemini-2.5-flash","input":[{"type":"message","role":"user","content":"Use the alpha tool"}`+testCase.history+`],"tools":`+tools+`}`), &incoming))
+				request := incoming.ToBifrostResponsesRequest(ctx)
+				request.Provider = provider
+				request.Model = "gemini-2.5-flash"
+				before, err := schemas.Marshal(request)
+				require.NoError(test, err)
+
+				prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request)
+				require.Nil(test, bifrostErr)
+				native, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
+				require.NoError(test, err)
+				body, err := schemas.Marshal(native)
+				require.NoError(test, err)
+				var declared []string
+				require.NoError(test, schemas.Unmarshal([]byte(providerUtils.GetJSONField(body, "tools.#.functionDeclarations|@flatten|#.name").Raw), &declared))
+				assert.ElementsMatch(test, testCase.want, declared, string(body))
+				if testCase.history != "" {
+					alpha := providerUtils.GetJSONField(body, `tools.#.functionDeclarations|@flatten|#(name=="mcp__big__alpha").parametersJsonSchema.properties`)
+					assert.True(test, alpha.Get("current").Exists(), "the request's current definition of a loaded tool wins over the search history: %s", alpha.Raw)
+				}
+
+				after, err := schemas.Marshal(request)
+				require.NoError(test, err)
+				assert.JSONEq(test, string(before), string(after), "the shared request was mutated")
+			})
+		}
+	}
+}
+
+// TestWithoutDeferredToolsKeysNamespacesApartFromFunctions pins that loading a namespace never
+// marks a deferred top-level function of the same name as loaded, while a whole deferred
+// namespace the search loaded is still kept.
+func TestWithoutDeferredToolsKeysNamespacesApartFromFunctions(test *testing.T) {
+	var tools, loaded []schemas.ResponsesTool
+	require.NoError(test, schemas.Unmarshal([]byte(`[
+		{"type":"function","name":"lookup","defer_loading":true},
+		{"type":"namespace","name":"lookup","tools":[{"type":"function","name":"alpha","defer_loading":true}]},
+		{"type":"namespace","name":"beta","defer_loading":true,"tools":[{"type":"function","name":"gamma"}]}
+	]`), &tools))
+	require.NoError(test, schemas.Unmarshal([]byte(`[
+		{"type":"namespace","name":"lookup","tools":[{"type":"function","name":"alpha"}]},
+		{"type":"namespace","name":"beta","tools":[{"type":"function","name":"gamma"}]}
+	]`), &loaded))
+	request := &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: "gemini-2.5-flash", Params: &schemas.ResponsesParameters{Tools: tools}}
+	var kept []string
+	for _, tool := range withoutDeferredTools(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), request, loaded) {
+		kept = append(kept, string(tool.Type)+":"+*tool.Name)
+	}
+	assert.ElementsMatch(test, []string{"namespace:lookup", "namespace:beta"}, kept, "the unloaded top-level function lookup is withheld")
+}
+
+// TestPrepareResponsesClientToolSearchKeepsLoadedMembersOfDeferredDefaultNamespace pins a deferred
+// "functions" namespace whose member a search returned by its bare name: the member keeps the
+// request's current definition, and its unsearched sibling stays withheld.
+func TestPrepareResponsesClientToolSearchKeepsLoadedMembersOfDeferredDefaultNamespace(test *testing.T) {
+	const body = `{"model":"gemini-2.5-flash","input":[
+		{"type":"message","role":"user","content":"Use alpha"},
+		{"type":"tool_search_call","execution":"client","call_id":"call_ts_1","status":"completed","arguments":{"query":"alpha"}},
+		{"type":"tool_search_output","execution":"client","call_id":"call_ts_1","status":"completed","tools":[
+			{"type":"function","name":"alpha","defer_loading":true,"parameters":{"type":"object","properties":{"city":{"type":"string"}}}}
+		]}
+	],"tools":[
+		{"type":"tool_search","execution":"client","description":"Search the deferred tools","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
+		{"type":"namespace","name":"functions","defer_loading":true,"tools":[
+			{"type":"function","name":"alpha","defer_loading":true,"parameters":{"type":"object","properties":{"location":{"type":"string"}}}},
+			{"type":"function","name":"beta","defer_loading":true,"parameters":{"type":"object","properties":{}}}
+		]}
+	]}`
+	for _, provider := range []schemas.ModelProvider{schemas.Gemini, schemas.Vertex} {
+		test.Run(string(provider), func(test *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			var incoming openai.OpenAIResponsesRequest
+			require.NoError(test, schemas.Unmarshal([]byte(body), &incoming))
+			request := incoming.ToBifrostResponsesRequest(ctx)
+			request.Provider = provider
+			request.Model = "gemini-2.5-flash"
+			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request)
+			require.Nil(test, bifrostErr)
+			native, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
+			require.NoError(test, err)
+			wire, err := schemas.Marshal(native)
+			require.NoError(test, err)
+			var declared []string
+			require.NoError(test, schemas.Unmarshal([]byte(providerUtils.GetJSONField(wire, "tools.#.functionDeclarations|@flatten|#.name").Raw), &declared))
+			assert.ElementsMatch(test, []string{"tool_search", "alpha"}, declared, string(wire))
+			alpha := providerUtils.GetJSONField(wire, `tools.#.functionDeclarations|@flatten|#(name=="alpha").parametersJsonSchema.properties`)
+			assert.True(test, alpha.Get("location").Exists(), "the request's current definition of alpha wins over the search history: %s", alpha.Raw)
+		})
+	}
+}
+
+// TestPrepareResponsesClientToolSearchKeepsChosenDeferredTools pins a tool_choice that names a deferred
+// tool no search has loaded: it stays declared, so Gemini accepts the forced choice.
+func TestPrepareResponsesClientToolSearchKeepsChosenDeferredTools(test *testing.T) {
+	const body = `{"model":"gemini-2.5-flash","input":[{"type":"message","role":"user","content":"What is the weather in Paris?"}],
+		"tools":[
+			{"type":"tool_search","execution":"client","description":"Search the deferred tools","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
+			{"type":"function","name":"get_weather","defer_loading":true,"parameters":{"type":"object","properties":{"city":{"type":"string"}}}},
+			{"type":"function","name":"get_forecast","defer_loading":true,"parameters":{"type":"object","properties":{"city":{"type":"string"}}}}
+		],
+		"tool_choice":{"type":"function","name":"get_weather"}}`
+	for _, provider := range []schemas.ModelProvider{schemas.Gemini, schemas.Vertex} {
+		test.Run(string(provider), func(test *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			var incoming openai.OpenAIResponsesRequest
+			require.NoError(test, schemas.Unmarshal([]byte(body), &incoming))
+			request := incoming.ToBifrostResponsesRequest(ctx)
+			request.Provider = provider
+			request.Model = "gemini-2.5-flash"
+			prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request)
+			require.Nil(test, bifrostErr)
+			native, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
+			require.NoError(test, err)
+			wire, err := schemas.Marshal(native)
+			require.NoError(test, err)
+			var declared []string
+			require.NoError(test, schemas.Unmarshal([]byte(providerUtils.GetJSONField(wire, "tools.#.functionDeclarations|@flatten|#.name").Raw), &declared))
+			assert.ElementsMatch(test, []string{"tool_search", "get_weather"}, declared, "the chosen deferred tool is declared and its unchosen sibling withheld: %s", wire)
+		})
+	}
+}
+
+// TestPrepareResponsesClientToolSearchKeepsChosenNamespacedDeferredTools pins a tool_choice naming a
+// deferred namespace member, by its flattened alias or its bare name: the member stays declared under the
+// alias the choice is rewritten to, and its unchosen sibling is withheld.
+func TestPrepareResponsesClientToolSearchKeepsChosenNamespacedDeferredTools(test *testing.T) {
+	const body = `{"model":"gemini-2.5-flash","input":[{"type":"message","role":"user","content":"Run alpha"}],
+		"tools":[
+			{"type":"tool_search","execution":"client","description":"Search the deferred tools","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
+			{"type":"namespace","name":"mcp__big","description":"Big MCP server","tools":[
+				{"type":"function","name":"alpha","defer_loading":true,"parameters":{"type":"object","properties":{}}},
+				{"type":"function","name":"beta","defer_loading":true,"parameters":{"type":"object","properties":{}}}
+			]}
+		],
+		"tool_choice":{"type":"function","name":"%s"}}`
+	for _, provider := range []schemas.ModelProvider{schemas.Gemini, schemas.Vertex} {
+		for _, choice := range []string{"mcp__big__alpha", "alpha"} {
+			test.Run(string(provider)+"/"+choice, func(test *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				var incoming openai.OpenAIResponsesRequest
+				require.NoError(test, schemas.Unmarshal([]byte(fmt.Sprintf(body, choice)), &incoming))
+				request := incoming.ToBifrostResponsesRequest(ctx)
+				request.Provider = provider
+				request.Model = "gemini-2.5-flash"
+				prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request)
+				require.Nil(test, bifrostErr)
+				native, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
+				require.NoError(test, err)
+				wire, err := schemas.Marshal(native)
+				require.NoError(test, err)
+				var declared, allowed []string
+				require.NoError(test, schemas.Unmarshal([]byte(providerUtils.GetJSONField(wire, "tools.#.functionDeclarations|@flatten|#.name").Raw), &declared))
+				require.NoError(test, schemas.Unmarshal([]byte(providerUtils.GetJSONField(wire, "toolConfig.functionCallingConfig.allowedFunctionNames").Raw), &allowed))
+				assert.ElementsMatch(test, []string{"tool_search", "mcp__big__alpha"}, declared, "the chosen member is declared and its sibling withheld: %s", wire)
+				assert.Equal(test, []string{"mcp__big__alpha"}, allowed, string(wire))
+			})
+		}
+	}
+}
+
+// TestPrepareResponsesClientToolSearchChosenTopLevelToolWinsOverNamespaces pins tool_choice precedence: a bare
+// name that names a top-level tool keeps only that tool, as realiasToolChoice resolves it, not the namespace
+// members that share the name. A bare name that only a namespace member has still keeps that member.
+func TestPrepareResponsesClientToolSearchChosenTopLevelToolWinsOverNamespaces(test *testing.T) {
+	const tools = `[
+		{"type":"tool_search","execution":"client","description":"Search the deferred tools","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
+		{"type":"function","name":"alpha","defer_loading":true,"parameters":{"type":"object","properties":{}}},
+		{"type":"namespace","name":"ns1","tools":[{"type":"function","name":"alpha","defer_loading":true,"parameters":{"type":"object","properties":{}}}]},
+		{"type":"namespace","name":"ns2","tools":[{"type":"function","name":"alpha","defer_loading":true,"parameters":{"type":"object","properties":{}}},
+			{"type":"function","name":"gamma","defer_loading":true,"parameters":{"type":"object","properties":{}}}]},
+		{"type":"namespace","name":"ns3","tools":[{"type":"function","name":"alpha","defer_loading":true,"parameters":{"type":"object","properties":{}}}]}
+	]`
+	for _, testCase := range []struct {
+		choice string
+		want   []string
+	}{
+		{choice: "alpha", want: []string{"tool_search", "alpha"}},
+		{choice: "gamma", want: []string{"tool_search", "ns2__gamma"}},
+	} {
+		for _, provider := range []schemas.ModelProvider{schemas.Gemini, schemas.Vertex} {
+			test.Run(string(provider)+"/"+testCase.choice, func(test *testing.T) {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				var incoming openai.OpenAIResponsesRequest
+				require.NoError(test, schemas.Unmarshal([]byte(`{"model":"gemini-2.5-flash","input":[{"type":"message","role":"user","content":"Run it"}],"tools":`+tools+`,"tool_choice":{"type":"function","name":"`+testCase.choice+`"}}`), &incoming))
+				request := incoming.ToBifrostResponsesRequest(ctx)
+				request.Provider = provider
+				request.Model = "gemini-2.5-flash"
+				prepared, bifrostErr := prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, stubProvider{key: provider}, schemas.Key{}, request)
+				require.Nil(test, bifrostErr)
+				native, err := gemini.ToGeminiResponsesRequest(ctx, prepared)
+				require.NoError(test, err)
+				wire, err := schemas.Marshal(native)
+				require.NoError(test, err)
+				var declared []string
+				require.NoError(test, schemas.Unmarshal([]byte(providerUtils.GetJSONField(wire, "tools.#.functionDeclarations|@flatten|#.name").Raw), &declared))
+				assert.ElementsMatch(test, testCase.want, declared, string(wire))
+			})
+		}
+	}
+}
+
 // TestPrepareResponsesRequest_FlattensNamespacesASearchLoaded pins a namespace a client search loaded on the
 // Interactions API, where Google loads the tools from the search's result: the result lists flat functions, history
 // calls use the same names, and the aliases restore what the model calls. A search that loaded none is untouched.
@@ -606,6 +838,37 @@ func BenchmarkPrepareResponsesRequestClaudeWithoutToolSearch(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_, _ = prepareResponsesRequest(ctx, &schemas.ProviderConfig{}, provider, schemas.Key{}, request)
+	}
+}
+
+// BenchmarkHoistClientToolSearchGemini measures the hoist on Gemini generateContent: requests without
+// deferred tools must pass through untouched, and withholding a deferred catalog copies the tool list once.
+func BenchmarkHoistClientToolSearchGemini(b *testing.B) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	search := schemas.ResponsesTool{Type: schemas.ResponsesToolTypeToolSearch, ResponsesToolToolSearch: &schemas.ResponsesToolToolSearch{Execution: schemas.Ptr(schemas.ToolSearchExecutionClient)}}
+	shell := schemas.ResponsesTool{Type: schemas.ResponsesToolTypeFunction, Name: new("shell"), ResponsesToolFunction: &schemas.ResponsesToolFunction{}}
+	deferred := []schemas.ResponsesTool{search, shell}
+	for i := range 600 {
+		deferred = append(deferred, schemas.ResponsesTool{Type: schemas.ResponsesToolTypeFunction, Name: new(fmt.Sprintf("mcp_tool_%d", i)), DeferLoading: schemas.Ptr(true), ResponsesToolFunction: &schemas.ResponsesToolFunction{}})
+	}
+	for _, testCase := range []struct {
+		name  string
+		tools []schemas.ResponsesTool
+	}{
+		{"no tool search", []schemas.ResponsesTool{shell}},
+		{"client search without deferred tools", []schemas.ResponsesTool{search, shell}},
+		{"client search with 600 deferred tools", deferred},
+	} {
+		request := responsesReqWithText("hello")
+		request.Provider = schemas.Gemini
+		request.Model = "gemini-2.5-flash"
+		request.Params = &schemas.ResponsesParameters{Tools: testCase.tools}
+		b.Run(testCase.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = hoistClientToolSearchOutputTools(ctx, request)
+			}
+		})
 	}
 }
 
