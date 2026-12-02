@@ -372182,6 +372182,137 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "415. Anthropic passthrough keeps the client anthropic-version (passthrough anthropic version) (#10618 / PR #10635)",
+      "description": "Anthropic passthrough (/anthropic_passthrough) used to copy the client's headers and then always overwrite anthropic-version with 2023-06-01, so a client asking for a newer API version silently got the 2023 behavior. The gateway's upstream headers are not visible from here, so the client-version cases send a version Anthropic does not accept (1999-01-01): before the fix Bifrost replaced it and the call succeeded (200); with the fix it reaches Anthropic, which rejects it (400). 415.1 pins the unary path, 415.2 the streaming path, and 415.3 pins that a request with no anthropic-version still gets the default and succeeds.",
+      "item": [
+        {
+          "name": "415.1 [EXPECT-400] anthropic claude-haiku-4-5 /anthropic_passthrough/v1/messages forwards the client anthropic-version (passthrough anthropic version) - #10618",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "1999-01-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"claude-haiku-4-5\",\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply OK.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic_passthrough/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic_passthrough",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 400 from Anthropic, not 200 from a replaced version', function () { pm.expect(pm.response.code, 'expected 400: ' + pm.response.text()).to.equal(400); });",
+                  "pm.test('Anthropic names the anthropic-version it rejected', function () { pm.expect(pm.response.text().toLowerCase(), pm.response.text()).to.include('version'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "415.2 [EXPECT-400] anthropic claude-haiku-4-5 /anthropic_passthrough/v1/messages stream forwards the client anthropic-version (passthrough anthropic version) - #10618",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "1999-01-01"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"claude-haiku-4-5\",\n  \"max_tokens\": 16,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply OK.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic_passthrough/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic_passthrough",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 400 from Anthropic, not 200 from a replaced version', function () { pm.expect(pm.response.code, 'expected 400: ' + pm.response.text()).to.equal(400); });",
+                  "pm.test('Anthropic names the anthropic-version it rejected', function () { pm.expect(pm.response.text().toLowerCase(), pm.response.text()).to.include('version'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "415.3 anthropic claude-haiku-4-5 /anthropic_passthrough/v1/messages without anthropic-version gets the default (passthrough anthropic version) - #10618",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"claude-haiku-4-5\",\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply OK.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic_passthrough/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic_passthrough",
+                "v1",
+                "messages"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
+                  "pm.test('Anthropic answered with a message', function () { pm.expect(pm.response.json().type, pm.response.text()).to.equal('message'); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
