@@ -8767,9 +8767,10 @@ const docUnder = (base, title, appType) => A.custom(`client_id, client_uri and r
   `pm.expect(d.redirect_uris, 'body: ' + pm.response.text()).to.eql([base + ${lit(CB_PATH)}]);`,
   `pm.expect(d.application_type, 'body: ' + pm.response.text()).to.equal(${lit(appType)});`,
 ]);
-const docFields = () => A.custom("client_name Bifrost MCP Gateway, grant_types, response_types code, token_endpoint_auth_method none, Cache-Control public, max-age=3600", [
+const docFields = () => A.custom("client_name Bifrost MCP Gateway, no logo_uri, grant_types, response_types code, token_endpoint_auth_method none, Cache-Control public, max-age=3600", [
   "var d = pm.response.json();",
   "pm.expect(d.client_name, 'body: ' + pm.response.text()).to.equal('Bifrost MCP Gateway');",
+  "pm.expect(d, 'body: ' + pm.response.text()).to.not.have.property('logo_uri');",
   "pm.expect(d.grant_types, 'body: ' + pm.response.text()).to.eql(['authorization_code', 'refresh_token']);",
   "pm.expect(d.response_types, 'body: ' + pm.response.text()).to.eql(['code']);",
   "pm.expect(d.token_endpoint_auth_method, 'body: ' + pm.response.text()).to.equal('none');",
@@ -8782,6 +8783,56 @@ const AUTH52 = folder("AUTH-52 Bifrost's client metadata document", `Setup: no c
   extUrl("AUTH-52", EXT_A),
   docGet("AUTH-52", `with mcp_external_client_url ${EXT_A}, sent with Host gw.example.test`, [docUnder(lit(EXT_A), EXT_A, "web"), docFields()], [{ key: "Host", value: "gw.example.test" }]),
   restoreConfig("AUTH-52"),
+]);
+
+// clientIdentity sets mcp_oauth_client_name, mcp_oauth_client_uri and mcp_oauth_logo_uri; "" restores a default.
+const clientIdentity = (name, uri, logo) => [`cc.mcp_oauth_client_name = ${lit(name)};`, `cc.mcp_oauth_client_uri = ${lit(uri)};`, `cc.mcp_oauth_logo_uri = ${lit(logo)};`];
+// docIdentity checks the document's client_name and client_uri (a script expression), and its logo_uri (none when "").
+const docIdentity = (name, uri, uriTitle, logo) => A.custom(`client_name ${name}, client_uri ${uriTitle}, ${logo ? `logo_uri ${logo}` : "no logo_uri"}`, [
+  "var d = pm.response.json();",
+  `pm.expect(d.client_name, 'body: ' + pm.response.text()).to.equal(${lit(name)});`,
+  `pm.expect(d.client_uri, 'body: ' + pm.response.text()).to.equal(${uri});`,
+  logo ? `pm.expect(d.logo_uri, 'body: ' + pm.response.text()).to.equal(${lit(logo)});` : "pm.expect(d, 'body: ' + pm.response.text()).to.not.have.property('logo_uri');",
+]);
+const ACME = { name: "Acme AI Gateway", uri: "https://acme.example.test", logo: "https://acme.example.test/logo.png" };
+const LINK_REFUSED = "must be an HTTPS URL of at most 512 bytes, with no userinfo or fragment";
+const identityRefused = (title, mutate, message) => putConfig("AUTH-69", title, mutate, [A.status(400), A.msgEquals(message)]);
+const AUTH69 = folder("AUTH-69 Bifrost's client name, client_uri and logo_uri", `Setup: ${ALLOWLIST_TEXT}, no mcp_external_client_url; mcp_oauth_client_name ${ACME.name}, mcp_oauth_client_uri ${ACME.uri}, mcp_oauth_logo_uri ${ACME.logo}; fleet server auth69 as an OAuth protected resource with dynamic registration; an OAuth client auth69-c on it, connected as id1. Then only the name is kept, refused values are sent, and all three are cleared.`, [
+  readConfig("AUTH-69"), extUrl("AUTH-69", null, clientIdentity(ACME.name, ACME.uri, ACME.logo), `, client name ${ACME.name}, client_uri ${ACME.uri}, logo_uri ${ACME.logo}`),
+  docGet("AUTH-69", "the document carries the configured name, client_uri and logo_uri", [docIdentity(ACME.name, lit(ACME.uri), ACME.uri, ACME.logo), A.custom("client_id and redirect_uris stay under the base URL", [
+    "var d = pm.response.json(); var base = pm.variables.get('base_url');",
+    `pm.expect(d.client_id, 'body: ' + pm.response.text()).to.equal(base + ${lit(DOC_PATH)});`,
+    `pm.expect(d.redirect_uris, 'body: ' + pm.response.text()).to.eql([base + ${lit(CB_PATH)}]);`,
+  ])]),
+  ...asServer("AUTH-69", "auth69"),
+  ...connectOAuth("AUTH-69", oauthBody("auth69-c", "auth69", "auth69"), "auth69", "id1", "the OAuth client"),
+  mockGet("AUTH-69", "auth69", "the dynamic registration carried the configured name, client_uri and logo_uri", [A.custom(`one registered client: client_name ${ACME.name}, client_uri ${ACME.uri}, logo_uri ${ACME.logo}`, [
+    "var c = pm.response.json().oauth.clients;",
+    "pm.expect(c.length, 'body: ' + pm.response.text()).to.equal(1);",
+    `pm.expect(c[0].client_name, JSON.stringify(c[0])).to.equal(${lit(ACME.name)});`,
+    `pm.expect(c[0].client_uri, JSON.stringify(c[0])).to.equal(${lit(ACME.uri)});`,
+    `pm.expect(c[0].logo_uri, JSON.stringify(c[0])).to.equal(${lit(ACME.logo)});`,
+  ])]),
+  execTool("AUTH-69", "execute", "auth69-echo_tool", [A.status(200)]),
+  extUrl("AUTH-69", null, clientIdentity(ACME.name, "", ""), `, client name ${ACME.name} only`),
+  docGet("AUTH-69", "with only the name, client_uri is the base URL and there is no logo_uri", [docIdentity(ACME.name, "pm.variables.get('base_url')", "the base URL", "")]),
+  request("AUTH-69", "reregister with only the name", "POST", "/api/mcp/client/auth69-c/reregister", { asserts: [A.status(200)] }),
+  mockGet("AUTH-69", "auth69", "the new registration carried the name and no client_uri or logo_uri", [A.custom(`the latest registered client: client_name ${ACME.name}, no client_uri, no logo_uri`, [
+    "var c = pm.response.json().oauth.clients; var last = c[c.length - 1];",
+    `pm.expect(last.client_name, JSON.stringify(c)).to.equal(${lit(ACME.name)});`,
+    "pm.expect(last, JSON.stringify(c)).to.not.have.property('client_uri');",
+    "pm.expect(last, JSON.stringify(c)).to.not.have.property('logo_uri');",
+  ])]),
+  identityRefused("a 256-byte client name is refused", [`cc.mcp_oauth_client_name = new Array(257).join('a');`], "mcp_oauth_client_name must be at most 255 bytes"),
+  identityRefused("a client name with a control character is refused", ["cc.mcp_oauth_client_name = 'Acme\\u0007Gateway';"], "mcp_oauth_client_name must not contain control characters"),
+  identityRefused("an http client_uri is refused", ["cc.mcp_oauth_client_uri = 'http://acme.example.test';"], `mcp_oauth_client_uri ${LINK_REFUSED}`),
+  identityRefused("a logo_uri with no scheme is refused", ["cc.mcp_oauth_logo_uri = 'acme.example.test/logo.png';"], `mcp_oauth_logo_uri ${LINK_REFUSED}`),
+  identityRefused("a logo_uri with userinfo is refused", ["cc.mcp_oauth_logo_uri = 'https://user:pass@acme.example.test/logo.png';"], `mcp_oauth_logo_uri ${LINK_REFUSED}`),
+  docGet("AUTH-69", "refused values leave the document as it was", [docIdentity(ACME.name, "pm.variables.get('base_url')", "the base URL", "")]),
+  extUrl("AUTH-69", null, clientIdentity("", "", ""), ", client name, client_uri and logo_uri cleared"),
+  docGet("AUTH-69", "after clearing, the document has the defaults", [docUnder("pm.variables.get('base_url')", "the base URL", "native"), docFields()]),
+  deleteClient("AUTH-69", "auth69-c"),
+  restoreConfig("AUTH-69"),
 ]);
 
 const AUTH53_DOC = EXT_A + DOC_PATH;
@@ -14107,7 +14158,7 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
