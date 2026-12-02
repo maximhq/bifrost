@@ -6,9 +6,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -449,5 +451,38 @@ func TestCustomOpenAIRerankLargePayloadStreamsBody(t *testing.T) {
 	}
 	if response == nil || len(response.Results) != 2 {
 		t.Fatalf("expected two rerank results from passthrough response, got %#v", response)
+	}
+}
+
+// BenchmarkOpenAIRerankResponseConversion measures decoding a 50-result rerank body and converting
+// it, for the Cohere-style `results` array and the Voyage-style `data` array.
+func BenchmarkOpenAIRerankResponseConversion(b *testing.B) {
+	const n = 50
+	ranked := func(field string) []byte {
+		var sb strings.Builder
+		sb.WriteString(`{"id":"rr","` + field + `":[`)
+		for i := range n {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(`{"index":` + strconv.Itoa(i) + `,"relevance_score":0.` + strconv.Itoa(n-i) + `}`)
+		}
+		sb.WriteString(`],"usage":{"total_tokens":26}}`)
+		return []byte(sb.String())
+	}
+	for _, field := range []string{"results", "data"} {
+		body := ranked(field)
+		b.Run(field, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var resp OpenAIRerankResponse
+				if err := sonic.Unmarshal(body, &resp); err != nil {
+					b.Fatal(err)
+				}
+				if out := resp.ToBifrostRerankResponse(nil, false); len(out.Results) != n {
+					b.Fatalf("converted %d results", len(out.Results))
+				}
+			}
+		})
 	}
 }

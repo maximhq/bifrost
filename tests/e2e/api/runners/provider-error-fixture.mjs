@@ -163,6 +163,31 @@ const server = http.createServer((req, res) => {
 		});
 		return;
 	}
+	// Voyage's rerank API returns the ranked list under "data" instead of "results". upstream-rerank-voyage
+	// ranks the request's documents in reverse order, scored 0.9 down, in that shape.
+	if (req.method === "POST" && path === "/v1/rerank") {
+		const chunks = [];
+		req.on("data", (c) => chunks.push(c));
+		req.on("end", () => {
+			let body;
+			try {
+				body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+			} catch {
+				return send(400, {}, errorBody("invalid JSON body", "invalid_request_error", "invalid_json"));
+			}
+			hits[body.model] = (hits[body.model] || 0) + 1;
+			if (req.headers.authorization !== "Bearer test-key") {
+				return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
+			}
+			if (body.model !== "upstream-rerank-voyage") {
+				return send(404, {}, errorBody(`unknown fixture model ${body.model}`, "invalid_request_error", "model_not_found"));
+			}
+			const docs = Array.isArray(body.documents) ? body.documents : [];
+			const data = docs.map((_, i) => docs.length - 1 - i).map((index, rank) => ({ index, relevance_score: 0.9 - rank * 0.1 }));
+			return send(200, {}, JSON.stringify({ object: "list", data, model: body.model, usage: { total_tokens: 26 } }));
+		});
+		return;
+	}
 	if (req.method !== "POST" || (path !== "/v1/chat/completions" && path !== "/openai/v1/chat/completions" && path !== "/v1/responses" && path !== "/v1/live/sessions" && path !== "/v1/messages")) {
 		return send(404, {}, errorBody("not found", "invalid_request_error", "not_found"));
 	}
