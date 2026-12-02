@@ -594,6 +594,47 @@ func TestOpenAISpeechRoutesReturnRawAudio(t *testing.T) {
 	}
 }
 
+// TestOpenAIChatRoutesPropagateFastAPIDetailError verifies that flat FastAPI
+// {"detail": "..."} error bodies from an OpenAI-compatible upstream survive end-to-end
+// HTTP error handling instead of degrading to "provider API error (status 400)".
+func TestOpenAIChatRoutesPropagateFastAPIDetailError(t *testing.T) {
+	const upstreamDetail = `Error: 400 - Bad Request - {"object":"error","message":"The input exceeds context length.","type":"BadRequestError","code":400}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"detail": upstreamDetail})
+	}))
+	defer upstream.Close()
+
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account: speechTestAccount{baseURL: upstream.URL},
+		Logger:  bifrost.NewDefaultLogger(schemas.LogLevelError),
+	})
+	require.NoError(t, err)
+	defer client.Shutdown()
+
+	r := router.New()
+	identity := func(next fasthttp.RequestHandler) fasthttp.RequestHandler { return next }
+	NewOpenAIRouter(client, &mockHandlerStore{}, nil, &testLogger{}).RegisterRoutes(r, identity)
+
+	var ctx fasthttp.RequestCtx
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	ctx.Request.SetRequestURI("/openai/v1/chat/completions")
+	ctx.Request.Header.SetContentType("application/json")
+	ctx.Request.SetBodyString(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`)
+
+	r.Handler(&ctx)
+
+	require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), "body: %s", ctx.Response.Body())
+	var respBody struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &respBody), "body: %s", ctx.Response.Body())
+	require.Equal(t, upstreamDetail, respBody.Error.Message)
+}
+
 // fileUploadUpstream is a fake OpenAI/Azure Files API that streams the uploaded file into a hash,
 // so the upstream itself allocates almost nothing and does not distort allocation counts.
 type fileUploadUpstream struct {
@@ -1365,4 +1406,38 @@ func TestOpenAISpeechRouteLabelsTheAudioItReturns(t *testing.T) {
 			assert.Equal(t, "attachment; filename="+tc.filename, string(ctx.Response.Header.Peek("Content-Disposition")))
 		})
 	}
+}
+
+// OpenAI's /v1/images/edits also takes application/json with images referenced by image_url, so
+// the native route must read that form instead of failing multipart parsing.
+func TestParseOpenAIImageEditRequest_JSONImageURL(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetContentType("application/json")
+	ctx.Request.SetBodyString(`{"model":"gpt-image-2","prompt":"make it frosted","size":"1024x1024","stream":true,` +
+		`"images":[{"image_url":"https://example.com/scones.jpg"},{"image_url":"data:image/png;base64,aGk="}],` +
+		`"mask":{"image_url":"data:image/png;base64,bWFzaw=="}}`)
+
+	req := &openai.OpenAIImageEditRequest{}
+	require.NoError(t, parseOpenAIImageEditMultipartRequest(ctx, req))
+	assert.Equal(t, "gpt-image-2", req.Model)
+	require.NotNil(t, req.Input)
+	assert.Equal(t, "make it frosted", req.Input.Prompt)
+	require.Len(t, req.Input.Images, 2)
+	assert.Equal(t, "https://example.com/scones.jpg", req.Input.Images[0].URL)
+	assert.Equal(t, "data:image/png;base64,aGk=", req.Input.Images[1].URL)
+	assert.Equal(t, []byte("mask"), req.Mask)
+	require.NotNil(t, req.Size)
+	assert.Equal(t, "1024x1024", *req.Size)
+	require.NotNil(t, req.Stream)
+	assert.True(t, *req.Stream)
+}
+
+// A file_id reference cannot be carried through Bifrost, so it is refused rather than dropped.
+func TestParseOpenAIImageEditRequest_JSONFileIDRefused(t *testing.T) {
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.SetContentType("application/json")
+	ctx.Request.SetBodyString(`{"model":"gpt-image-2","prompt":"p","images":[{"file_id":"file-abc"}]}`)
+	err := parseOpenAIImageEditMultipartRequest(ctx, &openai.OpenAIImageEditRequest{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "file_id")
 }
