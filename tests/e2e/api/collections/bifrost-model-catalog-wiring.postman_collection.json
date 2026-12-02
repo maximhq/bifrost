@@ -11637,7 +11637,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete provider [decisions-custom-gemini-datasheet]\";",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
                   "pm.test(\"01. add provider [decisions-custom-gemini-datasheet]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -11680,7 +11680,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "var acceptable = [200,201];",
-                  "var cleanupReq = \"cleanup: delete provider [decisions-custom-gemini-datasheet]\";",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
                   "pm.test(\"02. add key k1 [decisions-custom-gemini-datasheet]\", function () {",
                   "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
                   "});",
@@ -11740,7 +11740,7 @@
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete provider [decisions-custom-gemini-datasheet]\";",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
                   "function assertNow() {",
                   "  var providerName = 'catwiring-decisions-custom-gemini-datasheet-' + pm.variables.get('run_id');",
                   "  var expectSubset = [\"gemini-2.5-flash\"];",
@@ -11836,7 +11836,7 @@
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete provider [decisions-custom-gemini-datasheet]\";",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
                   "function assertNow() {",
                   "  var providerName = 'catwiring-decisions-custom-gemini-datasheet-' + pm.variables.get('run_id');",
                   "  var expectSubset = [];",
@@ -11920,7 +11920,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cleanupReq = \"cleanup: delete provider [decisions-custom-gemini-datasheet]\";",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('save datasheet override status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
@@ -11986,7 +11986,7 @@
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete provider [decisions-custom-gemini-datasheet]\";",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
                   "function assertNow() {",
                   "  var providerName = 'catwiring-decisions-custom-gemini-datasheet-' + pm.variables.get('run_id');",
                   "  var expectSubset = [\"gemini-2.5-flash\"];",
@@ -12070,7 +12070,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var cleanupReq = \"cleanup: delete provider [decisions-custom-gemini-datasheet]\";",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
                   "function assertNow() {",
                   "  if (pm.response.code !== 200) { throw new Error('save datasheet override status ' + pm.response.code + ' body ' + pm.response.text()); }",
                   "  var body = pm.response.json();",
@@ -12136,7 +12136,7 @@
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete provider [decisions-custom-gemini-datasheet]\";",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
                   "function assertNow() {",
                   "  var providerName = 'catwiring-decisions-custom-gemini-datasheet-' + pm.variables.get('run_id');",
                   "  var expectSubset = [];",
@@ -12236,7 +12236,7 @@
                   "var maxAttempts = 8;",
                   "var pollKey = '__poll_' + pm.info.requestName;",
                   "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
-                  "var cleanupReq = \"cleanup: delete provider [decisions-custom-gemini-datasheet]\";",
+                  "var cleanupReq = \"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\";",
                   "function assertNow() {",
                   "  var providerName = 'catwiring-decisions-custom-gemini-datasheet-' + pm.variables.get('run_id');",
                   "  var expectSubset = [\"gemini-2.5-flash\"];",
@@ -12308,45 +12308,42 @@
           }
         },
         {
-          "id": "catwiring-decisions-custom-gemini-datasheet-10-delete-datasheet-override",
-          "name": "10. delete datasheet override [decisions-custom-gemini-datasheet]",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "var acceptable = [200,204];",
-                  "var cleanupReq = \"cleanup: delete provider [decisions-custom-gemini-datasheet]\";",
-                  "pm.test(\"10. delete datasheet override [decisions-custom-gemini-datasheet]\", function () {",
-                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
-                  "});",
-                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "method": "DELETE",
-            "header": [],
-            "url": {
-              "raw": "{{base_url}}/api/models/datasheet/overrides/{{dsoid_decisions-custom-gemini-datasheet}}",
-              "host": [
-                "{{base_url}}"
-              ],
-              "path": [
-                "api",
-                "models",
-                "datasheet",
-                "overrides",
-                "{{dsoid_decisions-custom-gemini-datasheet}}"
-              ]
-            }
-          }
-        },
-        {
           "name": "Cleanup",
           "item": [
+            {
+              "id": "catwiring-decisions-custom-gemini-datasheet-cleanup-datasheet-override",
+              "name": "cleanup: delete datasheet override [decisions-custom-gemini-datasheet]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/models/datasheet/overrides/{{dsoid_decisions-custom-gemini-datasheet}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "models",
+                    "datasheet",
+                    "overrides",
+                    "{{dsoid_decisions-custom-gemini-datasheet}}"
+                  ]
+                }
+              }
+            },
             {
               "id": "catwiring-decisions-custom-gemini-datasheet-cleanup",
               "name": "cleanup: delete provider [decisions-custom-gemini-datasheet]",

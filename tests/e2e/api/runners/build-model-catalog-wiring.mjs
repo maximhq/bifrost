@@ -169,7 +169,12 @@ function expandScenario(sc) {
   const sid = sc.id;
   const provider = sc.provider;
   const seg = providerSeg(sid);
-  const cleanupName = `cleanup: delete provider [${sid}]`;
+  // A scenario that saves a datasheet entry deletes it in teardown first: deleting the provider
+  // leaves its entries behind, and a failed check jumps straight to the first teardown item.
+  const savesDatasheetEntry = sc.steps.some((step) => step.type === "saveDatasheetOverride");
+  const cleanupOverrideName = `cleanup: delete datasheet override [${sid}]`;
+  const cleanupProviderName = `cleanup: delete provider [${sid}]`;
+  const cleanupName = savesDatasheetEntry ? cleanupOverrideName : cleanupProviderName;
   const items = [];
   let counter = 0;
   let ordinal = 0;
@@ -286,13 +291,6 @@ function expandScenario(sc) {
           ], cleanupName))));
         break;
       }
-      case "deleteDatasheetOverride": {
-        const name = uniq("delete datasheet override");
-        items.push(item(nextId("delete-datasheet-override"), name,
-          request("DELETE", url(["api", "models", "datasheet", "overrides", `{{dsoid_${sid}}}`]), null),
-          events(null, mutationTest(name, [200, 204], cleanupName))));
-        break;
-      }
       case "cleanup":
         break; // teardown folder is always appended
       default:
@@ -300,17 +298,27 @@ function expandScenario(sc) {
     }
   }
 
-  const cleanupItem = item(
+  const cleanupItems = [];
+  if (savesDatasheetEntry) {
+    // 404 when the entry was never saved (the id variable is unset) or is already gone.
+    cleanupItems.push(item(
+      `catwiring-${sid}-cleanup-datasheet-override`,
+      cleanupOverrideName,
+      request("DELETE", url(["api", "models", "datasheet", "overrides", `{{dsoid_${sid}}}`]), null),
+      events(null, cleanupTest(cleanupOverrideName))
+    ));
+  }
+  cleanupItems.push(item(
     `catwiring-${sid}-cleanup`,
-    cleanupName,
+    cleanupProviderName,
     request("DELETE", url(["api", "providers", seg]), null),
-    events(null, cleanupTest(cleanupName))
-  );
+    events(null, cleanupTest(cleanupProviderName))
+  ));
 
   return {
     name: sc.title,
     description: sc.description,
-    item: [...items, { name: "Cleanup", item: [cleanupItem] }],
+    item: [...items, { name: "Cleanup", item: cleanupItems }],
     event: events(folderPrerequest([]), null),
   };
 }
@@ -535,7 +543,6 @@ const GLOBAL_SCENARIOS = [
       { type: "saveDatasheetOverride", model: "gemini-2.5-flash", paramsPatch: { supports_decisions: false }, label: "update to supports_decisions=false" },
       { type: "assertModels", query: [{ key: "decisions", value: "true" }], absent: ["gemini-2.5-flash"], waitSeconds: 2, label: "decisions=true leaves the model out once supports_decisions=false" },
       { type: "assertModels", subset: ["gemini-2.5-flash"], waitSeconds: 1, label: "the unfiltered read still lists it" },
-      { type: "deleteDatasheetOverride" },
       { type: "cleanup" },
     ],
   },
