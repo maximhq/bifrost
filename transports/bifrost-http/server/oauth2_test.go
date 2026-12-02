@@ -164,3 +164,13 @@ func TestStopOAuth2BackgroundStopsClientGatewaysWithoutSweepWorker(t *testing.T)
 	assert.True(t, gateways.Closed(), "client gateway telemetry must be stopped when no sweep worker runs")
 	assert.Nil(t, s.OAuth2SweepWorker)
 }
+
+// TestBifrostHTTPServer_IsMCPCredentialActionAllowedOnOthers pins that the OSS base returns true,
+// letting callers act on any credential. OSS has no user authentication, so ownedByCaller is
+// always false, and without this the credential actions (revoke/refresh) always return 403.
+func TestBifrostHTTPServer_IsMCPCredentialActionAllowedOnOthers(t *testing.T) {
+	s := &BifrostHTTPServer{}
+	for _, action := range []handlers.MCPCredentialAction{handlers.MCPCredentialActionRefresh, handlers.MCPCredentialActionRevoke} {
+		assert.True(t, s.IsMCPCredentialActionAllowedOnOthers(nil, action), "OSS base must allow action %s", action)
+	}
+}
