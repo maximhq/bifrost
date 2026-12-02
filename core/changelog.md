@@ -77,3 +77,4 @@
   </Warning>
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4
+- fix: core - `BifrostContext.Err()` reports the context's own passed deadline at once instead of after the timer goroutine runs, so an attempt that a provider timeout ends just before the watcher fires no longer lets the request retry or fall back past `x-bf-request-timeout` (thanks [@Xytronix](https://github.com/Xytronix)!)

@@ -432,6 +432,15 @@ func (bc *BifrostContext) Err() error {
 			return perr
 		}
 	}
+	// The deadline timer also fires on the watcher goroutine. A provider whose own
+	// timeout reads Deadline() can end its attempt first, and callers that then ask
+	// Err() whether to retry or fall back must already see the expiry.
+	if err == nil && bc.hasDeadline && !time.Now().Before(bc.deadline) {
+		bc.cancel(context.DeadlineExceeded)
+		bc.errMu.RLock()
+		err = bc.err
+		bc.errMu.RUnlock()
+	}
 	return err
 }
 
