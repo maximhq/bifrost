@@ -25,6 +25,13 @@ Bifrost has been installed!
 {{- end }}
 {{- end }}
 
+{{- else if and .Values.httpRoute.enabled .Values.httpRoute.hostnames }}
+
+1. Access Bifrost through the Gateway (HTTPRoute) at:
+{{- range .Values.httpRoute.hostnames }}
+   https://{{ . }}{{ $basePath }}
+{{- end }}
+
 {{- else if eq .Values.service.type "LoadBalancer" }}
 
 1. Get the LoadBalancer IP:
