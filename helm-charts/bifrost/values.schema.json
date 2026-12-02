@@ -338,7 +338,9 @@
     },
     "httpRoute": {
       "type": "object",
-      "description": "Gateway API HTTPRoute, an alternative to the Ingress. Rendered when enabled; every rule sends its matches to the Bifrost service.",
+      "description": "Gateway API HTTPRoute, an alternative to the Ingress. Rendered when enabled; every rule sends its matches to the Bifrost service. Rule keys other than name, matches, filters and timeouts are refused (the backend is always the Bifrost service).",
+      "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+      "then": { "required": ["parentRefs"], "properties": { "parentRefs": { "minItems": 1 } } },
       "properties": {
         "enabled": { "type": "boolean", "description": "Render the HTTPRoute." },
         "apiVersion": { "type": "string", "description": "HTTPRoute API version. Default gateway.networking.k8s.io/v1." },
@@ -366,11 +368,14 @@
           "description": "Rules routed to the Bifrost service. Empty: a single PathPrefix / rule. Use matches to expose only some paths, as ingress hosts[].paths does.",
           "items": {
             "type": "object",
+            "additionalProperties": false,
             "properties": {
+              "name": { "type": "string", "description": "Rule name (Gateway API sectionName for policies)." },
               "matches": { "type": "array", "items": { "type": "object" } },
               "filters": { "type": "array", "items": { "type": "object" } },
               "timeouts": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                   "request": { "type": "string" },
                   "backendRequest": { "type": "string" }

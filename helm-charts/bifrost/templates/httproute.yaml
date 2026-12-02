@@ -11,10 +11,7 @@ metadata:
   name: {{ include "bifrost.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "bifrost.labels" . | nindent 4 }}
-    {{- with .Values.httpRoute.labels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+    {{- toYaml (mustMergeOverwrite (include "bifrost.labels" . | fromYaml) (.Values.httpRoute.labels | default dict)) | nindent 4 }}
   {{- with .Values.httpRoute.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -30,7 +27,10 @@ spec:
   {{- end }}
   rules:
     {{- range (.Values.httpRoute.rules | default (list (dict "matches" (list (dict "path" (dict "type" "PathPrefix" "value" "/")))))) }}
-    - {{- with .matches }}
+    - {{- with .name }}
+      name: {{ . }}
+      {{- end }}
+      {{- with .matches }}
       matches:
         {{- toYaml . | nindent 8 }}
       {{- end }}

@@ -196,7 +196,7 @@ httpRoute:
   # apiVersion: gateway.networking.k8s.io/v1
   annotations: {}
   labels: {}
-  # Gateways (and optionally their listeners) to attach to.
+  # Gateways (and optionally their listeners) to attach to. Required when enabled.
   parentRefs: []
   #   - name: shared-gateway
   #     namespace: gateway-system
@@ -204,7 +204,7 @@ httpRoute:
   hostnames: []
   #   - bifrost.example.com
   # Rules sent to the Bifrost service. Empty: one rule matching every path
-  # (PathPrefix "/"). Each rule takes Gateway API matches, filters and timeouts;
+  # (PathPrefix "/"). Each rule takes Gateway API name, matches, filters and timeouts;
   # a rule with a RequestRedirect filter redirects and gets no backend.
   rules: []
   #   - matches:

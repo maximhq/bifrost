@@ -1792,11 +1792,12 @@ check_httproute() {
   local test_name=$1
   local assertion=$2
   shift 2
+  # stderr kept apart so a helm warning never ends up in the parsed YAML
   if ! helm template bifrost ./helm-charts/bifrost --set image.tag=v1.0.0 "$@" \
-    > /tmp/helm-template-output.yaml 2>&1; then
+    > /tmp/helm-template-output.yaml 2> /tmp/helm-template-stderr; then
     report_result "$test_name" 1
     echo -e "${YELLOW}  Error output:${NC}"
-    head -10 /tmp/helm-template-output.yaml | sed 's/^/    /'
+    head -10 /tmp/helm-template-stderr | sed 's/^/    /'
     return
   fi
   local reason
@@ -1811,7 +1812,7 @@ else:
     try:
         exec(os.environ["ASSERTION"])
     except AssertionError as e:
-        print(e or "assertion failed")
+        print(str(e) or "assertion failed")
     except Exception as e:
         print("%s: %s" % (type(e).__name__, e))
 ' 2>&1 || true)
@@ -1843,8 +1844,8 @@ assert spec["parentRefs"] == [{"name": "gw", "namespace": "gateway-system", "sec
 assert spec["hostnames"] == ["bifrost.example.com"], spec["hostnames"]
 assert spec["rules"] == [{"matches": [{"path": {"type": "PathPrefix", "value": "/"}}], "backendRefs": [{"name": "bifrost", "port": 8080}]}], spec["rules"]' \
   --set httpRoute.enabled=true \
-  --set httpRoute.parentRefs[0].name=gw --set httpRoute.parentRefs[0].namespace=gateway-system \
-  --set httpRoute.parentRefs[0].sectionName=https --set httpRoute.hostnames[0]=bifrost.example.com
+  --set 'httpRoute.parentRefs[0].name=gw' --set 'httpRoute.parentRefs[0].namespace=gateway-system' \
+  --set 'httpRoute.parentRefs[0].sectionName=https' --set 'httpRoute.hostnames[0]=bifrost.example.com'
 
 cat > "$VALUES_DIR/httproute-rules.yaml" << 'VALS'
 httpRoute:
@@ -1904,8 +1905,24 @@ assert rule["filters"][0]["type"] == "RequestRedirect", rule
 assert "backendRefs" not in rule, rule' \
   -f "$VALUES_DIR/httproute-redirect.yaml"
 
-expect_render_failure "httpRoute: parentRefs need a name" "name" \
-  --set httpRoute.enabled=true --set httpRoute.parentRefs[0].namespace=gateway-system
+expect_render_failure "httpRoute: parentRefs need a name" "httpRoute.parentRefs.0: name is required" \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].namespace=gateway-system'
+
+expect_render_failure "httpRoute: enabled needs a parentRef" "httpRoute.parentRefs: Array must have at least 1 items" \
+  --set httpRoute.enabled=true --set 'httpRoute.hostnames[0]=bifrost.example.com'
+
+expect_render_failure "httpRoute: unsupported rule keys are refused, not dropped" "Additional property backendRefs is not allowed" \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw' --set 'httpRoute.rules[0].backendRefs[0].name=other'
+
+check_httproute "httpRoute: user labels override chart labels without duplicates; rule name kept" \
+  'labels = route["metadata"]["labels"]
+assert labels["app.kubernetes.io/name"] == "other", labels
+raw = [d for d in open("/tmp/helm-template-output.yaml").read().split("\n---") if "kind: HTTPRoute" in d][0]
+assert raw.count("app.kubernetes.io/name:") == 1, "duplicate label key in HTTPRoute metadata"
+assert route["spec"]["rules"][0]["name"] == "api", route["spec"]["rules"]
+assert route["spec"]["rules"][0]["backendRefs"] == [{"name": "bifrost", "port": 8080}], route["spec"]["rules"]' \
+  --set httpRoute.enabled=true --set 'httpRoute.parentRefs[0].name=gw' \
+  --set 'httpRoute.labels.app\.kubernetes\.io/name=other' --set 'httpRoute.rules[0].name=api'
 
 # Cleanup
 rm -f /tmp/helm-template-output.yaml

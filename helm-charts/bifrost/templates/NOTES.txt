@@ -25,12 +25,22 @@ Bifrost has been installed!
 {{- end }}
 {{- end }}
 
-{{- else if and .Values.httpRoute.enabled .Values.httpRoute.hostnames }}
+{{- else if and .Values.httpRoute.enabled .Values.httpRoute.parentRefs }}
 
-1. Access Bifrost through the Gateway (HTTPRoute), with the scheme of the listener
-   the route attaches to (https on a TLS listener, http otherwise), at:
-{{- range .Values.httpRoute.hostnames }}
+1. Bifrost is exposed by an HTTPRoute on the Gateway listener(s) in parentRefs
+   (use the listener's scheme: https on a TLS listener, http otherwise).
+{{- $hosts := list }}
+{{- range .Values.httpRoute.hostnames }}{{- if not (hasPrefix "*" .) }}{{- $hosts = append $hosts . }}{{- end }}{{- end }}
+{{- if $hosts }}
+   Hostnames:
+{{- range $hosts }}
    {{ . }}{{ $basePath }}
+{{- end }}
+{{- else }}
+   No fixed hostname is set: use the Gateway's address{{ $basePath }}.
+{{- end }}
+{{- if .Values.httpRoute.rules }}
+   Only the paths matched by httpRoute.rules are routed.
 {{- end }}
 
 {{- else if eq .Values.service.type "LoadBalancer" }}

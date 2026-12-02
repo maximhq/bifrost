@@ -10,6 +10,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 ### Upcoming
 
+- Added `httpRoute` to expose Bifrost with a Gateway API `HTTPRoute` instead of an `Ingress`: `parentRefs` (required when enabled), `hostnames`, `labels`, `annotations` and `rules`, each rule taking `name`, `matches`, `filters` and `timeouts`. With no rules, one `PathPrefix /` rule is rendered. Builds on #3649.
 - Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding (`<release>-license-check-<hash>`, unique per namespace and release) that let the pod `get` the `kube-system` namespace and the OpenShift `ClusterVersion` `version`. Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster need them. **Upgrade note:** these are the chart's first cluster-scoped objects, so `helm upgrade` now needs rights to create ClusterRoles. If the deploying account cannot, set `rbac.licenseCheck.create=false`; a cluster-bound license then needs the same rule applied by hand, or it reports a mismatch.
 
 ### 2.1.53
@@ -37,7 +38,6 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 
 ### 2.1.50
 
-- Added `httpRoute` to expose Bifrost with a Gateway API `HTTPRoute` instead of an `Ingress`: `parentRefs`, `hostnames`, `labels`, `annotations` and `rules`, each rule taking `matches`, `filters` and `timeouts`. With no rules, one `PathPrefix /` rule is rendered. Builds on #3649.
 - Added `bifrost.relays[].body_overrides` and `bifrost.relays[].routes[].body_overrides` (`relays[].body_overrides`, `relays[].routes[].body_overrides`): JSON fields forced into every request body, whatever the caller sent. A route's value replaces the relay's for the same path.
 - Added `bifrost.relays[].routes[].inherit_body_overrides` (`relays[].routes[].inherit_body_overrides`): `false` leaves the relay's `body_overrides` out of that route.
 - Added `bifrost.relays[].routes[].job` (`relays[].routes[].job`): the route starts an upstream async job, such as AWS Textract's StartDocumentAnalysis, which Bifrost polls and charges once when it finishes instead of on every status check.
