@@ -12319,9 +12319,14 @@
                   "script": {
                     "type": "text/javascript",
                     "exec": [
-                      "pm.test(\"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\", function () {",
-                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
-                      "});"
+                      "var cleanupReq = \"cleanup: delete provider [decisions-custom-gemini-datasheet]\";",
+                      "function assertNow() {",
+                      "  if ([200, 204, 404].indexOf(pm.response.code) < 0) { throw new Error('cleanup status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                      "}",
+                      "var ok = true, errMsg = '';",
+                      "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                      "pm.test(\"cleanup: delete datasheet override [decisions-custom-gemini-datasheet]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                      "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
                     ]
                   }
                 }

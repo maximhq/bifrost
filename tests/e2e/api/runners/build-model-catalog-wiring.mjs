@@ -305,7 +305,9 @@ function expandScenario(sc) {
       `catwiring-${sid}-cleanup-datasheet-override`,
       cleanupOverrideName,
       request("DELETE", url(["api", "models", "datasheet", "overrides", `{{dsoid_${sid}}}`]), null),
-      events(null, cleanupTest(cleanupOverrideName))
+      events(null, singleTest(cleanupOverrideName, [
+        "if ([200, 204, 404].indexOf(pm.response.code) < 0) { throw new Error('cleanup status ' + pm.response.code + ' body ' + pm.response.text()); }",
+      ], cleanupProviderName))
     ));
   }
   cleanupItems.push(item(
