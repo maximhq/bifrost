@@ -69,6 +69,8 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 					username: toOptionalSecretVarPayload(data.proxy_config?.username),
 					password: toOptionalSecretVarPayload(data.proxy_config?.password),
 					ca_cert_pem: toOptionalSecretVarPayload(data.proxy_config?.ca_cert_pem),
+					// A pool's exits are edited in config.json or the API; saving this tab keeps them.
+					...(data.proxy_config?.type === "pool" ? { strategy: provider.proxy_config?.strategy, exits: provider.proxy_config?.exits } : {}),
 				},
 			}),
 		)
@@ -114,6 +116,11 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 											<SelectItem value="http">{t("providers.proxyHttp")}</SelectItem>
 											<SelectItem value="socks5">{t("providers.proxySocks5")}</SelectItem>
 											<SelectItem value="environment">{t("providers.proxyEnvironment")}</SelectItem>
+											{field.value === "pool" && (
+												<SelectItem value="pool" disabled>
+													{t("providers.proxyPool")}
+												</SelectItem>
+											)}
 										</SelectContent>
 									</Select>
 									<FormMessage />

@@ -481,6 +481,10 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 			}
 		}
 	}
+	if err := payload.ProxyConfig.ValidatePool(); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
 	defer h.lockProvider(payload.Provider)() // covers the existence check through any rollback
 	// Check if provider already exists
 	if _, exists := h.config.LiveStore.Collections.Providers.Get(string(payload.Provider)); exists {
@@ -754,18 +758,11 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	config.NetworkConfig = &nc
 	// Merge proxy config - preserve secrets if redacted values were sent back
 	if payload.ProxyConfig != nil && oldConfigRaw.ProxyConfig != nil && oldRedactedConfig.ProxyConfig != nil {
-		if payload.ProxyConfig.URL != nil && payload.ProxyConfig.URL.IsRedacted() && payload.ProxyConfig.URL.Equals(oldRedactedConfig.ProxyConfig.URL) {
-			payload.ProxyConfig.URL = oldConfigRaw.ProxyConfig.URL
-		}
-		if payload.ProxyConfig.Username != nil && payload.ProxyConfig.Username.IsRedacted() && payload.ProxyConfig.Username.Equals(oldRedactedConfig.ProxyConfig.Username) {
-			payload.ProxyConfig.Username = oldConfigRaw.ProxyConfig.Username
-		}
-		if payload.ProxyConfig.Password != nil && payload.ProxyConfig.Password.IsRedacted() && payload.ProxyConfig.Password.Equals(oldRedactedConfig.ProxyConfig.Password) {
-			payload.ProxyConfig.Password = oldConfigRaw.ProxyConfig.Password
-		}
-		if payload.ProxyConfig.CACertPEM != nil && payload.ProxyConfig.CACertPEM.IsRedacted() && payload.ProxyConfig.CACertPEM.Equals(oldRedactedConfig.ProxyConfig.CACertPEM) {
-			payload.ProxyConfig.CACertPEM = oldConfigRaw.ProxyConfig.CACertPEM
-		}
+		restoreRedactedProxySecrets(payload.ProxyConfig, oldConfigRaw.ProxyConfig, oldRedactedConfig.ProxyConfig)
+	}
+	if err := payload.ProxyConfig.ValidatePool(); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
 	}
 
 	applyProviderConfigUpdates(&config, &payload.providerUpdatePayload, bodyFields)
@@ -2176,6 +2173,33 @@ func isEmptyJSONPatch(raw json.RawMessage) bool {
 	return sonic.Unmarshal(raw, &patch) == nil && len(patch) == 0
 }
 
+// restoreRedactedSecret returns stored when incoming is the redacted echo of storedRedacted,
+// and incoming otherwise.
+func restoreRedactedSecret(incoming, stored, storedRedacted *schemas.SecretVar) *schemas.SecretVar {
+	if incoming != nil && incoming.IsRedacted() && incoming.Equals(storedRedacted) {
+		return stored
+	}
+	return incoming
+}
+
+// restoreRedactedProxySecrets puts the stored secret back wherever an incoming proxy value is
+// the redacted echo of the stored one, so saving a provider read back from the API keeps its
+// secrets. Pool exits are matched by position.
+func restoreRedactedProxySecrets(incoming, stored, storedRedacted *schemas.ProxyConfig) {
+	incoming.URL = restoreRedactedSecret(incoming.URL, stored.URL, storedRedacted.URL)
+	incoming.Username = restoreRedactedSecret(incoming.Username, stored.Username, storedRedacted.Username)
+	incoming.Password = restoreRedactedSecret(incoming.Password, stored.Password, storedRedacted.Password)
+	incoming.CACertPEM = restoreRedactedSecret(incoming.CACertPEM, stored.CACertPEM, storedRedacted.CACertPEM)
+	for i := range incoming.Exits {
+		if i < len(stored.Exits) && i < len(storedRedacted.Exits) {
+			incoming.Exits[i].URL = restoreRedactedSecret(incoming.Exits[i].URL, stored.Exits[i].URL, storedRedacted.Exits[i].URL)
+			incoming.Exits[i].Username = restoreRedactedSecret(incoming.Exits[i].Username, stored.Exits[i].Username, storedRedacted.Exits[i].Username)
+			incoming.Exits[i].Password = restoreRedactedSecret(incoming.Exits[i].Password, stored.Exits[i].Password, storedRedacted.Exits[i].Password)
+			incoming.Exits[i].CACertPEM = restoreRedactedSecret(incoming.Exits[i].CACertPEM, stored.Exits[i].CACertPEM, storedRedacted.Exits[i].CACertPEM)
+		}
+	}
+}
+
 // providerInterceptionChanges returns the settings next adds or changes, relative to old, that
 // let a third party read credentials in flight without touching base_url: a caller-chosen
 // proxy, a caller-trusted CA (for the provider or the proxy), skipped TLS verification, or an
@@ -2212,6 +2236,17 @@ func providerInterceptionChanges(old, next configstore.ProviderConfig) []string 
 	}
 	if widened(oldProxy.CACertPEM, nextProxy.CACertPEM) {
 		changed = append(changed, "proxy_config.ca_cert_pem")
+	}
+	// A pool exit is a proxy of its own: a new or changed exit URL or CA is a caller-chosen proxy too.
+	for i := range nextProxy.Exits {
+		var oldExit schemas.PoolExit
+		if i < len(oldProxy.Exits) {
+			oldExit = oldProxy.Exits[i]
+		}
+		if widened(oldExit.URL, nextProxy.Exits[i].URL) || widened(oldExit.CACertPEM, nextProxy.Exits[i].CACertPEM) {
+			changed = append(changed, "proxy_config.exits")
+			break
+		}
 	}
 	var oldOverrides, nextOverrides map[schemas.RequestType]string
 	if old.CustomProviderConfig != nil {

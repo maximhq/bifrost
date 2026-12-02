@@ -1243,7 +1243,7 @@ export const concurrencyAndBufferSizeSchema = z.object({
 });
 
 // Proxy type schema
-export const proxyTypeSchema = z.enum(["none", "http", "socks5", "environment"]);
+export const proxyTypeSchema = z.enum(["none", "http", "socks5", "environment", "pool"]);
 
 // Proxy config schema
 export const proxyConfigSchema = z

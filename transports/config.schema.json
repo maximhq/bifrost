@@ -12137,9 +12137,72 @@
             "none",
             "http",
             "socks5",
-            "environment"
+            "environment",
+            "pool"
           ],
           "description": "Type of proxy to use"
+        },
+        "url": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^env\\.[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            {
+              "type": "string",
+              "format": "uri"
+            }
+          ],
+          "description": "URL of the proxy server (supports env.VAR_NAME or a literal URI)"
+        },
+        "username": {
+          "type": "string",
+          "description": "Username for proxy authentication (supports env.VAR_NAME)"
+        },
+        "password": {
+          "type": "string",
+          "description": "Password for proxy authentication (supports env.VAR_NAME)"
+        },
+        "ca_cert_pem": {
+          "type": "string",
+          "description": "PEM-encoded CA certificate to trust for TLS connections through the proxy (for SSL-intercepting proxies, and for the proxy itself when the URL is https://, supports env.VAR_NAME)"
+        },
+        "strategy": {
+          "type": "string",
+          "enum": [
+            "round_robin",
+            "session_sticky"
+          ],
+          "description": "For type pool: round_robin (the default) sends each request, and each retry, through the next exit in turn. session_sticky sends every request of one session through the same exit; requests without a session id round-robin"
+        },
+        "exits": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/proxy_exit"
+          },
+          "description": "For type pool: the exits requests are spread over. Each exit is a complete proxy of its own (type none, http, socks5 or environment, with its own url, credentials and ca_cert_pem), so an exit can be another machine's proxy, or none for the address Bifrost runs on. Exits may not be pools"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "proxy_exit": {
+      "type": "object",
+      "description": "One exit of a proxy pool: a proxy of its own (type none, http, socks5 or environment), or none for the address Bifrost runs on. Exits cannot be pools and take no strategy or exits of their own",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "none",
+            "http",
+            "socks5",
+            "environment",
+            "pool"
+          ],
+          "description": "Type of proxy to use. pool is rejected for an exit"
         },
         "url": {
           "oneOf": [

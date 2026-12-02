@@ -1,0 +1,295 @@
+package utils
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/maximhq/bifrost/core/network/proxytest"
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/valyala/fasthttp"
+)
+
+// httpExitPool is a pool whose exits are HTTP proxies at the given recorders.
+func httpExitPool(strategy schemas.PoolStrategy, recorders ...*proxytest.Recorder) *schemas.ProxyConfig {
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Strategy: strategy}
+	for _, r := range recorders {
+		pool.Exits = append(pool.Exits, schemas.PoolExit{
+			Type: schemas.HTTPProxy,
+			URL:  schemas.NewSecretVar("http://127.0.0.1:" + r.Port()),
+		})
+	}
+	return pool
+}
+
+// poolClient is the fasthttp client an inference provider builds for a pool.
+func poolClient(pool *schemas.ProxyConfig) *fasthttp.Client {
+	client := &fasthttp.Client{ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
+	client = ConfigureProxy(client, pool, testLogger{})
+	return ConfigureDialer(client, false)
+}
+
+// doPoolRequest sends one GET to url on client, bound to ctx as a provider request is.
+func doPoolRequest(ctx context.Context, client *fasthttp.Client, url string) error {
+	req := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(req)
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(resp)
+	req.SetRequestURI(url)
+	unbind := bindRequestContext(req, ctx)
+	defer unbind()
+	if err := client.Do(req, resp); err != nil {
+		return err
+	}
+	if resp.StatusCode() != fasthttp.StatusOK {
+		return fmt.Errorf("status %d", resp.StatusCode())
+	}
+	return nil
+}
+
+func hitCounts(recorders []*proxytest.Recorder) []int {
+	counts := make([]int, len(recorders))
+	for i, r := range recorders {
+		counts[i] = len(r.Seen())
+	}
+	return counts
+}
+
+// exitGrown returns the exit whose count went up between before and after, or -1.
+func exitGrown(before, after []int) int {
+	grown := -1
+	for i := range after {
+		if after[i] > before[i] {
+			if grown != -1 {
+				return -1
+			}
+			grown = i
+		}
+	}
+	return grown
+}
+
+func TestPoolRoundRobinCyclesThroughExits(t *testing.T) {
+	exits := []*proxytest.Recorder{
+		proxytest.NewHTTPRecorder(t, "a", "tcp4"),
+		proxytest.NewHTTPRecorder(t, "b", "tcp4"),
+		proxytest.NewHTTPRecorder(t, "c", "tcp4"),
+	}
+	client := poolClient(httpExitPool(schemas.PoolRoundRobin, exits...))
+
+	var order []int
+	for range 6 {
+		before := hitCounts(exits)
+		if err := doPoolRequest(t.Context(), client, "http://pool-target.example/resource"); err != nil {
+			t.Fatalf("request through pool: %v", err)
+		}
+		order = append(order, exitGrown(before, hitCounts(exits)))
+	}
+
+	// The rotation visits every exit once per cycle, whichever exit it starts from.
+	if order[0] == order[1] || order[1] == order[2] || order[0] == order[2] {
+		t.Fatalf("first three requests reused an exit: %v", order)
+	}
+	for i := range 3 {
+		if order[i] != order[i+3] {
+			t.Fatalf("rotation does not repeat every three requests: %v", order)
+		}
+	}
+}
+
+func TestPoolSessionStickyKeepsASessionOnOneExit(t *testing.T) {
+	exits := []*proxytest.Recorder{
+		proxytest.NewHTTPRecorder(t, "a", "tcp4"),
+		proxytest.NewHTTPRecorder(t, "b", "tcp4"),
+		proxytest.NewHTTPRecorder(t, "c", "tcp4"),
+	}
+	client := poolClient(httpExitPool(schemas.PoolSessionSticky, exits...))
+	ctx := context.WithValue(t.Context(), schemas.BifrostContextKeySessionID, "session-under-test")
+
+	first := -1
+	for range 4 {
+		before := hitCounts(exits)
+		if err := doPoolRequest(ctx, client, "http://pool-target.example/resource"); err != nil {
+			t.Fatalf("request through pool: %v", err)
+		}
+		exit := exitGrown(before, hitCounts(exits))
+		if exit == -1 {
+			t.Fatal("request did not go through exactly one exit")
+		}
+		if first == -1 {
+			first = exit
+		} else if exit != first {
+			t.Fatalf("session moved from exit %d to exit %d", first, exit)
+		}
+	}
+}
+
+// A request routed to an exit that cannot be set up must fail, never leave another way.
+func TestPoolExitThatCannotBeSetUpFailsItsRequests(t *testing.T) {
+	healthy := proxytest.NewHTTPRecorder(t, "healthy", "tcp4")
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Strategy: schemas.PoolRoundRobin, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy}, // no URL
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://127.0.0.1:" + healthy.Port())},
+	}}
+	client := poolClient(pool)
+
+	failures, successes := 0, 0
+	for range 4 {
+		err := doPoolRequest(t.Context(), client, "http://pool-target.example/resource")
+		switch {
+		case err == nil:
+			successes++
+		case strings.Contains(err.Error(), "pool exit 0"):
+			failures++
+		default:
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if failures != 2 || successes != 2 {
+		t.Fatalf("failures=%d successes=%d, want 2 and 2", failures, successes)
+	}
+	if n := len(healthy.Seen()); n != 2 {
+		t.Fatalf("healthy exit saw %d requests, want 2", n)
+	}
+}
+
+// A "none" exit reaches the target from this host's own address.
+func TestPoolNoneExitSendsRequestsDirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "direct")
+	}))
+	t.Cleanup(target.Close)
+	proxied := proxytest.NewHTTPRecorder(t, "proxied", "tcp4")
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Strategy: schemas.PoolRoundRobin, Exits: []schemas.PoolExit{
+		{Type: schemas.NoProxy},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://127.0.0.1:" + proxied.Port())},
+	}}
+	client := poolClient(pool)
+
+	for range 2 {
+		if err := doPoolRequest(t.Context(), client, target.URL+"/resource"); err != nil {
+			t.Fatalf("request through pool: %v", err)
+		}
+	}
+	if n := len(proxied.Seen()); n != 1 {
+		t.Fatalf("proxied exit saw %d requests, want 1", n)
+	}
+}
+
+// A streaming client derived from a pool client sends through the same exits.
+func TestPoolStreamingClientSendsThroughExits(t *testing.T) {
+	exits := []*proxytest.Recorder{
+		proxytest.NewHTTPRecorder(t, "a", "tcp4"),
+		proxytest.NewHTTPRecorder(t, "b", "tcp4"),
+	}
+	streaming := BuildStreamingClient(poolClient(httpExitPool(schemas.PoolRoundRobin, exits...)))
+
+	req := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(req)
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(resp)
+	req.SetRequestURI("http://stream-target.example/resource")
+	before := hitCounts(exits)
+	if err := DoStreamingRequest(t.Context(), streaming, req, resp); err != nil {
+		t.Fatalf("streaming request through pool: %v", err)
+	}
+	resp.CloseBodyStream()
+	if resp.StatusCode() != fasthttp.StatusOK {
+		t.Fatalf("status %d, want 200", resp.StatusCode())
+	}
+	if exitGrown(before, hitCounts(exits)) == -1 {
+		t.Fatal("streaming request did not go through exactly one exit")
+	}
+}
+
+func TestResolvePoolExitRotatesAndPassesNonPoolsThrough(t *testing.T) {
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.NoProxy},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://a.example:3128")},
+		{Type: schemas.Socks5Proxy, URL: schemas.NewSecretVar("socks5://b.example:1080")},
+	}}
+	seen := map[schemas.ProxyType]bool{}
+	for range 3 {
+		seen[resolvePoolExit(pool, "").Type] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("three consecutive picks covered %d exits, want 3", len(seen))
+	}
+
+	direct := &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://a.example:3128")}
+	if resolvePoolExit(direct, "") != direct {
+		t.Fatal("a non-pool proxy must resolve to itself")
+	}
+}
+
+// The net/http selector sends each request through the proxy of the exit it picks; a
+// direct exit yields no proxy, so net/http connects itself.
+func TestNetHTTPPoolProxyRotatesOverExits(t *testing.T) {
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Strategy: schemas.PoolRoundRobin, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://a.example:3128")},
+		{Type: schemas.NoProxy},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://b.example:3128")},
+	}}
+	proxy, _, _, err := NetHTTPProxyWithHopTLS(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "http://target.example/resource", nil)
+	picks := map[string]int{}
+	for range 3 {
+		u, err := proxy(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u == nil {
+			picks["direct"]++
+		} else {
+			picks[u.Host]++
+		}
+	}
+	if picks["a.example:3128"] != 1 || picks["b.example:3128"] != 1 || picks["direct"] != 1 {
+		t.Fatalf("three picks = %v, want each exit once", picks)
+	}
+}
+
+func TestNetHTTPPoolProxyStickySessionStaysOnOneExit(t *testing.T) {
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Strategy: schemas.PoolSessionSticky, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://a.example:3128")},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://b.example:3128")},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://c.example:3128")},
+	}}
+	proxy, _, _, err := NetHTTPProxyWithHopTLS(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeySessionID, "net-session")
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://target.example/resource", nil)
+	first, err := proxy(req)
+	if err != nil || first == nil {
+		t.Fatalf("first pick: %v, %v", first, err)
+	}
+	for range 5 {
+		u, err := proxy(req)
+		if err != nil || u == nil || u.Host != first.Host {
+			t.Fatalf("session left %s for %v (err %v)", first.Host, u, err)
+		}
+	}
+}
+
+// Exits on a net/http transport share one transport, so their proxy TLS settings must match.
+func TestNetHTTPPoolRejectsExitsWithDifferentProxyTLS(t *testing.T) {
+	tlsProxy := proxytest.NewHTTPSRecorder(t, "tls")
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("https://127.0.0.1:" + tlsProxy.Port()), CACertPEM: schemas.NewSecretVar(tlsProxy.CAPEM)},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://b.example:3128")},
+	}}
+	_, _, _, err := NetHTTPProxyWithHopTLS(pool)
+	if err == nil || !strings.Contains(err.Error(), "must share") {
+		t.Fatalf("err = %v, want a must-share error", err)
+	}
+}

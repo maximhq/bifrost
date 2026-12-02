@@ -147,6 +147,8 @@ var fetchClients sync.Map // fetchClientKey -> *http.Client
 // direct client when there is none.
 func fetchClientFor(ctx context.Context) (*http.Client, error) {
 	proxyConfig, _ := ctx.Value(schemas.BifrostContextKeyProviderProxyConfig).(*schemas.ProxyConfig)
+	// A pool sends each fetch through the exit it picks, so the fetch client is keyed by that exit.
+	proxyConfig = resolvePoolExit(proxyConfig, sessionIDOf(ctx))
 	key := fetchClientKeyFor(proxyConfig)
 	if cached, ok := fetchClients.Load(key); ok {
 		return cached.(*http.Client), nil
