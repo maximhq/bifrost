@@ -2843,6 +2843,18 @@ const contentEquals = (s) => A.custom(`content is ${lit(s)}`, [`pm.expect(pm.res
 const contentHas = (s) => A.custom(`content contains ${lit(s)}`, [`pm.expect(pm.response.json().content, 'body: ' + pm.response.text()).to.include(${lit(s)});`]);
 const isError = () => A.custom("is_error is true", ["pm.expect(pm.response.json().is_error, 'body: ' + pm.response.text()).to.equal(true);"]);
 const noIsError = () => A.custom("there is no is_error", ["pm.expect(pm.response.json(), 'body: ' + pm.response.text()).to.not.have.property('is_error');"]);
+// Code mode stubs, docs and listings are "#" comment lines; a Markdown client renders them as headings unless fenced.
+const fencedReply = (lang) => A.custom(`content is one \`\`\`${lang} fence`, [
+  "var c = pm.response.json().content;",
+  `pm.expect(c.indexOf(${lit("```" + lang + "\n")}), 'body: ' + pm.response.text()).to.equal(0);`,
+  "pm.expect(c.slice(-4)).to.equal('\\n```');",
+]);
+// A failed executeToolCode run ends with one "Available servers:" line naming the bound servers.
+const serversFooter = () => A.custom("content ends with a one-line \"Available servers:\" footer naming cm", [
+  "var c = pm.response.json().content;",
+  "pm.expect(c, 'body: ' + pm.response.text()).to.not.include('Environment:');",
+  "pm.expect(c).to.match(/\\n\\nAvailable servers: [^\\n]*\\bcm\\b[^\\n]*$/);",
+]);
 const callsEmpty = (id, server) => mockGet(id, server, `${server} received no tool call`, [A.custom("calls is empty", ["pm.expect(pm.response.json().counters.calls, 'body: ' + pm.response.text()).to.eql({});"])]);
 const ECHO_CALL = toolCall("alpha-echo", { text: "hi" });
 
@@ -2951,7 +2963,7 @@ const INF51 = folder("INF-51 readToolFile success and slicing", `Setup: ${CM_TEX
 
 const INF52 = folder("INF-52 getToolDocs", `Setup: ${CM_TEXT}.`, [
   ...cmSetup("INF-52"),
-  meta("INF-52", "getToolDocs cm/echo", "getToolDocs", { server: "cm", tool: "echo" }, [A.status(200), contentHas("# Documentation for cm.echo tool")]),
+  meta("INF-52", "getToolDocs cm/echo", "getToolDocs", { server: "cm", tool: "echo" }, [A.status(200), fencedReply("python"), contentHas("# Documentation for cm.echo tool")]),
   meta("INF-52", "getToolDocs with no server", "getToolDocs", { tool: "echo" }, [A.status(400)]),
   meta("INF-52", "getToolDocs server x", "getToolDocs", { server: "x", tool: "echo" }, [A.status(200), isError(), contentHas("Server 'x' not found")]),
   meta("INF-52", "getToolDocs cm/x", "getToolDocs", { server: "cm", tool: "x" }, [A.status(200), isError(), contentHas("Tool 'x' not found in server 'cm'")]),
@@ -2962,7 +2974,9 @@ const INF53 = folder("INF-53 executeToolCode reply shapes", `Setup: ${CM_TEXT}.`
   ...cmSetup("INF-53"),
   code("INF-53", "result = 6*7", "result = 6*7", [A.status(200), contentEquals("Execution completed successfully.\nReturn value: 42"), noIsError()]),
   code("INF-53", "print('a')", "print('a')", [A.status(200), contentEquals("Print output:\na\n\nExecution completed successfully.")]),
-  code("INF-53", "x = 1", "x = 1", [A.status(200), isError(), contentHas("Execution completed but produced no data")]),
+  code("INF-53", "a dict result", "result = {\"b\": [1, 2], \"a\": \"x\"}", [A.status(200), noIsError(), contentEquals("Execution completed successfully.\nReturn value: {\"a\":\"x\",\"b\":[1,2]}")]),
+  code("INF-53", "x = 1", "x = 1", [A.status(200), isError(), contentHas("Execution completed but produced no data"), serversFooter()]),
+  code("INF-53", "fail('stop')", "fail('stop')", [A.status(200), isError(), contentHas("stop"), serversFooter()]),
   cmTeardown("INF-53"),
 ]);
 
@@ -7323,9 +7337,9 @@ const LOG39 = folder("LOG-39 Delete without valid auth", `Setup: ${LOCK_TEXT}; t
 const INF48 = folder("INF-48 listToolFiles, server binding", `Setup: ${CM_TEXT}; plus alpha (echo_tool, add_tool) registered as client alpha, auth none, per call, which is not a code-mode client. cm is then disabled.`, [
   ...cmSetup("INF-48"),
   ...setClient("INF-48", {}),
-  meta("INF-48", "listToolFiles", "listToolFiles", {}, [A.status(200), A.custom("starts \"# Workflow: listToolFiles -> readToolFile\" and lists servers/ with cm.pyi only", [
+  meta("INF-48", "listToolFiles", "listToolFiles", {}, [A.status(200), fencedReply("text"), A.custom("the fence opens on \"# Workflow: listToolFiles -> readToolFile\" and lists servers/ with cm.pyi only", [
     "var c = pm.response.json().content;",
-    "pm.expect(c.indexOf('# Workflow: listToolFiles -> readToolFile'), 'content: ' + c).to.equal(0);",
+    "pm.expect(c.indexOf('```text\\n# Workflow: listToolFiles -> readToolFile'), 'content: ' + c).to.equal(0);",
     "pm.expect(c).to.include('servers/');",
     "pm.expect(c.match(/[\\w.-]+\\.pyi/g)).to.eql(['cm.pyi']);",
   ])]),
