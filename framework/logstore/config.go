@@ -4,6 +4,7 @@ package logstore
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/maximhq/bifrost/framework/objectstore"
@@ -163,6 +164,17 @@ func (c *Config) ValidateObjectStoragePeers() error {
 			return fmt.Errorf("logstore: object store id %q is used more than once", peer.ID)
 		}
 		seen[peer.ID] = struct{}{}
+		switch peer.Type {
+		case objectstore.StoreTypeS3, objectstore.StoreTypeGCS, objectstore.StoreTypeAzure:
+		default:
+			return fmt.Errorf("logstore: object_storage_peers[%d]: unsupported type %q", i, peer.Type)
+		}
+		if err := peer.Validate(); err != nil {
+			return fmt.Errorf("logstore: object_storage_peers[%d]: %w", i, err)
+		}
+		if strings.TrimSpace(peer.Bucket.GetValue()) == "" {
+			return fmt.Errorf("logstore: object_storage_peers[%d]: bucket is required", i)
+		}
 	}
 	return nil
 }

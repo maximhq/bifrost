@@ -203,6 +203,15 @@ func TestConfigResolvedFormatAndCompression(t *testing.T) {
 		{name: "parquet on gcs rejected", cfg: Config{Type: StoreTypeGCS, Format: FormatParquet}, wantErr: "not supported for gcs"},
 		{name: "unknown format", cfg: Config{Type: StoreTypeS3, Format: "avro"}, wantErr: "unsupported format"},
 		{name: "unknown parquet codec", cfg: Config{Type: StoreTypeS3, Format: FormatParquet, Compression: "lz4"}, wantErr: "unsupported compression"},
+		{name: "azure endpoint auth", cfg: Config{Type: StoreTypeAzure, Endpoint: schemas.NewSecretVar("https://acct.blob.core.windows.net")}, wantFormat: FormatJSON, wantCompression: CompressionNone},
+		{name: "azure connection string auth", cfg: Config{Type: StoreTypeAzure, ConnectionString: schemas.NewSecretVar("DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=;EndpointSuffix=core.windows.net")}, wantFormat: FormatJSON, wantCompression: CompressionNone},
+		{name: "azure malformed connection string", cfg: Config{Type: StoreTypeAzure, ConnectionString: schemas.NewSecretVar("invalid")}, wantErr: "connection_string is invalid"},
+		{name: "azure relative endpoint", cfg: Config{Type: StoreTypeAzure, Endpoint: schemas.NewSecretVar("not-a-url")}, wantErr: "must be an absolute Blob service URL"},
+		{name: "azure endpoint without a host", cfg: Config{Type: StoreTypeAzure, Endpoint: schemas.NewSecretVar("https://")}, wantErr: "must be an absolute Blob service URL"},
+		{name: "azure with both auth modes", cfg: Config{Type: StoreTypeAzure, Endpoint: schemas.NewSecretVar("https://acct.blob.core.windows.net"), ConnectionString: schemas.NewSecretVar("x")}, wantErr: "mutually exclusive"},
+		{name: "azure with neither auth mode", cfg: Config{Type: StoreTypeAzure}, wantErr: "needs connection_string, or endpoint"},
+		{name: "azure blank endpoint", cfg: Config{Type: StoreTypeAzure, Endpoint: schemas.NewSecretVar("  ")}, wantErr: "endpoint must resolve to a non-empty"},
+		{name: "azure blank connection string", cfg: Config{Type: StoreTypeAzure, ConnectionString: schemas.NewSecretVar(" ")}, wantErr: "connection_string must resolve to a non-empty"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1041,7 +1050,8 @@ func TestAzureObjectStoreConfiguration(t *testing.T) {
 		{name: "empty endpoint", cfg: &Config{Bucket: bucket, Endpoint: schemas.NewSecretVar(" ")}, want: "non-empty"},
 		{name: "empty connection string", cfg: &Config{Bucket: bucket, ConnectionString: schemas.NewSecretVar("")}, want: "non-empty"},
 		{name: "both auth forms", cfg: &Config{Bucket: bucket, ConnectionString: schemas.NewSecretVar("invalid"), Endpoint: schemas.NewSecretVar("https://example.invalid")}, want: "mutually exclusive"},
-		{name: "invalid connection string", cfg: &Config{Bucket: bucket, ConnectionString: schemas.NewSecretVar("invalid")}, want: "create azure client"},
+		{name: "invalid connection string", cfg: &Config{Bucket: bucket, ConnectionString: schemas.NewSecretVar("invalid")}, want: "connection_string is invalid"},
+		{name: "relative endpoint", cfg: &Config{Bucket: bucket, Endpoint: schemas.NewSecretVar("not-a-url")}, want: "absolute Blob service URL"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := NewAzureObjectStore(context.Background(), tc.cfg, nil)

@@ -2625,3 +2625,44 @@ func TestClickHouseMarkHasObjectRecordsStoreID(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "us", *moved.ObjectStoreID)
 }
+
+// sharedMarkerInner is sharedInner over a store that batches has_object flips, keeping the batched path.
+type sharedMarkerInner struct {
+	sharedInner
+	marker hasObjectMarker
+}
+
+func (s sharedMarkerInner) MarkHasObject(ctx context.Context, table string, marks []HasObjectMark) (HasObjectMarkResult, error) {
+	return s.marker.MarkHasObject(ctx, table, marks)
+}
+
+// TestClickHouseHybridReadsPeerStore: over ClickHouse, a row offloaded by one region names its store through the
+// batched flip, and another region reads and deletes it there.
+func TestClickHouseHybridReadsPeerStore(t *testing.T) {
+	ch := trySetupClickHouseStore(t)
+	ctx := context.Background()
+	euBucket := objectstore.NewInMemoryObjectStore()
+	usBucket := objectstore.NewInMemoryObjectStore()
+	eu := newTestRegion(sharedMarkerInner{sharedInner{ch}, ch}, "eu", euBucket)
+	us := newTestRegion(sharedMarkerInner{sharedInner{ch}, ch}, "us", usBucket)
+	us.peers = map[string]*objectTarget{"eu": {id: "eu", objects: euBucket, prefix: "eu-logs", objectExt: jsonObjectExt}}
+	defer eu.Close(ctx)
+	defer us.Close(ctx)
+	require.NotNil(t, eu.markQueue, "ClickHouse must take the batched has_object path")
+
+	entry := newChatLog("ch-eu", "bonjour")
+	entry.Timestamp = entry.Timestamp.Truncate(time.Millisecond)
+	require.NoError(t, eu.CreateIfNotExists(ctx, entry))
+	waitForUploads(t, func() bool {
+		row, err := ch.FindByID(ctx, "ch-eu")
+		return err == nil && row.HasObject && row.ObjectStoreID != nil && *row.ObjectStoreID == "eu"
+	})
+
+	found, err := us.FindByID(ctx, "ch-eu")
+	require.NoError(t, err)
+	assert.Contains(t, found.OutputMessage, "bonjour")
+
+	require.NoError(t, us.DeleteLogs(ctx, []string{"ch-eu"}))
+	assert.Equal(t, 0, euBucket.Len())
+	assert.Equal(t, 0, usBucket.Len())
+}

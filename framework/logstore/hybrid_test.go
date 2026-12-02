@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -3014,4 +3015,1002 @@ func TestHybridLogStoreForwardsRetentionInterval(t *testing.T) {
 	want := 37 * time.Minute // matches neither the hourly nor the daily default
 	hybrid := &HybridLogStore{inner: &retentionIntervalStore{interval: want}}
 	assert.Equal(t, want, hybrid.RetentionInterval())
+}
+
+// sharedInner lets a second region's hybrid wrap the same logs DB without closing it.
+type sharedInner struct{ LogStore }
+
+func (sharedInner) Close(context.Context) error { return nil }
+
+// flipFailingInner refuses every has_object flip, leaving uploads written but never recorded on the row.
+type flipFailingInner struct{ LogStore }
+
+func (f flipFailingInner) Update(ctx context.Context, id string, entry any) error {
+	if m, ok := entry.(map[string]any); ok {
+		if _, flip := m["has_object"]; flip {
+			return errors.New("flip refused")
+		}
+	}
+	return f.LogStore.Update(ctx, id, entry)
+}
+
+// flipFailingRelayInner refuses every relay has_object flip.
+type flipFailingRelayInner struct{ LogStore }
+
+func (f flipFailingRelayInner) UpdateRelayLog(ctx context.Context, id string, updates map[string]any) error {
+	if _, flip := updates["has_object"]; flip {
+		return errors.New("flip refused")
+	}
+	return f.LogStore.UpdateRelayLog(ctx, id, updates)
+}
+
+// closeCountingStore counts Close calls on an object store.
+type closeCountingStore struct {
+	objectstore.ObjectStore
+	closed int
+}
+
+func (c *closeCountingStore) Close() error {
+	c.closed++
+	return c.ObjectStore.Close()
+}
+
+// twoRegions is two nodes writing to one logs DB, each uploading to its own bucket under its own prefix. Node us
+// has eu configured as a peer; node eu has no peers.
+type twoRegions struct {
+	inner    LogStore
+	us, eu   *HybridLogStore
+	usBucket *objectstore.InMemoryObjectStore
+	euBucket *objectstore.InMemoryObjectStore
+}
+
+func newTwoRegions(t *testing.T) *twoRegions {
+	t.Helper()
+	ctx := context.Background()
+	inner, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "shared.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	usBucket := objectstore.NewInMemoryObjectStore()
+	euBucket := objectstore.NewInMemoryObjectStore()
+	us := newTestRegion(inner, "us", usBucket)
+	us.peers = map[string]*objectTarget{"eu": {id: "eu", objects: euBucket, prefix: "eu-logs", objectExt: jsonObjectExt}}
+	eu := newTestRegion(sharedInner{inner}, "eu", euBucket)
+	t.Cleanup(func() {
+		_ = eu.Close(ctx)
+		_ = us.Close(ctx)
+	})
+	return &twoRegions{inner: inner, us: us, eu: eu, usBucket: usBucket, euBucket: euBucket}
+}
+
+// newTestRegion is a node writing to bucket under "<id>-logs".
+func newTestRegion(inner LogStore, id string, bucket objectstore.ObjectStore) *HybridLogStore {
+	h := newHybridLogStore(inner, bucket, id+"-logs", hybridTestLogger{}, nil, nil)
+	h.id = id
+	return h
+}
+
+// newChatLog builds a log whose reply is only ever held in object storage; the DB keeps an input preview.
+func newChatLog(id, reply string) *Log {
+	ts := time.Now().UTC()
+	input := "question"
+	l := &Log{
+		ID: id, Timestamp: ts, CreatedAt: ts, Object: "chat.completion", Provider: "openai", Model: "gpt-4o", Status: "success",
+		InputHistoryParsed: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &input}}},
+	}
+	if reply != "" {
+		l.OutputMessageParsed = &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &reply}}
+	}
+	return l
+}
+
+func rowStoreID(t *testing.T, inner LogStore, id string) string {
+	t.Helper()
+	row, err := inner.FindByID(context.Background(), id)
+	require.NoError(t, err)
+	if row.ObjectStoreID == nil {
+		return ""
+	}
+	return *row.ObjectStoreID
+}
+
+func lateReply(text string) *schemas.ChatMessage {
+	return &schemas.ChatMessage{Role: schemas.ChatMessageRoleAssistant, Content: &schemas.ChatMessageContent{ContentStr: &text}}
+}
+
+func TestHybridMultiStore_FlipRecordsLocalStoreID(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, newChatLog("eu-log", "bonjour")))
+	waitForOffload(t, r.inner, "eu-log")
+
+	assert.Equal(t, "eu", rowStoreID(t, r.inner, "eu-log"))
+	assert.Equal(t, 1, r.euBucket.Len())
+	assert.Equal(t, 0, r.usBucket.Len())
+}
+
+func TestHybridMultiStore_NodeWithoutIDLeavesStoreIDUnset(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	r.us.id = ""
+
+	require.NoError(t, r.us.CreateIfNotExists(ctx, newChatLog("no-id", "hi")))
+	waitForOffload(t, r.inner, "no-id")
+	assert.Equal(t, "", rowStoreID(t, r.inner, "no-id"))
+}
+
+func TestHybridMultiStore_ReadsPeerObjectWithPeerPrefix(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	euLog := newChatLog("eu-log", "bonjour")
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, euLog))
+	waitForOffload(t, r.inner, "eu-log")
+	require.NoError(t, r.us.CreateIfNotExists(ctx, newChatLog("us-log", "hello")))
+	waitForOffload(t, r.inner, "us-log")
+	_, err := r.euBucket.Get(ctx, ObjectKey("eu-logs", euLog.Timestamp, "eu-log"))
+	require.NoError(t, err, "the eu object lives under the eu prefix")
+
+	fromUS, err := r.us.FindByID(ctx, "eu-log")
+	require.NoError(t, err)
+	assert.Contains(t, fromUS.OutputMessage, "bonjour", "us reads the eu row from the eu bucket")
+
+	local, err := r.us.FindByID(ctx, "us-log")
+	require.NoError(t, err)
+	assert.Contains(t, local.OutputMessage, "hello")
+
+	// eu has no peer for us, so the us row comes back without its payload rather than failing.
+	fromEU, err := r.eu.FindByID(ctx, "us-log")
+	require.NoError(t, err)
+	assert.Empty(t, fromEU.OutputMessage)
+}
+
+func TestHybridMultiStore_LegacyRowReadsLocalStore(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	r.us.id = ""
+
+	require.NoError(t, r.us.CreateIfNotExists(ctx, newChatLog("legacy", "old row")))
+	waitForOffload(t, r.inner, "legacy")
+	require.Equal(t, "", rowStoreID(t, r.inner, "legacy"))
+
+	r.us.id = "us"
+	found, err := r.us.FindByID(ctx, "legacy")
+	require.NoError(t, err)
+	assert.Contains(t, found.OutputMessage, "old row", "a row with no store id is read from the local store")
+}
+
+func TestHybridMultiStore_UnknownStoreIDIsSkipped(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	require.NoError(t, r.us.CreateIfNotExists(ctx, newChatLog("ap-log", "konnichiwa")))
+	waitForOffload(t, r.inner, "ap-log")
+	require.NoError(t, r.inner.Update(ctx, "ap-log", map[string]any{"object_store_id": "ap"}))
+
+	found, err := r.us.FindByID(ctx, "ap-log")
+	require.NoError(t, err)
+	assert.Empty(t, found.OutputMessage, "a store this node has no config for is not looked for locally")
+	assert.Equal(t, "success", found.Status, "the row itself is still served")
+}
+
+func TestHybridMultiStore_PeerReadFailureKeepsRow(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, newChatLog("eu-log", "bonjour")))
+	waitForOffload(t, r.inner, "eu-log")
+	r.euBucket.GetErr = errors.New("peer bucket unreachable")
+
+	found, err := r.us.FindByID(ctx, "eu-log")
+	require.NoError(t, err)
+	assert.Empty(t, found.OutputMessage)
+	assert.Equal(t, "eu-log", found.ID)
+}
+
+func TestHybridMultiStore_PeerFormatIsReadPerStore(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	r.eu.setObjectFormat(objectstore.FormatParquet, objectstore.CompressionSnappy)
+	r.us.peers["eu"].setObjectFormat(objectstore.FormatParquet, objectstore.CompressionSnappy)
+
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, newChatLog("eu-parquet", "en parquet")))
+	waitForOffload(t, r.inner, "eu-parquet")
+	require.Len(t, r.euBucket.Keys(), 1)
+	assert.True(t, strings.HasSuffix(r.euBucket.Keys()[0], parquetObjectExt))
+
+	found, err := r.us.FindByID(ctx, "eu-parquet")
+	require.NoError(t, err)
+	assert.Contains(t, found.OutputMessage, "en parquet", "a parquet peer is read while the local store writes json")
+
+	// A peer configured with the other format still finds the object through the other-format key.
+	r.us.peers["eu"].setObjectFormat(objectstore.FormatJSON, "")
+	found, err = r.us.FindByID(ctx, "eu-parquet")
+	require.NoError(t, err)
+	assert.Contains(t, found.OutputMessage, "en parquet")
+}
+
+func TestHybridMultiStore_DeleteRemovesFromOwningStore(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	usLog, apLog := newChatLog("us-log", "hello"), newChatLog("ap-log", "konnichiwa")
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, newChatLog("eu-log", "bonjour")))
+	require.NoError(t, r.us.CreateIfNotExists(ctx, usLog))
+	require.NoError(t, r.us.CreateIfNotExists(ctx, apLog))
+	for _, id := range []string{"eu-log", "us-log", "ap-log"} {
+		waitForOffload(t, r.inner, id)
+	}
+	require.NoError(t, r.inner.Update(ctx, "ap-log", map[string]any{"object_store_id": "ap"}))
+
+	require.NoError(t, r.us.DeleteLogs(ctx, []string{"eu-log", "us-log", "ap-log"}))
+	assert.Equal(t, 0, r.euBucket.Len(), "the eu object is deleted from the eu bucket")
+	_, err := r.usBucket.Get(ctx, r.us.logKey(usLog.Timestamp, "us-log"))
+	assert.ErrorIs(t, err, objectstore.ErrNotFound, "the us object is deleted")
+	_, err = r.usBucket.Get(ctx, r.us.logKey(apLog.Timestamp, "ap-log"))
+	assert.NoError(t, err, "the object of a row naming an unknown store is left alone")
+	for _, id := range []string{"eu-log", "us-log", "ap-log"} {
+		_, err := r.inner.FindByID(ctx, id)
+		assert.ErrorIs(t, err, ErrNotFound, "%s row is deleted", id)
+	}
+}
+
+func TestHybridMultiStore_DeleteLogUsesRowStore(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, newChatLog("eu-log", "bonjour")))
+	waitForOffload(t, r.inner, "eu-log")
+	require.NoError(t, r.us.DeleteLog(ctx, "eu-log"))
+	assert.Equal(t, 0, r.euBucket.Len())
+}
+
+func TestHybridMultiStore_MergeMovesPeerObjectToLocalStore(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	entry := newChatLog("eu-log", "")
+	entry.Status = "processing"
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, entry))
+	waitForOffload(t, r.inner, "eu-log")
+
+	require.NoError(t, r.us.BatchUpdate(ctx, []*Log{{ID: "eu-log", Status: "success", OutputMessageParsed: lateReply("the answer")}}))
+	waitForUploads(t, func() bool { return rowStoreID(t, r.inner, "eu-log") == "us" && r.euBucket.Len() == 1 })
+
+	data, err := r.usBucket.Get(ctx, r.us.logKey(entry.Timestamp, "eu-log"))
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "question", "the merged object keeps the input read from the eu bucket")
+	assert.Contains(t, string(data), "the answer")
+
+	found, err := r.us.FindByID(ctx, "eu-log")
+	require.NoError(t, err)
+	assert.Contains(t, found.OutputMessage, "the answer")
+	moved, err := r.eu.FindByID(ctx, "eu-log")
+	require.NoError(t, err)
+	assert.Empty(t, moved.OutputMessage, "eu has no peer for us, so it no longer finds the object")
+}
+
+// A move writes the local object in the configured format. A local copy in the other format, left from
+// before an earlier move away and a format switch, must not outlive it: a reader or merge that falls back
+// to the other-format key would otherwise find that older content.
+func TestHybridMultiStore_MoveDropsLocalOtherFormatCopy(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	entry := newChatLog("eu-log", "")
+	entry.Status = "processing"
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, entry))
+	waitForOffload(t, r.inner, "eu-log")
+	key := r.us.logKey(entry.Timestamp, "eu-log")
+	stale := r.us.alternateKey(key)
+	require.NotEmpty(t, stale)
+	require.NoError(t, r.usBucket.Put(ctx, stale, []byte(`{"output_message":"old"}`), nil))
+
+	require.NoError(t, r.us.BatchUpdate(ctx, []*Log{{ID: "eu-log", Status: "success", OutputMessageParsed: lateReply("the answer")}}))
+	waitForUploads(t, func() bool { return rowStoreID(t, r.inner, "eu-log") == "us" && r.usBucket.Len() == 1 })
+
+	_, err := r.usBucket.Get(ctx, stale)
+	require.ErrorIs(t, err, objectstore.ErrNotFound, "the other-format copy is removed once the moved object is written")
+	data, err := r.usBucket.Get(ctx, key)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "the answer")
+	assert.Equal(t, 1, r.euBucket.Len(), "the peer copy is left to its own lifecycle rule")
+}
+
+// gatedPutObjectStore holds every Put until open is called, so uploads queue up behind the first one.
+type gatedPutObjectStore struct {
+	objectstore.ObjectStore
+	release chan struct{}
+	once    sync.Once
+}
+
+func (g *gatedPutObjectStore) Put(ctx context.Context, key string, data []byte, tags map[string]string) error {
+	<-g.release
+	return g.ObjectStore.Put(ctx, key, data, tags)
+}
+
+// open lets every held and later Put through. It is safe to call more than once, so a test can defer it
+// ahead of Close and still open the gate explicitly once its uploads are queued.
+func (g *gatedPutObjectStore) open() {
+	g.once.Do(func() { close(g.release) })
+}
+
+func TestHybridMultiStore_QueuedMergesAfterMoveReadTheLocalObject(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	usBucket := objectstore.NewInMemoryObjectStore()
+	gate := &gatedPutObjectStore{ObjectStore: usBucket, release: make(chan struct{})}
+	us := newTestRegion(sharedInner{r.inner}, "us", gate)
+	us.peers = r.us.peers
+	defer us.Close(ctx)
+	defer gate.open() // runs before Close, so a failed assertion never leaves the worker blocked
+
+	entry := newChatLog("eu-log", "")
+	entry.Status = "processing"
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, entry))
+	waitForOffload(t, r.inner, "eu-log")
+
+	// Both updates read the row while it still names eu, so both merges are queued with eu as their source.
+	require.NoError(t, us.BatchUpdate(ctx, []*Log{{ID: "eu-log", Status: "success", OutputMessageParsed: lateReply("the answer")}}))
+	require.NoError(t, us.BatchUpdate(ctx, []*Log{{ID: "eu-log", Status: "success", ParamsParsed: map[string]any{"late_param": "late value"}}}))
+	gate.open()
+	waitForUploads(t, func() bool {
+		return us.queuedUploads() == 0 && rowStoreID(t, r.inner, "eu-log") == "us" && r.euBucket.Len() == 1
+	})
+	require.Eventually(t, func() bool { return us.pendingBytes.Load() == 0 }, 10*time.Second, 20*time.Millisecond)
+
+	data, err := usBucket.Get(ctx, us.logKey(entry.Timestamp, "eu-log"))
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "question", "the input read from eu survives the second merge")
+	assert.Contains(t, string(data), "the answer", "the first merge's field survives the second merge")
+	assert.Contains(t, string(data), "late value", "the second merge's own field is written")
+	assert.Equal(t, int64(0), us.droppedUploads.Load())
+}
+
+// recordingMarker is a batching inner store that records the rows each MarkHasObject call flips.
+type recordingMarker struct {
+	LogStore
+	mu    sync.Mutex
+	marks []string
+}
+
+func (f *recordingMarker) MarkHasObject(ctx context.Context, _ string, marks []HasObjectMark) (HasObjectMarkResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range marks {
+		f.marks = append(f.marks, m.ID)
+		if err := f.LogStore.Update(ctx, m.ID, map[string]any{"has_object": true, "object_store_id": m.StoreID}); err != nil {
+			return HasObjectMarkResult{}, err
+		}
+	}
+	return HasObjectMarkResult{}, nil
+}
+
+func TestHybridMultiStore_MoveFlipsDirectlyWhenInnerBatches(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	usBucket := objectstore.NewInMemoryObjectStore()
+	marker := &recordingMarker{LogStore: sharedInner{r.inner}}
+	us := newTestRegion(marker, "us", usBucket)
+	defer us.Close(ctx) // before any assertion, so a failure never leaves the upload workers running
+	require.NotNil(t, us.markQueue, "the inner store takes the batched flip path")
+	us.peers = r.us.peers
+
+	entry := newChatLog("eu-log", "")
+	entry.Status = "processing"
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, entry))
+	waitForOffload(t, r.inner, "eu-log")
+
+	require.NoError(t, us.BatchUpdate(ctx, []*Log{{ID: "eu-log", Status: "success", OutputMessageParsed: lateReply("the answer")}}))
+	waitForUploads(t, func() bool { return rowStoreID(t, r.inner, "eu-log") == "us" && us.queuedUploads() == 0 })
+
+	marker.mu.Lock()
+	defer marker.mu.Unlock()
+	assert.Empty(t, marker.marks, "the upload worker flips a moved row itself, so it knows when the move landed")
+	assert.Equal(t, 1, r.euBucket.Len(), "the eu copy is left to the eu bucket's lifecycle rule")
+}
+
+func TestHybridMultiStore_PeerCopyStaysUntilFlipLands(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	usBucket := objectstore.NewInMemoryObjectStore()
+	us := newTestRegion(flipFailingInner{sharedInner{r.inner}}, "us", usBucket)
+	us.peers = r.us.peers
+	defer us.Close(ctx)
+
+	entry := newChatLog("eu-log", "")
+	entry.Status = "processing"
+	// Two user turns: the row keeps only the last one as its preview, so finding the first proves the
+	// object was read, not the row.
+	earlier := "earlier question"
+	entry.InputHistoryParsed = append([]schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &earlier}}}, entry.InputHistoryParsed...)
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, entry))
+	waitForOffload(t, r.inner, "eu-log")
+
+	require.NoError(t, us.BatchUpdate(ctx, []*Log{{ID: "eu-log", Status: "success", OutputMessageParsed: lateReply("the answer")}}))
+	deadline := time.Now().Add(10 * time.Second)
+	for us.droppedUploads.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	require.Equal(t, int64(1), us.droppedUploads.Load(), "every flip attempt failed")
+	assert.Equal(t, 1, usBucket.Len(), "the merged object was written locally")
+	assert.Equal(t, 1, r.euBucket.Len(), "the eu copy the row still points at is kept")
+	assert.Equal(t, "eu", rowStoreID(t, r.inner, "eu-log"))
+	found, err := us.FindByID(ctx, "eu-log")
+	require.NoError(t, err)
+	assert.Contains(t, found.InputHistory, "earlier question", "the row stays readable from the store it names, object included")
+}
+
+// resolveMergeSource decides at worker time which store a queued merge reads, from the row as it is then.
+func TestHybridMultiStore_QueuedMergeFollowsTheRowsCurrentStore(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	entry := newChatLog("eu-log", "")
+	entry.Status = "processing"
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, entry))
+	waitForOffload(t, r.inner, "eu-log")
+	eu := r.us.peers["eu"]
+	queued := func() *uploadWork {
+		return &uploadWork{logID: "eu-log", timestamp: entry.Timestamp, kind: uploadKindLogMerge, key: r.us.logKey(entry.Timestamp, "eu-log"), source: eu, sourceKey: eu.logKey(entry.Timestamp, "eu-log")}
+	}
+
+	work := queued()
+	require.True(t, r.us.resolveMergeSource(ctx, work))
+	assert.Same(t, eu, work.source, "a row still held by the peer is merged from the peer")
+
+	require.NoError(t, r.inner.Update(ctx, "eu-log", map[string]any{"object_store_id": "us"}))
+	work = queued()
+	require.True(t, r.us.resolveMergeSource(ctx, work))
+	assert.Nil(t, work.source, "a row moved here since the merge was queued is merged from the local object")
+	assert.Empty(t, work.sourceKey)
+
+	require.NoError(t, r.inner.Update(ctx, "eu-log", map[string]any{"object_store_id": "us"}))
+	local := &uploadWork{logID: "eu-log", timestamp: entry.Timestamp, kind: uploadKindLogMerge, key: work.key}
+	require.NoError(t, r.inner.Update(ctx, "eu-log", map[string]any{"object_store_id": "eu"}))
+	require.True(t, r.us.resolveMergeSource(ctx, local))
+	assert.Same(t, eu, local.source, "a merge queued while the row was local follows the row to the peer that holds it now")
+	assert.Equal(t, eu.logKey(entry.Timestamp, "eu-log"), local.sourceKey)
+
+	require.NoError(t, r.inner.Update(ctx, "eu-log", map[string]any{"object_store_id": "ap"}))
+	work = queued()
+	assert.False(t, r.us.resolveMergeSource(ctx, work), "a row now held by a store this node lacks is not merged")
+	assert.Equal(t, int64(1), r.us.droppedUploads.Load())
+
+	plain := &uploadWork{logID: "eu-log", kind: uploadKindLog, key: work.key}
+	require.True(t, r.us.resolveMergeSource(ctx, plain), "a plain upload is never redirected")
+
+	healthy := r.us.inner
+	r.us.inner = findFailingInner{healthy}
+	work = queued()
+	assert.False(t, r.us.resolveMergeSource(ctx, work), "a merge whose row cannot be read is not uploaded from the source it was queued with")
+	assert.Same(t, eu, work.source, "the queued source is left as it was")
+	relay := &uploadWork{logID: "relay-1", kind: uploadKindRelayMerge, key: "k", source: eu, sourceKey: "ek"}
+	assert.False(t, r.us.resolveMergeSource(ctx, relay))
+	assert.Equal(t, int64(3), r.us.droppedUploads.Load(), "both refused merges are counted")
+	r.us.inner = healthy
+
+	require.NoError(t, r.us.DeleteLogs(ctx, []string{"eu-log"}))
+	work = queued()
+	assert.False(t, r.us.resolveMergeSource(ctx, work), "a row deleted while its merge waited uploads nothing")
+	assert.Equal(t, int64(3), r.us.droppedUploads.Load(), "a deleted row is not an upload failure")
+}
+
+// A merge from a peer that does not hold the row's object is not uploaded: writing the late fields alone would
+// move the row here with its input gone, where leaving the row on the peer lets a corrected peer config restore it.
+func TestHybridMultiStore_MergeFromAMissingPeerObjectIsNotUploaded(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	ts := time.Now().UTC()
+	eu := r.us.peers["eu"]
+	chat := &uploadWork{logID: "gone", timestamp: ts, kind: uploadKindLogMerge, key: r.us.logKey(ts, "gone"), source: eu, sourceKey: eu.logKey(ts, "gone"), payload: []byte(`{"output_message":"late"}`)}
+	_, ok := r.us.mergeIntoStoredObject(ctx, chat)
+	assert.False(t, ok, "a chat merge from a peer without the object is dropped")
+	relay := &uploadWork{logID: "gone", timestamp: ts, kind: uploadKindRelayMerge, key: r.us.relayLogKey(ts, "gone"), source: eu, sourceKey: eu.relayLogKey(ts, "gone"), payload: []byte(`{}`)}
+	_, ok = r.us.mergeIntoStoredRelayObject(ctx, relay)
+	assert.False(t, ok, "a relay merge from a peer without the object is dropped")
+	assert.Equal(t, int64(2), r.us.droppedUploads.Load())
+
+	local := &uploadWork{logID: "fresh", timestamp: ts, kind: uploadKindLogMerge, key: r.us.logKey(ts, "fresh"), payload: []byte(`{"output_message":"late"}`)}
+	merged, ok := r.us.mergeIntoStoredObject(ctx, local)
+	require.True(t, ok, "a local row that has not offloaded a payload keeps the late-fields fallback")
+	assert.JSONEq(t, `{"output_message":"late"}`, string(merged))
+}
+
+// A relay merge queued while the row was unmarked carries the row's payload_reference as its destination, which
+// can be the peer's key. Once the worker finds the peer as owner, the merged object goes under a local key.
+func TestHybridMultiStore_RelayMergeFollowingTheRowWritesUnderALocalKey(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	ts := time.Now().UTC()
+	body := `{"query":"` + strings.Repeat("q", 10_000) + `"}`
+	_, err := r.eu.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{{ID: "relay-key", RequestID: "relay-key", Timestamp: ts, RelayName: "web-search", Method: "POST", Path: "/search", Status: RelayLogStatusProcessing, RequestBody: &body}})
+	require.NoError(t, err)
+	waitForRelayStore(t, r.inner, "relay-key", "eu")
+	row, err := r.inner.FindRelayLog(ctx, "relay-key")
+	require.NoError(t, err)
+	require.NotNil(t, row.PayloadReference)
+	eu := r.us.peers["eu"]
+
+	work := &uploadWork{logID: "relay-key", timestamp: ts, kind: uploadKindRelayMerge, key: *row.PayloadReference}
+	require.True(t, r.us.resolveMergeSource(ctx, work))
+	assert.Same(t, eu, work.source)
+	assert.Equal(t, *row.PayloadReference, work.sourceKey, "the peer's object is read from the key the row names")
+	assert.Equal(t, r.us.relayLogKey(ts, "relay-key"), work.key, "the merged object is written under the local key, not the peer's")
+	assert.NotEqual(t, work.sourceKey, work.key)
+
+	// Once an earlier merge has moved the row here, a second merge still carrying the peer's key reads and
+	// writes the key the row points at now, not the stale one it was queued with.
+	moved := r.us.relayLogKey(ts, "relay-key")
+	require.NoError(t, r.inner.UpdateRelayLog(ctx, "relay-key", map[string]any{"object_store_id": "us", "payload_reference": moved}))
+	work = &uploadWork{logID: "relay-key", timestamp: ts, kind: uploadKindRelayMerge, key: *row.PayloadReference}
+	require.True(t, r.us.resolveMergeSource(ctx, work))
+	assert.Nil(t, work.source)
+	assert.Equal(t, moved, work.key, "a locally owned row is read and written at its current key")
+	assert.Equal(t, moved, sourceKeyOf(work))
+}
+
+// The worker's row read carries the row's timestamp, which bounds the ClickHouse lookup to its partition.
+func TestHybridMultiStore_MergeOwnerLookupCarriesTheRowTimestamp(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	ts := time.Date(2026, 10, 29, 9, 30, 0, 0, time.UTC)
+	rec := &timestampRecordingInner{LogStore: r.us.inner}
+	r.us.inner = rec
+	r.us.resolveMergeSource(ctx, &uploadWork{logID: "x", timestamp: ts, kind: uploadKindLogMerge})
+	r.us.resolveMergeSource(ctx, &uploadWork{logID: "y", timestamp: ts, kind: uploadKindRelayMerge})
+	assert.Equal(t, []time.Time{ts, ts}, rec.seen, "both the chat and the relay lookup carry the hint")
+}
+
+type timestampRecordingInner struct {
+	LogStore
+	seen []time.Time
+}
+
+func (r *timestampRecordingInner) record(ctx context.Context) {
+	ts, _ := ctx.Value(LogTimestampContextKey).(time.Time)
+	r.seen = append(r.seen, ts)
+}
+
+func (r *timestampRecordingInner) FindByID(ctx context.Context, id string) (*Log, error) {
+	r.record(ctx)
+	return r.LogStore.FindByID(ctx, id)
+}
+
+func (r *timestampRecordingInner) FindRelayLog(ctx context.Context, id string) (*RelayLog, error) {
+	r.record(ctx)
+	return r.LogStore.FindRelayLog(ctx, id)
+}
+
+// findFailingInner is a log store whose row reads fail, like a database that is unreachable for a moment.
+type findFailingInner struct{ LogStore }
+
+func (findFailingInner) FindByID(context.Context, string) (*Log, error) {
+	return nil, errors.New("database unreachable")
+}
+
+func (findFailingInner) FindRelayLog(context.Context, string) (*RelayLog, error) {
+	return nil, errors.New("database unreachable")
+}
+
+func TestHybridMultiStore_MergeFromUnknownStoreIsDropped(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	entry := newChatLog("ap-log", "")
+	entry.Status = "processing"
+	require.NoError(t, r.us.CreateIfNotExists(ctx, entry))
+	waitForOffload(t, r.inner, "ap-log")
+	require.NoError(t, r.inner.Update(ctx, "ap-log", map[string]any{"object_store_id": "ap"}))
+	before, err := r.usBucket.Get(ctx, r.us.logKey(entry.Timestamp, "ap-log"))
+	require.NoError(t, err)
+
+	require.NoError(t, r.us.BatchUpdate(ctx, []*Log{{ID: "ap-log", Status: "success", OutputMessageParsed: lateReply("the answer")}}))
+	assert.Equal(t, int64(1), r.us.droppedUploads.Load(), "the late fields are not uploaded without the stored object")
+	row, err := r.inner.FindByID(ctx, "ap-log")
+	require.NoError(t, err)
+	assert.Equal(t, "success", row.Status, "the DB update still applies")
+	assert.Equal(t, "ap", rowStoreID(t, r.inner, "ap-log"))
+	after, err := r.usBucket.Get(ctx, r.us.logKey(entry.Timestamp, "ap-log"))
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "nothing is written over the local object")
+}
+
+func TestHybridMultiStore_BillingHydratesFromPeer(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	entry := &Log{
+		ID: "eu-billed", Timestamp: time.Now().UTC(), Provider: "anthropic",
+		Model: "claude-sonnet-4-20250514", Status: "success", Object: "chat.completion",
+		TokenUsageParsed: billingTestUsage(),
+	}
+	require.NoError(t, entry.SerializeFields())
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, entry))
+	waitForOffload(t, r.inner, "eu-billed")
+	require.NoError(t, r.inner.Update(ctx, "eu-billed", map[string]any{"token_usage": "", "cache_debug": ""}))
+
+	page, err := r.us.SearchLogsForBilling(ctx, SearchFilters{}, PaginationOptions{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, page.Logs, 1)
+	require.NotNil(t, page.Logs[0].ObjectStoreID, "the billing projection carries the store id")
+	hydration, err := r.us.HydrateBillingChunk(ctx, []*Log{&page.Logs[0]})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"eu-billed"}, hydration.Hydrated)
+	assert.False(t, page.Logs[0].IsUsageDegraded(), "the pricing inputs came back from the eu bucket")
+
+	require.NoError(t, r.inner.Update(ctx, "eu-billed", map[string]any{"object_store_id": "ap"}))
+	page, err = r.us.SearchLogsForBilling(ctx, SearchFilters{}, PaginationOptions{Limit: 10})
+	require.NoError(t, err)
+	hydration, err = r.us.HydrateBillingChunk(ctx, []*Log{&page.Logs[0]})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"eu-billed"}, hydration.Unpriceable, "a row in an unknown store cannot be priced")
+}
+
+func TestHybridMultiStore_ListProjectionCarriesStoreID(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	require.NoError(t, r.eu.CreateIfNotExists(ctx, newChatLog("eu-log", "bonjour")))
+	waitForOffload(t, r.inner, "eu-log")
+	page, err := r.us.SearchLogs(ctx, SearchFilters{}, PaginationOptions{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, page.Logs, 1)
+	require.NotNil(t, page.Logs[0].ObjectStoreID)
+	assert.Equal(t, "eu", *page.Logs[0].ObjectStoreID)
+	assert.Contains(t, ensureHydrationFields([]string{"id"}), "object_store_id")
+}
+
+func TestHybridMultiStore_MCPToolLogAcrossStores(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	entry := &MCPToolLog{
+		ID: "mcp-eu", RequestID: "req-1", Timestamp: time.Now().UTC(), ToolName: "echo", ServerLabel: "local", Status: "success",
+		ArgumentsParsed: map[string]any{"input": strings.Repeat("a", 260)},
+		ResultParsed:    map[string]any{"ok": true},
+	}
+	require.NoError(t, r.eu.CreateMCPToolLog(ctx, entry))
+	waitForMCPOffload(t, r.inner, "mcp-eu")
+
+	found, err := r.us.FindMCPToolLog(ctx, "mcp-eu")
+	require.NoError(t, err)
+	require.NotNil(t, found.ObjectStoreID)
+	assert.Equal(t, "eu", *found.ObjectStoreID, "hydration keeps the row's store id")
+	assert.Contains(t, found.Result, "ok")
+
+	require.NoError(t, r.us.DeleteMCPToolLogs(ctx, []string{"mcp-eu"}))
+	assert.Equal(t, 0, r.euBucket.Len())
+}
+
+func TestHybridMultiStore_MCPToolLogUpdateMovesToLocalStore(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	entry := &MCPToolLog{
+		ID: "mcp-move", RequestID: "req-move", Timestamp: time.Now().UTC(), ToolName: "search", ServerLabel: "docs", Status: "processing",
+		ArgumentsParsed: map[string]any{"query": "find this"},
+	}
+	require.NoError(t, r.eu.CreateMCPToolLog(ctx, entry))
+	waitForMCPOffload(t, r.inner, "mcp-move")
+
+	require.NoError(t, r.us.UpdateMCPToolLog(ctx, "mcp-move", MCPToolLog{Status: "success", ResultParsed: map[string]any{"answer": "done"}}))
+	waitForUploads(t, func() bool {
+		row, err := r.inner.FindMCPToolLog(ctx, "mcp-move")
+		return err == nil && row.ObjectStoreID != nil && *row.ObjectStoreID == "us" && r.euBucket.Len() == 1
+	})
+	found, err := r.us.FindMCPToolLog(ctx, "mcp-move")
+	require.NoError(t, err)
+	assert.Equal(t, "find this", found.ArgumentsParsed.(map[string]any)["query"], "the arguments read from eu are kept")
+	assert.Equal(t, "done", found.ResultParsed.(map[string]any)["answer"])
+	assert.Equal(t, 1, r.usBucket.Len())
+}
+
+func TestHybridMultiStore_MCPToolLogUpdateFromUnknownStoreFails(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	entry := &MCPToolLog{
+		ID: "mcp-ap", RequestID: "req-ap", Timestamp: time.Now().UTC(), ToolName: "search", ServerLabel: "docs", Status: "processing",
+		ArgumentsParsed: map[string]any{"query": "find this"},
+	}
+	require.NoError(t, r.us.CreateMCPToolLog(ctx, entry))
+	waitForMCPOffload(t, r.inner, "mcp-ap")
+	require.NoError(t, r.inner.UpdateMCPToolLog(ctx, "mcp-ap", map[string]any{"object_store_id": "ap"}))
+
+	err := r.us.UpdateMCPToolLog(ctx, "mcp-ap", MCPToolLog{Status: "success", ResultParsed: map[string]any{"answer": "done"}})
+	require.Error(t, err, "an update cannot be merged without the stored arguments")
+	assert.Contains(t, err.Error(), `"ap"`)
+	found, err := r.us.FindMCPToolLog(ctx, "mcp-ap")
+	require.NoError(t, err)
+	assert.Equal(t, "processing", found.Status)
+}
+
+func newAgentRequest(id, rawRequest string) *AgentLog {
+	body := `{"message":"` + strings.Repeat("m", maxA2APayloadPreviewRunes+100) + `"}`
+	return &AgentLog{
+		ID: id, Timestamp: time.Now().UTC(), RecordKind: "request", Operation: "SendMessage", Status: "success",
+		AgentName: "fixture", RequestID: "req-" + id, RequestBody: &body, RawRequest: &rawRequest,
+	}
+}
+
+func waitForAgentStore(t *testing.T, inner LogStore, id, store string) {
+	t.Helper()
+	waitForUploads(t, func() bool {
+		row, err := inner.FindAgentLog(context.Background(), id)
+		return err == nil && row.HasObject && row.ObjectStoreID != nil && *row.ObjectStoreID == store
+	})
+}
+
+func TestHybridMultiStore_AgentLogAcrossStores(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	entry := newAgentRequest("agent-eu", "cmF3LWV1")
+	require.NoError(t, agentLogsCreateError(r.eu.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{entry})))
+	waitForAgentStore(t, r.inner, "agent-eu", "eu")
+
+	found, err := r.us.FindAgentLog(ctx, "agent-eu")
+	require.NoError(t, err)
+	require.NotNil(t, found.RequestBody)
+	assert.Equal(t, *entry.RequestBody, *found.RequestBody, "the full body is read from the eu bucket")
+
+	operation, err := r.us.FindAgentLogOperation(ctx, "agent-eu")
+	require.NoError(t, err)
+	require.NotNil(t, operation.RawRequest)
+	assert.Equal(t, "cmF3LWV1", *operation.RawRequest, "the detail view hydrates from the eu bucket too")
+
+	lone, err := r.eu.FindAgentLog(ctx, "agent-eu")
+	require.NoError(t, err)
+	assert.Equal(t, *entry.RequestBody, *lone.RequestBody)
+}
+
+func TestHybridMultiStore_AgentLogUpdateMovesToLocalStore(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	entry := newAgentRequest("agent-move", "cmF3")
+	require.NoError(t, agentLogsCreateError(r.eu.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{entry})))
+	waitForAgentStore(t, r.inner, "agent-move", "eu")
+
+	reply := `{"response":"from us"}`
+	require.NoError(t, r.us.UpdateAgentLog(ctx, "agent-move", map[string]any{"response_body": reply}))
+	waitForAgentStore(t, r.inner, "agent-move", "us")
+	assert.Equal(t, 0, r.euBucket.Len(), "the eu revision is deleted")
+	assert.Equal(t, 1, r.usBucket.Len())
+
+	found, err := r.us.FindAgentLog(ctx, "agent-move")
+	require.NoError(t, err)
+	assert.Equal(t, *entry.RequestBody, *found.RequestBody, "the request body read from eu is kept")
+	assert.Equal(t, reply, *found.ResponseBody)
+	row, err := r.inner.FindAgentLog(ctx, "agent-move")
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(*row.PayloadReference, "us-logs/"), "the new revision is under the us prefix")
+}
+
+func TestHybridMultiStore_DeleteAgentLogsAcrossStores(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	euEntry := newAgentRequest("agent-eu", "ZXU=")
+	usEntry := newAgentRequest("agent-us", "dXM=")
+	require.NoError(t, agentLogsCreateError(r.eu.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{euEntry})))
+	require.NoError(t, agentLogsCreateError(r.us.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{usEntry})))
+	waitForAgentStore(t, r.inner, "agent-eu", "eu")
+	waitForAgentStore(t, r.inner, "agent-us", "us")
+
+	require.NoError(t, r.us.DeleteAgentLogs(ctx, []string{"agent-eu", "agent-us"}))
+	assert.Equal(t, 0, r.euBucket.Len())
+	assert.Equal(t, 0, r.usBucket.Len())
+}
+
+func TestHybridMultiStore_AgentLogUnknownStoreIsSkipped(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	entry := newAgentRequest("agent-ap", "YXA=")
+	require.NoError(t, agentLogsCreateError(r.us.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{entry})))
+	waitForAgentStore(t, r.inner, "agent-ap", "us")
+	require.NoError(t, r.inner.UpdateAgentLog(ctx, "agent-ap", map[string]any{"object_store_id": "ap"}))
+
+	operation, err := r.us.FindAgentLogOperation(ctx, "agent-ap")
+	require.NoError(t, err)
+	assert.Nil(t, operation.RawRequest, "nothing is read for a store this node has no config for")
+}
+
+func TestHybridMultiStore_AgentLogBodyUpdateFromUnknownStoreFails(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+
+	entry := newAgentRequest("agent-ap-update", "YXA=")
+	require.NoError(t, agentLogsCreateError(r.us.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{entry})))
+	waitForAgentStore(t, r.inner, "agent-ap-update", "us")
+	require.NoError(t, r.inner.UpdateAgentLog(ctx, "agent-ap-update", map[string]any{"object_store_id": "ap"}))
+	before, err := r.inner.FindAgentLog(ctx, "agent-ap-update")
+	require.NoError(t, err)
+
+	err = r.us.UpdateAgentLog(ctx, "agent-ap-update", map[string]any{"status": "error", "response_body": "cmVwbHk="})
+	require.Error(t, err, "a body update cannot be written without the stored bodies")
+	assert.Contains(t, err.Error(), `"ap"`)
+
+	after, err := r.inner.FindAgentLog(ctx, "agent-ap-update")
+	require.NoError(t, err)
+	assert.Equal(t, before.Status, after.Status, "no column is written")
+	assert.Equal(t, before.PayloadReference, after.PayloadReference)
+	assert.Equal(t, "ap", *after.ObjectStoreID)
+}
+
+func waitForRelayStore(t *testing.T, inner LogStore, id, store string) {
+	t.Helper()
+	waitForUploads(t, func() bool {
+		row, err := inner.FindRelayLog(context.Background(), id)
+		return err == nil && row.HasObject && row.ObjectStoreID != nil && *row.ObjectStoreID == store
+	})
+}
+
+func TestHybridMultiStore_RelayLogAcrossStores(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	ts := time.Now().UTC()
+	requestBody := `{"query":"` + strings.Repeat("q", 10_000) + `"}`
+	responseBody := `{"results":"` + strings.Repeat("r", 20_000) + `"}`
+
+	_, err := r.eu.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{relayLogWithBodies("relay-eu", ts, requestBody, responseBody)})
+	require.NoError(t, err)
+	waitForRelayStore(t, r.inner, "relay-eu", "eu")
+
+	found, err := r.us.FindRelayLog(ctx, "relay-eu")
+	require.NoError(t, err)
+	assert.Equal(t, requestBody, *found.RequestBody, "the full request body is read from the eu bucket")
+	assert.Equal(t, responseBody, *found.ResponseBody)
+}
+
+func TestHybridMultiStore_RelayLogUpdateMovesToLocalStore(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	ts := time.Now().UTC()
+	requestBody := `{"query":"` + strings.Repeat("q", 10_000) + `"}`
+	partial := &RelayLog{ID: "relay-move", RequestID: "relay-move", Timestamp: ts, RelayName: "web-search", Method: "POST", Path: "/search", Status: RelayLogStatusProcessing, RequestBody: &requestBody}
+	_, err := r.eu.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{partial})
+	require.NoError(t, err)
+	waitForRelayStore(t, r.inner, "relay-move", "eu")
+
+	responseBody := `{"results":"` + strings.Repeat("r", 20_000) + `"}`
+	require.NoError(t, r.us.UpdateRelayLog(ctx, "relay-move", map[string]any{"status": RelayLogStatusSuccess, "status_code": 200, "response_body": &responseBody}))
+	waitForUploads(t, func() bool {
+		row, err := r.inner.FindRelayLog(ctx, "relay-move")
+		return err == nil && row.ObjectStoreID != nil && *row.ObjectStoreID == "us" && r.euBucket.Len() == 1
+	})
+
+	row, err := r.inner.FindRelayLog(ctx, "relay-move")
+	require.NoError(t, err)
+	require.NotNil(t, row.PayloadReference)
+	assert.Equal(t, RelayLogObjectKey("us-logs", ts, "relay-move"), *row.PayloadReference, "the merged object is under a us key")
+	found, err := r.us.FindRelayLog(ctx, "relay-move")
+	require.NoError(t, err)
+	assert.Equal(t, requestBody, *found.RequestBody, "the request body read from eu is kept")
+	assert.Equal(t, responseBody, *found.ResponseBody)
+}
+
+func TestHybridMultiStore_QueuedRelayMergesAfterMoveReadTheLocalObject(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	ts := time.Now().UTC()
+	requestBody := `{"query":"` + strings.Repeat("q", 10_000) + `"}`
+	partial := &RelayLog{ID: "relay-twice", RequestID: "relay-twice", Timestamp: ts, RelayName: "web-search", Method: "POST", Path: "/search", Status: RelayLogStatusProcessing, RequestBody: &requestBody}
+	_, err := r.eu.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{partial})
+	require.NoError(t, err)
+	waitForRelayStore(t, r.inner, "relay-twice", "eu")
+
+	usBucket := objectstore.NewInMemoryObjectStore()
+	gate := &gatedPutObjectStore{ObjectStore: usBucket, release: make(chan struct{})}
+	us := newTestRegion(sharedInner{r.inner}, "us", gate)
+	us.peers = r.us.peers
+	defer us.Close(ctx)
+	defer gate.open() // runs before Close, so a failed assertion never leaves the worker blocked
+
+	// Both updates read the row while it still names eu, so both merges are queued with eu as their source. Each
+	// changes a different body: a second merge that read the eu object instead of the moved one would keep the
+	// original request body and the test would notice.
+	rewrittenRequest := `{"query":"` + strings.Repeat("Q", 10_000) + `"}`
+	require.NoError(t, us.UpdateRelayLog(ctx, "relay-twice", map[string]any{"status": RelayLogStatusSuccess, "status_code": 200, "request_body": &rewrittenRequest}))
+	laterBody := `{"results":"final"}`
+	require.NoError(t, us.UpdateRelayLog(ctx, "relay-twice", map[string]any{"status_code": 200, "response_body": &laterBody}))
+	gate.open()
+	waitForUploads(t, func() bool {
+		row, err := r.inner.FindRelayLog(ctx, "relay-twice")
+		return err == nil && row.ObjectStoreID != nil && *row.ObjectStoreID == "us" && r.euBucket.Len() == 1 && us.queuedUploads() == 0
+	})
+	require.Eventually(t, func() bool { return us.pendingBytes.Load() == 0 }, 10*time.Second, 20*time.Millisecond)
+
+	found, err := us.FindRelayLog(ctx, "relay-twice")
+	require.NoError(t, err)
+	require.NotNil(t, found.RequestBody)
+	assert.Equal(t, rewrittenRequest, *found.RequestBody, "the first merge's request body survives the second merge")
+	require.NotNil(t, found.ResponseBody)
+	assert.Equal(t, laterBody, *found.ResponseBody, "the second merge's response body is written")
+	assert.Equal(t, int64(0), us.droppedUploads.Load())
+}
+
+func TestHybridMultiStore_RelayLogMoveKeepsReferenceUntilFlipLands(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	ts := time.Now().UTC()
+	requestBody := `{"query":"` + strings.Repeat("q", 10_000) + `"}`
+	partial := &RelayLog{ID: "relay-stuck", RequestID: "relay-stuck", Timestamp: ts, RelayName: "web-search", Method: "POST", Path: "/search", Status: RelayLogStatusProcessing, RequestBody: &requestBody}
+	_, err := r.eu.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{partial})
+	require.NoError(t, err)
+	waitForRelayStore(t, r.inner, "relay-stuck", "eu")
+	euKey := RelayLogObjectKey("eu-logs", ts, "relay-stuck")
+
+	usBucket := objectstore.NewInMemoryObjectStore()
+	us := newTestRegion(flipFailingRelayInner{sharedInner{r.inner}}, "us", usBucket)
+	us.peers = r.us.peers
+	defer us.Close(ctx)
+	responseBody := `{"results":"done"}`
+	require.NoError(t, us.UpdateRelayLog(ctx, "relay-stuck", map[string]any{"status": RelayLogStatusSuccess, "response_body": &responseBody}))
+	deadline := time.Now().Add(10 * time.Second)
+	for us.droppedUploads.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	require.Equal(t, int64(1), us.droppedUploads.Load(), "every flip attempt failed")
+
+	row, err := r.inner.FindRelayLog(ctx, "relay-stuck")
+	require.NoError(t, err)
+	assert.Equal(t, euKey, *row.PayloadReference, "the reference still names the eu object the row's store holds")
+	assert.Equal(t, "eu", *row.ObjectStoreID)
+	found, err := us.FindRelayLog(ctx, "relay-stuck")
+	require.NoError(t, err)
+	assert.Equal(t, requestBody, *found.RequestBody, "the row stays readable from eu")
+}
+
+func TestHybridMultiStore_RelayLogUpdateFromUnknownStoreKeepsDBUpdate(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	ts := time.Now().UTC()
+	requestBody := `{"query":"` + strings.Repeat("q", 10_000) + `"}`
+	partial := &RelayLog{ID: "relay-ap", RequestID: "relay-ap", Timestamp: ts, RelayName: "web-search", Method: "POST", Path: "/search", Status: RelayLogStatusProcessing, RequestBody: &requestBody}
+	_, err := r.us.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{partial})
+	require.NoError(t, err)
+	waitForRelayStore(t, r.inner, "relay-ap", "us")
+	require.NoError(t, r.inner.UpdateRelayLog(ctx, "relay-ap", map[string]any{"object_store_id": "ap"}))
+	key := RelayLogObjectKey("us-logs", ts, "relay-ap")
+	before, err := r.usBucket.Get(ctx, key)
+	require.NoError(t, err)
+
+	responseBody := `{"results":"done"}`
+	require.NoError(t, r.us.UpdateRelayLog(ctx, "relay-ap", map[string]any{"status": RelayLogStatusSuccess, "response_body": &responseBody}))
+	assert.Equal(t, int64(1), r.us.droppedUploads.Load())
+	row, err := r.inner.FindRelayLog(ctx, "relay-ap")
+	require.NoError(t, err)
+	assert.Equal(t, RelayLogStatusSuccess, row.Status, "the column update still applies")
+	after, err := r.usBucket.Get(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "nothing is written over the stored object")
+}
+
+func TestHybridMultiStore_DeleteRelayLogsAcrossStores(t *testing.T) {
+	r := newTwoRegions(t)
+	ctx := context.Background()
+	ts := time.Now().UTC()
+	body := `{"q":"` + strings.Repeat("q", 5_000) + `"}`
+
+	_, err := r.eu.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{relayLogWithBodies("relay-eu", ts, body, body)})
+	require.NoError(t, err)
+	_, err = r.us.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{relayLogWithBodies("relay-us", ts, body, body)})
+	require.NoError(t, err)
+	waitForRelayStore(t, r.inner, "relay-eu", "eu")
+	waitForRelayStore(t, r.inner, "relay-us", "us")
+
+	require.NoError(t, r.us.DeleteRelayLogs(ctx, []string{"relay-eu", "relay-us"}))
+	assert.Equal(t, 0, r.euBucket.Len())
+	assert.Equal(t, 0, r.usBucket.Len())
+}
+
+func TestHybridMultiStore_CloseClosesPeerStores(t *testing.T) {
+	inner, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), "close.db")}, hybridTestLogger{})
+	require.NoError(t, err)
+	peer := &closeCountingStore{ObjectStore: objectstore.NewInMemoryObjectStore()}
+	h := newTestRegion(inner, "us", objectstore.NewInMemoryObjectStore())
+	h.peers = map[string]*objectTarget{"eu": {id: "eu", objects: peer, prefix: "eu-logs", objectExt: jsonObjectExt}}
+	require.NoError(t, h.Close(context.Background()))
+	assert.Equal(t, 1, peer.closed)
 }

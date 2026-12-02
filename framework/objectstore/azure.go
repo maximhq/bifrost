@@ -39,22 +39,15 @@ func NewAzureObjectStore(_ context.Context, cfg *Config, _ schemas.Logger) (*Azu
 	if container == "" {
 		return nil, fmt.Errorf("objectstore: azure container (bucket) is required")
 	}
-	if cfg.ConnectionString != nil && cfg.Endpoint != nil {
-		return nil, fmt.Errorf("objectstore: azure connection_string and endpoint are mutually exclusive")
+	if err := cfg.validateAzureAuth(); err != nil {
+		return nil, err
 	}
 
 	var client *azblob.Client
 	var err error
 	if cfg.ConnectionString != nil {
-		connectionString := strings.TrimSpace(cfg.ConnectionString.GetValue())
-		if connectionString == "" {
-			return nil, fmt.Errorf("objectstore: azure connection_string must resolve to a non-empty value")
-		}
-		client, err = azblob.NewClientFromConnectionString(connectionString, nil)
+		client, err = azblob.NewClientFromConnectionString(strings.TrimSpace(cfg.ConnectionString.GetValue()), nil)
 	} else {
-		if cfg.Endpoint == nil || strings.TrimSpace(cfg.Endpoint.GetValue()) == "" {
-			return nil, fmt.Errorf("objectstore: azure endpoint must resolve to a non-empty Blob service URL when using DefaultAzureCredential")
-		}
 		credential, credentialErr := azidentity.NewDefaultAzureCredential(nil)
 		if credentialErr != nil {
 			return nil, fmt.Errorf("objectstore: create azure default credential: %w", credentialErr)
