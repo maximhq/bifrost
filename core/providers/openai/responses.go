@@ -790,6 +790,15 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			}
 		}
 
+		// Older Claude streams minted long IDs for inline assistant messages.
+		// OpenAI can replay the history from its content alone.
+		if (baseProvider == schemas.OpenAI || baseProvider == schemas.Azure) &&
+			message.ID != nil && len(*message.ID) > MaxToolCallIDLength &&
+			(message.Type == nil || *message.Type == schemas.ResponsesMessageTypeMessage) &&
+			message.Role != nil && *message.Role == schemas.ResponsesInputMessageRoleAssistant && message.Content != nil {
+			message.ID = nil
+		}
+
 		// OpenAI requires an input function_call item's id to begin with "fc". Foreign
 		// histories (e.g. Gemini streaming reuses the "<id>_ts_<sig>" call id as the item
 		// id) trip this even through a fallback. The id is optional on input, so drop it;
