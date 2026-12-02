@@ -125,6 +125,13 @@ resource "kubernetes_secret" "bifrost_runtime" {
 # =============================================================================
 
 resource "azurerm_managed_disk" "bifrost_disk" {
+  # Only when SQLite persistence is needed.  When PostgreSQL is configured,
+  # the caller passes volume_size_gb = 0 and this resource is skipped.
+  # (An always-created disk in the deployment resource group cannot be
+  # attached by the AKS kubelet identity, which only has access to the
+  # auto-generated MC_* node resource group by default.)
+  count = var.volume_size_gb > 0 ? 1 : 0
+
   name                 = "${var.name_prefix}-disk"
   location             = var.region
   resource_group_name  = var.resource_group_name
@@ -139,6 +146,8 @@ resource "azurerm_managed_disk" "bifrost_disk" {
 }
 
 resource "kubernetes_persistent_volume" "bifrost_volume" {
+  count = var.volume_size_gb > 0 ? 1 : 0
+
   metadata {
     name = "${var.name_prefix}-volume"
   }
@@ -153,8 +162,8 @@ resource "kubernetes_persistent_volume" "bifrost_volume" {
 
     persistent_volume_source {
       azure_disk {
-        disk_name     = azurerm_managed_disk.bifrost_disk.name
-        data_disk_uri = azurerm_managed_disk.bifrost_disk.id
+        disk_name     = azurerm_managed_disk.bifrost_disk[0].name
+        data_disk_uri = azurerm_managed_disk.bifrost_disk[0].id
         kind          = "Managed"
         caching_mode  = "None"
       }
@@ -169,6 +178,8 @@ resource "kubernetes_persistent_volume" "bifrost_volume" {
 }
 
 resource "kubernetes_persistent_volume_claim" "bifrost_volume_claim" {
+  count = var.volume_size_gb > 0 ? 1 : 0
+
   metadata {
     name      = "${var.name_prefix}-volume-claim"
     namespace = kubernetes_namespace.this.metadata[0].name
@@ -182,7 +193,7 @@ resource "kubernetes_persistent_volume_claim" "bifrost_volume_claim" {
       }
     }
     storage_class_name = "managed-premium"
-    volume_name        = kubernetes_persistent_volume.bifrost_volume.metadata[0].name
+    volume_name        = kubernetes_persistent_volume.bifrost_volume[0].metadata[0].name
   }
 }
 
@@ -236,19 +247,22 @@ resource "kubernetes_deployment" "bifrost" {
           fs_group_change_policy = "OnRootMismatch"
         }
 
-        # Init container to fix volume permissions
-        init_container {
-          name    = "fix-permissions"
-          image   = "busybox:latest"
-          command = ["sh", "-c", "chown -R 1000:1000 /app/data && chmod -R 755 /app/data"]
+        # Init container to fix volume permissions (SQLite only; skipped when PostgreSQL is used)
+        dynamic "init_container" {
+          for_each = var.volume_size_gb > 0 ? [1] : []
+          content {
+            name    = "fix-permissions"
+            image   = "busybox:latest"
+            command = ["sh", "-c", "chown -R 1000:1000 /app/data && chmod -R 755 /app/data"]
 
-          security_context {
-            run_as_user = 0
-          }
+            security_context {
+              run_as_user = 0
+            }
 
-          volume_mount {
-            name       = "bifrost-volume"
-            mount_path = "/app/data"
+            volume_mount {
+              name       = "bifrost-volume"
+              mount_path = "/app/data"
+            }
           }
         }
 
@@ -304,10 +318,13 @@ resource "kubernetes_deployment" "bifrost" {
             }
           }
 
-          # Data volume
-          volume_mount {
-            name       = "bifrost-volume"
-            mount_path = "/app/data"
+          # Data volume (SQLite only; skipped when PostgreSQL is used)
+          dynamic "volume_mount" {
+            for_each = var.volume_size_gb > 0 ? [1] : []
+            content {
+              name       = "bifrost-volume"
+              mount_path = "/app/data"
+            }
           }
 
           # Config file mounted via subPath
@@ -340,10 +357,13 @@ resource "kubernetes_deployment" "bifrost" {
           }
         }
 
-        volume {
-          name = "bifrost-volume"
-          persistent_volume_claim {
-            claim_name = kubernetes_persistent_volume_claim.bifrost_volume_claim.metadata[0].name
+        dynamic "volume" {
+          for_each = var.volume_size_gb > 0 ? [1] : []
+          content {
+            name = "bifrost-volume"
+            persistent_volume_claim {
+              claim_name = kubernetes_persistent_volume_claim.bifrost_volume_claim[0].metadata[0].name
+            }
           }
         }
 
@@ -359,7 +379,7 @@ resource "kubernetes_deployment" "bifrost" {
 
   depends_on = [
     kubernetes_secret.bifrost_config,
-    kubernetes_persistent_volume_claim.bifrost_volume_claim,
+    kubernetes_persistent_volume_claim.bifrost_volume_claim, # count=0 when PostgreSQL; Terraform still tracks the dependency
   ]
 }
 

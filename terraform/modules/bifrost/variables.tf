@@ -447,3 +447,9 @@ variable "service_type" {
     error_message = "service_type must be ClusterIP, LoadBalancer or NodePort"
   }
 }
+
+variable "create_private_services_connection" {
+  description = "GKE + managed database only. Create the private services connection (VPC peering range + servicenetworking connection) required for Cloud SQL. Set to false when the VPC already has a peering to servicenetworking.googleapis.com; GCP allows only one per VPC and returns an error if a second is created."
+  type        = bool
+  default     = true
+}

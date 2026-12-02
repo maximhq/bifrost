@@ -219,8 +219,9 @@ module "gcp" {
   database_storage_gb          = var.database_storage_gb
   database_deletion_protection = var.database_deletion_protection
   generate_secrets             = var.generate_secrets
-  service_type                 = var.service_type
-  setup_token                  = var.setup_token
+  service_type                       = var.service_type
+  setup_token                        = var.setup_token
+  create_private_services_connection = var.create_private_services_connection
 }
 
 # --- Azure ---

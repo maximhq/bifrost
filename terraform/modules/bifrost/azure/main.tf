@@ -227,7 +227,10 @@ module "aks" {
   kubernetes_namespace         = var.kubernetes_namespace
   node_count                   = var.node_count
   node_machine_type            = var.node_machine_type
-  volume_size_gb               = var.volume_size_gb
+  # When PostgreSQL is managed by this module, Bifrost uses it for both stores
+  # and the SQLite volume is never needed.  Pass 0 so the AKS submodule skips
+  # creating the managed disk, PV and PVC (they gate on volume_size_gb > 0).
+  volume_size_gb               = local.manage_database ? 0 : var.volume_size_gb
   # identity_id is the ARM resource path (/subscriptions/…) used in identity_ids.
   # identity_principal_id is the Object ID (UUID) used in RBAC role assignments.
   identity_id           = azurerm_user_assigned_identity.this.id
