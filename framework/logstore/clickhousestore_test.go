@@ -725,7 +725,8 @@ func BenchmarkChIDLookupContext(b *testing.B) {
 func TestClickHouseReconcileSkipIndexesMaterializesNewIndex(t *testing.T) {
 	store := trySetupClickHouseStore(t)
 	ctx := context.Background()
-	for _, idx := range []string{"idx_logs_id", "idx_logs_parent_request_id", "idx_agent_logs_id", "idx_relay_logs_id", "idx_mcp_logs_id"} {
+	for _, idx := range []string{"idx_logs_id", "idx_logs_parent_request_id", "idx_agent_logs_id", "idx_relay_logs_id", "idx_mcp_logs_id",
+		"idx_logs_entity_ids", "idx_agent_logs_entity_ids", "idx_relay_logs_entity_ids", "idx_mcp_logs_entity_ids"} {
 		var n int64
 		require.NoError(t, store.db.Raw("SELECT count() FROM system.data_skipping_indices WHERE database = currentDatabase() AND name = ?", idx).Scan(&n).Error)
 		assert.Equal(t, int64(1), n, "migration must create skip index %s", idx)

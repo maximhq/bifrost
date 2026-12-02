@@ -3,6 +3,7 @@ package jobaccounting
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -333,6 +334,7 @@ func mergeJobHints(dst *cstables.TableProviderJob, src *cstables.TableProviderJo
 	dst.UserID = src.UserID
 	dst.TeamID = src.TeamID
 	dst.CustomerID = src.CustomerID
+	dst.EntityIDs = src.EntityIDs
 	dst.BudgetIDs = src.BudgetIDs
 	dst.RateLimitIDs = src.RateLimitIDs
 	dst.SourceLogID = src.SourceLogID
@@ -648,7 +650,8 @@ func applyLogDenormalizations(entry *logstore.Log, source *logstore.Log) {
 	entry.AliasModelFamily = source.AliasModelFamily
 }
 
-// applyJobAttribution copies the job's create-time billing identity onto the aggregate row.
+// applyJobAttribution copies the job's create-time billing identity onto the aggregate row, its
+// records of every entity type included.
 func applyJobAttribution(entry *logstore.Log, job *cstables.TableProviderJob) {
 	// The job's own team and customer join whatever records the source row carried.
 	defer entry.ApplyEntityContext(nil)
@@ -665,4 +668,16 @@ func applyJobAttribution(entry *logstore.Log, job *cstables.TableProviderJob) {
 	if job.CustomerID != nil {
 		entry.CustomerID = job.CustomerID
 	}
+	entry.EntityIDsParsed = mergeEntityKeys(entry.EntityIDsParsed, decodeIDs(job.EntityIDs))
+}
+
+// mergeEntityKeys adds the job's records to the ones a row already carries, once each, keeping the
+// row's order first.
+func mergeEntityKeys(existing, job []string) []string {
+	for _, key := range job {
+		if key != "" && !slices.Contains(existing, key) {
+			existing = append(existing, key)
+		}
+	}
+	return existing
 }

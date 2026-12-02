@@ -2471,3 +2471,52 @@ func TestDatabricksGeminiThoughtSignatureGenAI(t *testing.T) {
 	generate(t, `{"contents":[`+userTurn+`,`+string(modelTurnJSON)+`,`+functionResponse+`],`+tools+`}`)
 	assertThoughtSignatureOnWire(t, workspace.lastBody())
 }
+
+// TestGatewayTagsCarryEntityRecords: a key that forwards governance labels also sends one
+// entity.<type> tag per type the request has records of, holding their names.
+func TestGatewayTagsCarryEntityRecords(t *testing.T) {
+	var mu sync.Mutex
+	var gotTags string
+	provider, server := newStubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotTags = r.Header.Get("Databricks-Ai-Gateway-Request-Tags")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(stubChatResponse))
+	})
+	key := schemas.Key{
+		Models: []string{"*"},
+		Value:  *schemas.NewSecretVar("dapi-test"),
+		DatabricksKeyConfig: &schemas.DatabricksKeyConfig{
+			WorkspaceURL:       *schemas.NewSecretVar(serverHost(t, server)),
+			ForwardGatewayTags: true,
+		},
+	}
+	ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceEntities, []schemas.EntityRef{
+		{Type: "department", ID: "d2", Name: "Support"},
+		{Type: "department", ID: "d1", Name: "Sales"},
+		{Type: "region", ID: "emea"},
+	})
+	if _, bErr := provider.ChatCompletion(ctx, key, &schemas.BifrostChatRequest{
+		Provider: schemas.Databricks,
+		Model:    "system.ai.claude-sonnet-4-5",
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+	}); bErr != nil {
+		t.Fatalf("ChatCompletion returned an error: %v", bErr)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var tags map[string]string
+	if err := json.Unmarshal([]byte(gotTags), &tags); err != nil {
+		t.Fatalf("request tags %q is not valid JSON: %v", gotTags, err)
+	}
+	if tags["entity.department"] != "Sales,Support" {
+		t.Errorf("entity.department = %q, want the canonical record names", tags["entity.department"])
+	}
+	if _, ok := tags["entity.region"]; ok {
+		t.Error("a type whose records have no known name sends no tag")
+	}
+}

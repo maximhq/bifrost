@@ -6,6 +6,7 @@ package telemetry
 import (
 	"log"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -95,4 +96,68 @@ func withoutLabels(names, drop []string) []string {
 		}
 	}
 	return out
+}
+
+// entityLabelTypePattern is an entity type slug that can stand in a Prometheus label name.
+var entityLabelTypePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+
+// resolveEntityLabelTypes keeps the configured entity types that are valid slugs, once each, in the
+// order given. Labels are fixed at registration, so a bad slug is dropped with a warning rather than
+// failing every observation.
+func resolveEntityLabelTypes(types []string, logger schemas.Logger) []string {
+	var out []string
+	for _, raw := range types {
+		entityType := strings.TrimSpace(raw)
+		if !entityLabelTypePattern.MatchString(entityType) {
+			if logger != nil {
+				logger.Warn("telemetry plugin: entity_label_types entry %q is not an entity type slug, it will be ignored", raw)
+			}
+			continue
+		}
+		if slices.Contains(out, entityType) {
+			continue
+		}
+		out = append(out, entityType)
+	}
+	return out
+}
+
+// entityLabelName is the Prometheus label carrying the record names of entityType.
+func entityLabelName(entityType string) string { return "entity_" + entityType }
+
+// entityLabelNames maps each entity type to its label name, in order.
+func entityLabelNames(types []string) []string {
+	out := make([]string, len(types))
+	for i, entityType := range types {
+		out[i] = entityLabelName(entityType)
+	}
+	return out
+}
+
+// entitySetNames is the canonical record names of entityType among sets, or "" when there are none.
+func entitySetNames(sets []schemas.EntityAttrSet, entityType string) string {
+	for _, set := range sets {
+		if set.Type == entityType {
+			return set.NamesCSV()
+		}
+	}
+	return ""
+}
+
+// spanEntitySets reads a completed span's records by type, from its enrichment when set and from
+// its entity attributes otherwise.
+func spanEntitySets(span *schemas.Span) []schemas.EntityAttrSet {
+	if e := span.Enrichment; e != nil && len(e.Entities) > 0 {
+		return schemas.EntityAttrSets(e.Entities)
+	}
+	return schemas.EntityAttrSetsFromAttrs(span.Attributes)
+}
+
+// entityLabelValue is the value of the entity_<type> label name among sets, and whether name is one.
+func entityLabelValue(sets []schemas.EntityAttrSet, name string) (string, bool) {
+	entityType, ok := strings.CutPrefix(name, "entity_")
+	if !ok {
+		return "", false
+	}
+	return entitySetNames(sets, entityType), true
 }

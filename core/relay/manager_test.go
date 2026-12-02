@@ -2490,6 +2490,23 @@ func TestRelaySpanCarriesTheLLMSpanEnrichment(t *testing.T) {
 	assert.Equal(t, []string{"t-1", "t-2"}, rec.span.Attributes[schemas.AttrBifrostTeamIDs])
 }
 
+// A relay span names the request's records of every entity type, the Grant's teams included, under
+// the same entity attributes an LLM span carries.
+func TestRelaySpanCarriesEntityAttributesOfEveryType(t *testing.T) {
+	ctx := testCtx(t)
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceEntities, []schemas.EntityRef{{Type: "department", ID: "d-1", Name: "Sales"}})
+	ctx.SetGrant(&grantStub{identity: &identityStub{teams: []schemas.EntityRef{{ID: "t-1", Name: "Search"}}}})
+
+	rec := &rawSpanRecorder{spanRecorder: newSpanRecorder(), span: &schemas.Span{}}
+	setRelayGovernanceSpanAttrs(rec, "relay", ctx)
+	attrs := rec.span.Attributes
+	assert.Equal(t, []string{"department:d-1", "team:t-1"}, attrs[schemas.AttrBifrostEntityIDs])
+	assert.Equal(t, []string{"Sales"}, attrs[schemas.EntityAttrKey("department")])
+	assert.Equal(t, []string{"d-1"}, attrs[schemas.EntityIDAttrKey("department")])
+	assert.Equal(t, []string{"Search"}, attrs[schemas.EntityAttrKey("team")])
+	assert.Equal(t, []string{"t-1"}, attrs[schemas.EntityIDAttrKey("team")])
+}
+
 // BenchmarkRelaySpanEnrichment measures building a relay span's SpanEnrichment once per call: no
 // Grant, and a Grant naming a user and three teams.
 func BenchmarkRelaySpanEnrichment(b *testing.B) {

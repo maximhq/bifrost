@@ -95,6 +95,7 @@ type TableProviderJob struct {
 	UserID        *string `gorm:"type:varchar(255);index" json:"user_id,omitempty"`
 	TeamID        *string `gorm:"type:varchar(255)" json:"team_id,omitempty"`
 	CustomerID    *string `gorm:"type:varchar(255)" json:"customer_id,omitempty"`
+	EntityIDs     *string `gorm:"type:text" json:"-"` // JSON []string of "<entity_type>:<id>", every record the job is attributed to
 	BudgetIDs     *string `gorm:"type:text" json:"-"`
 	RateLimitIDs  *string `gorm:"type:text" json:"-"`
 

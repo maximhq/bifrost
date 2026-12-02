@@ -579,7 +579,8 @@ func mcpErrorType(bErr *schemas.BifrostError) string {
 }
 
 // setMCPGovernanceSpanAttrs copies the metric-safe bifrost.* governance identity from
-// context onto an MCP span for per-tenant metric breakdowns. Absent dims are skipped.
+// context onto an MCP span for per-tenant metric breakdowns, plus the request's records of
+// every entity type. Absent dims are skipped.
 func setMCPGovernanceSpanAttrs(tracer schemas.Tracer, handle schemas.SpanHandle, ctx *schemas.BifrostContext) {
 	if tracer == nil || ctx == nil {
 		return
@@ -599,4 +600,8 @@ func setMCPGovernanceSpanAttrs(tracer schemas.Tracer, handle schemas.SpanHandle,
 	setIfPresent(schemas.BifrostContextKeyGovernanceBusinessUnitName, schemas.AttrBifrostBusinessUnitName)
 	setIfPresent(schemas.BifrostContextKeyGovernanceProjectID, schemas.AttrBifrostProjectID)
 	setIfPresent(schemas.BifrostContextKeyGovernanceProjectName, schemas.AttrBifrostProjectName)
+	// Records of every entity type, as an LLM call span carries them.
+	schemas.SetEntityAttrs(schemas.ContextEntityRefs(ctx), func(key string, value any) {
+		tracer.SetAttribute(handle, key, value)
+	})
 }

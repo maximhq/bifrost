@@ -15,6 +15,8 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -354,4 +356,52 @@ func BenchmarkStampTelemetryExport(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// A key owned by a record stamps that record and the ones above it as entity attributes, and an
+// entity attribute a client sent is removed like any other identity attribute.
+func TestStampTelemetryExportCarriesKeyOwnerRecords(t *testing.T) {
+	id := &clientGatewayIdentity{Mode: "vk", Subject: "vk-1", VKID: "vk-1", Entities: []schemas.EntityRef{
+		{Type: "department", ID: "d-1", Name: "Sales"},
+		{Type: "customer", ID: "c-1", Name: "Acme"},
+	}}
+	export := sampleMetricsExport()
+	export.ResourceMetrics[0].Resource.Attributes = append(export.ResourceMetrics[0].Resource.Attributes, telemetryStringAttr("entity.department", "spoofed"))
+	body, err := proto.Marshal(export)
+	require.NoError(t, err)
+	out, err := stampTelemetryExport("metrics", body, false, "", "claude-code", id, nil)
+	require.NoError(t, err)
+	var got colmetricspb.ExportMetricsServiceRequest
+	require.NoError(t, proto.Unmarshal(out, &got))
+
+	arrays := map[string][]string{}
+	for _, kv := range got.ResourceMetrics[0].Resource.Attributes {
+		if values := kv.GetValue().GetArrayValue(); values != nil {
+			for _, v := range values.Values {
+				arrays[kv.Key] = append(arrays[kv.Key], v.GetStringValue())
+			}
+		}
+		assert.NotEqual(t, "spoofed", kv.GetValue().GetStringValue(), "a client-sent %s is removed", kv.Key)
+	}
+	assert.Equal(t, map[string][]string{
+		schemas.AttrBifrostEntityIDs: {"department:d-1", "customer:c-1"},
+		"entity.customer.id":         {"c-1"},
+		"entity.customer":            {"Acme"},
+		"entity.department.id":       {"d-1"},
+		"entity.department":          {"Sales"},
+	}, arrays)
+}
+
+// keyOwnerRecords names the owning record from the live store, and stamps nothing for a key a user
+// or no one owns.
+func TestKeyOwnerRecordsNamesTheOwner(t *testing.T) {
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	require.NoError(t, live.LoadRecords(context.Background(), []livestore.Record{
+		livestore.Rec(live.Collections.Entities, &registry.Entity{Key: registry.EntityKey("department", "d-1"), Type: "department", ID: "d-1", Name: "Sales"}),
+	}))
+	assert.Equal(t, []schemas.EntityRef{{Type: "department", ID: "d-1", Name: "Sales"}}, keyOwnerRecords(live, "department", "d-1"))
+	assert.Nil(t, keyOwnerRecords(live, "user", "u-1"))
+	assert.Nil(t, keyOwnerRecords(live, "", ""))
 }

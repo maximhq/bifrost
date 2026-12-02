@@ -16,6 +16,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 )
 
@@ -108,6 +109,8 @@ type ToolDeps struct {
 	topics TopicLister
 	// clock is the turn's one reading of the time, in the asker's zone.
 	clock time.Time
+	// live names entity types and records for describe_filter_space. Nil leaves the names out.
+	live *livestore.Store
 }
 
 // now is the instant every tool call in a turn measures from, carrying the

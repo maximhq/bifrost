@@ -31,6 +31,12 @@ func parseEntityFilter(args *fasthttp.Args) ([]string, error) {
 	return out, nil
 }
 
+// ParseEntityFilterOrReject reads every entity=<type>:<id> parameter, answering 400 and returning
+// false for a malformed one, for handlers outside this package that take the same filter.
+func ParseEntityFilterOrReject(ctx *fasthttp.RequestCtx) ([]string, bool) {
+	return parseEntityFilterOrReject(ctx)
+}
+
 // parseEntityFilterOrReject is parseEntityFilter for handlers that answer the 400 themselves.
 func parseEntityFilterOrReject(ctx *fasthttp.RequestCtx) ([]string, bool) {
 	entities, err := parseEntityFilter(ctx.QueryArgs())
