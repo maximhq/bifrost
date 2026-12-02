@@ -54,7 +54,8 @@ func ensureRecordType(ctx context.Context, tx *gorm.DB, entityType string) error
 }
 
 // translateConfigOwners turns the owner {type, id} of config.json keys into the owner pair the store
-// keeps, in place.
+// keeps, and gives a record that names no rate limit the governance.rate_limits row naming it as owner,
+// in place, so every mode loads the same holder.
 func translateConfigOwners(gov *configstore.GovernanceConfig) {
 	if gov == nil {
 		return
@@ -66,6 +67,24 @@ func translateConfigOwners(gov *configstore.GovernanceConfig) {
 			vk.OwnerType, vk.OwnerID = &ownerType, &ownerID
 		}
 		vk.Owner = nil
+	}
+	ownedRateLimit := map[string]string{}
+	for _, rl := range gov.RateLimits {
+		if rl.OwnerType != nil && rl.OwnerID != nil && rl.ID != "" {
+			key := *rl.OwnerType + ":" + *rl.OwnerID
+			if _, taken := ownedRateLimit[key]; !taken {
+				ownedRateLimit[key] = rl.ID
+			}
+		}
+	}
+	for i := range gov.Entities {
+		e := &gov.Entities[i]
+		if e.RateLimitRef() != nil {
+			continue
+		}
+		if id, ok := ownedRateLimit[e.Key()]; ok {
+			e.RateLimitID = &id
+		}
 	}
 }
 
@@ -188,8 +207,8 @@ func recordInlineBudgets(record configstore.EntityConfig) []configstoreTables.Ta
 	return out
 }
 
-// deleteDroppedRecordBudgets deletes the budgets a record holds that its declaration no longer names:
-// not inline on it, and not listed in governance.budgets.
+// deleteDroppedRecordBudgets deletes the budgets a record holds that its declaration no longer names
+// and the file does not keep elsewhere (listed in governance.budgets, or inline on another record).
 func deleteDroppedRecordBudgets(ctx context.Context, store configstore.ConfigStore, tx *gorm.DB, record configstore.EntityConfig, inline []configstoreTables.TableBudget, listed map[string]bool) error {
 	var held []string
 	if err := tx.Model(&configstoreTables.TableBudget{}).Where("owner_type = ? AND owner_id = ?", record.Type, record.ID).

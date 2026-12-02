@@ -227,3 +227,41 @@ func TestConfigSyncKeepsSpendWhenARecordIsCalendarAligned(t *testing.T) {
 	_, err = second.ConfigStore.GetBudget(ctx, "team-daily")
 	assert.ErrorIs(t, err, configstore.ErrNotFound, "a budget the record stops declaring is deleted")
 }
+
+// TestConfigSyncMovesABudgetBetweenRecords checks that a budget the file moves from one record to
+// another keeps its row and its spend, now owned by the record that declares it, whatever order the
+// two records appear in.
+func TestConfigSyncMovesABudgetBetweenRecords(t *testing.T) {
+	initTestLogger()
+	ctx := context.Background()
+	for _, order := range []string{"giver first", "taker first"} {
+		t.Run(order, func(t *testing.T) {
+			dir := createTempDir(t)
+			budget := `{"id": "shared", "max_limit": 100, "reset_duration": "1M"}`
+			records := func(giver, taker string) string {
+				a := `{"type": "team", "id": "team-a", "name": "A", "budgets": [` + giver + `]}`
+				b := `{"type": "team", "id": "team-b", "name": "B", "budgets": [` + taker + `]}`
+				if order == "taker first" {
+					a, b = b, a
+				}
+				return `{"entities": [` + a + `, ` + b + `]}`
+			}
+			writeGovernanceConfig(t, dir, records(budget, ""))
+			first, err := LoadConfig(ctx, dir)
+			require.NoError(t, err)
+			require.NoError(t, first.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "shared").
+				UpdateColumn("current_usage", 7.0).Error)
+			first.Close(ctx)
+
+			writeGovernanceConfig(t, dir, records("", budget))
+			second, err := LoadConfig(ctx, dir)
+			require.NoError(t, err)
+			defer second.Close(ctx)
+			moved, err := second.ConfigStore.GetBudget(ctx, "shared")
+			require.NoError(t, err, "the moved budget is not deleted")
+			require.NotNil(t, moved.OwnerID)
+			assert.Equal(t, "team-b", *moved.OwnerID)
+			assert.Equal(t, 7.0, moved.CurrentUsage, "its spend is kept")
+		})
+	}
+}
