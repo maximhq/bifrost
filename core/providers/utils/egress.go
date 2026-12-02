@@ -307,7 +307,9 @@ func netHTTPPool(pool *schemas.ProxyConfig) (func(*http.Request) (*url.URL, erro
 			exits[i] = failingProxy(fmt.Errorf("invalid proxy configuration: pool exit %d (%s) did not set up its proxy", i, exit.Type))
 			continue
 		case proxy == nil:
+			// A direct exit sets up no proxy TLS, so it never supplies the pool's shared settings.
 			exits[i] = func(*http.Request) (*url.URL, error) { return nil, nil }
+			continue
 		default:
 			exits[i] = refuseHTTPSProxy(i, proxy)
 		}

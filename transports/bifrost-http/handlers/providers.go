@@ -2200,7 +2200,8 @@ func restoreRedactedProxySecrets(incoming, stored, storedRedacted *schemas.Proxy
 		exit := &incoming.Exits[i]
 		j := storedExitFor(exit, i, stored, storedRedacted)
 		if j < 0 {
-			if isRedactedEcho(exit.URL) || isRedactedEcho(exit.Username) || isRedactedEcho(exit.Password) || isRedactedEcho(exit.CACertPEM) {
+			// Full env./vault. references are new values, not masked echoes, so they stay valid.
+			if exit.URL.IsMaskedPlaceholder() || exit.Username.IsMaskedPlaceholder() || exit.Password.IsMaskedPlaceholder() || exit.CACertPEM.IsMaskedPlaceholder() {
 				return fmt.Errorf("invalid proxy configuration: pool exit %d sends back a redacted value but is not an unchanged stored exit; send its url and credentials in full", i)
 			}
 			continue
@@ -2231,7 +2232,7 @@ func storedExitFor(exit *schemas.PoolExit, i int, stored, storedRedacted *schema
 		if stored.Exits[j].Type != exit.Type || !stored.Exits[j].URL.IsSet() {
 			continue
 		}
-		if !exit.URL.Equals(storedRedacted.Exits[j].URL) && (exit.URL.IsRedacted() || !exit.URL.Equals(stored.Exits[j].URL)) {
+		if !exit.URL.Equals(storedRedacted.Exits[j].URL) && (exit.URL.IsMaskedPlaceholder() || !exit.URL.Equals(stored.Exits[j].URL)) {
 			continue
 		}
 		if j == i {
@@ -2247,11 +2248,6 @@ func storedExitFor(exit *schemas.PoolExit, i int, stored, storedRedacted *schema
 		return -1
 	}
 	return match
-}
-
-// isRedactedEcho reports whether v is a masked value read back from the API.
-func isRedactedEcho(v *schemas.SecretVar) bool {
-	return v != nil && v.IsRedacted()
 }
 
 // keepStoredPoolExits keeps the stored strategy and exits when an update names a pool without

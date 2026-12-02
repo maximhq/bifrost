@@ -429,3 +429,21 @@ func assertPoolExitPicks(t *testing.T, proxy func(*http.Request) (*url.URL, erro
 		t.Fatalf("picks failed with %v, want one error containing %q", errs, wantErr)
 	}
 }
+
+// The pool's shared proxy TLS comes from an exit that sets up a proxy, not from a direct exit
+// listed first, which builds no TLS of its own.
+func TestNetHTTPPoolTakesSharedTLSFromAProxiedExit(t *testing.T) {
+	tlsProxy := proxytest.NewHTTPSRecorder(t, "tls")
+	ca := schemas.NewSecretVar(tlsProxy.CAPEM)
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.NoProxy, CACertPEM: ca},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://a.example:3128"), CACertPEM: ca},
+	}}
+	_, targetTLS, _, err := NetHTTPProxyWithHopTLS(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if targetTLS == nil || targetTLS.RootCAs == nil {
+		t.Fatalf("targetTLS = %+v, want the exits' shared CA", targetTLS)
+	}
+}

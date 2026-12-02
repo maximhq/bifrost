@@ -4587,6 +4587,21 @@ func TestRestoreRedactedProxySecretsMatchesExitsByURL(t *testing.T) {
 	if err := restoreRedactedProxySecrets(repointed, stored, storedRedacted); err == nil || !strings.Contains(err.Error(), "pool exit 0") {
 		t.Fatalf("err = %v, want exit 0 refused", err)
 	}
+
+	// A new exit given in full with env references is a new value, not a masked echo.
+	t.Setenv("POOL_EXIT_C_URL", "http://exit-c.example:3128")
+	t.Setenv("POOL_EXIT_C_PASSWORD", "password-c")
+	added := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		storedRedacted.Exits[0],
+		storedRedacted.Exits[1],
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("env.POOL_EXIT_C_URL"), Password: schemas.NewSecretVar("env.POOL_EXIT_C_PASSWORD")},
+	}}
+	if err := restoreRedactedProxySecrets(added, stored, storedRedacted); err != nil {
+		t.Fatalf("an exit given with env references was refused: %v", err)
+	}
+	if got := added.Exits[2].Password.GetValue(); got != "password-c" {
+		t.Fatalf("new exit password = %q, want the env value", got)
+	}
 }
 
 // A save that names a pool without its exits (the dashboard) keeps the stored exits and
