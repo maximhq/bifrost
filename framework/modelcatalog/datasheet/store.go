@@ -62,6 +62,8 @@ type Store struct {
 	mu                     sync.RWMutex
 	pricingData            *livestore.Table[string, configstoreTables.TableModelPricing] // model|provider|mode → row
 	baseModelIndex         *livestore.Table[string, string]                              // model → canonical base name
+	capabilityKeys         *livestore.Table[string, string]                              // model|provider| without a chat/responses/completion row → key its lookup picks
+	familyKeys             *livestore.Table[string, string]                              // EncodeKey(base model, provider) → key a family lookup picks
 	supportedResponseTypes *livestore.Table[string, []string]                            // model → [chat_completion, responses, …]
 	supportedParams        *livestore.Table[string, []string]                            // model → [temperature, top_p, …]
 	modelParameterKeys     slot[[]string]                                                // usable parameter rows, including empty allowlists
@@ -390,74 +392,96 @@ func (s *Store) IsTextCompletionSupported(model string, provider schemas.ModelPr
 
 // --- Private capability helpers (caller holds mu) ---
 
+// capabilityModes are the modes a capability lookup prefers, in order. Every other mode ranks
+// after them.
+var capabilityModes = [...]string{
+	normalizeRequestType(schemas.ChatCompletionRequest),
+	normalizeRequestType(schemas.ResponsesRequest),
+	normalizeRequestType(schemas.TextCompletionRequest),
+}
+
 func (s *Store) capabilityEntryForExactUnsafe(model string, provider schemas.ModelProvider) *Entry {
-	preferredModes := []schemas.RequestType{
-		schemas.ChatCompletionRequest,
-		schemas.ResponsesRequest,
-		schemas.TextCompletionRequest,
-	}
-	for _, mode := range preferredModes {
-		key := makeKeyNormalized(model, string(provider), normalizeRequestType(mode))
-		if pricing, ok := s.pricingData.Get(key); ok {
+	for _, mode := range capabilityModes {
+		if pricing, ok := s.pricingData.Get(makeKeyNormalized(model, string(provider), mode)); ok {
 			return convertTablePricingToEntry(&pricing)
 		}
 	}
-
-	prefix := makeKeyNormalized(model, string(provider), "")
-	var matchingKeys []string
-	for key := range tableEntries(s.pricingData) {
-		if strings.HasPrefix(key, prefix) {
-			matchingKeys = append(matchingKeys, key)
-		}
+	key, ok := s.capabilityKeys.Get(makeKeyNormalized(model, string(provider), ""))
+	if !ok {
+		return nil
 	}
-	return s.selectCapabilityEntryFromKeysUnsafe(matchingKeys)
+	return s.capabilityEntryForKeyUnsafe(key)
 }
 
 func (s *Store) capabilityEntryForFamilyUnsafe(baseModel string, provider schemas.ModelProvider) *Entry {
 	if baseModel == "" {
 		return nil
 	}
-	var matchingKeys []string
-	for key, pricing := range tableEntries(s.pricingData) {
-		if normalizeProvider(pricing.Provider) != string(provider) {
-			continue
-		}
-		if s.baseModelNameUnsafe(pricing.Model) != baseModel {
-			continue
-		}
-		matchingKeys = append(matchingKeys, key)
-	}
-	return s.selectCapabilityEntryFromKeysUnsafe(matchingKeys)
-}
-
-func (s *Store) selectCapabilityEntryFromKeysUnsafe(matchingKeys []string) *Entry {
-	if len(matchingKeys) == 0 {
+	key, ok := s.familyKeys.Get(livestore.EncodeKey(baseModel, string(provider)))
+	if !ok {
 		return nil
 	}
-	preferredModes := []string{
-		normalizeRequestType(schemas.ChatCompletionRequest),
-		normalizeRequestType(schemas.ResponsesRequest),
-		normalizeRequestType(schemas.TextCompletionRequest),
+	return s.capabilityEntryForKeyUnsafe(key)
+}
+
+// capabilityEntryForKeyUnsafe returns the entry of the pricing row under key, nil when there is
+// none.
+func (s *Store) capabilityEntryForKeyUnsafe(key string) *Entry {
+	pricing, ok := s.pricingData.Get(key)
+	if !ok {
+		return nil
 	}
-	for _, mode := range preferredModes {
-		var modeMatches []string
-		for _, key := range matchingKeys {
-			parts := strings.SplitN(key, "|", 3)
-			if len(parts) != 3 || parts[2] != mode {
-				continue
-			}
-			modeMatches = append(modeMatches, key)
-		}
-		if len(modeMatches) == 0 {
-			continue
-		}
-		slices.Sort(modeMatches)
-		pricing := lookup(s.pricingData, modeMatches[0])
-		return convertTablePricingToEntry(&pricing)
-	}
-	slices.Sort(matchingKeys)
-	pricing := lookup(s.pricingData, matchingKeys[0])
 	return convertTablePricingToEntry(&pricing)
+}
+
+// capabilityKeyRank ranks a pricing key by its mode: the mode's index in capabilityModes, or
+// len(capabilityModes) for any other mode.
+func capabilityKeyRank(key string) int {
+	_, rest, _ := strings.Cut(key, "|")
+	_, mode, ok := strings.Cut(rest, "|")
+	if !ok {
+		return len(capabilityModes)
+	}
+	if i := slices.Index(capabilityModes[:], mode); i >= 0 {
+		return i
+	}
+	return len(capabilityModes)
+}
+
+// capabilityKeyBefore reports whether a capability lookup picks key over current: the key whose
+// mode ranks first, then the alphabetically first key.
+func capabilityKeyBefore(key, current string) bool {
+	rankKey, rankCurrent := capabilityKeyRank(key), capabilityKeyRank(current)
+	return rankKey < rankCurrent || (rankKey == rankCurrent && key < current)
+}
+
+// rebuildCapabilityIndexUnsafe refills capabilityKeys and familyKeys from pricingData, so a
+// capability lookup that misses the preferred modes reads one entry instead of walking every row.
+// capabilityKeys holds, for each model and provider with no chat, responses or text-completion
+// row, its alphabetically first key; familyKeys holds, for each base model and provider, the key
+// of the family's rows that capabilityKeyBefore puts first. baseModelIndex must already hold this
+// rebuild's base models. Caller MUST hold s.mu write-lock.
+func (s *Store) rebuildCapabilityIndexUnsafe() {
+	byModel := make(map[string]string)
+	byFamily := make(map[string]string)
+	pick := func(index map[string]string, indexKey, key string) {
+		if current, ok := index[indexKey]; !ok || capabilityKeyBefore(key, current) {
+			index[indexKey] = key
+		}
+	}
+	for key, pricing := range tableEntries(s.pricingData) {
+		if i := strings.LastIndexByte(key, '|'); i >= 0 {
+			pick(byModel, key[:i+1], key)
+		}
+		pick(byFamily, livestore.EncodeKey(s.baseModelNameUnsafe(pricing.Model), normalizeProvider(pricing.Provider)), key)
+	}
+	for prefix, key := range byModel {
+		if capabilityKeyRank(key) < len(capabilityModes) {
+			delete(byModel, prefix)
+		}
+	}
+	fillTable(s.capabilityKeys, byModel)
+	fillTable(s.familyKeys, byFamily)
 }
 
 // NewTestStore constructs a minimal Store for unit tests without I/O, over a live store of its
@@ -548,7 +572,9 @@ func pricingRowBeats(row, current configstoreTables.TableModelPricing) bool {
 // --- Internal: rebuild the datasheet view from current pricingData ---
 
 // rebuildDatasheetViewUnsafe regenerates baseModelIndex, datasheetByProvider,
-// and deprecatedByProvider from rows. Caller MUST hold s.mu write-lock.
+// and deprecatedByProvider from rows, then the capability indexes from
+// pricingData. Every write to pricingData ends here, so the indexes never lag
+// it. Caller MUST hold s.mu write-lock.
 func (s *Store) rebuildDatasheetViewUnsafe(rows []configstoreTables.TableModelPricing) {
 	s.baseModelIndex.Flush()
 	providerModels := make(map[schemas.ModelProvider]map[string]struct{})
@@ -595,6 +621,7 @@ func (s *Store) rebuildDatasheetViewUnsafe(rows []configstoreTables.TableModelPr
 		s.deprecatedByProvider.Put(provider, models)
 	}
 
+	s.rebuildCapabilityIndexUnsafe()
 	s.writeGen.Add(1)
 }
 
