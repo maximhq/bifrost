@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,6 +55,35 @@ func TestBuildServer_ToolsAndInstructions(t *testing.T) {
 	require.ErrorContains(t, err, "no tools")
 }
 
+// oneClientAccount serves one MCP client's configuration to the core manager, the way a gateway's
+// account serves its configured clients. It answers nothing else, so only its MCP methods may be
+// called.
+type oneClientAccount struct {
+	schemas.Account
+	client *schemas.MCPClientConfig
+}
+
+// GetConfiguredMCPClients lists the one client's ID.
+func (a oneClientAccount) GetConfiguredMCPClients() ([]string, error) {
+	return []string{a.client.ID}, nil
+}
+
+// GetConfigForMCPClient returns the client when the ID is its own.
+func (a oneClientAccount) GetConfigForMCPClient(id string) (*schemas.MCPClientConfig, error) {
+	if id != a.client.ID {
+		return nil, errors.New("MCP client is not configured")
+	}
+	return a.client, nil
+}
+
+// GetConfigForMCPClientByName returns the client when the name is its own.
+func (a oneClientAccount) GetConfigForMCPClientByName(name string) (*schemas.MCPClientConfig, error) {
+	if name != a.client.Name {
+		return nil, errors.New("MCP client is not configured")
+	}
+	return a.client, nil
+}
+
 func TestFactory_EndToEndThroughCoreManager(t *testing.T) {
 	var got struct {
 		path, query, auth, static string
@@ -66,7 +96,6 @@ func TestFactory_EndToEndThroughCoreManager(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	manager := coremcp.NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: Factory()}, nil, nil, nil)
 	config := &schemas.MCPClientConfig{
 		ID:             "petstore-id",
 		Name:           "petstore",
@@ -80,7 +109,8 @@ func TestFactory_EndToEndThroughCoreManager(t *testing.T) {
 			SecurityCredentials: map[string]schemas.MCPOpenAPICredential{"ApiKeyAuth": {Value: schemas.NewSecretVar("k-123")}},
 		},
 	}
-	require.NoError(t, manager.AddClient(context.Background(), config))
+	manager := coremcp.NewMCPManager(context.Background(), schemas.MCPConfig{InProcessServerFactory: Factory()}, oneClientAccount{client: config}, nil, nil, nil)
+	require.NoError(t, manager.AddClient(context.Background(), config.ID))
 	t.Cleanup(func() { _ = manager.RemoveClient(config.ID) })
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -122,6 +152,29 @@ func TestFactory_SpecURLAndFile(t *testing.T) {
 	srv, err = Factory(WithConfigDir(dir))(context.Background(), &schemas.MCPClientConfig{Name: "f", OpenAPIConfig: &schemas.MCPOpenAPIConfig{SpecFile: str("spec.yaml")}}, deps)
 	require.NoError(t, err)
 	assert.NotNil(t, srv)
+}
+
+// TestFactory_SpecURLUsesSpecHTTPClient: spec_url is fetched with deps.SpecHTTPClient
+// when core supplies one (an aws_sigv4 client's unsigned client), never with the
+// signing HTTPClient the upstream calls use.
+func TestFactory_SpecURLUsesSpecHTTPClient(t *testing.T) {
+	specServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(fixture(t, "petstore-3.1.json"))
+	}))
+	t.Cleanup(specServer.Close)
+	var viaSpec, viaAPI atomic.Int32
+	counting := func(n *atomic.Int32) *http.Client {
+		inner := specServer.Client().Transport
+		return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			n.Add(1)
+			return inner.RoundTrip(r)
+		})}
+	}
+	deps := schemas.InProcessServerDeps{HTTPClient: counting(&viaAPI), SpecHTTPClient: counting(&viaSpec)}
+	_, err := Factory()(context.Background(), &schemas.MCPClientConfig{Name: "u", OpenAPIConfig: &schemas.MCPOpenAPIConfig{SpecURL: str(specServer.URL + "/openapi.json")}}, deps)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), viaSpec.Load())
+	assert.Zero(t, viaAPI.Load(), "the spec must not be fetched with the upstream client")
 }
 
 // TestFactory_SpecFetchTimeoutScalesWithLimit: the connect-time spec_url fetch
