@@ -192,7 +192,7 @@ function routeAssertLines(sid, step, jsNameOf) {
       "if (pm.response.code !== 200) { throw new Error('route status ' + pm.response.code + ' body ' + pm.response.text()); }",
       "var body = pm.response.json();",
       step.endpoint === "typesafe-systemone"
-        ? "if (!body.answers || Object.keys(body.answers).length !== 1 || !body.answers.is_frustrated || body.answers.is_frustrated.type !== 'noul' || typeof body.answers.is_frustrated.noul !== 'number') { throw new Error('not one noul answer with a numeric noul: ' + pm.response.text()); }"
+        ? "if (!body.answers || Object.keys(body.answers).length !== 1 || !body.answers.is_frustrated || body.answers.is_frustrated.type !== 'noul' || typeof body.answers.is_frustrated.noul !== 'number' || body.answers.is_frustrated.noul < 0 || body.answers.is_frustrated.noul > 1) { throw new Error('not one noul answer with a noul in [0, 1]: ' + pm.response.text()); }"
         : "if (!Array.isArray(body.answers) || body.answers.length !== 1 || body.answers[0].type !== 'predicate') { throw new Error('not one predicate answer: ' + pm.response.text()); }",
       "var served = pm.response.headers.get('x-bifrost-routing-info-provider');",
     ];
@@ -264,8 +264,10 @@ function routeAssertLines(sid, step, jsNameOf) {
   const lines = [
     `if (pm.response.code !== ${step.expectStatus}) { throw new Error('expected status ${step.expectStatus} got ' + pm.response.code + ' body ' + pm.response.text()); }`,
     "var body = pm.response.json();",
-    // /typesafe answers errors in Typesafe's native {"detail": {"message"}} shape.
-    "var msg = (body.error && (body.error.message || body.error)) || (body.detail && body.detail.message) || body.message || '';",
+    // /typesafe answers errors in Typesafe's native {"detail": {"message"}} shape; every other route in Bifrost's.
+    step.endpoint === "typesafe-systemone"
+      ? "var msg = (body.detail && body.detail.message) || '';"
+      : "var msg = (body.error && (body.error.message || body.error)) || body.message || '';",
   ];
   if (step.expectErrorSubstr) {
     // Run variables such as {{run_id}} are not substituted inside script source, so resolve them here.
@@ -1445,6 +1447,7 @@ const SCENARIOS = [
       { type: "addProvider", ref: "b", allowedRequests: { list_models: true, decisions: false, responses: true }, keys: [key({ id: "kb", models: ["catwiring-dem-{{run_id}}"], aliases: { "catwiring-dem-{{run_id}}": "gpt-4o-mini" } })] },
       { type: "route", endpoint: "decisions", model: "catwiring-dem-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions without emulation: B cannot answer, A serves" },
       { type: "route", endpoint: "decisions", model: "catwiring-dem-{{run_id}}", bareModel: true, useVk: false, headers: [{ key: "x-bf-compat", value: '["convert_decision_to_responses"]' }], expectStatus: 400, expectErrorSubstr: "decision model catwiring-dem-{{run_id}} is served by more than one provider (", expectCandidateRefs: ["self", "b"], label: "/v1/decisions with the emulation override: B can answer through Responses, so the bare alias is ambiguous" },
+      { type: "route", endpoint: "decisions", model: "catwiring-dem-{{run_id}}", bareModel: true, useVk: false, expectStatus: 200, expectProviderOneOf: ["self"], expectKeyId: "ka", expectIsFallback: false, label: "/v1/decisions without the override again: emulation is off for the next request, A serves" },
       { type: "cleanup" },
     ],
   },
