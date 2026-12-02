@@ -2073,6 +2073,50 @@ func TestUpdateConfig_MCPClientMetadataURL(t *testing.T) {
 	assert.Empty(t, cfg.GetMCPClientMetadataURL())
 }
 
+// TestUpdateConfig_MCPOAuthClientIdentity pins persistence, partial-update semantics, and validation of
+// the client_name, client_uri and logo_uri Bifrost presents to upstream MCP authorization servers.
+func TestUpdateConfig_MCPOAuthClientIdentity(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(store, configtables.MCPServerAuthModeHeaders, false)
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	branded := oauth2.ClientIdentity{Name: "Acme AI Gateway", URI: "https://acme.example.com", LogoURI: "https://acme.example.com/logo.png"}
+
+	set := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_client_name":"  Acme AI Gateway ","mcp_oauth_client_uri":"https://acme.example.com","mcp_oauth_logo_uri":"https://acme.example.com/logo.png"}}`)
+	h.updateConfig(set)
+	require.Equal(t, fasthttp.StatusOK, set.Response.StatusCode(), string(set.Response.Body()))
+	assert.Equal(t, branded, cfg.GetMCPOAuthClientIdentity())
+	persisted, err := store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	assert.Equal(t, "Acme AI Gateway", persisted.MCPOAuthClientName, "surrounding whitespace is trimmed")
+	assert.Equal(t, "https://acme.example.com", persisted.MCPOAuthClientURI)
+	assert.Equal(t, "https://acme.example.com/logo.png", persisted.MCPOAuthLogoURI)
+
+	omitted := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(omitted)
+	require.Equal(t, fasthttp.StatusOK, omitted.Response.StatusCode(), string(omitted.Response.Body()))
+	assert.Equal(t, branded, cfg.GetMCPOAuthClientIdentity(), "omitted fields keep the stored values")
+
+	// The accepted shapes are tabled in lib's TestMCPOAuthClientIdentityPolicy; here, a refusal is a 400
+	// that names the setting and leaves the stored values.
+	for field, value := range map[string]string{
+		"mcp_oauth_client_name": strings.Repeat("a", 256),
+		"mcp_oauth_client_uri":  "http://acme.example.com",
+		"mcp_oauth_logo_uri":    "acme.example.com/logo.png",
+	} {
+		rejected := putConfigCtx(fmt.Sprintf(`{"client_config":{"log_retention_days":8,%q:%q}}`, field, value))
+		h.updateConfig(rejected)
+		require.Equal(t, fasthttp.StatusBadRequest, rejected.Response.StatusCode(), field)
+		require.Contains(t, string(rejected.Response.Body()), field)
+		assert.Equal(t, branded, cfg.GetMCPOAuthClientIdentity(), "a rejected %s leaves the stored values", field)
+	}
+
+	cleared := putConfigCtx(`{"client_config":{"log_retention_days":8,"mcp_oauth_client_name":"","mcp_oauth_client_uri":null,"mcp_oauth_logo_uri":""}}`)
+	h.updateConfig(cleared)
+	require.Equal(t, fasthttp.StatusOK, cleared.Response.StatusCode(), string(cleared.Response.Body()))
+	assert.Equal(t, oauth2.ClientIdentity{}, cfg.GetMCPOAuthClientIdentity())
+}
+
 // TestUpdateConfigRejectsPrivateSkillsURLComponents prevents public catalogs from exposing URL credentials.
 func TestUpdateConfigRejectsPrivateSkillsURLComponents(t *testing.T) {
 	SetLogger(&mockLogger{})

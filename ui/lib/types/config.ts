@@ -990,6 +990,10 @@ export interface CoreConfig {
 	header_filter_config?: GlobalHeaderFilterConfig;
 	mcp_external_client_url?: SecretVar;
 	mcp_client_metadata_url?: SecretVar;
+	// How Bifrost names itself to upstream MCP authorization servers; empty uses the defaults.
+	mcp_oauth_client_name?: string;
+	mcp_oauth_client_uri?: string;
+	mcp_oauth_logo_uri?: string;
 	skills_external_client_url?: SecretVar;
 	a2a_external_client_url?: SecretVar;
 	a2a_store_raw_request_response?: boolean;

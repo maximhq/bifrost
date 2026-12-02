@@ -373,6 +373,21 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_client_metadata_url %v", err))
 		return
 	}
+	payload.ClientConfig.MCPOAuthClientName = strings.TrimSpace(payload.ClientConfig.MCPOAuthClientName)
+	payload.ClientConfig.MCPOAuthClientURI = strings.TrimSpace(payload.ClientConfig.MCPOAuthClientURI)
+	payload.ClientConfig.MCPOAuthLogoURI = strings.TrimSpace(payload.ClientConfig.MCPOAuthLogoURI)
+	if err := lib.ValidateMCPOAuthClientName(payload.ClientConfig.MCPOAuthClientName); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_oauth_client_name %v", err))
+		return
+	}
+	if err := lib.ValidateMCPOAuthClientLink(payload.ClientConfig.MCPOAuthClientURI); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_oauth_client_uri %v", err))
+		return
+	}
+	if err := lib.ValidateMCPOAuthClientLink(payload.ClientConfig.MCPOAuthLogoURI); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("mcp_oauth_logo_uri %v", err))
+		return
+	}
 	if err := configstore.ValidatePublicBaseURL(payload.ClientConfig.SkillsExternalClientURL.GetValue()); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("skills_external_client_url %v", err))
 		return
@@ -1053,6 +1068,16 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 	if _, present := clientConfigFields["mcp_client_metadata_url"]; present {
 		updatedConfig.MCPClientMetadataURL = payload.ClientConfig.MCPClientMetadataURL
+	}
+	// Copied only when sent, so a partial save keeps them; an empty value or null restores the default.
+	if _, present := clientConfigFields["mcp_oauth_client_name"]; present {
+		updatedConfig.MCPOAuthClientName = payload.ClientConfig.MCPOAuthClientName
+	}
+	if _, present := clientConfigFields["mcp_oauth_client_uri"]; present {
+		updatedConfig.MCPOAuthClientURI = payload.ClientConfig.MCPOAuthClientURI
+	}
+	if _, present := clientConfigFields["mcp_oauth_logo_uri"]; present {
+		updatedConfig.MCPOAuthLogoURI = payload.ClientConfig.MCPOAuthLogoURI
 	}
 	if _, present := clientConfigFields["skills_external_client_url"]; present {
 		updatedConfig.SkillsExternalClientURL = payload.ClientConfig.SkillsExternalClientURL
