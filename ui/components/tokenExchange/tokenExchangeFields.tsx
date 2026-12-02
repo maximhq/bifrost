@@ -151,7 +151,7 @@ interface TokenExchangeFieldsProps {
 	gridClassName?: string;
 }
 
-/** Audience/Exchange Client ID/Exchange Client Secret/Authorization Server URL/Scopes fields, shared by the MCP create form and edit sheet. */
+/** Audience/Exchange Client ID/Exchange Client Secret/Authorization Server URL/Scopes fields, shared by the MCP create form and edit sheet and the agent sheet. */
 export function TokenExchangeFields({
 	control,
 	fieldPrefix = "token_exchange",

@@ -1451,6 +1451,11 @@
 			"typePlaceholder": "Seleziona il tipo di autenticazione",
 			"typeOauthClientCredentials": "Credenziali client OAuth 2.0",
 			"requiredByCard": "Richiesto dalla card",
+			"typeTokenExchange": "Scambio di token (per conto dell'utente)",
+			"tokenExchangeAudienceTooltip": "L'identificatore di risorsa con cui questo agente è registrato presso il tuo provider di identità. I token scambiati sono limitati a questo ambito.",
+			"tokenExchangeDedicatedAppDesc": "Un'app separata del provider di identità, limitata solo a questo agente. Consigliata per la maggior parte dei provider.",
+			"tokenExchangeEvictWarning": "La modifica di qualsiasi campo di scambio token rimuove immediatamente tutti i token scambiati memorizzati nella cache per questo agente. La chiamata successiva di ogni chiamante scambia un nuovo token.",
+			"tokenExchangeResourceClientIdPlaceholder": "Il client ID di Bifrost registrato presso il server di autorizzazione dell'agente",
 			"extraHeaders": "Header aggiuntivi"
 		},
 		"filterSidebar": {
@@ -1544,6 +1549,7 @@
 			"keepConfiguredHelp": "Se entrambe usano lo stesso header, mantieni la credenziale configurata dell'agente. Inoltra l'autenticazione Bifrost in ingresso sugli altri header.",
 			"useIncoming": "Usa l'autenticazione Bifrost in ingresso",
 			"useIncomingHelp": "Se entrambe usano lo stesso header, sostituisci la credenziale configurata con l'autenticazione Bifrost in ingresso. Per gli agenti che chiamano Bifrost per il traffico LLM o MCP, questo mantiene l'utilizzo attribuito al chiamante originale.",
+			"overrideUnavailableTokenExchange": "Non disponibile con lo scambio di token: l'agente riceve sempre il token scambiato, mai il token del provider di identità del chiamante.",
 			"callerHeaders": "Header del chiamante",
 			"callerHeadersHelp": "Scegli quali header del chiamante raggiungono l'agente. Le credenziali inviate da Bifrost stesso e l'header A2A-Extensions non vengono mai filtrati.",
 			"callerHeadersAll": "Inoltro predefinito",

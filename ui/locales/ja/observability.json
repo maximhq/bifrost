@@ -1444,6 +1444,11 @@
 			"typePlaceholder": "認証タイプを選択",
 			"typeOauthClientCredentials": "OAuth 2.0 クライアントクレデンシャル",
 			"requiredByCard": "カードで必須",
+			"typeTokenExchange": "トークン交換（委任による）",
+			"tokenExchangeAudienceTooltip": "このエージェントがアイデンティティプロバイダーに登録されているリソース識別子。交換されたトークンはそれにスコープされます。",
+			"tokenExchangeDedicatedAppDesc": "このエージェントのみに限定された、別のアイデンティティプロバイダーアプリ。ほとんどのプロバイダーには推奨されます。",
+			"tokenExchangeEvictWarning": "トークン交換のフィールドを変更すると、このエージェント用にキャッシュされた交換済みトークンはすべて直ちに破棄されます。各呼び出し元の次の呼び出しで新しいトークンが交換されます。",
+			"tokenExchangeResourceClientIdPlaceholder": "エージェントの認可サーバーに登録された Bifrost のクライアント ID",
 			"extraHeaders": "追加ヘッダー"
 		},
 		"filterSidebar": {
@@ -1537,6 +1542,7 @@
 			"keepConfiguredHelp": "両方が同じヘッダーを使用する場合は、エージェントに設定済みの認証情報を維持します。それ以外のヘッダーでは、受信した Bifrost 認証を転送します。",
 			"useIncoming": "受信した Bifrost 認証を使用",
 			"useIncomingHelp": "両方が同じヘッダーを使用する場合は、設定済みの認証情報を受信した Bifrost 認証に置き換えます。LLMやMCPのトラフィックで Bifrost を呼び出すエージェントの場合、使用量が元の呼び出し元に紐づいたままになります。",
+			"overrideUnavailableTokenExchange": "トークン交換では使用できません。エージェントは常に交換後のトークンを受け取り、呼び出し元のアイデンティティプロバイダーのトークンを受け取ることはありません。",
 			"callerHeaders": "呼び出し元ヘッダー",
 			"callerHeadersHelp": "呼び出し元のどのヘッダーをエージェントに届けるかを選択します。Bifrost 自身が送信する認証情報と A2A-Extensions ヘッダーはフィルタリングされません。",
 			"callerHeadersAll": "既定の転送",

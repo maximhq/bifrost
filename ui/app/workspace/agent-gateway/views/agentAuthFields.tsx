@@ -1,3 +1,9 @@
+import {
+	TokenExchangeFields,
+	tokenExchangeProfileFormValues,
+	tokenExchangeUpdatePayload,
+} from "@/components/tokenExchange/tokenExchangeFields";
+import { Form } from "@/components/ui/form";
 import { HeadersTable } from "@/components/ui/headersTable";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -5,8 +11,12 @@ import { SecretVarInput } from "@/components/ui/secretVarInput";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import type { AgentAuthType, AgentOAuthConfig, AgentTLSConfig, AgentUpstreamAuth } from "@/lib/types/agents";
-import type { SecretVar } from "@/lib/types/schemas";
+import type { TokenExchangeConfig } from "@/lib/types/mcp";
+import { type AgentTokenExchangeForm, type SecretVar } from "@/lib/types/schemas";
+import { parseArrayFromText } from "@/lib/utils/array";
 import type { ParseKeys, TFunction } from "i18next";
+import { Info } from "lucide-react";
+import { type UseFormReturn, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 
 export const emptySecret = (): SecretVar => ({ value: "", ref: "" });
@@ -16,6 +26,7 @@ const AUTH_TYPE_LABEL_KEYS: Record<AgentAuthType, ParseKeys<"observability">> = 
 	none: "agentGateway.authFields.typeNone",
 	headers: "agentGateway.authFields.typeHeaders",
 	oauth: "agentGateway.authFields.typeOauth",
+	token_exchange: "agentGateway.authFields.typeTokenExchange",
 };
 
 export function hasTLS(tls?: AgentTLSConfig): boolean {
@@ -37,6 +48,7 @@ export function normalizeAuth(auth: AgentUpstreamAuth): AgentUpstreamAuth | unde
 		type: auth.type,
 		headers: Object.keys(auth.headers ?? {}).length ? auth.headers : undefined,
 		oauth: auth.type === "oauth" ? auth.oauth : undefined,
+		token_exchange: auth.type === "token_exchange" ? auth.token_exchange : undefined,
 		security_schemes: auth.security_schemes?.length ? auth.security_schemes : undefined,
 		advanced: auth.advanced || undefined,
 		tls,
@@ -172,18 +184,136 @@ function OAuthFields({ value, onChange }: { value: AgentOAuthConfig; onChange: (
 	);
 }
 
+/** agentTokenExchangeFormValues seeds the token-exchange form from a stored config, whose secrets arrive masked. */
+export function agentTokenExchangeFormValues(te?: TokenExchangeConfig): AgentTokenExchangeForm {
+	return {
+		token_exchange: {
+			audience: te?.audience ?? "",
+			use_idp_credentials: te?.use_idp_credentials,
+			client_id: te?.client_id,
+			client_secret: te?.client_secret,
+			authorization_server_url: te?.authorization_server_url,
+			...tokenExchangeProfileFormValues(te),
+		},
+	};
+}
+
+/**
+ * agentTokenExchangePayload returns the token_exchange block of runtime_auth.
+ * The server replaces runtime_auth whole, so every field is sent; masked secrets
+ * sent back as received keep their stored values.
+ */
+export function agentTokenExchangePayload(values: AgentTokenExchangeForm, scopesText: string): TokenExchangeConfig {
+	return tokenExchangeUpdatePayload(values.token_exchange, parseArrayFromText(scopesText));
+}
+
+/**
+ * offersTokenExchange reports whether runtime auth offers the token_exchange type:
+ * only Bifrost Enterprise with a configured identity provider performs the
+ * exchange, and an auth already on token_exchange keeps it so its type still shows.
+ */
+export function offersTokenExchange(auth: AgentUpstreamAuth, isEnterprise: boolean, idpConfigured: boolean): boolean {
+	return (isEnterprise && idpConfigured) || auth.type === "token_exchange";
+}
+
+/** canForwardedCredentialOverrideAuth is false for token exchange: the caller's identity-provider token must never reach the agent. */
+export function canForwardedCredentialOverrideAuth(auth: AgentUpstreamAuth): boolean {
+	return auth.type !== "token_exchange";
+}
+
+export function AgentTokenExchangeFields({
+	form,
+	scopesText,
+	onScopesTextChange,
+	isEntraIdp,
+	showEvictWarning = false,
+	disabled,
+}: {
+	form: UseFormReturn<AgentTokenExchangeForm>;
+	scopesText: string;
+	onScopesTextChange: (value: string) => void;
+	isEntraIdp: boolean;
+	showEvictWarning?: boolean;
+	disabled?: boolean;
+}) {
+	const { t } = useTranslation("observability");
+	const { t: tMcp } = useTranslation("mcp");
+	const testIdPrefix = "agent-runtime-token-exchange";
+	// With id_jag, Audience names the upstream authorization server, not a resource at the identity provider.
+	const isIDJAG = useWatch({ control: form.control, name: "token_exchange.profile" }) === "id_jag";
+	return (
+		<Form {...form}>
+			<TokenExchangeFields
+				control={form.control}
+				testIdPrefix={testIdPrefix}
+				idPrefix={testIdPrefix}
+				disabled={disabled}
+				beforeFields={
+					showEvictWarning && (
+						<div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+							<Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+							<p>{t("agentGateway.authFields.tokenExchangeEvictWarning")}</p>
+						</div>
+					)
+				}
+				audienceLabel={tMcp("registry.form.audience")}
+				audienceTooltip={
+					isIDJAG
+						? undefined
+						: isEntraIdp
+							? tMcp("registry.form.audienceTooltipEntra")
+							: t("agentGateway.authFields.tokenExchangeAudienceTooltip")
+				}
+				audienceTestId={`${testIdPrefix}-audience-input`}
+				audiencePlaceholder="api://my-agent" // i18n-ignore: example identifier
+				useIdPCredentialsLabel={tMcp("registry.form.exchangeApplication")}
+				useIdPCredentialsDedicatedDescription={t("agentGateway.authFields.tokenExchangeDedicatedAppDesc")}
+				useIdPCredentialsIdPDescription={tMcp("registry.form.idpAppDesc")}
+				useIdPCredentialsRequiredWarning={isEntraIdp && tMcp("registry.sheet.entraDedicatedWarningEdit")}
+				clientIdLabel={tMcp("registry.form.exchangeClientId")}
+				clientIdPlaceholder={tMcp("registry.form.exchangeClientIdPlaceholder")}
+				clientIdTestId={`${testIdPrefix}-client-id-input`}
+				clientIdRedactNonEnvValue={false}
+				clientSecretLabel={tMcp("registry.sheet.exchangeClientSecret")}
+				clientSecretPlaceholder="env.EXCHANGE_CLIENT_SECRET" // i18n-ignore: environment variable reference
+				clientSecretHelperText={tMcp("registry.form.omitPublicClients")}
+				clientSecretTestId={`${testIdPrefix}-client-secret-input`}
+				clientSecretMaskNonEnvValue={true}
+				clientSecretRedactNonEnvValue={false}
+				authServerUrlLabel={tMcp("registry.sheet.authServerUrl")}
+				authServerUrlHelperText={tMcp("registry.sheet.authServerUrlBlankSso")}
+				authServerUrlTestId={`${testIdPrefix}-authorization-server-url-input`}
+				resourceClientIdPlaceholder={t("agentGateway.authFields.tokenExchangeResourceClientIdPlaceholder")}
+				scopes={{
+					variant: "input",
+					value: scopesText,
+					onChange: onScopesTextChange,
+					label: t("agentGateway.authFields.scopes"),
+					helperText: isEntraIdp ? tMcp("registry.sheet.scopesOfflineAccess") : tMcp("registry.oauthFields.commaSeparated"),
+					testId: `${testIdPrefix}-scopes-input`,
+				}}
+			/>
+		</Form>
+	);
+}
+
 export function AuthFields({
 	value,
 	onChange,
 	readOnlyAuth = false,
 	disabled = false,
 	requiredHeaderKeys = [],
+	tokenExchangeFields,
+	testIdPrefix,
 }: {
 	value: AgentUpstreamAuth;
 	onChange: (next: AgentUpstreamAuth) => void;
 	readOnlyAuth?: boolean;
 	disabled?: boolean;
 	requiredHeaderKeys?: string[];
+	/** Fields of the token_exchange type; the type is offered only when they are given. */
+	tokenExchangeFields?: React.ReactNode;
+	testIdPrefix?: string;
 }) {
 	const { t } = useTranslation("observability");
 	const changeKind = (type: AgentAuthType) =>
@@ -200,13 +330,24 @@ export function AuthFields({
 			<div className="flex flex-col gap-2">
 				<Label>{t("agentGateway.authFields.type")}</Label>
 				<Select value={value.type} onValueChange={changeKind} disabled={readOnlyAuth}>
-					<SelectTrigger className="w-full">
+					<SelectTrigger className="w-full" data-testid={testIdPrefix && `${testIdPrefix}-type-select`}>
 						<SelectValue placeholder={t("agentGateway.authFields.typePlaceholder")} />
 					</SelectTrigger>
 					<SelectContent>
-						<SelectItem value="none">{t(AUTH_TYPE_LABEL_KEYS.none)}</SelectItem>
-						<SelectItem value="headers">{t(AUTH_TYPE_LABEL_KEYS.headers)}</SelectItem>
-						<SelectItem value="oauth">{t("agentGateway.authFields.typeOauthClientCredentials")}</SelectItem>
+						<SelectItem value="none" data-testid={testIdPrefix && `${testIdPrefix}-type-option-none`}>
+							{t(AUTH_TYPE_LABEL_KEYS.none)}
+						</SelectItem>
+						<SelectItem value="headers" data-testid={testIdPrefix && `${testIdPrefix}-type-option-headers`}>
+							{t(AUTH_TYPE_LABEL_KEYS.headers)}
+						</SelectItem>
+						<SelectItem value="oauth" data-testid={testIdPrefix && `${testIdPrefix}-type-option-oauth`}>
+							{t("agentGateway.authFields.typeOauthClientCredentials")}
+						</SelectItem>
+						{tokenExchangeFields && (
+							<SelectItem value="token_exchange" data-testid={testIdPrefix && `${testIdPrefix}-type-option-token_exchange`}>
+								{t(AUTH_TYPE_LABEL_KEYS.token_exchange)}
+							</SelectItem>
+						)}
 					</SelectContent>
 				</Select>
 			</div>
@@ -248,6 +389,7 @@ export function AuthFields({
 					/>
 				</div>
 			)}
+			{value.type === "token_exchange" && tokenExchangeFields}
 		</fieldset>
 	);
 }

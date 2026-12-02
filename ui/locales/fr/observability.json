@@ -1451,6 +1451,11 @@
 			"typePlaceholder": "Sélectionner le type d’authentification",
 			"typeOauthClientCredentials": "Identifiants client OAuth 2.0",
 			"requiredByCard": "Exigé par la fiche",
+			"typeTokenExchange": "Échange de jetons (au nom de l’utilisateur)",
+			"tokenExchangeAudienceTooltip": "L’identifiant de ressource sous lequel cet agent est enregistré chez votre fournisseur d’identité. Les jetons échangés y sont limités.",
+			"tokenExchangeDedicatedAppDesc": "Une application distincte du fournisseur d’identité, limitée à cet agent. Recommandé pour la plupart des fournisseurs.",
+			"tokenExchangeEvictWarning": "Modifier un champ d'échange de jetons supprime immédiatement tous les jetons échangés en cache pour cet agent. Le prochain appel de chaque appelant échange un nouveau jeton.",
+			"tokenExchangeResourceClientIdPlaceholder": "ID client de Bifrost enregistré auprès du serveur d’autorisation de l’agent",
 			"extraHeaders": "En-têtes supplémentaires"
 		},
 		"filterSidebar": {
@@ -1544,6 +1549,7 @@
 			"keepConfiguredHelp": "Si les deux utilisent le même en-tête, conserve l’identifiant configuré de l’agent. Transmet l’authentification Bifrost entrante sur les autres en-têtes.",
 			"useIncoming": "Utiliser l’authentification Bifrost entrante",
 			"useIncomingHelp": "Si les deux utilisent le même en-tête, remplace l’identifiant configuré par l’authentification Bifrost entrante. Pour les agents qui appellent Bifrost pour du trafic LLM ou MCP, cela maintient l’utilisation attribuée à l’appelant d’origine.",
+			"overrideUnavailableTokenExchange": "Indisponible avec l’échange de jetons : l’agent reçoit toujours le jeton échangé, jamais le jeton du fournisseur d’identité de l’appelant.",
 			"callerHeaders": "En-têtes de l’appelant",
 			"callerHeadersHelp": "Choisissez les en-têtes de l’appelant qui parviennent à l’agent. Les identifiants envoyés par Bifrost lui-même et l’en-tête A2A-Extensions ne sont jamais filtrés.",
 			"callerHeadersAll": "Transmission par défaut",

@@ -1445,6 +1445,11 @@
 			"typePlaceholder": "选择认证类型",
 			"typeOauthClientCredentials": "OAuth 2.0 客户端凭据",
 			"requiredByCard": "代理卡片要求",
+			"typeTokenExchange": "令牌交换（代表用户）",
+			"tokenExchangeAudienceTooltip": "此代理在身份提供方注册的资源标识符。交换得到的令牌会限定到它。",
+			"tokenExchangeDedicatedAppDesc": "单独的身份提供方应用，仅限定到此代理。对大多数提供方推荐。",
+			"tokenExchangeEvictWarning": "更改任何令牌交换字段都会立即清除此代理缓存的所有已交换令牌。每个调用方的下一次调用将交换新令牌。",
+			"tokenExchangeResourceClientIdPlaceholder": "Bifrost 在代理的授权服务器上注册的 client ID",
 			"extraHeaders": "额外请求头"
 		},
 		"filterSidebar": {
@@ -1538,6 +1543,7 @@
 			"keepConfiguredHelp": "如果两者使用同一请求头，则保留代理已配置的凭据，并在其他请求头上转发传入的 Bifrost 认证。",
 			"useIncoming": "使用传入的 Bifrost 认证",
 			"useIncomingHelp": "如果两者使用同一请求头，则用传入的 Bifrost 认证替换已配置的凭据。对于调用 Bifrost 处理 LLM 或 MCP 流量的代理，这样可使用量继续归属到原始调用方。",
+			"overrideUnavailableTokenExchange": "使用令牌交换时不可用：代理始终收到交换后的令牌，绝不会收到调用方的身份提供方令牌。",
 			"callerHeaders": "调用方请求头",
 			"callerHeadersHelp": "选择调用方的哪些请求头会传给代理。Bifrost 自身发送的凭据和 A2A-Extensions 请求头不会被过滤。",
 			"callerHeadersAll": "默认转发",
