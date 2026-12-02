@@ -4229,7 +4229,7 @@ func TestLoadMCPConfig_ClientCredentialsResolvesTokenEndpoint(t *testing.T) {
 	}
 	store := NewMockConfigStore()
 	store.mcpConfig = &schemas.MCPConfig{}
-	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
 	configData := &ConfigData{MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{
 		{Name: "cc_discovered", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials, ClientCredentials: cc()},
 		{Name: "cc_no_metadata", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(bare.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials, ClientCredentials: cc()},
@@ -4305,7 +4305,7 @@ func testLoadMCPConfigClientCredentialsStoredClient(t *testing.T, sourceOfTruth 
 		storedClient("cc_no_block"), storedClient("cc_moved"), publicOnly, storedClient("cc_no_auth_type"), storedClient("cc_old_a"), storedClient("cc_old_b"),
 		storedClient("cc_unset_ref"),
 	}
-	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	cfg := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
 	configData := &ConfigData{SourceOfTruth: sourceOfTruth, MCP: &MCPFileConfig{ClientConfigs: []*schemas.MCPClientConfig{
 		// Discovered under the stored public-only rule, so the loopback server is refused.
 		{Name: "cc_public", ConnectionType: schemas.MCPConnectionTypeHTTP, ConnectionString: schemas.NewSecretVar(stored.URL + "/mcp"), AuthType: schemas.MCPAuthTypeClientCredentials, ClientCredentials: fileBlock()},
@@ -25205,19 +25205,19 @@ func TestLoadMCPConfig_FileReloadKeepsStoredAWSSigV4(t *testing.T) {
 		return row.AWSSigV4.Region.GetValue()
 	}
 	store := createTestSQLiteConfigStore(t, createTempDir(t))
-	first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	first := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
 	loadMCPConfig(ctx, first, &ConfigData{MCP: fileMCP(schemas.WhiteList{"*"}, region("us-east-1"))})
 	require.Len(t, first.boot.mcpClients, 1)
 	id := first.boot.mcpClients[0].ID
 
-	omitted := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	omitted := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
 	loadMCPConfig(ctx, omitted, &ConfigData{MCP: fileMCP(schemas.WhiteList{"search"}, nil)})
 	require.Len(t, omitted.boot.mcpClients, 1)
 	require.NotNil(t, omitted.boot.mcpClients[0].AWSSigV4)
 	assert.Equal(t, "us-east-1", omitted.boot.mcpClients[0].AWSSigV4.Region.GetValue(), "running config keeps the block")
 	assert.Equal(t, "us-east-1", storedRegion(t, store, id), "stored row keeps the block")
 
-	changed := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}
+	changed := &Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, boot: &bootConfig{}}
 	loadMCPConfig(ctx, changed, &ConfigData{MCP: fileMCP(schemas.WhiteList{"*"}, region("us-west-2"))})
 	assert.Equal(t, "us-west-2", storedRegion(t, store, id), "a changed block is stored")
 }
