@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -15,11 +16,14 @@ func TestListModelsByKeyResponseShapes(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name        string
-		body        string
-		wantID      string
-		wantOwnedBy string
-		wantContext int
+		name             string
+		body             string
+		wantID           string
+		wantOwnedBy      string
+		wantContext      int
+		wantArchitecture *schemas.Architecture
+		wantPricing      *schemas.Pricing
+		wantParams       []string
 	}{
 		{
 			name:        "OpenAI envelope",
@@ -29,11 +33,41 @@ func TestListModelsByKeyResponseShapes(t *testing.T) {
 			wantContext: 128000,
 		},
 		{
+			// Together's own numeric rate card is not the OpenRouter string shape: the list
+			// still loads and the row carries no pricing, so the model catalog can price it.
 			name:        "Together array",
-			body:        `[{"id":"zai-org/GLM-5.2","organization":"Z.ai","context_length":131072}]`,
+			body:        `[{"id":"zai-org/GLM-5.2","organization":"Z.ai","context_length":131072,"pricing":{"hourly":0,"input":0.88,"output":0.88,"base":0,"finetune":0}}]`,
 			wantID:      "test/zai-org/GLM-5.2",
 			wantOwnedBy: "Z.ai",
 			wantContext: 131072,
+		},
+		{
+			name:        "OpenAI envelope with numeric rate card",
+			body:        `{"object":"list","data":[{"id":"glm-5.2","owned_by":"z.ai","context_window":131072,"pricing":{"prompt":0.88,"completion":0.88}}]}`,
+			wantID:      "test/glm-5.2",
+			wantOwnedBy: "z.ai",
+			wantContext: 131072,
+		},
+		{
+			// An OpenAI-compatible gateway row in the OpenRouter shape. An explicit "0" rate is a
+			// known price, not a missing one.
+			name:        "OpenAI envelope with gateway catalog metadata",
+			body:        `{"object":"list","data":[{"id":"vendor/model-x","owned_by":"vendor","context_window":256000,"architecture":{"modality":"text->text","input_modalities":["text","image"],"output_modalities":["text"]},"pricing":{"prompt":"0.000004","completion":"0.000012","input_cache_read":"0.000001","input_cache_write":"0"},"supported_parameters":["tools","reasoning","reasoning_effort:xhigh"]}]}`,
+			wantID:      "test/vendor/model-x",
+			wantOwnedBy: "vendor",
+			wantContext: 256000,
+			wantArchitecture: &schemas.Architecture{
+				Modality:         schemas.Ptr("text->text"),
+				InputModalities:  []string{"text", "image"},
+				OutputModalities: []string{"text"},
+			},
+			wantPricing: &schemas.Pricing{
+				Prompt:          schemas.Ptr("0.000004"),
+				Completion:      schemas.Ptr("0.000012"),
+				InputCacheRead:  schemas.Ptr("0.000001"),
+				InputCacheWrite: schemas.Ptr("0"),
+			},
+			wantParams: []string{"tools", "reasoning", "reasoning_effort:xhigh"},
 		},
 	}
 
@@ -63,8 +97,53 @@ func TestListModelsByKeyResponseShapes(t *testing.T) {
 			require.Equal(t, test.wantID, response.Data[0].ID)
 			require.Equal(t, schemas.Ptr(test.wantOwnedBy), response.Data[0].OwnedBy)
 			require.Equal(t, schemas.Ptr(test.wantContext), response.Data[0].ContextLength)
+			require.Equal(t, test.wantArchitecture, response.Data[0].Architecture)
+			require.Equal(t, test.wantPricing, response.Data[0].Pricing)
+			require.Equal(t, test.wantParams, response.Data[0].SupportedParameters)
 		})
 	}
+}
+
+// The OpenAI-compatible /v1/models output re-exports the metadata, so a client behind
+// Bifrost sees the same rate card and parameters the upstream gateway published.
+func TestToOpenAIListModelsResponseKeepsCatalogMetadata(t *testing.T) {
+	t.Parallel()
+
+	response := ToOpenAIListModelsResponse(&schemas.BifrostListModelsResponse{Data: []schemas.Model{{
+		ID:                  "test/vendor/model-x",
+		Architecture:        &schemas.Architecture{InputModalities: []string{"text"}},
+		Pricing:             &schemas.Pricing{Prompt: schemas.Ptr("0.000004")},
+		SupportedParameters: []string{"tools"},
+	}}})
+
+	body, err := sonic.Marshal(response.Data[0])
+	require.NoError(t, err)
+	require.JSONEq(t, `{"id":"test/vendor/model-x","object":"model","owned_by":"","architecture":{"input_modalities":["text"]},"pricing":{"prompt":"0.000004"},"supported_parameters":["tools"]}`, string(body))
+}
+
+func TestModelRetrieveKeepsCatalogMetadata(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"model-x","object":"model","owned_by":"vendor","architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0.000004"},"supported_parameters":["tools"]}`))
+	}))
+	defer server.Close()
+
+	response, bifrostErr := HandleOpenAIModelRetrieveRequest(
+		schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
+		&fasthttp.Client{},
+		server.URL+"/v1/models/model-x",
+		schemas.Key{},
+		nil,
+		schemas.ModelProvider("test"),
+		false,
+		false,
+	)
+
+	require.Nil(t, bifrostErr)
+	require.Equal(t, &schemas.Architecture{OutputModalities: []string{"text"}}, response.Architecture)
+	require.Equal(t, &schemas.Pricing{Prompt: schemas.Ptr("0.000004")}, response.Pricing)
+	require.Equal(t, []string{"tools"}, response.SupportedParameters)
 }
 
 func TestModelRetrieveResponseShape(t *testing.T) {

@@ -1693,9 +1693,41 @@ type OpenAIModel struct {
 	// Retirement date announced by the provider, returned by model retrieve
 	ShutdownDate *string `json:"shutdown_date,omitempty"`
 
+	// Catalog metadata OpenAI-compatible gateways publish on list-models rows in the
+	// OpenRouter shape.
+	Architecture        *schemas.Architecture `json:"architecture,omitempty"`
+	Pricing             *OpenAIModelPricing   `json:"pricing,omitempty"`
+	SupportedParameters []string              `json:"supported_parameters,omitempty"`
+
 	// GROQ specific fields
 	Active        *bool `json:"active,omitempty"`
 	ContextWindow *int  `json:"context_window,omitempty"`
+}
+
+// OpenAIModelPricing is the OpenRouter-style per-token rate card (decimal USD strings) a
+// gateway publishes on a list-models row. Other catalogs reuse the "pricing" key for their
+// own shapes (numeric rates, different keys); those carry no rate Bifrost can read, so they
+// decode as no pricing instead of failing the whole model list.
+type OpenAIModelPricing schemas.Pricing
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (p *OpenAIModelPricing) UnmarshalJSON(data []byte) error {
+	var rates schemas.Pricing
+	if err := sonic.Unmarshal(data, &rates); err != nil {
+		*p = OpenAIModelPricing{}
+		return nil
+	}
+	*p = OpenAIModelPricing(rates)
+	return nil
+}
+
+// bifrostPricing returns the row's rate card, or nil when it names no rate, so a blank or
+// foreign-shaped pricing block never masks the model catalog's pricing.
+func (p *OpenAIModelPricing) bifrostPricing() *schemas.Pricing {
+	if p == nil || *p == (OpenAIModelPricing{}) {
+		return nil
+	}
+	return (*schemas.Pricing)(p)
 }
 
 // OpenAIListModelsResponse represents an OpenAI list models response
