@@ -2839,6 +2839,11 @@ func (h *HybridLogStore) GetDistinctRoutingEngines(ctx context.Context, limit in
 	return h.inner.GetDistinctRoutingEngines(ctx, limit, query)
 }
 
+// GetDistinctEntityIDs delegates to the inner store. entity_ids is a column, so no blob read is needed.
+func (h *HybridLogStore) GetDistinctEntityIDs(ctx context.Context, limit int, query string) ([]string, error) {
+	return h.inner.GetDistinctEntityIDs(ctx, limit, query)
+}
+
 // GetDistinctToolCallNames delegates to the inner store. tool_call_names is
 // not a payload field, so the inner row carries it even when content is offloaded.
 func (h *HybridLogStore) GetDistinctToolCallNames(ctx context.Context, limit int, query string) ([]string, error) {

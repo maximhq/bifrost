@@ -1509,3 +1509,63 @@ func testDatasheet(t testing.TB, baseModelIndex map[string]string) *datasheet.St
 	t.Cleanup(ds.Close)
 	return ds
 }
+
+// entity_label_types adds one entity_<type> label per valid listed slug to the governance-carrying
+// metrics, holding the request's record names; a bad slug is dropped rather than failing Init.
+func TestEntityLabelTypesLabelLLMMetricsByRecordName(t *testing.T) {
+	p, err := Init(&Config{
+		EntityLabelTypes: []string{"department", "Not-A-Slug", "department", "region"},
+		CustomLabels:     []string{"entity_region"},
+	}, nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer p.Cleanup()
+	if !slices.Equal(p.entityLabelTypes, []string{"department", "region"}) {
+		t.Fatalf("entityLabelTypes = %v", p.entityLabelTypes)
+	}
+	for _, label := range []string{"entity_department", "entity_region"} {
+		if !slices.Contains(p.defaultBifrostLabels, label) || !slices.Contains(p.defaultMCPLabels, label) {
+			t.Errorf("%s missing from the LLM or MCP label set", label)
+		}
+	}
+	if slices.Contains(p.customLabels, "entity_region") {
+		t.Error("a custom label repeating an entity label must be dropped")
+	}
+
+	resp := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+		Usage: &schemas.BifrostLLMUsage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2},
+	}}
+	resp.PopulateExtraFields(schemas.ChatCompletionRequest, "openai", "m", "m")
+	ctx := newHookContext(schemas.ChatCompletionRequest)
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceEntities, []schemas.EntityRef{
+		{Type: "department", ID: "d2", Name: "Support"},
+		{Type: "department", ID: "d1", Name: "Sales"},
+	})
+	if _, _, err := p.PostLLMHook(ctx, resp, nil); err != nil {
+		t.Fatalf("PostLLMHook: %v", err)
+	}
+	waitForCounter(t, p.registry, "bifrost_input_tokens_total", 1)
+
+	fams, err := p.registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range fams {
+		if mf.GetName() != "bifrost_input_tokens_total" {
+			continue
+		}
+		labels := map[string]string{}
+		for _, l := range mf.GetMetric()[0].GetLabel() {
+			labels[l.GetName()] = l.GetValue()
+		}
+		if labels["entity_department"] != "Sales,Support" {
+			t.Errorf("entity_department = %q, want the canonical record names", labels["entity_department"])
+		}
+		if v, ok := labels["entity_region"]; !ok || v != "" {
+			t.Errorf("entity_region = %q (present %v), want an empty label for a type with no record", v, ok)
+		}
+		return
+	}
+	t.Fatal("bifrost_input_tokens_total not gathered")
+}

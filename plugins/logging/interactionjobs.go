@@ -121,6 +121,7 @@ func (p *LoggerPlugin) recordInteractionJob(entry *logstore.Log, run *schemas.Bi
 		UserID:           entry.UserID,
 		TeamID:           entry.TeamID,
 		CustomerID:       entry.CustomerID,
+		EntityIDs:        stringSlicePtr(entry.EntityIDsParsed),
 		BudgetIDs:        stringSlicePtr(entry.BudgetIDsParsed),
 		RateLimitIDs:     stringSlicePtr(entry.RateLimitIDsParsed),
 	}

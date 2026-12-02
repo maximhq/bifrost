@@ -637,6 +637,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_entity_tables"}, run: migrationAddEntityTables},
 	{IDs: []string{"add_owner_columns"}, run: migrationAddOwnerColumns},
 	{IDs: []string{"drop_entity_type_plural_name"}, run: migrationDropEntityTypePluralName},
+	{IDs: []string{"add_batch_jobs_entity_ids_column"}, run: migrationAddBatchJobsEntityIDsColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -1057,6 +1058,41 @@ func migrationAddBatchJobsAttributionColumns(ctx context.Context, db *gorm.DB, l
 				if err := mig.DropColumn(&tables.TableProviderJob{}, column); err != nil {
 					return fmt.Errorf("failed to drop %s column from batch_jobs: %w", column, err)
 				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %s", migrationName, err.Error())
+	}
+	return nil
+}
+
+// migrationAddBatchJobsEntityIDsColumn adds entity_ids to batch_jobs: every record of any entity type
+// a job is attributed to at create time, so its settled cost carries them as well as team and customer.
+func migrationAddBatchJobsEntityIDsColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_batch_jobs_entity_ids_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			mig := tx.WithContext(ctx).Migrator()
+			if mig.HasColumn(&tables.TableProviderJob{}, "entity_ids") {
+				return nil
+			}
+			if err := mig.AddColumn(&tables.TableProviderJob{}, "entity_ids"); err != nil {
+				return fmt.Errorf("failed to add entity_ids column to batch_jobs: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			mig := tx.WithContext(ctx).Migrator()
+			if !mig.HasColumn(&tables.TableProviderJob{}, "entity_ids") {
+				return nil
+			}
+			if err := mig.DropColumn(&tables.TableProviderJob{}, "entity_ids"); err != nil {
+				return fmt.Errorf("failed to drop entity_ids column from batch_jobs: %w", err)
 			}
 			return nil
 		},

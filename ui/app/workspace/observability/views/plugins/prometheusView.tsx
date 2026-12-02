@@ -23,6 +23,7 @@ interface TelemetryConfig {
 	metrics_enabled?: boolean;
 	overhead_breakdown_enabled?: boolean;
 	user_labels_enabled?: boolean;
+	entity_label_types?: string[];
 	push_gateway?: PushGatewayConfig;
 }
 
@@ -43,6 +44,7 @@ export default function PrometheusView({ onDelete, isDeleting }: PrometheusViewP
 			metrics_enabled: metricsEnabled,
 			overhead_breakdown_enabled: telemetryConfig.overhead_breakdown_enabled ?? false,
 			user_labels_enabled: telemetryConfig.user_labels_enabled ?? false,
+			entity_label_types: telemetryConfig.entity_label_types ?? [],
 			push_gateway_enabled: pushGateway.enabled ?? false,
 		};
 	}, [selectedPlugin]);
@@ -77,6 +79,7 @@ export default function PrometheusView({ onDelete, isDeleting }: PrometheusViewP
 						metrics_enabled: config.metrics_enabled,
 						overhead_breakdown_enabled: config.overhead_breakdown_enabled,
 						user_labels_enabled: config.user_labels_enabled,
+						entity_label_types: config.entity_label_types,
 						push_gateway: pushGatewayConfig,
 					},
 				},

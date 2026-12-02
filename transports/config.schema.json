@@ -4862,6 +4862,16 @@
                       "description": "Add user_id and user_name labels to every bifrost_* metric. Off by default: these are unbounded, so they multiply metric series by end-user count on top of a virtual_key_id label that already reaches tens of thousands of values in large deployments. Prometheus holds every label combination in memory for the retention period and cannot drop a label afterwards. Per-user attribution is available without this from BigQuery columns or Splunk event fields.",
                       "default": false
                     },
+                    "entity_label_types": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                      },
+                      "uniqueItems": true,
+                      "description": "Entity type slugs (for example department or region) that each get an entity_<type> label on the bifrost_*, MCP, A2A and relay metrics, holding the names of the request's records of that type (comma-joined when there are several). Empty by default: every listed type multiplies series by its record count. Team, customer and business unit keep their own team_*, customer_* and business_unit_* labels.",
+                      "default": []
+                    },
                     "push_gateway": {
                       "type": "object",
                       "description": "Configuration for pushing metrics to a Prometheus Push Gateway for multi-node cluster deployments",

@@ -77,3 +77,28 @@ func TestRunWithPluginPipeline_ErrorsNameTheClientAndTool(t *testing.T) {
 		})
 	}
 }
+
+// attrRecordingTracer keeps every attribute written through it, whatever the handle.
+type attrRecordingTracer struct {
+	*schemas.NoOpTracer
+	attrs map[string]any
+}
+
+func (r *attrRecordingTracer) SetAttribute(_ schemas.SpanHandle, key string, value any) {
+	r.attrs[key] = value
+}
+
+// An MCP span names the request's records of every entity type, as an LLM span does.
+func TestMCPGovernanceSpanAttrsCarryEntitiesOfEveryType(t *testing.T) {
+	tracer := &attrRecordingTracer{NoOpTracer: &schemas.NoOpTracer{}, attrs: map[string]any{}}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceEntities, []schemas.EntityRef{
+		{Type: "department", ID: "d-1", Name: "Sales"},
+		{Type: "department", ID: "d-2", Name: "Support"},
+	})
+
+	setMCPGovernanceSpanAttrs(tracer, nil, ctx)
+	assert.Equal(t, []string{"department:d-1", "department:d-2"}, tracer.attrs[schemas.AttrBifrostEntityIDs])
+	assert.Equal(t, []string{"Sales", "Support"}, tracer.attrs[schemas.EntityAttrKey("department")])
+	assert.Equal(t, []string{"d-1", "d-2"}, tracer.attrs[schemas.EntityIDAttrKey("department")])
+}

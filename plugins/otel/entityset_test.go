@@ -239,3 +239,40 @@ func BenchmarkBuildMetricLabels(b *testing.B) {
 		}
 	})
 }
+
+// Every metric path carries an entity.<type> pair per type the request has records of, read from
+// the typed dimensions, the attribute map or the context alike.
+func TestMetricAttrsCarryEntityPairs(t *testing.T) {
+	refs := []schemas.EntityRef{
+		{Type: "department", ID: "d2", Name: "Support"},
+		{Type: "department", ID: "d1", Name: "Sales"},
+	}
+	want := map[string]string{"entity.department": "Sales,Support", "entity.department.id": "d1,d2"}
+	check := func(name string, attrs []attribute.KeyValue) {
+		t.Helper()
+		got := map[string]string{}
+		for _, kv := range attrs {
+			if schemas.IsEntityAttrKey(string(kv.Key)) {
+				got[string(kv.Key)] = kv.Value.AsString()
+			}
+		}
+		if len(got) != len(want) || got["entity.department"] != want["entity.department"] || got["entity.department.id"] != want["entity.department.id"] {
+			t.Errorf("%s: entity attrs = %v, want %v", name, got, want)
+		}
+	}
+
+	typed := &schemas.Span{Name: "chat", Attributes: map[string]any{}, Enrichment: &schemas.SpanEnrichment{Entities: refs}}
+	check("typed span", buildSpanAttrs(typed))
+
+	mapSpan := &schemas.Span{Name: "chat", Attributes: map[string]any{}}
+	schemas.SetEntityAttrs(refs, func(k string, v any) { mapSpan.Attributes[k] = v })
+	check("attribute map", buildSpanAttrs(mapSpan))
+	mapSpan.Attributes[schemas.AttrMCPMethodName] = "tools/call"
+	check("mcp", buildMCPSpanAttrs(mapSpan))
+	check("a2a", buildA2ASpanAttrs(mapSpan))
+	check("relay", buildRelaySpanAttrs(mapSpan))
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceEntities, refs)
+	check("context", buildContextAttrs(ctx, nil, nil))
+}

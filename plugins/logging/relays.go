@@ -719,6 +719,7 @@ func (p *LoggerPlugin) recordEndpointJob(entry *logstore.RelayLog, relayName str
 		UserID:       entry.UserID,
 		TeamID:       entry.TeamID,
 		CustomerID:   entry.CustomerID,
+		EntityIDs:    stringSlicePtr(entry.EntityIDsParsed),
 		SourceLogID:  schemas.Ptr(entry.ID),
 	}
 	if len(entry.BudgetIDsParsed) > 0 {

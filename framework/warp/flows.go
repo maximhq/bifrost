@@ -968,6 +968,7 @@ var rankingDimensions = []struct {
 // where that field is populated on the request or its virtual key - a
 // deployment that never sets it will get back an all-"Unassigned" ranking,
 // which is a real answer ("nothing is tagged"), not a tool failure.
+// "entity:<type>" ranks the records of any entity type from entity_ids.
 func queryUsageByTool() Tool {
 	var enumValues, describedValues []string
 	for _, dim := range rankingDimensions {
@@ -978,16 +979,17 @@ func queryUsageByTool() Tool {
 	return Tool{
 		name: "query_usage_by",
 		description: "Rank a dimension by usage - cost, requests and tokens - over a window, with a trend against the immediately preceding period of equal length. " +
-			"Answers 'who is spending the most', 'which team spends the most', 'which key is burning the budget', 'is X up or down'. " +
+			"Answers 'who is spending the most', 'which team spends the most', 'which department spends the most', 'which key is burning the budget', 'is X up or down'. " +
 			"It is also the failure breakdown: dimension error_type, status_code or error_code with filters.status [\"error\"] counts every failed request by kind, exactly rather than from a sample of rows - the tool for 'what errors are we seeing', 'why are requests failing', 'what caused the failure spike'. To fetch the requests behind one row, pass that row's id to query_logs as error_types, status_codes or error_codes. " +
 			"Each ranking row already carries a trend block (has_previous_period, requests_trend, tokens_trend, cost_trend); read it rather than calling this twice to check direction. " +
 			"There is no provider or model dimension: a per-provider breakdown is query_metrics with group_by provider, and a per-model one is query_model_performance. " +
 			"Dimensions: " + strings.Join(describedValues, "; ") + ". " +
+			"Records of any entity type rank with dimension entity:<type>, using a slug from describe_filter_space's entity_types (e.g. entity:department) - a request belonging to several records of the type counts for each, and requests with none are left out rather than shown as Unassigned. " +
 			"Note: a per-entity time series is not available for any dimension; to see one, filter by the relevant id(s) and call query_metrics, which returns one combined series.",
 		schemaJSON: `{
   "type": "object",
   "properties": {
-    "dimension": {"type": "string", "enum": [` + quotedJoin(enumValues) + `]},
+    "dimension": {"type": "string", "description": "One of ` + strings.Join(enumValues, ", ") + `, or entity:<type> for the records of an entity type."},
     "filters": ` + FilterSchema + `,
     "limit": {"type": "integer", "minimum": 1, "maximum": 20}
   },
@@ -996,6 +998,9 @@ func queryUsageByTool() Tool {
 		execute: func(ctx context.Context, deps *ToolDeps, args map[string]any) (any, error) {
 			raw, _ := args["dimension"].(string)
 			dimension, ok := validRankingDimension(raw)
+			if !ok {
+				dimension, ok = isEntityRankingDimension(strings.TrimSpace(raw))
+			}
 			if !ok {
 				// Model and provider are the two splits models most often reach for
 				// here. The generic list sent them to the nearest-sounding dimension
@@ -1006,7 +1011,7 @@ func queryUsageByTool() Tool {
 				case "provider", "providers":
 					return nil, fmt.Errorf("query_usage_by has no %q dimension. For a per-provider breakdown, call query_metrics with group_by provider and the same filters, and read provider_totals", raw)
 				}
-				return nil, fmt.Errorf("unknown dimension %q; supported: %s", raw, strings.Join(enumValues, ", "))
+				return nil, fmt.Errorf("unknown dimension %q; supported: %s, or entity:<type> with a slug from describe_filter_space's entity_types", raw, strings.Join(enumValues, ", "))
 			}
 
 			now := deps.now()
@@ -1142,8 +1147,8 @@ func queryModelsTool() Tool {
 
 // describeFilterSpaceTool lists everything a question might need to know
 // before it can be answered correctly: who is asking and what the default
-// scope is, which teams/customers/business units exist to narrow to, and
-// every value a filter field actually accepts.
+// scope is, which entity types there are and which of their records have
+// traffic to narrow to, and every value a filter field actually accepts.
 //
 // This used to be two tools - describe_scope and describe_filter_space -
 // that happened to both fetch virtual keys independently, for no reason
@@ -1156,22 +1161,23 @@ func queryModelsTool() Tool {
 // has no sensible default without this.
 // filterSpaceCoverage rides on every describe_filter_space result. It is one
 // sentence because the result is replayed for the rest of the turn.
-const filterSpaceCoverage = "These are values seen in logged traffic, not the configured set: a virtual key, team or customer with no requests is not listed. describe_virtual_key looks a key up by exact name or id regardless of traffic."
+const filterSpaceCoverage = "These are values seen in logged traffic, not the configured set: a virtual key or a record of any entity type with no requests is not listed. describe_virtual_key looks a key up by exact name or id regardless of traffic."
 
 func describeFilterSpaceTool() Tool {
 	return Tool{
 		name: "describe_filter_space",
-		description: "Report who is asking, what teams/customers/business units they could mean, and the real values that appear in this deployment's logs - models, apps, stop reasons, virtual keys, routing rules, provider keys, aliases, routing engines, tool call names and metadata keys - up to 50 of each, not necessarily every one that exists. " +
+		description: "Report who is asking, which entity types this deployment has and which of their records they could mean, and the real values that appear in this deployment's logs - models, apps, stop reasons, virtual keys, routing rules, provider keys, aliases, routing engines, tool call names and metadata keys - up to 50 of each, not necessarily every one that exists. " +
+			"Records of any entity type come back as teams, customers and business_units for those three, and under entities, keyed by type slug, for every other type; entity_types lists every type with the query_usage_by dimension that ranks it. Narrow to a record with the entity_ids filter, as \"<type>:<id>\". " +
 			"Call this before filtering by a name you are not certain about: guessing a model or key name returns an empty result that looks like a real finding. " +
 			"It does not list users: take a named person's user id from query_usage_by with dimension user. " +
 			"Every list here is what logged traffic contains, not what is configured - the result's coverage note says so - so a virtual key that exists but has not been used is absent here and is still found by describe_virtual_key by its exact name. " +
 			"If a deployment has more than 50 of something, this list is a sample, not the full set - pass search to narrow to the specific value you need rather than treating an absence here as proof it does not exist. " +
 			"Also call it whenever a question about usage, spend or performance does not say whose traffic it means - with a known user, their own traffic is the default; without one there is no default, so ask. " +
-			"ask_user accepts at most 8 options, well under what teams, customers and business units here can add up to together, so narrow before asking: use any wording already in the question to filter this tool's results down to a short list, or, if the question gives no hint which of team, customer or business unit it means, ask that first and only list one dimension's values (still narrowed to 8) once they answer. Never pass every team, customer and business unit into one ask_user call.",
+			"ask_user accepts at most 8 options, well under what the records of every type here can add up to together, so narrow before asking: use any wording already in the question to filter this tool's results down to a short list, or, if the question gives no hint which entity type it means, ask that first and only list one type's records (still narrowed to 8) once they answer. Never pass records of several types into one ask_user call.",
 		schemaJSON: `{
   "type": "object",
   "properties": {
-    "search": {"type": "string", "description": "Optional part of a value's name to narrow the returned values, e.g. \"Platform\" or \"sonnet\" - never a category such as \"team\" or \"customer\", which only matches values whose own names contain that word. Omit it to list every kind of value."}
+    "search": {"type": "string", "description": "Optional part of a value's name to narrow the returned values, e.g. \"Platform\" or \"sonnet\" - never a category such as \"team\" or \"department\", which only matches values whose own names contain that word. Omit it to list every kind of value."}
   }
 }`,
 		execute: func(ctx context.Context, deps *ToolDeps, args map[string]any) (any, error) {
@@ -1207,7 +1213,7 @@ func describeFilterSpaceTool() Tool {
 					// Read at the moment the model decides how to ask, so it names
 					// the tool: "ask which team..." alone came back as that same
 					// sentence in prose, with nothing to click.
-					return "none - nobody is identified. If you need to ask whose traffic is meant, ask through " + AskUserTool + " with options from the teams, customers or business_units below (one dimension at a time), never in prose"
+					return "none - nobody is identified. If you need to ask whose traffic is meant, ask through " + AskUserTool + " with options from the teams, customers, business_units or entities below (one entity type at a time), never in prose"
 				}(),
 			}
 			if deps.scope.HasIdentity {
@@ -1324,6 +1330,13 @@ func describeFilterSpaceTool() Tool {
 				}
 				out[entry.key] = keyPairLabels(results[index])
 			}
+			// Records of every other entity type, from entity_ids, named from the live store.
+			out["entity_types"] = describeEntityTypes(deps.live)
+			entities, err := describeEntityRecords(ctx, deps.logManager, deps.live, limit, query)
+			if err != nil {
+				return nil, err
+			}
+			out["entities"] = entities
 			// Said on every result, not only an empty one: asked for a key that had
 			// been created minutes earlier, Warp searched here, found nothing, and
 			// reported that no such key existed. These lists are what traffic
@@ -1338,8 +1351,11 @@ func describeFilterSpaceTool() Tool {
 				for _, values := range results {
 					found += len(values)
 				}
+				for _, values := range entities {
+					found += len(values)
+				}
 				if found == 0 {
-					out["guidance"] = fmt.Sprintf("Nothing matched search %q. search matches part of a value's name, not a kind of value; call describe_filter_space again without search to list every team, customer, model and key before concluding none exist. A virtual key with no traffic is never listed here: describe_virtual_key finds it by exact name.", query)
+					out["guidance"] = fmt.Sprintf("Nothing matched search %q. search matches part of a value's name, not a kind of value; call describe_filter_space again without search to list every record, model and key before concluding none exist. A virtual key with no traffic is never listed here: describe_virtual_key finds it by exact name.", query)
 				}
 			}
 			return out, nil

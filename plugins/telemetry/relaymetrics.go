@@ -27,7 +27,7 @@ func (p *PrometheusPlugin) recordRelayMetrics(trace *schemas.Trace) {
 		if relayName == "" {
 			continue
 		}
-		values := make([]string, len(relayMetricLabelNames), len(relayMetricLabelNames)+len(p.relayCustomLabels))
+		values := make([]string, len(relayMetricLabelNames), len(relayMetricLabelNames)+len(p.entityLabelTypes)+len(p.relayCustomLabels))
 		values[0] = relayName
 		values[1] = schemas.RelayMethodLabel(schemas.GetStringAttr(span.Attributes, schemas.AttrHTTPRequestMethod))
 		values[2] = schemas.GetStringAttr(span.Attributes, schemas.AttrBifrostRelayRoutePath)
@@ -49,6 +49,8 @@ func (p *PrometheusPlugin) recordRelayMetrics(trace *schemas.Trace) {
 		} {
 			values[i+5] = schemas.GetStringAttr(span.Attributes, key)
 		}
+		// The configured entity_<type> labels sit between the relay labels and the custom ones.
+		values = append(values, entityLabelValues(span, p.entityLabelTypes)...)
 		// Custom labels are read from the trace's dimensions (x-bf-dim-*): relay metrics are
 		// recorded from the completed trace, where no request context is left.
 		if len(p.relayCustomLabels) > 0 {

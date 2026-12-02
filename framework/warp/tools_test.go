@@ -16,6 +16,8 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/stretchr/testify/require"
 )
@@ -1640,6 +1642,8 @@ func TestWarpDescribeFilterSpaceDescriptionMatchesResult(t *testing.T) {
 		"teams":                "teams",
 		"customers":            "customers",
 		"business_units":       "business units",
+		"entity_types":         "entity types",
+		"entities":             "entities",
 		"caller_is_identified": "who is asking",
 		"default_scope":        "who is asking",
 		// What routed a request, from the lookups behind the Logs page's filters.
@@ -3012,4 +3016,65 @@ func TestWarpToolsReadTheTurnsPinnedClock(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, pinned.Add(-7*24*time.Hour), *fake.searchFilters.StartTime)
 	require.Equal(t, pinned, *fake.searchFilters.EndTime)
+}
+
+// entityDiscoveryReader is a fakeLogReader that also lists the records logs are attributed to.
+type entityDiscoveryReader struct {
+	*fakeLogReader
+	entityIDs []string
+}
+
+func (r *entityDiscoveryReader) GetAvailableEntityIDs(context.Context, int, string) ([]string, error) {
+	return r.entityIDs, nil
+}
+
+// describe_filter_space lists every entity type and the records of types without a log column of
+// their own, named from the live store and narrowed by search on name or id.
+func TestWarpDescribeFilterSpaceListsRecordsOfEveryEntityType(t *testing.T) {
+	live, err := livestore.New()
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	require.NoError(t, live.LoadRecords(context.Background(), []livestore.Record{
+		livestore.Rec(live.Collections.EntityTypes, &registry.EntityType{Slug: "team", Name: "Team", DisplayOrder: 1}),
+		livestore.Rec(live.Collections.EntityTypes, &registry.EntityType{Slug: "department", Name: "Department", DisplayOrder: 2}),
+		livestore.Rec(live.Collections.Entities, &registry.Entity{Key: registry.EntityKey("department", "d1"), Type: "department", ID: "d1", Name: "Sales"}),
+	}))
+	reader := &entityDiscoveryReader{fakeLogReader: &fakeLogReader{}, entityIDs: []string{"department:d1", "department:d2", "team:t1"}}
+	deps := &ToolDeps{logManager: reader, live: live}
+
+	result, err := runTool(t, "describe_filter_space", deps, map[string]any{})
+	require.NoError(t, err)
+	out := result.(map[string]any)
+	require.Equal(t, []entityTypeInfo{
+		{Slug: "team", Name: "Team", Dimension: "entity:team"},
+		{Slug: "department", Name: "Department", Dimension: "entity:department"},
+	}, out["entity_types"])
+	require.Equal(t, map[string][]string{"department": {"Sales (d1)", "d2"}}, out["entities"], "team records come back under teams, not entities")
+
+	result, err = runTool(t, "describe_filter_space", deps, map[string]any{"search": "sal"})
+	require.NoError(t, err)
+	require.Equal(t, map[string][]string{"department": {"Sales (d1)"}}, result.(map[string]any)["entities"], "search matches the record's live name")
+}
+
+// query_usage_by ranks the records of any entity type through entity:<type>, across everyone the
+// caller may see, and links a row to its record's requests.
+func TestWarpQueryUsageByRanksAnyEntityType(t *testing.T) {
+	fake := &fakeLogReader{}
+	result, err := runTool(t, "query_usage_by", &ToolDeps{logManager: fake, scope: Scope{HasIdentity: true, UserID: "u1"}}, map[string]any{
+		"dimension": "entity:department", "filters": map[string]any{"start_time": "-7d"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, logstore.RankingDimension("entity:department"), fake.rankingDimension)
+	require.Equal(t, "all", result.(map[string]any)["scope"], "a ranking of records takes no default scope")
+
+	_, err = runTool(t, "query_usage_by", &ToolDeps{logManager: fake}, map[string]any{
+		"dimension": "entity:Bad Slug", "filters": map[string]any{"start_time": "-7d"},
+	})
+	require.ErrorContains(t, err, "entity:<type>")
+
+	narrowed, ok := narrowToDimension(&logstore.SearchFilters{EntityIDs: []string{"region:emea"}}, "entity:department", "d1")
+	require.True(t, ok)
+	require.Equal(t, []string{"region:emea", "department:d1"}, narrowed.EntityIDs)
+	_, ok = narrowToDimension(&logstore.SearchFilters{}, "entity:department", "d1", "d2")
+	require.False(t, ok, "entity filters are ANDed, so several records cannot share one link")
 }

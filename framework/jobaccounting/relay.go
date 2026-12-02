@@ -665,7 +665,8 @@ func (e *relayLogsRecord) Write(ctx context.Context) error {
 	if entry.RoutePath == "" {
 		entry.RoutePath = job.Endpoint
 	}
-	// The job's own team and customer join whatever records the start call's row carried.
+	// The job's own records, team and customer join whatever records the start call's row carried.
+	entry.EntityIDsParsed = mergeEntityKeys(entry.EntityIDsParsed, decodeIDs(job.EntityIDs))
 	entry.ApplyEntityContext(nil)
 	if _, err := e.logs.BatchCreateRelayLogsIfNotExists(ctx, []*logstore.RelayLog{entry}); err != nil {
 		return err

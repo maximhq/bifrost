@@ -156,13 +156,16 @@ func applyScope(filters *logstore.SearchFilters, scope Scope, all bool) {
 
 // rankingScope is the scope a ranking by dimension defaults to.
 //
-// A ranking across people, org units or keys is a question about more than the
+// A ranking across people, records of any entity type or keys is a question about more than the
 // asker: narrowed to their own traffic, "top 5 users by cost" ranks one user,
 // and an admin was told only one user had traffic while the dashboard beside
 // the answer listed nineteen. Those rankings take no default, so they cover
 // everything the store's queryscope lets the caller see. A ranking of what the
 // traffic was - error type, app, routing rule - keeps the caller's default.
 func rankingScope(scope Scope, dimension string) Scope {
+	if _, ok := logstore.EntityTypeOfRankingDimension(logstore.RankingDimension(dimension)); ok {
+		return Scope{}
+	}
 	switch logstore.RankingDimension(dimension) {
 	case logstore.RankingDimensionUser, logstore.RankingDimensionTeam, logstore.RankingDimensionCustomer,
 		logstore.RankingDimensionBusinessUnit, logstore.RankingDimensionProject, logstore.RankingDimensionVirtualKey:

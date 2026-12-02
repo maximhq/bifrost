@@ -142,7 +142,8 @@ func relayErrorType(bifrostErr *schemas.BifrostError) string {
 }
 
 // setRelayGovernanceSpanAttrs gives the relay span the same SpanEnrichment an LLM call span carries
-// (user, app, every team, customer and business unit), so the connectors read one shape for both.
+// (user, app, every team, customer and business unit, and records of every entity type), so the
+// connectors read one shape for both.
 func setRelayGovernanceSpanAttrs(tracer schemas.Tracer, handle schemas.SpanHandle, ctx *schemas.BifrostContext) {
 	if tracer == nil || ctx == nil {
 		return
@@ -177,7 +178,24 @@ func relaySpanEnrichment(ctx *schemas.BifrostContext) *schemas.SpanEnrichment {
 	takeRefs(identity.Teams(), &e.TeamID, &e.TeamName, &e.TeamIDs, &e.TeamNames)
 	takeRefs(identity.Customers(), &e.CustomerID, &e.CustomerName, &e.CustomerIDs, &e.CustomerNames)
 	takeRefs(identity.BusinessUnits(), &e.BusinessUnitID, &e.BusinessUnitName, &e.BusinessUnitIDs, &e.BusinessUnitNames)
+	e.Entities = appendTypedRefs(e.Entities, schemas.EntityTypeTeam, identity.Teams())
+	e.Entities = appendTypedRefs(e.Entities, schemas.EntityTypeCustomer, identity.Customers())
+	e.Entities = appendTypedRefs(e.Entities, schemas.EntityTypeBusinessUnit, identity.BusinessUnits())
+	e.EntityIDs = schemas.EntityRefKeys(e.Entities)
 	return e
+}
+
+// appendTypedRefs adds the Grant's records of one type to the context's records, so the entity
+// attributes name what the bifrost.team.* and sibling attributes name. A record already listed keeps
+// its entry; the attributes dedupe by type and id.
+func appendTypedRefs(dst []schemas.EntityRef, entityType string, refs []schemas.EntityRef) []schemas.EntityRef {
+	for _, ref := range refs {
+		if ref.ID == "" {
+			continue
+		}
+		dst = append(dst, schemas.EntityRef{Type: entityType, ID: ref.ID, Name: ref.Name})
+	}
+	return dst
 }
 
 // takeRefs sets the attributed entity (the first) and the full lists, when the identity names any.
