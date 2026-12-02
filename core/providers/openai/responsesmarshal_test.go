@@ -12,6 +12,7 @@ import (
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
 
@@ -3887,4 +3888,21 @@ func TestToOpenAIResponsesRequest_StripsToolSearchSignature(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestClaudeHistoryLongMessageID(t *testing.T) {
+	long := "msg_" + strings.Repeat("a", 61) + "_item_0"
+	short := "msg_" + strings.Repeat("b", 60)
+	role := schemas.ResponsesInputMessageRoleAssistant
+	req := &schemas.BifrostResponsesRequest{Provider: schemas.OpenAI, Model: "gpt-5", Input: []schemas.ResponsesMessage{
+		{ID: &long, Role: &role, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Earlier answer")}},
+		{ID: &short, Role: &role, Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Another answer")}},
+	}}
+	out := ToOpenAIResponsesRequest(nil, req)
+	raw, err := schemas.MarshalSorted(out)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), long)
+	require.Contains(t, string(raw), short)
+	require.Contains(t, string(raw), "Earlier answer")
+	require.Equal(t, long, *req.Input[0].ID)
 }

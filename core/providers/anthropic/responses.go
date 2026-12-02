@@ -1397,6 +1397,19 @@ func (state *AnthropicResponsesStreamState) getOrCreateOutputIndex(contentIndex 
 	return outputIndex
 }
 
+// anthropicResponsesItemID keeps synthesized item IDs replayable on OpenAI.
+func anthropicResponsesItemID(messageID *string, kind string, index int) string {
+	if messageID == nil {
+		return fmt.Sprintf("%s_%d", kind, index)
+	}
+	id := fmt.Sprintf("msg_%s_%s_%d", *messageID, kind, index)
+	if len(id) <= 64 {
+		return id
+	}
+	digest := sha256.Sum256([]byte(id))
+	return fmt.Sprintf("msg_%x", digest[:24])
+}
+
 // ToBifrostResponsesStream converts an Anthropic stream event to a Bifrost Responses Stream response
 // It maintains state via the state for handling multi-chunk conversions like computer tools
 // Returns a slice of responses to support cases where a single event produces multiple responses
@@ -1998,12 +2011,7 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 				role := schemas.ResponsesInputMessageRoleAssistant
 
 				// Generate stable ID for text item
-				var itemID string
-				if state.MessageID == nil {
-					itemID = fmt.Sprintf("item_%d", outputIndex)
-				} else {
-					itemID = fmt.Sprintf("msg_%s_item_%d", *state.MessageID, outputIndex)
-				}
+				itemID := anthropicResponsesItemID(state.MessageID, "item", outputIndex)
 				state.ItemIDs[outputIndex] = itemID
 
 				item := &schemas.ResponsesMessage{
@@ -2168,12 +2176,7 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 				role := schemas.ResponsesInputMessageRoleAssistant
 
 				// Generate stable ID for reasoning item
-				var itemID string
-				if state.MessageID == nil {
-					itemID = fmt.Sprintf("reasoning_%d", outputIndex)
-				} else {
-					itemID = fmt.Sprintf("msg_%s_reasoning_%d", *state.MessageID, outputIndex)
-				}
+				itemID := anthropicResponsesItemID(state.MessageID, "reasoning", outputIndex)
 				state.ItemIDs[outputIndex] = itemID
 
 				// Initialize reasoning structure
@@ -2240,12 +2243,7 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 				role := schemas.ResponsesInputMessageRoleAssistant
 
 				// Generate stable ID for the reasoning item
-				var itemID string
-				if state.MessageID == nil {
-					itemID = fmt.Sprintf("reasoning_%d", outputIndex)
-				} else {
-					itemID = fmt.Sprintf("msg_%s_reasoning_%d", *state.MessageID, outputIndex)
-				}
+				itemID := anthropicResponsesItemID(state.MessageID, "reasoning", outputIndex)
 				state.ItemIDs[outputIndex] = itemID
 
 				item := &schemas.ResponsesMessage{
