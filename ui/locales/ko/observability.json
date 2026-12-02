@@ -1193,6 +1193,8 @@
 			"scrapeHelp": "이 엔드포인트를 스크랩하도록 Prometheus 서버를 구성하세요. 풀 기반 스크래핑이 활성화된 동안에만 제공돼요.",
 			"userLabels": "사용자 라벨",
 			"userLabelsHelp": "측정항목에 사용자 데이터 라벨 추가",
+			"virtualKeyLabels": "가상 키 라벨",
+			"virtualKeyLabelsHelp": "측정항목에 가상 키 ID와 이름 라벨을 추가합니다. 가상 키마다 시계열이 추가되어 메모리 사용량과 스크레이프 크기가 늘어납니다.",
 			"pushBasedGateway": "푸시 기반(푸시 게이트웨이)",
 			"pushHelp": "클러스터 배포에서 적절한 집계를 위해 측정항목을 Prometheus 푸시 게이트웨이로 푸시해요.",
 			"clusterAlert": "여러 개의 Bifrost 노드를 실행하는 경우 정확한 측정을 위해 푸시 게이트웨이를 사용하세요. 풀 기반 /metrics 스크래핑은 로드 밸런서 뒤에 있는 노드를 놓칠 수 있어요.",

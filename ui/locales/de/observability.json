@@ -1198,6 +1198,8 @@
 			"scrapeHelp": "Konfiguriere deinen Prometheus-Server so, dass er diesen Endpunkt abruft. Wird nur bereitgestellt, während Pull-basiertes Scraping aktiviert ist.",
 			"userLabels": "Benutzer-Labels",
 			"userLabelsHelp": "Benutzerdaten-Labels zu Metriken hinzufügen",
+			"virtualKeyLabels": "Labels für virtuelle Schlüssel",
+			"virtualKeyLabelsHelp": "Metriken mit ID und Name des virtuellen Schlüssels kennzeichnen. Erzeugt Zeitreihen für jeden virtuellen Schlüssel und erhöht damit Speicherbedarf und Scrape-Größe.",
 			"pushBasedGateway": "Push-basiert (Push Gateway)",
 			"pushHelp": "Metriken an ein Prometheus Push Gateway senden, um eine korrekte Aggregation in Cluster-Bereitstellungen zu gewährleisten",
 			"clusterAlert": "Wenn du mehrere Bifrost-Knoten betreibst, verwende das Push Gateway für präzise Metriken. Beim Pull-basierten /metrics-Scraping können Knoten hinter einem Load Balancer übersehen werden.",

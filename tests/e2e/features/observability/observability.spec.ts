@@ -218,6 +218,44 @@ test.describe('Observability', () => {
       expect(newState).toBe(!initialState)
     })
 
+    test('should save the virtual key labels setting and show it after a reload', async ({ observabilityPage }) => {
+      const isAvailable = await observabilityPage.isConnectorAvailable('prometheus')
+
+      if (!isAvailable) {
+        test.skip(true, 'Prometheus connector not available')
+        return
+      }
+
+      await observabilityPage.selectConnector('prometheus')
+
+      const toggle = observabilityPage.page.getByTestId('prometheus-virtual-key-labels-toggle')
+      const saveBtn = observabilityPage.page.getByTestId('prometheus-save-btn')
+      await expect(toggle).toBeVisible()
+      await expect(toggle).toHaveAccessibleName('Virtual key labels')
+      const initial = (await toggle.getAttribute('data-state')) ?? 'unchecked'
+      const flipped = initial === 'checked' ? 'unchecked' : 'checked'
+
+      try {
+        await toggle.click()
+        await expect(toggle).toHaveAttribute('data-state', flipped)
+        await saveBtn.click()
+        await observabilityPage.waitForSuccessToast()
+
+        await observabilityPage.goto()
+        await observabilityPage.selectConnector('prometheus')
+        await expect(toggle).toHaveAttribute('data-state', flipped)
+      } finally {
+        // Put the setting back so the gateway's metric labels are left as they were.
+        await observabilityPage.goto()
+        await observabilityPage.selectConnector('prometheus')
+        if ((await toggle.getAttribute('data-state')) !== initial) {
+          await toggle.click()
+          await saveBtn.click()
+          await observabilityPage.waitForSuccessToast()
+        }
+      }
+    })
+
     test('should display Prometheus delete button when connector is configured', async ({ observabilityPage }) => {
       const isAvailable = await observabilityPage.isConnectorAvailable('prometheus')
 

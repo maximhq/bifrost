@@ -86,6 +86,17 @@ func safeObserve(histogram *prometheus.HistogramVec, value float64, labels ...st
 	}
 }
 
+// withoutLabels returns names without the ones in drop, in a slice of its own.
+func withoutLabels(names, drop []string) []string {
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if !slices.Contains(drop, name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 // containsLabel checks if a string slice contains a specific label, ignoring differences
 // between underscores and hyphens. It checks for:
 // - Direct match

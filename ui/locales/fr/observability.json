@@ -1198,6 +1198,8 @@
 			"scrapeHelp": "Configurez votre serveur Prometheus pour collecter les métriques de ce point de terminaison. Disponible uniquement lorsque la collecte basée sur le pull est activée.",
 			"userLabels": "Étiquettes utilisateur",
 			"userLabelsHelp": "Ajouter des étiquettes de données utilisateur aux métriques",
+			"virtualKeyLabels": "Étiquettes de clé virtuelle",
+			"virtualKeyLabelsHelp": "Étiqueter les métriques avec l'ID et le nom de la clé virtuelle. Ajoute des séries pour chaque clé virtuelle, ce qui augmente l'utilisation de la mémoire et la taille du scrape.",
 			"pushBasedGateway": "Basé sur le push (Push Gateway)",
 			"pushHelp": "Envoyer les métriques vers une Push Gateway Prometheus pour une agrégation correcte dans les déploiements en cluster",
 			"clusterAlert": "Si vous exécutez plusieurs nœuds Bifrost, utilisez la push gateway pour obtenir des métriques précises. La collecte /metrics basée sur le pull peut omettre des nœuds situés derrière un équilibreur de charge.",

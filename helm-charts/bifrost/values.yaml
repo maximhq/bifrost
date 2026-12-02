@@ -975,6 +975,10 @@ bifrost:
         # unbounded values multiply metric series by end-user count, and Prometheus
         # cannot drop a label afterwards (default: false)
         # user_labels_enabled: false
+        # Adds virtual_key_id and virtual_key_name labels to the bifrost_* metrics.
+        # Off by default: with them on, series, scrape size and memory grow with the
+        # number of virtual keys (default: false)
+        # virtual_key_labels_enabled: false
         # push_gateway:
         #   enabled: false
         #   push_gateway_url: ""

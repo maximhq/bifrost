@@ -1198,6 +1198,8 @@
 			"scrapeHelp": "Configure o seu servidor ..0 para raspar este endpoint. Servido apenas enquanto a raspagem à base de Pull é ativada.",
 			"userLabels": "Rótulos do utilizador",
 			"userLabelsHelp": "Adicionar rótulos de dados do utilizador às métricas",
+			"virtualKeyLabels": "Rótulos de chave virtual",
+			"virtualKeyLabelsHelp": "Rotular as métricas com o ID e o nome da chave virtual. Adiciona séries por cada chave virtual, o que aumenta o uso de memória e o tamanho do scrape.",
 			"pushBasedGateway": "Baseada em Push (Push Gateway)",
 			"pushHelp": "Empurre as métricas para um Push Gateway para agregação adequada em implantações de cluster",
 			"clusterAlert": "Se si estiver executando vários nós ..0, use push gateway para métricas precisas. Pull-based /metrics raspagem pode falhar nós atrás de um balanceador de carga.",

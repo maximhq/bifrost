@@ -301837,6 +301837,70 @@
           "description": "harness-relay-jobs mirrors AWS Textract on the local fixture: POST /v1/textract with X-Amz-Target Textract.StartDocumentAnalysis charges a $0.01 fee and starts a job (job.id_path JobId); no route takes Textract.Get*: the gateway recognizes the caller's own status check from the job's poll template and relays it free. The sweeper polls GetDocumentAnalysis every 2s (it ticks every 10s) until JobStatus is terminal, then writes one job row to Relay Logs priced at DocumentMetadata.Pages x $0.05 and charges it to the start call's budgets. The fixture's Scenario field picks the outcome: ok (3 pages), failed (no charge), throttle (one 400 ThrottlingException, then 2 pages). A run-scoped key with a $10 daily budget proves the charge reaches governance. /v1/rest/jobs returns a job id that climbs out of the poll path, which must not be polled.",
           "item": [
             {
+              "name": "setup: turn virtual_key_labels_enabled on, so the relay series below name the job's key - relays-e2e",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                      "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                      "pm.collectionVariables.unset('relayJobsVkLabelsRestoreBody');",
+                      "// Read the stored row first so the cleanup can put it back. No row means the defaults: enabled, labels off.",
+                      "pm.sendRequest({ url: pm.variables.replaceIn('{{baseUrl}}') + '/api/plugins/telemetry', method: 'GET', header: mgmtHeaders }, function (err, res) {",
+                      "  if (err || (res.code !== 200 && res.code !== 404)) { return; }",
+                      "  var row = res.code === 200 ? (res.json() || {}) : {};",
+                      "  var restore = { enabled: res.code === 200 ? row.enabled === true : true, config: { virtual_key_labels_enabled: (row.config || {}).virtual_key_labels_enabled === true } };",
+                      "  pm.collectionVariables.set('relayJobsVkLabelsRestoreBody', JSON.stringify(restore));",
+                      "});"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test('the stored telemetry row was read before it was changed', function () {",
+                      "  pm.expect(pm.collectionVariables.get('relayJobsVkLabelsRestoreBody'), 'GET /api/plugins/telemetry answered neither 200 nor 404, so the cleanup cannot restore the setting').to.be.a('string').and.not.empty;",
+                      "});",
+                      "pm.test('PUT /api/plugins/telemetry answers 200 and stores virtual_key_labels_enabled true', function () {",
+                      "  pm.expect(pm.response.code, 'status: ' + pm.response.text()).to.eql(200);",
+                      "  pm.expect((((pm.response.json() || {}).plugin || {}).config || {}).virtual_key_labels_enabled, pm.response.text()).to.eql(true);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/plugins/telemetry",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "plugins",
+                    "telemetry"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"enabled\": true,\n  \"config\": {\n    \"virtual_key_labels_enabled\": true\n  }\n}"
+                }
+              }
+            },
+            {
               "name": "setup: create a run-scoped virtual key with a $10 daily budget, granted harness-relay-jobs - relays-e2e",
               "event": [
                 {
@@ -303664,6 +303728,62 @@
                 "body": {
                   "mode": "raw",
                   "raw": "{\n  \"name\": \"{{relayJobsBadStatus}}\",\n  \"base_url\": \"http://127.0.0.1:8783\",\n  \"auth\": {\n    \"type\": \"none\"\n  },\n  \"routes\": [\n    {\n      \"method\": \"POST\",\n      \"path\": \"/start\",\n      \"job\": {\n        \"id_path\": \"id\",\n        \"poll\": {\n          \"method\": \"GET\",\n          \"path\": \"/jobs/{{job.id}}\"\n        },\n        \"status_path\": \"status\",\n        \"succeeded\": [\n          \"\"\n        ]\n      }\n    }\n  ]\n}"
+                }
+              }
+            },
+            {
+              "name": "cleanup: put back the virtual_key_labels_enabled setting the gateway had - relays-e2e",
+              "event": [
+                {
+                  "listen": "prerequest",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (!pm.collectionVariables.get('relayJobsVkLabelsRestoreBody')) { pm.execution.skipRequest(); }",
+                      "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                      "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                    ]
+                  }
+                },
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "var want = JSON.parse(pm.collectionVariables.get('relayJobsVkLabelsRestoreBody'));",
+                      "pm.test('the previous setting is stored again', function () {",
+                      "  pm.expect(pm.response.code, 'status: ' + pm.response.text()).to.eql(200);",
+                      "  var plugin = (pm.response.json() || {}).plugin || {};",
+                      "  pm.expect(plugin.enabled, pm.response.text()).to.eql(want.enabled);",
+                      "  pm.expect((plugin.config || {}).virtual_key_labels_enabled, JSON.stringify(plugin.config)).to.eql(want.config.virtual_key_labels_enabled);",
+                      "});",
+                      "pm.collectionVariables.unset('relayJobsVkLabelsRestoreBody');"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/plugins/telemetry",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "plugins",
+                    "telemetry"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{relayJobsVkLabelsRestoreBody}}"
                 }
               }
             },
@@ -373325,6 +373445,312 @@
               "path": [
                 "metrics"
               ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "416. virtual_key_labels_enabled decides whether metrics are labelled by virtual key (virtual key metric labels) [SERIAL]",
+      "description": "The telemetry plugin labelled 24 metrics with virtual_key_id and virtual_key_name, so the number of series, and with it the gateway's metrics memory and the size of every scrape, grew with the number of virtual keys. The labels are now behind the plugin's virtual_key_labels_enabled setting, off unless set. The folder turns the setting off through the plugins API, sends one chat completion and asserts no series on /metrics carries either label; turns it on, sends another and asserts every openai request series carries both; then puts back what the gateway had. It sets the value both ways because a gateway whose database already held virtual keys has the setting turned on by a migration. The first case reads the stored row before changing it; the last one writes the previous enabled flag and value back, writing false where the row or the field did not exist, which is the same behaviour. Red before the change: the field was not part of the plugin's config, so the update did not return it and the series kept both labels with the setting off. The Go-level pins are TestVirtualKeyLabelsFollowTheSetting, TestTelemetryPluginTakesVirtualKeyLabelsFromStoredConfig and TestKeepVirtualKeyMetricLabelsMigration.",
+      "item": [
+        {
+          "name": "416.1 openai PUT /api/plugins/telemetry turns virtual_key_labels_enabled off (virtual key metric labels)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                  "pm.collectionVariables.unset('vkMetricLabelsRestoreBody');",
+                  "// Read the stored row first so the last case can put it back. No row means the defaults: enabled, labels off.",
+                  "pm.sendRequest({ url: pm.variables.replaceIn('{{baseUrl}}') + '/api/plugins/telemetry', method: 'GET', header: mgmtHeaders }, function (err, res) {",
+                  "  if (err || (res.code !== 200 && res.code !== 404)) { return; }",
+                  "  var row = res.code === 200 ? (res.json() || {}) : {};",
+                  "  var restore = { enabled: res.code === 200 ? row.enabled === true : true, config: { virtual_key_labels_enabled: (row.config || {}).virtual_key_labels_enabled === true } };",
+                  "  pm.collectionVariables.set('vkMetricLabelsRestoreBody', JSON.stringify(restore));",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('virtual key metric labels: the stored telemetry row was read before it was changed', function () {",
+                  "  pm.expect(pm.collectionVariables.get('vkMetricLabelsRestoreBody'), 'GET /api/plugins/telemetry answered neither 200 nor 404, so the last case cannot restore the setting').to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('virtual key metric labels: PUT /api/plugins/telemetry answers 200 and stores virtual_key_labels_enabled false', function () {",
+                  "  pm.expect(pm.response.code, 'status: ' + pm.response.text()).to.eql(200);",
+                  "  var plugin = (pm.response.json() || {}).plugin || {};",
+                  "  pm.expect(plugin.name, pm.response.text()).to.eql('telemetry');",
+                  "  pm.expect((plugin.config || {}).virtual_key_labels_enabled, JSON.stringify(plugin.config)).to.eql(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/plugins/telemetry",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "plugins",
+                "telemetry"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"enabled\": true,\n  \"config\": {\n    \"virtual_key_labels_enabled\": false\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "416.2 openai/gpt-4o-mini chat with the labels off leaves no series labelled by virtual key on /metrics (virtual key metric labels)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('virtual key metric labels: chat completion succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'chat failed: ' + pm.response.text().slice(0, 500)).to.eql(200);",
+                  "});",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "// The reload starts with no series, and the request counter is written after the response is sent, so poll.",
+                  "function scrape(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.replaceIn('{{baseUrl}}') + '/metrics', method: 'GET', header: mgmtHeaders }, function (err, res) {",
+                  "    if (err || res.code !== 200) { pm.test('virtual key metric labels: GET /metrics answers 200', function () { pm.expect.fail('scrape failed: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); }); return; }",
+                  "    var text = res.text();",
+                  "    var lines = text.split('\\n').filter(function (l) { return l.indexOf('bifrost_upstream_requests_total{') === 0 && l.indexOf('provider=\"openai\"') !== -1; });",
+                  "    if (lines.length === 0) {",
+                  "      if (attempt < 10) { setTimeout(function () { scrape(attempt + 1); }, 1000); return; }",
+                  "      pm.test('virtual key metric labels: the openai request series appeared on /metrics', function () { pm.expect.fail('no bifrost_upstream_requests_total series for openai after 10 scrapes: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "      return;",
+                  "    }",
+                  "    pm.test('virtual key metric labels: no series in the scrape carries virtual_key_id or virtual_key_name', function () {",
+                  "      var withKey = text.split('\\n').filter(function (l) { return l.indexOf('virtual_key_id=') !== -1 || l.indexOf('virtual_key_name=') !== -1; });",
+                  "      pm.expect(withKey.length, 'series still labelled by virtual key: ' + withKey.slice(0, 3).join(' | ')).to.eql(0);",
+                  "    });",
+                  "  });",
+                  "}",
+                  "scrape(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"max_tokens\": 5,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Say ok.\" }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "416.3 openai PUT /api/plugins/telemetry turns virtual_key_labels_enabled on (virtual key metric labels)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('virtual key metric labels: PUT /api/plugins/telemetry answers 200 and stores virtual_key_labels_enabled true', function () {",
+                  "  pm.expect(pm.response.code, 'status: ' + pm.response.text()).to.eql(200);",
+                  "  var plugin = (pm.response.json() || {}).plugin || {};",
+                  "  pm.expect(plugin.name, pm.response.text()).to.eql('telemetry');",
+                  "  pm.expect((plugin.config || {}).virtual_key_labels_enabled, JSON.stringify(plugin.config)).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/plugins/telemetry",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "plugins",
+                "telemetry"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"enabled\": true,\n  \"config\": {\n    \"virtual_key_labels_enabled\": true\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "416.4 openai/gpt-4o-mini chat with the labels on records request series carrying virtual_key_id and virtual_key_name (virtual key metric labels)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('virtual key metric labels: chat completion succeeded', function () {",
+                  "  pm.expect(pm.response.code, 'chat failed: ' + pm.response.text().slice(0, 500)).to.eql(200);",
+                  "});",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "// The reload starts with no series, and the request counter is written after the response is sent, so poll.",
+                  "function scrape(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.replaceIn('{{baseUrl}}') + '/metrics', method: 'GET', header: mgmtHeaders }, function (err, res) {",
+                  "    if (err || res.code !== 200) { pm.test('virtual key metric labels: GET /metrics answers 200', function () { pm.expect.fail('scrape failed: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); }); return; }",
+                  "    var text = res.text();",
+                  "    var lines = text.split('\\n').filter(function (l) { return l.indexOf('bifrost_upstream_requests_total{') === 0 && l.indexOf('provider=\"openai\"') !== -1; });",
+                  "    if (lines.length === 0) {",
+                  "      if (attempt < 10) { setTimeout(function () { scrape(attempt + 1); }, 1000); return; }",
+                  "      pm.test('virtual key metric labels: the openai request series appeared on /metrics', function () { pm.expect.fail('no bifrost_upstream_requests_total series for openai after 10 scrapes: ' + (err ? String(err) : (res.code + ' ' + res.text().slice(0, 300)))); });",
+                  "      return;",
+                  "    }",
+                  "    pm.test('virtual key metric labels: every openai request series carries virtual_key_id and virtual_key_name', function () {",
+                  "      lines.forEach(function (l) {",
+                  "        pm.expect(l, 'series without virtual_key_id').to.include('virtual_key_id=\"');",
+                  "        pm.expect(l, 'series without virtual_key_name').to.include('virtual_key_name=\"');",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "}",
+                  "scrape(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/gpt-4o-mini\",\n  \"max_tokens\": 5,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Say ok.\" }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "416.5 openai PUT /api/plugins/telemetry puts back the setting the gateway had (virtual key metric labels)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Nothing to put back when the first case did not record the previous row.",
+                  "if (!pm.collectionVariables.get('vkMetricLabelsRestoreBody')) { pm.execution.skipRequest(); }",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var want = JSON.parse(pm.collectionVariables.get('vkMetricLabelsRestoreBody'));",
+                  "pm.test('virtual key metric labels: the previous setting is stored again', function () {",
+                  "  pm.expect(pm.response.code, 'status: ' + pm.response.text()).to.eql(200);",
+                  "  var plugin = (pm.response.json() || {}).plugin || {};",
+                  "  pm.expect(plugin.enabled, pm.response.text()).to.eql(want.enabled);",
+                  "  pm.expect((plugin.config || {}).virtual_key_labels_enabled, JSON.stringify(plugin.config)).to.eql(want.config.virtual_key_labels_enabled);",
+                  "});",
+                  "pm.collectionVariables.unset('vkMetricLabelsRestoreBody');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/plugins/telemetry",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "plugins",
+                "telemetry"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{{vkMetricLabelsRestoreBody}}"
             }
           }
         }

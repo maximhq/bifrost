@@ -113,6 +113,7 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 		MetricsEnabled           *bool               `json:"metrics_enabled,omitempty"`
 		OverheadBreakdownEnabled *bool               `json:"overhead_breakdown_enabled,omitempty"`
 		UserLabelsEnabled        *bool               `json:"user_labels_enabled,omitempty"`
+		VirtualKeyLabelsEnabled  *bool               `json:"virtual_key_labels_enabled,omitempty"`
 		PushGateway              *pushGatewayStorage `json:"push_gateway,omitempty"`
 	}
 	storage := configStorage{
@@ -120,6 +121,7 @@ func (c *Config) MarshalForStorage() ([]byte, error) {
 		MetricsEnabled:           c.MetricsEnabled,
 		OverheadBreakdownEnabled: c.OverheadBreakdownEnabled,
 		UserLabelsEnabled:        c.UserLabelsEnabled,
+		VirtualKeyLabelsEnabled:  c.VirtualKeyLabelsEnabled,
 	}
 	if c.PushGateway != nil {
 		pgw := &pushGatewayStorage{
@@ -225,12 +227,16 @@ type PrometheusPlugin struct {
 	RelayUpstreamDuration          *groupHistogram
 	RelayOverheadLatency           *groupHistogram
 	RelayCostTotal                 *groupCounter
+	a2aLabels                      []string // labels on the A2A metric
+	relayLabels                    []string // labels on the relay metrics, before the custom ones
 	relayCustomLabels              []string // custom labels on the relay metrics, after the relay labels
 	customLabels                   []string
 
 	defaultHTTPLabels    []string
 	defaultBifrostLabels []string
 	defaultMCPLabels     []string
+	bifrostLabelNames    []string // default then custom labels, read by every request
+	mcpLabelNames        []string // MCP then custom labels, read by every tool call
 
 	// Push gateway fields
 	pushConfig *PushGatewayConfig
@@ -275,6 +281,9 @@ type Config struct {
 	// Adds user_id and user_name labels. Off by default: unbounded values
 	// multiply series, and Prometheus cannot drop a label afterwards.
 	UserLabelsEnabled *bool `json:"user_labels_enabled,omitempty"`
+	// Adds virtual_key_id and virtual_key_name labels. Off by default: series
+	// then grow with the number of virtual keys.
+	VirtualKeyLabelsEnabled *bool `json:"virtual_key_labels_enabled,omitempty"`
 }
 
 // Keep in sync with plugins/otel/metrics.go's identical arrays so the Prometheus
@@ -356,7 +365,10 @@ var defaultBifrostLabelNames = schemas.MetricSafeEnrichmentDimNames()
 
 // perKeyLabelNames are the labels whose values are close to unique per label set, which a
 // metric group stores apart from the values many label sets share.
-var perKeyLabelNames = append([]string{"virtual_key_id", "virtual_key_name"}, userLabelNames...)
+var perKeyLabelNames = append(append([]string(nil), virtualKeyLabelNames...), userLabelNames...)
+
+// virtualKeyLabelNames are the labels added when virtual_key_labels_enabled is set.
+var virtualKeyLabelNames = []string{"virtual_key_id", "virtual_key_name"}
 
 // defaultMCPLabelNames is the label set for bifrost_mcp_* metrics: the MCP semconv
 // dimensions available in the hook plus the governance identity. No network_transport
@@ -433,6 +445,15 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 
 	defaultHTTPLabels := []string{"path", "method", "status"}
 	defaultBifrostLabels := append([]string(nil), defaultBifrostLabelNames...)
+	mcpLabelNames, a2aLabels, relayLabelNames := defaultMCPLabelNames, a2aMetricLabelNames, relayMetricLabelNames
+	if config.VirtualKeyLabelsEnabled != nil && *config.VirtualKeyLabelsEnabled {
+		logger.Warn("telemetry plugin: virtual_key_labels_enabled multiplies metric series by virtual key count; monitor Prometheus memory")
+	} else {
+		defaultBifrostLabels = withoutLabels(defaultBifrostLabels, virtualKeyLabelNames)
+		mcpLabelNames = withoutLabels(mcpLabelNames, virtualKeyLabelNames)
+		a2aLabels = withoutLabels(a2aLabels, virtualKeyLabelNames)
+		relayLabelNames = withoutLabels(relayLabelNames, virtualKeyLabelNames)
+	}
 	userLabelsEnabled := config.UserLabelsEnabled != nil && *config.UserLabelsEnabled
 	if userLabelsEnabled {
 		defaultBifrostLabels = append(defaultBifrostLabels, userLabelNames...)
@@ -442,7 +463,7 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 	var filteredCustomLabels []string
 	if len(config.CustomLabels) > 0 {
 		for _, label := range config.CustomLabels {
-			if !containsLabel(defaultBifrostLabels, label) && !containsLabel(defaultHTTPLabels, label) && !containsLabel(defaultMCPLabelNames, label) && !containsLabel(perMetricLabelNames, label) {
+			if !containsLabel(defaultBifrostLabels, label) && !containsLabel(virtualKeyLabelNames, label) && !containsLabel(defaultHTTPLabels, label) && !containsLabel(defaultMCPLabelNames, label) && !containsLabel(perMetricLabelNames, label) {
 				filteredCustomLabels = append(filteredCustomLabels, label)
 			} else {
 				logger.Info("custom label %s is already a default label, it will be ignored", label)
@@ -629,7 +650,7 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 
 	// Mirrors the OTel semconv metric mcp.client.operation.duration. _count gives
 	// tool-call volume and error_type the error rate, so no separate MCP counters.
-	defaultMCPLabels := append([]string(nil), defaultMCPLabelNames...)
+	defaultMCPLabels := append([]string(nil), mcpLabelNames...)
 	mcpLabels := append(append([]string(nil), defaultMCPLabels...), filteredCustomLabels...)
 	mcpGroup := newMetricGroup(mcpLabels, len(mcpLabels), perKeyLabelNames...)
 	bifrostMCPToolDuration := factory.GroupHistogram(mcpGroup,
@@ -638,7 +659,7 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		mcpOperationDurationBuckets,
 	)
 
-	a2aGroup := newMetricGroup(a2aMetricLabelNames, len(a2aMetricLabelNames), perKeyLabelNames...)
+	a2aGroup := newMetricGroup(a2aLabels, len(a2aLabels), perKeyLabelNames...)
 	a2aDuration := factory.GroupHistogram(a2aGroup,
 		"bifrost_a2a_client_operation_duration_seconds",
 		"Duration of an A2A operation as observed by Bifrost.",
@@ -654,7 +675,7 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 			relayCustomLabels = append(relayCustomLabels, label)
 		}
 	}
-	relayLabels := append(append(make([]string, 0, len(relayMetricLabelNames)+len(relayCustomLabels)), relayMetricLabelNames...), relayCustomLabels...)
+	relayLabels := append(append(make([]string, 0, len(relayLabelNames)+len(relayCustomLabels)), relayLabelNames...), relayCustomLabels...)
 	// The relay latency metrics use the LLM latency buckets, as a passthrough call's metrics do, so a
 	// long stream (a speech or a report) is not folded into a 300s top bucket.
 	relayGroup := newMetricGroup(relayLabels, len(relayLabels), perKeyLabelNames...)
@@ -717,11 +738,15 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		RelayUpstreamDuration:          relayUpstreamDuration,
 		RelayOverheadLatency:           relayOverhead,
 		RelayCostTotal:                 relayCost,
+		a2aLabels:                      a2aLabels,
+		relayLabels:                    relayLabelNames,
 		relayCustomLabels:              relayCustomLabels,
 		customLabels:                   filteredCustomLabels,
 		defaultHTTPLabels:              defaultHTTPLabels,
 		defaultBifrostLabels:           defaultBifrostLabels,
 		defaultMCPLabels:               defaultMCPLabels,
+		bifrostLabelNames:              bifrostLabels(),
+		mcpLabelNames:                  mcpLabels,
 	}
 
 	// Default /metrics scraping to on when the config omits the field — preserves
@@ -1140,7 +1165,7 @@ func (p *PrometheusPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	}
 	p.applyCustomLabels(ctx, labelValues)
 
-	promLabelValues := getPrometheusLabelValues(append(p.defaultMCPLabels, p.customLabels...), labelValues)
+	promLabelValues := getPrometheusLabelValues(p.mcpLabelNames, labelValues)
 	p.MCPToolDuration.WithLabelValues(promLabelValues...).Observe(durationSeconds)
 
 	return resp, bifrostErr, nil
@@ -1319,7 +1344,7 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	p.applyCustomLabels(ctx, labelValues)
 
 	// Get label values in the correct order (cache_type will be handled separately for cache hits)
-	promLabelValues := getPrometheusLabelValues(append(p.defaultBifrostLabels, p.customLabels...), labelValues)
+	promLabelValues := getPrometheusLabelValues(p.bifrostLabelNames, labelValues)
 
 	// Extract stream end indicator BEFORE the goroutine
 	streamEndIndicatorValue := ctx.Value(schemas.BifrostContextKeyStreamEndIndicator)

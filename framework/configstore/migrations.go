@@ -619,6 +619,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_mcp_oauth_flow_origin_column"}, run: migrationAddMCPOauthFlowOriginColumn},
 	{IDs: []string{"add_notification_subject_index"}, run: migrationAddNotificationSubjectIndex},
 	{IDs: []string{"add_governance_usage_reset_epochs"}, run: migrationAddGovernanceUsageResetEpochs},
+	{IDs: []string{"keep_virtual_key_metric_labels"}, run: migrationKeepVirtualKeyMetricLabels},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -17944,6 +17945,7 @@ func migrationAddGovernanceUsageResetEpochs(ctx context.Context, db *gorm.DB, lo
 	}})
 	return migration.Migrate()
 }
+
 func migrationWidenProviderJobColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "widen_batch_jobs_provider_status_and_endpoint"
 	logger.Info("[configstore] starting migration %s", migrationName)
@@ -18100,4 +18102,98 @@ func migrationAddMCPOauthFlowOriginColumn(ctx context.Context, db *gorm.DB, logg
 		return fmt.Errorf("error running %s migration: %w", migrationName, err)
 	}
 	return nil
+}
+
+// virtualKeyLabelsMigrationHash marks a telemetry plugin row this migration created. It is not a
+// config.json hash, so a config.json entry for the plugin still takes precedence over the row.
+const virtualKeyLabelsMigrationHash = "keep_virtual_key_metric_labels"
+
+// migrationKeepVirtualKeyMetricLabels turns virtual_key_labels_enabled on in the telemetry
+// plugin's stored config when the database already holds virtual keys, so their metrics keep
+// the virtual_key_id and virtual_key_name labels. A stored value is left as it is, and a
+// database without virtual keys gets the default, which is off.
+func migrationKeepVirtualKeyMetricLabels(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	const migrationName = "keep_virtual_key_metric_labels"
+	const pluginName, field = "telemetry", "virtual_key_labels_enabled"
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if !tx.Migrator().HasTable(&tables.TableVirtualKey{}) || !tx.Migrator().HasTable(&tables.TablePlugin{}) {
+				return nil
+			}
+			// One row is enough to know; a count would scan every virtual key.
+			var keyIDs []string
+			if err := tx.Model(&tables.TableVirtualKey{}).Limit(1).Pluck("id", &keyIDs).Error; err != nil {
+				return fmt.Errorf("failed to look for virtual keys: %w", err)
+			}
+			if len(keyIDs) == 0 {
+				return nil
+			}
+			// encode returns config as the plugin row stores it.
+			encode := func(config map[string]any) (string, string, error) {
+				data, err := json.Marshal(config)
+				if err != nil {
+					return "", "", err
+				}
+				if !encrypt.IsEnabled() {
+					return string(data), tables.EncryptionStatusPlainText, nil
+				}
+				encrypted, err := encrypt.Encrypt(string(data))
+				return encrypted, tables.EncryptionStatusEncrypted, err
+			}
+			var rows []struct {
+				ID               uint
+				ConfigJSON       string
+				EncryptionStatus string
+			}
+			if err := tx.Table("config_plugins").Select("id, config_json, encryption_status").Where("name = ?", pluginName).Scan(&rows).Error; err != nil {
+				return fmt.Errorf("failed to read the telemetry plugin config: %w", err)
+			}
+			if len(rows) == 0 {
+				configJSON, status, err := encode(map[string]any{field: true})
+				if err != nil {
+					return fmt.Errorf("failed to encode the telemetry plugin config: %w", err)
+				}
+				now := time.Now().UTC()
+				return tx.Table("config_plugins").Create(map[string]any{
+					"name": pluginName, "enabled": true, "config_json": configJSON, "encryption_status": status,
+					"config_hash": virtualKeyLabelsMigrationHash, "version": 1, "is_custom": false,
+					"created_at": now, "updated_at": now,
+				}).Error
+			}
+			row := rows[0]
+			if row.EncryptionStatus == tables.EncryptionStatusEncrypted && row.ConfigJSON != "" {
+				if !encrypt.IsEnabled() {
+					return fmt.Errorf("encryption must be enabled before migrating the encrypted telemetry plugin config")
+				}
+				decrypted, err := encrypt.Decrypt(row.ConfigJSON)
+				if err != nil {
+					return fmt.Errorf("failed to decrypt the telemetry plugin config: %w", err)
+				}
+				row.ConfigJSON = decrypted
+			}
+			config := map[string]any{}
+			if row.ConfigJSON != "" {
+				if err := json.Unmarshal([]byte(row.ConfigJSON), &config); err != nil {
+					return fmt.Errorf("failed to parse the telemetry plugin config: %w", err)
+				}
+			}
+			if _, set := config[field]; set {
+				return nil
+			}
+			if config == nil {
+				config = map[string]any{}
+			}
+			config[field] = true
+			configJSON, status, err := encode(config)
+			if err != nil {
+				return fmt.Errorf("failed to encode the telemetry plugin config: %w", err)
+			}
+			return tx.Table("config_plugins").Where("id = ?", row.ID).
+				Updates(map[string]any{"config_json": configJSON, "encryption_status": status}).Error
+		},
+		// The stored value is an explicit setting from here on, so there is nothing to undo.
+		Rollback: func(tx *gorm.DB) error { return nil },
+	})
 }

@@ -1193,6 +1193,8 @@
 			"scrapeHelp": "將 Prometheus 伺服器配置為抓取此端點。僅在啟用拉取式採集時提供。",
 			"userLabels": "使用者標籤",
 			"userLabelsHelp": "向指標新增使用者資料標籤",
+			"virtualKeyLabels": "虛擬金鑰標籤",
+			"virtualKeyLabelsHelp": "為指標加上虛擬金鑰 ID 與名稱標籤。每個虛擬金鑰都會新增時間序列，因而增加記憶體用量與抓取大小。",
 			"pushBasedGateway": "推送式（Push Gateway）",
 			"pushHelp": "將指標推送到 Prometheus Push Gateway，以便在叢集部署中正確聚合",
 			"clusterAlert": "如果執行多個 Bifrost 節點，請使用 push gateway 以獲得準確指標。拉取式 /metrics 抓取可能會漏掉負載均衡器後面的節點。",

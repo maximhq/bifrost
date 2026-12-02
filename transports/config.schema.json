@@ -4631,6 +4631,11 @@
                       "description": "Add user_id and user_name labels to every bifrost_* metric. Off by default: these are unbounded, so they multiply metric series by end-user count on top of a virtual_key_id label that already reaches tens of thousands of values in large deployments. Prometheus holds every label combination in memory for the retention period and cannot drop a label afterwards. Per-user attribution is available without this from BigQuery columns or Splunk event fields.",
                       "default": false
                     },
+                    "virtual_key_labels_enabled": {
+                      "type": "boolean",
+                      "description": "Add virtual_key_id and virtual_key_name labels to the bifrost_* metrics, including the MCP, A2A and relay metrics. Off by default: with them on, metric series, scrape size and memory grow with the number of virtual keys. With them off, metrics are still broken down by provider, model, team, customer, business unit and project. Changing this restarts the plugin's counters.",
+                      "default": false
+                    },
                     "push_gateway": {
                       "type": "object",
                       "description": "Configuration for pushing metrics to a Prometheus Push Gateway for multi-node cluster deployments",
