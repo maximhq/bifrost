@@ -118,6 +118,11 @@ type TableKey struct {
 	// Batch API configuration
 	UseForBatchAPI *bool `gorm:"default:false" json:"use_for_batch_api,omitempty"` // Whether this key can be used for batch API operations
 
+	// DisableContentLogging is the key's own content-logging decision: nil inherits, true forces
+	// content off, false forces it on. No gorm default: a default tag would make GORM write the
+	// default for a nil pointer on insert and collapse "inherit" into "false".
+	DisableContentLogging *bool `gorm:"type:boolean" json:"disable_content_logging,omitempty"`
+
 	// UseAnthropicEndpoints routes inference through the provider's Anthropic-compatible
 	// endpoints instead of its OpenAI-compatible ones.
 	UseAnthropicEndpoints *bool `gorm:"default:false" json:"use_anthropic_endpoints,omitempty"`
@@ -126,6 +131,8 @@ type TableKey struct {
 	// instead of Converse. Column name is pinned: the default naming strategy does not
 	// split OpenAI the way the JSON tag does.
 	UseOpenAIEndpoints *bool `gorm:"column:use_openai_endpoints;default:false" json:"use_openai_endpoints,omitempty"`
+
+	ServiceTier *schemas.BifrostServiceTier `gorm:"type:varchar(50)" json:"service_tier,omitempty"` // tier sent on requests that set none
 
 	Status      string `gorm:"type:varchar(50);default:'unknown'" json:"status"`
 	Description string `gorm:"type:text" json:"description,omitempty"`
