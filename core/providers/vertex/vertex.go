@@ -5046,6 +5046,18 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 		bifrostErr *schemas.BifrostError
 	)
 
+	// Only the Anthropic count-tokens rawPredict endpoint and the Gemini-family
+	// countTokens endpoint exist; every other Vertex publisher -- Mistral, Llama, ...
+	// -- has no count-tokens route. Reject those models before any URL resolution or
+	// download runs, so a request that can only end in this error never fetches its
+	// remote audio or documents first.
+	if !schemas.IsAnthropicModelFamily(ctx, request.Model) &&
+		!schemas.IsGeminiModelFamily(ctx, request.Model) &&
+		!schemas.IsAllDigitsASCII(request.Model) &&
+		!schemas.IsGemmaModelFamily(ctx, request.Model) {
+		return nil, providerUtils.NewConfigurationError(fmt.Sprintf("count tokens is not supported for model: %s", request.Model))
+	}
+
 	// Resolve URL sources the target model family cannot read for itself: http(s) is
 	// downloaded for both families (Vertex's own crawler rejects forwarded URLs), while a
 	// gs:// URI is forwarded to Gemini as fileData.fileUri and read from Cloud Storage for
@@ -5129,10 +5141,6 @@ func (provider *VertexProvider) CountTokens(ctx *schemas.BifrostContext, key sch
 		}
 
 		completeURL = getCompleteURLForGeminiEndpoint(request.Model, region, projectID, projectNumber, ":countTokens")
-	}
-
-	if completeURL == "" {
-		return nil, providerUtils.NewConfigurationError(fmt.Sprintf("count tokens is not supported for model: %s", request.Model))
 	}
 
 	req := fasthttp.AcquireRequest()
