@@ -83,10 +83,7 @@ Virtual keys are issued to clients and act as scoped API tokens. Each key specif
 | `name` | Yes | Human-readable name |
 | `value` | No | The key token sent by clients (use `env.` prefix). Auto-generated if omitted |
 | `is_active` | No | Default `true`. Set `false` to disable without deleting |
-| `owner_type` / `owner_id` | No | The record that owns the key: an [entity type](/features/governance/entity-types) slug (`team`, `customer`, `business_unit`, or a custom type) and the record's ID. Takes precedence over the fields below |
-| `team_id` | No | Deprecated, still read: same as `owner_type: "team"` (mutually exclusive with `customer_id` and `business_unit_id`) |
-| `customer_id` | No | Deprecated, still read: same as `owner_type: "customer"` |
-| `business_unit_id` | No | Enterprise. Deprecated, still read: same as `owner_type: "business_unit"` |
+| `owner` | No | The record that owns the key, as `{"type": "<entity type>", "id": "<record id>"}`: a team, customer, business unit (Enterprise) or a record of a custom [entity type](/features/governance/entity-types). A key has one owner |
 | `rate_limit_id` | No | Attach a rate limit |
 | `calendar_aligned` | No | Snap budget resets to day/week/month/year boundaries |
 | `allow_all_providers` | No | Default `false`. When `true`, the key can use every provider, including ones added later. Listed `provider_configs` retain their per-provider model/key/budget/rate-limit rules. Providers without an entry get all models, all keys, and no per-provider limits |
@@ -108,7 +105,7 @@ Virtual keys are issued to clients and act as scoped API tokens. Each key specif
 
 ## Budgets
 
-Budgets cap cumulative spend (in USD) for an owning governance entity over a rolling window. The owner is declared on the budget:
+Budgets cap cumulative spend (in USD) for an owner over a rolling window. A record in `governance.entities` lists its budgets inline under `budgets` (see [Entity types and records](#entity-types-and-records)); a budget listed here names its owner on the budget:
 
 ```json
 {
@@ -118,7 +115,8 @@ Budgets cap cumulative spend (in USD) for an owning governance entity over a rol
         "id": "budget-team-ml-monthly",
         "max_limit": 500.00,
         "reset_duration": "1M",
-        "team_id": "team-ml"
+        "owner_type": "team",
+        "owner_id": "team-ml"
       }
     ]
   }
@@ -132,13 +130,11 @@ Budgets cap cumulative spend (in USD) for an owning governance entity over a rol
 | `reset_duration` | Yes | Window length: `"30s"`, `"5m"`, `"1h"`, `"1d"`, `"1w"`, `"1M"`, `"1Q"`, `"1Y"` |
 | `reset_config` | No | Quarterly windows only. `{ "quarter_start_month": 4 }` sets the first month of Q1. Values are integers from 1 through 12; omit the field for January. See [Quarterly budgets](/features/governance/budget-and-limits#quarterly-budgets-and-fiscal-quarters) |
 | `owner_type` / `owner_id` | No | The record that owns the budget: an entity type slug and the record's ID (for example `"owner_type": "team"`) |
-| `team_id` | No | Deprecated, still read: same as `owner_type: "team"`. Teams do not have `budget_id` |
 | `virtual_key_id` | No | Attach to a virtual key |
 | `provider_config_id` | No | Attach to a provider config ID |
 | `model_config_id` | No | Attach to a model config ID |
-| `customer_id` | No | Deprecated, still read: same as `owner_type: "customer"` |
 
-Set at most one owner on a budget. A team can own multiple budgets with different reset durations.
+Set at most one owner on a budget. A record can own multiple budgets with different reset durations.
 
 ---
 
@@ -170,7 +166,7 @@ Rate limits cap requests or tokens over a rolling window:
 | `token_max_limit` | No | Maximum tokens (input + output) in window |
 | `token_reset_duration` | No | Window for token counter |
 
-Attach a rate limit to a virtual key via `virtual_keys[].rate_limit_id`, or to a provider config via `virtual_keys[].provider_configs[].rate_limit_id`.
+Attach a rate limit to a virtual key via `virtual_keys[].rate_limit_id`, to a provider config via `virtual_keys[].provider_configs[].rate_limit_id`, or to a record via `entities[].rate_limit_id`.
 
 ---
 
@@ -320,52 +316,85 @@ If a rule's priority is already held in its scope by a stored rule that `config.
 
 ---
 
-## Customers & Teams
+## Entity types and records
 
-Define teams and customers (records of the built-in [entity types](/features/governance/entity-types)) and attach rate limits directly. Team budgets name their owner through `governance.budgets[].owner_type` and `owner_id` (or the older `team_id`), or sit inline under the team's `budgets`:
+Teams, customers, business units (Enterprise) and any custom types are records of [entity types](/features/governance/entity-types). `governance.entity_types` declares types, and `governance.entities` declares records of every type, each with the records it sits in (`parents`) and the budgets and rate limit it holds:
 
 ```json
 {
   "governance": {
-    "customers": [
+    "entity_types": [
+      { "slug": "department", "name": "Department", "attachment": "entities", "member_types": ["team"] }
+    ],
+    "entities": [
       {
+        "type": "customer",
         "id": "customer-acme",
         "name": "Acme Corp",
-        "budget_id": "budget-acme-monthly",
-        "rate_limit_id": "rl-acme-hourly"
-      }
-    ],
-    "teams": [
+        "rate_limit_id": "rl-acme-hourly",
+        "budgets": [{ "id": "budget-acme-monthly", "max_limit": 2000.00, "reset_duration": "1M" }]
+      },
+      { "type": "department", "id": "dept-research", "name": "Research" },
       {
+        "type": "team",
         "id": "team-ml",
         "name": "ML Team",
-        "customer_id": "customer-acme"
+        "parents": [
+          { "type": "customer", "id": "customer-acme", "primary": true },
+          { "type": "department", "id": "dept-research" }
+        ],
+        "budgets": [{ "id": "budget-team-ml", "max_limit": 500.00, "reset_duration": "1M" }],
+        "calendar_aligned": true
       }
     ],
-    "budgets": [
-      {
-        "id": "budget-acme-monthly",
-        "max_limit": 2000.00,
-        "reset_duration": "1M"
-      },
-      {
-        "id": "budget-team-ml",
-        "max_limit": 500.00,
-        "reset_duration": "1M",
-        "team_id": "team-ml"
-      }
+    "virtual_keys": [
+      { "id": "vk-ml", "name": "ml-key", "owner": { "type": "team", "id": "team-ml" } }
     ]
   }
 }
 ```
 
-A team can also carry `disable_content_logging` (tri-state: omit to inherit, `true` forces content off, `false` forces it on). It outranks every virtual key and provider key its traffic comes in with. See [Content Logging](/features/observability/content-logging#2-admin-layers-team-provider-key-and-virtual-key) for the full order.
+### Entity type fields
 
-### Access profiles on teams, customers, and business units
+| Field | Required | Description |
+|-------|----------|-------------|
+| `slug` | Yes | Type identifier: lowercase letters, digits and underscores, starting with a letter, up to 32 characters |
+| `name` | Yes | Display name |
+| `attachment` | Yes | `users` (people join the type's records directly) or `entities` (the type's records contain records of `member_types`) |
+| `member_types` | No | Types whose records this type's records contain. Only for `attachment: "entities"` |
+| `icon` | No | Icon name shown in the dashboard |
+| `display_order` | No | Position among the types. Omit to keep the stored position, or to put a new type last |
+
+`team` and `customer` are built in (and `business_unit` in Enterprise). Declare a built-in type only to change its name, icon, position or member types. Types are created and updated from the file, never deleted by it. An entry that changes a stored type's `attachment`, drops a member type that links still use, or would make types contain each other in a loop is skipped with an error in the log; change those from the Structure tab of the org chart, which shows what moves.
+
+### Record fields
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `type` | Yes | Entity type slug |
+| `id` | No | Record ID. A record without one is matched to the stored record of its type with the same name, or gets a new ID |
+| `name` | Yes | Record name, unique within its type |
+| `parents` | No | Records this record sits in, as `{type, id, primary}`. The parent's type must contain this record's type. A `primary` parent replaces the record's primary link of that type; a primary link the entry no longer names is removed. Links an identity provider made are left alone |
+| `budgets` | No | Budgets the record holds, matched to stored budgets by `id`. A budget has one owner: an `id` declared on two records stays with the first |
+| `rate_limit_id` | No | A rate limit from `governance.rate_limits` the record holds |
+| `rate_limit` | No | A rate limit declared inline |
+| `calendar_aligned` | No | Snap the record's budget and rate limit windows to calendar boundaries. Switching it on keeps the spend in the windows that are open |
+| `disable_content_logging` | No | Tri-state: omit to inherit, `true` forces content off, `false` forces it on. A team or business unit outranks every virtual key and provider key its traffic comes in with. See [Content Logging](/features/observability/content-logging#2-admin-layers-team-provider-key-and-virtual-key) |
+| `source_id` | No | External identifier, such as an identity provider group ID |
+| `access_profile` | No | Enterprise. Name of an access profile the record holds instead of budgets and a rate limit of its own (see below) |
+| `profile`, `config`, `claims` | No | Free-form objects stored on the record |
+
+Under `source_of_truth: "config.json"`, records of the types the file lists in `entities` or `entity_types` that the file does not declare are deleted at startup. Records of other types, for example ones an identity provider created, are left alone.
+
+<Warning>
+`governance.teams`, `governance.customers`, `governance.business_units`, `team_id`, `customer_id` and `business_unit_id` on virtual keys and budgets, and `owner_type` / `owner_id` on virtual keys are no longer read. Bifrost refuses to start with a config.json that still has them, and names the converter in the error. See [Converting an older config.json](/migration-guides/entity-types#configjson-and-helm).
+</Warning>
+
+### Access profiles on records
 
 <Info>Enterprise-only.</Info>
 
-A team, customer, or business unit can hold one [access profile](/enterprise/access-profiles) instead of budgets and a rate limit of its own. Name it with `access_profile` on the entity's entry; the profile itself is declared under the top-level `access_profiles`:
+A record of any type can hold one [access profile](/enterprise/access-profiles) instead of budgets and a rate limit of its own. Name it with `access_profile` on the record; the profile itself is declared under the top-level `access_profiles`:
 
 ```json
 {
@@ -373,9 +402,11 @@ A team, customer, or business unit can hold one [access profile](/enterprise/acc
     { "name": "Engineering Baseline", "budgets": [{ "id": "budget-engineering-baseline", "max_limit": 500, "reset_duration": "1M" }] }
   ],
   "governance": {
-    "customers": [{ "id": "customer-acme", "name": "Acme Corp", "access_profile": "Engineering Baseline" }],
-    "teams": [{ "id": "team-ml", "name": "ML Team", "access_profile": "Engineering Baseline" }],
-    "business_units": [{ "id": "bu-emea", "name": "EMEA", "access_profile": "Engineering Baseline" }]
+    "entities": [
+      { "type": "customer", "id": "customer-acme", "name": "Acme Corp", "access_profile": "Engineering Baseline" },
+      { "type": "team", "id": "team-ml", "name": "ML Team", "access_profile": "Engineering Baseline" },
+      { "type": "business_unit", "id": "bu-emea", "name": "EMEA", "access_profile": "Engineering Baseline" }
+    ]
   }
 }
 ```

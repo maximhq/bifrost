@@ -187,8 +187,8 @@ Seeds governance resources at startup. All sub-keys are optional arrays.
 | `virtual_keys` | Scoped API tokens with provider/model allowlists |
 | `budgets` | Spend caps in USD over a rolling window |
 | `rate_limits` | Request and token rate limits |
-| `customers` | Customer entities (attach budgets/rate limits) |
-| `teams` | Team entities (attach to customers and rate limits; budgets attach to teams through `budgets[].team_id`) |
+| `entity_types` | Entity types: built-in ones to adjust, custom ones to create |
+| `entities` | Records of every entity type (teams, customers, business units, custom types), with their parents, budgets and rate limit |
 | `routing_rules` | CEL-based dynamic provider/model routing |
 | `pricing_overrides` | Scoped per-model pricing overrides |
 | `model_configs` | Per-model rate limit and budget configurations |
@@ -319,15 +319,16 @@ The `access_profiles` list is the full set of profiles the role grants. On each 
 
 ---
 
-## `governance.business_units`
+## `governance.entities` with business units
 
-Enterprise-only. Declares business unit **definitions** and their governance.
+Enterprise. Business units are records of the `business_unit` type in `governance.entities`; declaring one registers the type when it is missing.
 
 ```json
 {
   "governance": {
-    "business_units": [
+    "entities": [
       {
+        "type": "business_unit",
         "id": "bu-platform",
         "name": "Platform",
         "access_profile": "Engineering Baseline"
@@ -337,13 +338,9 @@ Enterprise-only. Declares business unit **definitions** and their governance.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `id` | string | Stable identifier, referenced by other config rows. |
-| `name` | string | Display name. |
-| `access_profile` | string | Name of the [access profile](/enterprise/access-profiles) the business unit holds. Teams and customers take the same field. See [Access profiles on teams, customers, and business units](/deployment-guides/config-json/governance#access-profiles-on-teams-customers-and-business-units). |
+Every record takes the same fields; see [Entity types and records](/deployment-guides/config-json/governance#entity-types-and-records) and [Access profiles on records](/deployment-guides/config-json/governance#access-profiles-on-records).
 
-This section defines business units, not who belongs to them. Members are users, and they are added by an admin or by your identity provider — not from `config.json`, which cannot reference users that do not exist yet at startup. See [User Provisioning](/enterprise/user-provisioning#team-and-business-unit-membership).
+This declares records, not who belongs to them. Members are users, and they are added by an admin or by your identity provider — not from `config.json`, which cannot reference users that do not exist yet at startup. See [User Provisioning](/enterprise/user-provisioning#team-and-business-unit-membership).
 
 ---
 

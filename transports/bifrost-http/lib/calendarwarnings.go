@@ -31,7 +31,8 @@ func warnMultiUnitCalendarConfig(data []byte, warn func(string, ...any)) {
 			}
 		}
 	}
-	// Owner-linked top-level budgets inherit alignment even without nesting.
+	// Owner-linked top-level budgets inherit alignment even without nesting. A record is keyed by
+	// "type:id", as a budget's owner_type/owner_id names it; other owners by their id.
 	alignedOwners := make(map[string]bool)
 	var collectOwners func(any, bool)
 	collectOwners = func(value any, inherited bool) {
@@ -44,9 +45,17 @@ func warnMultiUnitCalendarConfig(data []byte, warn func(string, ...any)) {
 			enabled, _ := object["calendar_aligned"].(bool)
 			aligned := inherited || enabled
 			if id, ok := object["id"].(string); ok && aligned {
-				alignedOwners[id] = true
+				if entityType, ok := object["type"].(string); ok && entityType != "" {
+					alignedOwners[entityType+":"+id] = true
+				} else {
+					alignedOwners[id] = true
+				}
 			}
-			for _, child := range object {
+			for key, child := range object {
+				// owner and parents name other records; they do not inherit this one's alignment.
+				if key == "owner" || key == "parents" {
+					continue
+				}
 				collectOwners(child, aligned)
 			}
 		}
@@ -63,15 +72,23 @@ func warnMultiUnitCalendarConfig(data []byte, warn func(string, ...any)) {
 			}
 		case map[string]any:
 			aligned := inherited
-			for _, key := range []string{"virtual_key_id", "team_id", "customer_id", "model_config_id", "provider_config_id", "access_profile_id", "project_id"} {
+			for _, key := range []string{"virtual_key_id", "model_config_id", "provider_config_id", "access_profile_id", "project_id"} {
 				if id, ok := object[key].(string); ok && alignedOwners[id] {
 					aligned = true
 				}
+			}
+			ownerType, _ := object["owner_type"].(string)
+			ownerID, _ := object["owner_id"].(string)
+			if ownerType != "" && ownerID != "" && alignedOwners[ownerType+":"+ownerID] {
+				aligned = true
 			}
 			if enabled, ok := object["calendar_aligned"].(bool); ok {
 				aligned = aligned || enabled
 			}
 			for key, child := range object {
+				if key == "owner" || key == "parents" {
+					continue
+				}
 				fieldPath := path + "." + key
 				if aligned && (key == "reset_duration" || key == "token_reset_duration" || key == "request_reset_duration") {
 					duration, ok := child.(string)

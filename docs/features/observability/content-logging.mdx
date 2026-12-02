@@ -73,15 +73,15 @@ Teams, provider keys, and virtual keys each carry their own tri-state `disable_c
 ```json
 {
   "governance": {
-    "teams": [
-      { "id": "team-legal", "name": "legal", "disable_content_logging": true }
+    "entities": [
+      { "type": "team", "id": "team-legal", "name": "legal", "disable_content_logging": true }
     ],
     "virtual_keys": [
       {
         "id": "vk-support-bot",
         "name": "support-bot",
         "value": "env.SUPPORT_BOT_VK",
-        "team_id": "team-legal",
+        "owner": { "type": "team", "id": "team-legal" },
         "disable_content_logging": false,
         "provider_configs": [{ "provider": "openai", "allowed_models": ["*"], "key_ids": ["*"] }]
       }

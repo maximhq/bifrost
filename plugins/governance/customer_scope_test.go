@@ -37,8 +37,8 @@ func TestCollectHierarchy_ScopedCustomerSkipsScalarTeamCustomer(t *testing.T) {
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*vkBudget, *teamBudget, *customerBudget},
 		RateLimits:  []configstoreTables.TableRateLimit{*customerRL},
-		Entities:    []configstoreTables.TableEntity{*team, *customer},
-		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
+		Records:     []configstoreTables.TableEntity{*team, *customer},
+		RecordLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 	}, nil, nil)
 	require.NoError(t, err)
 
@@ -109,8 +109,8 @@ func TestEvaluate_ScopedCustomerSkipsScalarTeamCustomerEnforcement(t *testing.T)
 	store, err := newTestGovernanceStore(t, logger, &configstore.GovernanceConfig{
 		VirtualKeys: []configstoreTables.TableVirtualKey{*vk},
 		Budgets:     []configstoreTables.TableBudget{*vkBudget, *teamBudget, *customerBudget},
-		Entities:    []configstoreTables.TableEntity{*team, *customer},
-		EntityLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
+		Records:     []configstoreTables.TableEntity{*team, *customer},
+		RecordLinks: []configstoreTables.TableEntityLink{teamInCustomer(team.ID, customer.ID)},
 	}, nil, nil)
 	require.NoError(t, err)
 

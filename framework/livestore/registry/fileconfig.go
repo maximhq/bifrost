@@ -22,8 +22,8 @@ type FileRecords struct {
 	Providers    []*Provider    // settings only; keys are ProviderKeys
 	ProviderKeys []*ProviderKey // each provider's keys, Order their position in config.json
 	VirtualKeys  []*VirtualKey
-	// EntityTypes are the built-in types; Entities and EntityLinks the records and links config.json
-	// declares, as GovernanceConfig.Entities and EntityLinks carry them.
+	// EntityTypes are the built-in types and the ones config.json declares; Entities and EntityLinks
+	// the records and links it declares, as GovernanceConfig.Records and RecordLinks carry them.
 	EntityTypes  []*EntityType
 	Entities     []*Entity
 	EntityLinks  []*EntityLink
@@ -127,12 +127,9 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) (provi
 		return row.ID
 	}
 
-	g.EntityTypes = []*EntityType{
-		{Slug: tables.EntityTypeTeam, Name: "Team", Attachment: tables.EntityAttachmentUsers, BuiltIn: true},
-		{Slug: tables.EntityTypeCustomer, Name: "Customer", Attachment: tables.EntityAttachmentEntities, MemberTypes: []string{tables.EntityTypeTeam}, BuiltIn: true, DisplayOrder: 100},
-	}
-	for i := range cfg.Entities {
-		e := &cfg.Entities[i]
+	g.EntityTypes = fileEntityTypes(cfg.EntityTypes)
+	for i := range cfg.Records {
+		e := &cfg.Records[i]
 		key := EntityKey(e.EntityType, e.ID)
 		rec := &Entity{Key: key, Type: e.EntityType, ID: e.ID, Name: e.Name, CalendarAligned: e.CalendarAligned, DisableContentLogging: e.DisableContentLogging}
 		rec.BudgetIDs = holdBudgets(e.Budgets, e.CalendarAligned, func(b *Budget) {
@@ -147,8 +144,8 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) (provi
 		})
 		g.Entities = append(g.Entities, rec)
 	}
-	for i := range cfg.EntityLinks {
-		l := &cfg.EntityLinks[i]
+	for i := range cfg.RecordLinks {
+		l := &cfg.RecordLinks[i]
 		g.EntityLinks = append(g.EntityLinks, &EntityLink{ID: NumericID(uint(i + 1)), ChildType: l.ChildType, ChildID: l.ChildID,
 			ParentType: l.ParentType, ParentID: l.ParentID, Primary: l.IsPrimary})
 	}
@@ -228,4 +225,27 @@ func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) (provi
 		g.RateLimits = append(g.RateLimits, r)
 	}
 	return providerBudget, providerRateLimit
+}
+
+// fileEntityTypes is the built-in types with the ones config.json declares laid over them: a declared
+// built-in keeps its built-in mark, and a declared type without a position goes last.
+func fileEntityTypes(declared []configstore.EntityTypeConfig) []*EntityType {
+	types := []*EntityType{
+		{Slug: tables.EntityTypeTeam, Name: "Team", Attachment: tables.EntityAttachmentUsers, BuiltIn: true},
+		{Slug: tables.EntityTypeCustomer, Name: "Customer", Attachment: tables.EntityAttachmentEntities, MemberTypes: []string{tables.EntityTypeTeam}, BuiltIn: true, DisplayOrder: 100},
+	}
+	for _, d := range declared {
+		idx := slices.IndexFunc(types, func(t *EntityType) bool { return t.Slug == d.Slug })
+		t := &EntityType{Slug: d.Slug, DisplayOrder: len(types) * 100}
+		if idx >= 0 {
+			t = types[idx]
+		} else {
+			types = append(types, t)
+		}
+		t.Name, t.Attachment, t.MemberTypes = d.Name, d.Attachment, slices.Clone(d.MemberTypes)
+		if d.DisplayOrder != nil {
+			t.DisplayOrder = *d.DisplayOrder
+		}
+	}
+	return types
 }

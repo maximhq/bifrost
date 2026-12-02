@@ -26,10 +26,11 @@ func customerRef(id string) entitygraph.Ref {
 func newGraphHarness(t *testing.T) (*liveHarness, *LocalGovernanceStore) {
 	t.Helper()
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Customers: []configstore.CustomerConfig{{ID: "acme", Name: "Acme"}, {ID: "globex", Name: "Globex"}},
-		Teams: []configstore.TeamConfig{
-			{ID: "payments", Name: "Payments", CustomerID: new("acme")},
-			{ID: "search", Name: "Search"},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeCustomer, ID: "acme", Name: "Acme"},
+			{Type: schemas.EntityTypeCustomer, ID: "globex", Name: "Globex"},
+			{Type: schemas.EntityTypeTeam, ID: "payments", Name: "Payments", Parents: customerParents(new("acme"))},
+			{Type: schemas.EntityTypeTeam, ID: "search", Name: "Search"},
 		},
 	}, nil)
 	return h, h.mustGovernanceStore(NewMockLogger(), nil)
@@ -52,10 +53,10 @@ func TestEntityGraphIsBuiltFromTheTeamCustomerColumn(t *testing.T) {
 func TestEntityGraphFollowsTeamWrites(t *testing.T) {
 	h, store := newGraphHarness(t)
 
-	h.putTeam(&configstore.TeamConfig{ID: "billing", Name: "Billing", CustomerID: new("globex")})
+	h.putTeam(&configstore.EntityConfig{Type: schemas.EntityTypeTeam, ID: "billing", Name: "Billing", Parents: customerParents(new("globex"))})
 	assert.Equal(t, []entitygraph.Ref{customerRef("globex")}, store.EntityGraph().Ancestors(teamRef("billing")))
 
-	h.putTeam(&configstore.TeamConfig{ID: "payments", Name: "Payments", CustomerID: new("globex")})
+	h.putTeam(&configstore.EntityConfig{Type: schemas.EntityTypeTeam, ID: "payments", Name: "Payments", Parents: customerParents(new("globex"))})
 	assert.Equal(t, []entitygraph.Ref{customerRef("globex")}, store.EntityGraph().Ancestors(teamRef("payments")))
 
 	h.deleteTeam("billing")
@@ -115,12 +116,12 @@ func chainHarness(t *testing.T) *LocalGovernanceStore {
 	t.Helper()
 	teamRL := "rl-team"
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Customers: []configstore.CustomerConfig{
-			{ID: "acme", Name: "Acme", Budgets: []configstoreTables.TableBudget{{ID: "b-acme", MaxLimit: 10, ResetDuration: "1d"}}},
-			{ID: "globex", Name: "Globex", Budgets: []configstoreTables.TableBudget{{ID: "b-globex", MaxLimit: 10, ResetDuration: "1d"}}},
+		Entities: []configstore.EntityConfig{
+			{Type: schemas.EntityTypeCustomer, ID: "acme", Name: "Acme", Budgets: []configstoreTables.TableBudget{{ID: "b-acme", MaxLimit: 10, ResetDuration: "1d"}}},
+			{Type: schemas.EntityTypeCustomer, ID: "globex", Name: "Globex", Budgets: []configstoreTables.TableBudget{{ID: "b-globex", MaxLimit: 10, ResetDuration: "1d"}}},
+			{Type: schemas.EntityTypeTeam, ID: "payments", Name: "Payments", RateLimitID: &teamRL,
+				Budgets: []configstoreTables.TableBudget{{ID: "b-team", MaxLimit: 10, ResetDuration: "1d"}}},
 		},
-		Teams: []configstore.TeamConfig{{ID: "payments", Name: "Payments", RateLimitID: &teamRL,
-			Budgets: []configstoreTables.TableBudget{{ID: "b-team", MaxLimit: 10, ResetDuration: "1d"}}}},
 		RateLimits: []configstoreTables.TableRateLimit{{ID: teamRL}},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
@@ -209,7 +210,7 @@ func TestEntityGraphReadsStoredLinks(t *testing.T) {
 // budget with it and leaves the key unowned.
 func TestCustomRecordOwnsAKeyThroughTheOwnerPair(t *testing.T) {
 	h := newLiveHarness(t, &configstore.GovernanceConfig{
-		Customers: []configstore.CustomerConfig{{ID: "acme", Name: "Acme", Budgets: []configstoreTables.TableBudget{{ID: "b-acme", MaxLimit: 10, ResetDuration: "1d"}}}},
+		Entities: []configstore.EntityConfig{{Type: schemas.EntityTypeCustomer, ID: "acme", Name: "Acme", Budgets: []configstoreTables.TableBudget{{ID: "b-acme", MaxLimit: 10, ResetDuration: "1d"}}}},
 	}, nil)
 	store := h.mustGovernanceStore(NewMockLogger(), nil)
 	ctx := context.Background()
