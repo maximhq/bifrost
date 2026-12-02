@@ -1470,9 +1470,10 @@ type ResponsesContextDetails struct {
 }
 
 type ResponsesResponseInputTokens struct {
-	TextTokens  int `json:"text_tokens,omitempty"`  // Tokens for text input
-	AudioTokens int `json:"audio_tokens,omitempty"` // Tokens for audio input
-	ImageTokens int `json:"image_tokens,omitempty"` // Tokens for image input
+	TextTokens  int  `json:"text_tokens,omitempty"`  // Tokens for text input
+	AudioTokens int  `json:"audio_tokens,omitempty"` // Tokens for audio input
+	ImageTokens int  `json:"image_tokens,omitempty"` // Tokens for image input
+	VideoTokens *int `json:"video_tokens,omitempty"` // Tokens for video input
 
 	// For Providers which don't separate between cache creation and cache read tokens (like Openai, Gemini, etc), this is the total number of cached tokens read.
 	CachedReadTokens        int                          `json:"cached_read_tokens"`
@@ -1482,6 +1483,8 @@ type ResponsesResponseInputTokens struct {
 	// Parts of AudioTokens that Azure Voice Live handled with Azure Speech, which it bills at their own rates.
 	StandardSpeechAudioTokens int `json:"standard_speech_audio_tokens,omitempty"`
 	CustomSpeechAudioTokens   int `json:"custom_speech_audio_tokens,omitempty"`
+
+	reportedZeros tokenDetailZeros
 }
 
 // openAICacheWriteTokensDetails is OpenAI's per-lifetime cache write split.
@@ -1490,41 +1493,16 @@ type openAICacheWriteTokensDetails struct {
 	TTL12hTokens int `json:"ttl_12h_tokens"`
 }
 
-// UnmarshalJSON maps OpenAI's cached_tokens into CachedReadTokens for compatibility.
+// UnmarshalJSON maps OpenAI's cache aliases and lifetime buckets into the accounting fields.
 func (d *ResponsesResponseInputTokens) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		TextTokens              int                            `json:"text_tokens"`
-		AudioTokens             int                            `json:"audio_tokens"`
-		ImageTokens             int                            `json:"image_tokens"`
-		CachedReadTokens        int                            `json:"cached_read_tokens"`
-		CachedWriteTokens       int                            `json:"cached_write_tokens"`
-		CachedWriteTokenDetails *ChatCachedWriteTokenDetails   `json:"cached_write_token_details"`
-		CachedTokens            *int                           `json:"cached_tokens"`
-		CacheWriteTokens        *int                           `json:"cache_write_tokens"`
+		promptTokenDetailsInput
 		CacheWriteTokensDetails *openAICacheWriteTokensDetails `json:"cache_write_tokens_details"`
-
-		StandardSpeechAudioTokens int `json:"standard_speech_audio_tokens"`
-		CustomSpeechAudioTokens   int `json:"custom_speech_audio_tokens"`
 	}
 	if err := Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	d.TextTokens = raw.TextTokens
-	d.AudioTokens = raw.AudioTokens
-	d.ImageTokens = raw.ImageTokens
-	d.CachedReadTokens = raw.CachedReadTokens
-	d.CachedWriteTokens = raw.CachedWriteTokens
-	d.CachedWriteTokenDetails = raw.CachedWriteTokenDetails
-	d.StandardSpeechAudioTokens = raw.StandardSpeechAudioTokens
-	d.CustomSpeechAudioTokens = raw.CustomSpeechAudioTokens
-	// OpenAI spec providers send just cached_tokens, not separate read and write tokens and we handle them as read tokens in pricing calculations.
-	if raw.CachedTokens != nil && raw.CachedReadTokens == 0 && raw.CachedWriteTokens == 0 {
-		d.CachedReadTokens = *raw.CachedTokens
-	}
-	// OpenAI's Responses API reports cache writes under cache_write_tokens (distinct from Bifrost's cached_write_tokens).
-	if raw.CacheWriteTokens != nil && d.CachedWriteTokens == 0 {
-		d.CachedWriteTokens = *raw.CacheWriteTokens
-	}
+	*d = ResponsesResponseInputTokens(raw.details(data))
 	// OpenAI gpt-5.6+ splits writes by lifetime; fill Bifrost's buckets unless already set.
 	if s := raw.CacheWriteTokensDetails; s != nil && (s.TTL30mTokens > 0 || s.TTL12hTokens > 0) {
 		if d.CachedWriteTokenDetails == nil {
@@ -1537,60 +1515,54 @@ func (d *ResponsesResponseInputTokens) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// MarshalJSON emits cached_tokens (reads only, per the OpenAI spec and mirroring UnmarshalJSON above) alongside the individual fields.
-// Cache writes are reported separately via cached_write_tokens and are excluded from cached_tokens so that
-// OpenAI-spec consumers do not price cache writes as cache reads.
+// MarshalJSON emits the OpenAI cache aliases alongside the accounting fields.
 func (d ResponsesResponseInputTokens) MarshalJSON() ([]byte, error) {
-	var split *openAICacheWriteTokensDetails // only OpenAI lifetimes; Anthropic 5m/1h are never relabelled
+	var split *openAICacheWriteTokensDetails
 	if wd := d.CachedWriteTokenDetails; wd != nil && (wd.CachedWriteTokens30m > 0 || wd.CachedWriteTokens12h > 0) {
 		split = &openAICacheWriteTokensDetails{TTL30mTokens: wd.CachedWriteTokens30m, TTL12hTokens: wd.CachedWriteTokens12h}
 	}
-	type raw struct {
-		TextTokens              int                          `json:"text_tokens,omitempty"`
-		AudioTokens             int                          `json:"audio_tokens,omitempty"`
-		ImageTokens             int                          `json:"image_tokens,omitempty"`
-		CachedReadTokens        int                          `json:"cached_read_tokens"`
-		CachedWriteTokens       int                          `json:"cached_write_tokens"`
-		CachedWriteTokenDetails *ChatCachedWriteTokenDetails `json:"cached_write_token_details,omitempty"`
-		CachedTokens            int                          `json:"cached_tokens"`
-		// OpenAI's field name for cache writes (mirrors cached_tokens for reads) so the
-		// OpenAI SDK — which reads cache_write_tokens, not cached_write_tokens — finds it.
-		CacheWriteTokens        int                            `json:"cache_write_tokens"`
+	wire := (*ChatPromptTokensDetails)(&d).wire()
+	wire.CachedReadTokens = &d.CachedReadTokens
+	wire.CachedWriteTokens = &d.CachedWriteTokens
+	return MarshalSorted(struct {
+		promptTokenDetailsWire
 		CacheWriteTokensDetails *openAICacheWriteTokensDetails `json:"cache_write_tokens_details,omitempty"`
-
-		StandardSpeechAudioTokens int `json:"standard_speech_audio_tokens,omitempty"`
-		CustomSpeechAudioTokens   int `json:"custom_speech_audio_tokens,omitempty"`
-	}
-	return MarshalSorted(raw{
-		TextTokens:              d.TextTokens,
-		AudioTokens:             d.AudioTokens,
-		ImageTokens:             d.ImageTokens,
-		CachedReadTokens:        d.CachedReadTokens,
-		CachedWriteTokens:       d.CachedWriteTokens,
-		CachedWriteTokenDetails: d.CachedWriteTokenDetails,
-		CachedTokens:            d.CachedReadTokens,
-		CacheWriteTokens:        d.CachedWriteTokens,
-		CacheWriteTokensDetails: split,
-
-		StandardSpeechAudioTokens: d.StandardSpeechAudioTokens,
-		CustomSpeechAudioTokens:   d.CustomSpeechAudioTokens,
-	})
+	}{wire, split})
 }
 
 type ResponsesResponseOutputTokens struct {
 	TextTokens               int  `json:"text_tokens,omitempty"`
 	AcceptedPredictionTokens int  `json:"accepted_prediction_tokens,omitempty"`
 	AudioTokens              int  `json:"audio_tokens,omitempty"`
-	ImageTokens              *int `json:"image_tokens,omitempty"`
-	ReasoningTokens          int  `json:"reasoning_tokens"` // Required for few OpenAI models
-	RejectedPredictionTokens int  `json:"rejected_prediction_tokens,omitempty"`
 	CitationTokens           *int `json:"citation_tokens,omitempty"`
 	// Deprecated: use ResponsesResponseUsage.ToolUsage.WebSearch. Populated, will be removed in 3.0.0.
-	NumSearchQueries *int `json:"num_search_queries,omitempty"`
+	NumSearchQueries         *int `json:"num_search_queries,omitempty"`
+	ReasoningTokens          int  `json:"reasoning_tokens"` // Required for few OpenAI models
+	ImageTokens              *int `json:"image_tokens,omitempty"`
+	VideoTokens              *int `json:"video_tokens,omitempty"`
+	RejectedPredictionTokens int  `json:"rejected_prediction_tokens,omitempty"`
 
 	// Parts of AudioTokens that Azure Voice Live handled with Azure Speech, which it bills at their own rates.
 	StandardSpeechAudioTokens int `json:"standard_speech_audio_tokens,omitempty"`
 	CustomSpeechAudioTokens   int `json:"custom_speech_audio_tokens,omitempty"`
+
+	reportedZeros tokenDetailZeros
+}
+
+// UnmarshalJSON retains numeric zero presence for Responses and Chat conversion.
+func (d *ResponsesResponseOutputTokens) UnmarshalJSON(data []byte) error {
+	return (*ChatCompletionTokensDetails)(d).UnmarshalJSON(data)
+}
+
+// MarshalJSON keeps explicitly reported optional counts and always emits reasoning_tokens.
+func (d ResponsesResponseOutputTokens) MarshalJSON() ([]byte, error) {
+	if d.reportedZeros == 0 {
+		type fields ResponsesResponseOutputTokens
+		return MarshalSorted(fields(d))
+	}
+	wire := (*ChatCompletionTokensDetails)(&d).wire()
+	wire.ReasoningTokens = &d.ReasoningTokens
+	return MarshalSorted(wire)
 }
 
 // =============================================================================

@@ -45,6 +45,8 @@ ChatPromptTokensDetails:
       type: integer
     image_tokens:
       type: integer
+    video_tokens:
+      type: integer
     cached_read_tokens:
       type: integer
       description: >
@@ -78,6 +80,8 @@ ChatCompletionTokensDetails:
     reasoning_tokens:
       type: integer
     image_tokens:
+      type: integer
+    video_tokens:
       type: integer
     rejected_prediction_tokens:
       type: integer

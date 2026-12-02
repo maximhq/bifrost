@@ -312702,7 +312702,7 @@
     },
     {
       "name": "308. OpenAI zero-token-usage survives completion wire serialization (#8749 / PR #8763)",
-      "description": "Local regression for #8749 using a Custom OpenAI-compatible provider. Eight zero-usage cases cover Chat/Text on /v1 and /openai/v1, both unary and SSE. Representative controls pin total-only usage, nonzero counts and absent usage; Embedding zero-count omission is a known follow-up and is not pinned here. The full missing/null/partial-zero matrix lives in Go tests. Async Chat/Text cases poll the persisted result; reasoning.mode cases cover Chat-to-Responses conversion on native and SDK routes. One folder-level script checks every response; no paid provider calls.\n\nStart the fixture in a fresh directory: node tests/e2e/api/runners/run-zero-token-usage-fixture.mjs /tmp/bifrost-zero-token-usage. In another terminal: make dev PORT=3022 APP_DIR=/tmp/bifrost-zero-token-usage. Verify port 3022 is free beforehand and wait for /health. Log in at POST /api/session/login with username usage-fixture and password fixture-only-password; export its token cookie as BIFROST_E2E_AUTH_HEADER=\"Bearer <token>\" for the management preflight. Run: make run-provider-harness-test PROVIDER=openai FEATURE=\"zero-token-usage\" INCLUDE_PREVIEW=1 PARALLEL=0 COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1 BASE_URL=http://localhost:3022. Stop the gateway and fixture afterward. PREVIEW excludes these fixture cases from paid sweeps.",
+      "description": "Local regression for #8749 using a Custom OpenAI-compatible provider. Eight zero-usage cases cover Chat/Text on /v1 and /openai/v1, both unary and SSE. Representative controls pin total-only usage, nonzero counts and absent usage; Embedding zero-count omission is a known follow-up and is not pinned here. The full missing/null/partial-zero matrix lives in Go tests. Async Chat/Text cases poll the persisted result; reasoning.mode cases cover Chat-to-Responses conversion on native and SDK routes. One folder-level script checks every response; no paid provider calls.\n\nStart the fixture in a fresh directory: node tests/e2e/api/runners/run-zero-token-usage-fixture.mjs /tmp/bifrost-zero-token-usage. In another terminal: make dev PORT=3022 APP_DIR=/tmp/bifrost-zero-token-usage. Verify port 3022 is free beforehand and wait for /health. Log in at POST /api/session/login with username usage-fixture and password fixture-only-password; export its token cookie as BIFROST_E2E_AUTH_HEADER=\"Bearer <token>\" for the management preflight. Run: make run-provider-harness-test PROVIDER=openai FEATURE=\"zero-token-usage\" INCLUDE_PREVIEW=1 PARALLEL=0 COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1 BASE_URL=http://localhost:3022. Stop the gateway and fixture afterward. For OpenRouter nested details, run the same command with PROVIDER=openrouter and FEATURE=\"nested-token-usage\". PREVIEW excludes these fixture cases from paid sweeps.",
       "item": [
         {
           "name": "308.1 [PREVIEW] OpenAI zero-usage-fixture/zero /v1/chat/completions unary zero-token-usage",
@@ -313411,6 +313411,168 @@
               "raw": "{\n  \"model\": \"zero-usage-fixture/total-only\",\n  \"stream\": false,\n  \"prompt\": \"hello\"\n}"
             }
           }
+        },
+        {
+          "name": "308.27 [PREVIEW] OpenRouter openrouter/details /v1/chat/completions unary nested-token-usage",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openrouter/details\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hello\"\n    }\n  ],\n  \"stream\": false\n}"
+            }
+          }
+        },
+        {
+          "name": "308.28 [PREVIEW] OpenRouter openrouter/details /v1/chat/completions SSE nested-token-usage",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openrouter/details\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hello\"\n    }\n  ],\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "308.29 [PREVIEW] OpenRouter openrouter/details /openai/v1/chat/completions unary nested-token-usage",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openrouter/details\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hello\"\n    }\n  ],\n  \"stream\": false\n}"
+            }
+          }
+        },
+        {
+          "name": "308.30 [PREVIEW] OpenRouter openrouter/details /openai/v1/chat/completions SSE nested-token-usage",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openrouter/details\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hello\"\n    }\n  ],\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "308.31 [PREVIEW] OpenRouter openrouter/details /v1/responses unary nested-token-usage",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openrouter/details\",\"input\":\"hello\",\"stream\":false}"
+            }
+          }
+        },
+        {
+          "name": "308.32 [PREVIEW] OpenRouter openrouter/details /v1/responses SSE nested-token-usage",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openrouter/details\",\"input\":\"hello\",\"stream\":true}"
+            }
+          }
         }
       ],
       "event": [
@@ -313426,6 +313588,9 @@
               "  'zero': { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },",
               "  'total-only': { total_tokens: 12 },",
               "  'nonzero': { prompt_tokens: 204, completion_tokens: 2, total_tokens: 206 },",
+              "  'details': { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7,",
+              "    prompt_tokens_details: { text_tokens: 5, audio_tokens: 0, video_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },",
+              "    completion_tokens_details: { reasoning_tokens: 0, audio_tokens: 0, image_tokens: 0, video_tokens: 2 } },",
               "  'no-usage': null",
               "}[model];",
               "var asyncJob = pm.request.url.toString().indexOf('/v1/async/') !== -1;",
@@ -313455,6 +313620,18 @@
               "    });",
               "  }",
               "  poll(0);",
+              "} else if (pm.request.url.toString().endsWith('/v1/responses')) {",
+              "  var response = request.stream ? text.split(String.fromCharCode(10)).filter(function (line) {",
+              "    return line.indexOf('data: {') === 0;",
+              "  }).map(function (line) { return JSON.parse(line.slice(6)); }).find(function (event) {",
+              "    return event.type === 'response.completed';",
+              "  }) : { response: pm.response.json() };",
+              "  pm.test('Responses preserves reported token details', function () {",
+              "    pm.expect(response, text).to.exist;",
+              "    var usage = response.response.usage;",
+              "    pm.expect(usage.input_tokens_details, text).to.eql(Object.assign({ cached_read_tokens: 0, cached_write_tokens: 0 }, expected.prompt_tokens_details));",
+              "    pm.expect(usage.output_tokens_details, text).to.eql(expected.completion_tokens_details);",
+              "  });",
               "} else {",
               "var expectedContent = request.reasoning && request.reasoning.mode === 'pro' ? 'responses fixture response' : 'fixture response';",
               "var usages;",

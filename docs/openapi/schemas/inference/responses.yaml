@@ -705,6 +705,8 @@ ResponsesResponseInputTokens:
       type: integer
     audio_tokens:
       type: integer
+    video_tokens:
+      type: integer
     image_tokens:
       type: integer
     cached_read_tokens:
@@ -728,6 +730,8 @@ ResponsesResponseOutputTokens:
     accepted_prediction_tokens:
       type: integer
     audio_tokens:
+      type: integer
+    video_tokens:
       type: integer
     reasoning_tokens:
       type: integer
