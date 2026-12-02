@@ -225,7 +225,8 @@ function expandScenario(sc) {
       }
       case "assertModels": {
         const name = uniq(step.label);
-        const query = [{ key: "provider", value: seg }, { key: "limit", value: "1000" }];
+        // query adds list filters to the read, e.g. decisions=true.
+        const query = [{ key: "provider", value: seg }, { key: "limit", value: "1000" }, ...(step.query || [])];
         items.push(item(nextId("assert-models"), name, request("GET", url(["api", "models"], query), null),
           events(pollPrerequest(step.waitSeconds), pollTest(name, listModelsAssertLines(sid, step), cleanupName))));
         break;
@@ -268,6 +269,28 @@ function expandScenario(sc) {
         // poll that re-sent the request would only prove the alias resolved once in several tries.
         items.push(item(nextId("assert-inference"), name, request("POST", url(["v1", "chat", "completions"]), body),
           events(null, singleTest(name, inferenceAssertLines(step.expectResolved), cleanupName))));
+        break;
+      }
+      case "saveDatasheetOverride": {
+        // A datasheet entry for this provider's own name (is_custom: no upstream row exists for a
+        // run-scoped custom provider); its id is kept so a later step can delete it.
+        const name = uniq(step.label);
+        const body = { provider: seg, model: step.model, mode: step.mode || "chat", is_custom: true, params_patch: step.paramsPatch };
+        items.push(item(nextId("save-datasheet-override"), name,
+          request("PUT", url(["api", "models", "datasheet", "overrides"]), body),
+          events(null, singleTest(name, [
+            "if (pm.response.code !== 200) { throw new Error('save datasheet override status ' + pm.response.code + ' body ' + pm.response.text()); }",
+            "var body = pm.response.json();",
+            "if (!body.override || !body.override.id) { throw new Error('no override id in ' + pm.response.text()); }",
+            `pm.collectionVariables.set('dsoid_${sid}', body.override.id);`,
+          ], cleanupName))));
+        break;
+      }
+      case "deleteDatasheetOverride": {
+        const name = uniq("delete datasheet override");
+        items.push(item(nextId("delete-datasheet-override"), name,
+          request("DELETE", url(["api", "models", "datasheet", "overrides", `{{dsoid_${sid}}}`]), null),
+          events(null, mutationTest(name, [200, 204], cleanupName))));
         break;
       }
       case "cleanup":
@@ -489,6 +512,30 @@ const GLOBAL_SCENARIOS = [
       { type: "assertModels", empty: true, waitSeconds: 4, label: "wildcard key surfaces nothing without discovery" },
       { type: "addKey", key: key({ id: "k2", models: [PROVIDERS[0].modelB] }) },
       { type: "assertModels", subset: [PROVIDERS[0].modelB], waitSeconds: 2, label: "explicit allow-list still surfaces" },
+      { type: "cleanup" },
+    ],
+  },
+  // GET /api/models?decisions=true lists a custom Gemini provider's model by its saved datasheet
+  // supports_decisions in either direction (the rule its Decision call gates on), not by the
+  // gemini-decision- name alone.
+  {
+    id: "decisions-custom-gemini-datasheet",
+    title: "decisions=true follows a saved supports_decisions on a custom Gemini provider",
+    description:
+      "A custom Gemini provider whose key allows gemini-2.5-flash does not list it with decisions=true. " +
+      "A saved datasheet entry for the provider's own name with supports_decisions=true lists it; " +
+      "updated to supports_decisions=false it is gone again, while the unfiltered read keeps it.",
+    provider: PROVIDERS.find((p) => p.type === "gemini"),
+    steps: [
+      { type: "addProvider", keys: [key({ id: "k1", models: ["gemini-2.5-flash"] })] },
+      { type: "assertModels", subset: ["gemini-2.5-flash"], waitSeconds: 2, label: "model listed without the decisions filter" },
+      { type: "assertModels", query: [{ key: "decisions", value: "true" }], absent: ["gemini-2.5-flash"], waitSeconds: 1, label: "decisions=true leaves out a model with no supports_decisions" },
+      { type: "saveDatasheetOverride", model: "gemini-2.5-flash", paramsPatch: { supports_decisions: true }, label: "save supports_decisions=true for the provider's model" },
+      { type: "assertModels", query: [{ key: "decisions", value: "true" }], subset: ["gemini-2.5-flash"], waitSeconds: 2, label: "decisions=true lists the model once supports_decisions=true" },
+      { type: "saveDatasheetOverride", model: "gemini-2.5-flash", paramsPatch: { supports_decisions: false }, label: "update to supports_decisions=false" },
+      { type: "assertModels", query: [{ key: "decisions", value: "true" }], absent: ["gemini-2.5-flash"], waitSeconds: 2, label: "decisions=true leaves the model out once supports_decisions=false" },
+      { type: "assertModels", subset: ["gemini-2.5-flash"], waitSeconds: 1, label: "the unfiltered read still lists it" },
+      { type: "deleteDatasheetOverride" },
       { type: "cleanup" },
     ],
   },
