@@ -10490,8 +10490,11 @@ func ValidateCustomProvider(config configstore.ProviderConfig, provider schemas.
 	}
 
 	// auth_scheme mirrors the enum and the base-type condition on custom_provider_config in
-	// config.schema.json. Checked here so config.json and the management API refuse the same
-	// values: a scheme that is stored and then ignored would silently send x-api-key.
+	// config.schema.json. Checked here so every caller applies one rule: the management API
+	// answers 400, and config.json loading returns the error, except when config.json is
+	// authoritative, where processAuthoritativeProvider logs it as a warning and writes the
+	// provider through like any other validation failure. A provider stored that way with an
+	// unknown scheme sends x-api-key, the base provider's default.
 	if cpc.AuthScheme != schemas.CustomProviderAuthSchemeDefault {
 		if cpc.AuthScheme != schemas.CustomProviderAuthSchemeBearer {
 			return fmt.Errorf("custom provider validation failed: auth_scheme must be \"bearer\" or omitted, got %q", cpc.AuthScheme)
