@@ -569,6 +569,25 @@ Tests to extend, never duplicate: Go sets the prefix with `lib.SetBasePath("/bif
 
 ---
 
+## Warp Tools Cover Every Logs Filter
+
+Warp must be able to query by every filter the logs data supports. Any change that adds, renames or removes a field in `logstore.SearchFilters` (`framework/logstore/tables.go`) handles Warp in the same PR and runs the guard tests:
+
+```bash
+go test ./framework/warp -run 'TestWarp(ToolsAcceptEveryLogsFilter|SemanticFiltersClassifyEveryField|LogsViewLinkCarriesEveryFilter)'
+```
+
+They fail when a field is missing from `FilterSchema`, unclassified for semantic search, or absent from the Logs link, but they cannot see everything: a field in `FilterSchema` that `parseFilters` drops, or a field listed as applied that semantic search never matches, still passes. The steps below close those gaps.
+
+- **A filter** (it narrows which requests match):
+  - Add it to `FilterSchema` and `parseFilters` (`framework/warp/tools.go`), and add a `parseFilters` assertion for it in `TestWarpToolsAcceptEveryLogsFilter`.
+  - Semantic search either refuses it in `unsupportedSemanticFilters` (`search.go`), or applies it: match it in `matchesSemanticFilters` (`search.go`), list it in the `applied` map of `TestWarpSemanticFiltersClassifyEveryField`, and test that semantic search drops a result that does not match.
+  - If the Logs page has that filter, carry it in `logsViewLink` and add its parameter to `logsPageParams` (both `links.go`), or link repair treats the link as invented. If not, make `linkableInLogsView` (`links.go`) return false when it is set, as `error_types` and `error_codes` do, so Warp gives no link rather than one that opens a wider set, and add it to `notInURL` in `TestWarpLogsViewLinkCarriesEveryFilter` with a one-line reason.
+- **Not a filter** (a display mode like `group_sessions`, a query option like `ranking_limit` or `model_group_by`): add it to `notAnArgument` in `TestWarpToolsAcceptEveryLogsFilter` and `notInURL` in `TestWarpLogsViewLinkCarriesEveryFilter`, each with a one-line reason. For semantic search, refuse it in `unsupportedSemanticFilters` or list it in the `applied` map with a comment saying it is not a filter (as `RankingLimit` is); that map only classifies fields for the test.
+- **A removed or renamed field**: delete its property from `FilterSchema`, its handling in `parseFilters` and `logsViewLink`, and its entries in the three tests' maps. The guard tests only check that every field is offered, so a stale `FilterSchema` property passes them and leaves Warp offering an argument that does nothing. A rename is a removal plus an add.
+
+---
+
 ## Adding a New Provider — Full Checklist
 
 1. Create `core/providers/<name>/` with files per the pattern (see "Provider Implementation" above)
