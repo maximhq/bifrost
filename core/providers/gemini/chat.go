@@ -47,7 +47,7 @@ func ToGeminiChatCompletionRequestWithImageURLSchemes(ctx *schemas.BifrostContex
 			// Gemini 2.x sees no parameters in a root oneOf/anyOf/allOf, and Gemini 3 reads one
 			// only in AUTO mode (ANY and VALIDATED answer 400), so it is flattened by default.
 			flattenRoot := !schemas.ResolveModelCaps(bifrostReq.Provider, capModel).SupportsRootSchemaComposition(false)
-			geminiReq.Tools, err = convertBifrostToolsToGemini(bifrostReq.Params.Tools, flattenRoot)
+			geminiReq.Tools, err = convertBifrostToolsToGemini(bifrostReq.Params.Tools, flattenRoot, true)
 			if err != nil {
 				return nil, err
 			}
