@@ -12199,10 +12199,9 @@
             "none",
             "http",
             "socks5",
-            "environment",
-            "pool"
+            "environment"
           ],
-          "description": "Type of proxy to use. pool is rejected for an exit"
+          "description": "Type of proxy to use for this exit"
         },
         "url": {
           "oneOf": [

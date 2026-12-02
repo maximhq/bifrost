@@ -8243,8 +8243,7 @@
             "none",
             "http",
             "socks5",
-            "environment",
-            "pool"
+            "environment"
           ],
           "description": "Type of proxy to use"
         },
@@ -8272,17 +8271,6 @@
         "ca_cert_pem": {
           "type": "string",
           "description": "PEM-encoded CA certificate to trust for TLS connections through the proxy (for SSL-intercepting proxies, and for the proxy itself when the URL is https://, supports env.VAR_NAME)"
-        },
-        "strategy": {
-          "type": "string",
-          "enum": ["round_robin", "session_sticky"],
-          "description": "For type pool: round_robin (the default) or session_sticky"
-        },
-        "exits": {
-          "type": "array",
-          "minItems": 1,
-          "items": { "$ref": "#/$defs/proxy_config" },
-          "description": "For type pool: the exits requests are spread over, each a proxy of its own (type none, http, socks5 or environment). Exits may not be pools"
         }
       },
       "required": [
@@ -9878,8 +9866,40 @@
         "exits": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/proxyConfig" },
+          "items": { "$ref": "#/$defs/proxyExit" },
           "description": "For type pool: the exits requests are spread over. Each exit is a complete proxy of its own (type none, http, socks5 or environment), so an exit can be another machine's proxy or none for this host. Exits may not be pools"
+        }
+      },
+      "required": ["type"],
+      "additionalProperties": false
+    },
+    "proxyExit": {
+      "type": "object",
+      "description": "One exit of a proxy pool: a proxy of its own, or none for the address Bifrost runs on. Exits cannot be pools and take no strategy or exits",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["none", "http", "socks5", "environment"],
+          "description": "Type of proxy to use for this exit"
+        },
+        "url": {
+          "oneOf": [
+            { "type": "string", "pattern": "^env\\.[A-Za-z_][A-Za-z0-9_]*$" },
+            { "type": "string", "format": "uri", "not": { "pattern": "^env\\.[A-Za-z_][A-Za-z0-9_]*$" } }
+          ],
+          "description": "URL of the exit's proxy server (supports env.VAR_NAME or a literal URI)"
+        },
+        "username": {
+          "type": "string",
+          "description": "Username for proxy authentication (supports env.VAR_NAME)"
+        },
+        "password": {
+          "type": "string",
+          "description": "Password for proxy authentication (supports env.VAR_NAME)"
+        },
+        "ca_cert_pem": {
+          "type": "string",
+          "description": "PEM-encoded CA certificate to trust for TLS connections through this exit's proxy (supports env.VAR_NAME)"
         }
       },
       "required": ["type"],
