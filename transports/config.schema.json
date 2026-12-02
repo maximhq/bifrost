@@ -6330,7 +6330,7 @@
         },
         "proxy_config": {
           "$ref": "#/$defs/proxy_config",
-          "description": "Outbound proxy; omit to inherit the global proxy when it is enabled for inference"
+          "description": "Outbound proxy; omit to inherit the global proxy when it is enabled for inference. Type pool is not supported for relays"
         },
         "usage": {
           "$ref": "#/$defs/relay_usage_config"

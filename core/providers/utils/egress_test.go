@@ -285,7 +285,7 @@ func TestNetHTTPPoolProxyStickySessionStaysOnOneExit(t *testing.T) {
 func TestNetHTTPPoolRejectsExitsWithDifferentProxyTLS(t *testing.T) {
 	tlsProxy := proxytest.NewHTTPSRecorder(t, "tls")
 	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
-		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("https://127.0.0.1:" + tlsProxy.Port()), CACertPEM: schemas.NewSecretVar(tlsProxy.CAPEM)},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://a.example:3128"), CACertPEM: schemas.NewSecretVar(tlsProxy.CAPEM)},
 		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://b.example:3128")},
 	}}
 	_, _, _, err := NetHTTPProxyWithHopTLS(pool)
@@ -351,5 +351,45 @@ func BenchmarkPoolRoundTrip(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// On net/http transports an https:// proxy is dialed outside net/http's connection pool
+// keys, so a pool refuses it instead of letting exits share tunnels.
+func TestNetHTTPPoolRefusesHTTPSExits(t *testing.T) {
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.NoProxy},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("https://127.0.0.1:3129")},
+	}}
+	if _, _, _, err := NetHTTPProxyWithHopTLS(pool); err == nil || !strings.Contains(err.Error(), "https://") {
+		t.Fatalf("err = %v, want an https proxy refusal", err)
+	}
+}
+
+// An exit that names a proxy but has no URL fails on the net/http and fetch paths, as it
+// does on the fasthttp stack, instead of sending from this host.
+func TestPoolExitWithoutURLFailsClosed(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "direct")
+	}))
+	t.Cleanup(target.Close)
+	pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{{Type: schemas.HTTPProxy}}}
+
+	if _, _, _, err := NetHTTPProxyWithHopTLS(pool); err == nil || !strings.Contains(err.Error(), "did not set up its proxy") {
+		t.Fatalf("net/http: err = %v, want a set-up failure", err)
+	}
+
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyProviderProxyConfig, pool)
+	client, err := fetchClientFor(ctx)
+	if err != nil {
+		t.Fatalf("fetchClientFor: %v", err)
+	}
+	resp, err := client.Get(target.URL)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("fetch through a pool exit without a URL reached the target directly")
+	}
+	if !strings.Contains(err.Error(), "did not set up its proxy") {
+		t.Fatalf("fetch: err = %v, want a set-up failure", err)
 	}
 }

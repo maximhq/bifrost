@@ -273,8 +273,14 @@ func tlsWithExtraRoots(base *tls.Config, caPEM string) *tls.Config {
 
 // netHTTPPool builds the net/http proxy of a pool: each request is sent through the proxy of
 // the exit the pool picks for it. A direct exit yields no proxy. net/http keeps connections
-// per proxy, so requests of different exits never share a connection. Every exit must share
-// its proxy TLS settings, because one transport serves all of them.
+// per proxy URL, so requests of different exits never share a connection. Every exit must
+// share its proxy TLS settings, because one transport serves all of them.
+//
+// https:// proxies are refused: DialHTTPSProxyWithHopTLS hides them from net/http (the
+// selector answers "no proxy" and the tunnel is opened in DialContext), so their
+// connections would be pooled by target and shared with other exits and with direct ones.
+// An exit that names a proxy but yields none (an http or socks5 exit without a URL) fails
+// instead of sending from this host, as it does on the fasthttp stack.
 func netHTTPPool(pool *schemas.ProxyConfig) (func(*http.Request) (*url.URL, error), *tls.Config, *tls.Config, error) {
 	if err := pool.ValidatePool(); err != nil {
 		return nil, nil, nil, err
@@ -295,9 +301,19 @@ func netHTTPPool(pool *schemas.ProxyConfig) (func(*http.Request) (*url.URL, erro
 			return nil, nil, nil, fmt.Errorf("invalid proxy configuration: pool exits must share ca_cert_pem and skip_tls_verify on net/http transports (exit %d differs)", i)
 		}
 		if proxy == nil {
-			proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
+			if exit.Type != schemas.NoProxy {
+				return nil, nil, nil, fmt.Errorf("invalid proxy configuration: pool exit %d (%s) did not set up its proxy", i, exit.Type)
+			}
+			exits[i] = func(*http.Request) (*url.URL, error) { return nil, nil }
+			continue
 		}
-		exits[i] = proxy
+		exits[i] = refuseHTTPSProxy(i, proxy)
+		if exit.Type == schemas.HTTPProxy {
+			// A configured proxy URL is fixed, so an https:// one is refused here rather than on the first request.
+			if _, err := exits[i](&http.Request{URL: &url.URL{Scheme: "https", Host: "example.com"}}); err != nil {
+				return nil, nil, nil, err
+			}
+		}
 	}
 	rotation := poolRotation(pool)
 	strategy := pool.Strategy
@@ -306,4 +322,16 @@ func netHTTPPool(pool *schemas.ProxyConfig) (func(*http.Request) (*url.URL, erro
 		return exits[i](req)
 	}
 	return proxy, targetTLS, hopTLS, nil
+}
+
+// refuseHTTPSProxy wraps the proxy selector of pool exit i so that an https:// proxy it
+// picks (an http exit's URL, or HTTPS_PROXY for an environment exit) fails the request.
+func refuseHTTPSProxy(i int, proxy func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
+	return func(req *http.Request) (*url.URL, error) {
+		proxyURL, err := proxy(req)
+		if err == nil && proxyURL != nil && proxyURL.Scheme == "https" {
+			return nil, fmt.Errorf("invalid proxy configuration: pool exit %d uses an https:// proxy, which pools do not support on net/http transports (Bedrock, relays, websockets)", i)
+		}
+		return proxyURL, err
+	}
 }

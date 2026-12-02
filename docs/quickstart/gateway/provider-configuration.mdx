@@ -961,7 +961,7 @@ Some providers rate-limit per source IP. A proxy pool (`"type": "pool"`) spreads
 - **Exits** take the same `type`, `url`, `username`, `password` and `ca_cert_pem` fields as a provider proxy. An exit cannot itself be a pool, and at least one exit is required.
 - **Connections** are kept per exit, so a request never reuses a connection opened through another exit.
 - **Failures** are not hidden: an exit that cannot be set up (for example a missing URL or unset environment variable) fails the requests routed to it instead of quietly sending them from another address.
-- **Limits**: `max_conns_per_host` applies to each exit. Pools are configured through `config.json` or the API; the dashboard shows a pool but does not edit its exits.
+- **Limits**: `max_conns_per_host` applies to each exit. Bedrock and websocket connections go through Go's `net/http` stack: there all exits must share `ca_cert_pem` and `skip_tls_verify`, and `https://` proxy exits are refused. Relays do not accept pool proxies. Pools are configured through `config.json` or the API; the dashboard shows a pool but does not edit its exits.
 
 ### Send Back Raw Response
 
