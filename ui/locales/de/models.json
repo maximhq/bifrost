@@ -229,6 +229,7 @@
 			"descriptionHint": "Hinweis für Benutzer. Wird von Bifrost nicht verwendet.",
 			"descriptionPlaceholder": "Wofür wird dieses Deployment verwendet?",
 			"useKeySetting": "Schlüsseleinstellung verwenden",
+			"serviceTierHint": "Überschreibt den Service-Tier des Schlüssels für diese Bereitstellung.",
 			"on": "Ein",
 			"off": "Aus",
 			"deploymentName": "Deployment-Name",
@@ -575,6 +576,9 @@
 		"keys": {
 			"useForBatch": "Für Batch-APIs verwenden",
 			"useForBatchHelp": "Aktiviere diesen Schlüssel für Batch-API-Operationen. Nur Schlüssel mit dieser aktivierten Option werden für Batch-Anfragen verwendet.",
+			"serviceTier": "Service-Tier",
+			"serviceTierHelp": "Wird bei Chat- und Responses-Anfragen gesendet und ersetzt jeden Service-Tier, den die Anfrage festlegt. Jeder Anbieter leitet nur die Tiers weiter, die sein Modell unterstützt.",
+			"serviceTierNotSet": "Nicht festgelegt",
 			"vpcEndpointsOptional": "VPC-Endpunkte (Optional)",
 			"vpcEndpointsHelp": "Leite Datenverkehr über Interface-VPC-Endpunkte anstelle der öffentlichen regionalen Endpunkte weiter. Verwende den DNS-Namen jedes Endpunkts aus der VPC-Konsole, nicht dessen ID. Die Region ist weiterhin erforderlich – sie legt den Bereich für die Anfrage-Signierung fest.",
 			"vpc": {
@@ -1296,6 +1300,10 @@
 		"sharedBudgetUser": "Geteilt von allen Schlüsseln, die {{name}} zugewiesen sind. Die Ausgaben sind die Summe über diese Schlüssel.",
 		"sharedBudgetUserUnnamed": "Geteilt von allen Schlüsseln, die diesem Benutzer zugewiesen sind. Die Ausgaben sind die Summe über diese Schlüssel.",
 		"sharedBudgetOwner": "Geteilt von allen Schlüsseln des Teams, Geschäftsbereichs oder Kunden, dem dieser Schlüssel gehört. Die Ausgaben sind die Summe über diese Schlüssel.",
+		"profileCount_one": "{{count}} Profil",
+		"profileCount_other": "{{count}} Profile",
+		"profileNoBudget": "Kein Budget",
+		"profilesTotalNote": "Jedes dieser Profile kann die Anfragen dieses Schlüssels bezahlen. Der Schlüssel stoppt erst, wenn alle aufgebraucht sind.",
 		"noRateLimits": "Keine Ratenbegrenzungen konfiguriert",
 		"basePlusOverride": "Basis-{{base}} + {{override}}-Überschreibung",
 		"cyclesRemaining": "{{count}} Zyklen verbleibend",
@@ -1375,7 +1383,22 @@
 		"leavesGoverningOwnerUnassigned": "Konfiguriere ihn unten, sonst weist er Anfragen ab, sobald er nicht mehr zugewiesen ist.",
 		"ownerProfileNoticeUnnamed": "Wird durch das Zugriffsprofil von {{owner}} verwaltet. Dessen Budgets, Ratenlimits und Anbieter gelten für diesen Schlüssel.",
 		"managedByProfileToggleHint": "Dieser virtuelle Schlüssel wird von einem Zugriffsprofil verwaltet. Aktivieren oder deaktivieren Sie ihn im Profil.",
-		"noUpdatePermission": "Sie haben keine Berechtigung, virtuelle Schlüssel zu aktualisieren."
+		"noUpdatePermission": "Sie haben keine Berechtigung, virtuelle Schlüssel zu aktualisieren.",
+		"copyNameAria": "Namen von {{name}} kopieren",
+		"nameCopied": "Schlüsselname kopiert",
+		"secretKey": {
+			"title": "Dies ist ein geheimer Schlüssel",
+			"warning": "Wer diesen Schlüssel hat, kann Anfragen auf sein Budget senden.",
+			"shareName": "Um auf diesen Schlüssel zu verweisen, teilen Sie seinen Namen:",
+			"confirmCopy": "Schlüssel kopieren",
+			"confirmReveal": "Schlüssel anzeigen",
+			"cancel": "Abbrechen",
+			"copyAria": "Geheimen Schlüssel kopieren",
+			"revealAria": "Geheimen Schlüssel anzeigen",
+			"hideAria": "Geheimen Schlüssel ausblenden",
+			"auditFailedReveal": "Der Schlüssel konnte nicht angezeigt werden. Versuchen Sie es erneut.",
+			"auditFailedCopy": "Der Schlüssel konnte nicht kopiert werden. Versuchen Sie es erneut."
+		}
 	},
 	"modelLimits": {
 		"title": "Budgets und Limits",

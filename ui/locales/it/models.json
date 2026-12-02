@@ -229,6 +229,7 @@
 			"descriptionHint": "Nota per gli utenti. Non usata da Bifrost.",
 			"descriptionPlaceholder": "A cosa serve questo deployment?",
 			"useKeySetting": "Usa l'impostazione della chiave",
+			"serviceTierHint": "Sostituisce il livello di servizio della chiave per questo deployment.",
 			"on": "Attivo",
 			"off": "Disattivo",
 			"deploymentName": "Nome deployment",
@@ -575,6 +576,9 @@
 		"keys": {
 			"useForBatch": "Usa per API Batch",
 			"useForBatchHelp": "Abilita questa chiave per le operazioni batch API. Solo le chiavi con questa opzione attiva saranno usate per le richieste batch.",
+			"serviceTier": "Livello di servizio",
+			"serviceTierHelp": "Inviato con le richieste chat e responses al posto di qualsiasi livello di servizio indicato dalla richiesta. Ogni provider inoltra solo i livelli supportati dal suo modello.",
+			"serviceTierNotSet": "Non impostato",
 			"vpcEndpointsOptional": "Endpoint VPC (opzionale)",
 			"vpcEndpointsHelp": "Instrada il traffico tramite interface VPC endpoint invece degli endpoint regionali pubblici. Usa il nome DNS di ciascun endpoint dalla console VPC, non l'ID. La region è comunque obbligatoria: imposta lo scope di firma della richiesta.",
 			"vpc": {
@@ -1296,6 +1300,10 @@
 		"sharedBudgetUser": "Condiviso da tutte le chiavi assegnate a {{name}}. La spesa è il totale di queste chiavi.",
 		"sharedBudgetUserUnnamed": "Condiviso da tutte le chiavi assegnate a questo utente. La spesa è il totale di queste chiavi.",
 		"sharedBudgetOwner": "Condiviso da tutte le chiavi del team, della business unit o del cliente proprietario di questa chiave. La spesa è il totale di queste chiavi.",
+		"profileCount_one": "{{count}} profilo",
+		"profileCount_other": "{{count}} profili",
+		"profileNoBudget": "Nessun budget",
+		"profilesTotalNote": "Uno qualsiasi di questi profili può pagare le richieste di questa chiave. La chiave si ferma solo quando sono tutti esauriti.",
 		"noRateLimits": "Nessun rate limit configurato",
 		"basePlusOverride": "Base {{base}} + override {{override}}",
 		"cyclesRemaining": "{{count}} cicli rimanenti",
@@ -1375,7 +1383,22 @@
 		"leavesGoverningOwnerUnassigned": "Configurala qui sotto, altrimenti rifiuterà le richieste una volta riassegnata.",
 		"ownerProfileNoticeUnnamed": "Governata dal profilo di accesso di questo {{owner}}. I relativi budget, limiti di frequenza e provider si applicano a questa chiave.",
 		"managedByProfileToggleHint": "Questa chiave virtuale è gestita da un profilo di accesso. Abilitala o disabilitala dal profilo.",
-		"noUpdatePermission": "Non hai il permesso di aggiornare le chiavi virtuali."
+		"noUpdatePermission": "Non hai il permesso di aggiornare le chiavi virtuali.",
+		"copyNameAria": "Copia il nome di {{name}}",
+		"nameCopied": "Nome della chiave copiato",
+		"secretKey": {
+			"title": "Questa è una chiave segreta",
+			"warning": "Chiunque abbia questa chiave può inviare richieste addebitate al suo budget.",
+			"shareName": "Per indicare questa chiave, condividi il suo nome:",
+			"confirmCopy": "Copia chiave",
+			"confirmReveal": "Mostra chiave",
+			"cancel": "Annulla",
+			"copyAria": "Copia chiave segreta",
+			"revealAria": "Mostra chiave segreta",
+			"hideAria": "Nascondi chiave segreta",
+			"auditFailedReveal": "Impossibile mostrare la chiave. Riprova.",
+			"auditFailedCopy": "Impossibile copiare la chiave. Riprova."
+		}
 	},
 	"modelLimits": {
 		"title": "Budget e limiti",

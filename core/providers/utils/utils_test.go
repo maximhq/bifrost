@@ -2459,6 +2459,44 @@ func TestProcessAndSendResponse_CompletesSpanWhenFinalSendFails(t *testing.T) {
 	}
 }
 
+// A read error (an idle timeout) on the final chunk ends the span as failed and runs
+// the post-hook finalizer before CloseStream, not as OK from CloseStream's safety net.
+func TestProcessAndSendError_CompletesSpanAsError(t *testing.T) {
+	for name, skip := range map[string]bool{"sent": false, "skipped by a plugin": true} {
+		t.Run(name, func(t *testing.T) {
+			tracer := &finalizerTestTracer{parked: true, chunks: 1}
+			ctx := newFinalizerTestContext(tracer)
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			hook := func(_ *schemas.BifrostContext, resp *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				if skip {
+					err.StreamControl = &schemas.StreamControl{SkipStream: schemas.Ptr(true)}
+				}
+				return resp, err
+			}
+			calls := 0
+			finalizer := func(context.Context) { calls++ }
+			responseChan := make(chan *schemas.BifrostStreamChunk, 1)
+
+			ProcessAndSendError(ctx, hook, ErrStreamIdleTimeout, responseChan, nil, finalizer)
+
+			if tracer.GetDeferredSpanHandle("trace-1") != nil {
+				t.Fatal("deferred span must be completed by ProcessAndSendError, not left for CloseStream")
+			}
+			if tracer.endStatus != schemas.SpanStatusError {
+				t.Fatalf("read error should end the span as %q, got %q", schemas.SpanStatusError, tracer.endStatus)
+			}
+			if calls != 1 {
+				t.Fatalf("post-hook finalizer should run before the stream closes, ran %d times", calls)
+			}
+
+			CloseStream(ctx, responseChan)
+			if tracer.endStatus != schemas.SpanStatusError {
+				t.Errorf("CloseStream overwrote the span status with %q", tracer.endStatus)
+			}
+		})
+	}
+}
+
 // TestProviderSendsDoneMarker guards the stream termination switch: a provider
 // missing from the non-DONE case would make the stream loop in
 // core/providers/openai/openai.go wait indefinitely for a [DONE] marker it never sends.
@@ -3427,6 +3465,21 @@ func TestHandleProviderAPIErrorRootMessage(t *testing.T) {
 		{
 			name:            "blank root message is ignored",
 			body:            `{"message":"   "}`,
+			expectedMessage: "",
+		},
+		{
+			name:            "FastAPI flat string detail",
+			body:            `{"detail":"Error: 400 - Bad Request - context length exceeded"}`,
+			expectedMessage: "Error: 400 - Bad Request - context length exceeded",
+		},
+		{
+			name:            "blank root message falls back to detail",
+			body:            `{"message":"   ","detail":"  downstream timeout  "}`,
+			expectedMessage: "downstream timeout",
+		},
+		{
+			name:            "non-string detail is ignored",
+			body:            `{"detail":[{"loc":["body"],"msg":"field required"}]}`,
 			expectedMessage: "",
 		},
 	}
@@ -4774,5 +4827,26 @@ func BenchmarkProcessAndSendResponseFinalChunk(b *testing.B) {
 		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
 		ProcessAndSendResponse(ctx, runner, resp, ch, nil)
 		<-ch
+	}
+}
+
+// BenchmarkRootErrorMessage measures root-level "message" / "detail" extraction from
+// parsed error bodies along the provider error handling path.
+func BenchmarkRootErrorMessage(b *testing.B) {
+	cases := []struct {
+		name string
+		raw  interface{}
+	}{
+		{"Message", map[string]interface{}{"message": "rate limit exceeded"}},
+		{"Detail", map[string]interface{}{"detail": "Error: 400 - Bad Request - context length exceeded"}},
+		{"NestedError", map[string]interface{}{"error": map[string]interface{}{"message": "bad request"}}},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = rootErrorMessage(tc.raw)
+			}
+		})
 	}
 }
