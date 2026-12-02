@@ -1983,6 +1983,11 @@ func GenerateBudgetHash(b tables.TableBudget) (string, error) {
 		hash.Write([]byte(strconv.Itoa(int(b.QuarterStartMonth()))))
 	}
 
+	// The owner config.json names, only when set, so a budget without one keeps its earlier hash.
+	if b.OwnerType != nil && b.OwnerID != nil && *b.OwnerType != "" {
+		hash.Write([]byte("owner:" + *b.OwnerType + ":" + *b.OwnerID))
+	}
+
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
@@ -2027,6 +2032,11 @@ func GenerateRateLimitHash(rl tables.TableRateLimit) (string, error) {
 	// that leaves it off keeps the hash it had before the flag existed.
 	if rl.ExcludeCachedReadTokens {
 		hash.Write([]byte("exclude_cached_read_tokens:true"))
+	}
+
+	// The owner config.json names, only when set, so a limit without one keeps its earlier hash.
+	if rl.OwnerType != nil && rl.OwnerID != nil && *rl.OwnerType != "" {
+		hash.Write([]byte("owner:" + *rl.OwnerType + ":" + *rl.OwnerID))
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)), nil

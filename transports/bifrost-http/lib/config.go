@@ -1312,12 +1312,13 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		}
 		logger.Info("loading configuration from: %s", absConfigFilePath)
 		warnMultiUnitCalendarConfig(data, logger.Warn)
+		// A key names its owner with owner {type, id}; the store keeps it as the owner pair. A record
+		// gets the rate limit that names it as owner, before calendar_aligned is promoted onto it.
+		translateConfigOwners(configData.Governance)
 		// Promote deprecated per-budget / per-rate-limit calendar_aligned to the
 		// owning VK / Team. Independent of config version — the deprecation
 		// predates the v1/v2 allow-list split.
 		promoteDeprecatedCalendarAligned(&configData)
-		// A key names its owner with owner {type, id}; the store keeps it as the owner pair.
-		translateConfigOwners(configData.Governance)
 		validateEntityConfigs(configData.Governance, logger.Warn)
 		// If version is 1, apply v1.4.x compatibility: empty allow-list arrays mean "allow all"
 		if configData.Version == 1 {
@@ -5665,6 +5666,19 @@ func updateGovernanceConfigInStore(
 		// Records, with their inline budgets held back until every record exists, then their links
 		// once every parent exists.
 		var adoptCalendar []configstore.EntityConfig
+		// A budget the file declares anywhere stays: one moving from one record to another in the same
+		// file is re-owned by the record that now declares it, keeping its usage.
+		keptBudgets := maps.Clone(budgetIDsInConfigJSON)
+		if keptBudgets == nil {
+			keptBudgets = map[string]bool{}
+		}
+		if governanceInConfigJSON != nil {
+			for _, record := range governanceInConfigJSON.Entities {
+				for _, b := range record.Budgets {
+					keptBudgets[b.ID] = true
+				}
+			}
+		}
 		saveRecords := func(records []configstore.EntityConfig, update bool) error {
 			for i := range records {
 				record := &records[i]
@@ -5682,7 +5696,7 @@ func updateGovernanceConfigInStore(
 				}
 				inline := recordInlineBudgets(*record)
 				if update && record.Budgets != nil {
-					if err := deleteDroppedRecordBudgets(ctx, config.ConfigStore, tx, *record, inline, budgetIDsInConfigJSON); err != nil {
+					if err := deleteDroppedRecordBudgets(ctx, config.ConfigStore, tx, *record, inline, keptBudgets); err != nil {
 						return err
 					}
 				}

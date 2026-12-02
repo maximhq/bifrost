@@ -75,6 +75,9 @@ func FromConfig(in FileInput) *FileRecords {
 func governanceRecords(g *FileRecords, cfg *configstore.GovernanceConfig) (providerBudget, providerRateLimit map[string]string) {
 	providerBudget, providerRateLimit = map[string]string{}, map[string]string{}
 	if cfg == nil {
+		// The built-in types exist with or without a governance section, as migrations create them
+		// on a gateway with a config store.
+		g.EntityTypes = fileEntityTypes(nil)
 		return providerBudget, providerRateLimit
 	}
 	listedBudgets := make(map[string]tables.TableBudget, len(cfg.Budgets))

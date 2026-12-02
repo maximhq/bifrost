@@ -23,7 +23,8 @@ const configContentJSON = `"client": {"log_retention_days": 11},
 		"budgets": [{"id": "budget-team", "max_limit": 50, "reset_duration": "1d", "owner_type": "team", "owner_id": "team-1"}],
 		"rate_limits": [
 			{"id": "rl-mc", "request_max_limit": 10, "request_reset_duration": "1m"},
-			{"id": "rl-provider", "request_max_limit": 100, "request_reset_duration": "1m"}
+			{"id": "rl-provider", "request_max_limit": 100, "request_reset_duration": "1m"},
+			{"id": "rl-team", "request_max_limit": 20, "request_reset_duration": "1m", "owner_type": "team", "owner_id": "team-1"}
 		],
 		"entity_types": [{"slug": "region", "name": "Region", "attachment": "entities", "member_types": ["team"]}],
 		"entities": [{"type": "customer", "id": "customer-1", "name": "acme"}, {"type": "region", "id": "emea", "name": "EMEA"},
@@ -89,6 +90,13 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 		require.True(t, providerLoaded, "%s: providers load", tc.mode)
 		require.True(t, key && team && customer && budget && rateLimit && modelConfig && pricingOverride, "%s: governance loads", tc.mode)
 		require.Equal(t, "rl-provider", provider.RateLimitID, "%s: provider governance loads", tc.mode)
+
+		vk, _ := c.VirtualKeys.Get("vk-1")
+		require.Equal(t, schemas.EntityTypeTeam, vk.OwnerType, "%s: a key's owner loads", tc.mode)
+		require.Equal(t, "team-1", vk.OwnerID, tc.mode)
+		teamRecord, _ := c.Entities.Get(registry.EntityKey(schemas.EntityTypeTeam, "team-1"))
+		require.Contains(t, teamRecord.BudgetIDs, "budget-team", "%s: a budget naming a record as owner is the record's", tc.mode)
+		require.Equal(t, "rl-team", teamRecord.RateLimitID, "%s: a rate limit naming a record as owner is the record's", tc.mode)
 
 		want := 0
 		if tc.stored {
