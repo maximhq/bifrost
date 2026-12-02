@@ -98,7 +98,7 @@ type TableMCPClient struct {
 	// at rest like the other credential-bearing columns; the exchange
 	// endpoint and grant shape come from the deployment's identity-provider
 	// integration at exchange time.
-	TokenExchangeJSON *string `gorm:"type:text" json:"-"` // JSON serialized schemas.MCPTokenExchangeConfig
+	TokenExchangeJSON *string `gorm:"type:text" json:"-"` // JSON serialized schemas.TokenExchangeConfig
 
 	// client_credentials grant configuration for auth_type='client_credentials'.
 	// NULL for all other auth types. Carries the client secret or private key,
@@ -159,7 +159,7 @@ type TableMCPClient struct {
 	ToolPricing         map[string]float64                  `gorm:"-" json:"tool_pricing"`
 	DiscoveredTools     map[string]schemas.ChatTool         `gorm:"-" json:"-"`
 	PerUserHeaderKeys   []string                            `gorm:"-" json:"per_user_header_keys"`
-	TokenExchange       *schemas.MCPTokenExchangeConfig     `gorm:"-" json:"token_exchange,omitempty"`     // Runtime mirror of TokenExchangeJSON
+	TokenExchange       *schemas.TokenExchangeConfig        `gorm:"-" json:"token_exchange,omitempty"`     // Runtime mirror of TokenExchangeJSON
 	ClientCredentials   *schemas.MCPClientCredentialsConfig `gorm:"-" json:"client_credentials,omitempty"` // Runtime mirror of ClientCredentialsJSON
 	AWSSigV4            *schemas.MCPAWSSigV4Config          `gorm:"-" json:"aws_sigv4,omitempty"`          // Runtime mirror of AWSSigV4JSON
 	PendingOAuthConfig  *schemas.OAuth2Config               `gorm:"-" json:"oauth_config,omitempty"`       // Runtime mirror of PendingOAuthConfigJSON
@@ -666,7 +666,7 @@ func (c *TableMCPClient) AfterFind(tx *gorm.DB) error {
 		}
 	}
 	if c.TokenExchangeJSON != nil && *c.TokenExchangeJSON != "" {
-		var cfg schemas.MCPTokenExchangeConfig
+		var cfg schemas.TokenExchangeConfig
 		if err := sonic.Unmarshal([]byte(*c.TokenExchangeJSON), &cfg); err != nil {
 			return err
 		}
