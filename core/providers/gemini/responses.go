@@ -4893,7 +4893,7 @@ func convertResponsesToolsToGemini(tools []schemas.ResponsesTool, includeServerS
 					}(),
 				}
 				if tool.ResponsesToolFunction != nil && tool.ResponsesToolFunction.Parameters != nil {
-					raw, err := providerUtils.MarshalSorted(schemas.FlattenRootCompositionIf(tool.ResponsesToolFunction.Parameters, flattenRoot && tool.ResponsesToolFunction.Parameters.Properties.Len() == 0))
+					raw, err := geminiToolParametersJSON(tool.ResponsesToolFunction.Parameters, flattenRoot)
 					if err != nil {
 						return []Tool{}, fmt.Errorf("marshal tool %q parameters: %w", *tool.Name, err)
 					}
