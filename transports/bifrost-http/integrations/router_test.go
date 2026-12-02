@@ -2978,6 +2978,29 @@ func BenchmarkGenAIPassthroughBodyModelKey(b *testing.B) {
 	})
 }
 
+// BenchmarkGenAIPassthroughModelFreeDecision measures the predicate every GenAI
+// passthrough request runs. The generation case is the hot path; the Files cases take
+// the collection lookup and should stay allocation-free.
+func BenchmarkGenAIPassthroughModelFreeDecision(b *testing.B) {
+	cfg := NewGenAIPassthroughRouter(nil, nil, nil, &testLogger{}).passthroughCfg
+	cases := []struct {
+		name, method, path string
+	}{
+		{"generateContent", "POST", "/models/gemini-2.5-flash:generateContent"},
+		{"interactions poll", "GET", "/interactions/int_123"},
+		{"files upload", "POST", "/upload/v1beta/files"},
+		{"files get", "GET", "/files/file_123"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = cfg.ModelFreePath(tc.method, tc.path)
+			}
+		})
+	}
+}
+
 // BenchmarkChatGPTPassthroughStreamDecision measures the route predicate without touching provider execution.
 func BenchmarkChatGPTPassthroughStreamDecision(b *testing.B) {
 	cfg := NewChatGPTPassthroughRouter(nil, nil, nil, &testLogger{}).passthroughCfg

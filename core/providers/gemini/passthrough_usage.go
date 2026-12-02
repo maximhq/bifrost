@@ -70,6 +70,11 @@ func IsInteractionsResourcePath(method, path string) bool {
 // upload stores bytes and a get/list/delete addresses a stored file by name, so a
 // model allowlist has nothing to check.
 func IsFilesAPIPath(method, path string) bool {
+	// The collection name is the cheap gate: an ordinary generation request ends
+	// here after one substring scan, without splitting the path.
+	if !strings.Contains(path, "/files") {
+		return false
+	}
 	rest, upload, ok := filesResourceRest(path)
 	if !ok {
 		return false
@@ -77,15 +82,16 @@ func IsFilesAPIPath(method, path string) bool {
 	if upload {
 		return rest == "" && (method == "POST" || method == "PUT")
 	}
-	if method == "DELETE" {
-		return rest != ""
+	if rest == "" {
+		// The collection itself: a list is model-free, a delete is not an operation.
+		return method == "GET"
 	}
-	if method != "GET" {
+	name := strings.TrimPrefix(rest, "/")
+	if name == "" || strings.Contains(name, "/") {
+		// An empty name or anything below one file resource is not a Files call.
 		return false
 	}
-	// A list names no file and a get names one; anything below the file resource is
-	// not a Files API operation and stays model-checked.
-	return rest == "" || !strings.Contains(rest[1:], "/")
+	return method == "GET" || method == "DELETE"
 }
 
 // filesResourceRest locates the Files API collection in a passthrough path and returns
