@@ -782,6 +782,32 @@ func (f *azureRESTFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 var azureMetadataIdentifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 
+// Four tags of 256 CJK letters pass the per-tag limits but escape to over 9 KiB, past Azure's 8 KiB cap
+// on one blob's metadata; the tags that do not fit are dropped instead of failing the upload.
+func TestAzureMetadataStaysWithinTheBlobLimit(t *testing.T) {
+	long := strings.Repeat("语", 256)
+	tags := map[string]string{"a": long, "b": long, "c": long, "d": long, "e": "small"}
+	metadata := azureMetadata(tags)
+	size := 0
+	for name, value := range metadata {
+		size += len(name) + len(*value)
+	}
+	if size > azureMetadataLimit {
+		t.Fatalf("metadata is %d bytes, over the %d byte limit", size, azureMetadataLimit)
+	}
+	for _, kept := range []string{"a", "b", "c", "e"} {
+		if _, ok := metadata[kept]; !ok {
+			t.Errorf("tag %q fits the remaining budget and must be kept", kept)
+		}
+	}
+	if _, ok := metadata["d"]; ok {
+		t.Errorf("tag d does not fit the remaining budget and must be dropped")
+	}
+	if small := azureMetadata(map[string]string{"team": "platform", "env": "prod"}); len(small) != 2 {
+		t.Errorf("tags within the budget are all kept, got %d", len(small))
+	}
+}
+
 func TestAzureMetadataName(t *testing.T) {
 	for _, tc := range []struct{ key, want string }{
 		{"model", "model"},
