@@ -1737,6 +1737,9 @@ func BenchmarkPreRequestHookModelRouters(b *testing.B) {
 	cases := []struct {
 		name    string
 		routers []configstore.ModelRouter
+		// headers, when set, sends the request in a session with these request headers, on a
+		// plugin that keeps session state.
+		headers map[string]string
 	}{
 		{name: "no router"},
 		{name: "one router that is off", routers: []configstore.ModelRouter{decisionModelRouter("off", "off")}},
@@ -1744,15 +1747,30 @@ func BenchmarkPreRequestHookModelRouters(b *testing.B) {
 			router("a", 0, `model == "a"`), router("b", 1, `headers["x-app"] == "b"`), router("c", 2, `provider == "c"`),
 		}},
 		{name: "a router takes the request", routers: []configstore.ModelRouter{router("a", 0, `model == "gpt-4o"`)}},
+		{name: "a router takes a session turn", routers: []configstore.ModelRouter{router("a", 0, `model == "gpt-4o"`)},
+			headers: map[string]string{"x-claude-code-request-class": "main"}},
+		{name: "a router takes a side request in a session", routers: []configstore.ModelRouter{router("a", 0, `model == "gpt-4o"`)},
+			headers: map[string]string{"x-claude-code-request-class": "auxiliary"}},
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
-			plugin := modelRoutingTestPluginWithConfig(b, nil, newQuietGovernance(), decide, nil, tc.routers)
+			var config *routing.Config
+			if tc.headers != nil {
+				store, err := kvstore.New(kvstore.Config{CleanupInterval: time.Hour})
+				require.NoError(b, err)
+				b.Cleanup(func() { require.NoError(b, store.Close()) })
+				config = &routing.Config{KVStore: store}
+			}
+			plugin := modelRoutingTestPluginWithConfig(b, config, newQuietGovernance(), decide, nil, tc.routers)
 			req := llmComplexityChatRequest(complexText)
 			b.ReportAllocs()
 			for b.Loop() {
 				req.ChatRequest.Provider, req.ChatRequest.Model, req.ChatRequest.Fallbacks = schemas.OpenAI, "gpt-4o", nil
 				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				if tc.headers != nil {
+					ctx.SetValue(schemas.BifrostContextKeySessionID, "bench-session")
+					ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, tc.headers)
+				}
 				if err := plugin.PreRequestHook(ctx, req); err != nil {
 					b.Fatal(err)
 				}
