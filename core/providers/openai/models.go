@@ -38,7 +38,7 @@ func (response *OpenAIListModelsResponse) ToBifrostListModelsResponse(providerKe
 				Created:             model.Created,
 				OwnedBy:             schemas.Ptr(model.OwnedBy),
 				ContextLength:       model.ContextWindow,
-				Architecture:        model.Architecture,
+				Architecture:        model.Architecture.bifrostArchitecture(),
 				Pricing:             model.Pricing.bifrostPricing(),
 				SupportedParameters: model.SupportedParameters,
 			}
@@ -69,7 +69,7 @@ func (model *OpenAIModel) ToBifrostModelRetrieveResponse(providerKey schemas.Mod
 			OwnedBy:             schemas.Ptr(model.OwnedBy),
 			ContextLength:       model.ContextWindow,
 			ShutdownDate:        model.ShutdownDate,
-			Architecture:        model.Architecture,
+			Architecture:        model.Architecture.bifrostArchitecture(),
 			Pricing:             model.Pricing.bifrostPricing(),
 			SupportedParameters: model.SupportedParameters,
 		},
@@ -88,7 +88,7 @@ func ToOpenAIModelRetrieveResponse(response *schemas.BifrostModelRetrieveRespons
 		Object:              "model",
 		Created:             response.Created,
 		ShutdownDate:        response.ShutdownDate,
-		Architecture:        response.Architecture,
+		Architecture:        (*OpenAIModelArchitecture)(response.Architecture),
 		Pricing:             (*OpenAIModelPricing)(response.Pricing),
 		SupportedParameters: response.SupportedParameters,
 	}
@@ -115,7 +115,7 @@ func ToOpenAIListModelsResponse(response *schemas.BifrostListModelsResponse) *Op
 		openaiModel := OpenAIModel{
 			ID:                  model.ID,
 			Object:              "model",
-			Architecture:        model.Architecture,
+			Architecture:        (*OpenAIModelArchitecture)(model.Architecture),
 			Pricing:             (*OpenAIModelPricing)(model.Pricing),
 			SupportedParameters: model.SupportedParameters,
 		}

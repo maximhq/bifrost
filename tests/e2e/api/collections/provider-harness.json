@@ -373133,6 +373133,111 @@
           }
         }
       ]
+    },
+    {
+      "name": "418. OpenAI-compatible model routes keep pricing metadata (openai model metadata) (#10770)",
+      "description": "GET /openai/v1/models and /openai/v1/models/{model} converted each model to the OpenAI shape with only id, object, created, owned_by and context_window, so the per-token pricing Bifrost holds for a model (published by an OpenAI-compatible upstream or filled from the model catalog) never reached OpenAI SDK clients. The OpenAI model shape now carries pricing, architecture and supported_parameters; each case asserts the 200 and a decimal pricing.prompt rate on openai/gpt-4o-mini.",
+      "item": [
+        {
+          "name": "418.1 openai/gpt-4o-mini via /openai/v1/models carries pricing (openai model metadata) - #10770",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"418.1 openai/gpt-4o-mini via /openai/v1/models carries pricing (openai model metadata) - #10770 succeeds\", function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json();",
+                  "var entry = (body.data || []).filter(function (m) { return m.id === 'openai/gpt-4o-mini'; })[0];",
+                  "pm.test(\"the model's pricing reaches the OpenAI list route (#10770)\", function () {",
+                  "  pm.expect(entry, 'model not listed: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(entry.pricing, 'pricing missing on ' + JSON.stringify(entry)).to.be.an('object');",
+                  "  pm.expect(entry.pricing.prompt, 'pricing.prompt missing on ' + JSON.stringify(entry)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(Number(entry.pricing.prompt), 'pricing.prompt is not a decimal rate on ' + JSON.stringify(entry)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{openaiKey}}"
+              },
+              {
+                "key": "x-bf-model-provider",
+                "value": "openai"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "models"
+              ]
+            }
+          }
+        },
+        {
+          "name": "418.2 openai/gpt-4o-mini via /openai/v1/models/{model} retrieve carries pricing (openai model metadata) - #10770",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"418.2 openai/gpt-4o-mini via /openai/v1/models/{model} retrieve carries pricing (openai model metadata) - #10770 succeeds\", function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json();",
+                  "var entry = body;",
+                  "pm.test(\"the model's pricing reaches the OpenAI retrieve route (#10770)\", function () {",
+                  "  pm.expect(entry, 'model not listed: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(entry.pricing, 'pricing missing on ' + JSON.stringify(entry)).to.be.an('object');",
+                  "  pm.expect(entry.pricing.prompt, 'pricing.prompt missing on ' + JSON.stringify(entry)).to.be.a('string').and.not.empty;",
+                  "  pm.expect(Number(entry.pricing.prompt), 'pricing.prompt is not a decimal rate on ' + JSON.stringify(entry)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{openaiKey}}"
+              },
+              {
+                "key": "x-bf-model-provider",
+                "value": "openai"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/models/gpt-4o-mini",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "models",
+                "gpt-4o-mini"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

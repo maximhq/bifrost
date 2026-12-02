@@ -2,8 +2,10 @@ package openai
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
@@ -69,6 +71,15 @@ func TestListModelsByKeyResponseShapes(t *testing.T) {
 			},
 			wantParams: []string{"tools", "reasoning", "reasoning_effort:xhigh"},
 		},
+		{
+			// Another catalog's architecture and supported_parameters shapes drop those fields
+			// instead of failing the whole list.
+			name:        "OpenAI envelope with foreign architecture and parameters",
+			body:        `{"object":"list","data":[{"id":"llama-x","owned_by":"meta","context_window":8192,"architecture":"llama","supported_parameters":17}]}`,
+			wantID:      "test/llama-x",
+			wantOwnedBy: "meta",
+			wantContext: 8192,
+		},
 	}
 
 	for _, test := range tests {
@@ -119,6 +130,45 @@ func TestToOpenAIListModelsResponseKeepsCatalogMetadata(t *testing.T) {
 	body, err := sonic.Marshal(response.Data[0])
 	require.NoError(t, err)
 	require.JSONEq(t, `{"id":"test/vendor/model-x","object":"model","owned_by":"","architecture":{"input_modalities":["text"]},"pricing":{"prompt":"0.000004"},"supported_parameters":["tools"]}`, string(body))
+}
+
+// BenchmarkOpenAIListModelsConversion measures decoding a /v1/models body and converting it to
+// Bifrost models, for rows without catalog metadata and for rows carrying architecture, pricing
+// and supported_parameters.
+func BenchmarkOpenAIListModelsConversion(b *testing.B) {
+	rows := func(row string) []byte {
+		var sb strings.Builder
+		sb.WriteString(`{"object":"list","data":[`)
+		for i := range 200 {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, row, i)
+		}
+		sb.WriteString(`]}`)
+		return []byte(sb.String())
+	}
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{"plain", rows(`{"id":"model-%d","object":"model","owned_by":"vendor","created":1700000000}`)},
+		{"metadata", rows(`{"id":"model-%d","object":"model","owned_by":"vendor","created":1700000000,"architecture":{"modality":"text->text","input_modalities":["text","image"],"output_modalities":["text"]},"pricing":{"prompt":"0.000004","completion":"0.000012"},"supported_parameters":["tools","reasoning","temperature"]}`)},
+	}
+	for _, c := range cases {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var resp OpenAIListModelsResponse
+				if err := sonic.Unmarshal(c.body, &resp); err != nil {
+					b.Fatal(err)
+				}
+				if out := resp.ToBifrostListModelsResponse("test", schemas.WhiteList{"*"}, nil, nil, false); len(out.Data) != 200 {
+					b.Fatalf("converted %d models", len(out.Data))
+				}
+			}
+		})
+	}
 }
 
 func TestModelRetrieveKeepsCatalogMetadata(t *testing.T) {
