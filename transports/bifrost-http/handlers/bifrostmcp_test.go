@@ -1031,7 +1031,7 @@ func TestBifrostMCPEndpoint_BifrostURLSetsHostAndScheme(t *testing.T) {
 	exec := NewBifrostMCPExecutor(func(ctx *fasthttp.RequestCtx) {
 		seenHost = string(ctx.Host())
 		seenProto = string(ctx.Request.Header.Peek("x-bf-forwarded-proto"))
-		seenBase = lib.BuildBaseURL(ctx, "")
+		seenBase = (&lib.Config{}).BuildBaseURL(ctx, "")
 		ctx.SetContentType("application/json")
 		ctx.SetBodyString(`"v-test"`)
 	}, 4<<20, 64<<10)

@@ -159,6 +159,7 @@ type ClientConfig struct {
 	ConfigHash                              string                                `json:"-"`                                 // Config hash for reconciliation (not serialized)
 	DumpErrorsInConsoleLogs                 bool                                  `json:"dump_errors_in_console_logs"`       // Dump error details in console logs
 	WebhookConfig                           *tables.WebhookConfig                 `json:"webhook_config,omitempty"`          // Global webhook delivery settings; nil means all defaults
+	TrustedForwardedHosts                   []string                              `json:"trusted_forwarded_hosts,omitempty"` // Exact authorities for X-Forwarded-Host validation; empty slice disables
 }
 
 // IsMCPOAuthDiscoveryEnabled reports whether the well-known OAuth discovery
@@ -404,6 +405,14 @@ func (c *ClientConfig) GenerateClientConfigHash() (string, error) {
 			return "", err
 		}
 		hash.Write([]byte("a2aPrivateAllowlist:"))
+		hash.Write(data)
+	}
+	if len(c.TrustedForwardedHosts) > 0 {
+		data, err := sortedStringsJSON(c.TrustedForwardedHosts)
+		if err != nil {
+			return "", err
+		}
+		hash.Write([]byte("trustedForwardedHosts:"))
 		hash.Write(data)
 	}
 
@@ -3147,6 +3156,22 @@ func ValidatePublicBaseURL(value string) error {
 	}
 	if parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || strings.Contains(value, "#") {
 		return fmt.Errorf("must not contain userinfo, query, or fragment components")
+	}
+	return nil
+}
+
+// ValidateTrustedForwardedHosts accepts exact authorities, never URLs or patterns.
+func ValidateTrustedForwardedHosts(hosts []string) error {
+	for i, host := range hosts {
+		u, err := url.Parse("https://" + host)
+		if host == "" || err != nil || u.Host != host || strings.ContainsAny(host, "*,") || ValidatePublicBaseURL("https://"+host) != nil {
+			return fmt.Errorf("trusted_forwarded_hosts[%d]: expected a hostname with optional port", i)
+		}
+		if port := u.Port(); port != "" {
+			if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+				return fmt.Errorf("trusted_forwarded_hosts[%d]: port must be in the range 0-65535", i)
+			}
+		}
 	}
 	return nil
 }

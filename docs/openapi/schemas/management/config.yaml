@@ -211,6 +211,19 @@ ClientConfig:
         the caller's own credential, and destructive tools carry
         destructiveHint. Unset or null is true. Omit the field to keep the
         stored value.
+    trusted_forwarded_hosts:
+      type: array
+      items:
+        type: string
+        minLength: 1
+      default: []
+      description: >
+        Exact public authorities (hostname and optional port) allowed when inferring
+        self URLs. The first trimmed X-Forwarded-Host value takes priority, then Host;
+        matching ignores case and includes the port. No match disables inference.
+        Explicit public URL overrides take priority. Values must not be URLs,
+        paths or wildcards. Ports must be in the range 0-65535.
+        Omit to keep the current list; send [] to clear it. Applies without a restart.
     mcp_oauth_private_allowlist:
       type: array
       items:

@@ -3172,13 +3172,13 @@ func TestLoadConfig_InvalidTrustedHostDoesNotOpenStores(t *testing.T) {
 	dir := t.TempDir()
 	createConfigFile(t, dir, &ConfigData{
 		SourceOfTruth: SourceOfTruthConfigJSON,
-		Server:        &ServerConfig{TrustedForwardedHost: "https://public.example.com"},
+		Client:        &configstore.ClientConfig{TrustedForwardedHosts: []string{"https://public.example.com"}},
 	})
 	config, err := LoadConfig(context.Background(), dir)
 	if config != nil {
 		defer config.Close(context.Background())
 	}
-	require.ErrorContains(t, err, "server.trusted_forwarded_host")
+	require.ErrorContains(t, err, "trusted_forwarded_hosts")
 	require.NoFileExists(t, filepath.Join(dir, "config.db"))
 	require.NoFileExists(t, filepath.Join(dir, "logs.db"))
 }

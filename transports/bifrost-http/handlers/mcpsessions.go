@@ -876,9 +876,9 @@ func (h *MCPSessionsHandler) reauth(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
 		return
 	}
-	base := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
+	base := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	if base == "" {
-		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or server.trusted_forwarded_host")
+		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")
 		return
 	}
 	redirectURI := base + oauthCallbackPath
@@ -939,7 +939,7 @@ func (h *MCPSessionsHandler) reauthHeaderCredential(ctx *fasthttp.RequestCtx, bf
 		return
 	}
 
-	baseURL := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
+	baseURL := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	if baseURL == "" {
 		SendError(ctx, fasthttp.StatusInternalServerError, "Could not derive callback base URL")
 		return
@@ -1034,7 +1034,12 @@ func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schem
 		return
 	}
 	bfCtx.SetValue(schemas.BifrostContextKeyUserID, userID)
-	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
+	baseURL := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
+	if baseURL == "" {
+		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")
+		return
+	}
+	redirectURI := baseURL + oauthCallbackPath
 	_, flowID, err := provider.InitiateUserOAuthFlow(bfCtx, *config.OauthConfigID, config.ID, redirectURI, schemas.MCPAuthModeUser, origin)
 	if err != nil {
 		logger.Error("[mcp/sessions] connect flow init failed: mcp_client=%s err=%v", config.ID, err)
@@ -1069,7 +1074,7 @@ func (h *MCPSessionsHandler) connectHeaders(ctx *fasthttp.RequestCtx, bfCtx *sch
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "Per-user headers provider not configured")
 		return
 	}
-	baseURL := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
+	baseURL := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	if baseURL == "" {
 		SendError(ctx, fasthttp.StatusInternalServerError, "Could not derive callback base URL")
 		return

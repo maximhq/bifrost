@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1118,12 +1119,25 @@ func callConnect(t *testing.T, h *MCPSessionsHandler, body, callerUserID string)
 	return ctx.Response.StatusCode(), answer
 }
 
+func TestMCPSessionsConnect_RefusesUntrustedCallbackBase(t *testing.T) {
+	cfg, _ := newConnectConfig(t, oauthNotesClient())
+	cfg.ClientConfig.MCPExternalClientURL = nil
+	cfg.ClientConfig.TrustedForwardedHosts = nil
+	h := NewMCPSessionsHandler(cfg, &evictionLog{}, accessByUser{allowed: map[string][]string{"alice": {"notes"}}})
+	status, answer := callConnect(t, h, `{"mcp_client_id":"client-notes"}`, "alice")
+	require.Equal(t, fasthttp.StatusBadRequest, status, answer)
+	assert.Contains(t, fmt.Sprint(answer), "Cannot determine a trusted public base URL")
+	assert.NotContains(t, answer, "authorize_url")
+	assert.NotContains(t, answer, "flow_id")
+}
+
 // TestMCPSessionsConnect_StartsTheCallersOwnOAuthSignIn: a signed-in user connecting to a
 // per_user_oauth client they can reach gets the provider's authorize URL for a flow bound to
 // their own user ID, carrying the page they started from; without an origin the flow has none.
 // Connecting again reuses the pending flow.
 func TestMCPSessionsConnect_StartsTheCallersOwnOAuthSignIn(t *testing.T) {
 	cfg, store := newConnectConfig(t, oauthNotesClient())
+	cfg.ClientConfig.TrustedForwardedHosts = []string{"localhost:8080"}
 	h := NewMCPSessionsHandler(cfg, &evictionLog{}, accessByUser{allowed: map[string][]string{"alice": {"notes"}}})
 
 	status, answer := callConnect(t, h, `{"mcp_client_id":"client-notes","origin":"home"}`, "alice")

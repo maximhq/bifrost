@@ -136,6 +136,7 @@ type TableClientConfig struct {
 	MCPCodeModeLimitsJSON        string `gorm:"column:mcp_code_mode_limits_json;type:text" json:"-"`
 	MCPOAuthPrivateAllowlistJSON string `gorm:"column:mcp_oauth_private_allowlist_json;type:text" json:"-"` // JSON serialized []string
 	A2APrivateAllowlistJSON      string `gorm:"column:a2a_private_allowlist_json;type:text" json:"-"`       // JSON serialized []string
+	TrustedForwardedHostsJSON    string `gorm:"column:trusted_forwarded_hosts_json;type:text" json:"-"`     // JSON serialized []string
 
 	// Config hash is used to detect the changes synced from config.json file
 	// Every time we sync the config.json file, we will update the config hash
@@ -164,6 +165,7 @@ type TableClientConfig struct {
 
 	MCPOAuthPrivateAllowlist []string `gorm:"-" json:"mcp_oauth_private_allowlist,omitempty"` // Virtual: private targets the MCP OAuth chain may reach
 	A2APrivateAllowlist      []string `gorm:"-" json:"a2a_private_allowlist,omitempty"`       // Virtual: private targets the Agent Gateway may reach
+	TrustedForwardedHosts    []string `gorm:"-" json:"trusted_forwarded_hosts,omitempty"`     // Virtual: exact authorities for X-Forwarded-Host validation
 }
 
 // WebhookConfig holds global webhook delivery settings. Delivery
@@ -338,6 +340,15 @@ func (cc *TableClientConfig) BeforeSave(tx *gorm.DB) error {
 	} else {
 		cc.A2APrivateAllowlistJSON = ""
 	}
+	if len(cc.TrustedForwardedHosts) > 0 {
+		data, err := json.Marshal(cc.TrustedForwardedHosts)
+		if err != nil {
+			return err
+		}
+		cc.TrustedForwardedHostsJSON = string(data)
+	} else {
+		cc.TrustedForwardedHostsJSON = ""
+	}
 
 	return nil
 }
@@ -453,6 +464,13 @@ func (cc *TableClientConfig) AfterFind(tx *gorm.DB) error {
 		}
 	} else {
 		cc.A2APrivateAllowlist = nil
+	}
+	if cc.TrustedForwardedHostsJSON != "" {
+		if err := json.Unmarshal([]byte(cc.TrustedForwardedHostsJSON), &cc.TrustedForwardedHosts); err != nil {
+			return err
+		}
+	} else {
+		cc.TrustedForwardedHosts = nil
 	}
 
 	return nil

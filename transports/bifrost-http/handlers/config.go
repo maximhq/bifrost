@@ -773,6 +773,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
+	_, trustedHostsSent := clientConfigFields["trusted_forwarded_hosts"]
+	if trustedHostsSent {
+		if err := configstore.ValidateTrustedForwardedHosts(payload.ClientConfig.TrustedForwardedHosts); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	_, a2aAllowlistSent := clientConfigFields["a2a_private_allowlist"]
 	a2aAllowlistChanged := a2aAllowlistSent && !slices.Equal(payload.ClientConfig.A2APrivateAllowlist, currentConfig.A2APrivateAllowlist)
 	if a2aAllowlistChanged {
@@ -887,6 +895,9 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 	if a2aAllowlistChanged {
 		updatedConfig.A2APrivateAllowlist = slices.Clone(payload.ClientConfig.A2APrivateAllowlist)
+	}
+	if trustedHostsSent {
+		updatedConfig.TrustedForwardedHosts = slices.Clone(payload.ClientConfig.TrustedForwardedHosts)
 	}
 
 	if !slices.Equal(payload.ClientConfig.PrometheusLabels, currentConfig.PrometheusLabels) {

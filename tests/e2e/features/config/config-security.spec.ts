@@ -781,3 +781,54 @@ test.describe("OSS setup lock", () => {
     await expect(page.getByTestId("setup-token-input")).toHaveCount(0);
   });
 });
+
+test.describe("Trusted Forwarded Hosts", () => {
+  test.describe.configure({ mode: "serial" });
+  let originalHosts: string[];
+
+  test.beforeEach(async ({ request, configSettingsPage }) => {
+    const config = await coreConfigApi.get(request);
+    originalHosts = (config.client_config.trusted_forwarded_hosts as string[] | undefined) ?? [];
+    await configSettingsPage.goto("security");
+  });
+
+  test.afterEach(async ({ request }) => {
+    const current = await coreConfigApi.get(request);
+    const response = await request.put("/api/config", {
+      data: { client_config: { ...current.client_config, trusted_forwarded_hosts: originalHosts } },
+    });
+    expect(response.ok(), await response.text()).toBe(true);
+  });
+
+  test("persists multiple authorities with ports and IPv6", async ({ page, request, configSettingsPage }) => {
+    const hosts = [`public-${Date.now()}.example.test:8443`, "[::1]:9000"];
+    await configSettingsPage.trustedForwardedHostsTextarea.fill(hosts.join(", "));
+    await configSettingsPage.saveSettings();
+    const saved = await coreConfigApi.get(request);
+    expect(saved.client_config.trusted_forwarded_hosts).toEqual(hosts);
+    await page.reload();
+    await expect(configSettingsPage.trustedForwardedHostsTextarea).toHaveValue(hosts.join(", "));
+    await expect(configSettingsPage.saveBtn).toBeDisabled();
+  });
+
+  test("clearing authorities persists and reverting an empty edit leaves no changes", async ({ page, request, configSettingsPage }) => {
+    const host = `public-${Date.now()}.example.test`;
+    const current = await coreConfigApi.get(request);
+    const seeded = await request.put("/api/config", {
+      data: { client_config: { ...current.client_config, trusted_forwarded_hosts: [host] } },
+    });
+    expect(seeded.ok(), await seeded.text()).toBe(true);
+    await page.reload();
+    await expect(configSettingsPage.trustedForwardedHostsTextarea).toHaveValue(host);
+    await configSettingsPage.trustedForwardedHostsTextarea.fill("");
+    await configSettingsPage.saveSettings();
+    const saved = await coreConfigApi.get(request);
+    expect(saved.client_config.trusted_forwarded_hosts ?? []).toEqual([]);
+    await page.reload();
+    await expect(configSettingsPage.trustedForwardedHostsTextarea).toHaveValue("");
+    await configSettingsPage.trustedForwardedHostsTextarea.fill("temporary.example.test");
+    await expect(configSettingsPage.saveBtn).toBeEnabled();
+    await configSettingsPage.trustedForwardedHostsTextarea.fill("");
+    await expect(configSettingsPage.saveBtn).toBeDisabled();
+  });
+});

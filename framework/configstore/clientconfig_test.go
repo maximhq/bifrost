@@ -258,3 +258,68 @@ func TestGenerateClientConfigHashCoversEntityAccessProfileMode(t *testing.T) {
 	require.Equal(t, unset, hash(tables.EntityAccessProfileModeUnion), "union is the default and hashes as unset")
 	require.NotEqual(t, unset, hash(tables.EntityAccessProfileModeIntersect), "intersect is a change")
 }
+
+func TestValidateTrustedForwardedHosts(t *testing.T) {
+	tests := []struct {
+		name    string
+		hosts   []string
+		wantErr bool
+		errMsg  string
+	}{
+		{name: "empty slice disables", hosts: []string{}, wantErr: false},
+		{name: "single host", hosts: []string{"example.com"}, wantErr: false},
+		{name: "host with port", hosts: []string{"example.com:8080"}, wantErr: false},
+		{name: "localhost", hosts: []string{"localhost"}, wantErr: false},
+		{name: "localhost with port", hosts: []string{"localhost:9000"}, wantErr: false},
+		{name: "multiple hosts", hosts: []string{"example.com", "api.example.com", "localhost:8080"}, wantErr: false},
+		{name: "empty entry rejected", hosts: []string{"example.com", "", "api.example.com"}, wantErr: true, errMsg: "expected a hostname"},
+		{name: "invalid port", hosts: []string{"example.com:99999"}, wantErr: true},
+		{name: "just port invalid", hosts: []string{":8080"}, wantErr: true},
+		{name: "IPv6", hosts: []string{"[2001:db8::1]:65535"}, wantErr: false},
+		{name: "zero port", hosts: []string{"example.com:0"}, wantErr: false},
+		{name: "URL rejected", hosts: []string{"https://example.com"}, wantErr: true},
+		{name: "path rejected", hosts: []string{"example.com/path"}, wantErr: true},
+		{name: "userinfo rejected", hosts: []string{"user@example.com"}, wantErr: true},
+		{name: "query rejected", hosts: []string{"example.com?token=private"}, wantErr: true},
+		{name: "fragment rejected", hosts: []string{"example.com#fragment"}, wantErr: true},
+		{name: "wildcard rejected", hosts: []string{"*.example.com"}, wantErr: true},
+		{name: "chain rejected", hosts: []string{"example.com,other.example.com"}, wantErr: true},
+		{name: "space rejected", hosts: []string{" example.com"}, wantErr: true},
+		{name: "port 65536 rejected", hosts: []string{"example.com:65536"}, wantErr: true},
+		{name: "IPv6 invalid port rejected", hosts: []string{"[2001:db8::1]:65536"}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateTrustedForwardedHosts(tt.hosts)
+			if tt.wantErr {
+				require.Error(t, err, "expected error but got none")
+				if tt.errMsg != "" {
+					require.Contains(t, err.Error(), tt.errMsg)
+				}
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestGenerateClientConfigHashCoversTrustedForwardedHosts(t *testing.T) {
+	hash := func(hosts []string) string {
+		t.Helper()
+		h, err := (&ClientConfig{TrustedForwardedHosts: hosts}).GenerateClientConfigHash()
+		require.NoError(t, err)
+		return h
+	}
+
+	unset := hash(nil)
+	empty := hash([]string{})
+	single := hash([]string{"example.com"})
+	multiple := hash([]string{"example.com", "api.example.com"})
+	sorted := hash([]string{"api.example.com", "example.com"})
+
+	require.Equal(t, unset, empty, "nil and empty slice should hash the same")
+	require.NotEqual(t, unset, single, "unset and single entry should differ")
+	require.NotEqual(t, single, multiple, "single and multiple entries should differ")
+	require.Equal(t, multiple, sorted, "hash should be order-independent (sorted)")
+}

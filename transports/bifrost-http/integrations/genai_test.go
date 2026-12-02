@@ -26,13 +26,15 @@ func TestGenAIFileUploadWithSharedIntegrationProfile(t *testing.T) {
 	require.NoError(t, err)
 	var shared struct {
 		Server json.RawMessage `json:"server"`
+		Client struct {
+			TrustedForwardedHosts []string `json:"trusted_forwarded_hosts"`
+		} `json:"client"`
 	}
 	require.NoError(t, json.Unmarshal(profile, &shared))
 	require.NotEmpty(t, shared.Server)
 
-	// Copy only the server settings: integration providers, secrets and stores
-	// must not participate in this regression. Local catalogs keep LoadConfig
-	// offline, and an authoritative empty provider map prevents env discovery.
+	// Copy only public URL settings; integration providers, secrets and stores
+	// must not participate in this regression.
 	dir := t.TempDir()
 	catalogPath := filepath.Join(dir, "catalog.json")
 	require.NoError(t, os.WriteFile(catalogPath, []byte(`{}`), 0o600))
@@ -44,7 +46,7 @@ func TestGenAIFileUploadWithSharedIntegrationProfile(t *testing.T) {
 		"providers":       map[string]any{},
 		"config_store":    map[string]any{"enabled": false},
 		"logs_store":      map[string]any{"enabled": false},
-		"client":          map[string]any{"enable_logging": false},
+		"client":          map[string]any{"enable_logging": false, "trusted_forwarded_hosts": shared.Client.TrustedForwardedHosts},
 		"framework": map[string]any{
 			"pricing": map[string]any{
 				"pricing_url":               "file://" + catalogPath,
@@ -70,7 +72,7 @@ func TestGenAIFileUploadWithSharedIntegrationProfile(t *testing.T) {
 		require.NoError(t, err)
 		reset.Close(context.Background())
 	})
-	require.NotNil(t, config.GetKVStore())
+	require.NotNil(t, config.GetSharedTables().GenAIUploads)
 
 	route := findGenAIRouteForTest(t, CreateGenAIFileRouteConfigs("/genai", config), "/genai/upload/v1beta/files", fasthttp.MethodPost)
 	generic := NewGenericRouter(nil, config, nil, nil, nil, &testLogger{})

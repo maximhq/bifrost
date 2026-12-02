@@ -417,9 +417,9 @@ func CreateGenAIFileRouteConfigs(pathPrefix string, handlerStore lib.HandlerStor
 			}
 			uploads.PutWithTTL(uploadID, session, 1*time.Minute)
 
-			baseURL := lib.BuildBaseURL(ctx, "")
+			baseURL := handlerStore.BuildBaseURL(ctx, "")
 			if baseURL == "" {
-				return true, errors.New("cannot determine a trusted base URL for upload; configure server.trusted_forwarded_host")
+				return true, errors.New("cannot determine a trusted base URL for upload; configure client.trusted_forwarded_hosts")
 			}
 			uploadURL := baseURL + pathPrefix + "/upload/v1beta/files?upload_id=" + uploadID
 

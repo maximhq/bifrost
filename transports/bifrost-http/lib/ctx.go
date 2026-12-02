@@ -11,10 +11,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -913,13 +911,10 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 	// path) resolvers when initiating their respective auth flows. Bifrost is
 	// acting as the OAuth client to upstream MCP servers here, so the client-
 	// side override applies.
-	var externalClientURL string
 	if store != nil {
-		externalClientURL = store.GetMCPExternalClientURL()
-	}
-	baseURL := BuildBaseURL(ctx, externalClientURL)
-	if baseURL != "" {
-		bifrostCtx.SetValue(schemas.BifrostContextKeyMCPCallbackBaseURL, baseURL)
+		if baseURL := store.BuildBaseURL(ctx, store.GetMCPExternalClientURL()); baseURL != "" {
+			bifrostCtx.SetValue(schemas.BifrostContextKeyMCPCallbackBaseURL, baseURL)
+		}
 	}
 
 	bifrostCtx.SetValue(schemas.BifrostContextKeyAllowPerRequestStorageOverride, allowPerRequestStorageOverride)
@@ -942,62 +937,47 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*sch
 	return bifrostCtx, cancel
 }
 
-// trustedForwardedHost retains one configured authority for the server lifetime.
-var trustedForwardedHost atomic.Pointer[string]
-
-// configureTrustedForwardedHost publishes a validated authority for URL inference.
-func configureTrustedForwardedHost(authority string) error {
-	if err := validateTrustedForwardedHost(authority); err != nil {
-		return err
-	}
-	trustedForwardedHost.Store(&authority)
-	return nil
-}
-
-// validateTrustedForwardedHost rejects URLs and authorities that cannot identify
-// an HTTP endpoint. It runs before opening stores and again before publication.
-func validateTrustedForwardedHost(authority string) error {
-	if authority != "" {
-		u, err := url.Parse("https://" + authority)
-		if err != nil || u.Host != authority || strings.ContainsAny(authority, "*,") || configstore.ValidatePublicBaseURL("https://"+authority) != nil {
-			return fmt.Errorf("invalid server.trusted_forwarded_host: expected a hostname with optional port")
-		}
-		if port := u.Port(); port != "" {
-			if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-				return fmt.Errorf("invalid server.trusted_forwarded_host: port must be in the range 0-65535")
-			}
-		}
-	}
-	return nil
-}
-
 // BuildBaseURL returns the effective base URL for OAuth callbacks and metadata discovery.
 // When externalBaseURL is non-empty (set via config/UI/API), it takes priority so that
 // deployments behind a reverse proxy advertise the proxy's public URL rather than the
 // internal Host header seen by Bifrost.
-// Otherwise the first trimmed X-Forwarded-Host value or Host must match
-// server.trusted_forwarded_host. No configured or matching authority yields "".
-// The inferred URL includes server.base_path even when the proxy strips it.
-func BuildBaseURL(ctx *fasthttp.RequestCtx, externalBaseURL string) string {
+// Otherwise the first trimmed X-Forwarded-Host value, then Host, is matched against
+// client.trusted_forwarded_hosts. The inferred URL includes server.base_path.
+func (c *Config) BuildBaseURL(ctx *fasthttp.RequestCtx, externalBaseURL string) string {
 	if override := strings.TrimRight(strings.TrimSpace(externalBaseURL), "/"); override != "" {
 		if configstore.ValidatePublicBaseURL(override) == nil {
 			return override
 		}
 	}
-	trusted := trustedForwardedHost.Load()
-	if trusted == nil || *trusted == "" {
+	if c == nil {
 		return ""
 	}
-	forwarded, _, _ := bytes.Cut(ctx.Request.Header.Peek("X-Forwarded-Host"), []byte(","))
-	if !bytes.EqualFold(bytes.TrimSpace(forwarded), []byte(*trusted)) &&
-		!bytes.EqualFold(ctx.Host(), []byte(*trusted)) {
+	c.Mu.RLock()
+	var authority string
+	if c.ClientConfig != nil && len(c.ClientConfig.TrustedForwardedHosts) > 0 {
+		forwarded, _, _ := bytes.Cut(ctx.Request.Header.Peek("X-Forwarded-Host"), []byte(","))
+		forwarded = bytes.TrimSpace(forwarded)
+		for _, candidate := range [][]byte{forwarded, ctx.Host()} {
+			for _, trusted := range c.ClientConfig.TrustedForwardedHosts {
+				if bytes.EqualFold(candidate, []byte(trusted)) {
+					authority = trusted
+					break
+				}
+			}
+			if authority != "" {
+				break
+			}
+		}
+	}
+	c.Mu.RUnlock()
+	if authority == "" {
 		return ""
 	}
 	scheme := "http"
 	if RequestIsHTTPS(ctx) {
 		scheme = "https"
 	}
-	return scheme + "://" + *trusted + BasePath()
+	return scheme + "://" + authority + BasePath()
 }
 
 // RequestIsHTTPS reports whether the client reached Bifrost over HTTPS: directly

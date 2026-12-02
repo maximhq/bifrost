@@ -368,6 +368,7 @@ func (s *RDBConfigStore) UpdateClientConfig(ctx context.Context, config *ClientC
 		MCPServerAuthMode:                         config.MCPServerAuthMode,
 		OAuth2ServerConfig:                        config.OAuth2ServerConfig,
 		WebhookConfig:                             config.WebhookConfig,
+		TrustedForwardedHosts:                     config.TrustedForwardedHosts,
 		ConfigHash:                                config.ConfigHash,
 	}
 	// Delete existing client config and create new one in a transaction.
@@ -697,6 +698,7 @@ func (s *RDBConfigStore) GetClientConfig(ctx context.Context) (*ClientConfig, er
 		MCPServerAuthMode:                       dbConfig.MCPServerAuthMode,
 		OAuth2ServerConfig:                      dbConfig.OAuth2ServerConfig,
 		WebhookConfig:                           dbConfig.WebhookConfig,
+		TrustedForwardedHosts:                   dbConfig.TrustedForwardedHosts,
 		ConfigHash:                              dbConfig.ConfigHash,
 	}, nil
 }

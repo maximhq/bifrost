@@ -1043,6 +1043,42 @@ func TestUpdateConfig_EntityAccessProfileMode(t *testing.T) {
 	assert.Equal(t, configtables.EntityAccessProfileModeUnion, stored())
 }
 
+func TestUpdateConfig_TrustedForwardedHosts(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	request := &fasthttp.RequestCtx{}
+	request.Request.SetHost("internal.example.com")
+	request.Request.Header.Set("X-Forwarded-Host", "PUBLIC.EXAMPLE.COM:8443")
+	save := func(body string, want int) {
+		t.Helper()
+		ctx := putConfigCtx(body)
+		h.updateConfig(ctx)
+		require.Equal(t, want, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	}
+	save(`{"client_config":{"log_retention_days":8,"trusted_forwarded_hosts":["first.example.com","public.example.com:8443"]}}`, fasthttp.StatusOK)
+	require.Equal(t, "http://public.example.com:8443", cfg.BuildBaseURL(request, ""))
+	persisted, err := store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	require.Equal(t, []string{"first.example.com", "public.example.com:8443"}, persisted.TrustedForwardedHosts)
+
+	save(`{"client_config":{"log_retention_days":8}}`, fasthttp.StatusOK)
+	require.Equal(t, "http://public.example.com:8443", cfg.BuildBaseURL(request, ""))
+	save(`{"client_config":{"log_retention_days":8,"trusted_forwarded_hosts":["https://attacker.example.com"]}}`, fasthttp.StatusBadRequest)
+	require.Equal(t, "http://public.example.com:8443", cfg.BuildBaseURL(request, ""))
+	persisted, err = store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	require.Equal(t, []string{"first.example.com", "public.example.com:8443"}, persisted.TrustedForwardedHosts)
+
+	save(`{"client_config":{"log_retention_days":8,"trusted_forwarded_hosts":[]}}`, fasthttp.StatusOK)
+	require.Empty(t, cfg.BuildBaseURL(request, ""))
+	persisted, err = store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	require.Empty(t, persisted.TrustedForwardedHosts)
+}
+
 // TestUpdateConfig_MCPOAuthPrivateAllowlist pins how PUT /api/config handles
 // mcp_oauth_private_allowlist: an authenticated admin sets it and it is
 // persisted; an omitted field keeps it; a caller admitted with auth bypassed

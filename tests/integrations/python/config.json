@@ -2254,10 +2254,10 @@
     }
   ],
   "server": {
-    "read_buffer_size": 65536,
-    "trusted_forwarded_host": "localhost:8080"
+    "read_buffer_size": 65536
   },
   "client": {
+    "trusted_forwarded_hosts": ["localhost:8080"],
     "bifrost_url": "http://localhost:8080",
     "allow_per_request_raw_override": true,
     "allow_direct_keys": true,

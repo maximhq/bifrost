@@ -1825,6 +1825,7 @@ export const coreConfigSchema = z.object({
 	mcp_oauth_private_allowlist: z.array(z.string()).optional(),
 	a2a_private_allowlist: z.array(z.string()).optional(),
 	skills_external_client_url: secretVarSchema.optional(),
+	trusted_forwarded_hosts: z.array(z.string()).default([]),
 });
 
 // Bifrost config schema

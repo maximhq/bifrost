@@ -64,6 +64,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 	"github.com/maximhq/bifrost/plugins/semanticcache"
 	"github.com/maximhq/bifrost/plugins/telemetry"
+	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
 )
 
@@ -111,8 +112,9 @@ type HandlerStore interface {
 	GetCustomProviderPassthrough(provider schemas.ModelProvider) (baseProvider schemas.ModelProvider, enabled bool, ok bool)
 	// GetMCPExternalClientURL returns the configured external base URL Bifrost uses as the
 	// redirect_uri when acting as an OAuth client to upstream MCP servers, or empty string
-	// if not configured (falls back to dynamic Host-header-based URL).
+	// if not configured.
 	GetMCPExternalClientURL() string
+	BuildBaseURL(ctx *fasthttp.RequestCtx, externalBaseURL string) string
 }
 
 // Retry backoff constants for validation
@@ -190,9 +192,8 @@ type pluginOrderInfo struct {
 }
 
 type ServerConfig struct {
-	ReadBufferSize       int    `json:"read_buffer_size,omitempty"`
-	BasePath             string `json:"base_path,omitempty"`              // URL path prefix behind a reverse proxy, e.g. "/bifrost"; see ResolveBasePath
-	TrustedForwardedHost string `json:"trusted_forwarded_host,omitempty"` // Exact public authority allowed in X-Forwarded-Host or Host; deploy-time only
+	ReadBufferSize int    `json:"read_buffer_size,omitempty"`
+	BasePath       string `json:"base_path,omitempty"` // URL path prefix behind a reverse proxy, e.g. "/bifrost"; see ResolveBasePath
 
 	// BodyBufferPoolLimitBytes caps the request-body buffer a pooled keep-alive
 	// connection keeps between requests; larger buffers are released after each
@@ -1310,8 +1311,8 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 			applyV1Compat(&configData)
 		}
 	}
-	if configData.Server != nil {
-		if err := validateTrustedForwardedHost(configData.Server.TrustedForwardedHost); err != nil {
+	if configData.Client != nil {
+		if err := configstore.ValidateTrustedForwardedHosts(configData.Client.TrustedForwardedHosts); err != nil {
 			return nil, err
 		}
 	}
@@ -1445,9 +1446,6 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 		config.ServerConfig = &ServerConfig{
 			ReadBufferSize: 1024 * 64,
 		}
-	}
-	if err := configureTrustedForwardedHost(config.ServerConfig.TrustedForwardedHost); err != nil {
-		return nil, err
 	}
 	// 17. Live store, last, so it reads everything the steps above wrote to the config store.
 	if err := loadLiveStore(ctx, config); err != nil {
@@ -1704,6 +1702,9 @@ func applyClientConfigDefaults(cc *configstore.ClientConfig) {
 // fails loudly at startup instead of diverging in-memory state from what the
 // operator wrote — and stays wrong (re-warned, unpersisted) on every restart.
 func validateClientConfig(cc *configstore.ClientConfig) error {
+	if err := configstore.ValidateTrustedForwardedHosts(cc.TrustedForwardedHosts); err != nil {
+		return err
+	}
 	// PUT /api/config rejects an unknown tokenizer family; config.json and stored rows
 	// reach the runtime here, so a typo fails boot instead of silently counting with
 	// the base encodings.

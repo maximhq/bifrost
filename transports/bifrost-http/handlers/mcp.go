@@ -163,6 +163,8 @@ func (h *MCPHandler) refuseTakenMCPClientNameOrSlug(ctx *fasthttp.RequestCtx, na
 	return false
 }
 
+var errUntrustedPublicBaseURL = errors.New("cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")
+
 // runOAuthBootstrap kicks off the shared-OAuth flow for an MCP client and
 // returns the OAuth provider's authorize URL.
 //
@@ -193,9 +195,9 @@ func (h *MCPHandler) refuseTakenMCPClientNameOrSlug(ctx *fasthttp.RequestCtx, na
 // oauth_configs.mcp_client_config_json — row-lifecycle management is the
 // caller's concern.
 func (h *MCPHandler) runOAuthBootstrap(ctx *fasthttp.RequestCtx, oauthCfg *OAuthConfigRequest, serverURL string, requirePublicTarget bool) (*schemas.OAuth2FlowInitiation, error) {
-	base := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
+	base := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	if base == "" {
-		return nil, fmt.Errorf("cannot determine a trusted public base URL; configure client.mcp_external_client_url or server.trusted_forwarded_host")
+		return nil, errUntrustedPublicBaseURL
 	}
 	redirectURI := base + oauthCallbackPath
 	return h.oauthHandler.InitiateOAuthFlow(ctx, OAuthInitiationRequest{
@@ -324,9 +326,9 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 	// it: the provider checks the authorize request's redirect_uri against
 	// what THAT client was registered with, so the two must be the same value,
 	// not two values that happen to agree until the external URL changes.
-	base := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
+	base := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	if base == "" {
-		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or server.trusted_forwarded_host")
+		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")
 		return
 	}
 	redirectURI := base + oauthCallbackPath
@@ -567,9 +569,9 @@ func (h *MCPHandler) initiateVerificationOnRegistration(ctx *fasthttp.RequestCtx
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
 		return
 	}
-	base := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
+	base := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	if base == "" {
-		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or server.trusted_forwarded_host")
+		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")
 		return
 	}
 	redirectURI := base + oauthCallbackPath
@@ -1185,7 +1187,7 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 // allowlist does not permit, or endpoints discovery could not find, and 500 otherwise.
 func oauthBootstrapErrorStatus(err error) int {
 	var blocked *network.PrivateTargetNotAllowedError
-	if errors.Is(err, oauth2.ErrClientMetadataDocumentWithClientID) || errors.Is(err, oauth2.ErrClientMetadataDocumentUnavailable) || errors.Is(err, oauth2.ErrOAuthDiscoveryFailed) || errors.As(err, &blocked) {
+	if errors.Is(err, errUntrustedPublicBaseURL) || errors.Is(err, oauth2.ErrClientMetadataDocumentWithClientID) || errors.Is(err, oauth2.ErrClientMetadataDocumentUnavailable) || errors.Is(err, oauth2.ErrOAuthDiscoveryFailed) || errors.As(err, &blocked) {
 		return fasthttp.StatusBadRequest
 	}
 	return fasthttp.StatusInternalServerError
@@ -4263,7 +4265,6 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			pendingVerification = stored.PendingVerification
 		}
 	}
-
 
 	// Compare per-call-ness before/after so the response can tell the admin
 	// whether this update actually changed how the client connects (only

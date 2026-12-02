@@ -60,6 +60,9 @@ func (s testHandlerStore) ShouldCaptureClientIP() bool                     { ret
 func (s testHandlerStore) IsProviderConfigured(schemas.ModelProvider) bool { return false }
 func (s testHandlerStore) GetMCPExternalServerURL() string                 { return "" }
 func (s testHandlerStore) GetMCPExternalClientURL() string                 { return "" }
+func (s testHandlerStore) BuildBaseURL(ctx *fasthttp.RequestCtx, external string) string {
+	return (&Config{}).BuildBaseURL(ctx, external)
+}
 
 func (s testHandlerStore) GetCustomProviderPassthrough(schemas.ModelProvider) (schemas.ModelProvider, bool, bool) {
 	return "", false, false
@@ -919,10 +922,10 @@ func TestBuildBaseURL(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := configureTrustedForwardedHost(tt.trusted); err != nil {
-				t.Fatal(err)
+			cfg := &Config{ClientConfig: &configstore.ClientConfig{}}
+			if tt.trusted != "" {
+				cfg.ClientConfig.TrustedForwardedHosts = []string{tt.trusted}
 			}
-			t.Cleanup(func() { _ = configureTrustedForwardedHost("") })
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.SetHost(tt.host)
 			ctx.Request.Header.Set("X-Forwarded-Host", tt.xfHost)
@@ -932,39 +935,36 @@ func TestBuildBaseURL(t *testing.T) {
 			if tt.xbfProto != "" {
 				ctx.Request.Header.Set("x-bf-forwarded-proto", tt.xbfProto)
 			}
-			if got := BuildBaseURL(ctx, tt.external); got != tt.want {
+			if got := cfg.BuildBaseURL(ctx, tt.external); got != tt.want {
 				t.Fatalf("BuildBaseURL() = %q, want %q", got, tt.want)
 			}
 		})
 	}
 }
 
-// TestConfigureTrustedForwardedHost rejects unusable authorities before publishing them.
-func TestConfigureTrustedForwardedHost(t *testing.T) {
-	t.Cleanup(func() { _ = configureTrustedForwardedHost("") })
-	for _, value := range []string{"https://example.com", "example.com/path", "example.com?query", "example.com#fragment", "user@example.com", "*.example.com", "example.com,other.example.com", " example.com", "example.com:invalid", "example.com:65536", "example.com:84433", "[2001:db8::1]:65536"} {
-		t.Run(value, func(t *testing.T) {
-			if err := configureTrustedForwardedHost(value); err == nil {
-				t.Fatalf("accepted invalid authority %q", value)
-			}
-		})
+func TestBuildBaseURL_ConfigIsolation(t *testing.T) {
+	first := &Config{ClientConfig: &configstore.ClientConfig{TrustedForwardedHosts: []string{"host.example.com", "Public.Example.com:8443"}}}
+	second := &Config{ClientConfig: &configstore.ClientConfig{TrustedForwardedHosts: []string{"other.example.com"}}}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetHost("host.example.com")
+	ctx.Request.Header.Set("X-Forwarded-Host", " public.example.com:8443 , other.example.com")
+	if got := first.BuildBaseURL(ctx, ""); got != "http://Public.Example.com:8443" {
+		t.Fatalf("forwarded match must precede a different trusted Host: %q", got)
 	}
-	for _, value := range []string{"", "example.com", "example.com:1", "example.com:65535", "[2001:db8::1]", "[2001:db8::1]:65535"} {
-		t.Run("valid/"+value, func(t *testing.T) {
-			if err := configureTrustedForwardedHost(value); err != nil {
-				t.Fatal(err)
-			}
-			ctx := &fasthttp.RequestCtx{}
-			ctx.Request.SetHost("internal.example.com")
-			ctx.Request.Header.Set("X-Forwarded-Host", value)
-			want := "http://" + value
-			if value == "" {
-				want = ""
-			}
-			if got := BuildBaseURL(ctx, ""); got != want {
-				t.Fatalf("BuildBaseURL() = %q, want %q", got, want)
-			}
-		})
+	if got := second.BuildBaseURL(ctx, ""); got != "" {
+		t.Fatalf("another Config must not inherit authorities or match a later hop: %q", got)
+	}
+	first.Mu.Lock()
+	first.ClientConfig.TrustedForwardedHosts = []string{"host.example.com"}
+	first.Mu.Unlock()
+	if got := first.BuildBaseURL(ctx, ""); got != "http://host.example.com" {
+		t.Fatalf("removing a forwarded authority must immediately fall back to trusted Host: %q", got)
+	}
+	first.Mu.Lock()
+	first.ClientConfig.TrustedForwardedHosts = nil
+	first.Mu.Unlock()
+	if got := first.BuildBaseURL(ctx, ""); got != "" {
+		t.Fatalf("clearing authorities must immediately disable inference: %q", got)
 	}
 }
 
@@ -972,23 +972,20 @@ func TestConfigureTrustedForwardedHost(t *testing.T) {
 // server.base_path (the browser reached Bifrost under it even when the proxy
 // strips it), while an explicit external URL is used exactly as configured.
 func TestBuildBaseURL_BasePath(t *testing.T) {
-	if err := configureTrustedForwardedHost("abc.com"); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = configureTrustedForwardedHost("") })
+	cfg := &Config{ClientConfig: &configstore.ClientConfig{TrustedForwardedHosts: []string{"abc.com"}}}
 	SetBasePath("/bifrost")
 	t.Cleanup(func() { SetBasePath("") })
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetHost("abc.com")
 	ctx.Request.Header.Set("X-Forwarded-Proto", "https")
-	if got := BuildBaseURL(ctx, ""); got != "https://abc.com/bifrost" {
+	if got := cfg.BuildBaseURL(ctx, ""); got != "https://abc.com/bifrost" {
 		t.Fatalf("BuildBaseURL() = %q, want https://abc.com/bifrost", got)
 	}
-	if got := BuildBaseURL(ctx, "") + "/api/oauth/callback"; got != "https://abc.com/bifrost/api/oauth/callback" {
+	if got := cfg.BuildBaseURL(ctx, "") + "/api/oauth/callback"; got != "https://abc.com/bifrost/api/oauth/callback" {
 		t.Fatalf("callback URL = %q", got)
 	}
-	if got := BuildBaseURL(ctx, "https://gw.example.com/edge"); got != "https://gw.example.com/edge" {
+	if got := cfg.BuildBaseURL(ctx, "https://gw.example.com/edge"); got != "https://gw.example.com/edge" {
 		t.Fatalf("BuildBaseURL() with external URL = %q, want it unchanged", got)
 	}
 	if got := WithBasePath("/workspace/logs"); got != "/bifrost/workspace/logs" {
@@ -996,16 +993,13 @@ func TestBuildBaseURL_BasePath(t *testing.T) {
 	}
 
 	SetBasePath("")
-	if got := BuildBaseURL(ctx, ""); got != "https://abc.com" {
+	if got := cfg.BuildBaseURL(ctx, ""); got != "https://abc.com" {
 		t.Fatalf("BuildBaseURL() without base path = %q, want https://abc.com", got)
 	}
-	if err := configureTrustedForwardedHost("public.example.com"); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = configureTrustedForwardedHost("") })
+	cfg.ClientConfig.TrustedForwardedHosts = []string{"public.example.com"}
 	SetBasePath("/bifrost")
 	ctx.Request.Header.Set("X-Forwarded-Host", "public.example.com")
-	if got := BuildBaseURL(ctx, ""); got != "https://public.example.com/bifrost" {
+	if got := cfg.BuildBaseURL(ctx, ""); got != "https://public.example.com/bifrost" {
 		t.Fatalf("trusted forwarded URL = %q", got)
 	}
 }
@@ -3336,33 +3330,32 @@ func BenchmarkBuildBaseURL(b *testing.B) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetHost("abc.com")
 	ctx.Request.Header.Set("X-Forwarded-Proto", "https")
-	_ = configureTrustedForwardedHost("abc.com")
-	defer configureTrustedForwardedHost("")
+	cfg := &Config{ClientConfig: &configstore.ClientConfig{TrustedForwardedHosts: []string{"abc.com"}}}
 	for name, basePath := range map[string]string{"root": "", "prefixed": "/bifrost"} {
 		b.Run(name, func(b *testing.B) {
 			SetBasePath(basePath)
 			defer SetBasePath("")
 			b.ReportAllocs()
 			for b.Loop() {
-				_ = BuildBaseURL(ctx, "")
+				_ = cfg.BuildBaseURL(ctx, "")
 			}
 		})
 	}
 	for _, forwarded := range []string{"public.example.com", "attacker.example.com", " public.example.com , internal.example.com"} {
 		b.Run("forwarded/"+forwarded, func(b *testing.B) {
-			_ = configureTrustedForwardedHost("public.example.com")
+			cfg.ClientConfig.TrustedForwardedHosts = []string{"public.example.com"}
 			ctx.Request.Header.Set("X-Forwarded-Host", forwarded)
 			b.ReportAllocs()
 			for b.Loop() {
-				_ = BuildBaseURL(ctx, "")
+				_ = cfg.BuildBaseURL(ctx, "")
 			}
 		})
 	}
 	b.Run("unconfigured", func(b *testing.B) {
-		_ = configureTrustedForwardedHost("")
+		cfg.ClientConfig.TrustedForwardedHosts = nil
 		b.ReportAllocs()
 		for b.Loop() {
-			_ = BuildBaseURL(ctx, "")
+			_ = cfg.BuildBaseURL(ctx, "")
 		}
 	})
 }

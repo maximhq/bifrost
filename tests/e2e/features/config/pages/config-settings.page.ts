@@ -35,6 +35,7 @@ export class ConfigSettingsPage extends BasePage {
   readonly skipAccessProfileUserVirtualKeyCreationSwitch: Locator
   readonly skipAccessProfileUserVirtualKeyDeletionSwitch: Locator
   readonly requiredHeadersTextarea: Locator
+  readonly trustedForwardedHostsTextarea: Locator
   readonly vkRotationCooldownInput: Locator
   readonly dashboardAuthSwitch: Locator
   readonly currentPasswordInput: Locator
@@ -96,6 +97,7 @@ export class ConfigSettingsPage extends BasePage {
     this.skipAccessProfileUserVirtualKeyCreationSwitch = page.getByTestId('security-skip-access-profile-user-virtual-key-creation-switch')
     this.skipAccessProfileUserVirtualKeyDeletionSwitch = page.getByTestId('security-skip-access-profile-user-virtual-key-deletion-switch')
     this.requiredHeadersTextarea = page.getByTestId('required-headers-textarea')
+    this.trustedForwardedHostsTextarea = page.getByTestId('trusted-forwarded-hosts-textarea')
     this.vkRotationCooldownInput = page.getByTestId('security-vk-rotation-cooldown-input')
     this.dashboardAuthSwitch = page.locator('#auth-enabled')
     this.currentPasswordInput = page.getByTestId('security-current-password-input')

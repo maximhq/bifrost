@@ -564,6 +564,8 @@ func TestOAuthBootstrap_RejectsUngovernedHost(t *testing.T) {
 	ctx.Request.Header.Set("X-Forwarded-Host", "attacker.example.com")
 	flow, err := h.runOAuthBootstrap(ctx, &OAuthConfigRequest{}, "https://mcp.example.com", true)
 	require.ErrorContains(t, err, "trusted public base URL")
+	require.ErrorIs(t, err, errUntrustedPublicBaseURL)
+	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("bootstrap: %w", err)))
 	require.Nil(t, flow)
 }
 
@@ -1024,6 +1026,7 @@ func TestOAuthBootstrapErrorStatus(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrClientMetadataDocumentUnavailable)))
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", &network.PrivateTargetNotAllowedError{Host: "127.0.0.1", IP: net.ParseIP("127.0.0.1")})))
 	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", oauth2.ErrOAuthDiscoveryFailed)), "endpoints the caller has to provide")
+	assert.Equal(t, fasthttp.StatusBadRequest, oauthBootstrapErrorStatus(fmt.Errorf("x: %w", errUntrustedPublicBaseURL)))
 	assert.Equal(t, fasthttp.StatusInternalServerError, oauthBootstrapErrorStatus(errors.New("discovery failed")))
 }
 

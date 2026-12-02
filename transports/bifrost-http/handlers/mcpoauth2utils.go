@@ -43,7 +43,7 @@ func oauth2RedirectAllowed(store *lib.Config, candidate string) bool {
 // JWKS URLs that every client trusts. It returns "" if that invariant is ever
 // bypassed, which yields relative URLs rather than attacker-chosen absolute
 // ones. Header-mode-only deployments may infer a base only from an authority
-// matching server.trusted_forwarded_host.
+// matching client.trusted_forwarded_hosts.
 // A configured value is returned without trailing slashes, since every endpoint,
 // claim and redirect is built by appending a path that starts with "/".
 func oauth2IssuerURL(ctx *fasthttp.RequestCtx, store *lib.Config) string {
@@ -60,7 +60,7 @@ func oauth2IssuerURL(ctx *fasthttp.RequestCtx, store *lib.Config) string {
 	if oauthEnabled {
 		return ""
 	}
-	return lib.BuildBaseURL(ctx, "")
+	return store.BuildBaseURL(ctx, "")
 }
 
 // additionalIssuerForHost returns the additional issuer whose hostname is the
