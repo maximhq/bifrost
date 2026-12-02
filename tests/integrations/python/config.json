@@ -30,6 +30,12 @@
     ]
   },
   "providers": {
+    "openai_chat_instructions": {
+      "send_back_raw_request": true,
+      "keys": [{"name": "OpenAI API Key", "value": "env.OPENAI_API_KEY", "weight": 1, "models": ["*"]}],
+      "custom_provider_config": {"base_provider_type": "openai", "is_key_less": false},
+      "openai_config": {"chat_to_responses_default_instructions": "Follow the conversation instructions."}
+    },
     "openai": {
       "send_back_raw_request": true,
       "send_back_raw_response": true,

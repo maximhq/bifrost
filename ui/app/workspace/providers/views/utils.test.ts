@@ -49,3 +49,15 @@ describe("buildProviderUpdatePayload passthrough", () => {
 		);
 	});
 });
+
+describe("buildProviderUpdatePayload openai_config", () => {
+	it("keeps the configured Chat-to-Responses instructions when saving Disable Store", () => {
+		const openaiConfig = {
+			disable_store: true,
+			chat_to_responses_default_instructions: "Follow the conversation instructions.",
+		};
+		const payload = buildProviderUpdatePayload({ ...provider, openai_config: openaiConfig }, { openai_config: { disable_store: false } });
+
+		expect(payload.openai_config).toEqual({ ...openaiConfig, disable_store: false });
+	});
+});
