@@ -121,7 +121,7 @@ func (s *StarlarkCodeMode) handleListToolFiles(ctx context.Context, toolCall sch
 	// Build tree structure from file list
 	slices.Sort(serversWithInstructions)
 	responseText := buildListToolFilesResponse(files, bindingLevel, serversWithInstructions)
-	return createToolResponseMessage(toolCall, fencedText(responseText, "text"), false), nil
+	return createToolResponseMessage(toolCall, fencedText(strings.TrimRight(responseText, "\n"), "text"), false), nil
 }
 
 func buildListToolFilesResponse(files []string, bindingLevel schemas.CodeModeBindingLevel, serversWithInstructions []string) string {

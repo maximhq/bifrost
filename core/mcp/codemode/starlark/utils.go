@@ -412,9 +412,10 @@ func embeddedResourceText(resource mcp.ResourceContents) string {
 // fencedText wraps model-facing text in a Markdown code fence. Code mode output
 // is plain text: .pyi comments and listing headers start with "#", which
 // Markdown-rendering clients otherwise draw as headings. The fence never
-// collides with the content because it outgrows every backtick run.
+// collides with the content because it outgrows every backtick run. content is
+// kept as is, so a caller that counted or selected its lines gets every one of
+// them back; callers trim a trailing newline they do not want shown.
 func fencedText(content, language string) string {
-	content = strings.TrimRight(content, "\n")
 	longest, run := 0, 0
 	for i := range len(content) {
 		if content[i] == '`' {
@@ -426,8 +427,20 @@ func fencedText(content, language string) string {
 			run = 0
 		}
 	}
-	fence := strings.Repeat("`", max(3, longest+1))
-	return fence + language + "\n" + content + "\n" + fence
+	fenceLen := max(3, longest+1)
+	var sb strings.Builder
+	sb.Grow(2*fenceLen + len(language) + len(content) + 2)
+	for range fenceLen {
+		sb.WriteByte('`')
+	}
+	sb.WriteString(language)
+	sb.WriteByte('\n')
+	sb.WriteString(content)
+	sb.WriteByte('\n')
+	for range fenceLen {
+		sb.WriteByte('`')
+	}
+	return sb.String()
 }
 
 // availableServersLine returns the one-line server footer for a failed

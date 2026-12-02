@@ -2711,11 +2711,21 @@ func TestCodeModeRuntimeErrorsNameTheFailingLine(t *testing.T) {
 
 func newOutputTestMode(t *testing.T) *StarlarkCodeMode {
 	t.Helper()
+	return newGithubCodeMode(map[string]string{"search_repos": "Search repositories by query."})
+}
+
+// newGithubCodeMode binds one code-mode server, github, serving a tool per
+// name with the given description.
+func newGithubCodeMode(descriptions map[string]string) *StarlarkCodeMode {
 	mode := NewStarlarkCodeMode(&codemcp.CodeModeConfig{
 		BindingLevel:         schemas.CodeModeBindingLevelServer,
 		ToolExecutionTimeout: time.Second,
 	}, nil)
-	desc := "Search repositories by query."
+	tools := make([]schemas.ChatTool, 0, len(descriptions))
+	for name, desc := range descriptions {
+		tools = append(tools, schemas.ChatTool{Function: &schemas.ChatToolFunction{Name: name, Description: schemas.Ptr(desc)}})
+	}
+	slices.SortFunc(tools, func(a, b schemas.ChatTool) int { return strings.Compare(a.Function.Name, b.Function.Name) })
 	mode.clientManager = &testClientManager{
 		clients: map[string]*schemas.MCPClientState{
 			"github": {
@@ -2726,9 +2736,7 @@ func newOutputTestMode(t *testing.T) *StarlarkCodeMode {
 				},
 			},
 		},
-		tools: map[string][]schemas.ChatTool{
-			"github": {{Function: &schemas.ChatToolFunction{Name: "search_repos", Description: &desc}}},
-		},
+		tools: map[string][]schemas.ChatTool{"github": tools},
 	}
 	return mode
 }
@@ -2805,10 +2813,75 @@ func TestListAndDocsRepliesAreFenced(t *testing.T) {
 }
 
 func TestFencedTextOutgrowsBacktickRuns(t *testing.T) {
-	got := fencedText("x = \"```\"\ny = \"````\"\n\n", "python")
-	want := "`````python\nx = \"```\"\ny = \"````\"\n`````"
+	// The content is kept as is, a trailing blank line included.
+	got := fencedText("x = \"```\"\ny = \"````\"\n", "python")
+	want := "`````python\nx = \"```\"\ny = \"````\"\n\n`````"
 	if got != want {
 		t.Fatalf("fencedText = %q, want %q", got, want)
+	}
+}
+
+// A description ending in a newline puts a blank line after its stub line. The
+// header must still match the lines returned, and a slice that selects a blank
+// line must return it.
+func TestReadToolFileKeepsBlankLines(t *testing.T) {
+	mode := newGithubCodeMode(map[string]string{"a_tool": "First.\n", "b_tool": "Second.\n"})
+	read := func(args map[string]interface{}) string {
+		args["fileName"] = "servers/github.pyi"
+		return replyText(t)(mode.handleReadToolFile(context.Background(), outputToolCall(t, "readToolFile", args)))
+	}
+	lines := strings.Split(unfence(t, read(map[string]interface{}{}), "python"), "\n")
+	if want := fmt.Sprintf("# Total lines: %d (complete)", len(lines)); lines[0] != want {
+		t.Fatalf("header = %q, want %q (body has %d lines)", lines[0], want, len(lines))
+	}
+	// blank is the 0-based index of the line after the a_tool stub.
+	blank := slices.IndexFunc(lines, func(l string) bool { return strings.HasPrefix(l, "def a_tool(") }) + 1
+	if blank < 1 || blank >= len(lines) || lines[blank] != "" {
+		t.Fatalf("expected a blank line after the a_tool stub, got:\n%s", strings.Join(lines, "\n"))
+	}
+	// 1-based: lines[blank-1] is line blank, the blank line is line blank+1.
+	if got := unfence(t, read(map[string]interface{}{"startLine": blank, "endLine": blank + 1}), "python"); got != lines[blank-1]+"\n" {
+		t.Fatalf("lines %d-%d = %q, want %q", blank, blank+1, got, lines[blank-1]+"\n")
+	}
+	if got := unfence(t, read(map[string]interface{}{"startLine": blank + 1, "endLine": blank + 1}), "python"); got != "" {
+		t.Fatalf("line %d = %q, want the blank line", blank+1, got)
+	}
+}
+
+// BenchmarkCodeModeDiscoveryReplies measures the successful listToolFiles,
+// readToolFile and getToolDocs replies for a 40-tool server.
+func BenchmarkCodeModeDiscoveryReplies(b *testing.B) {
+	descriptions := make(map[string]string, 40)
+	for i := range 40 {
+		descriptions["tool_"+strconv.Itoa(i)] = "Look up records by id and return the matching rows. Supports paging."
+	}
+	mode := newGithubCodeMode(descriptions)
+	ctx := context.Background()
+	call := func(name, args string) schemas.ChatAssistantMessageToolCall {
+		return schemas.ChatAssistantMessageToolCall{ID: schemas.Ptr("bench"), Function: schemas.ChatAssistantMessageToolCallFunction{Name: schemas.Ptr(name), Arguments: args}}
+	}
+	for _, bc := range []struct {
+		name string
+		run  func() (*schemas.ChatMessage, error)
+	}{
+		{"listToolFiles", func() (*schemas.ChatMessage, error) {
+			return mode.handleListToolFiles(ctx, call("listToolFiles", "{}"))
+		}},
+		{"readToolFile", func() (*schemas.ChatMessage, error) {
+			return mode.handleReadToolFile(ctx, call("readToolFile", `{"fileName":"servers/github.pyi"}`))
+		}},
+		{"getToolDocs", func() (*schemas.ChatMessage, error) {
+			return mode.handleGetToolDocs(ctx, call("getToolDocs", `{"server":"github","tool":"tool_7"}`))
+		}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if msg, err := bc.run(); err != nil || msg == nil {
+					b.Fatalf("%s failed: %v", bc.name, err)
+				}
+			}
+		})
 	}
 }
 

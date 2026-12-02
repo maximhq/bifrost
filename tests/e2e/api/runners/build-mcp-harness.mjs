@@ -2926,7 +2926,7 @@ const code = (id, title, src, asserts) => meta(id, title, "executeToolCode", { c
 const INF49 = folder("INF-49 Tool binding", `Setup: ${CM_TEXT}; mcp_code_mode_binding_level "tool".`, [
   ...cmSetup("INF-49"), readConfig("INF-49"),
   putConfig("INF-49", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
-  meta("INF-49", "listToolFiles", "listToolFiles", "{}", [A.status(200), A.custom("lists servers/cm/add.pyi and servers/cm/echo.pyi, and no other file", [
+  meta("INF-49", "listToolFiles", "listToolFiles", "{}", [A.status(200), fencedReply("text"), A.custom("lists servers/cm/add.pyi and servers/cm/echo.pyi, and no other file", [
     "var c = pm.response.json().content;",
     "pm.expect(c, 'body: ' + pm.response.text()).to.include('servers/\\n  cm/\\n    add.pyi\\n    echo.pyi');",
     "pm.expect(c.split('\\n').filter(function (l) { return /\\.pyi$/.test(l); })).to.eql(['    add.pyi', '    echo.pyi']);",
@@ -8590,7 +8590,7 @@ const INF81 = folder("INF-81 Code-mode stubs flatten a root-level union", `Setup
   ...serveTools("INF-81", "cm", [FETCH_REPORT], FETCH_REPORT_TEXT),
   createClient("INF-81", httpClient("inf-81-cm", "cm", "cm", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register cm as a code-mode client"),
   meta("INF-81", "readToolFile servers/cm.pyi", "readToolFile", { fileName: "servers/cm.pyi" }, [A.status(200), noIsError(), contentHas(FETCH_REPORT_STUB)]),
-  meta("INF-81", "getToolDocs cm/fetch_report", "getToolDocs", { server: "cm", tool: "fetch_report" }, [A.status(200), noIsError(), contentHas(FETCH_REPORT_STUB),
+  meta("INF-81", "getToolDocs cm/fetch_report", "getToolDocs", { server: "cm", tool: "fetch_report" }, [A.status(200), noIsError(), fencedReply("python"), contentHas(FETCH_REPORT_STUB),
     contentHas('kind (Literal["sales", "inventory"]): kind parameter (required)'), contentHas("warehouse (str): warehouse parameter (optional)"),
     contentHas('cm.fetch_report(kind="...")')]),
   cmTeardown("INF-81"),

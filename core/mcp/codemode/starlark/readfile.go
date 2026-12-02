@@ -190,12 +190,13 @@ func (s *StarlarkCodeMode) handleReadToolFile(ctx context.Context, toolCall sche
 
 	// Generate compact Python signatures
 	fileContent := generateCompactSignatures(matchedClientName, matchedTools, isToolLevel, s.serverInstructionsComment(ctx, matchedClientName), !s.jsonModuleShadowed(ctx, availableToolsPerClient))
-	// The generated content ends with a newline; count visible lines, then add
-	// one for the header itself so the number matches what the caller receives.
-	totalLines := strings.Count(strings.TrimSuffix(fileContent, "\n"), "\n") + 2
+	// Drop trailing newlines so the counted lines are exactly the lines returned:
+	// count the visible lines, then add one for the header itself.
+	fileContent = strings.TrimRight(fileContent, "\n")
+	totalLines := strings.Count(fileContent, "\n") + 2
 
 	// Prepend total lines info so LLM knows the file size upfront
-	fileContent = fmt.Sprintf("# Total lines: %d (complete)\n%s", totalLines, strings.TrimSuffix(fileContent, "\n"))
+	fileContent = fmt.Sprintf("# Total lines: %d (complete)\n%s", totalLines, fileContent)
 	lines := strings.Split(fileContent, "\n")
 
 	// Handle line slicing if provided
