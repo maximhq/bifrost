@@ -1,0 +1,1 @@
+- feat: every record a request belongs to, teams and customers included, is its own model router scope level, ordered by type depth then membership order; a user in two teams matches the first team's routers, then the second's

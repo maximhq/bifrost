@@ -236,7 +236,7 @@ func scopeKey(scope, scopeID string) string {
 }
 
 // Walk visits each enabled router whose condition holds on evaluation, by
-// scope (virtual key, user, team, customer, global),
+// scope (virtual key, user, every record the request belongs to, global),
 // then by priority within a scope. visit is given the router, with the routing
 // it matched under, and reports whether the walk ends there; a router that
 // passes the request on returns
