@@ -39,6 +39,8 @@ const (
 	tableParamsUpstream     = "model_catalog_datasheet_params_upstream"
 	tableUpstreamRows       = "model_catalog_datasheet_upstream_rows"
 	tableParamsSheet        = "model_catalog_datasheet_params_sheet"
+	tableModelKeys          = "model_catalog_datasheet_model_keys"
+	tableFamilyKeys         = "model_catalog_datasheet_family_keys"
 )
 
 // newSlot creates a slot's table in live under name.
@@ -86,6 +88,12 @@ func (s *Store) createTables(live *livestore.Store) error {
 		return err
 	}
 	if s.baseModelIndex, err = live.NewTable[string, string](context.Background(), tableBaseModels); err != nil {
+		return err
+	}
+	if s.modelKeys, err = live.NewTable[string, []string](context.Background(), tableModelKeys); err != nil {
+		return err
+	}
+	if s.familyKeys, err = live.NewTable[string, string](context.Background(), tableFamilyKeys); err != nil {
 		return err
 	}
 	if s.supportedResponseTypes, err = live.NewTable[string, []string](context.Background(), tableResponseTypes); err != nil {

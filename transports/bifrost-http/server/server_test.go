@@ -308,15 +308,18 @@ func TestReloadVirtualKeysDropsAKeyDeletedMeanwhile(t *testing.T) {
 }
 
 // TestReloadModelConfigKeepsLiveUsage checks that a model config reload installs the row's new
-// budget settings, keeps the usage and reset evidence governance counted since the budget was
-// loaded, answers with them and writes nothing back to the database.
+// budget settings, keeps the usage and reset evidence governance counted since its budget and
+// rate limit were loaded, answers with them and writes nothing back to the database.
 func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
 	store := server.Config.ConfigStore
 	mcID := "mc-1"
+	rateLimitID := "rate-mc"
+	hour := "1h"
 
-	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: mcID, ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal}))
+	require.NoError(t, store.CreateRateLimit(ctx, &configstoreTables.TableRateLimit{ID: rateLimitID, TokenResetDuration: &hour, RequestResetDuration: &hour, TokenLastReset: time.Now(), RequestLastReset: time.Now()}))
+	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: mcID, ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal, RateLimitID: &rateLimitID}))
 	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "budget-mc", MaxLimit: 10, ResetDuration: "1d", LastReset: time.Now(), ModelConfigID: &mcID}))
 	_, err := server.ReloadModelConfig(ctx, mcID)
 	require.NoError(t, err)
@@ -324,6 +327,7 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	_, ok := gs.ResetBudgetAt(ctx, "budget-mc", resetAt)
 	require.True(t, ok)
 	require.NoError(t, gs.BumpBudgetUsage(ctx, "budget-mc", 4))
+	require.NoError(t, gs.BumpRateLimitUsageBy(ctx, rateLimitID, 7, 1))
 
 	// Another write raises the limit. Saving a budget row validates the whole row, so the test
 	// writes the one column directly.
@@ -334,6 +338,9 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	require.Equal(t, 20.0, reloaded.Budgets[0].MaxLimit, "the response carries the new setting")
 	require.Equal(t, 4.0, reloaded.Budgets[0].CurrentUsage, "and the usage governance counted")
 	require.Equal(t, resetAt.UnixNano(), reloaded.Budgets[0].UsageResetEpoch, "and the reset evidence")
+	require.NotNil(t, reloaded.RateLimit)
+	require.Equal(t, int64(7), reloaded.RateLimit.TokenCurrentUsage, "and the rate limit's usage")
+	require.Equal(t, int64(1), reloaded.RateLimit.RequestCurrentUsage)
 
 	live := gs.LoadBudget(ctx, "budget-mc")
 	require.NotNil(t, live)
@@ -342,6 +349,10 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	row, err := store.GetBudget(ctx, "budget-mc")
 	require.NoError(t, err)
 	require.Zero(t, row.CurrentUsage, "a reload writes nothing back; usage reaches the database through the tracker")
+	rateRow, err := store.GetRateLimit(ctx, rateLimitID)
+	require.NoError(t, err)
+	require.Zero(t, rateRow.TokenCurrentUsage, "nor the rate limit's usage")
+	require.Zero(t, rateRow.RequestCurrentUsage)
 
 	require.NoError(t, store.DeleteModelConfig(ctx, mcID))
 	require.NoError(t, server.RemoveModelConfig(ctx, mcID))
@@ -3985,65 +3996,4 @@ func TestRemoveProviderStoreErrors(t *testing.T) {
 			require.False(t, lib.IsSavedNotApplied(err))
 		})
 	}
-}
-
-// usageWriteConfigStore serves one persisted model config and records every
-// unguarded usage write a reload makes.
-type usageWriteConfigStore struct {
-	configstore.ConfigStore
-	mc          *configstoreTables.TableModelConfig
-	usageWrites atomic.Int32
-}
-
-// GetModelConfigByID returns a copy of the persisted model config.
-func (s *usageWriteConfigStore) GetModelConfigByID(context.Context, string) (*configstoreTables.TableModelConfig, error) {
-	mc := *s.mc
-	mc.Budgets = slices.Clone(s.mc.Budgets)
-	rateLimit := *s.mc.RateLimit
-	mc.RateLimit = &rateLimit
-	return &mc, nil
-}
-
-// UpdateBudgetUsage records an unguarded budget usage write.
-func (s *usageWriteConfigStore) UpdateBudgetUsage(context.Context, string, float64, ...*gorm.DB) error {
-	s.usageWrites.Add(1)
-	return nil
-}
-
-// UpdateRateLimitUsage records an unguarded rate-limit usage write.
-func (s *usageWriteConfigStore) UpdateRateLimitUsage(context.Context, string, int64, int64, ...*gorm.DB) error {
-	s.usageWrites.Add(1)
-	return nil
-}
-
-// TestReloadModelConfigLeavesUsagePersistenceToAccounting checks that a model
-// config reload never writes in-memory usage to the database. Those writes had
-// no last_reset guard, so a reload racing a reset could put the old window's
-// usage into the new window's row.
-func TestReloadModelConfigLeavesUsagePersistenceToAccounting(t *testing.T) {
-	ctx := context.Background()
-	store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), nil, livestoretest.New(t), nil)
-	require.NoError(t, err)
-	hour := "1h"
-	persisted := &configstoreTables.TableModelConfig{
-		ID:        "mc-id",
-		ModelName: "gpt-4o",
-		Budgets:   []configstoreTables.TableBudget{{ID: "budget", MaxLimit: 100, ResetDuration: "1M", LastReset: time.Now()}},
-		RateLimit: &configstoreTables.TableRateLimit{ID: "rate", TokenResetDuration: &hour, RequestResetDuration: &hour, TokenLastReset: time.Now(), RequestLastReset: time.Now()},
-	}
-	store.UpdateModelConfigInMemory(ctx, persisted)
-	require.NoError(t, store.BumpBudgetUsageBy(ctx, "budget", 5))
-	require.NoError(t, store.BumpRateLimitUsageBy(ctx, "rate", 7, 1))
-
-	db := &usageWriteConfigStore{mc: persisted}
-	config := &lib.Config{ConfigStore: db, ClientConfig: &configstore.ClientConfig{}}
-	plugins := []schemas.BasePlugin{&reloadVirtualKeyPlugin{store: store}}
-	config.BasePlugins.Store(&plugins)
-	server := &BifrostHTTPServer{Ctx: schemas.NewBifrostContext(ctx, schemas.NoDeadline), Config: config}
-
-	updated, err := server.ReloadModelConfig(ctx, persisted.ID)
-	require.NoError(t, err)
-	require.Equal(t, 5.0, updated.Budgets[0].CurrentUsage, "the reload keeps live usage in memory")
-	require.Equal(t, int64(7), updated.RateLimit.TokenCurrentUsage)
-	require.Zero(t, db.usageWrites.Load(), "the reload must not write usage to the database")
 }
