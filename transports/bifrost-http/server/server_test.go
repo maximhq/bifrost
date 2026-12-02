@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -61,6 +62,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	collectorpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/protobuf/proto"
 	"gorm.io/gorm"
 )
 
@@ -136,9 +139,8 @@ func assignedVirtualMCPs(t *testing.T, server *BifrostHTTPServer, gs *governance
 	t.Helper()
 	vk, ok := gs.GetVirtualKeyByID(context.Background(), id)
 	require.True(t, ok)
-	set, ok := server.Config.LiveStore.Collections.GrantSet(vk.Grants)
-	require.True(t, ok, "the key's grant set is held")
-	return set.VirtualMCPIDs
+	require.NotNil(t, vk.Grants, "the key holds its grant set")
+	return vk.Grants.VirtualMCPIDs
 }
 
 // storeTestVirtualKey writes an active key with this ID, name and value to the server's config
@@ -306,15 +308,18 @@ func TestReloadVirtualKeysDropsAKeyDeletedMeanwhile(t *testing.T) {
 }
 
 // TestReloadModelConfigKeepsLiveUsage checks that a model config reload installs the row's new
-// budget settings, keeps the usage and reset evidence governance counted since the budget was
-// loaded, answers with them and writes nothing back to the database.
+// budget settings, keeps the usage and reset evidence governance counted since its budget and
+// rate limit were loaded, answers with them and writes nothing back to the database.
 func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	server, gs := governedServer(t)
 	ctx := context.Background()
 	store := server.Config.ConfigStore
 	mcID := "mc-1"
+	rateLimitID := "rate-mc"
+	hour := "1h"
 
-	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: mcID, ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal}))
+	require.NoError(t, store.CreateRateLimit(ctx, &configstoreTables.TableRateLimit{ID: rateLimitID, TokenResetDuration: &hour, RequestResetDuration: &hour, TokenLastReset: time.Now(), RequestLastReset: time.Now()}))
+	require.NoError(t, store.CreateModelConfig(ctx, &configstoreTables.TableModelConfig{ID: mcID, ModelName: "gpt-4o", Scope: configstoreTables.ModelConfigScopeGlobal, RateLimitID: &rateLimitID}))
 	require.NoError(t, store.CreateBudget(ctx, &configstoreTables.TableBudget{ID: "budget-mc", MaxLimit: 10, ResetDuration: "1d", LastReset: time.Now(), ModelConfigID: &mcID}))
 	_, err := server.ReloadModelConfig(ctx, mcID)
 	require.NoError(t, err)
@@ -322,6 +327,7 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	_, ok := gs.ResetBudgetAt(ctx, "budget-mc", resetAt)
 	require.True(t, ok)
 	require.NoError(t, gs.BumpBudgetUsage(ctx, "budget-mc", 4))
+	require.NoError(t, gs.BumpRateLimitUsageBy(ctx, rateLimitID, 7, 1))
 
 	// Another write raises the limit. Saving a budget row validates the whole row, so the test
 	// writes the one column directly.
@@ -332,6 +338,9 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	require.Equal(t, 20.0, reloaded.Budgets[0].MaxLimit, "the response carries the new setting")
 	require.Equal(t, 4.0, reloaded.Budgets[0].CurrentUsage, "and the usage governance counted")
 	require.Equal(t, resetAt.UnixNano(), reloaded.Budgets[0].UsageResetEpoch, "and the reset evidence")
+	require.NotNil(t, reloaded.RateLimit)
+	require.Equal(t, int64(7), reloaded.RateLimit.TokenCurrentUsage, "and the rate limit's usage")
+	require.Equal(t, int64(1), reloaded.RateLimit.RequestCurrentUsage)
 
 	live := gs.LoadBudget(ctx, "budget-mc")
 	require.NotNil(t, live)
@@ -340,6 +349,10 @@ func TestReloadModelConfigKeepsLiveUsage(t *testing.T) {
 	row, err := store.GetBudget(ctx, "budget-mc")
 	require.NoError(t, err)
 	require.Zero(t, row.CurrentUsage, "a reload writes nothing back; usage reaches the database through the tracker")
+	rateRow, err := store.GetRateLimit(ctx, rateLimitID)
+	require.NoError(t, err)
+	require.Zero(t, rateRow.TokenCurrentUsage, "nor the rate limit's usage")
+	require.Zero(t, rateRow.RequestCurrentUsage)
 
 	require.NoError(t, store.DeleteModelConfig(ctx, mcID))
 	require.NoError(t, server.RemoveModelConfig(ctx, mcID))
@@ -457,6 +470,72 @@ func (agentGatewayRouteLogger) SetLevel(schemas.LogLevel)              {}
 func (agentGatewayRouteLogger) SetOutputType(schemas.LoggerOutputType) {}
 func (agentGatewayRouteLogger) LogHTTPRequest(schemas.LogLevel, string) schemas.LogEventBuilder {
 	return schemas.NoopLogEvent
+}
+
+func TestBootstrapTracesInitialPushPrune(t *testing.T) {
+	// Bootstrap installs process-wide settings and starts background workers.
+	// Give the embedded server its own process and a fresh SQLite store.
+	const appDirEnv = "BIFROST_TEST_PUSH_PRUNE_APP_DIR"
+	if dir := os.Getenv(appDirEnv); dir != "" {
+		log := bifrost.NewNoOpLogger()
+		SetLogger(log)
+		lib.SetLogger(log)
+		handlers.SetLogger(log)
+		s := &BifrostHTTPServer{AppDir: dir}
+		require.NoError(t, s.Bootstrap(t.Context()))
+		// Wait for the relay to finish pruning and for its trace to reach the collector.
+		s.CloseAgentGateway()
+		s.TracingMiddleware.GetTracer().Stop()
+		return
+	}
+
+	var sawPrune atomic.Bool
+	collector := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+		var export collectorpb.ExportTraceServiceRequest
+		if !assert.NoError(t, proto.Unmarshal(body, &export)) {
+			return
+		}
+		for _, resource := range export.ResourceSpans {
+			for _, scope := range resource.ScopeSpans {
+				for _, span := range scope.Spans {
+					if span.Name == "a2a.push.maintenance.prune" {
+						sawPrune.Store(true)
+					}
+				}
+			}
+		}
+	}))
+	defer collector.Close()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "catalog.json"), []byte("{}"), 0o600))
+	config := fmt.Sprintf(`{
+		"$schema": "https://www.getbifrost.ai/schema",
+		"config_store": {"enabled": true, "type": "sqlite", "config": {"path": "config.db"}},
+		"logs_store": {"enabled": false},
+		"framework": {"pricing": {
+			"pricing_url": "file://./catalog.json",
+			"model_parameters_url": "file://./catalog.json",
+			"mcp_library_sync_interval": 0
+		}},
+		"plugins": [{
+			"name": "otel", "enabled": true,
+			"config": {"protocol": "http", "collector_url": %q}
+		}]
+	}`, collector.URL)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(config), 0o600))
+	testBinary, err := os.Executable()
+	require.NoError(t, err)
+	cmd := exec.CommandContext(t.Context(), testBinary, "-test.run=^"+t.Name()+"$", "-test.timeout=1m")
+	cmd.Dir = dir
+	cmd.Env = []string{appDirEnv + "=" + dir}
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	require.True(t, sawPrune.Load(), "expected the first push relay prune to export a trace")
 }
 
 func TestAgentGatewayRoutesRegisteredAfterStartupInitialization(t *testing.T) {
@@ -3771,6 +3850,10 @@ func (h *keyReadHold) install(t *testing.T, db *gorm.DB) {
 // TestOverlappingKeyReloadsKeepTheRotatedValue checks that a reload which read the key
 // before a rotation cannot install it after the rotation's own reload.
 func TestOverlappingKeyReloadsKeepTheRotatedValue(t *testing.T) {
+	handlers.SetLogger(noopTestLogger{})
+	previousLogger := logger
+	logger = noopTestLogger{}
+	t.Cleanup(func() { logger = previousLogger })
 	single := func(ctx context.Context, server *BifrostHTTPServer) error {
 		_, err := server.ReloadVirtualKey(ctx, "vk-id")
 		return err

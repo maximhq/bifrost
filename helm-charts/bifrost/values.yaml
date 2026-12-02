@@ -554,6 +554,7 @@ bifrost:
   #       enabled: true               # false = keep the key configured but skip it in routing (new keys default to true; omitted keeps the stored value)
   #       models: ["gpt-4o", "gpt-4o-mini"]  # Restrict key to specific models
   #       use_for_batch_api: false    # Whether this key can be used for batch API
+  #       # service_tier: priority          # tier enforced on chat/responses requests over the request's own (also settable per-alias)
   #       # use_anthropic_endpoints: false  # deepseek/fireworks/vllm/sgl keys only: route chat completions
   #                                         # and responses through Anthropic-compatible endpoints (also
   #                                         # settable per-alias alongside use_deployments_endpoint)
@@ -846,6 +847,40 @@ bifrost:
       #     # resourceClientAuthMethod: ""                        # client_secret_basic or client_secret_post; default follows discovery
       #     resourceTokenEndpoint: ""                     # optional; discovered from the audience's metadata when empty
       #     resource: ""                                  # optional; only if the IdP connection defines a resource indicator
+      # - name: "example_client_credentials_mcp"
+      #   connectionType: "http"
+      #   httpConfig:
+      #     url: "https://mcp.example.com/mcp"
+      #   # authType "client_credentials": Bifrost requests one access token with credentials registered
+      #   # at the server's authorization server and shares it across every caller. No user signs in.
+      #   authType: "client_credentials"
+      #   clientCredentials:
+      #     clientId: "env.MCP_CC_CLIENT_ID"            # required (env./vault. prefix)
+      #     clientSecret: "env.MCP_CC_CLIENT_SECRET"    # or privateKey, not both
+      #     # authMethod: ""                            # client_secret_basic or client_secret_post; default follows discovery
+      #     # privateKey: "env.MCP_CC_PRIVATE_KEY"      # private_key_jwt instead of a secret (PEM RSA or EC)
+      #     # keyId: ""                                 # kid of the client assertion
+      #     # signingAlgorithm: ""                      # default chosen from the key
+      #     # assertionAudience: ""                     # default the token endpoint
+      #     # tokenUrl: "https://as.example.com/token"  # optional — discovered from the server when omitted
+      #     scopes: ["mcp:read"]
+      #     # resource: ""                              # omitted = the server URL; "" sends none
+      #
+      # - name: "example_agentcore_gateway"
+      #   connectionType: "http"
+      #   httpConfig:
+      #     url: "https://my-gateway-id.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"
+      #   # authType "aws_sigv4": Bifrost signs every request with its own AWS identity (EKS Pod Identity,
+      #   # IRSA, environment or instance profile), optionally assuming roleArn first. Also valid for
+      #   # connectionType "sse" and "openapi" (where the upstream API's requests are signed).
+      #   authType: "aws_sigv4"
+      #   awsSigV4:
+      #     region: "us-east-1"                         # required (env./vault. prefix allowed)
+      #     service: "bedrock-agentcore"                # default; aws-mcp, lambda or execute-api
+      #     # roleArn: "arn:aws:iam::123456789012:role/agentcore-invoke"  # optional — assumed before signing
+      #     # externalId: "env.AGENTCORE_EXTERNAL_ID"   # optional, requires roleArn
+      #     # sessionName: "bifrost-session"            # optional, requires roleArn
+      #
       # - name: "example-per-user-headers-mcp"
       #   connectionType: "http"
       #   httpConfig:
@@ -859,7 +894,7 @@ bifrost:
       # - name: "web_search"
       #   # connectionType "openapi": Bifrost builds an in-process MCP server from an OpenAPI/Swagger
       #   # document (Swagger 2.0, OpenAPI 3.0/3.1/3.2); each operation becomes a tool that calls the API.
-      #   # authType may only be none, headers or per_user_headers.
+      #   # authType may only be none, headers, per_user_headers or aws_sigv4.
       #   connectionType: "openapi"
       #   openapiConfig:
       #     # One of spec / specFile / specUrl is required (precedence: spec > specFile > specUrl).
@@ -1979,9 +2014,13 @@ bifrost:
   #       value: "env.TAVILY_API_KEY"        # literal, env.VAR_NAME, or a vault reference; supply the env var via envFrom/extraEnv
   #     usage:
   #       cost_per_request: 0.001            # USD added to every billable call
+  #     body_overrides:                      # JSON fields forced into every request body on every route (plain text, not for secrets)
+  #       include_usage: true                # dotted paths of object keys; every call must then send a JSON object body
   #     routes:                              # only listed routes are relayed unless skip_route_check: true
   #       - method: "POST"
   #         path: "/search"
+  #         body_overrides:                  # this route only; replaces the relay's value for the same path
+  #           search_depth: "advanced"
   #         usage:
   #           units_path: "usage.credits"
   #           cost_per_unit: 0.008
@@ -1996,6 +2035,27 @@ bifrost:
   #       - method: "POST"
   #         path: "/"
   #         headers: { X-Amz-Target: "Textract.AnalyzeDocument" }
+  #       - method: "POST"                   # starts an async job, charged once when it finishes
+  #         path: "/"
+  #         headers: { X-Amz-Target: "Textract.StartDocumentAnalysis" }
+  #         usage: { cost_per_request: 0.01 }
+  #         job:
+  #           id_path: "JobId"
+  #           poll:                          # {{job.id}} is replaced with the job id
+  #             path: "/"
+  #             headers: { X-Amz-Target: "Textract.GetDocumentAnalysis" }
+  #             body: '{"JobId":"{{job.id}}","MaxResults":1}'
+  #             content_type: "application/x-amz-json-1.1"
+  #           status_path: "JobStatus"
+  #           succeeded: ["SUCCEEDED", "PARTIAL_SUCCESS"]
+  #           failed: ["FAILED"]
+  #           interval_seconds: 30
+  #           timeout_seconds: 21600
+  #           usage: { units_path: "DocumentMetadata.Pages", cost_per_unit: 0.0015 }
+  #       - method: "POST"                   # callers' own status checks must be free
+  #         path: "/"
+  #         headers: { X-Amz-Target: "Textract.Get*" }
+  #         billable: false
 
   # Model routers: named complexity classifiers that each take the requests their routing matches,
   # after governance.routingRules. Each entry takes id, name and description, the settings of
