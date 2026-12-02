@@ -1,3 +1,4 @@
+- [fix]: genai passthrough - Files API uploads, lists, gets and deletes run no model, so a virtual key that restricts models is no longer refused [@avesh-pathak](https://github.com/avesh-pathak)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security

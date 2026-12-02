@@ -282,8 +282,11 @@ func NewGenAIPassthroughRouter(client *bifrost.Bifrost, handlerStore lib.Handler
 			return ""
 		},
 		// Polling, deleting or cancelling an interaction runs nothing new: the model or agent was
-		// checked when it was created, and the request names none.
-		ModelFreePath: gemini.IsInteractionsResourcePath,
+		// checked when it was created, and the request names none. Files API calls likewise run no
+		// model: an upload stores bytes and a get/list/delete addresses a stored file by name.
+		ModelFreePath: func(method, path string) bool {
+			return gemini.IsInteractionsResourcePath(method, path) || gemini.IsFilesAPIPath(method, path)
+		},
 		// An Interactions path names no model, only a project, location and run id. A project named
 		// "models" or "deployments" would otherwise read as a model segment.
 		NoPathModel: func(method, path string) bool {

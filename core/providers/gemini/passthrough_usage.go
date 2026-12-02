@@ -64,6 +64,67 @@ func IsInteractionsResourcePath(method, path string) bool {
 	return method == "GET" || method == "DELETE"
 }
 
+// IsFilesAPIPath reports whether a passthrough request is a Gemini Files API call: an
+// upload (POST, or PUT carrying resumable-upload bytes), a list (GET on the
+// collection), or a get/delete of one stored file. A Files call runs no model: an
+// upload stores bytes and a get/list/delete addresses a stored file by name, so a
+// model allowlist has nothing to check.
+func IsFilesAPIPath(method, path string) bool {
+	rest, upload, ok := filesResourceRest(path)
+	if !ok {
+		return false
+	}
+	if upload {
+		return rest == "" && (method == "POST" || method == "PUT")
+	}
+	if method == "DELETE" {
+		return rest != ""
+	}
+	if method != "GET" {
+		return false
+	}
+	// A list names no file and a get names one; anything below the file resource is
+	// not a Files API operation and stays model-checked.
+	return rest == "" || !strings.Contains(rest[1:], "/")
+}
+
+// filesResourceRest locates the Files API collection in a passthrough path and returns
+// what follows it. The route may have stripped the API version with the passthrough
+// prefix (/files), or left it in place (/v1beta/files, /upload/v1beta/files).
+func filesResourceRest(path string) (rest string, upload bool, ok bool) {
+	segments := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	for i, segment := range segments {
+		if segment != "files" {
+			continue
+		}
+		switch {
+		case i == 0:
+		case i == 1 && isFilesAPIVersion(segments[0]):
+		case i == 2 && segments[0] == "upload" && isFilesAPIVersion(segments[1]):
+			upload = true
+		default:
+			return "", false, false
+		}
+		remaining := segments[i+1:]
+		if len(remaining) == 0 {
+			return "", upload, true
+		}
+		return "/" + strings.Join(remaining, "/"), upload, true
+	}
+	return "", false, false
+}
+
+// isFilesAPIVersion reports whether segment is a Gemini API version that can precede
+// the Files API collection.
+func isFilesAPIVersion(segment string) bool {
+	switch segment {
+	case "v1", "v1alpha", "v1alpha1", "v1beta", "v1beta1":
+		return true
+	default:
+		return false
+	}
+}
+
 // ClassifyPassthroughPath maps a Gemini/Vertex passthrough path to the Bifrost request type its
 // :action suffix addresses. :generateContent and :streamGenerateContent are Responses-shaped
 // (Bifrost routes GenAI generation through the Responses schema), :predict is Imagen and
