@@ -1,0 +1,64 @@
+---
+title: "v1.1.0"
+description: "Edge v1.1.0 changelog - 2026-12-02"
+---
+
+<Update label="Bifrost Edge" description="v1.1.0">
+
+## Changelog
+
+v1.1.0 keeps Claude Desktop gateway chats and Cowork sessions across restarts in an encrypted on-disk store, adds a Reconnect action and automatic recovery after sleep or a network change, and supports OpenCode 2. It also moves Edge messages to native notifications on every OS and ships a set of security hardening fixes for the local service.
+
+## ✨ Features
+
+- **Gateway Chats and Cowork Sessions Saved to Disk** - Claude Desktop gateway chats and gateway Cowork sessions are saved in an encrypted on-disk store (AES-256-GCM, keys from the OS keyring), so they survive an Edge restart or update. They no longer expire after one hour. Saved data belongs to one signed-in Bifrost user at one gateway, and temporary chats are never saved.
+- **Gateway Chats on Every Device** - Each gateway chat gets an empty placeholder conversation on claude.ai titled "Gateway chat (needs Bifrost Edge)", so it is listed in the Claude sidebar on every device. The prompt, reply and real title never leave Edge. Star, archive and delete stay in sync with claude.ai.
+- **Separate Routing for Claude Desktop Code** - New routing key `claude-code-desktop` for the Code tab in Claude Desktop, so it can use a different gateway or pass-through mode from the Claude Code CLI. Until it is set, it follows the `claude-code` setting. Routing labels now read Claude Desktop Chat, Claude Desktop Code and Claude Code CLI.
+- **Reconnect Action and Automatic Recovery** - A new Reconnect item in the tray re-checks the network path and the Bifrost server and reports the result, without needing administrator approval. Edge also re-checks network routes after the computer wakes, retries an unanswered server check after 5s, 10s, 20s and so on, and shows "Not connected (network changed)" when the cause is local.
+- **Native Notifications** - Report and choice dialogs are replaced by native notifications on macOS, Windows and Linux. Model list and configuration syncs show a native progress notification while they run.
+- **Sign-in Page for Browsers** - Opening a routed AI site in the browser while Edge is signed out shows a readable "Sign in to Bifrost Edge" page with the login link, instead of a raw JSON error. API clients still get their usual error.
+- **OpenCode 2 Support** - Edge connects Bifrost in OpenCode 2's credential store and serves the Bifrost model list to its v2 catalog, so Bifrost models show in the OpenCode 2 picker. OpenCode 1.x keeps working unchanged.
+- **Cursor X Search and Image Input** - Cursor's X search tool runs through the gateway's hosted `x_search` tool on an allowed xAI model, with policy inspection. Pasted images go to the gateway as image input and are never sent to Cursor's backend for captioning.
+- **Tool Search for Claude Desktop Connectors** - Hosted connector tools in Claude Desktop Chat are loaded on demand through a `ToolSearch` function that Edge answers itself, so models with many connectors send a smaller tool list.
+- **Keep Edge Running on macOS** - Managed macOS exports include an optional `bifrost-login-items.mobileconfig` profile so admins can lock the Edge background service and tray on in Login Items. The generated deployment guide gains a "Keep Edge running" section.
+- **Tray Restart and Missing-Tray Notice** - The tray restarts after any exit, not only a crash. If the tray stays gone while Edge still routes traffic, Edge starts it again once and tells the user.
+- **MCP Servers Launch Natively** - Local stdio MCP servers now launch directly from each client instead of through a per-server Edge wrapper. On upgrade, Edge restores the original launch entries and removes the old wrappers. MCP calls are still inspected and registration policy still applies.
+- **Server Connection Checks in Logs** - Management request log lines name the failure class (`dns`, `timeout`, `refused`, `unreachable`, `reset`, `tls`, `cancelled`, `other`) without logging hostnames or addresses.
+
+## 🐞 Fixed
+
+- **Local Service Access** - Only root and the logged-in users can talk to the Edge background service, and access is withdrawn after logout or a fast user switch.
+- **Private Logs and Data** - Edge logs are readable only by their owner, and on Windows the data directory is no longer readable by every local user.
+- **Windows Instance Lock** - The Windows single-instance lock no longer grants all users full control, and a second launch refuses to start.
+- **Dependency Updates** - The user-space network stack is updated to a current gVisor release, and releases are gated on `govulncheck`.
+- **Intune Metadata** - The Intune package reports that it installs the BifrostEdge service, and ships a `.sha256` file like the MSI.
+- **Approval Notice for Non-Admin Users** - A user who is not an administrator sees a standing notice when setup needs administrator approval, instead of a password prompt every five minutes. Diagnostics point the Approve action at the waiting item.
+- **Sign-in With Server Unreachable** - Edge refuses to start a sign-in when the Bifrost server gives no response, instead of waiting on "Signing in" forever. A slow server is no longer reported as unreachable.
+- **Reconnect After a Network Switch** - Reconnect keeps checking for up to 20 seconds while the server gives no response, so it no longer fails right after a wake.
+- **Recovery After Wake** - Edge no longer keeps a stale network route after a wake, and never picks its own network adapter as the default route, which could stop all traffic until a restart.
+- **VPN Coexistence** - Edge sends each outbound connection through the interface that owns its destination, so Tailscale and corporate split-tunnel addresses work alongside Edge.
+- **Dropped Connections Under Load** - A burst of new connections on a busy machine no longer loses some of them.
+- **Direct Relay Recovery** - A direct relay retries once after a connection reset or a lost route, and no longer sends `X-Forwarded-For` to the origin.
+- **Passthrough With Gateway Down** - A pass-through request whose gateway call fails returns a local 502 instead of going directly to the provider without a gateway log.
+- **Claude Chat Logging** - Claude chat turns from claude.ai and Claude Desktop sent over the new chat RPC are inspected and logged again.
+- **Claude Desktop Gateway Chat Latency** - Connector catalogs are cached and read in parallel, prompt caching is applied for Claude models, and stream frames are batched.
+- **Claude Desktop with OpenAI Models** - Desktop Chat no longer shows empty replies after an output-limit stop or hides answers after reasoning blocks.
+- **Claude Desktop Code Model Picker** - The Code tab model picker in Claude Desktop 7.37095 and later shows the Bifrost model list.
+- **Claude Desktop Tool Call Errors** - A rejected tool call names the failed check, and empty tool input is read as `{}`.
+- **Claude Code Startup Delay** - Claude Code no longer waits about 17 seconds at startup for its settings requests.
+- **Claude Code MCP Request IDs** - Several Claude Code processes on one MCP server no longer reject each other's requests as duplicates.
+- **Session Refresh on Policy Refusals** - A governance policy refusal (403) is returned to the app as is, instead of triggering a session refresh that failed other requests.
+- **Gemini 3 Tool Calls** - Gemini tool calls with long IDs that carry a thought signature are accepted.
+- **Antigravity CLI from Homebrew** - The Homebrew `antigravity-cli` install is recognized and routed.
+- **Antigravity Desktop Attachments** - Models that read images list image and PDF input, so attachments are no longer dropped.
+- **Cursor Local Agent Loop** - Cursor turns no longer fail with "Local loop can't run this model".
+- **Cursor Tool Calls** - Tool calls with empty arguments are accepted, invalid arguments go back to the model to retry instead of ending the turn, and shell exits with negative codes or no start event are accepted.
+- **Cursor Default Model** - Cursor's Auto model resolves only to a model the user's catalog offers.
+- **Codex Model List** - Allowed OpenAI models missing from Codex's own list, such as admin aliases, now show in the Codex picker.
+- **ChatGPT Websocket Turns** - ChatGPT and OpenCode websocket turns in pass-through mode are no longer refused by the ChatGPT backend.
+- **OpenCode Startup** - OpenCode no longer crashes at startup when a ChatGPT or other login plugin is signed in.
+- **Gateway Model Catalog Load** - The model catalog loads in one page and retries a timed-out page, so large gateways no longer leave Edge without a model list.
+- **Managed Client Files Location** - An elevated Edge writes Antigravity, Gemini CLI, OpenCode and MCP settings to the real user home.
+- **Repeated DNS Log Lines** - A host that never resolves is logged once at Info, not every 30 seconds.
+
+</Update>
