@@ -25,7 +25,7 @@ func TestRedactMCPClientConfig_SurfacesLiteralConnectionString(t *testing.T) {
 		Headers: map[string]schemas.SecretVar{
 			"Authorization": *schemas.NewSecretVar("Bearer super-secret-token"),
 		},
-		TokenExchange: &schemas.MCPTokenExchangeConfig{
+		TokenExchange: &schemas.TokenExchangeConfig{
 			Audience:           "api://example",
 			ClientID:           schemas.NewSecretVar("exchange-client-id-value"),
 			ClientSecret:       schemas.NewSecretVar("exchange-client-secret-value"),

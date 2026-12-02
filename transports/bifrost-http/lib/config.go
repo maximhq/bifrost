@@ -3223,10 +3223,10 @@ func rotateMCPOauthConfigFromFile(ctx context.Context, store configstore.ConfigS
 // resolving from a secret ref), not a request to clear it, mirroring
 // rotateMCPOauthConfigFromFile's treatment of oauth_config.client_id/
 // client_secret. The resolved value (file-declared fields layered onto the
-// stored ones) is what's diffed via MCPTokenExchangeConfig.DiffersFrom, the
+// stored ones) is what's diffed via TokenExchangeConfig.DiffersFrom, the
 // same method the update-MCP-client API uses against its own
 // redaction-resolved request value.
-func rotateMCPTokenExchangeConfigFromFile(ctx context.Context, store configstore.ConfigStore, clientID, clientName string, fileBlock, existing *schemas.MCPTokenExchangeConfig) {
+func rotateMCPTokenExchangeConfigFromFile(ctx context.Context, store configstore.ConfigStore, clientID, clientName string, fileBlock, existing *schemas.TokenExchangeConfig) {
 	if store == nil || fileBlock == nil || existing == nil {
 		return
 	}
