@@ -641,7 +641,7 @@ func TestGovernanceStore_KeyCalendarAlignmentSurvivesColdLoad(t *testing.T) {
 		require.NotNil(t, rateLimit)
 		assert.True(t, rateLimit.IsCalendarAligned, "rate limit %s follows the key's calendar flag after a cold load", id)
 	}
-	assert.Empty(t, store.ResetExpiredBudgetsInMemory(context.Background(), keyBudget.ID, configBudget.ID),
+	assert.Empty(t, store.ResetExpiredBudgetsInMemory(context.Background(), true, keyBudget.ID, configBudget.ID),
 		"a cold-loaded calendar budget must not reset on its creation-time rolling window")
 	assert.Equal(t, 42.0, store.LoadBudget(context.Background(), keyBudget.ID).CurrentUsage)
 }
@@ -755,7 +755,7 @@ func TestGovernanceStore_TeamCalendarAlignmentSurvivesColdLoad(t *testing.T) {
 	loadedWeeklyBudget := store.LoadBudget(context.Background(), weeklyBudget.ID)
 	assert.Equal(t, 42.0, loadedWeeklyBudget.CurrentUsage)
 	assert.WithinDuration(t, lastReset, loadedWeeklyBudget.LastReset, 0)
-	assert.Empty(t, store.ResetExpiredBudgetsInMemory(context.Background(), weeklyBudget.ID),
+	assert.Empty(t, store.ResetExpiredBudgetsInMemory(context.Background(), true, weeklyBudget.ID),
 		"cold-loaded calendar budget must not reset on its creation-time rolling window")
 
 	collectedBudgets := store.CollectTeamBudgets(context.Background(), teamID)
@@ -1303,7 +1303,7 @@ func TestGovernanceStore_ResetExpiredRateLimits(t *testing.T) {
 	require.NoError(t, err)
 
 	// Reset expired rate limits
-	expiredRateLimits := store.ResetExpiredRateLimitsInMemory(context.Background())
+	expiredRateLimits := store.ResetExpiredRateLimitsInMemory(context.Background(), true)
 	err = store.ResetExpiredRateLimits(context.Background(), expiredRateLimits)
 	assert.NoError(t, err, "Reset should succeed")
 
@@ -1339,7 +1339,7 @@ func TestGovernanceStore_ResetExpiredBudgets(t *testing.T) {
 	require.NoError(t, err)
 
 	// Reset expired budgets
-	expiredBudgets := store.ResetExpiredBudgetsInMemory(context.Background())
+	expiredBudgets := store.ResetExpiredBudgetsInMemory(context.Background(), true)
 	err = store.ResetExpiredBudgets(context.Background(), expiredBudgets)
 	assert.NoError(t, err, "Reset should succeed")
 
@@ -3441,8 +3441,8 @@ func TestUsageResetEpochsPublishedBeforeHooks(t *testing.T) {
 			t.Fatal("hook has incorrect dimension evidence")
 		}
 	})
-	store.ResetExpiredBudgetsInMemory(ctx, budget.ID)
-	store.ResetExpiredRateLimitsInMemory(ctx, rate.ID)
+	store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID)
+	store.ResetExpiredRateLimitsInMemory(ctx, true, rate.ID)
 	if !budgetHook || !rateHook {
 		t.Fatal("expected reset hooks")
 	}
@@ -3577,8 +3577,8 @@ func TestReloadAdoptsCalendarBeforeSweep(t *testing.T) {
 			reload(h, false, budget, rate)
 			reload(h, true, budget, rate)
 
-			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, budget.ID))
-			require.Empty(t, store.ResetExpiredRateLimitsInMemory(ctx, rate.ID))
+			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID))
+			require.Empty(t, store.ResetExpiredRateLimitsInMemory(ctx, true, rate.ID))
 			liveBudget, liveRate := store.LoadBudget(ctx, budget.ID), store.LoadRateLimit(ctx, rate.ID)
 			require.True(t, liveBudget.IsCalendarAligned)
 			require.Equal(t, 7.0, liveBudget.CurrentUsage)
@@ -3606,7 +3606,7 @@ func TestReloadAdoptsCalendarWithNewDuration(t *testing.T) {
 			reload(h, false, hourly, rate)
 			reload(h, true, budget, rate)
 
-			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, budget.ID))
+			require.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID))
 			live := store.LoadBudget(ctx, budget.ID)
 			require.Equal(t, 7.0, live.CurrentUsage)
 			require.True(t, live.LastReset.Equal(monthStart))
@@ -3630,8 +3630,8 @@ func TestReloadKeepsDueCalendarReset(t *testing.T) {
 			reload(h, true, budget, rate)
 
 			require.True(t, store.LoadBudget(ctx, budget.ID).LastReset.Before(monthStart))
-			require.Len(t, store.ResetExpiredBudgetsInMemory(ctx, budget.ID), 1)
-			require.Len(t, store.ResetExpiredRateLimitsInMemory(ctx, rate.ID), 1)
+			require.Len(t, store.ResetExpiredBudgetsInMemory(ctx, true, budget.ID), 1)
+			require.Len(t, store.ResetExpiredRateLimitsInMemory(ctx, true, rate.ID), 1)
 			require.Zero(t, store.LoadBudget(ctx, budget.ID).CurrentUsage)
 			require.Zero(t, store.LoadRateLimit(ctx, rate.ID).TokenCurrentUsage)
 		})

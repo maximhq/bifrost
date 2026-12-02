@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
@@ -216,14 +217,16 @@ func TestToBifrostDecisionResponse_CostOnlyWhenBilled(t *testing.T) {
 	}
 }
 
-// TestListModels_MergesLiveDecisionModels pins that the decision models come from
-// OpenRouter's decisions listing, which its default /v1/models omits: each listed model
-// appears once, models it does not list (the old hardcoded alias) do not appear, and
-// they go through the same per-key filtering as every other model.
+// TestListModels_MergesLiveDecisionModels pins that unfiltered public catalog
+// discovery merges OpenRouter's decisions listing (deduplicated), while normal
+// key-scoped discovery reads all modalities from /v1/models/user?output_modalities=all
+// and applies per-key filtering.
 func TestListModels_MergesLiveDecisionModels(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.URL.Path == "/v1/models/user" && r.URL.Query().Get("output_modalities") == "all":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"openai/gpt-4o"},{"id":"microsoft/microsoft-decision-1"},{"id":"perplexity/pplx-decider-v1.1-27b"},{"id":"typesafe/jev-1.13"}]}`)
 		case r.URL.Path == "/v1/models" && r.URL.Query().Get("output_modalities") == "decisions":
 			_, _ = fmt.Fprint(w, `{"data":[{"id":"microsoft/microsoft-decision-1"},{"id":"perplexity/pplx-decider-v1.1-27b"},{"id":"typesafe/jev-1.13"}]}`)
 		case r.URL.Path == "/v1/models":
@@ -236,10 +239,16 @@ func TestListModels_MergesLiveDecisionModels(t *testing.T) {
 
 	provider := newDecisionTestProvider(server.URL)
 	for name, tt := range map[string]struct {
-		allowed []string
-		want    []string
+		allowed    []string
+		unfiltered bool
+		want       []string
 	}{
-		"all models": {
+		"unfiltered public catalog merges decisions": {
+			allowed:    []string{"*"},
+			unfiltered: true,
+			want:       []string{"openrouter/microsoft/microsoft-decision-1", "openrouter/openai/gpt-4o", "openrouter/perplexity/pplx-decider-v1.1-27b", "openrouter/typesafe/jev-1.13"},
+		},
+		"user catalog lists all permitted modalities": {
 			allowed: []string{"*"},
 			want:    []string{"openrouter/microsoft/microsoft-decision-1", "openrouter/openai/gpt-4o", "openrouter/perplexity/pplx-decider-v1.1-27b", "openrouter/typesafe/jev-1.13"},
 		},
@@ -250,7 +259,10 @@ func TestListModels_MergesLiveDecisionModels(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-			resp, bifrostErr := provider.ListModels(ctx, []schemas.Key{{Models: tt.allowed}}, &schemas.BifrostListModelsRequest{Provider: schemas.OpenRouter})
+			resp, bifrostErr := provider.ListModels(ctx, []schemas.Key{{Models: tt.allowed}}, &schemas.BifrostListModelsRequest{
+				Provider:   schemas.OpenRouter,
+				Unfiltered: tt.unfiltered,
+			})
 			if bifrostErr != nil {
 				t.Fatalf("ListModels: %v", bifrostErr.Error.Message)
 			}
@@ -266,8 +278,9 @@ func TestListModels_MergesLiveDecisionModels(t *testing.T) {
 	}
 }
 
-// TestListModels_DecisionListingFailureKeepsOtherModels pins that the decisions listing
-// is best-effort, like the embeddings one: when it fails, the rest of the list is served.
+// TestListModels_DecisionListingFailureKeepsOtherModels pins that on the unfiltered
+// public catalog path, the decisions listing is best-effort like embeddings:
+// when it fails, the rest of the list is served.
 func TestListModels_DecisionListingFailureKeepsOtherModels(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("output_modalities") == "decisions" {
@@ -284,12 +297,473 @@ func TestListModels_DecisionListingFailureKeepsOtherModels(t *testing.T) {
 	defer server.Close()
 
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	resp, bifrostErr := newDecisionTestProvider(server.URL).ListModels(ctx, []schemas.Key{{Models: []string{"*"}}}, &schemas.BifrostListModelsRequest{Provider: schemas.OpenRouter})
+	resp, bifrostErr := newDecisionTestProvider(server.URL).ListModels(ctx, []schemas.Key{{Models: []string{"*"}}}, &schemas.BifrostListModelsRequest{
+		Provider:   schemas.OpenRouter,
+		Unfiltered: true,
+	})
 	if bifrostErr != nil {
 		t.Fatalf("ListModels: %v", bifrostErr.Error.Message)
 	}
 	if len(resp.Data) != 1 || resp.Data[0].ID != "openrouter/openai/gpt-4o" {
 		t.Errorf("models = %+v, want only the chat model", resp.Data)
+	}
+}
+
+func TestListModels_UsesUserCatalogWithoutPublicSupplements(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		calledPath []string
+		gotAuth    string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calledPath = append(calledPath, r.URL.RequestURI())
+		gotAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.RequestURI() {
+		case "/v1/models/user?output_modalities=all":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"openai/gpt-4o"},{"id":"openai/blocked-model"}]}`)
+		case "/v1/embeddings/models":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"qwen/restricted-embedding"}]}`)
+		case "/v1/models?output_modalities=decisions":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"typesafe/restricted-decision"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	// Even when ValidateKeys is set (e.g. background filtered refresh), /v1/models/user
+	// authenticates directly and must not issue an extra /v1/auth/key request.
+	ctx.SetValue(schemas.BifrostContextKeyValidateKeys, true)
+
+	key := schemas.Key{
+		ID:                "key-1",
+		Value:             schemas.SecretVar{Val: "sk-or-restricted"},
+		Models:            schemas.WhiteList{"*"},
+		BlacklistedModels: schemas.BlackList{"openai/blocked-model"},
+		Aliases: schemas.KeyAliases{
+			"fast": {ModelID: "openai/gpt-4o"},
+		},
+	}
+	resp, bifrostErr := newDecisionTestProvider(server.URL).ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{
+		Provider: schemas.OpenRouter,
+	})
+	if bifrostErr != nil {
+		t.Fatalf("ListModels: %v", bifrostErr.Error.Message)
+	}
+
+	wantPaths := []string{"/v1/models/user?output_modalities=all"}
+	if !slices.Equal(calledPath, wantPaths) {
+		t.Fatalf("upstream requests = %v, want %v", calledPath, wantPaths)
+	}
+	if gotAuth != "Bearer sk-or-restricted" {
+		t.Errorf("Authorization = %q, want %q", gotAuth, "Bearer sk-or-restricted")
+	}
+
+	ids := make([]string, 0, len(resp.Data))
+	for _, m := range resp.Data {
+		ids = append(ids, m.ID)
+	}
+	slices.Sort(ids)
+	wantIDs := []string{"openrouter/fast", "openrouter/openai/gpt-4o"}
+	if !slices.Equal(ids, wantIDs) {
+		t.Errorf("models = %v, want %v", ids, wantIDs)
+	}
+}
+
+func TestListModels_UserCatalogPreservesPatternAliases(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/v1/models/user?output_modalities=all" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"data":[{"id":"openai/gpt-4o"}]}`)
+	}))
+	defer server.Close()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	key := schemas.Key{
+		ID:     "key-regex",
+		Value:  schemas.SecretVar{Val: "sk-or-regex"},
+		Models: schemas.WhiteList{"friendly-gpt-4o", "friendly-restricted"},
+		Aliases: schemas.KeyAliases{
+			"regex:friendly-(.+)": {ModelID: "openai/$1"},
+		},
+	}
+	resp, bifrostErr := newDecisionTestProvider(server.URL).ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{
+		Provider: schemas.OpenRouter,
+	})
+	if bifrostErr != nil {
+		t.Fatalf("ListModels: %v", bifrostErr.Error.Message)
+	}
+	if len(resp.Data) != 1 || resp.Data[0].ID != "openrouter/friendly-gpt-4o" || resp.Data[0].Alias == nil || *resp.Data[0].Alias != "openai/gpt-4o" {
+		t.Errorf("models = %+v, want only openrouter/friendly-gpt-4o aliased to openai/gpt-4o", resp.Data)
+	}
+}
+
+func TestListModels_UserCatalogDropsExcludedBackfill(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/v1/models/user?output_modalities=all" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"data":[{"id":"openai/permitted"},{"id":"anthropic/claude-sonnet-4"}]}`)
+	}))
+	defer server.Close()
+
+	provider := newDecisionTestProvider(server.URL)
+	for name, tc := range map[string]struct {
+		key  schemas.Key
+		want []string
+	}{
+		"explicit allowlist drops models absent from user catalog": {
+			key: schemas.Key{
+				ID:     "key-allowlist",
+				Value:  schemas.SecretVar{Val: "sk-or-1"},
+				Models: schemas.WhiteList{"openai/permitted", "openai/restricted"},
+			},
+			want: []string{"openrouter/openai/permitted"},
+		},
+		"explicit allowlist keeps variant suffixes whose base model is in user catalog": {
+			key: schemas.Key{
+				ID:     "key-variant",
+				Value:  schemas.SecretVar{Val: "sk-or-variant"},
+				Models: schemas.WhiteList{"anthropic/claude-sonnet-4:nitro", "openai/restricted:nitro"},
+			},
+			want: []string{"openrouter/anthropic/claude-sonnet-4:nitro"},
+		},
+		"wildcard allowlist drops aliases targeting models absent from user catalog": {
+			key: schemas.Key{
+				ID:     "key-alias",
+				Value:  schemas.SecretVar{Val: "sk-or-2"},
+				Models: schemas.WhiteList{"*"},
+				Aliases: schemas.KeyAliases{
+					"good-alias":    {ModelID: "openai/permitted"},
+					"variant-alias": {ModelID: "anthropic/claude-sonnet-4:nitro"},
+					"bad-alias":     {ModelID: "openai/restricted"},
+					"bad-variant":   {ModelID: "openai/restricted:nitro"},
+				},
+			},
+			want: []string{
+				"openrouter/anthropic/claude-sonnet-4",
+				"openrouter/good-alias",
+				"openrouter/openai/permitted",
+				"openrouter/variant-alias",
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp, bifrostErr := provider.ListModels(ctx, []schemas.Key{tc.key}, &schemas.BifrostListModelsRequest{
+				Provider: schemas.OpenRouter,
+			})
+			if bifrostErr != nil {
+				t.Fatalf("ListModels: %v", bifrostErr.Error.Message)
+			}
+			ids := make([]string, 0, len(resp.Data))
+			for _, m := range resp.Data {
+				ids = append(ids, m.ID)
+			}
+			slices.Sort(ids)
+			if !slices.Equal(ids, tc.want) {
+				t.Errorf("models = %v, want %v", ids, tc.want)
+			}
+		})
+	}
+}
+
+func TestListModels_UserCatalogPropagatesAuthErrors(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/auth/key" {
+					t.Errorf("unexpected /v1/auth/key call on user catalog path")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = fmt.Fprint(w, `{"error":{"code":401,"message":"invalid key"}}`)
+			}))
+			defer server.Close()
+
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyValidateKeys, true)
+			_, bifrostErr := newDecisionTestProvider(server.URL).ListModels(ctx, []schemas.Key{{
+				ID:     "key-bad",
+				Value:  schemas.SecretVar{Val: "sk-or-bad"},
+				Models: schemas.WhiteList{"*"},
+			}}, &schemas.BifrostListModelsRequest{Provider: schemas.OpenRouter})
+			if bifrostErr == nil {
+				t.Fatalf("expected error for status %d, got nil", status)
+			}
+			if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != status {
+				t.Errorf("status = %v, want %d", bifrostErr.StatusCode, status)
+			}
+		})
+	}
+}
+
+func TestListModels_UserCatalogSoftFailsOnTransientErrorWhenValidating(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/auth/key" {
+			t.Errorf("unexpected /v1/auth/key call on user catalog path")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprint(w, `{"error":{"code":503,"message":"service unavailable"}}`)
+	}))
+	defer server.Close()
+
+	provider := newDecisionTestProvider(server.URL)
+	key := schemas.Key{
+		ID:     "key-transient",
+		Value:  schemas.SecretVar{Val: "sk-or-good"},
+		Models: schemas.WhiteList{"openai/gpt-4o"},
+	}
+
+	t.Run("ValidateKeys keeps key healthy and preserves backfill", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyValidateKeys, true)
+		resp, bifrostErr := provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{
+			Provider: schemas.OpenRouter,
+		})
+		if bifrostErr != nil {
+			t.Fatalf("ListModels returned error on transient 503 with ValidateKeys: %v", bifrostErr.Error.Message)
+		}
+		if len(resp.Data) != 1 || resp.Data[0].ID != "openrouter/openai/gpt-4o" {
+			t.Errorf("models = %+v, want [openrouter/openai/gpt-4o]", resp.Data)
+		}
+		if len(resp.KeyStatuses) != 1 || resp.KeyStatuses[0].Status != schemas.KeyStatusSuccess {
+			t.Errorf("key statuses = %+v, want success", resp.KeyStatuses)
+		}
+	})
+
+	t.Run("without ValidateKeys propagates 503 error", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		_, bifrostErr := provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{
+			Provider: schemas.OpenRouter,
+		})
+		if bifrostErr == nil {
+			t.Fatal("expected 503 error, got nil")
+		}
+		if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusServiceUnavailable {
+			t.Errorf("status = %v, want %d", bifrostErr.StatusCode, http.StatusServiceUnavailable)
+		}
+	})
+
+	dropServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/auth/key" {
+			t.Errorf("unexpected /v1/auth/key call on user catalog path")
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("ResponseWriter does not implement http.Hijacker")
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Fatalf("Hijack: %v", err)
+		}
+		_ = conn.Close()
+	}))
+	defer dropServer.Close()
+
+	dropProvider := newDecisionTestProvider(dropServer.URL)
+
+	t.Run("ValidateKeys keeps key healthy on dropped connection", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyValidateKeys, true)
+		resp, bifrostErr := dropProvider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{
+			Provider: schemas.OpenRouter,
+		})
+		if bifrostErr != nil {
+			t.Fatalf("ListModels returned error on dropped connection with ValidateKeys: %v", bifrostErr.Error.Message)
+		}
+		if len(resp.Data) != 0 {
+			t.Errorf("models = %+v, want empty slice", resp.Data)
+		}
+		if len(resp.KeyStatuses) != 1 || resp.KeyStatuses[0].Status != schemas.KeyStatusSuccess {
+			t.Errorf("key statuses = %+v, want success", resp.KeyStatuses)
+		}
+	})
+
+	t.Run("without ValidateKeys propagates dropped connection error", func(t *testing.T) {
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		_, bifrostErr := dropProvider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{
+			Provider: schemas.OpenRouter,
+		})
+		if bifrostErr == nil {
+			t.Fatal("expected transport error on dropped connection, got nil")
+		}
+	})
+}
+
+func TestListModels_UserCatalogMultiKeyUnionAndPartialFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/v1/models/user?output_modalities=all" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Header.Get("Authorization") {
+		case "Bearer sk-key-a":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"openai/model-a"}]}`)
+		case "Bearer sk-key-b":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"anthropic/model-b"}]}`)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = fmt.Fprint(w, `{"error":{"code":401,"message":"unauthorized"}}`)
+		}
+	}))
+	defer server.Close()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	keys := []schemas.Key{
+		{ID: "key-a", Value: schemas.SecretVar{Val: "sk-key-a"}, Models: schemas.WhiteList{"*"}},
+		{ID: "key-b", Value: schemas.SecretVar{Val: "sk-key-b"}, Models: schemas.WhiteList{"*"}},
+		{ID: "key-c", Value: schemas.SecretVar{Val: "sk-key-bad"}, Models: schemas.WhiteList{"*"}},
+	}
+	resp, bifrostErr := newDecisionTestProvider(server.URL).ListModels(ctx, keys, &schemas.BifrostListModelsRequest{
+		Provider: schemas.OpenRouter,
+	})
+	if bifrostErr != nil {
+		t.Fatalf("ListModels: %v", bifrostErr.Error.Message)
+	}
+
+	ids := make([]string, 0, len(resp.Data))
+	for _, m := range resp.Data {
+		ids = append(ids, m.ID)
+	}
+	wantIDs := []string{"openrouter/anthropic/model-b", "openrouter/openai/model-a"}
+	if !slices.Equal(ids, wantIDs) {
+		t.Errorf("models = %v, want %v", ids, wantIDs)
+	}
+
+	statuses := make(map[string]schemas.KeyStatusType, len(resp.KeyStatuses))
+	for _, ks := range resp.KeyStatuses {
+		statuses[ks.KeyID] = ks.Status
+	}
+	if statuses["key-a"] != schemas.KeyStatusSuccess ||
+		statuses["key-b"] != schemas.KeyStatusSuccess ||
+		statuses["key-c"] != schemas.KeyStatusListModelsFailed {
+		t.Errorf("key statuses = %+v", statuses)
+	}
+}
+
+func TestListModels_UnfilteredPreservesPublicCatalogAndKeyValidation(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		calls = make(map[string]int)
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls[r.URL.RequestURI()]++
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.RequestURI() {
+		case "/v1/auth/key":
+			_, _ = fmt.Fprint(w, `{"data":{"label":"valid"}}`)
+		case "/v1/models":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"openai/gpt-4o"}]}`)
+		case "/v1/embeddings/models":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"openai/text-embedding-3-small"}]}`)
+		case "/v1/models?output_modalities=decisions":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"typesafe/jev-1.13"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyValidateKeys, true)
+	resp, bifrostErr := newDecisionTestProvider(server.URL).ListModels(ctx, []schemas.Key{{
+		ID:     "key-admin",
+		Value:  schemas.SecretVar{Val: "sk-or-admin"},
+		Models: schemas.WhiteList{"openai/gpt-4o"},
+	}}, &schemas.BifrostListModelsRequest{
+		Provider:   schemas.OpenRouter,
+		Unfiltered: true,
+	})
+	if bifrostErr != nil {
+		t.Fatalf("ListModels: %v", bifrostErr.Error.Message)
+	}
+
+	for _, path := range []string{"/v1/auth/key", "/v1/models", "/v1/embeddings/models", "/v1/models?output_modalities=decisions"} {
+		if calls[path] != 1 {
+			t.Errorf("calls[%s] = %d, want 1", path, calls[path])
+		}
+	}
+	if calls["/v1/models/user?output_modalities=all"] != 0 {
+		t.Errorf("unexpected call to user catalog on unfiltered request")
+	}
+
+	ids := make([]string, 0, len(resp.Data))
+	for _, m := range resp.Data {
+		ids = append(ids, m.ID)
+	}
+	wantIDs := []string{
+		"openrouter/openai/gpt-4o",
+		"openrouter/openai/text-embedding-3-small",
+		"openrouter/typesafe/jev-1.13",
+	}
+	if !slices.Equal(ids, wantIDs) {
+		t.Errorf("models = %v, want %v", ids, wantIDs)
+	}
+}
+
+func BenchmarkOpenRouterListModels(b *testing.B) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.RequestURI() {
+		case "/v1/models/user?output_modalities=all":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"openai/gpt-4o"},{"id":"anthropic/claude-sonnet-4"}]}`)
+		case "/v1/models":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"openai/gpt-4o"},{"id":"anthropic/claude-sonnet-4"}]}`)
+		case "/v1/embeddings/models":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"openai/text-embedding-3-small"}]}`)
+		case "/v1/models?output_modalities=decisions":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"typesafe/jev-1.13"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	provider := newDecisionTestProvider(server.URL)
+	keys := []schemas.Key{{
+		ID:     "bench-key",
+		Value:  schemas.SecretVar{Val: "sk-or-bench"},
+		Models: schemas.WhiteList{"*"},
+	}}
+
+	for _, tc := range []struct {
+		name       string
+		unfiltered bool
+	}{
+		{name: "user_catalog", unfiltered: false},
+		{name: "public_unfiltered_catalog", unfiltered: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			req := &schemas.BifrostListModelsRequest{
+				Provider:   schemas.OpenRouter,
+				Unfiltered: tc.unfiltered,
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+				resp, err := provider.ListModels(ctx, keys, req)
+				if err != nil || resp == nil {
+					b.Fatalf("ListModels failed: %v", err)
+				}
+			}
+		})
 	}
 }
 

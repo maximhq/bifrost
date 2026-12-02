@@ -458,6 +458,56 @@ func TestDurableResetEvidenceStaleDumpDimensions(t *testing.T) {
 	require.Equal(t, target.UnixNano(), loadedRate.RequestUsageResetEpoch)
 }
 
+// TestDumpWritesRequestsPastNewerTokenWindow checks that a rate limit's two counters are
+// guarded independently by their reset times: when the database already holds a newer token
+// window, at the same reset epoch, the dump leaves that counter alone but still writes the
+// request counter.
+func TestDumpWritesRequestsPastNewerTokenWindow(t *testing.T) {
+	ctx := context.Background()
+	f := newDumpSkipFixture(t)
+	require.NoError(t, f.store.GetRateLimitDumper(ctx, nil, nil)(ctx))
+	local := f.store.LoadRateLimit(ctx, "r1")
+	require.NotNil(t, local)
+
+	newerWindow := local.TokenLastReset.Add(time.Hour)
+	require.NoError(t, f.configStore.DB().Exec("UPDATE governance_rate_limits SET token_current_usage = 3, token_last_reset = ? WHERE id = ?", newerWindow, "r1").Error)
+	require.True(t, f.store.UpdateRateLimitState("r1", func(s LimitState) (LimitState, bool) {
+		s.Usage[RequestSlot] = WholeCount(s.Usage[RequestSlot].Whole() + 1)
+		return s, true
+	}))
+	require.NoError(t, f.store.GetRateLimitDumper(ctx, nil, nil)(ctx))
+
+	rl, err := f.configStore.GetRateLimit(ctx, "r1")
+	require.NoError(t, err)
+	require.Equal(t, local.RequestCurrentUsage+1, rl.RequestCurrentUsage, "the request counter was dropped behind a newer token window")
+	require.True(t, rl.RequestLastReset.Equal(local.RequestLastReset))
+	require.Equal(t, int64(3), rl.TokenCurrentUsage, "a stale token counter overwrote the newer window")
+	require.True(t, rl.TokenLastReset.Equal(newerWindow), "the dump rolled the token window back")
+}
+
+// TestRateLimitDumpDoesNotRollBackPersistedReset checks that a dump from an older window
+// cannot overwrite a reset the database already holds, at the same reset epoch, while rows
+// still in their current window keep persisting.
+func TestRateLimitDumpDoesNotRollBackPersistedReset(t *testing.T) {
+	ctx := context.Background()
+	f := newDumpSkipFixture(t)
+	old := f.store.LoadRateLimit(ctx, "r1").TokenLastReset
+	next := old.Add(time.Hour)
+	require.NoError(t, f.configStore.DB().Exec(
+		"UPDATE governance_rate_limits SET token_current_usage = 0, token_last_reset = ? WHERE id = ?", next, "r1").Error)
+
+	require.NoError(t, f.store.GetRateLimitDumper(ctx, nil, nil)(ctx))
+	rl, err := f.configStore.GetRateLimit(ctx, "r1")
+	require.NoError(t, err)
+	require.Zero(t, rl.TokenCurrentUsage, "the old window's tokens came back")
+	require.True(t, rl.TokenLastReset.Equal(next), "the persisted reset boundary rolled back")
+
+	other, err := f.configStore.GetRateLimit(ctx, "r2")
+	require.NoError(t, err)
+	require.Equal(t, f.store.LoadRateLimit(ctx, "r2").TokenCurrentUsage, other.TokenCurrentUsage, "rows in the current window still persist")
+	require.NotZero(t, other.TokenCurrentUsage)
+}
+
 // TestDurableResetPostgresSQL verifies generated PostgreSQL batch statements
 // retain exact BIGINT evidence and dimension guards without opening a connection.
 // It checks SQL emission, not execution against a PostgreSQL server.
