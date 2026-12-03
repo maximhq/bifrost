@@ -76,6 +76,47 @@ func TestSpeechWithMockServer(t *testing.T) {
 	assert.Equal(t, audio, resp.Audio)
 }
 
+func TestSpeechHonorsCustomProviderAllowedRequests(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"audio_data":"` + base64.StdEncoding.EncodeToString([]byte("ID3fake")) + `"}`))
+	}))
+	defer server.Close()
+
+	newProvider := func(allowed *schemas.AllowedRequests) *MistralProvider {
+		return NewMistralProvider(&schemas.ProviderConfig{
+			NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, DefaultRequestTimeoutInSeconds: 30},
+			CustomProviderConfig: &schemas.CustomProviderConfig{
+				CustomProviderKey: string(customMistralProviderName),
+				BaseProviderType:  schemas.Mistral,
+				AllowedRequests:   allowed,
+			},
+		}, &testLogger{})
+	}
+	request := &schemas.BifrostSpeechRequest{
+		Provider: customMistralProviderName,
+		Model:    "voxtral-mini-tts-latest",
+		Input:    &schemas.SpeechInput{Input: "Hello"},
+		Params:   &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: schemas.Ptr("gb_jane_neutral")}},
+	}
+	key := schemas.Key{Value: *schemas.NewSecretVar("test-api-key")}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, bifrostErr := newProvider(&schemas.AllowedRequests{ChatCompletion: true}).Speech(ctx, key, request)
+	require.NotNil(t, bifrostErr, "speech must be refused when allowed_requests does not allow it")
+	assert.Equal(t, int32(0), hits.Load(), "a refused speech request must not reach the upstream")
+
+	ctx = schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bifrostErr := newProvider(&schemas.AllowedRequests{Speech: true}).Speech(ctx, key, request)
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, resp)
+	assert.Equal(t, int32(1), hits.Load())
+}
+
 func TestSpeechInvalidVoice(t *testing.T) {
 	t.Parallel()
 

@@ -451,6 +451,9 @@ func (provider *MistralProvider) Embedding(ctx *schemas.BifrostContext, key sche
 // Speech performs a text-to-speech request to Mistral's POST /v1/audio/speech
 // (Voxtral TTS). Mistral returns the audio base64-encoded in audio_data.
 func (provider *MistralProvider) Speech(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostSpeechRequest) (*schemas.BifrostSpeechResponse, *schemas.BifrostError) {
+	if err := providerUtils.CheckOperationAllowed(schemas.Mistral, provider.customProviderConfig, schemas.SpeechRequest); err != nil {
+		return nil, err
+	}
 	if request == nil {
 		return nil, providerUtils.NewBifrostOperationError("speech request is required", nil)
 	}
