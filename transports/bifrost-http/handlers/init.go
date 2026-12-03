@@ -1,9 +1,6 @@
 package handlers
 
-import (
-	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
-	"github.com/maximhq/bifrost/core/schemas"
-)
+import "github.com/maximhq/bifrost/core/schemas"
 
 var version string
 var logger schemas.Logger
@@ -13,11 +10,9 @@ func SetLogger(l schemas.Logger) {
 	logger = l
 }
 
-// SetVersion sets the version for the application, and the version reported in
-// the User-Agent sent to providers.
+// SetVersion sets the version for the application.
 func SetVersion(v string) {
 	version = v
-	providerUtils.BifrostVersion = v
 }
 
 func GetVersion() string {
