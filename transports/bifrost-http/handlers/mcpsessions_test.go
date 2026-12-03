@@ -166,6 +166,59 @@ func TestRevokeMCPSession_PendingOAuthFlow(t *testing.T) {
 	assert.Contains(t, body, "MCP session not found")
 }
 
+// TestMCPSessions_LeaveAgentConnectionsAlone pins that the MCP sessions
+// actions by row ID treat an agent's credential or pending sign-in as no MCP
+// session: revoke, reauth and refresh answer 404 and change nothing. The
+// shared sign-in page still reads an agent's pending sign-in, naming the
+// agent instead of an MCP client.
+func TestMCPSessions_LeaveAgentConnectionsAlone(t *testing.T) {
+	h, _ := newOpenAPITestHandler(t)
+	ctx := context.Background()
+	vk := "vk-1"
+	now := time.Now()
+	flow := &tables.TableMCPOauthFlow{
+		ID: "agent-flow", OauthConfigID: "agent:github", State: "state-agent",
+		VirtualKeyID: &vk, FlowMode: "vk", Status: "pending",
+		ExpiresAt: now.Add(15 * time.Minute), CreatedAt: now, UpdatedAt: now,
+	}
+	flow.SetUpstream(schemas.AgentRef("github"))
+	require.NoError(t, h.store.ConfigStore.CreateOauthUserSession(ctx, flow))
+	token := &tables.TableMCPOauthToken{
+		ID: "agent-token", AuthMode: "vk", VirtualKeyID: &vk, OauthConfigID: "agent:github",
+		Status: "active", AccessToken: "secret", TokenType: "Bearer", Scopes: "null", CreatedAt: now, UpdatedAt: now,
+	}
+	token.SetUpstream(schemas.AgentRef("github"))
+	require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, token))
+	sessions, err := NewMCPSessionsHandler(h.store, &evictionLog{})
+	require.NoError(t, err)
+
+	for _, id := range []string{"agent-flow", "agent-token"} {
+		status, body := doMCPRequest(t, sessions.revoke, fasthttp.MethodDelete, "", id, false)
+		assert.Equal(t, fasthttp.StatusNotFound, status, body)
+	}
+	status, body := doMCPRequest(t, sessions.reauth, fasthttp.MethodPost, "", "agent-token", false)
+	assert.Equal(t, fasthttp.StatusNotFound, status, body)
+	refreshStatus, refreshBody := callRefresh(sessions, "agent-token", "")
+	assert.Equal(t, fasthttp.StatusNotFound, refreshStatus, string(refreshBody))
+
+	storedFlow, err := h.store.ConfigStore.GetOauthUserSessionByID(ctx, "agent-flow")
+	require.NoError(t, err)
+	assert.NotNil(t, storedFlow, "the agent's pending sign-in is kept")
+	storedToken, err := h.store.ConfigStore.GetOauthUserTokenByID(ctx, "agent-token")
+	require.NoError(t, err)
+	require.NotNil(t, storedToken, "the agent's credential is kept")
+	assert.Equal(t, "active", storedToken.Status)
+
+	status, body = doMCPRequest(t, sessions.flowDetail, fasthttp.MethodGet, "", "agent-flow", false)
+	require.Equal(t, fasthttp.StatusOK, status, body)
+	var detail map[string]any
+	require.NoError(t, json.Unmarshal([]byte(body), &detail))
+	assert.Equal(t, "agent", detail["upstream_kind"])
+	assert.Equal(t, "github", detail["agent_name"])
+	assert.NotContains(t, detail, "mcp_client")
+	assert.Equal(t, true, detail["has_active_token"], "the agent credential of the same owner is found")
+}
+
 // TestFlowStart_ExpiredOAuthFlowIsGone: starting an OAuth flow past its expiry answers 410, so the
 // user restarts authentication, rather than an error that reads as an outage.
 func TestFlowStart_ExpiredOAuthFlowIsGone(t *testing.T) {
