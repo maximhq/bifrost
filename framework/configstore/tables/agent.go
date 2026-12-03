@@ -110,7 +110,7 @@ func forEachUpstreamAuthSecret(auth *schemas.UpstreamAuth, fn func(*schemas.Secr
 	if auth == nil {
 		return nil
 	}
-	refs := make([]*schemas.SecretVar, 0, len(auth.Headers)+5)
+	refs := make([]*schemas.SecretVar, 0, len(auth.Headers)+7)
 	// Map values are not addressable, so fn gets copies that are written back after.
 	headerRefs := make(map[string]*schemas.SecretVar, len(auth.Headers))
 	for name := range auth.Headers {
@@ -123,6 +123,9 @@ func forEachUpstreamAuthSecret(auth *schemas.UpstreamAuth, fn func(*schemas.Secr
 	}
 	if exchange := auth.TokenExchange; exchange != nil {
 		refs = append(refs, exchange.ClientID, exchange.ClientSecret, exchange.ResourceClientID, exchange.ResourceClientSecret, exchange.ResourcePrivateKey)
+	}
+	if perUserOAuth := auth.PerUserOAuth; perUserOAuth != nil {
+		refs = append(refs, perUserOAuth.ClientID, perUserOAuth.ClientSecret)
 	}
 	if auth.TLS != nil {
 		refs = append(refs, auth.TLS.CACertPEM, auth.TLS.ClientCertPEM, auth.TLS.ClientKeyPEM)

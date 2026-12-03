@@ -410,6 +410,13 @@ func normalizeUpstream(kind *schemas.UpstreamKind, mcpClientID, agentName string
 // returns to the default page.
 const MCPOauthFlowOriginHome = "home"
 
+// AgentOAuthConfigID is the ID of the oauth_configs row holding the OAuth
+// client Bifrost signs callers in with at the named agent's authorization
+// server. Agent names never change, so the ID does not either.
+func AgentOAuthConfigID(name string) string {
+	return "agent:" + name
+}
+
 type TableMCPOauthFlow struct {
 	ID            string `gorm:"type:varchar(255);primaryKey" json:"id"`                  // Flow UUID
 	MCPClientID   string `gorm:"type:varchar(255);not null;index" json:"mcp_client_id"`   // Which MCP server this auth is for
