@@ -1276,6 +1276,14 @@ func TestUpdateConfig_ReloadKeepsNewerPeerSettings(t *testing.T) {
 	assert.Empty(t, cfg.BuildBaseURL(request, ""))
 	request.Request.SetHost("peer.example.com")
 	assert.Equal(t, "http://peer.example.com", cfg.BuildBaseURL(request, ""))
+	change := changeNamed(t, ctx, "config.updated")
+	var audited struct {
+		TrustedForwardedHosts []string `json:"trusted_forwarded_hosts"`
+		LogRetentionDays      int      `json:"log_retention_days"`
+	}
+	require.NoError(t, json.Unmarshal(change.After, &audited))
+	assert.Equal(t, []string{"requested.example.com"}, audited.TrustedForwardedHosts)
+	assert.Equal(t, 8, audited.LogRetentionDays)
 }
 
 // TestUpdateConfig_MCPOAuthPrivateAllowlist pins how PUT /api/config handles

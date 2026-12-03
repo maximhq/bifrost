@@ -1150,11 +1150,11 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("client configuration saved but not loaded: %v", err))
 		return
 	}
+	// A reload may include a peer's write; the audit snapshot must stay tied to this commit.
 	h.store.Mu.RLock()
 	appliedConfig := *h.store.ClientConfig
 	h.store.Mu.RUnlock()
 	updatedConfig = &appliedConfig
-	rec.SetAfter(updatedConfig.Redacted())
 	// MCP settings reach the runtime only once the save has persisted, so a
 	// rejected or failed save never leaves them ahead of the database.
 	// Reload MCP tool manager config with all current values in one call
