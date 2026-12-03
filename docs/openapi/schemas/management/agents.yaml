@@ -22,7 +22,7 @@ AgentCreateRequest:
       description: Allow the forwarded credential to override configured upstream authentication. Refused
         when runtime_auth type is token_exchange.
     discovery_auth:
-      $ref: '#/AgentUpstreamAuth'
+      $ref: '#/AgentDiscoveryAuth'
     runtime_auth:
       $ref: '#/AgentUpstreamAuth'
     credential_origins:
@@ -69,6 +69,15 @@ AgentCreateRequest:
   required:
   - name
   - agent_card_url
+AgentDiscoveryAuth:
+  description: Authentication for fetching the agent card. Same as AgentUpstreamAuth, except that
+    token_exchange is not accepted, since card discovery has no caller identity to exchange.
+  allOf:
+  - $ref: '#/AgentUpstreamAuth'
+  - properties:
+      type:
+        not:
+          const: token_exchange
 AgentUpstreamAuth:
   type: object
   properties:
@@ -175,7 +184,7 @@ AgentUpdateRequest:
       description: Allow the forwarded credential to override configured upstream authentication. Refused
         when runtime_auth type is token_exchange.
     discovery_auth:
-      $ref: '#/AgentUpstreamAuth'
+      $ref: '#/AgentDiscoveryAuth'
     runtime_auth:
       $ref: '#/AgentUpstreamAuth'
     credential_origins:
@@ -231,7 +240,7 @@ AgentInspectRequest:
     agent_card_url:
       type: string
     discovery_auth:
-      $ref: '#/AgentUpstreamAuth'
+      $ref: '#/AgentDiscoveryAuth'
   required:
   - agent_card_url
 AgentInspectResponse:
@@ -584,7 +593,7 @@ AgentRegistrationView:
       description: Allow the forwarded credential to override configured upstream authentication. Refused
         when runtime_auth type is token_exchange.
     discovery_auth:
-      $ref: '#/AgentUpstreamAuth'
+      $ref: '#/AgentDiscoveryAuth'
     runtime_auth:
       $ref: '#/AgentUpstreamAuth'
     credential_origins:
