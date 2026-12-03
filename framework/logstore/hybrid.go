@@ -85,6 +85,15 @@ type uploadWork struct {
 	staleKey  string // object in the other format this upload replaces; deleted once the Put succeeds
 }
 
+// objectTarget is one configured bucket and how keys in it are built.
+type objectTarget struct {
+	objects            objectstore.ObjectStore
+	prefix             string
+	objectExt          string // suffix of new object keys; selects json or parquet encoding
+	parquetCompression string // parquet page codec, used when objectExt is parquetObjectExt
+	singleFormat       bool   // the backend can only hold json objects, so the other format is never probed or deleted
+}
+
 // HybridLogStore wraps an existing LogStore and offloads large payload
 // fields to object storage while keeping a lightweight index in the DB.
 //
@@ -94,9 +103,9 @@ type uploadWork struct {
 //   - Intercepted: Create, CreateIfNotExists, BatchCreateIfNotExists, FindByID,
 //     Update, DeleteLog, DeleteLogs, DeleteLogsBatch, Close
 type HybridLogStore struct {
-	inner          LogStore
-	objects        objectstore.ObjectStore
-	prefix         string
+	inner LogStore
+	// objectTarget is the bucket every upload goes to.
+	objectTarget
 	logger         schemas.Logger
 	uploadQueues   []chan *uploadWork // one per worker, sharded by log id so a row's uploads run in enqueue order
 	wg             sync.WaitGroup
@@ -109,9 +118,6 @@ type HybridLogStore struct {
 	excludedRequestTypes map[string]struct{}
 	// offloadErrorRawBodies: error_details is DB-resident only through databaseResidentPayloadFields, so its raw bodies are offloaded.
 	offloadErrorRawBodies bool
-	objectExt             string             // suffix of new object keys; selects json or parquet encoding
-	parquetCompression    string             // parquet page codec, used when objectExt is parquetObjectExt
-	singleFormat          bool               // the backend can only hold json objects, so the other format is never probed or deleted
 	marker                hasObjectMarker    // nil: each upload worker flips has_object itself, one row at a time
 	markQueue             chan hasObjectMark // pending flips, read by markWorker; nil when marker is nil
 	markWG                sync.WaitGroup
@@ -164,14 +170,12 @@ func newHybridLogStore(inner LogStore, objects objectstore.ObjectStore, prefix s
 	}
 	h := &HybridLogStore{
 		inner:                 inner,
-		objects:               objects,
-		prefix:                prefix,
+		objectTarget:          objectTarget{objects: objects, prefix: prefix, objectExt: jsonObjectExt},
 		logger:                logger,
 		uploadQueues:          make([]chan *uploadWork, defaultUploadWorkers),
 		excludedPayloadFields: excluded,
 		excludedRequestTypes:  excludedTypes,
 		offloadErrorRawBodies: offloadErrorRawBodies,
-		objectExt:             jsonObjectExt,
 	}
 	// Start upload workers, one per queue shard. Uploads for one log id always
 	// land on the same shard (see uploadShard), so an insert's upload and a
@@ -646,7 +650,7 @@ func (h *HybridLogStore) mergeIntoStoredRelayObject(ctx context.Context, work *u
 // writes single-row parquet files under .parquet keys with the given page
 // codec; anything else keeps JSON under .json.gz keys. Objects already in the
 // bucket stay readable either way (see getPayload).
-func (h *HybridLogStore) setObjectFormat(format, compression string) {
+func (h *objectTarget) setObjectFormat(format, compression string) {
 	if format == objectstore.FormatParquet {
 		h.objectExt = parquetObjectExt
 		h.parquetCompression = compression
@@ -656,26 +660,26 @@ func (h *HybridLogStore) setObjectFormat(format, compression string) {
 	h.parquetCompression = ""
 }
 
-func (h *HybridLogStore) logKey(timestamp time.Time, logID string) string {
+func (h *objectTarget) logKey(timestamp time.Time, logID string) string {
 	return objectKey(h.prefix, "logs", timestamp, logID, h.objectExt)
 }
 
-func (h *HybridLogStore) mcpToolKey(timestamp time.Time, logID string) string {
+func (h *objectTarget) mcpToolKey(timestamp time.Time, logID string) string {
 	return objectKey(h.prefix, "mcp-logs", timestamp, logID, h.objectExt)
 }
 
-func (h *HybridLogStore) agentLogKey(timestamp time.Time, logID string) string {
+func (h *objectTarget) agentLogKey(timestamp time.Time, logID string) string {
 	return objectKey(h.prefix, "agent-logs", timestamp, logID, h.objectExt)
 }
 
 // agentLogRevisionKey is a fresh object key for an updated A2A payload, in the
 // same hour directory as agentLogKey. The row's payload_reference names it, so
 // an object at this key only ever holds the one version written there.
-func (h *HybridLogStore) agentLogRevisionKey(timestamp time.Time, logID string) string {
+func (h *objectTarget) agentLogRevisionKey(timestamp time.Time, logID string) string {
 	return objectKey(h.prefix, "agent-logs", timestamp, logID+".r"+strconv.FormatInt(time.Now().UnixNano(), 36), h.objectExt)
 }
 
-func (h *HybridLogStore) relayLogKey(timestamp time.Time, logID string) string {
+func (h *objectTarget) relayLogKey(timestamp time.Time, logID string) string {
 	return objectKey(h.prefix, "relay-logs", timestamp, logID, h.objectExt)
 }
 
@@ -683,7 +687,7 @@ func (h *HybridLogStore) relayLogKey(timestamp time.Time, logID string) string {
 // for a .json.gz key and the reverse), or "" when the store only ever holds
 // JSON. A row's object stays under the key it was written with when
 // object_storage.format changes, so reads, merges and deletes also look there.
-func (h *HybridLogStore) alternateKey(key string) string {
+func (h *objectTarget) alternateKey(key string) string {
 	if h.singleFormat {
 		return ""
 	}
@@ -698,7 +702,7 @@ func (h *HybridLogStore) alternateKey(key string) string {
 
 // withAlternateKeys returns key plus its other-format key, if any, so
 // deletes also remove objects written before a format switch.
-func (h *HybridLogStore) withAlternateKeys(key string) []string {
+func (h *objectTarget) withAlternateKeys(key string) []string {
 	if alt := h.alternateKey(key); alt != "" {
 		return []string{key, alt}
 	}
@@ -709,7 +713,7 @@ func (h *HybridLogStore) withAlternateKeys(key string) []string {
 // key it was found under. A key with no object falls back to its other-format
 // key, and parquet bodies are decoded, so callers always receive the JSON the
 // payload was built from. The second lookup only happens on a not-found.
-func (h *HybridLogStore) getPayload(ctx context.Context, key string) ([]byte, string, error) {
+func (h *objectTarget) getPayload(ctx context.Context, key string) ([]byte, string, error) {
 	found := key
 	data, err := h.objects.Get(ctx, key)
 	if err != nil && errors.Is(err, objectstore.ErrNotFound) {
@@ -731,7 +735,7 @@ func (h *HybridLogStore) getPayload(ctx context.Context, key string) ([]byte, st
 // putPayload writes a JSON payload in the encoding its key names: parquet
 // keys get a parquet body (with no outer gzip, since parquet compresses its
 // pages), every other key gets the JSON as is.
-func (h *HybridLogStore) putPayload(ctx context.Context, key string, payload []byte, tags map[string]string) error {
+func (h *objectTarget) putPayload(ctx context.Context, key string, payload []byte, tags map[string]string) error {
 	if !strings.HasSuffix(key, parquetObjectExt) {
 		return h.objects.Put(ctx, key, payload, tags)
 	}
