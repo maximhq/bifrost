@@ -972,6 +972,7 @@ func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, ta
 	var identity chatStreamIdentity
 	var streamedInput map[string]struct{} // custom calls whose input arrived as deltas
 	var toolIndexes map[int]uint16        // chat tool call index by Responses output index
+	var commentary *commentaryHold        // phase "commentary" text awaiting the next item
 	return func(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 		if result != nil {
 			switch targetType {
@@ -988,6 +989,7 @@ func wrapConvertedStreamPostHookRunner(postHookRunner schemas.PostHookRunner, ta
 				if event := result.ResponsesStreamResponse; event != nil {
 					event, streamedInput = customInputAsDelta(event, streamedInput)
 					if converted := event.ToBifrostChatResponse(); converted != nil {
+						commentary = holdCommentaryText(converted, event, commentary)
 						toolIndexes = setChatToolCallIndex(converted, event, toolIndexes)
 						roleSent = setAssistantRoleOnce(converted, roleSent)
 						identity.apply(converted)
@@ -1023,6 +1025,90 @@ func setChatToolCallIndex(chunk *schemas.BifrostChatResponse, event *schemas.Bif
 	}
 	choice.Delta.ToolCalls[0].Index = index
 	return indexes
+}
+
+// commentaryHold buffers the text of one phase "commentary" message item until
+// the next output item decides its fate. Chat Completions cannot express phase,
+// so a commentary message and the final_answer message that repeats it would
+// otherwise both land in one choice and show the client the same reply twice.
+type commentaryHold struct {
+	itemID      string
+	outputIndex int // -1 when the added event carried none
+	text        strings.Builder
+}
+
+// holdCommentaryText applies the commentary hold to one converted chunk: it
+// buffers a commentary item's text deltas, drops them when a final_answer
+// message follows, and flushes them onto the chunk of whatever item follows
+// instead, or onto the terminal chunk when the stream ends on the commentary.
+// A message without phase is untouched, so its deltas stream live as before.
+func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.BifrostResponsesStreamResponse, hold *commentaryHold) *commentaryHold {
+	switch event.Type {
+	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+		if hold != nil {
+			if !messageHasPhase(event.Item, "final_answer") {
+				flushCommentaryText(chunk, hold)
+			}
+			hold = nil
+		}
+		if messageHasPhase(event.Item, "commentary") {
+			hold = &commentaryHold{outputIndex: -1}
+			if event.Item.ID != nil {
+				hold.itemID = *event.Item.ID
+			}
+			if event.OutputIndex != nil {
+				hold.outputIndex = *event.OutputIndex
+			}
+		}
+	case schemas.ResponsesStreamResponseTypeOutputTextDelta:
+		if hold != nil && commentaryOwnsDelta(hold, event) {
+			if event.Delta != nil {
+				hold.text.WriteString(*event.Delta)
+			}
+			if len(chunk.Choices) > 0 {
+				chunk.Choices[0].LogProbs = nil
+				if chunk.Choices[0].ChatStreamResponseChoice != nil && chunk.Choices[0].Delta != nil {
+					chunk.Choices[0].Delta.Content = nil
+				}
+			}
+		}
+	case schemas.ResponsesStreamResponseTypeCompleted, schemas.ResponsesStreamResponseTypeIncomplete:
+		if hold != nil {
+			flushCommentaryText(chunk, hold)
+			hold = nil
+		}
+	}
+	return hold
+}
+
+func messageHasPhase(item *schemas.ResponsesMessage, phase string) bool {
+	return item != nil && item.Type != nil && *item.Type == schemas.ResponsesMessageTypeMessage &&
+		item.Phase != nil && *item.Phase == phase
+}
+
+// commentaryOwnsDelta reports whether a text delta belongs to the held item.
+// Items stream one at a time, so a delta with neither item id nor output index
+// belongs to the open item; an explicit identifier that disagrees does not.
+func commentaryOwnsDelta(hold *commentaryHold, event *schemas.BifrostResponsesStreamResponse) bool {
+	if event.ItemID != nil && hold.itemID != "" {
+		return *event.ItemID == hold.itemID
+	}
+	if event.OutputIndex != nil && hold.outputIndex >= 0 {
+		return *event.OutputIndex == hold.outputIndex
+	}
+	return true
+}
+
+func flushCommentaryText(chunk *schemas.BifrostChatResponse, hold *commentaryHold) {
+	if hold.text.Len() == 0 || len(chunk.Choices) == 0 {
+		return
+	}
+	choice := chunk.Choices[0].ChatStreamResponseChoice
+	if choice == nil || choice.Delta == nil {
+		return
+	}
+	text := hold.text.String()
+	choice.Delta.Content = &text
 }
 
 // customInputAsDelta returns a custom_tool_call_input.done event as a delta when no delta
