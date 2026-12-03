@@ -243,6 +243,7 @@
           ],
           "description": "Controls behavior when an inference request carries both an IDP access token (Authorization: Bearer <jwt>) and a virtual key (x-bf-vk header). 'error' rejects with 400. 'prefer_vk' drops the IDP token and authenticates via the VK. 'prefer_idp' (default) uses the IDP token for identity."
         },
+        "safeguards_classifier": {"$ref": "#/$defs/safeguards_classifier"},
         "extra_fields_placement": {
           "type": "string",
           "enum": [
@@ -8848,6 +8849,24 @@
       },
       "additionalProperties": false
     },
+    "safeguard_model": {
+      "type": "object",
+      "required": ["provider", "model"],
+      "properties": {
+        "provider": {"type": "string", "pattern": "^[^/\\s]+$"},
+        "model": {"type": "string", "pattern": "^\\S+$", "description": "Full model ID on the selected provider, including any namespace."}
+      },
+      "additionalProperties": false
+    },
+    "safeguards_classifier": {
+      "type": ["object", "null"],
+      "required": ["classifier", "reviewer"],
+      "properties": {
+        "classifier": {"$ref": "#/$defs/safeguard_model"},
+        "reviewer": {"$ref": "#/$defs/safeguard_model"}
+      },
+      "additionalProperties": false
+    },
     "prompt_cache": {
       "type": "object",
       "description": "Synthesize prompt-cache breakpoints for requests that carry none. Off by default. Agentic clients such as Codex send no cache markers, so providers that cache implicitly slide the cached prefix onto the latest message and bill a cache write every turn. Requests that already carry their own cache_control or prompt_cache_breakpoint are never modified.",
@@ -10051,6 +10070,7 @@
         "openai_config": {
           "$ref": "#/$defs/openai_config"
         },
+        "safeguards_classifier": {"$ref": "#/$defs/safeguards_classifier"},
         "prompt_cache": {
           "$ref": "#/$defs/prompt_cache"
         },
@@ -10103,6 +10123,7 @@
     "provider_with_bedrock_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10160,6 +10181,7 @@
     "provider_with_bedrock_mantle_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10217,6 +10239,7 @@
     "provider_with_sagemaker_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10274,6 +10297,7 @@
     "provider_with_vllm_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10331,6 +10355,7 @@
     "provider_with_replicate_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10388,6 +10413,7 @@
     "provider_with_databricks_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10445,6 +10471,7 @@
     "provider_with_azure_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10502,6 +10529,7 @@
     "provider_with_github_copilot_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10559,6 +10587,7 @@
     "provider_with_vertex_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10616,6 +10645,7 @@
     "provider_with_ollama_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10670,6 +10700,7 @@
     "provider_with_sgl_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10724,6 +10755,7 @@
     "provider_with_cloudflare_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10778,6 +10810,7 @@
     "provider_with_deepseek_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
@@ -10835,6 +10868,7 @@
     "provider_with_fireworks_config": {
       "type": "object",
       "properties": {
+        "safeguards_classifier": { "$ref": "#/$defs/safeguards_classifier" },
         "keys": {
           "type": "array",
           "items": {
