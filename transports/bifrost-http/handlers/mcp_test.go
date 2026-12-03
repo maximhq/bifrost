@@ -24,6 +24,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/mcp_headers"
 	"github.com/maximhq/bifrost/framework/mcpdiscovery"
@@ -154,7 +155,7 @@ func (as *reregisterAuthServer) registrationCount() int {
 // recordingCredentialCache embeds the interface so any eviction other than the
 // one under test panics rather than passing unnoticed.
 type recordingCredentialCache struct {
-	MCPCredentialCacheManager
+	MCPManager
 	evictedClients          []string
 	evictedDiscoveryClients []string
 }
@@ -250,7 +251,7 @@ func newReregisterFixture(t *testing.T) *reregisterFixture {
 		OAuthProvider: provider,
 	}
 	return &reregisterFixture{
-		handler:            &MCPHandler{store: cfg, mcpManager: manager, mcpCredentialCacheManager: cache},
+		handler:            &MCPHandler{store: cfg, manager: withEvictions(manager, cache), governanceManager: pricingOverrideTestGovernanceManager{}},
 		store:              store,
 		as:                 as,
 		cache:              cache,
@@ -533,7 +534,7 @@ func TestAddMCPClient_OAuthOnLoopbackFollowsPrivateAllowlist(t *testing.T) {
 			store := newRealOAuth2Store(t)
 			provider := newTestOAuthProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 			cfg := &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, OAuthProvider: provider}
-			h := &MCPHandler{store: cfg, mcpManager: failingMCPManager{}, oauthHandler: NewOAuthHandler(provider, nil, cfg, nil)}
+			h := &MCPHandler{store: cfg, manager: failingMCPManager{}, oauthHandler: newMCPOAuthHandler(t, provider, cfg), governanceManager: pricingOverrideTestGovernanceManager{}}
 
 			var req fasthttp.Request
 			req.Header.SetMethod(fasthttp.MethodPost)
@@ -602,7 +603,7 @@ func TestAddMCPClient_OAuthUsesClientIDMetadataDocument(t *testing.T) {
 				clientConfig.MCPExternalClientURL = schemas.NewSecretVar(base)
 			}
 			cfg := &lib.Config{ConfigStore: store, OAuthProvider: provider, ClientConfig: clientConfig}
-			h := &MCPHandler{store: cfg, mcpManager: failingMCPManager{}, oauthHandler: NewOAuthHandler(provider, nil, cfg, nil)}
+			h := &MCPHandler{store: cfg, manager: failingMCPManager{}, oauthHandler: newMCPOAuthHandler(t, provider, cfg), governanceManager: pricingOverrideTestGovernanceManager{}}
 
 			var req fasthttp.Request
 			req.Header.SetMethod(fasthttp.MethodPost)
@@ -659,7 +660,7 @@ func TestDeleteMCPClient_UnknownIDIsNotFound(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	manager := &removeRecordingMCPManager{}
-	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}, mcpManager: manager}
+	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}, manager: manager, governanceManager: pricingOverrideTestGovernanceManager{}}
 	del := func(id string) (int, string) {
 		var req fasthttp.Request
 		req.Header.SetMethod(fasthttp.MethodDelete)
@@ -711,7 +712,7 @@ func TestDeleteMCPClient_ReloadsTheKeysThatGrantedIt(t *testing.T) {
 	}
 
 	governance := &reloadCountingGovernanceManager{}
-	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}, mcpManager: &removeRecordingMCPManager{}, governanceManager: governance}
+	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}, manager: &removeRecordingMCPManager{}, governanceManager: governance}
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodDelete)
 	reqCtx := initCtx(&req)
@@ -753,7 +754,7 @@ func TestDeleteMCPClient_RefusesWhenItsGrantsCannotBeRead(t *testing.T) {
 		ConnectionString: schemas.NewSecretVar("https://example.invalid/mcp"),
 	}))
 	mgr := &removeRecordingMCPManager{}
-	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: grantReadFailingStore{store}, ClientConfig: &configstore.ClientConfig{}}, mcpManager: mgr, governanceManager: &reloadCountingGovernanceManager{}}
+	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: grantReadFailingStore{store}, ClientConfig: &configstore.ClientConfig{}}, manager: mgr, governanceManager: &reloadCountingGovernanceManager{}}
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodDelete)
 	reqCtx := initCtx(&req)
@@ -794,7 +795,7 @@ func TestUpdateMCPClient_VKConfigsReloadTheAffectedKeysOnce(t *testing.T) {
 	}
 	governance := &reloadCountingGovernanceManager{}
 	h.governanceManager = governance
-	h.mcpCredentialCacheManager = &evictionLog{}
+	h.manager = withEvictions(h.manager, &evictionLog{})
 
 	update := `{"name":"petstore_renamed","vk_configs":[{"virtual_key_id":"vk-keep","tools_to_execute":["*"]},{"virtual_key_id":"vk-add","tools_to_execute":["listPets"]}]}`
 	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, update, existing.ID, false)
@@ -832,6 +833,77 @@ type vkAssignmentFailingStore struct{ configstore.ConfigStore }
 // CreateVirtualKeyMCPConfig always fails.
 func (vkAssignmentFailingStore) CreateVirtualKeyMCPConfig(context.Context, *configtables.TableVirtualKeyMCPConfig, ...*gorm.DB) error {
 	return errors.New("database unavailable")
+}
+
+// savedNotLoadedError is what a manager returns for a write whose row is saved but whose
+// in-memory refresh failed.
+func savedNotLoadedError() error {
+	return &lib.SavedNotAppliedError{Err: errors.New("database unreachable")}
+}
+
+// credentialsNotLoadedManager applies every update, but reports the row behind a credential update
+// as saved and not loaded into memory.
+type credentialsNotLoadedManager struct {
+	*openAPIRecordingManager
+}
+
+// UpdateMCPClientCredentials records the call and reports the saved row as not loaded.
+func (m credentialsNotLoadedManager) UpdateMCPClientCredentials(ctx context.Context, id string, c *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
+	_ = m.openAPIRecordingManager.UpdateMCPClientCredentials(ctx, id, c, opts...)
+	return savedNotLoadedError()
+}
+
+// TestUpdateMCPClient_SavedButNotLoadedStillAppliesTheRestOfTheUpdate checks that an update whose
+// client row is saved but not loaded into memory, by the client update or by the credential update
+// after it, still saves the virtual key assignments the request sent and reloads those keys, then
+// answers the saved-but-not-loaded 500 with the update recorded once.
+func TestUpdateMCPClient_SavedButNotLoadedStillAppliesTheRestOfTheUpdate(t *testing.T) {
+	for _, step := range []string{"client update", "credential update"} {
+		t.Run(step, func(t *testing.T) {
+			ctx := context.Background()
+			h, mgr := newOpenAPITestHandler(t)
+			status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost,
+				`{"name":"notes","connection_type":"http","connection_string":"https://mcp.example.com/mcp","auth_type":"headers","headers":{"X-Api-Key":"old"}}`, "", false)
+			require.Equal(t, fasthttp.StatusOK, status, respBody)
+			require.Len(t, mgr.added, 1)
+			id := mgr.added[0].ID
+			loadMCPClient(t, h, id)
+			row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
+			require.NoError(t, err)
+			active := true
+			require.NoError(t, h.store.ConfigStore.CreateVirtualKey(ctx, &configtables.TableVirtualKey{ID: "vk-add", Name: "vk-add", Value: *schemas.NewSecretVar("sk-bf-vk-add"), IsActive: &active}))
+			governance := &reloadCountingGovernanceManager{}
+			h.governanceManager = governance
+
+			body := `{"vk_configs":[{"virtual_key_id":"vk-add","tools_to_execute":["*"]}]}`
+			if step == "client update" {
+				mgr.updateErr = savedNotLoadedError()
+				h.manager = withEvictions(mgr, &evictionLog{})
+			} else {
+				body = `{"headers":{"X-Api-Key":"new"},"vk_configs":[{"virtual_key_id":"vk-add","tools_to_execute":["*"]}]}`
+				h.manager = withEvictions(credentialsNotLoadedManager{mgr}, &evictionLog{})
+			}
+			var req fasthttp.Request
+			req.Header.SetMethod(fasthttp.MethodPut)
+			req.Header.SetContentType("application/json")
+			req.SetBodyString(body)
+			rctx := initCtx(&req)
+			rctx.SetUserValue("id", id)
+			h.updateMCPClient(rctx)
+
+			if step == "credential update" {
+				require.Len(t, mgr.reconnected, 1, "fixture check: the credential update ran")
+			}
+			granting, err := h.store.ConfigStore.GetVirtualKeyMCPConfigsByMCPClientID(ctx, row.ID)
+			require.NoError(t, err)
+			require.Len(t, granting, 1, "the virtual key assignment is saved")
+			assert.Equal(t, "vk-add", granting[0].VirtualKeyID)
+			assert.Equal(t, [][]string{{"vk-add"}}, governance.reloadedBatches, "the assigned key is reloaded")
+			assert.Equal(t, fasthttp.StatusInternalServerError, rctx.Response.StatusCode(), string(rctx.Response.Body()))
+			assert.Contains(t, string(rctx.Response.Body()), "MCP client updated in database but failed to reload in-memory state")
+			requireSingleAuditChange(t, rctx, "mcp_client.updated")
+		})
+	}
 }
 
 // =============================================================================
@@ -889,7 +961,7 @@ func TestGetMCPLibrary_InstalledLooksPastFirstHundredClients(t *testing.T) {
 		},
 		clients: clients,
 	}
-	h := &MCPHandler{store: &lib.Config{ConfigStore: store}}
+	h := &MCPHandler{store: &lib.Config{ConfigStore: store}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	ctx := &fasthttp.RequestCtx{}
 	h.getMCPLibrary(ctx)
@@ -993,10 +1065,23 @@ func TestSanitizeMCPLibraryServerName(t *testing.T) {
 	}
 }
 
+// newMCPOAuthHandler builds the OAuth handler an MCP handler test starts its flows through. Its
+// manager refuses every call: no flow these tests run reaches it. A cfg without a per-user
+// discovery store gets one over its config store, as config loading gives every config.
+func newMCPOAuthHandler(t testing.TB, provider *oauth2.OAuth2Provider, cfg *lib.Config) *OAuthHandler {
+	t.Helper()
+	if cfg.MCPPerUserDiscoveryStore == nil {
+		cfg.MCPPerUserDiscoveryStore = newTestPerUserDiscovery(t, cfg.ConfigStore, &mockLogger{})
+	}
+	h, err := NewOAuthHandler(provider, cfg, failingMCPManager{})
+	require.NoError(t, err)
+	return h
+}
+
 // The use_client_metadata_document toggle reaches the provider on every bootstrap path: the create
 // request (through InitiateOAuthFlow) and a config.json client's stored pending config.
 func TestUseClientMetadataDocument_ReachesTheProvider(t *testing.T) {
-	handler := NewOAuthHandler(newTestOAuthProvider(t, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), nil, nil, nil)
+	handler := newMCPOAuthHandler(t, newTestOAuthProvider(t, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), &lib.Config{})
 	_, err := handler.InitiateOAuthFlow(context.Background(), OAuthInitiationRequest{
 		ClientID:                  schemas.NewSecretVar("preset"),
 		ClientMetadataURL:         "https://bifrost.example.com/api/oauth/client-metadata.json",
@@ -1023,7 +1108,7 @@ type capturingAddMCPManager struct {
 	got *schemas.MCPClientConfig
 }
 
-func (m *capturingAddMCPManager) AddMCPClient(_ context.Context, config *schemas.MCPClientConfig) error {
+func (m *capturingAddMCPManager) AddMCPClient(_ context.Context, config *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	m.got = config
 	return errors.New("stop after capture")
 }
@@ -1048,7 +1133,7 @@ func TestAddMCPClient_MaxProtocolVersion(t *testing.T) {
 			SetLogger(&mockLogger{})
 			store := newRealOAuth2Store(t)
 			manager := &capturingAddMCPManager{}
-			h := &MCPHandler{store: &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}, mcpManager: manager}
+			h := &MCPHandler{store: &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}}, manager: manager, governanceManager: pricingOverrideTestGovernanceManager{}}
 			var req fasthttp.Request
 			req.Header.SetMethod(fasthttp.MethodPost)
 			req.Header.SetContentType("application/json")
@@ -1074,7 +1159,7 @@ type capturingUpdateMCPManager struct {
 	got *schemas.MCPClientConfig
 }
 
-func (m *capturingUpdateMCPManager) UpdateMCPClient(_ context.Context, _ string, config *schemas.MCPClientConfig) error {
+func (m *capturingUpdateMCPManager) UpdateMCPClient(_ context.Context, _ string, config *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	m.got = config
 	return nil
 }
@@ -1115,7 +1200,7 @@ func TestUpdateMCPClient_MaxProtocolVersion(t *testing.T) {
 			store := &capturingUpdateConfigStore{}
 			cfg.ConfigStore = store
 			manager := &capturingUpdateMCPManager{}
-			h := &MCPHandler{store: cfg, mcpManager: manager}
+			h := &MCPHandler{store: cfg, manager: manager, governanceManager: pricingOverrideTestGovernanceManager{}}
 			ctx := &fasthttp.RequestCtx{}
 			ctx.SetUserValue("id", existing.ID)
 			ctx.Request.SetBodyString(tc.body)
@@ -1154,7 +1239,7 @@ func TestUpdateMCPClient_SettingsEditKeepsSavedSnapshot(t *testing.T) {
 	}))
 	cfg := &lib.Config{MCPConfig: &schemas.MCPConfig{}, ClientConfig: &configstore.ClientConfig{}, ConfigStore: store}
 	libtest.MCPClients(t, cfg, existing)
-	h := &MCPHandler{store: cfg, mcpManager: &capturingUpdateMCPManager{}}
+	h := &MCPHandler{store: cfg, manager: &capturingUpdateMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 	// Init attaches a server, so the store's queries can use the request as their context.
 	var req fasthttp.Request
 	req.SetBodyString(`{"is_code_mode_client":true}`)
@@ -1188,7 +1273,7 @@ func TestAddMCPClient_ExposeLists(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			SetLogger(&mockLogger{})
 			manager := &capturingAddMCPManager{}
-			h := &MCPHandler{store: &lib.Config{ConfigStore: newRealOAuth2Store(t), ClientConfig: &configstore.ClientConfig{}}, mcpManager: manager}
+			h := &MCPHandler{store: &lib.Config{ConfigStore: newRealOAuth2Store(t), ClientConfig: &configstore.ClientConfig{}}, manager: manager, governanceManager: pricingOverrideTestGovernanceManager{}}
 			var req fasthttp.Request
 			req.Header.SetMethod(fasthttp.MethodPost)
 			req.Header.SetContentType("application/json")
@@ -1233,7 +1318,7 @@ func TestUpdateMCPClient_ExposeLists(t *testing.T) {
 			store := &capturingUpdateConfigStore{}
 			cfg.ConfigStore = store
 			manager := &capturingUpdateMCPManager{}
-			h := &MCPHandler{store: cfg, mcpManager: manager}
+			h := &MCPHandler{store: cfg, manager: manager, governanceManager: pricingOverrideTestGovernanceManager{}}
 			ctx := &fasthttp.RequestCtx{}
 			ctx.SetUserValue("id", existing.ID)
 			ctx.Request.SetBodyString(tc.body)
@@ -1282,7 +1367,7 @@ func TestAddMCPClient_TokenExchangeSettingsRefused(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	manager := &capturingAddMCPManager{}
-	h := &MCPHandler{store: &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, OAuthProvider: newRefusingExchangeProvider(t, store)}, mcpManager: manager}
+	h := &MCPHandler{store: &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, OAuthProvider: newRefusingExchangeProvider(t, store)}, manager: manager, governanceManager: pricingOverrideTestGovernanceManager{}}
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodPost)
 	req.Header.SetContentType("application/json")
@@ -1316,7 +1401,7 @@ func TestUpdateMCPClient_TokenExchangeSettingsRefused(t *testing.T) {
 		OAuthProvider: newRefusingExchangeProvider(t, store),
 	}
 	libtest.MCPClients(t, cfg, existing)
-	h := &MCPHandler{store: cfg, mcpManager: manager, mcpCredentialCacheManager: &recordingCredentialCache{}}
+	h := &MCPHandler{store: cfg, manager: withEvictions(manager, &recordingCredentialCache{}), governanceManager: pricingOverrideTestGovernanceManager{}}
 	// Init attaches a server, so the store's queries can use the request as their context.
 	var req fasthttp.Request
 	req.SetBodyString(`{"token_exchange":{"audience":"api://edited","use_idp_credentials":true}}`)
@@ -1380,7 +1465,7 @@ func TestUpdateMCPClient_EndpointChangeNeedsStoredSecretResent(t *testing.T) {
 				OAuthProvider: newTestOAuthProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError)),
 			}
 			libtest.MCPClients(t, cfg, existing)
-			h := &MCPHandler{store: cfg, mcpManager: &capturingUpdateMCPManager{}, mcpCredentialCacheManager: &recordingCredentialCache{}}
+			h := &MCPHandler{store: cfg, manager: withEvictions(&capturingUpdateMCPManager{}, &recordingCredentialCache{}), governanceManager: pricingOverrideTestGovernanceManager{}}
 
 			secret := ""
 			if tc.sentSecret != "" {
@@ -1719,7 +1804,7 @@ func TestSyncIntervalHTTPValidationErrors(t *testing.T) {
 	existing := &schemas.MCPClientConfig{ID: "interval-client", Name: "interval-client", ToolSyncInterval: 7 * time.Minute}
 	cfg.MCPConfig = &schemas.MCPConfig{}
 	libtest.MCPClients(t, cfg, existing)
-	h := &MCPHandler{store: cfg}
+	h := &MCPHandler{store: cfg, governanceManager: pricingOverrideTestGovernanceManager{}}
 	for _, tc := range []struct{ raw, want string }{
 		{`""`, "tool_sync_interval must not be blank"},
 		{`"   "`, "tool_sync_interval must not be blank"},
@@ -2295,7 +2380,7 @@ type dialFailingUpdateManager struct {
 }
 
 // UpdateMCPClient records the update and reports its dial as failed.
-func (m *dialFailingUpdateManager) UpdateMCPClient(ctx context.Context, id string, c *schemas.MCPClientConfig) error {
+func (m *dialFailingUpdateManager) UpdateMCPClient(ctx context.Context, id string, c *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	_ = m.openAPIRecordingManager.UpdateMCPClient(ctx, id, c)
 	return fmt.Errorf("%w for '%s': connection refused", coremcp.ErrMCPEnableConnectFailed, c.Name)
 }
@@ -2313,7 +2398,7 @@ func TestUpdateMCPClient_PartialSuccessMessageIsTwoSentences(t *testing.T) {
 	})
 	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(createBody), "", false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
-	h.mcpManager = &dialFailingUpdateManager{openAPIRecordingManager: mgr}
+	h.manager = &dialFailingUpdateManager{openAPIRecordingManager: mgr}
 
 	status, respBody = doMCPRequest(t, h.updateMCPClient, fasthttp.MethodPut, `{"name":"petstore_renamed"}`, mgr.added[0].ID, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
@@ -2346,8 +2431,9 @@ func TestReconnectMCPClient_UnknownIDIsNotFound(t *testing.T) {
 	SetLogger(&mockLogger{})
 	mgr := &reconnectRecordingMCPManager{}
 	h := &MCPHandler{
-		store:      &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: newRealOAuth2Store(t), ClientConfig: &configstore.ClientConfig{}, MCPConfig: &schemas.MCPConfig{}},
-		mcpManager: mgr,
+		store:             &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: newRealOAuth2Store(t), ClientConfig: &configstore.ClientConfig{}, MCPConfig: &schemas.MCPConfig{}},
+		manager:           mgr,
+		governanceManager: pricingOverrideTestGovernanceManager{},
 	}
 	status, respBody := doMCPRequest(t, h.reconnectMCPClient, fasthttp.MethodPost, "", "no-such-client", false)
 	require.Equal(t, fasthttp.StatusNotFound, status, respBody)
@@ -2370,7 +2456,7 @@ func newLoopbackOAuthMCPHandler(t *testing.T) (*MCPHandler, *oauth2.OAuth2Provid
 	store := newRealOAuth2Store(t)
 	provider := newTestOAuthProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	cfg := &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, OAuthProvider: provider, MCPConfig: &schemas.MCPConfig{}}
-	return &MCPHandler{store: cfg, mcpManager: failingMCPManager{}, oauthHandler: NewOAuthHandler(provider, nil, cfg, nil)}, provider, server
+	return &MCPHandler{store: cfg, manager: failingMCPManager{}, oauthHandler: newMCPOAuthHandler(t, provider, cfg), governanceManager: pricingOverrideTestGovernanceManager{}}, provider, server
 }
 
 // TestAddMCPClient_OAuthRefusesATakenNameOrSlugBeforeAuthorizing pins that an
@@ -2431,7 +2517,7 @@ func TestRevokeOAuthConfig_UnknownIDIsNotFound(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	provider := newTestOAuthProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
 	cfg := &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, OAuthProvider: provider}
-	h := NewOAuthHandler(provider, nil, cfg, nil)
+	h := newMCPOAuthHandler(t, provider, cfg)
 	status, respBody := doMCPRequest(t, h.revokeOAuthConfig, fasthttp.MethodDelete, "", "no-such-config", false)
 	require.Equal(t, fasthttp.StatusNotFound, status, respBody)
 	assert.Contains(t, respBody, "oauth config not found")
@@ -2466,7 +2552,7 @@ func TestAddMCPClient_OAuthURLsCarryBasePath(t *testing.T) {
 			cfg := &lib.Config{ConfigStore: store, OAuthProvider: provider, ClientConfig: &configstore.ClientConfig{
 				MCPExternalClientURL: schemas.NewSecretVar("https://bifrost.example.com" + tc.basePath),
 			}}
-			h := &MCPHandler{store: cfg, mcpManager: failingMCPManager{}, oauthHandler: NewOAuthHandler(provider, nil, cfg, nil)}
+			h := &MCPHandler{store: cfg, manager: failingMCPManager{}, oauthHandler: newMCPOAuthHandler(t, provider, cfg), governanceManager: pricingOverrideTestGovernanceManager{}}
 
 			var req fasthttp.Request
 			req.Header.SetMethod(fasthttp.MethodPost)
@@ -2538,7 +2624,7 @@ func (m *connectionEditRecorder) VerifyHeadersConnection(_ context.Context, c *s
 }
 
 // UpdateMCPClientCredentials records the config the live client was updated with and answers applyErr.
-func (m *connectionEditRecorder) UpdateMCPClientCredentials(_ context.Context, _ string, c *schemas.MCPClientConfig) error {
+func (m *connectionEditRecorder) UpdateMCPClientCredentials(_ context.Context, _ string, c *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	m.applied = append(m.applied, c)
 	return m.applyErr
 }
@@ -2560,7 +2646,7 @@ func newConnectionEditHandler(t *testing.T, connectionType string, verifyErr err
 	status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost, string(createBody), "", false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	rec := &connectionEditRecorder{openAPIRecordingManager: mgr, verifyErr: verifyErr}
-	h.mcpManager = rec
+	h.manager = rec
 	return h, rec, mgr.added[0].ID
 }
 
@@ -2648,7 +2734,7 @@ func TestUpdateMCPClient_DropsCallersCachedDiscoveriesOfAPerUserDiscoveryClient(
 		t.Run(fmt.Sprintf("per_user_discovery=%v", perUser), func(t *testing.T) {
 			h, _ := newOpenAPITestHandler(t)
 			log := &evictionLog{}
-			h.mcpCredentialCacheManager = log
+			h.manager = withEvictions(h.manager, log)
 			client := headersNotesClient()
 			createSignInClient(t, h.store.ConfigStore, client, perUser)
 			loadMCPClient(t, h, client.ID)
@@ -2678,7 +2764,7 @@ func TestUpdateMCPClient_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 	setup := func(t *testing.T, client *schemas.MCPClientConfig, perUser bool) (*MCPHandler, *openAPIRecordingManager, *evictionLog) {
 		h, mgr := newOpenAPITestHandler(t)
 		log := &evictionLog{}
-		h.mcpCredentialCacheManager = log
+		h.manager = withEvictions(h.manager, log)
 		createSignInClient(t, h.store.ConfigStore, client, perUser)
 		loadMCPClient(t, h, client.ID)
 		return h, mgr, log
@@ -2822,7 +2908,7 @@ func TestUpdateMCPClient_TurningPerUserDiscoveryOnOrOff(t *testing.T) {
 func TestUpdateMCPClient_AnUpdateWithoutTheFlagLeavesAStoredFlipAlone(t *testing.T) {
 	ctx := context.Background()
 	h, _ := newOpenAPITestHandler(t)
-	h.mcpCredentialCacheManager = &evictionLog{}
+	h.manager = withEvictions(h.manager, &evictionLog{})
 	client := headersNotesClient()
 	createSignInClient(t, h.store.ConfigStore, client, true)
 	seedDiscovery(t, h.store.ConfigStore, schemas.MCPAuthModeUser, "alice", client.ID)
@@ -2952,11 +3038,11 @@ func (r *verificationRecorder) VerifyPerUserOAuthConnection(_ context.Context, c
 	return r.verifiedDiscovery(config)
 }
 
-func (r *verificationRecorder) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig) error {
+func (r *verificationRecorder) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
 	return nil
 }
 
-func (r *verificationRecorder) AddMCPClient(_ context.Context, config *schemas.MCPClientConfig) error {
+func (r *verificationRecorder) AddMCPClient(_ context.Context, config *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.added = append(r.added, config)
@@ -2971,7 +3057,7 @@ func (r *verificationRecorder) SetClientDiscovery(clientID string, _ *schemas.MC
 	r.toolsSet = append(r.toolsSet, clientID)
 }
 
-func (r *verificationRecorder) UpdateMCPClientCredentials(_ context.Context, id string, config *schemas.MCPClientConfig) error {
+func (r *verificationRecorder) UpdateMCPClientCredentials(_ context.Context, id string, config *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !config.PendingVerification {
@@ -3021,15 +3107,18 @@ func newVerificationHandler(t *testing.T, runtime *bifrost.Bifrost) (*MCPHandler
 	t.Cleanup(tokens.Close)
 	provider.SetTokenExchangeIdPResolver(exchangeIdP{tokenEndpoint: tokens.URL})
 	cfg := libtest.FromStore(t, &lib.Config{
-		ConfigStore:        store,
-		ClientConfig:       &configstore.ClientConfig{},
-		MCPConfig:          &schemas.MCPConfig{},
-		OAuthProvider:      provider,
-		MCPHeadersProvider: newTestHeadersProvider(t, store, logger),
+		ConfigStore:              store,
+		ClientConfig:             &configstore.ClientConfig{},
+		MCPConfig:                &schemas.MCPConfig{},
+		OAuthProvider:            provider,
+		MCPHeadersProvider:       newTestHeadersProvider(t, store, logger),
+		MCPPerUserDiscoveryStore: newTestPerUserDiscovery(t, store, logger),
 	})
 	recorder := &verificationRecorder{}
-	h := &MCPHandler{store: cfg, mcpManager: recorder, client: runtime, mcpCredentialCacheManager: &evictionLog{}}
-	h.oauthHandler = NewOAuthHandler(provider, runtime, cfg, recorder)
+	h := &MCPHandler{store: cfg, manager: withEvictions(recorder, &evictionLog{}), client: runtime, governanceManager: pricingOverrideTestGovernanceManager{}}
+	oauthHandler, err := NewOAuthHandler(provider, cfg, recorder)
+	require.NoError(t, err)
+	h.oauthHandler = oauthHandler
 	return h, recorder
 }
 
@@ -3387,7 +3476,7 @@ func TestCompleteMCPClientOAuth_WaitsForTheAdminSignInOnAKeptRegistration(t *tes
 	require.NoError(t, err)
 	oauthRow.Status = "authorized"
 	require.NoError(t, f.store.UpdateOauthConfig(ctx, oauthRow))
-	f.handler.oauthHandler = NewOAuthHandler(f.handler.store.OAuthProvider, nil, f.handler.store, nil)
+	f.handler.oauthHandler = newMCPOAuthHandler(t, f.handler.store.OAuthProvider, f.handler.store)
 	status, _, raw := f.call(t, f.handler.initiateMCPClientVerification)
 	require.Equal(t, fasthttp.StatusOK, status, raw)
 
@@ -3999,7 +4088,7 @@ func TestInitiateMCPClientVerification_RecordedWhenTheReloadAfterTheLinkFails(t 
 	require.NoError(t, err)
 	require.NoError(t, f.store.DB().Model(row).Updates(map[string]any{"pending_oauth_config_json": string(stash), "pending_verification": true}).Error)
 	f.handler.store = libtest.FromStore(t, f.handler.store)
-	f.handler.oauthHandler = NewOAuthHandler(f.handler.store.OAuthProvider, nil, f.handler.store, nil)
+	f.handler.oauthHandler = newMCPOAuthHandler(t, f.handler.store.OAuthProvider, f.handler.store)
 	readsFail := &atomic.Bool{}
 	failReadsWhile(t, f.store.DB(), readsFail)
 	f.handler.store.ConfigStore = oauthLinkReadFailingStore{ConfigStore: f.store, readsFail: readsFail}
@@ -4079,12 +4168,12 @@ type runtimeUpdateFailingManager struct {
 	failed *atomic.Bool
 }
 
-func (m runtimeUpdateFailingManager) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig) error {
+func (m runtimeUpdateFailingManager) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
 	m.failed.Store(true)
 	return errors.New("runtime refused the update")
 }
 
-func (m runtimeUpdateFailingManager) UpdateMCPClientCredentials(context.Context, string, *schemas.MCPClientConfig) error {
+func (m runtimeUpdateFailingManager) UpdateMCPClientCredentials(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
 	m.failed.Store(true)
 	return errors.New("runtime refused the update")
 }
@@ -4125,7 +4214,7 @@ func TestCompleteMCPClientOAuth_BootstrapRollbackFailureIsNotRecordedAsBootstrap
 				ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
 			}))
 			failed := &atomic.Bool{}
-			h.mcpManager = runtimeUpdateFailingManager{verificationRecorder: recorder, failed: failed}
+			h.manager = runtimeUpdateFailingManager{verificationRecorder: recorder, failed: failed}
 			h.store.ConfigStore = rollbackFailingStore{ConfigStore: h.store.ConfigStore, failed: failed}
 
 			var req fasthttp.Request
@@ -4140,6 +4229,102 @@ func TestCompleteMCPClientOAuth_BootstrapRollbackFailureIsNotRecordedAsBootstrap
 			var after map[string]any
 			require.NoError(t, json.Unmarshal(change.After, &after))
 			assert.Equal(t, "credentials_updated", after["outcome"], string(change.After))
+		})
+	}
+}
+
+// runtimeNotLoadedManager applies every runtime update of an MCP client, but reports the saved row
+// as not loaded into memory.
+type runtimeNotLoadedManager struct {
+	*verificationRecorder
+}
+
+// UpdateMCPClient reports the saved row as not loaded.
+func (m runtimeNotLoadedManager) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
+	return savedNotLoadedError()
+}
+
+// UpdateMCPClientCredentials reports the saved row as not loaded.
+func (m runtimeNotLoadedManager) UpdateMCPClientCredentials(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
+	return savedNotLoadedError()
+}
+
+// TestCompleteMCPClientOAuth_SavedButNotLoadedStillSettlesTheSignIn checks that an OAuth completion
+// whose client row is saved but not loaded into memory still runs the writes that settle the
+// sign-in: a client bootstrapped from config.json has its pending verification record cleared, a
+// per-user OAuth client with per_user_discovery on has the admin's sign-in deleted, a per-user OAuth
+// update with shared discovery stores everything verification found and hands it to the runtime,
+// and a shared OAuth update drops the pending client entry it came from. It then answers the
+// saved-but-not-loaded 500 with the completion recorded once.
+func TestCompleteMCPClientOAuth_SavedButNotLoadedStillSettlesTheSignIn(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		authType  schemas.MCPAuthType
+		bootstrap bool // the client row waits for its admin step; otherwise a pending entry updates it
+		reauth    bool // no pending entry either: a signed-in shared client completes a reauthorize
+		perUser   bool
+		outcome   string
+	}{
+		{name: "per-user OAuth bootstrap", authType: schemas.MCPAuthTypePerUserOauth, bootstrap: true, perUser: true, outcome: "bootstrap_verified"},
+		{name: "shared OAuth bootstrap", authType: schemas.MCPAuthTypeOauth, bootstrap: true, outcome: "bootstrap_verified"},
+		{name: "per-user OAuth update with shared discovery", authType: schemas.MCPAuthTypePerUserOauth, outcome: "credentials_updated"},
+		{name: "shared OAuth update", authType: schemas.MCPAuthTypeOauth, outcome: "credentials_updated"},
+		{name: "shared OAuth reauthorize", authType: schemas.MCPAuthTypeOauth, reauth: true, outcome: "reauthorized"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			h, recorder := newVerificationHandler(t, newVerificationRuntime(t))
+			oauthRow := &configtables.TableOauthConfig{
+				ID: "oauth-wiki", ClientID: schemas.NewSecretVar("bifrost"), TokenURL: "https://idp.invalid/token",
+				AuthorizeURL: "https://idp.invalid/authorize", RedirectURI: "http://localhost/api/oauth/callback", Status: "authorized",
+			}
+			require.NoError(t, h.store.ConfigStore.CreateOauthConfig(ctx, oauthRow))
+			client := &schemas.MCPClientConfig{
+				ID: "client-wiki", Name: "wiki", ConnectionType: schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: tc.authType,
+				OauthConfigID: schemas.Ptr("oauth-wiki"), ToolsToExecute: []string{"*"}, PerUserDiscovery: schemas.Ptr(tc.perUser),
+			}
+			if tc.bootstrap {
+				client.PendingOAuthConfig, client.PendingVerification = &schemas.OAuth2Config{}, true
+			}
+			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
+			if !tc.bootstrap && !tc.reauth {
+				require.NoError(t, h.oauthHandler.StorePendingMCPClient("oauth-wiki", *client))
+			}
+			require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
+				ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
+			}))
+			h.manager = withEvictions(runtimeNotLoadedManager{verificationRecorder: recorder}, &evictionLog{})
+
+			var req fasthttp.Request
+			req.Header.SetMethod(fasthttp.MethodPost)
+			rctx := initCtx(&req)
+			rctx.SetUserValue("id", "oauth-wiki")
+			h.completeMCPClientOAuth(rctx)
+
+			stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, "client-wiki")
+			require.NoError(t, err)
+			assert.False(t, stored.PendingVerification, "the client is no longer pending its admin step")
+			pending, err := h.oauthHandler.GetPendingMCPClient("oauth-wiki")
+			require.NoError(t, err)
+			assert.Nil(t, pending, "the pending client entry is dropped")
+			if tc.perUser {
+				staging, err := h.store.ConfigStore.GetSharedOauthTokenByConfigID(ctx, "oauth-wiki")
+				require.NoError(t, err)
+				assert.Nil(t, staging, "the admin's sign-in is deleted")
+			}
+			if tc.authType == schemas.MCPAuthTypePerUserOauth && !tc.perUser {
+				assert.Contains(t, stored.DiscoveredTools, "wiki-search", "the tool list is stored")
+				assert.Equal(t, "Search before you write.", stored.DiscoveredInstructions, "the rest of the discovery is stored")
+				assert.Len(t, stored.DiscoveredPrompts, 1, "the prompts are stored")
+				assert.Equal(t, []string{"client-wiki"}, recorder.toolsSet, "the runtime is handed the discovery")
+			}
+			assert.Equal(t, fasthttp.StatusInternalServerError, rctx.Response.StatusCode(), string(rctx.Response.Body()))
+			assert.Contains(t, string(rctx.Response.Body()), "in database but failed to reload in-memory state")
+			change := requireSingleAuditChange(t, rctx, "mcp_client.oauth_completed")
+			var after map[string]any
+			require.NoError(t, json.Unmarshal(change.After, &after))
+			assert.Equal(t, tc.outcome, after["outcome"], string(change.After))
 		})
 	}
 }

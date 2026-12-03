@@ -170,21 +170,30 @@ type clientGatewayEndpoint struct {
 // cache keep their entries in tables of store's live store, which is required;
 // Close drops them, so a later handler on the same store can create them again.
 func NewClientGatewayHandler(store *lib.Config, tempTokens *temptoken.Service, identityResolver OAuth2IdentityResolver, profiles ...ClientGatewayProfile) (*ClientGatewayHandler, error) {
-	if store == nil || store.LiveStore == nil {
-		return nil, fmt.Errorf("client gateway: %w", livestore.ErrNoLiveStore)
+	if store == nil {
+		return nil, MissingDependency("client gateway", "store")
+	}
+	if store.LiveStore == nil {
+		return nil, MissingDependency("client gateway", "store.LiveStore")
+	}
+	if store.ClientConfig == nil {
+		return nil, MissingDependency("client gateway", "store.ClientConfig")
 	}
 	if len(profiles) == 0 {
 		profiles = clientGatewayProfiles
 	}
 	live := store.LiveStore
+	issuance, err := NewOAuth2IssuanceHandler(store, tempTokens, identityResolver)
+	if err != nil {
+		return nil, fmt.Errorf("client gateway: %w", err)
+	}
 	h := &ClientGatewayHandler{
 		store:            store,
 		live:             live,
-		issuance:         NewOAuth2IssuanceHandler(store, tempTokens, identityResolver),
+		issuance:         issuance,
 		tempTokens:       tempTokens,
 		identityResolver: identityResolver,
 	}
-	var err error
 	if h.deviceAuthLimiter, err = newIPRateLimiter(live, clientGatewayDeviceAuthWindowsTable, clientGatewayDeviceAuthorizationLimit, clientGatewayRateLimitWindow); err != nil {
 		return nil, h.failed(err)
 	}
@@ -313,7 +322,7 @@ func (ep *clientGatewayEndpoint) enabled() bool {
 	ep.store.Mu.RLock()
 	defer ep.store.Mu.RUnlock()
 	cc := ep.store.ClientConfig
-	if cc == nil || !ep.profile.Enabled(cc.OAuth2ServerConfig) {
+	if !ep.profile.Enabled(cc.OAuth2ServerConfig) {
 		return false
 	}
 	issuer := cc.OAuth2ServerConfig.IssuerURL
