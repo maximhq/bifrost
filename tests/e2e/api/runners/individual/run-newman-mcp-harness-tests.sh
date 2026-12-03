@@ -329,7 +329,8 @@ write_config() {
     { "client_id": "pud11-p", "name": "pud11_p", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud11p/mcp", "auth_type": "per_user_headers", "per_user_header_keys": ["x-api-key"], "per_user_discovery": true, "tools_to_execute": ["*"] },
     { "client_id": "set35-c", "name": "set35_c", "endpoint_slug": "set35", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/set35/mcp", "auth_type": "none", "tool_sync_interval": "5s", "tools_to_execute": ["*"], "is_code_mode_client": true, "server_type_on_slug": "disabled" },
     { "client_id": "pud68-o", "name": "pud68_o", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud68/mcp", "auth_type": "per_user_oauth", "per_user_discovery": true, "tools_to_execute": ["*"] }
-  ] },
+  ],
+  "tool_manager_config": { "code_mode_discovery_ranker": { "decision_model": "openai/mock-model", "fallbacks": ["anthropic/mock-model"], "timeout_seconds": 10 } } },
   "providers": {
     "openai": { "keys": [{ "name": "openai-mock", "value": "sk-mock", "models": ["*"], "weight": 1 }],
       "network_config": { "base_url": "http://127.0.0.1:$CHAOS_PORT/s/llm/llm/openai", "max_retries": 0, "default_request_timeout_in_seconds": 30 } },
@@ -356,11 +357,13 @@ start_bifrost() {
     # The admin password and setup token are well-known test values, so the server must not
     # inherit a wider BIFROST_HOST (such as 0.0.0.0) from the caller's environment.
     # AUTH-67: the default AWS credential chain is the fleet's fake account (Pod Identity and STS), never the caller's.
+    # The discovery ranker comes from config.json only; a caller's ranker variables would redirect it.
     AWS_ACCESS_KEY_ID="" AWS_SECRET_ACCESS_KEY="" AWS_ACCESS_KEY="" AWS_SECRET_KEY="" AWS_SESSION_TOKEN="" AWS_PROFILE="" AWS_ROLE_ARN="" AWS_WEB_IDENTITY_TOKEN_FILE="" \
     AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true \
     AWS_CONTAINER_CREDENTIALS_RELATIVE_URI="" AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE="" \
     AWS_CONTAINER_CREDENTIALS_FULL_URI="http://127.0.0.1:$CHAOS_PORT/aws/credentials" AWS_CONTAINER_AUTHORIZATION_TOKEN="chaos-pod-identity" \
     AWS_ENDPOINT_URL_STS="http://127.0.0.1:$CHAOS_PORT/aws/sts" AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=false \
+    BIFROST_CODE_MODE_DISCOVERY_RANKER_URL="" BIFROST_CODE_MODE_DISCOVERY_RANKER_TOKEN_FILE="" BIFROST_CODE_MODE_DISCOVERY_RANKER_DECISION_MODEL="" \
     MCP_E2E_HEADER_KEY="mcp-e2e-header-key" BIFROST_SETUP_TOKEN="$SETUP_TOKEN" BIFROST_HARNESS_CLIENT_METADATA_PRIVATE_ALLOWLIST="127.0.0.1" "$BIFROST_BINARY" --app-dir "$SERVER_DIR" --host 127.0.0.1 --port "$PORT" --log-level info > "$log" 2>&1 &
     SERVER_PID=$!
     local elapsed=0
