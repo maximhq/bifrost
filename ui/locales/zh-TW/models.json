@@ -536,6 +536,7 @@
 		"proxyAlert": "適用於 HTTP 請求以及基於 WebSocket 的 Realtime/Responses 連線。基於 WebRTC 的 Realtime 會話使用不受此代理覆蓋的獨立媒體路徑。",
 		"proxyCaHelp": "用於透過 SSL 攔截代理建立 TLS 連線時信任的 PEM 編碼 CA 證書。也可以使用 <code> env.YOUR_PROXY_CA_CERT_VAR</code>。",
 		"proxyEnvironment": "環境變數",
+		"proxyPool": "代理池",
 		"concurrency": "併發",
 		"bufferSize": "緩衝區大小",
 		"rateLimitingConfiguration": "速率限制配置",

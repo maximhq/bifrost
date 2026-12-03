@@ -536,6 +536,7 @@
 		"proxyAlert": "HTTP 요청 및 WebSocket 기반 실시간/응답 연결에 적용돼요. WebRTC 기반 실시간 세션은 이 프록시에서 다루지 않는 별도의 미디어 경로를 사용해요.",
 		"proxyCaHelp": "SSL 가로채기 프록시를 통한 TLS 연결을 신뢰하는 PEM 인코딩 CA 인증서이에요. <code> env.YOUR_PROXY_CA_CERT_VAR</code>을 사용할 수도 있어요.",
 		"proxyEnvironment": "환경",
+		"proxyPool": "풀",
 		"concurrency": "동시성",
 		"bufferSize": "버퍼 크기",
 		"rateLimitingConfiguration": "속도 제한 구성",

@@ -338,7 +338,7 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 	// those dials either leaks metadata across clients or explodes pool key cardinality.
 	if hasForwardedHeaders {
 		headers := mergeWebSocketHeaders(ctx, wsProvider.WebSocketHeaders(key))
-		upstream, err = bfws.DialUpstream(wsURL, headers, req.Provider, key.ID, proxyConfig)
+		upstream, err = bfws.DialUpstream(ctx, wsURL, headers, req.Provider, key.ID, proxyConfig)
 		if err != nil {
 			logger.Warn("failed to dial upstream WS connection for %s with forwarded headers: %v, falling back to HTTP bridge", req.Provider, err)
 			return false
@@ -354,7 +354,7 @@ func (h *WSResponsesHandler) tryNativeWSUpstream(
 
 		headers := mergeWebSocketHeaders(ctx, wsProvider.WebSocketHeaders(key))
 
-		upstream, err = h.pool.Get(poolKey, headers, proxyConfig)
+		upstream, err = h.pool.Get(ctx, poolKey, headers, proxyConfig)
 		if err != nil {
 			logger.Warn("failed to get upstream WS connection for %s: %v, falling back to HTTP bridge", req.Provider, err)
 			return false
@@ -860,6 +860,11 @@ func createBifrostContextFromHeaders(handlerStore lib.HandlerStore, setupHeaders
 			}
 		}
 		ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, requestHeaders)
+		// The session id is resolved as on HTTP (x-bf-session-id, then the harness's own header),
+		// so a session_sticky proxy pool keeps the session's dials on one exit.
+		if sessionID := lib.ResolveSessionIDFromHeaders(requestHeaders); sessionID != "" {
+			ctx.SetValue(schemas.BifrostContextKeySessionID, sessionID)
+		}
 	}
 
 	if sessionID := lib.ParseSessionIDFromBaggage(setupHeaders.baggage); sessionID != "" {

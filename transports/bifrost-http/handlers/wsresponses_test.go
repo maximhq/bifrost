@@ -453,7 +453,7 @@ func TestEndSessionReleasesThePinnedPoolConnection(t *testing.T) {
 		require.NoError(t, err)
 		session, err := h.sessions.Create(clientConn)
 		require.NoError(t, err)
-		upstream, err := pool.Get(key, nil, nil)
+		upstream, err := pool.Get(context.Background(), key, nil, nil)
 		require.NoError(t, err, "session %d could not borrow: the previous session's connection was never released", i)
 		session.SetUpstream(upstream)
 		h.endSession(clientConn)
