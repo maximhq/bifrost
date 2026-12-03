@@ -25,7 +25,7 @@ The gateway accepts A2A v1. An explicitly incompatible `A2A-Version` is rejected
 
 ## Set the public base URL
 
-Set **External Client URL** to enable Agent Gateway protocol operations. Use Bifrost's public base URL, reachable by your clients and upstream agents. Bifrost uses it for endpoints advertised in served agent cards and for push-notification callback URLs, including behind a reverse proxy.
+Set **External Client URL** to enable Agent Gateway protocol operations. Use Bifrost's public base URL, reachable by your clients and upstream agents. Bifrost uses it for endpoints advertised in served agent cards and for push-notification callback URLs, including behind a reverse proxy. Agents with [per-user OAuth](./authentication#each-caller-signs-in-per-user-oauth) also use it for the redirect URI callers return to after signing in, `<External Client URL>/api/oauth/callback`; changing it after the first sign-in to such an agent requires [re-registering](./authentication#re-register-the-client) those agents' OAuth clients.
 
 When this URL is unset or its reference resolves to an empty value, HTTP agent-card, JSON-RPC, REST, and push-callback endpoints return **503 Service Unavailable**. A2A gRPC operations return **UNAVAILABLE**, even if the gRPC listener is configured. Agent registration, editing, and other management APIs remain available.
 

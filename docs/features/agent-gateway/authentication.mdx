@@ -63,6 +63,7 @@ If the card offers alternatives, select a **Card requirement**. Names joined wit
 | OAuth 2.0 client credentials | Client ID, client secret, token endpoint or discovery information, and any required scopes or resource |
 | No authentication | No runtime credential. Custom TLS can still be configured. |
 | Token exchange (Enterprise) | The identity-provider settings that exchange each caller's identity for a token scoped to the agent. See [Call the agent as the caller](#call-the-agent-as-the-caller-token-exchange). |
+| OAuth (each caller signs in) | Nothing per caller: each caller signs in at the agent's authorization server on first use. Optionally the authorization server's endpoints and a client registered by hand. See [Each caller signs in](#each-caller-signs-in-per-user-oauth). |
 
 ### Additional agent endpoints
 
@@ -362,6 +363,277 @@ These are failed operations in **Agent Logs**, not [authentication refusals](#wh
 - **Push notification config reads are not checked per caller.** Bifrost answers get and list task push notification config from its own records without checking that the caller created the configuration. Any caller allowed to reach the agent who knows a task ID can read its push configurations, including callback URLs.
 - **Clusters.** Upgrade every node before registering a token-exchange agent. A node running an older version does not know the type and fails every call to that agent, without sending anything to it.
 
+## Each caller signs in (per-user OAuth)
+
+With `runtime_auth.type: "per_user_oauth"`, each caller signs in once at the agent's own authorization server. Bifrost stores the token that caller received and sends it as `Authorization: Bearer <caller's token>` on every call that caller makes to the agent, on JSON-RPC, HTTP+JSON and gRPC. Your agent sees each caller's own account, as when they use it directly.
+
+The caller is the Bifrost user the request is authenticated as, or its virtual key when there is no user. A connection belongs to one caller and one agent: a token signed in for one agent is never sent to another, and one caller's token is never sent for another caller.
+
+| Use | When |
+| --- | --- |
+| OAuth 2.0 client credentials | Every caller can reach the agent with the same service identity. |
+| [Token exchange](#call-the-agent-as-the-caller-token-exchange) (Enterprise) | The agent trusts your identity provider, which can issue a token for each caller without any sign-in. |
+| Per-user OAuth | The agent has its own authorization server, such as a SaaS product's, that does not trust your identity provider, so each caller has to sign in to it themselves. |
+
+<Note>
+Per-user OAuth is available for request authentication only: card discovery has no caller to sign in, so `discovery_auth` cannot use it. Callers sign in through Bifrost, so set the Agent Gateway's [public base URL](./configuration#set-the-public-base-url) (`a2a_external_client_url`) first. Connections are stored in the config store, which the Agent Gateway requires.
+</Note>
+
+### Configure per-user OAuth
+
+<Tabs group="config-method">
+<Tab title="Web UI">
+1. In **Agent Gateway**, add or edit an agent and fetch its card.
+2. When the card advertises an OAuth authorization-code flow or an OpenID Connect scheme, **Request authentication** selects **OAuth (each caller signs in)** and fills in the authorization server metadata URL, authorization URL, token URL and scopes from the card. Otherwise, turn on **Configure manually** and choose **OAuth (each caller signs in)**.
+3. The form shows the **Redirect URI** and the **Client metadata document** to register Bifrost with. If it warns that the external URL is not set, set **External Client URL** in **Agent Settings** first.
+4. Leave **Client ID** empty to let Bifrost register itself at the authorization server. Enter a client ID, and a client secret for a confidential client, only for a client you registered by hand.
+5. Save the registration.
+
+<Frame>
+  <img
+    src="/media/agent-gateway/ui-per-user-oauth.png"
+    alt="Request authentication set to OAuth (each caller signs in), showing the redirect URI, client metadata document and authorization server fields"
+    style={{ maxHeight: "440px", maxWidth: "100%", width: "auto", margin: "0 auto" }}
+  />
+</Frame>
+
+On a saved agent, editing these settings shows a warning: saving them asks every caller to sign in to this agent again. **Re-register OAuth client** is shown below the fields; see [Re-register the client](#re-register-the-client).
+
+While per-user OAuth is selected, the same-header option **Use the incoming Bifrost authentication** is not available, so the caller's Bifrost credential never replaces their signed-in token.
+</Tab>
+<Tab title="API">
+Send the block in `runtime_auth` on `POST /api/agents` or `PUT /api/agents/{name}`. Updates replace the registration, including `runtime_auth`. Every field of `per_user_oauth` is optional, so `"per_user_oauth": {}` or no block at all lets Bifrost discover the authorization server from the agent and register itself.
+
+```bash
+curl -X POST http://localhost:8080/api/agents \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "travel-agent",
+    "agent_card_url": "https://travel.example.com/.well-known/agent-card.json",
+    "enabled": true,
+    "runtime_auth": {
+      "type": "per_user_oauth",
+      "per_user_oauth": {
+        "authorization_server_metadata_url": "https://auth.travel.example.com/.well-known/oauth-authorization-server",
+        "scopes": ["trips.read"]
+      }
+    }
+  }'
+```
+
+Responses mask `client_id` and `client_secret` as `<REDACTED>`. Send a masked value back on an update to keep the stored one. Secrets are encrypted at rest.
+</Tab>
+<Tab title="config.json">
+```json
+{
+  "client": {
+    "a2a_external_client_url": "https://bifrost.example.com"
+  },
+  "agents": [
+    {
+      "name": "travel-agent",
+      "agent_card_url": "https://travel.example.com/.well-known/agent-card.json",
+      "runtime_auth": {
+        "type": "per_user_oauth",
+        "per_user_oauth": {
+          "authorization_server_metadata_url": "https://auth.travel.example.com/.well-known/oauth-authorization-server",
+          "scopes": ["trips.read"]
+        }
+      }
+    }
+  ]
+}
+```
+
+With a client registered by hand at the authorization server:
+
+```json
+"per_user_oauth": {
+  "authorize_url": "https://auth.travel.example.com/authorize",
+  "token_url": "https://auth.travel.example.com/token",
+  "client_id": "env.TRAVEL_OAUTH_CLIENT_ID",
+  "client_secret": "env.TRAVEL_OAUTH_CLIENT_SECRET",
+  "scopes": ["trips.read"]
+}
+```
+
+An invalid block skips the agent at startup with a log naming it.
+</Tab>
+<Tab title="Helm">
+Agent entries use the config.json field names unchanged.
+
+```yaml
+bifrost:
+  client:
+    a2aExternalClientUrl: https://bifrost.example.com
+  agents:
+    - name: travel-agent
+      agent_card_url: https://travel.example.com/.well-known/agent-card.json
+      runtime_auth:
+        type: per_user_oauth
+        per_user_oauth:
+          authorization_server_metadata_url: https://auth.travel.example.com/.well-known/oauth-authorization-server
+          scopes:
+            - trips.read
+```
+</Tab>
+</Tabs>
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `authorization_server_metadata_url` | string | Authorization server metadata (RFC 8414) that endpoints left out are read from. A URL in the RFC 8414 or OpenID Connect well-known form must return metadata for the issuer it names. Without it, Bifrost discovers the authorization server from the agent's endpoint (RFC 9728, RFC 8414). |
+| `authorize_url` | string | Authorization endpoint. Overrides the discovered one. |
+| `token_url` | string | Token endpoint. Overrides the discovered one. |
+| `registration_url` | string | Dynamic Client Registration endpoint (RFC 7591). Overrides the discovered one. |
+| `client_id` | string | A client registered by hand. Leave empty to let Bifrost register itself. Supports `env.` and `vault.` references. |
+| `client_secret` | string | Secret of a confidential client. Requires `client_id`. Supports `env.` and `vault.` references. |
+| `scopes` | array of strings | Scopes to request. When omitted and the endpoints are discovered, Bifrost requests the scopes the authorization server advertises. |
+| `resource` | string | Resource indicator (RFC 8707) sent with the sign-in. |
+| `use_client_metadata_document` | boolean | Register with Bifrost's client metadata document even when the authorization server does not advertise support. Cannot be combined with `client_id`. |
+
+URLs must be absolute HTTP or HTTPS URLs without user info or a fragment, and scopes cannot be empty or contain whitespace.
+
+Bifrost refuses to create or update an agent with per-user OAuth when:
+
+- `discovery_auth` uses `per_user_oauth`;
+- `forward_accepted_credential_overrides_auth` is `true`, since the caller's credential would replace their signed-in token;
+- `client_secret` is set without `client_id`, or `use_client_metadata_document` is `true` together with `client_id`;
+- a `per_user_oauth` block is sent with another `type`.
+
+### Register Bifrost at the authorization server
+
+The authorization server sends each caller back to Bifrost after they sign in, at this redirect URI:
+
+```text
+<a2a_external_client_url>/api/oauth/callback
+```
+
+`a2a_external_client_url` is used exactly as set. If Bifrost is served under `server.base_path`, include the prefix, for example `https://bifrost.example.com/bifrost`, which makes the redirect URI `https://bifrost.example.com/bifrost/api/oauth/callback`.
+
+Bifrost prepares its client at the first sign-in to the agent and reuses it for every caller after that. Without a `client_id`, it registers itself in this order:
+
+1. **Client ID Metadata Document**, when the authorization server advertises support for it or `use_client_metadata_document` is `true`. The client ID is the URL of Bifrost's document, `<a2a_external_client_url>/api/oauth/agent-client-metadata.json`, which Bifrost serves without authentication under the client name `Bifrost Agent Gateway`. The authorization server fetches it, so the URL must be public HTTPS.
+2. **Dynamic Client Registration**, when the authorization server has a registration endpoint (discovered, or set with `registration_url`). Bifrost registers as `Bifrost Agent Gateway` with the redirect URI above.
+3. Otherwise the sign-in cannot start. Register a client by hand with the redirect URI above and set `client_id`, plus `client_secret` for a confidential client.
+
+A `client_id` you set is always used as entered.
+
+### Sign in
+
+The first call a caller makes without a usable token is not sent to the agent. Bifrost starts that caller's sign-in and answers with the native A2A `Unauthenticated` error:
+
+| Binding | Error |
+| --- | --- |
+| JSON-RPC | code `-31401` |
+| HTTP+JSON | `401 UNAUTHENTICATED` |
+| gRPC | `UNAUTHENTICATED` |
+
+The message is `sign in to agent <name> to continue: open the sign-in link in this error's details`. The link itself is never in the message: it is in the error's `ErrorInfo` detail, under the metadata key `authorizationUrl`, next to `agent`. For example, over JSON-RPC (abridged):
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "error": {
+    "code": -31401,
+    "message": "sign in to agent travel-agent to continue: open the sign-in link in this error's details",
+    "data": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "reason": "UNAUTHENTICATED",
+        "domain": "a2a-protocol.org",
+        "metadata": {
+          "agent": "travel-agent",
+          "authorizationUrl": "https://bifrost.example.com/workspace/mcp-sessions/auth?flow=<flow-id>"
+        }
+      }
+    ]
+  }
+}
+```
+
+Over HTTP+JSON the same `ErrorInfo` is in `error.details`, and over gRPC in the status details. Show the link to the caller. It opens a Bifrost page that names the agent and sends the caller to the authorization server. After the sign-in, Bifrost stores the token for that caller, and the caller retries their request.
+
+- The link is valid for 15 minutes. Calls made before the caller signs in reuse the same pending sign-in rather than starting another.
+- A link for a virtual key carries a short-lived token in its `#t=` fragment when [`mcp_enable_temp_token_auth`](/mcp/auth/overview#the-mcp_enable_temp_token_auth-toggle) is on, so it can be opened without a dashboard session. A link for a user never does: the user signs in to Bifrost first, and only that user can finish it.
+- **Agent Logs** record the error message, never the link.
+
+Other cases fail before any sign-in starts:
+
+| Cause | A2A error | Message |
+| --- | --- | --- |
+| The request has neither a Bifrost user nor a virtual key | `Unauthenticated` | `agent <name> needs each caller to sign in: send a virtual key or sign in to Bifrost, then retry` |
+| `a2a_external_client_url` is not set | `Internal` | `agent <name> needs callers to sign in, but this gateway has no external URL to receive the sign-in` |
+| Bifrost's client was registered for another redirect URI | `Internal` | `the OAuth client for agent <name> was registered for a different Bifrost URL: an admin must re-register it` |
+| Discovery or client registration failed | `Internal` | `the sign-in to agent <name> could not be started: the gateway logs say why` |
+
+`Internal` is JSON-RPC `-32603`, HTTP+JSON `500 INTERNAL` and gRPC `INTERNAL`.
+
+### Refresh and rejected tokens
+
+Before a call, an expired token is refreshed with its refresh token. A token that has expired with no refresh token asks the caller to sign in again.
+
+If the agent answers `401`, Bifrost does not retry the request. For that caller's token:
+
+- if it was last refreshed, or signed in, more than 60 seconds ago and has a refresh token, it is refreshed once, and the next call uses the new token;
+- otherwise it is marked `needs_reauth`, and the caller's next call returns the sign-in error.
+
+If the caller's stored token already changed after the request was sent, for example because another call refreshed it, Bifrost only drops its cached copy.
+
+### Changing the settings
+
+A registration write clears what the agent's previous settings prepared:
+
+| Change | Prepared client and pending sign-ins | Callers' connections |
+| --- | --- | --- |
+| Any `per_user_oauth` field changes | Deleted | Kept, marked `needs_reauth`: each caller signs in again |
+| The agent card URL changes | Deleted | Deleted |
+| `runtime_auth.type` changes from `per_user_oauth` | Deleted | Deleted |
+| The agent is deleted | Deleted | Deleted |
+| Nothing in `per_user_oauth` or the card URL changes | Kept | Kept |
+
+### Re-register the client
+
+Bifrost keeps the client it prepared until a registration write or a re-register replaces it. After `a2a_external_client_url` changes, or the authorization server forgets the client, re-register the agent:
+
+- **Dashboard**: in the agent's sheet, select **Re-register OAuth client** and confirm.
+- **API**: `POST /api/agents/{name}/oauth/reregister`.
+
+Re-registering deletes the prepared client and the pending sign-ins and marks every connection to the agent `needs_reauth`. The next sign-in prepares a client for the current URL. Until then, a sign-in after the external URL changed fails with `an admin must re-register it`.
+
+| Status | Meaning |
+| --- | --- |
+| `204` | Re-registered |
+| `404` | `Agent not found, or it does not use per-user OAuth` |
+| `500` | `Failed to re-register the agent's OAuth client`, or `The agent's OAuth client was reset in database but failed to reload in-memory state` |
+
+### Manage connections
+
+Open **Agents → Agent Connections** to see each connection a user or virtual key holds to a per-user OAuth agent, and the sign-ins in progress. Filter by agent and status (**Active**, **Needs reconnect**, **Sign-in pending**). **Reconnect** starts a new sign-in for a connection, which replaces its token when it completes; a user's connection can be reconnected only by that user. **Revoke** deletes the stored token and the pending sign-ins for it, and **Cancel sign-in** ends a sign-in in progress.
+
+<Frame>
+  <img
+    src="/media/agent-gateway/ui-agent-connections.png"
+    alt="Agent Connections page listing connections with their owner, status, scopes, and reconnect and revoke actions"
+    style={{ maxHeight: "440px", maxWidth: "100%", width: "auto", margin: "0 auto" }}
+  />
+</Frame>
+
+A sign-in completed from a dashboard session returns to this page. Without a dashboard session, the caller lands on a page telling them to close the tab and retry their request.
+
+| Method and path | What it does |
+| --- | --- |
+| `GET /api/agents/connections` | Lists connections, then the pending sign-ins of owners without a connection, newest first. Filters: `agent`, `auth_mode` (`user` or `vk`), `user_id`, `virtual_key_id` and `status` (`active`, `needs_reauth`, `pending`), each repeatable or comma-separated. Paged with `limit` (1 to 200, default 50) and `offset`. |
+| `POST /api/agents/connections/connect` | Starts the signed-in user's own sign-in to `agent_name`, or reuses their pending one, and returns `flow_id` and `authorize_url`, the authorization server URL to open. |
+| `POST /api/agents/connections/{id}/reauth` | Starts a new sign-in for a connection and returns `flow_id` and `authorize_url`. |
+| `DELETE /api/agents/connections/{id}` | Revokes a connection, with its pending sign-ins, or cancels a pending sign-in. Answers `204`. A user can always revoke their own; another user's answers `403` `You can only revoke your own agent connections.` unless the deployment allows it, as OSS does. |
+
+Each listed row has a `kind` of `connection` or `sign_in`, and `can_reconnect` and `can_revoke` say what the caller may do with it.
+
+<Note>
+Connecting from the dashboard's **Home** tab before a first call is a Bifrost Enterprise feature. `POST /api/agents/connections/connect` needs a signed-in user who may call the agent; OSS grants agents to virtual keys only, so on OSS it answers `403` without a signed-in user and `404` otherwise. Virtual-key callers sign in through the link in the error.
+</Note>
+
 <span id="forward-bifrost-authentication" />
 
 ## Forward the caller's Bifrost authentication
@@ -481,7 +753,7 @@ Expand **TLS and certificates** for card authentication or request authenticatio
 TLS settings here configure Bifrost's upstream connections. They do not configure the certificate clients use to connect to Bifrost.
 
 <Accordion title="OAuth requirements and discovery">
-Agent authentication supports the shared OAuth client-credentials grant. Interactive sign-in and per-user OAuth consent are not part of agent registration.
+The **OAuth 2.0 client credentials** type uses the shared OAuth client-credentials grant. For an interactive sign-in by each caller, use [per-user OAuth](#each-caller-signs-in-per-user-oauth) instead.
 
 Bifrost sends the client ID and secret in the token request form, then uses the returned access token as a Bearer credential. Your authorization server must accept this client-authentication method. Configure scopes and resource when your authorization server requires them.
 
@@ -559,6 +831,8 @@ Agent registrations are reconciled at startup. Keep the complete registration, i
 | Card fetch fails | Card URL, card credentials, and the card connection's TLS settings. Runtime credentials do not authenticate this fetch. |
 | Card loads but requests are unauthorized upstream | Request authentication, selected card requirement, and the same-header forwarding policy. |
 | Token-exchange calls fail with `Unauthenticated`, `Unauthorized` or `Internal` | The caller's identity token or Bifrost sign-in, and the identity provider setup. See [token exchange errors](#errors). |
+| Per-user OAuth calls fail with `Unauthenticated` | The caller has not signed in, or must sign in again: open the link in the error's details. See [Sign in](#sign-in). |
+| Per-user OAuth sign-in fails with `an admin must re-register it` | `a2a_external_client_url` changed after Bifrost registered its client. [Re-register the client](#re-register-the-client). |
 | Registration reports a requirement mismatch | Refetch the card and choose a complete requirement, or deliberately configure authentication manually. |
 | LLM or MCP logs show a service key | Confirm your server reuses the forwarded caller credential instead of its shared service key. |
 | Bifrost refuses the caller | Check the client's Bifrost credential and [agent access](/features/agent-gateway/access-control). The refusal appears in Agent Logs with its reason. |

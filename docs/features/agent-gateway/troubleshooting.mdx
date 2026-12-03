@@ -88,6 +88,12 @@ Use **Configure manually** under request authentication. Supply the credential y
 
 If forwarding and runtime authentication use the same header, choose which value should win. See [header collisions](./authentication#if-both-use-the-same-header).
 
+## A caller is asked to sign in to an agent
+
+The agent uses [per-user OAuth](./authentication#each-caller-signs-in-per-user-oauth). The `Unauthenticated` error carries the sign-in link in its `ErrorInfo` detail under `authorizationUrl`, not in its message. The caller opens it, signs in at the agent's authorization server, and retries. Check **Agents → Agent Connections** for the caller's connection: **Needs reconnect** means the caller has to sign in again, for example after the agent rejected their token or its sign-in settings changed.
+
+If the sign-in itself fails with `an admin must re-register it`, the gateway's **External Client URL** changed after Bifrost registered its client at the authorization server. [Re-register the client](./authentication#re-register-the-client). If it fails with `this gateway has no external URL to receive the sign-in`, set **External Client URL** in **Agent Settings**.
+
 ## The task failed but the request succeeded
 
 An A2A task's state and a gateway operation's status describe different outcomes. Open the conversation, read the failed or rejected task's status message, then inspect its correlated LLM and MCP logs. Task-state filters apply where the row records a state; a SendMessage operation can expose the state only in its returned task payload.
