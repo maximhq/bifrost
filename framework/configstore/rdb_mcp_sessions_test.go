@@ -359,6 +359,44 @@ func TestGetOauthUserSessionByModeIdentityAndMCPClient_AdminMode(t *testing.T) {
 	require.Equal(t, "flow-session-1", got.ID)
 }
 
+func TestGetOauthUserSessionByModeIdentityAndMCPClient_PrefersPendingOverClaiming(t *testing.T) {
+	store := setupMCPSessionsTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	userID := "user-1"
+
+	client1 := &tables.TableMCPClient{ClientID: "mcp-1", Name: "MCP One", EndpointSlug: "mcp-1", ConnectionType: "stdio"}
+	require.NoError(t, store.DB().WithContext(ctx).Create(client1).Error)
+
+	claiming := &tables.TableMCPOauthFlow{
+		ID:            "flow-claiming",
+		State:         "state-claiming",
+		MCPClientID:   "mcp-1",
+		OauthConfigID: "cfg-1",
+		FlowMode:      "user",
+		UserID:        &userID,
+		Status:        "claiming",
+		ExpiresAt:     now.Add(10 * time.Minute),
+	}
+	pending := &tables.TableMCPOauthFlow{
+		ID:            "flow-pending",
+		State:         "state-pending",
+		MCPClientID:   "mcp-1",
+		OauthConfigID: "cfg-1",
+		FlowMode:      "user",
+		UserID:        &userID,
+		Status:        "pending",
+		ExpiresAt:     now.Add(5 * time.Minute),
+	}
+	require.NoError(t, store.DB().WithContext(ctx).Create(claiming).Error)
+	require.NoError(t, store.DB().WithContext(ctx).Create(pending).Error)
+
+	got, err := store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeUser, userID, "mcp-1")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, "flow-pending", got.ID)
+}
+
 // TestGetOauthFlowByID covers GetOauthUserSessionByID's admin-mode
 // counterpart, pinning the security boundary it exists for: a
 // caller-supplied ID must only ever resolve a flow_mode='admin' row through

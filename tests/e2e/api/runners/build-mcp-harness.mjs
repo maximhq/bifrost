@@ -12406,6 +12406,76 @@ const AUTH67 = folder("AUTH-67 AWS SigV4 (IAM) auth", "Setup: Bifrost's default 
   deleteClient("AUTH-67", "auth67-p"), deleteClient("AUTH-67", "auth67-r"), deleteClient("AUTH-67", "auth67-o"),
 ]);
 
+const sameFlowCreds = (p, prefix) => [
+  QS_FN,
+  `var u = pm.response.json().authorize_url, q = qs(u);`,
+  `pm.expect(q.state, 'state').to.equal(pm.collectionVariables.get(${lit(prefix + "_st")}));`,
+  `pm.expect(q.code_challenge, 'code_challenge').to.equal(pm.collectionVariables.get(${lit(prefix + "_cc")}));`,
+];
+const saveFlowCreds = (prefix) => [
+  QS_FN,
+  `var q = qs(pm.response.json().authorize_url);`,
+  `pm.collectionVariables.set(${lit(prefix + "_st")}, q.state || '');`,
+  `pm.collectionVariables.set(${lit(prefix + "_cc")}, q.code_challenge || '');`,
+];
+
+const AUTH68 = folder("AUTH-68 Repeated per-user OAuth start preserves pending flow credentials while admin reauthorize rotates", `Setup: ${PU_TEXT(true)}; ${PU_SERVER_TEXT("auth68")}, verified as admin; two VKs granted every tool of auth68 and a session caller auth68-sess1.`, [
+  ...puConfig("AUTH-68", true),
+  ...puConnect("AUTH-68", "auth68"),
+  puVK("AUTH-68", "first", "auth68", "auth68_vk1"),
+  puVK("AUTH-68", "second", "auth68", "auth68_vk2"),
+
+  // Session mode: repeated start while consent is open preserves flow_id, temp-token link, expires_at, state, and PKCE challenge.
+  execTool("AUTH-68", "session mode: first execute opens a flow with temp token", "auth68-echo_tool", [A.status(400), authFlow("auth68", { saveAs: "auth68_sf", tempToken: true })], { session: "auth68-sess1" }),
+  flowDetail("AUTH-68", "session mode: record initial expires_at", "auth68_sf", [A.status(200), A.jsonEquals("flow_mode", "session"), A.jsonEquals("status", "pending"), A.custom("save expires_at", ["pm.collectionVariables.set('auth68_s_exp', pm.response.json().expires_at || '');"])], TT("auth68_sf")),
+  flowStart("AUTH-68", "session mode: first start returns authorize_url", "auth68_sf", [A.status(200), startUrl("auth68"), A.custom("save state and code_challenge", saveFlowCreds("auth68_s"))], TT("auth68_sf")),
+  execTool("AUTH-68", "session mode: repeated execute while pending reuses the flow", "auth68-echo_tool", [A.status(400), authFlow("auth68", { sameAs: "auth68_sf", tempToken: true })], { session: "auth68-sess1" }),
+  flowDetail("AUTH-68", "session mode: expires_at is unchanged after repeated start", "auth68_sf", [A.status(200), A.custom("expires_at preserved", ["pm.expect(pm.response.json().expires_at).to.equal(pm.collectionVariables.get('auth68_s_exp'));"])], TT("auth68_sf")),
+  flowStart("AUTH-68", "session mode: second start returns the same state and code_challenge", "auth68_sf", [A.status(200), startUrl("auth68"), A.custom("state and code_challenge preserved", sameFlowCreds("auth68", "auth68_s"))], TT("auth68_sf")),
+  consentAs("AUTH-68", "session mode: consent as alice on preserved flow", "auth68_sf", "alice"),
+  followCallback("AUTH-68", "session mode: first callback completes sign-in", "auth68_sf", [A.status(302), locationEnds(PU_SUCCESS)]),
+  followCallback("AUTH-68", "session mode: replaying callback fails (single-use)", "auth68_sf", [A.status(302), locationEnds("/workspace/mcp-registry/oauth-callback?status=failed&error=OAuth+authentication+failed."), A.custom("response body diagnostic on failure", ["var loc = pm.response.headers.get('Location') || ''; pm.expect(loc.slice(-'/workspace/mcp-registry/oauth-callback?status=failed&error=OAuth+authentication+failed.'.length), 'Location: ' + loc + ' body: ' + pm.response.text()).to.equal('/workspace/mcp-registry/oauth-callback?status=failed&error=OAuth+authentication+failed.');"])]),
+  execTool("AUTH-68", "session mode: execute succeeds after sign-in", "auth68-echo_tool", [A.status(200)], { session: "auth68-sess1" }),
+
+  // VK mode: repeated start preserves credentials and isolates across distinct VKs.
+  execTool("AUTH-68", "VK mode: first execute for VK1 opens a flow with temp token", "auth68-echo_tool", [A.status(400), authFlow("auth68", { saveAs: "auth68_vf1", tempToken: true })], vkExec("auth68_vk1")),
+  flowDetail("AUTH-68", "VK mode: record VK1 expires_at", "auth68_vf1", [A.status(200), A.jsonEquals("flow_mode", "vk"), A.jsonEquals("status", "pending"), A.custom("save expires_at", ["pm.collectionVariables.set('auth68_v_exp', pm.response.json().expires_at || '');"])], TT("auth68_vf1")),
+  flowStart("AUTH-68", "VK mode: first start for VK1", "auth68_vf1", [A.status(200), startUrl("auth68"), A.custom("save state and code_challenge", saveFlowCreds("auth68_v"))], TT("auth68_vf1")),
+  execTool("AUTH-68", "VK mode: repeated execute for VK1 reuses the flow", "auth68-echo_tool", [A.status(400), authFlow("auth68", { sameAs: "auth68_vf1", tempToken: true })], vkExec("auth68_vk1")),
+  flowDetail("AUTH-68", "VK mode: VK1 expires_at is unchanged", "auth68_vf1", [A.status(200), A.custom("expires_at preserved", ["pm.expect(pm.response.json().expires_at).to.equal(pm.collectionVariables.get('auth68_v_exp'));"])], TT("auth68_vf1")),
+  flowStart("AUTH-68", "VK mode: second start for VK1 returns the same state and code_challenge", "auth68_vf1", [A.status(200), startUrl("auth68"), A.custom("state and code_challenge preserved", sameFlowCreds("auth68", "auth68_v"))], TT("auth68_vf1")),
+  execTool("AUTH-68", "VK mode: VK2 opens an isolated flow", "auth68-echo_tool", [A.status(400), keepFlow("auth68_vf2", "auth68_vf1"), authFlow("auth68", { saveAs: "auth68_vf2", tempToken: true })], vkExec("auth68_vk2")),
+  flowDetail("AUTH-68", "VK mode: VK2 temp token is rejected on VK1's flow", "auth68_vf1", [A.status(401), errorCode("temp_token_rejected")], TT("auth68_vf2")),
+  consentAs("AUTH-68", "VK mode: consent as bob on VK1's flow", "auth68_vf1", "bob"),
+  followCallback("AUTH-68", "VK mode: callback completes VK1 sign-in", "auth68_vf1", [A.status(302), locationEnds(PU_SUCCESS)]),
+  execTool("AUTH-68", "VK mode: VK1 execute succeeds after sign-in", "auth68-echo_tool", [A.status(200)], vkExec("auth68_vk1")),
+  execTool("AUTH-68", "VK mode: VK2 remains unauthenticated", "auth68-echo_tool", [A.status(400), keepFlow("auth68_vf2_after")], vkExec("auth68_vk2")),
+  mockGet("AUTH-68", "auth68", "only alice and bob calls reached upstream", [identityCallsAre({ alice: 1, bob: 1 }), noIdentity("admin")]),
+
+  // Admin mode: repeated reauthorize still rotates state and PKCE challenge.
+  request("AUTH-68", "admin mode: first reauthorize records state and code_challenge", "POST", "/api/mcp/client/auth68-u/reauthorize", {
+    asserts: [A.status(200), A.custom("save admin state and code_challenge", saveFlowCreds("auth68_a"))],
+  }),
+  request("AUTH-68", "admin mode: repeated reauthorize rotates state and code_challenge", "POST", "/api/mcp/client/auth68-u/reauthorize", {
+    asserts: [A.status(200), A.custom("state and code_challenge rotated", [
+      QS_FN,
+      "var q = qs(pm.response.json().authorize_url);",
+      "pm.expect(q.state, 'state').to.not.equal(pm.collectionVariables.get('auth68_a_st'));",
+      "pm.expect(q.code_challenge, 'code_challenge').to.not.equal(pm.collectionVariables.get('auth68_a_cc'));",
+    ])],
+    extraTests: ["pm.collectionVariables.set('auth68_au', pm.response.json().authorize_url);"],
+  }),
+  consentAs("AUTH-68", "admin mode: consent as admin on rotated flow", "auth68", "admin"),
+  followCallback("AUTH-68", "admin mode: follow callback", "auth68", callbackSuccess()),
+  completeOAuth("AUTH-68", "admin mode: complete OAuth", "auth68", [A.status(200)]),
+  getClient("AUTH-68", "auth68-u", "client remains healthy after admin reauthorize", [clientState("healthy"), credStatus("active")]),
+
+  deleteClient("AUTH-68", "auth68-u"),
+  vkDelete("AUTH-68", "teardown: delete VK1", "auth68_vk1"),
+  vkDelete("AUTH-68", "teardown: delete VK2", "auth68_vk2"),
+  restoreConfig("AUTH-68"),
+]);
+
 // ================================================================ PUD on 2026-07-28, upstream failures, Bifrost tokens and injected tools
 
 // waitAcked polls driven clients, 250ms apart for up to 10s each, until each has its subscriptions/acknowledged.
@@ -14016,7 +14086,7 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
