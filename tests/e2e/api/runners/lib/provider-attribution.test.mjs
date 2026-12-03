@@ -116,6 +116,7 @@ test("UncensoredLabs rows stay with uncensoredlabs even when model ids contain d
   assert.strictEqual(providerOfLogLine("post http://localhost:8080/v1/chat/completions [200 ok]", folder, withUncensoredLabs), "uncensoredlabs");
   assert.strictEqual(withUncensoredLabs("/v1/chat/completions - uncensoredlabs/deepseek-v4.1-flash-fast"), "uncensoredlabs");
   assert.strictEqual(withUncensoredLabs("/v1/chat/completions - deepseek/deepseek-chat"), "deepseek");
+  assert.strictEqual(withUncensoredLabs("/v1/chat/completions - openai/gpt-4o-mini mentioning uncensoredlabs"), "openai");
 });
 
 console.log(`\n${passed} passed`);
