@@ -329,31 +329,12 @@ func (c *TokenExchangeConfig) Validate() error {
 	return c.ValidateProfile()
 }
 
-// TokenExchangeTargetKind names what a delegated token exchange is made for.
-// It scopes every cached exchange result, so an MCP client and an agent that
-// share an ID never share a token.
-type TokenExchangeTargetKind string
-
-const (
-	TokenExchangeTargetMCPClient TokenExchangeTargetKind = "mcp_client"
-	TokenExchangeTargetAgent     TokenExchangeTargetKind = "agent"
-)
-
-// Label names a target of this kind in error messages, as "MCP client <name>"
-// or "agent <name>".
-func (k TokenExchangeTargetKind) Label(name string) string {
-	if k == TokenExchangeTargetAgent {
-		return "agent " + name
-	}
-	return "MCP client " + name
-}
-
 // TokenExchangeTarget is one upstream a delegated token exchange is made for:
 // its kind and ID scope the cached results, Name labels errors, and Config says
 // what to exchange for. RequirePublicTarget restricts the exchange's outbound
 // calls to public addresses.
 type TokenExchangeTarget struct {
-	Kind                TokenExchangeTargetKind
+	Kind                UpstreamKind
 	ID                  string
 	Name                string
 	Config              *TokenExchangeConfig

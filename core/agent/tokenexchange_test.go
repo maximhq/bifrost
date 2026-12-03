@@ -352,7 +352,7 @@ func TestTokenExchangeTargetIsTheAgent(t *testing.T) {
 		config := runtimeConfigFromRegistration(schemas.AgentRegistration{Name: "billing", RuntimeAuth: auth, RequirePublicTarget: requirePublic})
 
 		require.Equal(t, schemas.TokenExchangeTarget{
-			Kind: schemas.TokenExchangeTargetAgent, ID: "billing", Name: "billing", Config: auth.TokenExchange, RequirePublicTarget: requirePublic,
+			Kind: schemas.UpstreamKindAgent, ID: "billing", Name: "billing", Config: auth.TokenExchange, RequirePublicTarget: requirePublic,
 		}, config.tokenExchangeTarget())
 	}
 }
@@ -537,7 +537,7 @@ func TestUpstreamUnauthorizedEvictsTheExchangedTokenWithoutRetry(t *testing.T) {
 			exchanges, _, evicted := exchanger.take()
 			require.Len(t, exchanges, 1, "the request is not retried")
 			require.Len(t, evicted, 1)
-			require.Equal(t, schemas.TokenExchangeTarget{Kind: schemas.TokenExchangeTargetAgent, ID: "tasks", Name: "tasks", Config: evicted[0].Config}, evicted[0])
+			require.Equal(t, schemas.TokenExchangeTarget{Kind: schemas.UpstreamKindAgent, ID: "tasks", Name: "tasks", Config: evicted[0].Config}, evicted[0])
 			require.Equal(t, "api://agent", evicted[0].Config.Audience)
 			if test.wrap == nil {
 				require.Len(t, upstream.take(), 1)

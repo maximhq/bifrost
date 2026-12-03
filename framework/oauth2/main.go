@@ -2175,7 +2175,7 @@ func (p *OAuth2Provider) CompleteUserOAuthFlow(ctx context.Context, state string
 // lookups are never cached, so a caller completing OAuth (or a token being
 // reactivated) becomes visible on the very next call.
 func (p *OAuth2Provider) GetUserAccessTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (string, error) {
-	key := userTokenCacheKey(mode, identity, schemas.TokenExchangeTargetMCPClient, mcpClientID, "")
+	key := userTokenCacheKey(mode, identity, schemas.UpstreamKindMCPClient, mcpClientID, "")
 	if cached, ok := p.userTokens.Get(key); ok {
 		return cached.accessToken, nil
 	}
@@ -2228,7 +2228,7 @@ func (p *OAuth2Provider) EvictUserToken(mode schemas.MCPAuthMode, identity, mcpC
 	if p == nil {
 		return
 	}
-	p.userTokens.Evict(userTokenCacheKey(mode, identity, schemas.TokenExchangeTargetMCPClient, mcpClientID, ""))
+	p.userTokens.Evict(userTokenCacheKey(mode, identity, schemas.UpstreamKindMCPClient, mcpClientID, ""))
 }
 
 // EvictUserTokenByID drops the cached access token backed by the given token
@@ -2432,7 +2432,7 @@ func (p *OAuth2Provider) EvictUserTokensByMCPClient(mcpClientID string) {
 	if p == nil {
 		return
 	}
-	p.evictTarget(schemas.TokenExchangeTargetMCPClient, mcpClientID)
+	p.evictTarget(schemas.UpstreamKindMCPClient, mcpClientID)
 }
 
 // EvictUserTokensByAgent drops every token exchanged for the named agent,
@@ -2444,11 +2444,11 @@ func (p *OAuth2Provider) EvictUserTokensByAgent(name string) {
 	if p == nil {
 		return
 	}
-	p.evictTarget(schemas.TokenExchangeTargetAgent, name)
+	p.evictTarget(schemas.UpstreamKindAgent, name)
 }
 
 // evictTarget drops everything cached for one target.
-func (p *OAuth2Provider) evictTarget(kind schemas.TokenExchangeTargetKind, id string) {
+func (p *OAuth2Provider) evictTarget(kind schemas.UpstreamKind, id string) {
 	p.userTokens.EvictByTarget(kind, id)
 	p.idjagGrants.evictByTarget(kind, id)
 	p.resourceEndpointsFor(kind).Delete(id)

@@ -533,7 +533,7 @@ func validateExchangeClient(config *schemas.MCPClientConfig) error {
 // validateExchangeTarget guards the invariants the create/update path
 // enforces, so a stale or hand-built config fails cleanly here too.
 func validateExchangeTarget(target schemas.TokenExchangeTarget) error {
-	if target.Kind != schemas.TokenExchangeTargetMCPClient && target.Kind != schemas.TokenExchangeTargetAgent {
+	if target.Kind != schemas.UpstreamKindMCPClient && target.Kind != schemas.UpstreamKindAgent {
 		return fmt.Errorf("token exchange target kind %q is not supported", target.Kind)
 	}
 	if target.ID == "" {

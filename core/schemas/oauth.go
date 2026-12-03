@@ -263,3 +263,39 @@ func IsHTTPSOrLoopbackURL(raw string) bool {
 	}
 	return false
 }
+
+// UpstreamKind names the kind of upstream a Bifrost-held OAuth credential is
+// for. It scopes stored and cached credentials, so an MCP client and an agent
+// that share an ID never share a token.
+type UpstreamKind string
+
+const (
+	UpstreamKindMCPClient UpstreamKind = "mcp_client"
+	UpstreamKindAgent     UpstreamKind = "agent"
+)
+
+// Label names an upstream of this kind in error messages, as
+// "MCP client <name>" or "agent <name>".
+func (k UpstreamKind) Label(name string) string {
+	if k == UpstreamKindAgent {
+		return "agent " + name
+	}
+	return "MCP client " + name
+}
+
+// UpstreamRef identifies one upstream: an MCP client by its client ID, or an
+// agent by its name.
+type UpstreamRef struct {
+	Kind UpstreamKind
+	ID   string
+}
+
+// MCPClientRef returns the reference to the MCP client with this client ID.
+func MCPClientRef(clientID string) UpstreamRef {
+	return UpstreamRef{Kind: UpstreamKindMCPClient, ID: clientID}
+}
+
+// AgentRef returns the reference to the agent with this name.
+func AgentRef(name string) UpstreamRef {
+	return UpstreamRef{Kind: UpstreamKindAgent, ID: name}
+}

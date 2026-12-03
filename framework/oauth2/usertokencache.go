@@ -60,7 +60,7 @@ type userTokenCache struct {
 // exchange pass "" here, and the scoped eviction predicates
 // below ignore this component so VK-/user-level bulk eviction still matches
 // every subject sharing that identity.
-func userTokenCacheKey(mode schemas.MCPAuthMode, identity string, kind schemas.TokenExchangeTargetKind, targetID, subjectDiscriminator string) string {
+func userTokenCacheKey(mode schemas.MCPAuthMode, identity string, kind schemas.UpstreamKind, targetID, subjectDiscriminator string) string {
 	return livestore.EncodeKey(string(mode), identity, string(kind), targetID, subjectDiscriminator)
 }
 
@@ -118,7 +118,7 @@ func userTokenLabels(key string, _ cachedUserToken) []string {
 	if !ok {
 		return nil
 	}
-	labels := []string{exchangeTargetLabel(schemas.TokenExchangeTargetKind(b.kind), b.targetID)}
+	labels := []string{exchangeTargetLabel(schemas.UpstreamKind(b.kind), b.targetID)}
 	if b.identity != "" {
 		labels = append(labels, registry.CallerLabel(schemas.MCPAuthMode(b.mode), b.identity))
 	}
@@ -127,7 +127,7 @@ func userTokenLabels(key string, _ cachedUserToken) []string {
 
 // exchangeTargetLabel is the label of the tokens and Cross App Access grants held for one token
 // exchange target, which a change to the target drops together.
-func exchangeTargetLabel(kind schemas.TokenExchangeTargetKind, id string) string {
+func exchangeTargetLabel(kind schemas.UpstreamKind, id string) string {
 	return livestore.EncodeKey("oauth_exchange_target", string(kind), id)
 }
 
@@ -163,7 +163,7 @@ func (c *userTokenCache) EvictByTokenID(tokenID string) {
 // EvictByTarget removes every cached entry bound to the given target, across
 // all auth modes and identities. Used when a target-level change invalidates
 // its tokens as a set, such as credential rotation or deletion.
-func (c *userTokenCache) EvictByTarget(kind schemas.TokenExchangeTargetKind, targetID string) {
+func (c *userTokenCache) EvictByTarget(kind schemas.UpstreamKind, targetID string) {
 	if targetID == "" {
 		return
 	}
@@ -175,7 +175,7 @@ func (c *userTokenCache) EvictByTarget(kind schemas.TokenExchangeTargetKind, tar
 // eviction after an upstream rejection, which knows the binding but not the
 // specific bearer token's fingerprint (several distinct subject tokens can be
 // cached under the same binding — see userTokenCacheKey's doc comment).
-func (c *userTokenCache) EvictByBinding(mode schemas.MCPAuthMode, identity string, kind schemas.TokenExchangeTargetKind, targetID string) {
+func (c *userTokenCache) EvictByBinding(mode schemas.MCPAuthMode, identity string, kind schemas.UpstreamKind, targetID string) {
 	if identity == "" || targetID == "" {
 		return
 	}
