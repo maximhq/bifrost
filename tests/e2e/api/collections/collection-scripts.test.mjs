@@ -1314,5 +1314,76 @@ test("provider-prefix-registration: wrong provider, unexpected status, and non-J
   }
 });
 
+// Folder 418 of provider-harness.json (boolean schema nodes), run against a stubbed stream; returns
+// the names of the pm.test blocks that failed. rawRequestAt picks the frames that carry raw_request.
+const booleanSchemaFolder = JSON.parse(readFileSync(join(here, "provider-harness.json"), "utf8")).item.find((item) => item.name.includes("(#9025 / PR #10276)"));
+function booleanSchemaStreamRow(responses, { rawRequestAt = "terminal", reorder = false } = {}) {
+  assert.ok(booleanSchemaFolder, "the boolean-schema folder is missing");
+  const row = booleanSchemaFolder.item.find((item) => item.name.includes(responses ? "/v1/responses streaming" : "/v1/chat/completions streaming") && item.name.includes("explicit false"));
+  assert.ok(row, "the explicit-false streaming row is missing");
+  const values = new Map([["booleanSchemaProvider", "harness-bsn"], ["booleanSchemaModel", "upstream-ok~bsn"]]);
+  const replaceIn = (s) => s.replace(/\{\{(\w+)\}\}/g, (_, k) => values.get(k) ?? "");
+  const sent = JSON.parse(replaceIn(row.request.body.raw));
+  const raw = JSON.parse(JSON.stringify(sent));
+  const params = responses ? raw.tools[0].parameters : raw.tools[0].function.parameters;
+  if (reorder) {
+    const props = params.properties;
+    params.properties = Object.fromEntries(Object.entries(props).reverse());
+  }
+  const extra = { raw_request: raw };
+  const frames = responses
+    ? [
+      { type: "response.created", response: { status: "in_progress" } },
+      { type: "response.output_text.delta", delta: "hello" },
+      { type: "response.completed", response: { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "hello" }] }] } },
+    ]
+    : [
+      { choices: [{ index: 0, delta: { content: "hello" } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+    ];
+  frames[rawRequestAt === "terminal" ? frames.length - 1 : 0].extra_fields = extra;
+  const body = frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join("") + (responses ? "" : "data: [DONE]\n\n");
+  const failures = [];
+  const expect = (actual, message) => {
+    const c = {};
+    c.to = c.be = c;
+    c.equal = (want) => assert.strictEqual(actual, want, message);
+    c.eql = (want) => assert.deepStrictEqual(actual, want, message);
+    c.include = (want) => assert.ok(actual.includes(want), message);
+    c.an = (type) => assert.ok(actual !== null && typeof actual === type, message);
+    return c;
+  };
+  const pm = {
+    info: { requestName: row.name },
+    request: { body: { raw: row.request.body.raw } },
+    variables: { get: (k) => values.get(k), set: (k, v) => values.set(k, v), replaceIn },
+    response: {
+      code: 200,
+      text: () => body,
+      json: () => JSON.parse(body),
+      headers: { get: (h) => (h.toLowerCase() === "content-type" ? "text/event-stream" : h.toLowerCase() === "x-bifrost-routing-info-provider" ? values.get("booleanSchemaProvider") : null) },
+    },
+    expect,
+    test: (name, fn) => { try { fn(); } catch (error) { failures.push(name); } },
+    sendRequest: () => {},
+  };
+  new Function("pm", listenScript(booleanSchemaFolder, "test"))(pm);
+  return failures;
+}
+
+test("boolean-schema-nodes folder: a stream's raw_request is read from its terminal frame", () => {
+  for (const responses of [false, true]) {
+    assert.ok(!booleanSchemaStreamRow(responses).includes("outbound raw_request is captured after serialization"), `terminal raw_request rejected (responses=${responses})`);
+    assert.ok(booleanSchemaStreamRow(responses, { rawRequestAt: "first" }).includes("outbound raw_request is captured after serialization"), `raw_request on an earlier frame only passed (responses=${responses})`);
+  }
+});
+
+test("boolean-schema-nodes folder: reordered parameter keys fail the exact tool check", () => {
+  for (const responses of [false, true]) {
+    assert.ok(!booleanSchemaStreamRow(responses).includes("all tool parameters and non-schema tool fields match exactly"), `same-order parameters rejected (responses=${responses})`);
+    assert.ok(booleanSchemaStreamRow(responses, { reorder: true }).includes("all tool parameters and non-schema tool fields match exactly"), `reordered parameters passed (responses=${responses})`);
+  }
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
