@@ -4862,7 +4862,8 @@
                         "cloudflare",
                         "byteplus",
                         "baseten",
-                        "kimchi"
+                        "kimchi",
+                        "assetfeed"
                       ]
                     },
                     "embedding_model": {

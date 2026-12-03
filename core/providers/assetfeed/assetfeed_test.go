@@ -305,6 +305,32 @@ func TestAssetFeedLargePayloadKeepsModelPrefix(t *testing.T) {
 	}
 }
 
+// TestAssetFeedLargePayloadUsesAliasedModel checks that the streamed body carries the model after key alias mapping,
+// not the alias the client sent.
+func TestAssetFeedLargePayloadUsesAliasedModel(t *testing.T) {
+	provider, captured := newMockAssetFeed(t, map[string]http.HandlerFunc{
+		"POST /api/v1/models/embeddings": jsonResponse(`{"data":[],"usage":{}}`),
+	})
+	body := []byte(`{"model":"assetfeed/my-embed","input":"x"}`)
+	ctx := testContext(t)
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadReader, bytes.NewReader(body))
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentLength, len(body))
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadContentType, "application/json")
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadMetadata, &schemas.LargePayloadMetadata{Model: "assetfeed/my-embed"})
+
+	// The request model is what the alias resolved to.
+	_, _ = provider.Embedding(ctx, testKey(), &schemas.BifrostEmbeddingRequest{Provider: schemas.AssetFeed, Model: "assetfeed-embed-v1"})
+
+	reqs := captured()
+	if len(reqs) != 1 {
+		t.Fatalf("expected 1 upstream request, got %d", len(reqs))
+	}
+	if got := reqs[0].body["model"]; got != "assetfeed/assetfeed-embed-v1" {
+		t.Errorf("upstream model = %v, want assetfeed/assetfeed-embed-v1", got)
+	}
+}
+
 // benchServer replies to every request with a fixed body, so the benchmarks measure provider code and not the mock.
 func benchServer(b *testing.B, body string) *httptest.Server {
 	b.Helper()
