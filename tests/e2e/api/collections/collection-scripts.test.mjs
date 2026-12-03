@@ -1203,6 +1203,41 @@ test("routing-wiring: a fixture-hits check accepts both bounds of min to max", (
   assert.match(String(fixtureHitsCheck(spec, { m: 5 })), /saw 5 requests for m, expected 2 to 4/);
 });
 
+// streamCutCheck runs the generated started-stream timeout check against a stream body and returns
+// the error it throws (null when it passes).
+function streamCutCheck(body) {
+  const check = routingWiringRequests().find((item) => listenScript(item, "test").includes("no request_timed_out frame"));
+  assert.ok(check, "no started-stream timeout check found");
+  const src = listenScript(check, "test");
+  const probe = src.slice(src.indexOf("function assertNow() {") + "function assertNow() {".length, src.indexOf("\n}\nvar ok = true"));
+  const pm = { response: { code: 200, responseTime: 10, text: () => body, headers: { get: () => "text/event-stream" } } };
+  try {
+    new Function("pm", probe)(pm);
+    return null;
+  } catch (e) {
+    return e;
+  }
+}
+
+const STREAM_DEADLINE = "request timed out: the x-bf-request-timeout deadline passed while the response was streaming";
+const contentFrame = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n';
+const timeoutFrame = (message) => `data: ${JSON.stringify({ error: { type: "request_timed_out", message } })}`;
+
+test("routing-wiring: a started-stream timeout check accepts content then a complete timeout event", () => {
+  assert.strictEqual(streamCutCheck(contentFrame + timeoutFrame(STREAM_DEADLINE) + "\n\n"), null);
+  assert.strictEqual(streamCutCheck((contentFrame + timeoutFrame(STREAM_DEADLINE) + "\n\n").replace(/\n/g, "\r\n")), null);
+});
+
+test("routing-wiring: a started-stream timeout check rejects an unterminated timeout event", () => {
+  assert.match(String(streamCutCheck(contentFrame + timeoutFrame(STREAM_DEADLINE))), /unterminated event/);
+  assert.match(String(streamCutCheck(contentFrame + timeoutFrame(STREAM_DEADLINE) + "\n")), /unterminated event/);
+});
+
+test("routing-wiring: a started-stream timeout check requires the transport's deadline message", () => {
+  assert.match(String(streamCutCheck(contentFrame + timeoutFrame("other") + "\n\n")), /request_timed_out frame message "other"/);
+  assert.match(String(streamCutCheck(contentFrame + 'data: {"error":{"type":"request_timed_out"}}\n\n')), /request_timed_out frame message undefined/);
+});
+
 // Execute the collection's own folder scripts, not a copied implementation.
 const registrationFolder = JSON.parse(readFileSync(join(here, "provider-harness.json"), "utf8")).item.find(
   (item) => item.name === "378. Management-created provider prefixes route immediately (provider-prefix-registration)",
