@@ -86,25 +86,73 @@ func ToAnthropicListModelsResponse(response *schemas.BifrostListModelsResponse) 
 		anthropicResponse.HasMore = *response.HasMore
 	}
 
+	// The provider prefix is stripped, so several providers can serve the same id; keep one row per id.
+	indexByID := make(map[string]int, len(response.Data))
+	nameRanks := make([]int, 0, len(response.Data))
 	for _, model := range response.Data {
 		_, modelID := schemas.ParseModelString(model.ID, schemas.Anthropic)
+		displayName, nameRank := listModelDisplayName(&model, modelID)
+		description := listModelDescription(&model)
+		if i, ok := indexByID[modelID]; ok {
+			existing := &anthropicResponse.Data[i]
+			if nameRank > nameRanks[i] {
+				existing.DisplayName = displayName
+				nameRanks[i] = nameRank
+			}
+			if existing.Description == "" {
+				existing.Description = description
+			}
+			continue
+		}
 		anthropicModel := AnthropicModel{
 			ID:             modelID,
 			Type:           "model",
+			DisplayName:    displayName,
+			Description:    description,
 			MaxInputTokens: model.MaxInputTokens,
 			MaxTokens:      model.MaxOutputTokens,
 			Capabilities:   model.ProviderExtra,
 		}
-		if model.Name != nil {
-			anthropicModel.DisplayName = *model.Name
-		}
 		if model.Created != nil {
 			anthropicModel.CreatedAt = time.Unix(*model.Created, 0)
 		}
+		indexByID[modelID] = len(anthropicResponse.Data)
+		nameRanks = append(nameRanks, nameRank)
 		anthropicResponse.Data = append(anthropicResponse.Data, anthropicModel)
 	}
 
 	return anthropicResponse
+}
+
+// listModelDisplayName picks the catalog display_name attribute, then a provider-reported name, then the catalog base-model name; higher rank wins on duplicates.
+func listModelDisplayName(model *schemas.Model, modelID string) (string, int) {
+	if name := strings.TrimSpace(model.AdditionalAttributes["display_name"]); name != "" {
+		return name, 3
+	}
+	var reported string
+	if model.Name != nil {
+		reported = strings.TrimSpace(*model.Name)
+	}
+	// Names generated from the id ("Claude Fable 5 1") lose to the catalog name ("Claude Fable 5.1").
+	generated := reported == "" || reported == modelID || reported == providerUtils.ToDisplayName(modelID)
+	if !generated {
+		return reported, 2
+	}
+	if model.NormalizedName != nil && *model.NormalizedName != "" {
+		return *model.NormalizedName, 1
+	}
+	return reported, 0
+}
+
+// listModelDescription prefers the catalog description attribute over a provider-reported one.
+func listModelDescription(model *schemas.Model) string {
+	if desc := strings.TrimSpace(model.AdditionalAttributes["description"]); desc != "" {
+		return desc
+	}
+	if model.Description != nil {
+		return strings.TrimSpace(*model.Description)
+	}
+	return ""
 }
 
 // ToBifrostModelRetrieveResponse converts an Anthropic model object to a Bifrost model retrieve response
