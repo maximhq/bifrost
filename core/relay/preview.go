@@ -163,6 +163,11 @@ func PreviewUsage(cfg *schemas.RelayConfig, in UsagePreviewInput) (*UsagePreview
 	if dotSegment {
 		out.RouteAllowed = false
 	}
+	// As in plan: an unmatched spelling of a route's path is refused.
+	variant := route == nil && out.RouteAllowed && len(e.variantRoutes(method, path, headers, nil)) > 0
+	if variant {
+		out.RouteAllowed = false
+	}
 	if route != nil {
 		usage, billable, forced = route.usage, route.billable, route.bodyOverrides
 		out.RouteIndex = schemas.Ptr(route.configIndex)
@@ -230,6 +235,8 @@ func PreviewUsage(cfg *schemas.RelayConfig, in UsagePreviewInput) (*UsagePreview
 			out.Notes = append(out.Notes, "the matching route is disabled: the call is refused with 404")
 		} else if dotSegment {
 			out.Notes = append(out.Notes, "the path has a . or .. segment, which the relay never forwards: the call is refused with 404")
+		} else if variant {
+			out.Notes = append(out.Notes, "the path is another spelling of a route's path, which skip_route_check does not relay: the call is refused with 404")
 		} else {
 			out.Notes = append(out.Notes, "no route matches and skip_route_check is off: the call is refused with 404")
 		}

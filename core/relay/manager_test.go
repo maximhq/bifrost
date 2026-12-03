@@ -2528,3 +2528,76 @@ func TestRelaySpanCarriesItsEnrichmentFromItsStart(t *testing.T) {
 	span.end(ctx, nil, nil)
 	assert.Same(t, before, rec.span.Enrichment, "the end does not write it again")
 }
+
+// Under skip_route_check, a spelling of a route's path that many upstreams serve as that route
+// (trailing or doubled slash, ;params) is refused, so it cannot skip the route's price and forced
+// fields as an unmatched call. Letter case is not a spelling: URL paths are case-sensitive.
+func TestServeRefusesPathVariantsOfARoute(t *testing.T) {
+	var calls []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		calls = append(calls, r.URL.Path+" "+string(body))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer upstream.Close()
+
+	cfg := bearerConfig("tavily", upstream.URL)
+	cfg.SkipRouteCheck = true
+	cfg.Routes = []schemas.RelayRouteConfig{
+		{Method: "POST", Path: "/search", BodyOverrides: map[string]json.RawMessage{"max_results": json.RawMessage("5")}},
+		{Method: "POST", Path: "/v1/Extract"},
+	}
+	m, _ := newTestManager(t, cfg)
+	serve := func(path string) *schemas.BifrostError {
+		_, bErr := m.Serve(testCtx(t), Request{Endpoint: "tavily", Method: "POST", Path: path, Headers: map[string]string{"content-type": "application/json"}, Body: []byte(`{}`)})
+		return bErr
+	}
+
+	for _, path := range []string{"/search/", "//search", "/search;x", "/search;x/", "/v1/Extract/"} {
+		bErr := serve(path)
+		require.NotNil(t, bErr, "%s is a spelling of a route's path", path)
+		assert.Equal(t, http.StatusNotFound, *bErr.StatusCode, path)
+	}
+	assert.Empty(t, calls, "no variant reaches upstream")
+
+	require.Nil(t, serve("/search"))
+	require.Nil(t, serve("/other/"), "a path no route takes in any spelling is still relayed")
+	require.Nil(t, serve("/SEARCH"), "another letter case is another path")
+	require.Nil(t, serve("/v1/extract"), "another letter case is another path")
+	assert.Equal(t, []string{`/search {"max_results":5}`, `/other/ {}`, `/SEARCH {}`, `/v1/extract {}`}, calls)
+}
+
+// The reverse direction: a route written with a trailing or doubled slash is not skipped by
+// calling its plain path under skip_route_check.
+func TestServeRefusesPlainPathOfARouteWrittenWithSlashes(t *testing.T) {
+	var calls []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer upstream.Close()
+
+	cfg := bearerConfig("tavily", upstream.URL)
+	cfg.SkipRouteCheck = true
+	cfg.Routes = []schemas.RelayRouteConfig{{Method: "POST", Path: "/search/"}, {Method: "POST", Path: "/v2//find"}, {Method: "POST", Path: "/v3/[a;]/"}, {Method: "POST", Path: "/v4/**/"}}
+	m, _ := newTestManager(t, cfg)
+	serve := func(path string) *schemas.BifrostError {
+		_, bErr := m.Serve(testCtx(t), Request{Endpoint: "tavily", Method: "POST", Path: path, Headers: map[string]string{"content-type": "application/json"}, Body: []byte(`{}`)})
+		return bErr
+	}
+	// A ; inside a character class is part of the pattern, not a path parameter.
+	for _, path := range []string{"/search", "/v2/find", "/v3/a", "/v3/;", "/v4/x"} {
+		bErr := serve(path)
+		require.NotNil(t, bErr, "%s is a spelling of a route's path", path)
+		assert.Equal(t, http.StatusNotFound, *bErr.StatusCode, path)
+	}
+	assert.Empty(t, calls)
+	require.Nil(t, serve("/search/"), "the route itself still answers")
+	require.Nil(t, serve("/other"))
+	// /v4/**/ takes at least one segment after /v4, so no spelling of /v4 reaches it.
+	require.Nil(t, serve("/v4"), "/v4 is not a spelling of /v4/**/")
+	require.Nil(t, serve("/SEARCH"), "another letter case is another path")
+	assert.Equal(t, []string{"/search/", "/other", "/v4", "/SEARCH"}, calls)
+}

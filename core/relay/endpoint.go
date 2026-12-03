@@ -41,6 +41,7 @@ type endpoint struct {
 	hasJobs            bool  // a route starts an async job, so replies are checked for status checks
 	jobOrder           []int // the job routes, most specific poll template first, ranked once here
 	hasDisabled        bool  // a route is disabled, so a rewrite (even adding or removing a header) can reach it
+	hasNorm            bool  // a route's path is not in normal form, so paths are also compared in normal form
 }
 
 // newEndpoint validates cfg and compiles it. proxy is the effective proxy (the endpoint's own, or
@@ -89,7 +90,7 @@ func newEndpoint(cfg *schemas.RelayConfig, proxy *schemas.ProxyConfig) (*endpoin
 }
 
 // indexRoutes notes the job routes, ranked once so a status check only walks the order, whether
-// any route is disabled.
+// any route is disabled, and whether a route is written outside its normal form.
 func (e *endpoint) indexRoutes() {
 	for i := range e.routes {
 		if e.routes[i].job != nil {
@@ -98,6 +99,9 @@ func (e *endpoint) indexRoutes() {
 		}
 		if e.routes[i].disabled {
 			e.hasDisabled = true
+		}
+		if e.routes[i].normGlob != nil {
+			e.hasNorm = true
 		}
 	}
 	slices.SortStableFunc(e.jobOrder, func(a, b int) int {
@@ -166,7 +170,13 @@ func (e *endpoint) plan(method, path string, headers map[string]string) plan {
 		p.usage, p.billing, p.body = route.usage, route.billable, route.bodyOverrides
 		p.index = route.configIndex
 	}
-	p.shadowIDs = e.shadowRouteIDs(method, path, headers, route)
+	variants := e.variantRoutes(method, path, headers, route)
+	if route == nil && p.allowed && len(variants) > 0 {
+		// Many upstreams serve /search/ and /search;x as /search, so an unmatched spelling
+		// of a route's path would skip that route's price and forced fields.
+		p.allowed = false
+	}
+	p.shadowIDs = routeIDs(variants)
 	p.stream = e.streamMode(route, path)
 	return p
 }

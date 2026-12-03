@@ -395,6 +395,8 @@ A disabled route still matches, so its calls are refused with `404` instead of f
 
 **Relay Any Path** on the **General** tab (`skip_route_check: true`) forwards calls that match no route instead of refusing them. Those calls use the relay's default price and only the relay's [forced body fields](#force-fields-in-the-request-body), and only `POST` calls are charged. Disabled routes still refuse their calls.
 
+A call that is only another spelling of a route's path is refused with `404`, not forwarded: a trailing or doubled slash (`/search/`) or `;` parameters (`/search;x`). Many APIs serve those as the route itself, so forwarding them would skip the route's price and forced fields. If your API really serves such paths as different resources, add a route for them, such as `/**`. Letter case is not a spelling: paths are case-sensitive, so `/SEARCH` is a different path from `/search` and is forwarded as an unmatched call.
+
 <Frame>
   <img
     src="/media/relays/ui-relay-any-path.png"
