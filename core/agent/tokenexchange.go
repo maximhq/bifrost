@@ -31,7 +31,7 @@ type tokenExchangeCall struct {
 // have no ID apart from their name, so the name is both.
 func (c *runtimeConfig) tokenExchangeTarget() schemas.TokenExchangeTarget {
 	target := schemas.TokenExchangeTarget{
-		Kind:                schemas.TokenExchangeTargetAgent,
+		Kind:                schemas.UpstreamKindAgent,
 		ID:                  c.name,
 		Name:                c.name,
 		RequirePublicTarget: c.requirePublicTarget,

@@ -25,17 +25,17 @@ func TestCrossAppAccessGrantsLeaveWithTheirUser(t *testing.T) {
 			})
 			require.NoError(t, err)
 		}
-		hold(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "alice", id: "mcp-1"})
-		hold(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "alice", id: "mcp-2"})
-		hold(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "bob", id: "mcp-1"})
+		hold(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "alice", id: "mcp-1"})
+		hold(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "alice", id: "mcp-2"})
+		hold(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "bob", id: "mcp-1"})
 
 		live.DeleteByLabel(registry.CallerLabel(schemas.MCPAuthModeUser, "alice"))
 
 		for _, client := range []string{"mcp-1", "mcp-2"} {
-			_, held := provider.idjagGrants.load(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "alice", id: client})
+			_, held := provider.idjagGrants.load(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "alice", id: client})
 			require.False(t, held, "the removed user's grant on %s is exchanged again", client)
 		}
-		_, held := provider.idjagGrants.load(idjagGrantKey{kind: schemas.TokenExchangeTargetMCPClient, userID: "bob", id: "mcp-1"})
+		_, held := provider.idjagGrants.load(idjagGrantKey{kind: schemas.UpstreamKindMCPClient, userID: "bob", id: "mcp-1"})
 		require.True(t, held, "another user's grant stays")
 	})
 }

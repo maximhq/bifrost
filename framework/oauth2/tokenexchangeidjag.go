@@ -42,7 +42,7 @@ type resourceEndpoint struct {
 
 // idjagGrantKey identifies the ID-JAG held for one user and target.
 type idjagGrantKey struct {
-	kind   schemas.TokenExchangeTargetKind
+	kind   schemas.UpstreamKind
 	userID string
 	id     string
 }
@@ -103,7 +103,7 @@ func idjagGrantLabels(key string, _ *idjagGrant) []string {
 	if !ok {
 		return nil
 	}
-	return []string{registry.CallerLabel(schemas.MCPAuthModeUser, parts[1]), exchangeTargetLabel(schemas.TokenExchangeTargetKind(parts[0]), parts[2])}
+	return []string{registry.CallerLabel(schemas.MCPAuthModeUser, parts[1]), exchangeTargetLabel(schemas.UpstreamKind(parts[0]), parts[2])}
 }
 
 // encode is the cache key for k; EncodeKey keeps a user ID from forging the
@@ -148,7 +148,7 @@ func (c *idjagGrantCache) delete(key idjagGrantKey) {
 }
 
 // evictByTarget drops every grant held for the target.
-func (c *idjagGrantCache) evictByTarget(kind schemas.TokenExchangeTargetKind, id string) {
+func (c *idjagGrantCache) evictByTarget(kind schemas.UpstreamKind, id string) {
 	c.cache.EvictByLabel(exchangeTargetLabel(kind, id))
 }
 
@@ -471,8 +471,8 @@ func (p *OAuth2Provider) resourceTokenEndpoint(ctx context.Context, target schem
 // resourceEndpointsFor returns the table of endpoints discovered for targets
 // of kind. Each kind has its own table, keyed by its own collection, so an
 // endpoint goes with the target it was discovered for.
-func (p *OAuth2Provider) resourceEndpointsFor(kind schemas.TokenExchangeTargetKind) *livestore.Table[string, *resourceEndpoint] {
-	if kind == schemas.TokenExchangeTargetAgent {
+func (p *OAuth2Provider) resourceEndpointsFor(kind schemas.UpstreamKind) *livestore.Table[string, *resourceEndpoint] {
+	if kind == schemas.UpstreamKindAgent {
 		return p.agentResourceEndpoints
 	}
 	return p.resourceEndpoints

@@ -167,14 +167,14 @@ func TestTokenExchangeConfigValidate(t *testing.T) {
 }
 
 func TestTokenExchangeTargets(t *testing.T) {
-	if got := TokenExchangeTargetMCPClient.Label("Jira"); got != "MCP client Jira" {
+	if got := UpstreamKindMCPClient.Label("Jira"); got != "MCP client Jira" {
 		t.Fatalf("label = %q", got)
 	}
-	if got := TokenExchangeTargetAgent.Label("planner"); got != "agent planner" {
+	if got := UpstreamKindAgent.Label("planner"); got != "agent planner" {
 		t.Fatalf("label = %q", got)
 	}
 	config := &MCPClientConfig{ID: "client-1", Name: "Jira", TokenExchange: fullTokenExchangeConfig(), RequirePublicTarget: true}
-	want := TokenExchangeTarget{Kind: TokenExchangeTargetMCPClient, ID: "client-1", Name: "Jira", Config: config.TokenExchange, RequirePublicTarget: true}
+	want := TokenExchangeTarget{Kind: UpstreamKindMCPClient, ID: "client-1", Name: "Jira", Config: config.TokenExchange, RequirePublicTarget: true}
 	if got := config.TokenExchangeTarget(); got != want {
 		t.Fatalf("TokenExchangeTarget() = %+v, want %+v", got, want)
 	}
