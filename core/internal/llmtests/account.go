@@ -490,9 +490,10 @@ func (account *ComprehensiveTestAccount) GetKeysForProvider(ctx context.Context,
 	case schemas.UncensoredLabs:
 		return []schemas.Key{
 			{
-				Value:  *schemas.NewSecretVar("env.UNCENSOREDLABS_API_KEY"),
-				Models: []string{"*"},
-				Weight: 1.0,
+				Value:          *schemas.NewSecretVar("env.UNCENSOREDLABS_API_KEY"),
+				Models:         []string{"*"},
+				Weight:         1.0,
+				UseForBatchAPI: bifrost.Ptr(true), // lets the Batch/File unsupported checks reach the provider
 			},
 		}, nil
 	case schemas.Parasail:
