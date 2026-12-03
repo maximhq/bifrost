@@ -153,13 +153,11 @@ func (h *AgentGatewayHandler) ReloadRegistration(ctx context.Context, name strin
 	return h.config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindAgent, ID: view.Name}}, lib.DBLookupRetry()...)
 }
 
-// RemoveRegistration unpublishes one runtime and removes its enabled-agent policy. A failure to
-// drop the record is logged: there is no caller to return it to.
-func (h *AgentGatewayHandler) RemoveRegistration(name string) {
+// RemoveRegistration unpublishes one runtime and removes its enabled-agent policy, for a delete
+// made outside this handler. An error dropping the record is returned for the caller to report.
+func (h *AgentGatewayHandler) RemoveRegistration(ctx context.Context, name string) error {
 	h.runtime.RemoveRuntime(name)
-	if err := h.refreshAgent(context.Background(), name, true); err != nil {
-		logger.Error("failed to remove agent %s from memory after its deletion: %v", name, err)
-	}
+	return h.refreshAgent(ctx, name, true)
 }
 
 // refreshAgent brings one registration's row into the live store after this handler wrote it, or

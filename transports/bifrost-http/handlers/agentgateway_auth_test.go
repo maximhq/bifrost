@@ -139,6 +139,20 @@ func TestAgentGatewayMutationStopsWhenPreviousRegistrationReadFails(t *testing.T
 	require.Zero(t, mutations.deleteCalls)
 }
 
+// TestAgentGatewayRemoveRegistrationReturnsTheRecordRemovalError pins that removing a
+// registration deleted elsewhere returns the error when its record cannot be dropped, so the caller
+// can report it instead of it being only logged.
+func TestAgentGatewayRemoveRegistrationReturnsTheRecordRemovalError(t *testing.T) {
+	manager, err := agent.NewManager(context.Background(), &agentAuthStore{}, nil, "", http.DefaultClient, agent.ManagerConfig{})
+	require.NoError(t, err)
+	defer manager.Close()
+
+	h := NewAgentGatewayHandler(manager, &recordingAgentRegistrationManager{}, &lib.Config{}, nil)
+	err = h.RemoveRegistration(context.Background(), "agent-one")
+	require.Error(t, err)
+	require.True(t, lib.IsSavedNotApplied(err), "the error is the saved-but-not-loaded marker: %v", err)
+}
+
 // agentAuthCache serves the store's keys as the governance store does, as records.
 type agentAuthCache struct {
 	store *agentAuthStore

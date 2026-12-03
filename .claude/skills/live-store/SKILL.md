@@ -54,6 +54,7 @@ Copy the Prompts and PromptVersions registration in `registerCollections`: it sh
 - **The handler** does the database work: the write, the transaction (holders included, for a delete) and any row read. Then it makes one call to its manager (`h.manager`, a `<Domain>Manager`) with the IDs it wrote or deleted.
 - **The manager** (the server's implementation of that interface) makes memory follow: the live-store refresh or removal, the runtime start or stop, node state.
 - A handler may read the live store; it never calls `LiveStore.Refresh` or `RefreshKind` itself. A manager never writes the config store.
+- Every manager method, callback and hook a write triggers returns its error. A request answers it (`handlers.SendReloadFailure` after a create or update); a background caller logs it.
 - The exceptions and the lint are in AGENTS.md ("Handlers do the database work, managers make memory follow"): `cd tests/managersplit && GOWORK=off go test -count=1 ./...`.
 
 ### Delete
