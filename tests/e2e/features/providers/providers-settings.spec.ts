@@ -304,8 +304,35 @@ test.describe("Provider Settings", () => {
       await expect(page.getByLabel("Proxy URL")).toBeHidden();
     };
 
+    // Mirrors SecretVar.IsRedacted: GET masks proxy URLs and credentials this way.
+    const isMasked = (value: unknown) => {
+      if (typeof value !== "string" || value === "") return false;
+      if (value.length <= 8) return /^\*+$/.test(value);
+      if (value.length === 32 && value.slice(4, 28) === "*".repeat(24)) return true;
+      return ["<redacted>", "[redacted]"].includes(value.toLowerCase());
+    };
+    const hasMaskedSecret = (proxy: unknown): boolean => {
+      if (!proxy || typeof proxy !== "object") return false;
+      const fields = proxy as Record<string, unknown>;
+      return (
+        ["url", "username", "password", "ca_cert_pem"].some((field) => isMasked(fields[field])) ||
+        (Array.isArray(fields.exits) && fields.exits.some(hasMaskedSecret))
+      );
+    };
+
     test.beforeEach(async ({ page }) => {
       originalProxy = await getProxy(page);
+      // Once a test replaced the proxy, afterEach could only send the masked values back, which
+      // would store the mask or drop the secret: leave such a proxy alone.
+      const masked = hasMaskedSecret(originalProxy);
+      if (masked) originalProxy = undefined;
+      test.skip(masked, "the stored proxy carries values GET masks, so afterEach could not restore them");
+    });
+
+    // "No proxy" is restored as type none, which is what the proxy tab's remove button sends.
+    test.afterEach(async ({ page }) => {
+      if (originalProxy === undefined) return;
+      await putProxy(page, originalProxy ?? { type: "none" });
     });
 
     // "No proxy" is restored as type none, which is what the proxy tab's remove button sends.
