@@ -87578,6 +87578,502 @@
         }
       }
     },
+    "/api/agents/connections": {
+      "get": {
+        "operationId": "agent_connections_get",
+        "summary": "List agent connections",
+        "description": "Lists the per-user OAuth connections users and virtual keys hold to `per_user_oauth` agents, then the\npending, unexpired sign-ins of owners that have no connection yet, newest first. A sign-in for an\nowner that already has a connection is a reconnect and is reported through that connection. Every\nfilter is repeatable or comma-separated. No row carries a token.\n",
+        "tags": [
+          "Agent Gateway"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "agent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Agent names."
+          },
+          {
+            "name": "auth_mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Owner kinds, `user` or `vk`. Any other value answers 400."
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "virtual_key_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Statuses, such as `active`, `needs_reauth` and `pending`. Sign-ins are listed only when the filter is empty or includes `pending`."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            },
+            "description": "Page size. A value outside 1 to 200 answers 400."
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            },
+            "description": "Page offset. A negative value answers 400."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentConnectionsListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "An unknown auth_mode, or an invalid limit or offset: `limit must be between 1 and 200`, `offset must be zero or more`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agents/connections/connect": {
+      "post": {
+        "operationId": "agent_connections_connect_post",
+        "summary": "Connect your own account to an agent",
+        "description": "Starts the signed-in user's own sign-in to a `per_user_oauth` agent, or reuses their pending one, and\nreturns the authorization server's URL for the browser to open. The connection belongs to the user.\n\nNeeds a signed-in user who may call the agent; an agent they may not call answers 404, as if it did\nnot exist. OSS grants agents to virtual keys only, so on an OSS gateway this answers 403 without a\nsigned-in user and 404 otherwise.\n",
+        "tags": [
+          "Agent Gateway"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentConnectRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Sign-in started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSignInStartResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`agent_name is required`, or an unknown origin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`Connecting to an agent needs a signed-in user.`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`Agent not found`, when the user may not call the agent, or `Agent not found, or it does not use per-user OAuth`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`Signing in was started again elsewhere; try again`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The sign-in could not start, for example `agent <name> needs callers to sign in, but this gateway has no external URL to receive the sign-in` or `the OAuth client for agent <name> was registered for a different Bifrost URL: an admin must re-register it`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`OAuth provider not configured`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agents/connections/{id}/reauth": {
+      "post": {
+        "operationId": "agent_connection_reauth_post",
+        "summary": "Reconnect an agent connection",
+        "description": "Starts a new sign-in for an existing connection, as its owner, and returns the authorization server's URL for the browser to open. Completing it replaces the connection's token. A user's connection is reconnected only by that user; a virtual key's by anyone who can see it.",
+        "tags": [
+          "Agent Gateway"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Connection ID."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sign-in started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSignInStartResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`Only the user a connection belongs to can reconnect it.`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`Agent connection not found`, or `Agent not found, or it does not use per-user OAuth`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`Signing in was started again elsewhere; try again`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`OAuth provider not configured`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agents/connections/{id}": {
+      "delete": {
+        "operationId": "agent_connection_delete",
+        "summary": "Revoke an agent connection",
+        "description": "Deletes a connection's token and the pending sign-ins for its owner and agent, or cancels a pending sign-in. The owner's next call to the agent asks them to sign in again. A user can always revoke their own; another user's is refused unless the deployment allows it, as OSS does.",
+        "tags": [
+          "Agent Gateway"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Connection or sign-in ID."
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`You can only revoke your own agent connections.`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`Agent connection not found`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agents/{name}/oauth/reregister": {
+      "post": {
+        "operationId": "agent_oauth_reregister_post",
+        "summary": "Re-register an agent's OAuth client",
+        "description": "For a `per_user_oauth` agent, deletes the OAuth client Bifrost prepared at the authorization server and the pending sign-ins, and marks every connection to the agent needs_reauth. The next sign-in prepares a client for the gateway's current `a2a_external_client_url`. Use it after that URL or the authorization server changes. Disabled agents can be re-registered too.",
+        "tags": [
+          "Agent Gateway"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Re-registered"
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`Agent not found, or it does not use per-user OAuth`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`Failed to re-register the agent's OAuth client`, or `The agent's OAuth client was reset in database but failed to reload in-memory state`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/agents/history": {
       "get": {
         "operationId": "agent_history_get",
@@ -94359,10 +94855,10 @@
           },
           "forward_accepted_credential_overrides_auth": {
             "type": "boolean",
-            "description": "Allow the forwarded credential to override configured upstream authentication. Refused when runtime_auth type is token_exchange."
+            "description": "Allow the forwarded credential to override configured upstream authentication. Refused when runtime_auth type is token_exchange or per_user_oauth."
           },
           "discovery_auth": {
-            "description": "Authentication for fetching the agent card. Same as AgentUpstreamAuth, except that token_exchange is not accepted, since card discovery has no caller identity to exchange.",
+            "description": "Authentication for fetching the agent card. Same as AgentUpstreamAuth, except that token_exchange and per_user_oauth are not accepted, since card discovery has no caller to exchange for or sign in.",
             "allOf": [
               {
                 "$ref": "#/components/schemas/AgentUpstreamAuth"
@@ -94371,7 +94867,10 @@
                 "properties": {
                   "type": {
                     "not": {
-                      "const": "token_exchange"
+                      "enum": [
+                        "token_exchange",
+                        "per_user_oauth"
+                      ]
                     }
                   }
                 }
@@ -94427,7 +94926,8 @@
               "none",
               "headers",
               "oauth",
-              "token_exchange"
+              "token_exchange",
+              "per_user_oauth"
             ]
           },
           "headers": {
@@ -94472,6 +94972,10 @@
             "$ref": "#/components/schemas/TokenExchangeConfig",
             "description": "Required when type is token_exchange, and only allowed then."
           },
+          "per_user_oauth": {
+            "$ref": "#/components/schemas/AgentPerUserOAuthConfig",
+            "description": "Optional when type is per_user_oauth, and only allowed then."
+          },
           "security_schemes": {
             "type": "array",
             "items": {
@@ -94488,26 +94992,167 @@
         "required": [
           "type"
         ],
-        "if": {
-          "properties": {
-            "type": {
-              "const": "token_exchange"
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "token_exchange"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "token_exchange"
+              ]
+            },
+            "else": {
+              "not": {
+                "required": [
+                  "token_exchange"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "per_user_oauth"
+                }
+              }
+            },
+            "then": {},
+            "else": {
+              "not": {
+                "required": [
+                  "per_user_oauth"
+                ]
+              }
             }
           }
-        },
-        "then": {
-          "required": [
-            "token_exchange"
-          ]
-        },
-        "else": {
-          "not": {
-            "required": [
-              "token_exchange"
+        ],
+        "description": "Upstream authentication. Header auth requires nonempty headers. OAuth uses client credentials and requires client_id, client_secret, and a token, discovery, or provider URL. per_user_oauth has each caller (the Bifrost user, else the virtual key) sign in once at the agent's authorization server, and sends that caller's token as Authorization Bearer on every proxied call; a caller without a usable token gets the A2A Unauthenticated error with the sign-in link in its ErrorInfo metadata (authorizationUrl). It is accepted only on runtime_auth, never on discovery_auth, and is refused together with forward_accepted_credential_overrides_auth. Its client_id and client_secret are fully masked in responses; send a masked value back to keep the stored one. token_exchange (Bifrost Enterprise with an identity provider that has an exchange client) exchanges each caller's identity for a token scoped to the agent and sends it as Authorization Bearer on every proxied call. It is accepted only on runtime_auth, never on discovery_auth, and is refused together with forward_accepted_credential_overrides_auth or while dual_credential_conflict_behavior is error. Its client_id, client_secret, resource_client_id, resource_client_secret and resource_private_key are fully masked in responses; send a masked value back to keep the stored one, except that the resource client secret or private key must be resent when audience, resource_token_endpoint or resource_assertion_audience changes. Using environment or vault secret references requires dashboard authentication for card inspection, creation, and updates. Operator declarations in config.json may use these references. Preserving stored secrets through masked placeholders on an update also requires dashboard authentication."
+      },
+      "AgentPerUserOAuthConfig": {
+        "type": "object",
+        "description": "Per-user OAuth settings. Every field is optional. Endpoints left out are read from authorization_server_metadata_url or discovered from the agent (RFC 9728, RFC 8414). Without client_id, Bifrost registers itself at the first sign-in with its Client ID Metadata Document (<a2a_external_client_url>/api/oauth/agent-client-metadata.json) when the authorization server supports it or use_client_metadata_document is true, else with Dynamic Client Registration (RFC 7591). Callers are sent back to <a2a_external_client_url>/api/oauth/callback. URLs must be absolute HTTP(S) URLs without user info or fragment. Changing any field, or the agent card URL, asks every caller to sign in again.",
+        "properties": {
+          "authorization_server_metadata_url": {
+            "type": "string",
+            "format": "uri",
+            "description": "Authorization server metadata (RFC 8414) to read the endpoints from instead of discovering them."
+          },
+          "authorize_url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "token_url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "registration_url": {
+            "type": "string",
+            "format": "uri",
+            "description": "Dynamic Client Registration endpoint (RFC 7591)."
+          },
+          "client_id": {
+            "description": "A client registered by hand at the authorization server. Leave empty to let Bifrost register itself.",
+            "oneOf": [
+              {
+                "type": "string",
+                "description": "Bare input form — plain text, `env.VAR_NAME`, or `vault.path/to/secret`"
+              },
+              {
+                "type": "object",
+                "description": "Resolved form, as returned by GET responses",
+                "properties": {
+                  "value": {
+                    "type": "string",
+                    "description": "Resolved value (redacted in GET responses for secret fields)"
+                  },
+                  "ref": {
+                    "type": "string",
+                    "description": "Source reference (`env.VAR_NAME` or `vault.path`); empty for plain-text values"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "plain_text",
+                      "env",
+                      "vault"
+                    ],
+                    "description": "Source type of the value"
+                  }
+                }
+              }
             ]
+          },
+          "client_secret": {
+            "description": "Secret of a confidential client. Requires client_id.",
+            "oneOf": [
+              {
+                "type": "string",
+                "description": "Bare input form — plain text, `env.VAR_NAME`, or `vault.path/to/secret`"
+              },
+              {
+                "type": "object",
+                "description": "Resolved form, as returned by GET responses",
+                "properties": {
+                  "value": {
+                    "type": "string",
+                    "description": "Resolved value (redacted in GET responses for secret fields)"
+                  },
+                  "ref": {
+                    "type": "string",
+                    "description": "Source reference (`env.VAR_NAME` or `vault.path`); empty for plain-text values"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "plain_text",
+                      "env",
+                      "vault"
+                    ],
+                    "description": "Source type of the value"
+                  }
+                }
+              }
+            ]
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^\\S+$"
+            }
+          },
+          "resource": {
+            "type": "string",
+            "format": "uri",
+            "description": "Resource indicator (RFC 8707) sent with the sign-in."
+          },
+          "use_client_metadata_document": {
+            "type": "boolean",
+            "description": "Register with Bifrost's Client ID Metadata Document even when the authorization server does not advertise support. Cannot be combined with client_id."
           }
         },
-        "description": "Upstream authentication. Header auth requires nonempty headers. OAuth uses client credentials and requires client_id, client_secret, and a token, discovery, or provider URL. Interactive OAuth is not supported. token_exchange (Bifrost Enterprise with an identity provider that has an exchange client) exchanges each caller's identity for a token scoped to the agent and sends it as Authorization Bearer on every proxied call. It is accepted only on runtime_auth, never on discovery_auth, and is refused together with forward_accepted_credential_overrides_auth or while dual_credential_conflict_behavior is error. Its client_id, client_secret, resource_client_id, resource_client_secret and resource_private_key are fully masked in responses; send a masked value back to keep the stored one, except that the resource client secret or private key must be resent when audience, resource_token_endpoint or resource_assertion_audience changes. Using environment or vault secret references requires dashboard authentication for card inspection, creation, and updates. Operator declarations in config.json may use these references. Preserving stored secrets through masked placeholders on an update also requires dashboard authentication."
+        "dependentRequired": {
+          "client_secret": [
+            "client_id"
+          ]
+        },
+        "not": {
+          "properties": {
+            "use_client_metadata_document": {
+              "const": true
+            }
+          },
+          "required": [
+            "use_client_metadata_document",
+            "client_id"
+          ]
+        }
       },
       "AgentUpstreamOAuthConfig": {
         "type": "object",
@@ -94724,10 +95369,10 @@
           },
           "forward_accepted_credential_overrides_auth": {
             "type": "boolean",
-            "description": "Allow the forwarded credential to override configured upstream authentication. Refused when runtime_auth type is token_exchange."
+            "description": "Allow the forwarded credential to override configured upstream authentication. Refused when runtime_auth type is token_exchange or per_user_oauth."
           },
           "discovery_auth": {
-            "description": "Authentication for fetching the agent card. Same as AgentUpstreamAuth, except that token_exchange is not accepted, since card discovery has no caller identity to exchange.",
+            "description": "Authentication for fetching the agent card. Same as AgentUpstreamAuth, except that token_exchange and per_user_oauth are not accepted, since card discovery has no caller to exchange for or sign in.",
             "allOf": [
               {
                 "$ref": "#/components/schemas/AgentUpstreamAuth"
@@ -94736,7 +95381,10 @@
                 "properties": {
                   "type": {
                     "not": {
-                      "const": "token_exchange"
+                      "enum": [
+                        "token_exchange",
+                        "per_user_oauth"
+                      ]
                     }
                   }
                 }
@@ -94791,7 +95439,7 @@
             "type": "string"
           },
           "discovery_auth": {
-            "description": "Authentication for fetching the agent card. Same as AgentUpstreamAuth, except that token_exchange is not accepted, since card discovery has no caller identity to exchange.",
+            "description": "Authentication for fetching the agent card. Same as AgentUpstreamAuth, except that token_exchange and per_user_oauth are not accepted, since card discovery has no caller to exchange for or sign in.",
             "allOf": [
               {
                 "$ref": "#/components/schemas/AgentUpstreamAuth"
@@ -94800,7 +95448,10 @@
                 "properties": {
                   "type": {
                     "not": {
-                      "const": "token_exchange"
+                      "enum": [
+                        "token_exchange",
+                        "per_user_oauth"
+                      ]
                     }
                   }
                 }
@@ -95288,6 +95939,28 @@
             "items": {
               "type": "string"
             }
+          },
+          "flow": {
+            "type": "string",
+            "enum": [
+              "authorization_code",
+              "client_credentials",
+              "implicit",
+              "device_code"
+            ],
+            "description": "OAuth 2.0 flow the scheme advertises."
+          },
+          "oauth2_metadata_url": {
+            "type": "string",
+            "description": "Authorization server metadata URL (RFC 8414) an OAuth 2.0 scheme advertises."
+          },
+          "openid_connect_url": {
+            "type": "string",
+            "description": "OpenID Connect discovery URL of an OpenID Connect scheme."
+          },
+          "pkce_required": {
+            "type": "boolean",
+            "description": "Whether an authorization-code flow requires PKCE."
           }
         },
         "required": [
@@ -95320,10 +95993,10 @@
           },
           "forward_accepted_credential_overrides_auth": {
             "type": "boolean",
-            "description": "Allow the forwarded credential to override configured upstream authentication. Refused when runtime_auth type is token_exchange."
+            "description": "Allow the forwarded credential to override configured upstream authentication. Refused when runtime_auth type is token_exchange or per_user_oauth."
           },
           "discovery_auth": {
-            "description": "Authentication for fetching the agent card. Same as AgentUpstreamAuth, except that token_exchange is not accepted, since card discovery has no caller identity to exchange.",
+            "description": "Authentication for fetching the agent card. Same as AgentUpstreamAuth, except that token_exchange and per_user_oauth are not accepted, since card discovery has no caller to exchange for or sign in.",
             "allOf": [
               {
                 "$ref": "#/components/schemas/AgentUpstreamAuth"
@@ -95332,7 +96005,10 @@
                 "properties": {
                   "type": {
                     "not": {
-                      "const": "token_exchange"
+                      "enum": [
+                        "token_exchange",
+                        "per_user_oauth"
+                      ]
                     }
                   }
                 }
@@ -95429,6 +96105,165 @@
           "url",
           "created_at",
           "updated_at"
+        ]
+      },
+      "AgentConnection": {
+        "type": "object",
+        "description": "A caller's per-user OAuth connection to a per_user_oauth agent (kind connection), or a sign-in in progress for an owner that has no connection yet (kind sign_in). It never carries a token.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "connection",
+              "sign_in"
+            ]
+          },
+          "agent_name": {
+            "type": "string"
+          },
+          "auth_mode": {
+            "type": "string",
+            "enum": [
+              "user",
+              "vk"
+            ],
+            "description": "Who the connection belongs to, a Bifrost user or a virtual key."
+          },
+          "user_id": {
+            "type": "string"
+          },
+          "user": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            }
+          },
+          "virtual_key": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            }
+          },
+          "status": {
+            "type": "string",
+            "description": "active, or needs_reauth when the owner must sign in again, for a connection; pending for a sign-in."
+          },
+          "status_reason": {
+            "type": "string",
+            "description": "Why a connection left active, such as the agent rejecting its token or its settings changing."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the token expires, or when a sign-in's link stops working."
+          },
+          "last_refreshed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "can_reconnect": {
+            "type": "boolean",
+            "description": "Whether the caller may reconnect it. A user's connection is reconnected only by that user; a sign-in is never reconnected."
+          },
+          "can_revoke": {
+            "type": "boolean",
+            "description": "Whether the caller may revoke it."
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "agent_name",
+          "auth_mode",
+          "status",
+          "created_at",
+          "can_reconnect",
+          "can_revoke"
+        ]
+      },
+      "AgentConnectionsListResponse": {
+        "type": "object",
+        "properties": {
+          "connections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentConnection"
+            }
+          },
+          "total": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connections",
+          "total",
+          "limit",
+          "offset"
+        ]
+      },
+      "AgentConnectRequest": {
+        "type": "object",
+        "properties": {
+          "agent_name": {
+            "type": "string",
+            "description": "The per_user_oauth agent to sign in to."
+          },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "home"
+            ],
+            "description": "Return the browser to the dashboard's Home page after the sign-in, which adds sign_in=connected|failed, agent and, on failure, error. Without it, the sign-in returns to the Agent Connections page."
+          }
+        },
+        "required": [
+          "agent_name"
+        ]
+      },
+      "AgentSignInStartResponse": {
+        "type": "object",
+        "properties": {
+          "flow_id": {
+            "type": "string",
+            "description": "ID of the sign-in."
+          },
+          "authorize_url": {
+            "type": "string",
+            "description": "The agent's authorization server URL for the browser to open."
+          }
+        },
+        "required": [
+          "flow_id",
+          "authorize_url"
         ]
       },
       "AgentLogSummary": {
