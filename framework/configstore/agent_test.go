@@ -748,6 +748,16 @@ func TestAgentOauthClientSecretLeavesTheVault(t *testing.T) {
 	}
 	require.NotEmpty(t, secretPath, "fixture check: the client secret went to the vault")
 
+	// An update that fails after clearing the state rolls the client back, so its secret stays.
+	settings := &schemas.AgentPerUserOAuth{Scopes: []string{"other"}}
+	err := store.UpdateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "tasks", AgentCardURL: "https://agent.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now,
+		RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: settings}, VirtualKeyIDs: []string{"no-such-key"}})
+	require.Error(t, err)
+	client, err := store.GetOauthConfigByID(ctx, tables.AgentOAuthConfigID("tasks"))
+	require.NoError(t, err)
+	require.NotNil(t, client, "fixture check: the failed update rolled the client back")
+	require.NotContains(t, *removed, secretPath, "a rolled-back clear keeps the secret")
+
 	require.NoError(t, store.DeleteAgentRegistration(ctx, "tasks"))
 	require.Contains(t, *removed, secretPath)
 }
