@@ -1205,12 +1205,12 @@ test("routing-wiring: a fixture-hits check accepts both bounds of min to max", (
 
 // streamCutCheck runs the generated started-stream timeout check against a stream body and returns
 // the error it throws (null when it passes).
-function streamCutCheck(body) {
+function streamCutCheck(body, contentType = "text/event-stream") {
   const check = routingWiringRequests().find((item) => listenScript(item, "test").includes("no request_timed_out frame"));
   assert.ok(check, "no started-stream timeout check found");
   const src = listenScript(check, "test");
   const probe = src.slice(src.indexOf("function assertNow() {") + "function assertNow() {".length, src.indexOf("\n}\nvar ok = true"));
-  const pm = { response: { code: 200, responseTime: 10, text: () => body, headers: { get: () => "text/event-stream" } } };
+  const pm = { response: { code: 200, responseTime: 10, text: () => body, headers: { get: () => contentType } } };
   try {
     new Function("pm", probe)(pm);
     return null;
@@ -1236,6 +1236,79 @@ test("routing-wiring: a started-stream timeout check rejects an unterminated tim
 test("routing-wiring: a started-stream timeout check requires the transport's deadline message", () => {
   assert.match(String(streamCutCheck(contentFrame + timeoutFrame("other") + "\n\n")), /request_timed_out frame message "other"/);
   assert.match(String(streamCutCheck(contentFrame + 'data: {"error":{"type":"request_timed_out"}}\n\n')), /request_timed_out frame message undefined/);
+});
+
+test("routing-wiring: a started-stream timeout check compares the SSE media type, not a substring", () => {
+  const stream = contentFrame + timeoutFrame(STREAM_DEADLINE) + "\n\n";
+  assert.strictEqual(streamCutCheck(stream, "text/event-stream; charset=utf-8"), null);
+  assert.strictEqual(streamCutCheck(stream, "Text/Event-Stream"), null);
+  assert.match(String(streamCutCheck(stream, "text/event-streaming")), /content-type=text\/event-streaming/);
+});
+
+test("routing-wiring: a started-stream timeout check counts an empty data event after the timeout", () => {
+  const stream = contentFrame + timeoutFrame(STREAM_DEADLINE) + "\n\n";
+  assert.match(String(streamCutCheck(stream + "data:\n\n")), /frames after the request_timed_out frame/);
+  assert.strictEqual(streamCutCheck(stream + ": keep-alive\n\n"), null, "a comment-only event is not a frame");
+});
+
+test("routing-wiring: a failed fixture-hits check reports the fixture's body", () => {
+  const check = routingWiringRequests().find((item) => item.id && item.id.endsWith("-fixture-hits"));
+  const src = listenScript(check, "test");
+  const probe = src.slice(src.indexOf("function assertNow() {") + "function assertNow() {".length, src.indexOf("\n}\nvar ok = true"));
+  const pm = { response: { code: 503, text: () => "fixture is down", json: () => ({}) }, variables: { replaceIn: (v) => v } };
+  assert.throws(() => new Function("pm", probe)(pm), /fixture hits status 503 body fixture is down/);
+});
+
+test("routing-wiring: the retry-cap timeout case accepts the deadline in flight or during retry backoff", () => {
+  const check = routingWiringRequests().find((item) => listenScript(item, "test").includes("expected to contain one of"));
+  assert.ok(check, "no route check with alternative error messages found");
+  const src = listenScript(check, "test");
+  const probe = src.slice(src.indexOf("function assertNow() {") + "function assertNow() {".length, src.indexOf("\n}\nvar ok = true"));
+  const run = (message) => {
+    const body = { error: { type: "request_timed_out", message } };
+    const pm = {
+      response: { code: 504, responseTime: 10, text: () => JSON.stringify(body), json: () => body, headers: { get: () => null } },
+      variables: { get: () => "run7", replaceIn: (v) => v },
+    };
+    new Function("pm", probe)(pm);
+  };
+  run("request timed out waiting for provider response: context deadline exceeded");
+  run("request timed out during retry backoff: context deadline exceeded");
+  assert.throws(() => run("request timed out after something else"), /expected to contain one of/);
+});
+
+// Folder 418's streamed row in provider-harness.json, run against a stream body; returns the names
+// of the pm.test blocks that failed.
+function requestTimeoutStreamRow(body, contentType = "text/event-stream") {
+  const folder = JSON.parse(readFileSync(join(here, "provider-harness.json"), "utf8")).item.find((item) => item.name.includes("(PR #10267)"));
+  assert.ok(folder, "the request-timeout folder is missing");
+  const row = folder.item.find((item) => listenScript(item, "test").includes("the stream ends with a complete event"));
+  assert.ok(row, "the request-timeout stream row is missing");
+  const failures = [];
+  const expect = (actual, message) => ({
+    to: {
+      equal: (want) => assert.strictEqual(actual, want, message),
+      not: { equal: (want) => assert.notStrictEqual(actual, want, message) },
+      be: { below: (limit) => assert.ok(actual < limit, message) },
+    },
+  });
+  const pm = {
+    response: { code: 200, responseTime: 10, text: () => body, json: () => JSON.parse(body), headers: { get: () => contentType } },
+    expect,
+    test: (name, fn) => { try { fn(); } catch (error) { failures.push(name); } },
+  };
+  new Function("pm", listenScript(row, "test"))(pm);
+  return failures;
+}
+
+test("request-timeout folder: the streamed row reads whole events and the exact media type", () => {
+  const complete = contentFrame + timeoutFrame("any") + "\n\n";
+  assert.deepStrictEqual(requestTimeoutStreamRow(complete), []);
+  assert.deepStrictEqual(requestTimeoutStreamRow(complete.replace(/\n/g, "\r\n"), "text/event-stream; charset=utf-8"), []);
+  // The unterminated timeout event is dropped, as an SSE client drops it, so no timeout frame is left either.
+  assert.deepStrictEqual(requestTimeoutStreamRow(contentFrame + timeoutFrame("any") + "\n"), ["the stream ends with a complete event", "the stream ends with a request_timed_out error frame"]);
+  assert.deepStrictEqual(requestTimeoutStreamRow(complete, "text/event-streaming"), ["the response is an event stream"]);
+  assert.deepStrictEqual(requestTimeoutStreamRow(complete + "data:\n\n"), ["the stream ends with a request_timed_out error frame"]);
 });
 
 // Execute the collection's own folder scripts, not a copied implementation.

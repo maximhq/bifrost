@@ -189,12 +189,13 @@ function streamCutAssertLines(step) {
   const lines = [
     "if (pm.response.code !== 200) { throw new Error('stream status ' + pm.response.code + ' body ' + pm.response.text()); }",
     "var ct = pm.response.headers.get('content-type') || '';",
-    "if (ct.indexOf('text/event-stream') < 0) { throw new Error('content-type=' + ct + ' body ' + pm.response.text()); }",
+    "if (ct.split(';')[0].trim().toLowerCase() !== 'text/event-stream') { throw new Error('content-type=' + ct + ' body ' + pm.response.text()); }",
     "var txt = (pm.response.text() || '').replace(/\\r\\n?/g, '\\n');",
     "var chunks = txt.split('\\n\\n');",
     "var tail = chunks.pop();",
     "if (tail !== '') { throw new Error('the stream ends with an unterminated event: ' + JSON.stringify(tail.slice(-600))); }",
-    "var frames = chunks.map(function (ev) { return ev.split('\\n').filter(function (l) { return l.indexOf('data:') === 0; }).map(function (l) { return l.slice(5).replace(/^ /, ''); }).join('\\n'); }).filter(function (p) { return p !== ''; });",
+    // An event with a data field is a frame even when its data is empty; a comment-only event is not.
+    "var frames = chunks.map(function (ev) { return ev.split('\\n').filter(function (l) { return l.indexOf('data:') === 0; }); }).filter(function (data) { return data.length > 0; }).map(function (data) { return data.map(function (l) { return l.slice(5).replace(/^ /, ''); }).join('\\n'); });",
     "var firstContent = -1, timeoutAt = -1, done = 0;",
     `var deadlineMessage = ${JSON.stringify(STREAM_DEADLINE_MESSAGE)};`,
     "frames.forEach(function (p, i) {",
@@ -283,6 +284,11 @@ function routeAssertLines(sid, step, jsNameOf) {
     // Run variables such as {{run_id}} are not substituted inside script source, so resolve them here.
     lines.push(`var expectedSubstr = pm.variables.replaceIn(${JSON.stringify(step.expectErrorSubstr)});`);
     lines.push("if (String(msg).indexOf(expectedSubstr) < 0) { throw new Error('error message=' + msg + ' expected to contain ' + expectedSubstr); }");
+  }
+  if (step.expectErrorSubstrOneOf) {
+    // The message must contain one of these, for an error whose stage depends on timing.
+    lines.push(`var expectedSubstrs = ${JSON.stringify(step.expectErrorSubstrOneOf)}.map(function (s) { return pm.variables.replaceIn(s); });`);
+    lines.push("if (!expectedSubstrs.some(function (s) { return String(msg).indexOf(s) >= 0; })) { throw new Error('error message=' + msg + ' expected to contain one of ' + JSON.stringify(expectedSubstrs)); }");
   }
   if (step.expectErrorType) {
     lines.push(`if (body.type !== ${JSON.stringify(step.expectErrorType)}) { throw new Error('error type=' + body.type + ' expected ${step.expectErrorType}'); }`);
@@ -822,7 +828,7 @@ function expandScenario(sc) {
         // { model, min, max } (max defaults to min), the model with its run-scoped "~tag".
         const name = uniq(step.label);
         const lines = [
-          "if (pm.response.code !== 200) { throw new Error('fixture hits status ' + pm.response.code); }",
+          "if (pm.response.code !== 200) { throw new Error('fixture hits status ' + pm.response.code + ' body ' + pm.response.text()); }",
           "var hits = (((pm.response.json() || {}).data || [])[0] || {}).hits || {};",
           `${JSON.stringify(step.hits)}.forEach(function (h) {`,
           "  var model = pm.variables.replaceIn(h.model);",
@@ -1432,9 +1438,10 @@ const SCENARIOS = [
     steps: [
       { type: "addProvider", ref: "self", providerType: "fixture", networkConfig: { max_retries: 20, retry_backoff_initial: 100, retry_backoff_max: 200 }, keys: [key({ id: "ka", models: ["catwiring-rto1-{{run_id}}"], aliases: { "catwiring-rto1-{{run_id}}": "upstream-503~rto1-a-{{run_id}}" } })] },
       { type: "addProvider", ref: "b", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "kb", models: ["catwiring-rto1-{{run_id}}"], aliases: { "catwiring-rto1-{{run_id}}": "upstream-ok~rto1-b-{{run_id}}" } })] },
-      { type: "route", model: "catwiring-rto1-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto1-{{run_id}}" }], requestTimeout: "1500ms", expectStatus: 504, expectErrorFieldType: "request_timed_out", expectErrorSubstr: "request timed out waiting for provider response: context deadline exceeded", expectMaxMs: 2500, label: "a 1500ms cap ends the retries with a 504 request_timed_out" },
+      // The deadline can pass during A's retry backoff or while an attempt is in flight; both end the request.
+      { type: "route", model: "catwiring-rto1-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto1-{{run_id}}" }], requestTimeout: "1500ms", expectStatus: 504, expectErrorFieldType: "request_timed_out", expectErrorSubstrOneOf: ["request timed out waiting for provider response: context deadline exceeded", "request timed out during retry backoff: context deadline exceeded"], expectMaxMs: 2500, label: "a 1500ms cap ends the retries with a 504 request_timed_out" },
       { type: "fixtureHits", hits: [{ model: "upstream-503~rto1-a-{{run_id}}", min: 2, max: 20 }, { model: "upstream-ok~rto1-b-{{run_id}}", min: 0 }], label: "A was retried under the deadline and B was never called" },
-      { type: "route", model: "catwiring-rto1-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto1-{{run_id}}" }], requestTimeout: "60s", expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, label: "under a 60s cap A's retries run out and B serves" },
+      { type: "route", model: "catwiring-rto1-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto1-{{run_id}}" }], requestTimeout: "60s", expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: true, label: "under a 60s cap A's retries run out and B serves" },
       { type: "cleanup" },
     ],
   },
@@ -1448,7 +1455,7 @@ const SCENARIOS = [
       { type: "addProvider", ref: "c", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "kc", models: ["catwiring-rto2-{{run_id}}"], aliases: { "catwiring-rto2-{{run_id}}": "upstream-ok~rto2-c-{{run_id}}" } })] },
       { type: "route", model: "catwiring-rto2-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto2-{{run_id}}" }, { providerRef: "c", model: "catwiring-rto2-{{run_id}}" }], requestTimeout: "1000ms", expectStatus: 504, expectErrorFieldType: "request_timed_out", expectErrorSubstr: "request timed out waiting for provider response: context deadline exceeded", expectMaxMs: 2000, label: "a 1000ms cap ends the chain while B is in flight with a 504 request_timed_out" },
       { type: "fixtureHits", hits: [{ model: "upstream-503~rto2-a-{{run_id}}", min: 1 }, { model: "upstream-slow~rto2-b-{{run_id}}", min: 1 }, { model: "upstream-ok~rto2-c-{{run_id}}", min: 0 }], label: "A and B were each called once and C never" },
-      { type: "route", model: "catwiring-rto2-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto2-{{run_id}}" }, { providerRef: "c", model: "catwiring-rto2-{{run_id}}" }], requestTimeout: "60s", expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, label: "under a 60s cap the slow B serves" },
+      { type: "route", model: "catwiring-rto2-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto2-{{run_id}}" }, { providerRef: "c", model: "catwiring-rto2-{{run_id}}" }], requestTimeout: "60s", expectStatus: 200, expectProviderOneOf: ["b"], expectKeyId: "kb", expectIsFallback: true, label: "under a 60s cap the slow B serves" },
       { type: "cleanup" },
     ],
   },
