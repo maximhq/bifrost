@@ -1645,6 +1645,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "출력 / 표준 음성 오디오 토큰 (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "입력 / 맞춤 음성 오디오 토큰 (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "출력 / 맞춤 음성 오디오 토큰 (Voice Live)",
+			"output_cost_per_avatar_second": "출력 / 아바타 초",
+			"output_cost_per_custom_avatar_second": "출력 / 맞춤 아바타 초",
 			"output_cost_per_video_token": "출력 / 비디오 토큰",
 			"input_cost_per_image_token": "입력 / 이미지 토큰",
 			"input_cost_per_image": "입력 / 이미지",

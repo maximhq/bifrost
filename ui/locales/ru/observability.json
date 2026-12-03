@@ -539,7 +539,8 @@
 				"perRequestFee": "Плата за запрос",
 				"reasoning": "Рассуждение",
 				"citations": "Цитаты",
-				"webSearch": "Веб-поиск"
+				"webSearch": "Веб-поиск",
+				"avatar": "Аватар"
 			},
 			"costPerSecond": "≈ {{value}}＄ в секунду",
 			"costPer1k": "≈ {{value}}＄ за 1 тыс.",

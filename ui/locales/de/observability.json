@@ -515,7 +515,8 @@
 				"perRequestFee": "Gebühr pro Anfrage",
 				"reasoning": "Reasoning",
 				"citations": "Zitate",
-				"webSearch": "Websuche"
+				"webSearch": "Websuche",
+				"avatar": "Avatar"
 			},
 			"costPerSecond": "≈ {{value}}＄ pro Sekunde",
 			"costPer1k": "≈ {{value}}＄ pro 1k",

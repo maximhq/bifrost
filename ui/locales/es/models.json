@@ -1645,6 +1645,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "Salida / token de audio de voz estándar (Voice Live)",
 			"input_cost_per_custom_speech_audio_token_voice_live": "Entrada / token de audio de voz personalizada (Voice Live)",
 			"output_cost_per_custom_speech_audio_token_voice_live": "Salida / token de audio de voz personalizada (Voice Live)",
+			"output_cost_per_avatar_second": "Salida / segundo de avatar",
+			"output_cost_per_custom_avatar_second": "Salida / segundo de avatar personalizado",
 			"output_cost_per_video_token": "Salida / token de video",
 			"input_cost_per_image_token": "Entrada / token de imagen",
 			"input_cost_per_image": "Entrada / imagen",

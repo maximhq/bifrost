@@ -510,7 +510,8 @@
 				"perRequestFee": "요청당 수수료",
 				"reasoning": "추리",
 				"citations": "인용",
-				"webSearch": "웹 검색"
+				"webSearch": "웹 검색",
+				"avatar": "아바타"
 			},
 			"costPerSecond": "초당 ≒ {{value}}＄",
 			"costPer1k": "1k당 ≒ {{value}}＄",

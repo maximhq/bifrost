@@ -510,7 +510,8 @@
 				"perRequestFee": "单次请求费用",
 				"reasoning": "推理",
 				"citations": "引用",
-				"webSearch": "网页搜索"
+				"webSearch": "网页搜索",
+				"avatar": "虚拟形象"
 			},
 			"costPerSecond": "≈ 每秒 {{value}}＄",
 			"costPer1k": "≈ 每 1k {{value}}＄",

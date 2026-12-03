@@ -3864,6 +3864,34 @@ func TestConvertToProcessedStreamResponseUsesResponsesStreamTypeForWebSocketResp
 	}
 }
 
+func TestApplyRealtimeOutputToEntryKeepsAvatarUsage(t *testing.T) {
+	plugin := &LoggerPlugin{}
+	entry := &logstore.Log{}
+	result := &schemas.BifrostResponse{
+		ResponsesResponse: &schemas.BifrostResponsesResponse{
+			Output: []schemas.ResponsesMessage{},
+			Usage:  &schemas.ResponsesResponseUsage{Avatar: &schemas.AvatarUsage{Seconds: 308, Tier: schemas.AvatarTierStandard}},
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.RealtimeRequest,
+			},
+		},
+	}
+
+	plugin.applyRealtimeOutputToEntry(entry, result, false, true)
+	if err := entry.SerializeFields(); err != nil {
+		t.Fatalf("SerializeFields() error = %v", err)
+	}
+	if entry.TokenUsageParsed == nil || entry.TokenUsageParsed.Avatar == nil {
+		t.Fatalf("TokenUsageParsed = %+v, want the avatar time kept", entry.TokenUsageParsed)
+	}
+	if got := *entry.TokenUsageParsed.Avatar; got != (schemas.AvatarUsage{Seconds: 308, Tier: schemas.AvatarTierStandard}) {
+		t.Fatalf("TokenUsageParsed.Avatar = %+v, want 308 s standard", got)
+	}
+	if !strings.Contains(entry.TokenUsage, `"avatar":{"seconds":308,"tier":"standard"}`) {
+		t.Fatalf("stored TokenUsage = %s, want the avatar time in it", entry.TokenUsage)
+	}
+}
+
 func TestApplyRealtimeOutputToEntryBackfillsUserTranscriptFromRawRequest(t *testing.T) {
 	plugin := &LoggerPlugin{}
 	entry := &logstore.Log{}

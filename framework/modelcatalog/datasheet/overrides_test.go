@@ -1325,6 +1325,8 @@ func TestPatchPricing_VoiceLiveRates(t *testing.T) {
 		OutputCostPerStandardSpeechAudioTokenVoiceLive: bifrost.Ptr(0.000031),
 		InputCostPerCustomSpeechAudioTokenVoiceLive:    bifrost.Ptr(0.00004),
 		OutputCostPerCustomSpeechAudioTokenVoiceLive:   bifrost.Ptr(0.000055),
+		OutputCostPerAvatarSecond:             bifrost.Ptr(0.50 / 60),
+		OutputCostPerCustomAvatarSecond:       bifrost.Ptr(0.60 / 60),
 	})
 
 	require.NotNil(t, patched.InputCostPerTokenVoiceLive)
@@ -1345,4 +1347,8 @@ func TestPatchPricing_VoiceLiveRates(t *testing.T) {
 	assert.Equal(t, 0.000031, *patched.OutputCostPerStandardSpeechAudioTokenVoiceLive)
 	assert.Equal(t, 0.00004, *patched.InputCostPerCustomSpeechAudioTokenVoiceLive)
 	assert.Equal(t, 0.000055, *patched.OutputCostPerCustomSpeechAudioTokenVoiceLive)
+	require.NotNil(t, patched.OutputCostPerAvatarSecond)
+	require.NotNil(t, patched.OutputCostPerCustomAvatarSecond)
+	assert.Equal(t, 0.50/60, *patched.OutputCostPerAvatarSecond)
+	assert.Equal(t, 0.60/60, *patched.OutputCostPerCustomAvatarSecond)
 }

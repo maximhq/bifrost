@@ -1645,6 +1645,8 @@
 			"output_cost_per_standard_speech_audio_token_voice_live": "出力 / 標準音声オーディオトークン（Voice Live）",
 			"input_cost_per_custom_speech_audio_token_voice_live": "入力 / カスタム音声オーディオトークン（Voice Live）",
 			"output_cost_per_custom_speech_audio_token_voice_live": "出力 / カスタム音声オーディオトークン（Voice Live）",
+			"output_cost_per_avatar_second": "出力 / アバター秒",
+			"output_cost_per_custom_avatar_second": "出力 / カスタムアバター秒",
 			"output_cost_per_video_token": "出力 / 動画トークン",
 			"input_cost_per_image_token": "入力 / 画像トークン",
 			"input_cost_per_image": "入力 / 画像",

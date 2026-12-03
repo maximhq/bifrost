@@ -296390,7 +296390,7 @@
     },
     {
       "name": "294. Azure Voice Live rates on pricing overrides (azure voice live pricing) [SERIAL]",
-      "description": "Pins the nine Azure Voice Live _voice_live pricing fields on the pricing-override API: a create keeps every rate in pricing_patch, the list returns them, and the override is deleted. Before the fields existed the patch type had no _voice_live keys, so the create dropped them. The Voice Live turns these rates price run over the realtime WebSocket, which this collection does not drive; the cost engine and relay are covered by Go tests (TestCalculateCost_VoiceLiveRates, TestFinalizeRealtimeTurnHooksMarksVoiceLiveTurns).",
+      "description": "Pins the nine Azure Voice Live _voice_live pricing fields and the two realtime avatar per-second rates on the pricing-override API: a create keeps every rate in pricing_patch, the list returns them, and the override is deleted. Before the fields existed the patch type had no such keys, so the create dropped them. The Voice Live turns and avatar time these rates price run over the realtime WebSocket, which this collection does not drive; the cost engine and relay are covered by Go tests (TestCalculateCost_VoiceLiveRates, TestCalculateCost_Avatar, TestFinalizeRealtimeTurnHooksMarksVoiceLiveTurns, TestRealtimeAvatarWebSocketOutputBillsFromSessionUpdated, TestRealtimeAvatarTime).",
       "item": [
         {
           "name": "Setup - pricing override with the _voice_live rates [EXPECT-201] - azure/voice-live-rates-probe",
@@ -296408,7 +296408,7 @@
                   "  match_type: 'exact',",
                   "  pattern: 'voice-live-rates-probe',",
                   "  request_types: ['responses'],",
-                  "  patch: {\"input_cost_per_token_voice_live\":0.000004,\"output_cost_per_token_voice_live\":0.000016,\"cache_read_input_token_cost_voice_live\":4e-7,\"input_cost_per_audio_token_voice_live\":0.000032,\"output_cost_per_audio_token_voice_live\":0.000064,\"input_cost_per_standard_speech_audio_token_voice_live\":0.000017,\"output_cost_per_standard_speech_audio_token_voice_live\":0.000031,\"input_cost_per_custom_speech_audio_token_voice_live\":0.00004,\"output_cost_per_custom_speech_audio_token_voice_live\":0.000055}",
+                  "  patch: {\"input_cost_per_token_voice_live\":0.000004,\"output_cost_per_token_voice_live\":0.000016,\"cache_read_input_token_cost_voice_live\":4e-7,\"input_cost_per_audio_token_voice_live\":0.000032,\"output_cost_per_audio_token_voice_live\":0.000064,\"input_cost_per_standard_speech_audio_token_voice_live\":0.000017,\"output_cost_per_standard_speech_audio_token_voice_live\":0.000031,\"input_cost_per_custom_speech_audio_token_voice_live\":0.00004,\"output_cost_per_custom_speech_audio_token_voice_live\":0.000055,\"output_cost_per_avatar_second\":0.008,\"output_cost_per_custom_avatar_second\":0.01}",
                   "});"
                 ]
               }
@@ -296429,7 +296429,7 @@
                   "});",
                   "if (ov && ov.id) { pm.collectionVariables.set('voiceLiveRatesOverrideId', ov.id); }",
                   "function assertVoiceLivePatch(label, patchJSON) {",
-                  "  var want = {\"input_cost_per_token_voice_live\":0.000004,\"output_cost_per_token_voice_live\":0.000016,\"cache_read_input_token_cost_voice_live\":4e-7,\"input_cost_per_audio_token_voice_live\":0.000032,\"output_cost_per_audio_token_voice_live\":0.000064,\"input_cost_per_standard_speech_audio_token_voice_live\":0.000017,\"output_cost_per_standard_speech_audio_token_voice_live\":0.000031,\"input_cost_per_custom_speech_audio_token_voice_live\":0.00004,\"output_cost_per_custom_speech_audio_token_voice_live\":0.000055};",
+                  "  var want = {\"input_cost_per_token_voice_live\":0.000004,\"output_cost_per_token_voice_live\":0.000016,\"cache_read_input_token_cost_voice_live\":4e-7,\"input_cost_per_audio_token_voice_live\":0.000032,\"output_cost_per_audio_token_voice_live\":0.000064,\"input_cost_per_standard_speech_audio_token_voice_live\":0.000017,\"output_cost_per_standard_speech_audio_token_voice_live\":0.000031,\"input_cost_per_custom_speech_audio_token_voice_live\":0.00004,\"output_cost_per_custom_speech_audio_token_voice_live\":0.000055,\"output_cost_per_avatar_second\":0.008,\"output_cost_per_custom_avatar_second\":0.01};",
                   "  var patch = null;",
                   "  try { patch = typeof patchJSON === 'string' ? JSON.parse(patchJSON) : patchJSON; } catch (e) { patch = null; }",
                   "  pm.test(label + ': every _voice_live rate is stored', function () {",
@@ -296498,7 +296498,7 @@
                   "  pm.expect(ov, 'override ' + id + ' among ' + overrides.length).to.be.an('object');",
                   "});",
                   "function assertVoiceLivePatch(label, patchJSON) {",
-                  "  var want = {\"input_cost_per_token_voice_live\":0.000004,\"output_cost_per_token_voice_live\":0.000016,\"cache_read_input_token_cost_voice_live\":4e-7,\"input_cost_per_audio_token_voice_live\":0.000032,\"output_cost_per_audio_token_voice_live\":0.000064,\"input_cost_per_standard_speech_audio_token_voice_live\":0.000017,\"output_cost_per_standard_speech_audio_token_voice_live\":0.000031,\"input_cost_per_custom_speech_audio_token_voice_live\":0.00004,\"output_cost_per_custom_speech_audio_token_voice_live\":0.000055};",
+                  "  var want = {\"input_cost_per_token_voice_live\":0.000004,\"output_cost_per_token_voice_live\":0.000016,\"cache_read_input_token_cost_voice_live\":4e-7,\"input_cost_per_audio_token_voice_live\":0.000032,\"output_cost_per_audio_token_voice_live\":0.000064,\"input_cost_per_standard_speech_audio_token_voice_live\":0.000017,\"output_cost_per_standard_speech_audio_token_voice_live\":0.000031,\"input_cost_per_custom_speech_audio_token_voice_live\":0.00004,\"output_cost_per_custom_speech_audio_token_voice_live\":0.000055,\"output_cost_per_avatar_second\":0.008,\"output_cost_per_custom_avatar_second\":0.01};",
                   "  var patch = null;",
                   "  try { patch = typeof patchJSON === 'string' ? JSON.parse(patchJSON) : patchJSON; } catch (e) { patch = null; }",
                   "  pm.test(label + ': every _voice_live rate is stored', function () {",
