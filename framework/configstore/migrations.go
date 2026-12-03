@@ -18103,8 +18103,6 @@ func migrationAddMCPOauthFlowOriginColumn(ctx context.Context, db *gorm.DB, logg
 	return nil
 }
 
-// migrationAddTrustedForwardedHostsJSONColumn adds the trusted_forwarded_hosts_json
-// column to config_client.
 func migrationAddTrustedForwardedHostsJSONColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "add_trusted_forwarded_hosts_json_column"
 	logger.Info("[configstore] starting migration %s", migrationName)
@@ -18112,9 +18110,15 @@ func migrationAddTrustedForwardedHostsJSONColumn(ctx context.Context, db *gorm.D
 	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
+			if err := setMigrationLockTimeout(tx.WithContext(ctx)); err != nil {
+				return err
+			}
 			return addColumnIfNotExists(tx.WithContext(ctx), logger, &tables.TableClientConfig{}, "trusted_forwarded_hosts_json")
 		},
 		Rollback: func(tx *gorm.DB) error {
+			if err := setMigrationLockTimeout(tx.WithContext(ctx)); err != nil {
+				return err
+			}
 			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableClientConfig{}, "trusted_forwarded_hosts_json")
 		},
 	}})

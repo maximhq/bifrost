@@ -4,12 +4,13 @@
 
 Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost) - a high-performance AI gateway with unified interface for multiple providers.
 
-**Latest Version:** 2.1.50
+**Latest Version:** 2.1.53
 
 ## Changelog
 
 ### Upcoming
 
+- Added `bifrost.client.trustedForwardedHosts` (`client.trusted_forwarded_hosts`): array of exact public authorities (hostname and optional port) allowed when inferring self URLs from X-Forwarded-Host. First trimmed X-Forwarded-Host value takes priority, then Host; matching is case-insensitive and includes the port. Empty list disables request-derived public URLs; explicit external URL overrides take priority.
 - Added `bifrost.relays[].body_overrides` and `bifrost.relays[].routes[].body_overrides` (`relays[].body_overrides`, `relays[].routes[].body_overrides`): JSON fields forced into every request body, whatever the caller sent. A route's value replaces the relay's for the same path.
 - Added `bifrost.relays[].routes[].inherit_body_overrides` (`relays[].routes[].inherit_body_overrides`): `false` leaves the relay's `body_overrides` out of that route.
 - Added `bifrost.relays[].routes[].job` (`relays[].routes[].job`): the route starts an upstream async job, such as AWS Textract's StartDocumentAnalysis, which Bifrost polls and charges once when it finishes instead of on every status check.

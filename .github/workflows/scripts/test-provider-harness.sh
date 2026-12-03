@@ -63,9 +63,8 @@ source "$SCRIPT_DIR/setup-go-workspace.sh"
 harness_build_gateway
 harness_seed_app_dir "$APP_DIR"
 jq --arg authority "localhost:$PORT" \
-  '.server.trusted_forwarded_host = $authority' \
+  '.client.trusted_forwarded_hosts = [$authority]' \
   "$APP_DIR/config.json" > "$APP_DIR/config.json.tmp"
-mv "$APP_DIR/config.json.tmp" "$APP_DIR/config.json"
 
 # dbverify (on by default) asserts logged cost against the getbifrost.ai
 # datasheet. Point it at the app dir's sqlite logs DB explicitly - the Makefile's

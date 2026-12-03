@@ -14312,6 +14312,32 @@ const OAS59 = folder("OAS-59 Boot client verification rejects an untrusted publi
   }),
   tfhRestore("OAS-59"),
 ]);
+
+const OAS60 = folder("OAS-60 Header reauth requires a trusted public callback URL", "Setup: per_user_headers client oas60h, verified with key-a; session oas60-session has submitted key-a. Clear both public URL settings, then trust public.example.test:8443.", [
+  ...puConfig("OAS-60", false),
+  tfhLocal("OAS-60"),
+  ...phClient("OAS-60", "oas60h"),
+  ...phCredential("OAS-60", "oas60h", "oas60-session", "oas60_credential"),
+  putConfig("OAS-60", "remove public URL sources", ["cc.trusted_forwarded_hosts = [];", "cc.mcp_external_client_url = '';"], [A.status(200)]),
+  request("OAS-60", "header reauth refuses missing public URL configuration with guidance", "POST", "/api/mcp/sessions/{{oas60_credential}}/reauth", {
+    asserts: [A.status(400), A.msgEquals("Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")],
+  }),
+  request("OAS-60", "the refusal created no pending header flow", "GET", "/api/mcp/sessions?kind=header_flow&mcp_client_id=oas60h-c", {
+    asserts: [A.status(200), A.jsonEquals("total_count", 0)],
+  }),
+  putConfig("OAS-60", "trust the public callback authority", ["cc.trusted_forwarded_hosts = ['public.example.test:8443'];"], [A.status(200)]),
+  request("OAS-60", "header reauth succeeds on the trusted public callback URL", "POST", "/api/mcp/sessions/{{oas60_credential}}/reauth", {
+    headers: [{ key: "X-Forwarded-Host", value: "public.example.test:8443" }, { key: "X-Forwarded-Proto", value: "https" }],
+    asserts: [A.status(200), A.jsonEquals("kind", "headers"), A.custom("the callback uses the trusted authority and the returned flow", [
+      "var b = pm.response.json();",
+      "pm.expect(b.session_id, 'body: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+      "pm.expect(b.authorize_url, 'body: ' + pm.response.text()).to.equal('https://public.example.test:8443/workspace/mcp-sessions/auth?flow=' + b.session_id + '&kind=headers');",
+    ])],
+  }),
+  deleteClient("OAS-60", "oas60h-c"),
+  tfhRestore("OAS-60"),
+]);
+
 const collection = {
   info: {
     _postman_id: "bifrost-mcp-harness",
@@ -14329,7 +14355,7 @@ const collection = {
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
-    section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47, OAS48, OAS49, OAS50, OAS51, OAS52, OAS53, OAS54, OAS55, OAS56, OAS57, OAS58, OAS59]),
+    section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47, OAS48, OAS49, OAS50, OAS51, OAS52, OAS53, OAS54, OAS55, OAS56, OAS57, OAS58, OAS59, OAS60]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39]),
     section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82]),

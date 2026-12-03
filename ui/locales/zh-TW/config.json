@@ -272,7 +272,7 @@
     "entityAccessProfileModeExtend": "擴充",
     "entityAccessProfileModeRestrict": "限制",
     "trustedForwardedHosts": "受信任的轉發主機",
-    "trustedForwardedHostsHelp": "生成的URL中允許的具有可選連接埠的確切公開主機名。第一個X-Forwarded-Host值優先，然後是Host。空禁用推理。變更立即生效。",
+    "trustedForwardedHostsHelp": "生成的URL中允許的具有可選連接埠的確切公開主機名。第一個 X-Forwarded-Host 值優先，然後是Host。空禁用從要求標頭衍生公開URL。變更立即生效。",
     "trustedForwardedHostsPlaceholder": "api.example.com, api-staging.example.com"
   },
   "logging": {
@@ -401,7 +401,7 @@
     "disableAutoToolInjectionHelp": "啟用後，不再自動為每個請求新增 MCP 工具。只有透過請求頭（<code0>x-bf-mcp-include-tools</code0>）顯式指定時才會注入工具，且這些工具仍須得到虛擬金鑰 MCP 配置的允許。",
     "tempTokenHelp": "啟用後，使用者的 MCP OAuth 連結和 Claude Code 登入連結可包含許可權範圍受限的短期令牌，讓尚未登入 Bifrost 儀表板的使用者也能完成認證流程。保持關閉則要求使用者先透過常規儀表板認證。",
     "bindingHelp": "設定工具在 VFS 中的組織方式：按伺服器組織（每臺伺服器的所有工具放在一起），或按工具組織（每個工具單獨存放）。",
-    "externalClientUrlHelp": "當 Bifrost 部署在反向代理後方時，可覆蓋其公共基礎 URL。<b0>留空則根據傳入的 <code1>Host</code1> 請求頭推導 URL</b0>。Bifrost 作為 MCP 伺服器的客戶端時，會將此地址作為 <code2>redirect_uri</code2> 註冊到上游 OAuth 供應商（例如 Notion 或 Jira 在登入後會將瀏覽器重定向到 <code3>&lt;URL&gt;/api/oauth/callback</code3>）。支援環境變數語法（例如 <code4>env.BIFROST_EXTERNAL_URL</code4>）。 若部署在 URL 前綴（server.base_path）之下，請包含該前綴，例如 https://host/bifrost。",
+    "externalClientUrlHelp": "當 Bifrost 部署在反向代理後方時，可覆蓋其公共基礎 URL。<b0>留空以從要求標頭衍生URL</b0>：首先檢查去除前後空白後的第一個 X-Forwarded-Host 項目，然後檢查 <code1>Host</code1>。僅使用與設定 > 安全性中受信任轉送主機項目相符的值。Bifrost 作為 MCP 伺服器的客戶端時，會將此地址作為 <code2>redirect_uri</code2> 註冊到上游 OAuth 供應商（例如 Notion 或 Jira 在登入後會將瀏覽器重定向到 <code3>&lt;URL&gt;/api/oauth/callback</code3>）。支援環境變數語法（例如 <code4>env.BIFROST_EXTERNAL_URL</code4>）。若部署在 URL 前綴（server.base_path）之下，請包含該前綴，例如 https://host/bifrost。",
     "externalClientUrlWarningHelp": "上游 OAuth 供應商會將 <code0>redirect_uri</code0> 固定為最初註冊的地址，因此已完成 OAuth 認證的 MCP 客戶端將出現 <em1>“Invalid redirect URI”</em1> 錯誤。要恢復連線，請清除受影響 MCP 伺服器已儲存的 OAuth 客戶端憑據並重新授權，讓 Bifrost 使用新 URL 再次執行 Dynamic Client Registration。",
     "authModeHelp": "控制 MCP 客戶端（例如 Claude Code、Cursor）如何透過 <code0>/mcp</code0> 端點認證。<b1>headers</b1>（預設）：僅接受 VK / api-key / session 請求頭，關閉 OAuth 發現。<b2>both</b2>：同時接受請求頭憑據和 Bifrost 簽發的 JWT，不影響現有整合。<b3>oauth</b3>：僅接受 JWT，停用 VK 和請求頭存取。",
     "issuerUrlHelp": "在發現文件中公佈的穩定公共 URL，並在每個 JWT 中作為 <code0>iss</code0> 聲明嵌入。在 OAuth 和兩種模式下都需要：Bifrost 永遠不會從請求 <code1>Host</code1> 標頭中派生出頒發者，因為該標頭是由呼叫者控制的。支援環境變數語法（例如 <code2>env.BIFROST_ISSUER_URL</code2>）。",
@@ -1063,41 +1063,12 @@
     "quickStartGuide": "快速入門指南",
     "readMore": "閱讀更多",
     "items": {
-      "quickStart": [
-        "HTTP 傳輸層設定",
-        "Go 套件用法",
-        "Docker 指南"
-      ],
-      "architecture": [
-        "系統概覽",
-        "請求流程",
-        "並行模型",
-        "設計決策"
-      ],
-      "usageGuides": [
-        "供應商設定",
-        "金鑰管理",
-        "錯誤處理",
-        "記憶體與網路"
-      ],
-      "contributing": [
-        "貢獻指南",
-        "新增供應商",
-        "外掛開發",
-        "程式碼規範"
-      ],
-      "integrationExamples": [
-        "OpenAI 整合",
-        "Anthropic 整合",
-        "GenAI 整合",
-        "遷移指南"
-      ],
-      "benchmarks": [
-        "5K RPS 測試結果",
-        "效能指標",
-        "配置調優",
-        "硬體對比"
-      ]
+      "quickStart": ["HTTP 傳輸層設定", "Go 套件用法", "Docker 指南"],
+      "architecture": ["系統概覽", "請求流程", "並行模型", "設計決策"],
+      "usageGuides": ["供應商設定", "金鑰管理", "錯誤處理", "記憶體與網路"],
+      "contributing": ["貢獻指南", "新增供應商", "外掛開發", "程式碼規範"],
+      "integrationExamples": ["OpenAI 整合", "Anthropic 整合", "GenAI 整合", "遷移指南"],
+      "benchmarks": ["5K RPS 測試結果", "效能指標", "配置調優", "硬體對比"]
     }
   },
   "warp": {

@@ -272,7 +272,7 @@
     "entityAccessProfileModeExtend": "扩展",
     "entityAccessProfileModeRestrict": "限制",
     "trustedForwardedHosts": "受信任的转发主机",
-    "trustedForwardedHostsHelp": "生成的URL中允许的具有可选端口的确切公开主机名。第一个X-Forwarded-Host值优先，然后是Host。空禁用推理。更改立即生效。",
+    "trustedForwardedHostsHelp": "生成的URL中允许的具有可选端口的确切公开主机名。第一个 X-Forwarded-Host 值优先，然后是Host。空禁用从请求标头派生公共URL。更改立即生效。",
     "trustedForwardedHostsPlaceholder": "api.example.com, api-staging.example.com"
   },
   "logging": {
@@ -401,7 +401,7 @@
     "disableAutoToolInjectionHelp": "启用后，不再自动为每个请求添加 MCP 工具。只有通过请求头（<code0>x-bf-mcp-include-tools</code0>）显式指定时才会注入工具，且这些工具仍须得到虚拟密钥 MCP 配置的允许。",
     "tempTokenHelp": "启用后，用户的 MCP OAuth 链接和 Claude Code 登录链接可包含权限范围受限的短期令牌，让尚未登录 Bifrost 仪表盘的用户也能完成认证流程。保持关闭则要求用户先通过常规仪表盘认证。",
     "bindingHelp": "设置工具在 VFS 中的组织方式：按服务器组织（每台服务器的所有工具放在一起），或按工具组织（每个工具单独存放）。",
-    "externalClientUrlHelp": "当 Bifrost 部署在反向代理后方时，可覆盖其公共基础 URL。<b0>留空则根据传入的 <code1>Host</code1> 请求头推导 URL</b0>。Bifrost 作为 MCP 服务器的客户端时，会将此地址作为 <code2>redirect_uri</code2> 注册到上游 OAuth 提供商（例如 Notion 或 Jira 在登录后会将浏览器重定向到 <code3>&lt;URL&gt;/api/oauth/callback</code3>）。支持环境变量语法（例如 <code4>env.BIFROST_EXTERNAL_URL</code4>）。 若部署在 URL 前缀（server.base_path）之下，请包含该前缀，例如 https://host/bifrost。",
+    "externalClientUrlHelp": "在 Bifrost 部署在反向代理后方时，可覆盖其公共基础 URL。<b0>留空以从请求标头派生URL</b0>：首先检查去除首尾空格后的第一个 X-Forwarded-Host 条目，然后检查 <code1>Host</code1>。仅使用与设置 > 安全中的可信转发主机条目匹配的值。Bifrost 作为 MCP 服务器的客户端时，会将此地址作为 <code2>redirect_uri</code2> 注册到上游 OAuth 提供商（例如 Notion 或 Jira 在登录后会将浏览器重定向到 <code3>&lt;URL&gt;/api/oauth/callback</code3>）。支持环境变量语法（例如 <code4>env.BIFROST_EXTERNAL_URL</code4>）。若部署在 URL 前缀（server.base_path）之下，请包含该前缀，例如 https://host/bifrost。",
     "externalClientUrlWarningHelp": "上游 OAuth 提供商会将 <code0>redirect_uri</code0> 固定为最初注册的地址，因此已完成 OAuth 认证的 MCP 客户端将出现 <em1>“Invalid redirect URI”</em1> 错误。要恢复连接，请清除受影响 MCP 服务器已保存的 OAuth 客户端凭据并重新授权，让 Bifrost 使用新 URL 再次执行 Dynamic Client Registration。",
     "authModeHelp": "控制 MCP 客户端（例如 Claude Code、Cursor）如何通过 <code0>/mcp</code0> 端点认证。<b1>headers</b1>（默认）：仅接受 VK / api-key / session 请求头，关闭 OAuth 发现。<b2>both</b2>：同时接受请求头凭据和 Bifrost 签发的 JWT，不影响现有集成。<b3>oauth</b3>：仅接受 JWT，禁用 VK 和请求头访问。",
     "issuerUrlHelp": "发现文档中公布的稳定公共 URL，并作为每个 JWT 的 <code0>iss</code0> 声明。OAuth 和 Both 模式下必填：Bifrost 不会从请求的 <code1>Host</code1> 标头推导颁发者，因为该标头由调用方控制。支持环境变量语法（例如 <code2>env.BIFROST_ISSUER_URL</code2>）。",
@@ -1063,41 +1063,12 @@
     "quickStartGuide": "快速入门指南",
     "readMore": "阅读更多",
     "items": {
-      "quickStart": [
-        "HTTP Transport 设置",
-        "Go 包使用",
-        "Docker 指南"
-      ],
-      "architecture": [
-        "系统概览",
-        "请求流程",
-        "并发模型",
-        "设计决策"
-      ],
-      "usageGuides": [
-        "提供商设置",
-        "密钥管理",
-        "错误处理",
-        "内存与网络"
-      ],
-      "contributing": [
-        "贡献指南",
-        "添加提供商",
-        "插件开发",
-        "代码规范"
-      ],
-      "integrationExamples": [
-        "OpenAI 集成",
-        "Anthropic 集成",
-        "GenAI 集成",
-        "迁移指南"
-      ],
-      "benchmarks": [
-        "5K RPS 测试结果",
-        "性能指标",
-        "配置调优",
-        "硬件对比"
-      ]
+      "quickStart": ["HTTP Transport 设置", "Go 包使用", "Docker 指南"],
+      "architecture": ["系统概览", "请求流程", "并发模型", "设计决策"],
+      "usageGuides": ["提供商设置", "密钥管理", "错误处理", "内存与网络"],
+      "contributing": ["贡献指南", "添加提供商", "插件开发", "代码规范"],
+      "integrationExamples": ["OpenAI 集成", "Anthropic 集成", "GenAI 集成", "迁移指南"],
+      "benchmarks": ["5K RPS 测试结果", "性能指标", "配置调优", "硬件对比"]
     }
   },
   "warp": {

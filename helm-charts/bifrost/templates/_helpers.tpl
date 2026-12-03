@@ -543,6 +543,9 @@ false
 {{- if hasKey .Values.bifrost.client "a2aExternalClientUrl" }}
 {{- $_ := set $client "a2a_external_client_url" .Values.bifrost.client.a2aExternalClientUrl }}
 {{- end }}
+{{- if hasKey .Values.bifrost.client "trustedForwardedHosts" }}
+{{- $_ := set $client "trusted_forwarded_hosts" .Values.bifrost.client.trustedForwardedHosts }}
+{{- end }}
 {{- if .Values.bifrost.client.mcpServerAuthMode }}
 {{- if or (eq .Values.bifrost.client.mcpServerAuthMode "oauth") (eq .Values.bifrost.client.mcpServerAuthMode "both") }}
 {{- $issuerSet := false }}

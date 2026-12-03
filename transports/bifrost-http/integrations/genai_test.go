@@ -117,6 +117,34 @@ func TestGenAIFileUploadWithSharedIntegrationProfile(t *testing.T) {
 	require.NotNil(t, converted.UploadRequest.ContentType)
 	assert.Equal(t, "application/jsonl", *converted.UploadRequest.ContentType)
 	assert.Equal(t, chunk.Request.Body(), converted.UploadRequest.File)
+
+	t.Run("non-default port retains a usable session", func(t *testing.T) {
+		config.ClientConfig.TrustedForwardedHosts = []string{"localhost:9090"}
+		next := &fasthttp.RequestCtx{}
+		initiation.Request.CopyTo(&next.Request)
+		next.Request.SetRequestURI("http://localhost:9090/genai/upload/v1beta/files")
+		generic.createHandler(route)(next)
+		require.Equal(t, fasthttp.StatusOK, next.Response.StatusCode(), "%s", next.Response.Body())
+		location, err := url.Parse(string(next.Response.Header.Peek("X-Goog-Upload-URL")))
+		require.NoError(t, err)
+		assert.Equal(t, "localhost:9090", location.Host)
+		session, exists := config.GetSharedTables().GenAIUploads.GetAndDelete(location.Query().Get("upload_id"))
+		require.True(t, exists)
+		assert.Equal(t, "batch.jsonl", session.DisplayName)
+	})
+
+	t.Run("untrusted request retains no session", func(t *testing.T) {
+		config.ClientConfig.TrustedForwardedHosts = nil
+		before := config.GetSharedTables().GenAIUploads.Len()
+		rejected := &fasthttp.RequestCtx{}
+		initiation.Request.CopyTo(&rejected.Request)
+		rejected.Request.Header.Set("x-bf-vk", "upload-secret")
+		generic.createHandler(route)(rejected)
+		require.Equal(t, fasthttp.StatusBadRequest, rejected.Response.StatusCode(), "%s", rejected.Response.Body())
+		assert.Contains(t, string(rejected.Response.Body()), "client.trusted_forwarded_hosts")
+		assert.Empty(t, rejected.Response.Header.Peek("X-Goog-Upload-URL"))
+		assert.Equal(t, before, config.GetSharedTables().GenAIUploads.Len(), "rejection must not retain an unreachable upload or its credential")
+	})
 }
 
 // TestRewriteGenAIRawRequestBodyRedactsOnlyContentFields verifies Gemini redaction covers native text, function-call argument values, and function-result values without touching metadata.

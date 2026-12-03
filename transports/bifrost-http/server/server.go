@@ -1799,12 +1799,9 @@ func (s *BifrostHTTPServer) ReloadClientConfigFromConfigStore(ctx context.Contex
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return fmt.Errorf("config store not found")
 	}
-	config, err := s.Config.ConfigStore.GetClientConfig(context.Background())
+	config, err := s.Config.ReadClientConfig(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get client config: %v", err)
-	}
-	if config == nil {
-		return fmt.Errorf("client config not found")
 	}
 	s.Config.Mu.Lock()
 	*s.Config.ClientConfig = *config

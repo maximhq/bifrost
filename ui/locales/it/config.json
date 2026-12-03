@@ -272,7 +272,7 @@
     "entityAccessProfileModeExtend": "Estendi",
     "entityAccessProfileModeRestrict": "Limita",
     "trustedForwardedHosts": "Host Inoltrati Affidabili",
-    "trustedForwardedHostsHelp": "Nomi di host pubblici esatti con porte opzionali consentite negli URL generati. Il primo valore X-Forwarded-Host ha la priorità, quindi Host. Vuoto disabilita l'inferenza. Le modifiche vengono applicate immediatamente.",
+    "trustedForwardedHostsHelp": "Nomi di host pubblici esatti con porte opzionali consentite negli URL generati. Il primo valore X-Forwarded-Host ha la priorità, quindi Host. Vuoto disabilita la derivazione dell'URL pubblico dagli header della richiesta. Le modifiche vengono applicate immediatamente.",
     "trustedForwardedHostsPlaceholder": "api.example.com, api-staging.example.com"
   },
   "logging": {
@@ -401,7 +401,7 @@
     "disableAutoToolInjectionHelp": "Quando abilitato, gli strumenti MCP non vengono inclusi automaticamente in ogni richiesta. Gli strumenti vengono inseriti solo se specificati esplicitamente tramite gli header della richiesta (<code0>x-bf-mcp-include-tools</code0>) e devono comunque essere consentiti dalla configurazione MCP della chiave virtuale.",
     "tempTokenHelp": "Quando abilitato, i link OAuth MCP per utente e i link di accesso di Claude Code possono includere un token con ambito a breve durata, in modo che chi non ha una sessione attiva della dashboard di Bifrost possa completare il flusso. Mantieni disabilitato per richiedere la normale autenticazione della dashboard.",
     "bindingHelp": "Come vengono esposti gli strumenti nel VFS: a livello di server (tutti gli strumenti per server) o a livello di strumento (singoli strumenti).",
-    "externalClientUrlHelp": "Esegui l'override dell'URL di base pubblico di Bifrost quando è in esecuzione dietro un reverse proxy. <b0>Lascia vuoto per ricavare l'URL</b0> dall'header <code1>Host</code1> in entrata. Utilizzato come <code2>redirect_uri</code2> che Bifrost registra con i provider OAuth upstream quando agisce come client per un server MCP (ad es. Notion o Jira reindirizzano il browser a <code3>&lt;URL&gt;/api/oauth/callback</code3> dopo il login). Supporta la sintassi delle variabili di ambiente (ad es.  <code4>env.BIFROST_EXTERNAL_URL</code4>). Dietro un prefisso URL (server.base_path), includi il prefisso, ad esempio https://host/bifrost.",
+    "externalClientUrlHelp": "Sostituisci l'URL di base pubblico di Bifrost quando è in esecuzione dietro un reverse proxy. <b0>Lascia vuoto per ricavare l'URL</b0> dagli header della richiesta: viene controllato il primo valore X-Forwarded-Host senza spazi iniziali o finali, poi <code1>Host</code1>. Viene usato solo un valore che corrisponde a una voce di Host inoltrati affidabili in Impostazioni > Sicurezza. Utilizzato come <code2>redirect_uri</code2> che Bifrost registra con i provider OAuth upstream quando agisce come client per un server MCP (ad es. Notion o Jira reindirizzano il browser a <code3>&lt;URL&gt;/api/oauth/callback</code3> dopo il login). Supporta la sintassi delle variabili di ambiente (ad es. <code4>env.BIFROST_EXTERNAL_URL</code4>). Dietro un prefisso URL (server.base_path), includi il prefisso, ad esempio https://host/bifrost.",
     "externalClientUrlWarningHelp": "I provider OAuth upstream bloccano il <code0>redirect_uri</code0> al valore registrato inizialmente, quindi i client MCP che hanno già completato OAuth falliranno con <em1>\"Invalid redirect URI\"</em1>. Per risolvere, cancella le credenziali client OAuth memorizzate per i server MCP interessati e autorizza nuovamente in modo che Bifrost esegua di nuovo la Dynamic Client Registration con il nuovo URL.",
     "authModeHelp": "Controlla come i client MCP in entrata (ad es. Claude Code, Cursor) si autenticano all'endpoint <code0>/mcp</code0>. <b1>headers</b1> (predefinito) - solo header VK / api-key / sessione, discovery OAuth disabilitata. <b2>both</b2> - accetta credenziali negli header e JWT emessi da Bifrost; le integrazioni esistenti non sono interessate. <b3>oauth</b3> - solo JWT; l'accesso tramite VK e header è disabilitato.",
     "issuerUrlHelp": "URL pubblico stabile pubblicato nei documenti di discovery e incorporato come claim <code0>iss</code0> in ogni JWT. Obbligatorio nelle modalità OAuth ed Entrambe: Bifrost non ricava mai l'emittente dall'header <code1>Host</code1> della richiesta, perché quell'header è controllato dal chiamante. Supporta la sintassi delle variabili di ambiente (ad es. <code2>env.BIFROST_ISSUER_URL</code2>).",
@@ -1064,11 +1064,7 @@
     "quickStartGuide": "Guida introduttiva",
     "readMore": "Leggi di più",
     "items": {
-      "quickStart": [
-        "Configurazione HTTP Transport",
-        "Utilizzo del pacchetto Go",
-        "Guida Docker"
-      ],
+      "quickStart": ["Configurazione HTTP Transport", "Utilizzo del pacchetto Go", "Guida Docker"],
       "architecture": [
         "Panoramica del sistema",
         "Flusso delle richieste",

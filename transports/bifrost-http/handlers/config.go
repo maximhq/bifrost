@@ -1141,13 +1141,6 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Apply the in-memory change only after persistence succeeds, copying
-	// into the live struct (the same way ReloadClientConfigFromConfigStore
-	// publishes) so every holder of the pointer observes it. Mu orders the
-	// copy with readers such as the OAuth redirect policy check.
-	h.store.Mu.Lock()
-	*h.store.ClientConfig = *updatedConfig
-	h.store.Mu.Unlock()
 	// Recorded at the commit point: the reload, framework and auth steps below
 	// can fail without undoing this write.
 	lib.RecordAuditChange(ctx, "config.updated", "config", "client_config", "client_config", before, updatedConfig.Redacted())
@@ -1158,12 +1151,20 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			logger.Warn("failed to apply mcp_oauth_private_allowlist: %v", err)
 		}
 	}
-	// Reloading client config from config store
-	if err := h.configManager.ReloadClientConfigFromConfigStore(ctx); err != nil {
-		logger.Warn("failed to reload client config from config store: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload client config from config store: %v", err))
+	persistedConfig, err := h.store.ReadClientConfig(ctx)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("client configuration saved but not loaded: %v", err))
 		return
 	}
+	if err := h.configManager.ReloadClientConfigFromConfigStore(ctx); err != nil {
+		logger.Warn("failed to reload client config from config store: %v", err)
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("client configuration saved but not loaded: %v", err))
+		return
+	}
+	h.store.Mu.Lock()
+	*h.store.ClientConfig = *persistedConfig
+	h.store.Mu.Unlock()
+	updatedConfig = persistedConfig
 	// MCP settings reach the runtime only once the save has persisted, so a
 	// rejected or failed save never leaves them ahead of the database.
 	// Reload MCP tool manager config with all current values in one call

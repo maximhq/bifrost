@@ -484,6 +484,8 @@ bifrost:
     # skillsExternalClientUrl: "https://bifrost.example.com" # Public base URL for skills marketplaces; unset disables marketplace serving, not skill management or downloads. Supports env.VAR_NAME and vault references
     # a2aPrivateAllowlist: ["research.internal"] # Private hosts, IPs, or CIDRs permitted for Agent Gateway outbound requests
     # a2aExternalClientUrl: ""               # Public base URL for agent cards and push callbacks; unset disables all Agent Gateway protocol endpoints, not management. Supports env.VAR_NAME
+    # trustedForwardedHosts -- Exact public authorities (hostname and optional port) allowed when inferring self URLs from X-Forwarded-Host. Matching is case-insensitive and includes the port. Empty list disables request-derived public URLs; explicit external URL overrides take priority.
+    # trustedForwardedHosts: ["example.com", "example.com:8080"]
 
     # How /mcp authenticates inbound MCP clients: headers (default), both, or oauth
     # mcpServerAuthMode: "headers"

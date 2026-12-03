@@ -272,7 +272,7 @@
     "entityAccessProfileModeExtend": "Extend",
     "entityAccessProfileModeRestrict": "Restrict",
     "trustedForwardedHosts": "Trusted Forwarded Hosts",
-    "trustedForwardedHostsHelp": "Exact public hostnames with optional ports allowed in generated URLs. The first X-Forwarded-Host value takes priority, then Host. Empty disables inference. Changes apply immediately.",
+    "trustedForwardedHostsHelp": "Exact public hostnames with optional ports allowed in generated URLs. The first X-Forwarded-Host value takes priority, then Host. Empty disables derivation of the public URL from request headers. Changes apply immediately.",
     "trustedForwardedHostsPlaceholder": "api.example.com, api-staging.example.com"
   },
   "logging": {
@@ -401,7 +401,7 @@
     "disableAutoToolInjectionHelp": "When enabled, MCP tools are not automatically included in every request. Tools are only injected when explicitly specified via request headers (<code0>x-bf-mcp-include-tools</code0>) and still must be allowed by the virtual key MCP configuration.",
     "tempTokenHelp": "When enabled, per-user MCP OAuth links and Claude Code sign-in links can include a short-lived scoped token, so someone without an active Bifrost dashboard session can complete the flow. Keep disabled to require normal dashboard authentication.",
     "bindingHelp": "How tools are exposed in the VFS: server-level (all tools per server) or tool-level (individual tools).",
-    "externalClientUrlHelp": "Override Bifrost's public base URL when it runs behind a reverse proxy. <b0>Leave blank to derive the URL</b0> from the incoming <code1>Host</code1> header. Used as the <code2>redirect_uri</code2> Bifrost registers with upstream OAuth providers when it acts as a client to an MCP server (e.g. Notion or Jira redirect the browser to <code3>&lt;URL&gt;/api/oauth/callback</code3> after login). Supports env var syntax (e.g.  <code4>env.BIFROST_EXTERNAL_URL</code4>). Behind a URL prefix (server.base_path), include the prefix, for example https://host/bifrost.",
+    "externalClientUrlHelp": "Override Bifrost's public base URL when it runs behind a reverse proxy. <b0>Leave blank to derive the URL</b0> from request headers: the first trimmed X-Forwarded-Host entry is checked, then <code1>Host</code1>. A value is used only if it matches an entry in Trusted Forwarded Hosts under Settings > Security. Used as the <code2>redirect_uri</code2> Bifrost registers with upstream OAuth providers when it acts as a client to an MCP server (e.g. Notion or Jira redirect the browser to <code3>&lt;URL&gt;/api/oauth/callback</code3> after login). Supports env var syntax (e.g. <code4>env.BIFROST_EXTERNAL_URL</code4>). Behind a URL prefix (server.base_path), include the prefix, for example https://host/bifrost.",
     "externalClientUrlWarningHelp": "Upstream OAuth providers lock the <code0>redirect_uri</code0> to whatever was registered initially, so MCP clients that already completed OAuth will fail with <em1>\"Invalid redirect URI\"</em1>. To recover, clear the stored OAuth client credentials for the affected MCP servers and re-authorize so Bifrost re-runs Dynamic Client Registration with the new URL.",
     "authModeHelp": "Controls how inbound MCP clients (e.g. Claude Code, Cursor) authenticate to the <code0>/mcp</code0>  endpoint. <b1>headers</b1> (default) - VK / api-key / session headers only, OAuth discovery disabled. <b2>both</b2> - accepts header credentials and Bifrost-issued JWTs; existing integrations are unaffected. <b3>oauth</b3> - JWTs only; VK and header access is disabled.",
     "issuerUrlHelp": "Stable public URL advertised in discovery documents and embedded as the <code0>iss</code0> claim in every JWT. Required in OAuth and Both modes: Bifrost never derives the issuer from the request <code1>Host</code1> header, because that header is caller-controlled. Supports env var syntax (e.g. <code2>env.BIFROST_ISSUER_URL</code2>).",
@@ -1064,23 +1064,9 @@
     "quickStartGuide": "Quick Start Guide",
     "readMore": "Read More",
     "items": {
-      "quickStart": [
-        "HTTP Transport Setup",
-        "Go Package Usage",
-        "Docker Guide"
-      ],
-      "architecture": [
-        "System Overview",
-        "Request Flow",
-        "Concurrency Model",
-        "Design Decisions"
-      ],
-      "usageGuides": [
-        "Providers Setup",
-        "Key Management",
-        "Error Handling",
-        "Memory & Networking"
-      ],
+      "quickStart": ["HTTP Transport Setup", "Go Package Usage", "Docker Guide"],
+      "architecture": ["System Overview", "Request Flow", "Concurrency Model", "Design Decisions"],
+      "usageGuides": ["Providers Setup", "Key Management", "Error Handling", "Memory & Networking"],
       "contributing": [
         "Contributing Guide",
         "Adding Providers",

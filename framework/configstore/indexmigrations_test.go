@@ -526,3 +526,45 @@ func TestMigrationAddOAuth2AuthorizeRequestsDeviceCodeIndexes(t *testing.T) {
 		})
 	}
 }
+
+func TestMigrationAddTrustedForwardedHostsJSONColumn(t *testing.T) {
+	for _, ndb := range indexMigrationDBs(t) {
+		t.Run(ndb.name, func(t *testing.T) {
+			db := ndb.db
+			require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+			for range 2 {
+				require.NoError(t, migrationAddTrustedForwardedHostsJSONColumn(context.Background(), db, testMigrationLogger))
+				require.True(t, db.Migrator().HasColumn("config_client", "trusted_forwarded_hosts_json"))
+			}
+		})
+	}
+}
+
+func TestMigrationAddTrustedForwardedHostsJSONColumnBoundsLockWait(t *testing.T) {
+	var db *gorm.DB
+	for _, ndb := range indexMigrationDBs(t) {
+		if ndb.name == "postgres" {
+			db = ndb.db
+		}
+	}
+	if db == nil {
+		t.Skip("local test Postgres is not reachable")
+	}
+	require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
+	ctx := context.Background()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	reader, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "BEGIN")
+	require.NoError(t, err)
+	defer reader.ExecContext(ctx, "ROLLBACK") //nolint:errcheck
+	_, err = reader.ExecContext(ctx, "SELECT * FROM config_client")
+	require.NoError(t, err)
+	migrateCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = migrationAddTrustedForwardedHostsJSONColumn(migrateCtx, db, testMigrationLogger)
+	require.Error(t, err)
+	assert.True(t, postgresconn.IsLockNotAvailableError(err), "expected lock_not_available, got: %v", err)
+}

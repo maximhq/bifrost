@@ -504,7 +504,7 @@ func TestUpdateConfig_A2AExternalClientURLPresence(t *testing.T) {
 	cleared := putConfigCtx(`{"client_config":{"log_retention_days":8,"a2a_external_client_url":null}}`)
 	h.updateConfig(cleared)
 	require.Equal(t, fasthttp.StatusOK, cleared.Response.StatusCode(), string(cleared.Response.Body()))
-	assert.Nil(t, cfg.ClientConfig.A2AExternalClientURL)
+	assert.Empty(t, cfg.ClientConfig.A2AExternalClientURL.GetValue())
 	persisted, err = store.GetClientConfig(bgCtx())
 	require.NoError(t, err)
 	require.NotNil(t, persisted.A2AExternalClientURL)
@@ -1077,6 +1077,81 @@ func TestUpdateConfig_TrustedForwardedHosts(t *testing.T) {
 	persisted, err = store.GetClientConfig(bgCtx())
 	require.NoError(t, err)
 	require.Empty(t, persisted.TrustedForwardedHosts)
+}
+
+type readBackClientConfigStore struct {
+	configstore.ConfigStore
+	failReads  int
+	reads      int
+	storedHost string
+}
+
+func (s *readBackClientConfigStore) UpdateClientConfig(ctx context.Context, config *configstore.ClientConfig) error {
+	persisted := *config
+	if s.storedHost != "" {
+		persisted.TrustedForwardedHosts = []string{s.storedHost}
+	}
+	return s.ConfigStore.UpdateClientConfig(ctx, &persisted)
+}
+
+func (s *readBackClientConfigStore) GetClientConfig(ctx context.Context) (*configstore.ClientConfig, error) {
+	s.reads++
+	if s.failReads > 0 {
+		s.failReads--
+		return nil, errors.New("client config temporarily unavailable")
+	}
+	return s.ConfigStore.GetClientConfig(ctx)
+}
+
+func TestUpdateConfig_TrustedForwardedHostsReadBack(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failReads  int
+		wantStatus int
+		wantHost   string
+	}{
+		{"retry publishes stored values", 1, fasthttp.StatusOK, "stored.example.com"},
+		{"exhaustion preserves live values", 100, fasthttp.StatusInternalServerError, "previous.example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetLogger(&mockLogger{})
+			store := newRealOAuth2Store(t)
+			cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+			cfg.ClientConfig.TrustedForwardedHosts = []string{"previous.example.com"}
+			require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+			readBack := &readBackClientConfigStore{ConfigStore: store, failReads: tc.failReads, storedHost: "stored.example.com"}
+			cfg.ConfigStore = readBack
+			h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+			ctx := putConfigCtx(`{"client_config":{"log_retention_days":8,"trusted_forwarded_hosts":["requested.example.com"]}}`)
+			h.updateConfig(ctx)
+			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			require.GreaterOrEqual(t, readBack.reads, 2)
+			assert.Equal(t, []string{tc.wantHost}, cfg.ClientConfig.TrustedForwardedHosts)
+			persisted, err := store.GetClientConfig(bgCtx())
+			require.NoError(t, err)
+			require.Equal(t, []string{"stored.example.com"}, persisted.TrustedForwardedHosts)
+			if tc.wantStatus != fasthttp.StatusOK {
+				assert.Contains(t, string(ctx.Response.Body()), "saved but not loaded")
+			}
+		})
+	}
+}
+
+func TestUpdateConfig_TrustedForwardedHostsReloadFailurePreservesLive(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	cfg.ClientConfig.TrustedForwardedHosts = []string{"previous.example.com"}
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: failingReloadConfigManager{}}
+	ctx := putConfigCtx(`{"client_config":{"log_retention_days":8,"trusted_forwarded_hosts":["requested.example.com"]}}`)
+	h.updateConfig(ctx)
+	require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Contains(t, string(ctx.Response.Body()), "saved but not loaded")
+	assert.Equal(t, []string{"previous.example.com"}, cfg.ClientConfig.TrustedForwardedHosts)
+	persisted, err := store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"requested.example.com"}, persisted.TrustedForwardedHosts)
 }
 
 // TestUpdateConfig_MCPOAuthPrivateAllowlist pins how PUT /api/config handles
@@ -2078,7 +2153,7 @@ func TestUpdateConfig_SkillsExternalClientURLPresence(t *testing.T) {
 	cleared := putConfigCtx(`{"client_config":{"log_retention_days":8,"skills_external_client_url":null}}`)
 	h.updateConfig(cleared)
 	require.Equal(t, fasthttp.StatusOK, cleared.Response.StatusCode(), string(cleared.Response.Body()))
-	assert.Nil(t, cfg.ClientConfig.SkillsExternalClientURL)
+	assert.Empty(t, cfg.ClientConfig.SkillsExternalClientURL.GetValue())
 	persisted, err = store.GetClientConfig(bgCtx())
 	require.NoError(t, err)
 	require.NotNil(t, persisted.SkillsExternalClientURL)

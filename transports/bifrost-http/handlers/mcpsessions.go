@@ -941,7 +941,7 @@ func (h *MCPSessionsHandler) reauthHeaderCredential(ctx *fasthttp.RequestCtx, bf
 
 	baseURL := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	if baseURL == "" {
-		SendError(ctx, fasthttp.StatusInternalServerError, "Could not derive callback base URL")
+		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")
 		return
 	}
 	initiation, err := provider.InitiateUserSubmissionFlow(bfCtx, rowMode, identity, cred.MCPClientID, baseURL)
@@ -1076,7 +1076,7 @@ func (h *MCPSessionsHandler) connectHeaders(ctx *fasthttp.RequestCtx, bfCtx *sch
 	}
 	baseURL := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	if baseURL == "" {
-		SendError(ctx, fasthttp.StatusInternalServerError, "Could not derive callback base URL")
+		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")
 		return
 	}
 	initiation, err := provider.InitiateUserSubmissionFlow(bfCtx, schemas.MCPAuthModeUser, userID, config.ID, baseURL)

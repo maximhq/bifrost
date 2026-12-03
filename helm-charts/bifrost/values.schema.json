@@ -1213,6 +1213,14 @@
               ],
               "description": "Bifrost's public base URL for the Agent Gateway, used in served agent cards and push-notification callback URLs. Required to enable Agent Gateway protocol endpoints. When unset, agent traffic is rejected while management APIs remain available. Supports env var syntax: \"env.MY_VAR\". Maps to client.a2a_external_client_url."
             },
+            "trustedForwardedHosts": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "Exact public authorities (hostname and optional port) allowed when inferring self URLs from X-Forwarded-Host. First trimmed X-Forwarded-Host value takes priority, then Host; matching ignores case and includes the port. No match or an empty list disables request-derived public URLs. Explicit public URL overrides take priority. Values must not be URLs, paths or wildcard patterns; ports must be in the range 0-65535. Maps to client.trusted_forwarded_hosts."
+            },
             "mcpServerAuthMode": {
               "type": "string",
               "enum": ["headers", "both", "oauth"],

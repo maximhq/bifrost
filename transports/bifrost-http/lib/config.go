@@ -128,6 +128,28 @@ const (
 	DBLookupDelay      = 1 * time.Second
 )
 
+// ReadClientConfig retries failed reads within the admin-write budget without publishing a partial update.
+func (c *Config) ReadClientConfig(ctx context.Context) (*configstore.ClientConfig, error) {
+	readCtx, cancel := context.WithTimeout(ctx, adminRetryBudget)
+	defer cancel()
+	for {
+		config, err := c.ConfigStore.GetClientConfig(readCtx)
+		if err == nil {
+			if config == nil {
+				return nil, fmt.Errorf("client config not found")
+			}
+			return config, nil
+		}
+		timer := time.NewTimer(2 * DBLookupDelay)
+		select {
+		case <-readCtx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("failed to read client config: %w: %v", readCtx.Err(), err)
+		case <-timer.C:
+		}
+	}
+}
+
 const (
 	// SourceOfTruthSplit preserves the current DB/config.json merge behavior.
 	SourceOfTruthSplit = "split"

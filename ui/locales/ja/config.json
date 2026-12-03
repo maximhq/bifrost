@@ -272,7 +272,7 @@
     "entityAccessProfileModeExtend": "拡張",
     "entityAccessProfileModeRestrict": "制限",
     "trustedForwardedHosts": "信頼されたフォワード済みホスト",
-    "trustedForwardedHostsHelp": "生成されたURLで許可されるオプションのポート付きの正確なパブリックホスト名。最初のX-Forwarded-Host値が優先され、次にHost。空にするとインファレンスが無効になります。変更は即座に適用されます。",
+    "trustedForwardedHostsHelp": "生成されたURL で許可されるオプションのポート付きの正確なパブリックホスト名。最初の X-Forwarded-Host 値が優先され、次に Host。空にするとリクエストヘッダーからの公開 URL の導出が無効になります。変更は即座に適用されます。",
     "trustedForwardedHostsPlaceholder": "api.example.com, api-staging.example.com"
   },
   "logging": {
@@ -401,7 +401,7 @@
     "disableAutoToolInjectionHelp": "有効時、MCP ツールはすべてのリクエストに自動追加されません。リクエストヘッダー（<code0>x-bf-mcp-include-tools</code0>）で明示指定されたときだけ注入され、仮想キーの MCP 構成で許可されている必要もあります。",
     "tempTokenHelp": "有効時、ユーザーごとの MCP OAuth リンクと Claude Code のサインインリンクに短命スコープトークンを含め、Bifrost ダッシュボード未ログインでもフロー完了できます。無効のままにすると通常のダッシュボード認証が必要です。",
     "bindingHelp": "VFS でのツール公開方法：サーバーレベル（サーバー単位ですべて）またはツールレベル（個別ツール）。",
-    "externalClientUrlHelp": "リバースプロキシ背後で Bifrost の公開ベース URL を上書きします。<b0>空欄だと受信 <code1>Host</code1> ヘッダーから導出</b0>。MCP サーバーへのクライアントとして動作するとき、上流 OAuth プロバイダーへ登録する <code2>redirect_uri</code2> に使います（例：Notion や Jira はログイン後に <code3>&lt;URL&gt;/api/oauth/callback</code3> へリダイレクト）。環境変数構文可（例：<code4>env.BIFROST_EXTERNAL_URL</code4>）。 URL プレフィックス（server.base_path）配下で動作する場合は、https://host/bifrost のようにプレフィックスを含めてください。",
+    "externalClientUrlHelp": "Bifrost がリバースプロキシ背後で実行されている場合、公開ベース URL をオーバーライドします。<b0>リクエストヘッダーから URL を導出</b0>する場合は空欄にしてください：前後の空白を除いた最初の X-Forwarded-Host エントリが確認され、次に <code1>Host</code1>。設定 > セキュリティの「信頼できる転送済みホスト」に一致する値のみ使用されます。MCP サーバーへのクライアントとして動作するとき、上流 OAuth プロバイダーへ登録する <code2>redirect_uri</code2> に使います（例：Notion や Jira はログイン後に <code3>&lt;URL&gt;/api/oauth/callback</code3> へリダイレクト）。環境変数構文可（例：<code4>env.BIFROST_EXTERNAL_URL</code4>）。URL プレフィックス（server.base_path）配下で動作する場合は、https://host/bifrost のようにプレフィックスを含めてください。",
     "externalClientUrlWarningHelp": "上流 OAuth プロバイダーは最初に登録した <code0>redirect_uri</code0> に固定するため、既に OAuth 完了した MCP クライアントは <em1>\"Invalid redirect URI\"</em1> で失敗します。復旧には対象 MCP サーバーの保存済み OAuth クライアント資格情報を消し、再認可して新しい URL で Dynamic Client Registration をやり直します。",
     "authModeHelp": "受信 MCP クライアント（例：Claude Code、Cursor）の <code0>/mcp</code0> 認証方法。<b1>headers</b1>（デフォルト）— VK / api-key / session ヘッダーのみ、OAuth ディスカバリー無効。<b2>both</b2> — ヘッダー資格情報と Bifrost 発行 JWT の両方、既存連携は影響なし。<b3>oauth</b3> — JWT のみ、VK とヘッダーアクセス無効。",
     "issuerUrlHelp": "ディスカバリードキュメントで公開され、すべての JWT の <code0>iss</code0> クレームに埋め込まれる安定した公開 URL。OAuth および Both モードでは必須です。Bifrost はリクエストの <code1>Host</code1> ヘッダーから発行者を導出することはありません（このヘッダーは呼び出し元が制御できるため）。環境変数構文（例：<code2>env.BIFROST_ISSUER_URL</code2>）に対応しています。",
@@ -1063,17 +1063,8 @@
     "quickStartGuide": "クイックスタートガイド",
     "readMore": "続きを読む",
     "items": {
-      "quickStart": [
-        "HTTP トランスポートのセットアップ",
-        "Go パッケージの使い方",
-        "Docker ガイド"
-      ],
-      "architecture": [
-        "システム概要",
-        "リクエストフロー",
-        "並行処理モデル",
-        "設計上の判断"
-      ],
+      "quickStart": ["HTTP トランスポートのセットアップ", "Go パッケージの使い方", "Docker ガイド"],
+      "architecture": ["システム概要", "リクエストフロー", "並行処理モデル", "設計上の判断"],
       "usageGuides": [
         "プロバイダーのセットアップ",
         "キー管理",
@@ -1086,12 +1077,7 @@
         "プラグイン開発",
         "コード規約"
       ],
-      "integrationExamples": [
-        "OpenAI 連携",
-        "Anthropic 連携",
-        "GenAI 連携",
-        "移行ガイド"
-      ],
+      "integrationExamples": ["OpenAI 連携", "Anthropic 連携", "GenAI 連携", "移行ガイド"],
       "benchmarks": [
         "5K RPS のテスト結果",
         "パフォーマンス指標",
