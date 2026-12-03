@@ -2,6 +2,7 @@ package network
 
 import (
 	"net"
+	"sync/atomic"
 	"testing"
 
 	"github.com/valyala/fasthttp"
@@ -18,9 +19,10 @@ func TestFactoryProviderUserAgent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	var got string
+	// The handler runs on the server's goroutine, so the captured value is atomic.
+	var got atomic.Value
 	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
-		got = string(ctx.Request.Header.Peek("User-Agent"))
+		got.Store(string(ctx.Request.Header.Peek("User-Agent")))
 	}}
 	go server.Serve(ln) //nolint:errcheck
 	t.Cleanup(func() { _ = server.Shutdown() })
@@ -36,7 +38,7 @@ func TestFactoryProviderUserAgent(t *testing.T) {
 		{ClientPurposeSCIM, "fasthttp"},
 	} {
 		t.Run(string(tc.purpose), func(t *testing.T) {
-			got = ""
+			got.Store("")
 			req := fasthttp.AcquireRequest()
 			resp := fasthttp.AcquireResponse()
 			defer fasthttp.ReleaseRequest(req)
@@ -45,8 +47,8 @@ func TestFactoryProviderUserAgent(t *testing.T) {
 			if err := factory.GetFasthttpClient(tc.purpose).Do(req, resp); err != nil {
 				t.Fatalf("request failed: %v", err)
 			}
-			if got != tc.want {
-				t.Errorf("User-Agent = %q, want %q", got, tc.want)
+			if ua := got.Load().(string); ua != tc.want {
+				t.Errorf("User-Agent = %q, want %q", ua, tc.want)
 			}
 		})
 	}

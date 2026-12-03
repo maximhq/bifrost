@@ -1172,15 +1172,16 @@ func setProviderUserAgentForTest(t testing.TB, version string, enabled bool) {
 }
 
 // fasthttpUserAgentServer starts a fasthttp server on loopback that records the
-// User-Agent of the last request, and returns its URL.
-func fasthttpUserAgentServer(t *testing.T, got *string) string {
+// User-Agent of the last request, and returns its URL. The handler runs on the
+// server's goroutine, so the value is stored atomically.
+func fasthttpUserAgentServer(t *testing.T, got *atomic.Value) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
-		*got = string(ctx.Request.Header.Peek("User-Agent"))
+		got.Store(string(ctx.Request.Header.Peek("User-Agent")))
 	}}
 	go server.Serve(ln) //nolint:errcheck
 	t.Cleanup(func() { _ = server.Shutdown() })
@@ -1188,11 +1189,11 @@ func fasthttpUserAgentServer(t *testing.T, got *string) string {
 }
 
 // netHTTPUserAgentServer starts an httptest server that records the User-Agent of
-// the last request.
-func netHTTPUserAgentServer(t *testing.T, got *string) *httptest.Server {
+// the last request, stored atomically for the same reason.
+func netHTTPUserAgentServer(t *testing.T, got *atomic.Value) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		*got = r.Header.Get("User-Agent")
+		got.Store(r.Header.Get("User-Agent"))
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(srv.Close)
@@ -1210,7 +1211,7 @@ func TestProviderUserAgent(t *testing.T) {
 	// the case built it already, and sends one request with MakeRequestWithContext.
 	sendFasthttp := func(t *testing.T, client *fasthttp.Client, callerValue string, streaming bool) string {
 		t.Helper()
-		var got string
+		var got atomic.Value
 		uri := fasthttpUserAgentServer(t, &got)
 		client = ConfigureDialer(client, false)
 		if streaming {
@@ -1230,13 +1231,13 @@ func TestProviderUserAgent(t *testing.T) {
 		if bifrostErr != nil {
 			t.Fatalf("request failed: %v", bifrostErr.Error)
 		}
-		return got
+		return got.Load().(string)
 	}
 
 	// sendNetHTTP sends req to the test server with DoHTTPRequest.
 	sendNetHTTP := func(t *testing.T, edit func(*http.Request) *http.Request) string {
 		t.Helper()
-		var got string
+		var got atomic.Value
 		srv := netHTTPUserAgentServer(t, &got)
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL, nil)
 		if err != nil {
@@ -1250,7 +1251,7 @@ func TestProviderUserAgent(t *testing.T) {
 			t.Fatalf("request failed: %v", err)
 		}
 		resp.Body.Close()
-		return got
+		return got.Load().(string)
 	}
 
 	t.Run("enabled", func(t *testing.T) {

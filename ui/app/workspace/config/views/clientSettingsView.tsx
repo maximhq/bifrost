@@ -419,7 +419,7 @@ export default function ClientSettingsView() {
 							{t("clientSettings.providerUserAgent")}
 						</label>
 						<p className="text-muted-foreground text-sm">
-							<Trans t={t} i18nKey="clientSettings.providerUserAgentHelp" components={{ code: <code /> }} />
+							<Trans t={t} i18nKey="clientSettings.providerUserAgentHelp" shouldUnescape components={{ code: <code /> }} />
 						</p>
 					</div>
 					<Switch
