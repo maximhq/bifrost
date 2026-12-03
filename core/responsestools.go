@@ -326,12 +326,11 @@ func withoutDeferredTools(ctx *schemas.BifrostContext, request *schemas.BifrostR
 			}
 			continue
 		}
-		// A namespace is filtered member by member; a deferred namespace defers all of its members.
-		inherited := isDeferredTool(tool)
+		// A namespace is filtered member by member; a member's own defer_loading wins over the namespace's.
 		namespace := *tool.ResponsesToolNamespace
 		namespace.Tools = make([]schemas.ResponsesTool, 0, len(tool.ResponsesToolNamespace.Tools))
 		for _, member := range tool.ResponsesToolNamespace.Tools {
-			if !isWithheldTool(member, *tool.Name, inherited, keep) {
+			if !isWithheldTool(member, *tool.Name, schemas.IsDeferredNamespaceMember(&tool, &member), keep) {
 				namespace.Tools = append(namespace.Tools, member)
 			}
 		}

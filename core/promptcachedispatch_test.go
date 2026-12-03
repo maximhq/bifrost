@@ -350,6 +350,30 @@ func TestWithoutDeferredToolsKeysNamespacesApartFromFunctions(test *testing.T) {
 	assert.ElementsMatch(test, []string{"namespace:lookup", "namespace:beta"}, kept, "the unloaded top-level function lookup is withheld")
 }
 
+// TestWithoutDeferredToolsHonorsMemberDeferLoadingOverride pins that a member's own defer_loading
+// wins over its namespace's, as schemas.IsDeferredNamespaceMember defines: an explicit false keeps
+// the member of a deferred namespace, an unset value inherits the namespace's, and an explicit
+// true is withheld.
+func TestWithoutDeferredToolsHonorsMemberDeferLoadingOverride(test *testing.T) {
+	var tools []schemas.ResponsesTool
+	require.NoError(test, schemas.Unmarshal([]byte(`[
+		{"type":"namespace","name":"mcp__big","defer_loading":true,"tools":[
+			{"type":"function","name":"eager","defer_loading":false},
+			{"type":"function","name":"inherits"},
+			{"type":"function","name":"lazy","defer_loading":true}
+		]}
+	]`), &tools))
+	request := &schemas.BifrostResponsesRequest{Provider: schemas.Gemini, Model: "gemini-2.5-flash", Params: &schemas.ResponsesParameters{Tools: tools}}
+	out := withoutDeferredTools(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), request, nil)
+	require.Len(test, out, 1, "the namespace stays because one member is not deferred")
+	var kept []string
+	for _, member := range out[0].ResponsesToolNamespace.Tools {
+		kept = append(kept, *member.Name)
+	}
+	assert.Equal(test, []string{"eager"}, kept, "defer_loading:false keeps the member; unset inherits the deferred namespace")
+	assert.Len(test, tools[0].ResponsesToolNamespace.Tools, 3, "the shared namespace was mutated")
+}
+
 // TestPrepareResponsesClientToolSearchKeepsLoadedMembersOfDeferredDefaultNamespace pins a deferred
 // "functions" namespace whose member a search returned by its bare name: the member keeps the
 // request's current definition, and its unsearched sibling stays withheld.

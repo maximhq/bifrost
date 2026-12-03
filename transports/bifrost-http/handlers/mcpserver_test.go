@@ -2858,72 +2858,6 @@ func TestMCPGateway_ServerGivenNamesForPerCallerClients(t *testing.T) {
 	}
 }
 
-// TestMCPGateway_DisabledClientSlugIsNotServed pins that a disabled MCP client's endpoint slug does
-// not resolve, so /mcp/<slug> is not served (admit returns 403) for a disabled direct client.
-func TestMCPGateway_DisabledClientSlugIsNotServed(t *testing.T) {
-	h := &MCPServerHandler{config: libtest.MCPClients(t, &lib.Config{},
-		&schemas.MCPClientConfig{ID: "enabled-id", Name: "Enabled", EndpointSlug: "live-slug"},
-		&schemas.MCPClientConfig{ID: "disabled-id", Name: "Disabled", EndpointSlug: "dead-slug", Disabled: true},
-	)}
-
-	client, ok := h.enabledMCPClientBySlug("live-slug")
-	require.True(t, ok)
-	require.Equal(t, "enabled-id", client.Config.ID)
-	require.Equal(t, "Enabled", client.Config.Name)
-
-	_, ok = h.enabledMCPClientBySlug("dead-slug")
-	require.False(t, ok, "a disabled client's slug must not resolve")
-}
-
-// TestMCPGateway_ServerTypesOnSlug: the gateway learns every enabled client with an override, and
-// nothing else; a per-user discovery client counts as code mode when either /mcp or its slug runs it
-// in code mode.
-func TestMCPGateway_ServerTypesOnSlug(t *testing.T) {
-	perUser := func(name string, codeMode bool, slug schemas.MCPServerTypeOnSlug) *schemas.MCPClientConfig {
-		return &schemas.MCPClientConfig{
-			ID: name + "-id", Name: name, AuthType: schemas.MCPAuthTypePerUserHeaders, PerUserDiscovery: schemas.Ptr(true),
-			IsCodeModeClient: codeMode, ServerTypeOnSlug: slug,
-		}
-	}
-	h := &MCPServerHandler{config: libtest.MCPClients(t, &lib.Config{},
-		&schemas.MCPClientConfig{ID: "plain-id", Name: "plain", IsCodeModeClient: true},
-		&schemas.MCPClientConfig{ID: "slug_direct-id", Name: "slug_direct", IsCodeModeClient: true, ServerTypeOnSlug: schemas.MCPServerTypeOnSlugDisabled},
-		&schemas.MCPClientConfig{ID: "slug_code-id", Name: "slug_code", ServerTypeOnSlug: schemas.MCPServerTypeOnSlugEnabled},
-		&schemas.MCPClientConfig{ID: "off-id", Name: "off", ServerTypeOnSlug: schemas.MCPServerTypeOnSlugEnabled, Disabled: true},
-		perUser("per_user_direct", false, schemas.MCPServerTypeOnSlugInherit),
-		perUser("per_user_slug_code", false, schemas.MCPServerTypeOnSlugEnabled),
-		perUser("per_user_code", true, schemas.MCPServerTypeOnSlugDisabled),
-	)}
-
-	assert.Equal(t, map[string]mcpClientCodeModes{
-		"slug_direct":        {Global: true, OnSlug: false},
-		"slug_code":          {Global: false, OnSlug: true},
-		"per_user_slug_code": {Global: false, OnSlug: true},
-		"per_user_code":      {Global: true, OnSlug: false},
-	}, h.serverTypesOnSlug(), "only enabled clients with an override are listed")
-
-	perUserClients := h.perUserDiscoveryClients()
-	assert.False(t, perUserClients["per_user_direct-id"].CodeMode)
-	assert.True(t, perUserClients["per_user_slug_code-id"].CodeMode, "code mode on its slug only still needs the code-mode placeholders")
-	assert.True(t, perUserClients["per_user_code-id"].CodeMode)
-
-	plainOnly := &MCPServerHandler{config: libtest.MCPClients(t, &lib.Config{}, &schemas.MCPClientConfig{ID: "plain-id", Name: "plain"})}
-	assert.Nil(t, plainOnly.serverTypesOnSlug(), "no override anywhere leaves the gateway nothing to check")
-}
-
-// liveStoreForTest returns a new, empty live store closed when the test ends.
-var liveStoreForTest = livestoretest.New
-
-// TestSyncMCPServerOnANilHandlerDoesNothing: an MCP client change applied before the server has
-// built its MCP gateway handler, as one can be while the server boots, syncs nothing and does not
-// panic. The handler syncs every MCP server when it is built, so nothing is lost.
-func TestSyncMCPServerOnANilHandlerDoesNothing(t *testing.T) {
-	var h *MCPServerHandler
-	if err := h.SyncMCPServer(context.Background()); err != nil {
-		t.Fatalf("SyncMCPServer on a nil handler = %v, want nil", err)
-	}
-}
-
 // A tool of an OpenAPI-generated server is called through /mcp, under its prefixed name or from an
 // executeToolCode script, and reaches the REST upstream whichever protocol revision the caller speaks.
 func TestMCPGateway_CallsAnOpenAPIServersTool(t *testing.T) {
@@ -2991,5 +2925,71 @@ func TestMCPGateway_CallsAnOpenAPIServersTool(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// TestMCPGateway_DisabledClientSlugIsNotServed pins that a disabled MCP client's endpoint slug does
+// not resolve, so /mcp/<slug> is not served (admit returns 403) for a disabled direct client.
+func TestMCPGateway_DisabledClientSlugIsNotServed(t *testing.T) {
+	h := &MCPServerHandler{config: libtest.MCPClients(t, &lib.Config{},
+		&schemas.MCPClientConfig{ID: "enabled-id", Name: "Enabled", EndpointSlug: "live-slug"},
+		&schemas.MCPClientConfig{ID: "disabled-id", Name: "Disabled", EndpointSlug: "dead-slug", Disabled: true},
+	)}
+
+	client, ok := h.enabledMCPClientBySlug("live-slug")
+	require.True(t, ok)
+	require.Equal(t, "enabled-id", client.Config.ID)
+	require.Equal(t, "Enabled", client.Config.Name)
+
+	_, ok = h.enabledMCPClientBySlug("dead-slug")
+	require.False(t, ok, "a disabled client's slug must not resolve")
+}
+
+// TestMCPGateway_ServerTypesOnSlug: the gateway learns every enabled client with an override, and
+// nothing else; a per-user discovery client counts as code mode when either /mcp or its slug runs it
+// in code mode.
+func TestMCPGateway_ServerTypesOnSlug(t *testing.T) {
+	perUser := func(name string, codeMode bool, slug schemas.MCPServerTypeOnSlug) *schemas.MCPClientConfig {
+		return &schemas.MCPClientConfig{
+			ID: name + "-id", Name: name, AuthType: schemas.MCPAuthTypePerUserHeaders, PerUserDiscovery: schemas.Ptr(true),
+			IsCodeModeClient: codeMode, ServerTypeOnSlug: slug,
+		}
+	}
+	h := &MCPServerHandler{config: libtest.MCPClients(t, &lib.Config{},
+		&schemas.MCPClientConfig{ID: "plain-id", Name: "plain", IsCodeModeClient: true},
+		&schemas.MCPClientConfig{ID: "slug_direct-id", Name: "slug_direct", IsCodeModeClient: true, ServerTypeOnSlug: schemas.MCPServerTypeOnSlugDisabled},
+		&schemas.MCPClientConfig{ID: "slug_code-id", Name: "slug_code", ServerTypeOnSlug: schemas.MCPServerTypeOnSlugEnabled},
+		&schemas.MCPClientConfig{ID: "off-id", Name: "off", ServerTypeOnSlug: schemas.MCPServerTypeOnSlugEnabled, Disabled: true},
+		perUser("per_user_direct", false, schemas.MCPServerTypeOnSlugInherit),
+		perUser("per_user_slug_code", false, schemas.MCPServerTypeOnSlugEnabled),
+		perUser("per_user_code", true, schemas.MCPServerTypeOnSlugDisabled),
+	)}
+
+	assert.Equal(t, map[string]mcpClientCodeModes{
+		"slug_direct":        {Global: true, OnSlug: false},
+		"slug_code":          {Global: false, OnSlug: true},
+		"per_user_slug_code": {Global: false, OnSlug: true},
+		"per_user_code":      {Global: true, OnSlug: false},
+	}, h.serverTypesOnSlug(), "only enabled clients with an override are listed")
+
+	perUserClients := h.perUserDiscoveryClients()
+	assert.False(t, perUserClients["per_user_direct-id"].CodeMode)
+	assert.True(t, perUserClients["per_user_slug_code-id"].CodeMode, "code mode on its slug only still needs the code-mode placeholders")
+	assert.True(t, perUserClients["per_user_code-id"].CodeMode)
+
+	plainOnly := &MCPServerHandler{config: libtest.MCPClients(t, &lib.Config{}, &schemas.MCPClientConfig{ID: "plain-id", Name: "plain"})}
+	assert.Nil(t, plainOnly.serverTypesOnSlug(), "no override anywhere leaves the gateway nothing to check")
+}
+
+// liveStoreForTest returns a new, empty live store closed when the test ends.
+var liveStoreForTest = livestoretest.New
+
+// TestSyncMCPServerOnANilHandlerDoesNothing: an MCP client change applied before the server has
+// built its MCP gateway handler, as one can be while the server boots, syncs nothing and does not
+// panic. The handler syncs every MCP server when it is built, so nothing is lost.
+func TestSyncMCPServerOnANilHandlerDoesNothing(t *testing.T) {
+	var h *MCPServerHandler
+	if err := h.SyncMCPServer(context.Background()); err != nil {
+		t.Fatalf("SyncMCPServer on a nil handler = %v, want nil", err)
 	}
 }

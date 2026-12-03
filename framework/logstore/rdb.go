@@ -3420,7 +3420,10 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 			for i, r := range currentResults {
 				keys[i] = r.Model
 			}
-			prevQuery = prevQuery.Where(modelGroupKeyExpr+" IN ?", keys)
+			// One bind for the whole list: in export mode (no ranking limit)
+			// the list can exceed the per-statement parameter limit.
+			inClause, inArg := queryscope.InStrings(prevQuery, modelGroupKeyExpr, keys)
+			prevQuery = prevQuery.Where(inClause, inArg)
 		} else if len(currentResults) > 0 && len(currentResults) <= maxRankingPairFilter {
 			pairConditions := make([]string, len(currentResults))
 			pairArgs := make([]interface{}, 0, len(currentResults)*2)
