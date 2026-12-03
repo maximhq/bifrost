@@ -4604,6 +4604,37 @@ func TestRestoreRedactedProxySecretsMatchesExitsByURL(t *testing.T) {
 	}
 }
 
+// Two stored URLs can redact to the same mask. An unchanged echo restores each exit in order,
+// but once one of them is removed the echo no longer says which exit was kept, so the save is
+// refused rather than handing the removed exit's URL and password to the kept one.
+func TestRestoreRedactedProxySecretsRefusesAmbiguousMaskAfterRemoval(t *testing.T) {
+	stored := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://proxy1.example:8080"), Password: schemas.NewSecretVar("password-1")},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar("http://proxy2.example:8080"), Password: schemas.NewSecretVar("password-2")},
+	}}
+	storedRedacted := stored.Redacted()
+	if !storedRedacted.Exits[0].URL.Equals(storedRedacted.Exits[1].URL) {
+		t.Fatalf("fixture URLs must share a mask: %q vs %q", storedRedacted.Exits[0].URL.GetValue(), storedRedacted.Exits[1].URL.GetValue())
+	}
+
+	unchanged := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: slices.Clone(storedRedacted.Exits)}
+	if err := restoreRedactedProxySecrets(unchanged, stored, storedRedacted); err != nil {
+		t.Fatal(err)
+	}
+	for i, exit := range unchanged.Exits {
+		if exit.URL.GetValue() != stored.Exits[i].URL.GetValue() || exit.Password.GetValue() != stored.Exits[i].Password.GetValue() {
+			t.Fatalf("exit %d restored as %q / %q, want stored exit %d", i, exit.URL.GetValue(), exit.Password.GetValue(), i)
+		}
+	}
+
+	// The client removed proxy1 and kept proxy2, whose echo now sits at position 0.
+	removed := &schemas.ProxyConfig{Type: schemas.PoolProxy, Exits: []schemas.PoolExit{storedRedacted.Exits[1]}}
+	err := restoreRedactedProxySecrets(removed, stored, storedRedacted)
+	if err == nil || !strings.Contains(err.Error(), "pool exit 0") {
+		t.Fatalf("err = %v, exit 0 restored as %q / %q; want the ambiguous echo refused", err, removed.Exits[0].URL.GetValue(), removed.Exits[0].Password.GetValue())
+	}
+}
+
 // A save that names a pool without its exits (the dashboard) keeps the stored exits and
 // strategy; one that sends exits replaces them.
 func TestKeepStoredPoolExits(t *testing.T) {
