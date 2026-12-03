@@ -173,17 +173,17 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 			Data      string `json:"data,omitempty"`
 			URL       string `json:"url,omitempty"`
 		} `json:"source,omitempty"`
-		Title     *string                 `json:"title,omitempty"`
-		Citations *BedrockCitationsConfig `json:"citations,omitempty"`
-		ID        *string                 `json:"id,omitempty"`
-		Name      *string                 `json:"name,omitempty"`
-		Input     json.RawMessage         `json:"input,omitempty"`
-		ToolUseID *string                 `json:"tool_use_id,omitempty"`
-		Content   json.RawMessage         `json:"content,omitempty"`
-		IsError   *bool                   `json:"is_error,omitempty"`
-		Thinking  *string                 `json:"thinking,omitempty"`
-		Signature *string                 `json:"signature,omitempty"`
-		ToolName  *string                 `json:"tool_name,omitempty"`
+		Title     *string         `json:"title,omitempty"`
+		Citations json.RawMessage `json:"citations,omitempty"` // settings object on documents, citation array on replayed text
+		ID        *string         `json:"id,omitempty"`
+		Name      *string         `json:"name,omitempty"`
+		Input     json.RawMessage `json:"input,omitempty"`
+		ToolUseID *string         `json:"tool_use_id,omitempty"`
+		Content   json.RawMessage `json:"content,omitempty"`
+		IsError   *bool           `json:"is_error,omitempty"`
+		Thinking  *string         `json:"thinking,omitempty"`
+		Signature *string         `json:"signature,omitempty"`
+		ToolName  *string         `json:"tool_name,omitempty"`
 		*Alias
 	}{
 		Alias: (*Alias)(b),
@@ -230,7 +230,13 @@ func (b *BedrockContentBlock) UnmarshalJSON(data []byte) error {
 		if err != nil {
 			return err
 		}
-		document.Citations = aux.Citations
+		if len(aux.Citations) > 0 {
+			var citations BedrockCitationsConfig
+			if err := sonic.Unmarshal(aux.Citations, &citations); err != nil {
+				return err
+			}
+			document.Citations = &citations
+		}
 		b.Document = document
 	case "tool_use":
 		if aux.ID == nil || aux.Name == nil {

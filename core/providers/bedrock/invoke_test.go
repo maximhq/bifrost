@@ -3909,6 +3909,29 @@ func TestBedrockInvokeRequest_AnthropicDocumentSurvivesDecoding(t *testing.T) {
 	require.NotNil(t, req.Messages[0].Content[1].Document)
 }
 
+// Replayed assistant text can carry Anthropic citation entries (an array); only
+// document blocks carry the citations settings object.
+func TestBedrockInvokeRequest_CitedAssistantTextSurvivesDecoding(t *testing.T) {
+	body := `{"anthropic_version":"bedrock-2023-05-31","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"summarize"}]},{"role":"assistant","content":[{"type":"text","text":"Revenue grew.","citations":[{"type":"char_location","cited_text":"Revenue grew","document_index":0,"document_title":"Q3","start_char_index":0,"end_char_index":12}]}]},{"role":"user","content":[{"type":"text","text":"thanks"}]}]}`
+
+	var req BedrockInvokeRequest
+	require.NoError(t, sonic.Unmarshal([]byte(body), &req))
+
+	require.Len(t, req.Messages, 3)
+	require.Len(t, req.Messages[1].Content, 1)
+	require.NotNil(t, req.Messages[1].Content[0].Text)
+	assert.Equal(t, "Revenue grew.", *req.Messages[1].Content[0].Text)
+}
+
+func TestBedrockDocumentToFileBlock_TextWithoutFormatIsPlainText(t *testing.T) {
+	text := "data: quarterly numbers"
+	block := bedrockDocumentToFileBlock(&BedrockDocumentSource{Name: "notes", Source: &BedrockDocumentSourceData{Text: &text}})
+
+	require.NotNil(t, block.ResponsesInputMessageContentBlockFile)
+	require.NotNil(t, block.ResponsesInputMessageContentBlockFile.FileData)
+	assert.Equal(t, "data:text/plain;base64,"+base64.StdEncoding.EncodeToString([]byte(text)), *block.ResponsesInputMessageContentBlockFile.FileData)
+}
+
 func BenchmarkBedrockContentBlock_UnmarshalAnthropicDocument(b *testing.B) {
 	raw := []byte(`{"type":"document","title":"Q3 report","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQK"}}`)
 	b.ReportAllocs()
