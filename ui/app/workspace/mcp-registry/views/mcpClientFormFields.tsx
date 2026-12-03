@@ -60,7 +60,7 @@ import {
 	type OpenAPISourceMode,
 } from "./mcpClientOpenApiUtils";
 import { MaxProtocolVersionSelect } from "./maxProtocolVersionSelect";
-import { OAuthAdvancedFields } from "./oauthAdvancedFields";
+import { OAuthAdvancedFields } from "@/components/oauth/oauthAdvancedFields";
 import { OpenAPIPreviewPanel, type OpenAPIBaseUrlChoice } from "./openApiPreviewPanel";
 import { OpenAPISpecSource } from "./openApiSpecSource";
 import { CodeModeServerLabel, ServerTypeOnSlugLabel } from "./codeModeFields";

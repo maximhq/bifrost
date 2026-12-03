@@ -1,5 +1,8 @@
 import type {
+	AgentConnectionFilters,
 	AgentPushConfigFilters,
+	AgentSignInStartResponse,
+	GetAgentConnectionsResponse,
 	AgentPushConfigView,
 	AgentRegistrationView,
 	CreateAgentRequest,
@@ -27,6 +30,34 @@ export const agentsApi = baseApi.injectEndpoints({
 				method: "DELETE",
 			}),
 			invalidatesTags: ["Agents"],
+		}),
+
+		getAgentConnections: builder.query<GetAgentConnectionsResponse, AgentConnectionFilters>({
+			query: ({ agent, auth_mode, status, ...params }) => ({
+				url: "/agents/connections",
+				params: { ...params, agent: agent?.join(","), auth_mode: auth_mode?.join(","), status: status?.join(",") },
+			}),
+			providesTags: ["AgentConnections"],
+		}),
+
+		connectAgent: builder.mutation<AgentSignInStartResponse, { agent_name: string; origin?: string }>({
+			query: (body) => ({ url: "/agents/connections/connect", method: "POST", body }),
+			invalidatesTags: ["AgentConnections"],
+		}),
+
+		reauthAgentConnection: builder.mutation<AgentSignInStartResponse, string>({
+			query: (id) => ({ url: `/agents/connections/${encodeURIComponent(id)}/reauth`, method: "POST" }),
+			invalidatesTags: ["AgentConnections"],
+		}),
+
+		revokeAgentConnection: builder.mutation<void, string>({
+			query: (id) => ({ url: `/agents/connections/${encodeURIComponent(id)}`, method: "DELETE" }),
+			invalidatesTags: ["AgentConnections"],
+		}),
+
+		reregisterAgentOAuthClient: builder.mutation<void, string>({
+			query: (name) => ({ url: `/agents/${encodeURIComponent(name)}/oauth/reregister`, method: "POST" }),
+			invalidatesTags: ["AgentConnections"],
 		}),
 
 		getAgents: builder.query<GetAgentsResponse, void>({
@@ -67,4 +98,9 @@ export const {
 	useCreateAgentMutation,
 	useUpdateAgentMutation,
 	useDeleteAgentMutation,
+	useGetAgentConnectionsQuery,
+	useConnectAgentMutation,
+	useReauthAgentConnectionMutation,
+	useRevokeAgentConnectionMutation,
+	useReregisterAgentOAuthClientMutation,
 } = agentsApi;

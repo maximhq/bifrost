@@ -2271,6 +2271,33 @@ export const agentTokenExchangeFormSchema = z
 	});
 export type AgentTokenExchangeForm = z.infer<typeof agentTokenExchangeFormSchema>;
 
+// Agent per_user_oauth runtime auth: every endpoint is optional (discovered
+// from the agent's card or metadata when empty); a secret needs a client ID.
+export const agentPerUserOAuthFormSchema = z
+	.object({
+		per_user_oauth: z.object({
+			authorization_server_metadata_url: httpUrlOrEmpty(msg("validation.mustBeAValidHttpOrHttpsUrl")),
+			authorize_url: httpUrlOrEmpty(msg("validation.mustBeAValidHttpOrHttpsUrl")),
+			token_url: httpUrlOrEmpty(msg("validation.mustBeAValidHttpOrHttpsUrl")),
+			registration_url: httpUrlOrEmpty(msg("validation.mustBeAValidHttpOrHttpsUrl")),
+			resource: httpUrlOrEmpty(msg("validation.mustBeAValidHttpOrHttpsUrl")),
+			client_id: secretVarSchema.optional(),
+			client_secret: secretVarSchema.optional(),
+			use_client_metadata_document: z.boolean().optional(),
+		}),
+	})
+	.superRefine(({ per_user_oauth: config }, ctx) => {
+		const hasSecret = !!(config.client_secret?.value || config.client_secret?.ref);
+		const hasClientID = !!(config.client_id?.value || config.client_id?.ref);
+		if (!hasSecret || hasClientID) return;
+		ctx.addIssue({
+			code: "custom",
+			path: ["per_user_oauth", "client_id"],
+			message: i18n.t("agentGateway.authFields.perUserOAuthClientIdRequired", { ns: "observability" }),
+		});
+	});
+export type AgentPerUserOAuthForm = z.infer<typeof agentPerUserOAuthFormSchema>;
+
 // MCP Client update schema
 export const mcpClientUpdateSchema = z
 	.object({

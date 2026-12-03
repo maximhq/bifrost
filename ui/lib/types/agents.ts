@@ -1,8 +1,9 @@
 import type { TokenExchangeConfig } from "./mcp";
+import type { UserSummary, VirtualKeySummary } from "./mcpSessions";
 import type { SecretVar } from "./schemas";
 
-// token_exchange is runtime auth only; card discovery never carries a caller identity.
-export type AgentAuthType = "none" | "headers" | "oauth" | "token_exchange";
+// token_exchange and per_user_oauth are runtime auth only; card discovery never carries a caller identity.
+export type AgentAuthType = "none" | "headers" | "oauth" | "token_exchange" | "per_user_oauth";
 
 export interface AgentOAuthConfig {
 	provider_url?: string;
@@ -12,6 +13,20 @@ export interface AgentOAuthConfig {
 	client_secret?: SecretVar;
 	scopes?: string[];
 	resource?: string;
+}
+
+// Mirrors core/schemas.AgentPerUserOAuth: how each caller signs in at the
+// agent's authorization server.
+export interface AgentPerUserOAuthConfig {
+	authorization_server_metadata_url?: string;
+	authorize_url?: string;
+	token_url?: string;
+	registration_url?: string;
+	client_id?: SecretVar;
+	client_secret?: SecretVar;
+	scopes?: string[];
+	resource?: string;
+	use_client_metadata_document?: boolean;
 }
 
 export interface AgentTLSConfig {
@@ -28,6 +43,7 @@ export interface AgentUpstreamAuth {
 	headers?: Record<string, SecretVar>;
 	oauth?: AgentOAuthConfig;
 	token_exchange?: TokenExchangeConfig; // token_exchange only
+	per_user_oauth?: AgentPerUserOAuthConfig; // per_user_oauth only
 	security_schemes?: string[];
 	advanced?: boolean;
 	tls?: AgentTLSConfig;
@@ -45,6 +61,10 @@ export interface AgentSecurityScheme {
 	authorization_url?: string;
 	token_url?: string;
 	scopes?: string[];
+	flow?: "authorization_code" | "client_credentials" | "implicit" | "device_code" | string;
+	oauth2_metadata_url?: string;
+	openid_connect_url?: string;
+	pkce_required?: boolean;
 }
 
 // Outer entries are alternatives (OR). Scheme names within one entry are a
@@ -148,6 +168,46 @@ export interface GetAgentPushConfigsResponse {
 	total_count: number;
 	limit: number;
 	offset: number;
+}
+
+// One row of GET /api/agents/connections: a caller's connection to a
+// per_user_oauth agent, or a sign-in still in progress.
+export interface AgentConnection {
+	id: string;
+	kind: "connection" | "sign_in";
+	agent_name: string;
+	auth_mode: "user" | "vk";
+	user_id?: string;
+	user?: UserSummary | null;
+	virtual_key?: VirtualKeySummary | null;
+	status: "active" | "needs_reauth" | "pending" | string;
+	status_reason?: string;
+	scopes?: string[];
+	expires_at?: string;
+	last_refreshed_at?: string;
+	created_at: string;
+	can_reconnect: boolean;
+	can_revoke: boolean;
+}
+
+export interface AgentConnectionFilters {
+	agent?: string[];
+	auth_mode?: ("user" | "vk")[];
+	status?: string[];
+	limit: number;
+	offset: number;
+}
+
+export interface GetAgentConnectionsResponse {
+	connections: AgentConnection[];
+	total: number;
+	limit: number;
+	offset: number;
+}
+
+export interface AgentSignInStartResponse {
+	flow_id: string;
+	authorize_url: string;
 }
 
 export interface GetAgentsResponse {

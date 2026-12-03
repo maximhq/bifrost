@@ -8,10 +8,12 @@ import { type Control, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 
 interface OAuthAdvancedFieldsProps {
-	// Loosely typed on purpose: shared between the create form (CreateMCPClientRequest)
-	// and the edit sheet (MCPClientUpdateSchema), which use identical oauth_config.* field
-	// names but different surrounding form types.
+	// Loosely typed on purpose: shared by the MCP create form and edit sheet and the
+	// agent per-user OAuth form, which use the same field names under fieldPrefix but
+	// different surrounding form types.
 	control: Control<any>;
+	/** Path of the OAuth object in the form; "oauth_config" by default. */
+	fieldPrefix?: string;
 	disabled?: boolean;
 	/** Prose / dirty-state warning banners rendered above the field grid. */
 	beforeFields?: React.ReactNode;
@@ -21,8 +23,8 @@ interface OAuthAdvancedFieldsProps {
 	scopesLabel: React.ReactNode;
 	scopesTestId: string;
 
-	// The Resource field is a real RHF field in the edit sheet (control has an
-	// oauth_config.resource entry) but raw local state in the create form
+	// The Resource field is a real RHF field in the edit sheet (control has a
+	// <fieldPrefix>.resource entry) but raw local state in the create form
 	// (resolved only at submit time, alongside its own URI validation).
 	resource: { mode: "field" } | { mode: "raw"; value: string; onChange: (value: string) => void };
 	resourceLabel: React.ReactNode;
@@ -53,9 +55,10 @@ interface OAuthAdvancedFieldsProps {
 	onFieldTouched?: (field: "authorize_url" | "token_url" | "registration_url") => void;
 }
 
-/** OAuth Client ID/Secret/Authorize URL/Token URL/Registration URL/Scopes/Resource fields, shared by the MCP create form and edit sheet. */
+/** OAuth Client ID/Secret/Authorize URL/Token URL/Registration URL/Scopes/Resource fields, shared by the MCP client forms and the agent per-user OAuth form. */
 export function OAuthAdvancedFields({
 	control,
+	fieldPrefix = "oauth_config",
 	disabled,
 	beforeFields,
 	scopesRaw,
@@ -84,7 +87,7 @@ export function OAuthAdvancedFields({
 	onFieldTouched,
 }: OAuthAdvancedFieldsProps) {
 	const { t } = useTranslation("mcp");
-	const useClientMetadataDocument = useWatch({ control, name: "oauth_config.use_client_metadata_document" }) === true;
+	const useClientMetadataDocument = useWatch({ control, name: `${fieldPrefix}.use_client_metadata_document` }) === true;
 	const credentialsDisabled = disabled || (clientMetadataDocumentTestId !== undefined && useClientMetadataDocument);
 	return (
 		<>
@@ -92,7 +95,7 @@ export function OAuthAdvancedFields({
 			{clientMetadataDocumentTestId && (
 				<FormField
 					control={control}
-					name="oauth_config.use_client_metadata_document"
+					name={`${fieldPrefix}.use_client_metadata_document`}
 					render={({ field }) => (
 						<FormItem className="flex flex-row items-center justify-between gap-4 rounded-md border px-4 py-3">
 							<div className="flex flex-col gap-1">
@@ -115,7 +118,7 @@ export function OAuthAdvancedFields({
 			<div className="grid grid-cols-1 gap-4 md:grid-cols-2">
 				<FormField
 					control={control}
-					name="oauth_config.client_id"
+					name={`${fieldPrefix}.client_id`}
 					render={({ field }) => (
 						<FormItem className="flex flex-col gap-2">
 							<div className="flex items-center gap-2">
@@ -148,7 +151,7 @@ export function OAuthAdvancedFields({
 				/>
 				<FormField
 					control={control}
-					name="oauth_config.client_secret"
+					name={`${fieldPrefix}.client_secret`}
 					render={({ field }) => (
 						<FormItem className="flex flex-col gap-2">
 							<FormLabel>{clientSecretLabel}</FormLabel>
@@ -170,7 +173,7 @@ export function OAuthAdvancedFields({
 				/>
 				<FormField
 					control={control}
-					name="oauth_config.authorize_url"
+					name={`${fieldPrefix}.authorize_url`}
 					render={({ field }) => (
 						<FormItem className="flex flex-col gap-2">
 							<FormLabel>{authorizeUrlLabel}</FormLabel>
@@ -193,7 +196,7 @@ export function OAuthAdvancedFields({
 				/>
 				<FormField
 					control={control}
-					name="oauth_config.token_url"
+					name={`${fieldPrefix}.token_url`}
 					render={({ field }) => (
 						<FormItem className="flex flex-col gap-2">
 							<FormLabel>{tokenUrlLabel}</FormLabel>
@@ -216,7 +219,7 @@ export function OAuthAdvancedFields({
 				/>
 				<FormField
 					control={control}
-					name="oauth_config.registration_url"
+					name={`${fieldPrefix}.registration_url`}
 					render={({ field }) => (
 						<FormItem className="flex flex-col gap-2">
 							<FormLabel>{registrationUrlLabel}</FormLabel>
@@ -254,7 +257,7 @@ export function OAuthAdvancedFields({
 				{resource.mode === "field" ? (
 					<FormField
 						control={control}
-						name="oauth_config.resource"
+						name={`${fieldPrefix}.resource`}
 						render={({ field }) => (
 							<FormItem className="flex flex-col gap-2">
 								<FormLabel>{resourceLabel}</FormLabel>

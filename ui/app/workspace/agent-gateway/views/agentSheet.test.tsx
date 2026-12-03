@@ -1,0 +1,76 @@
+import type { AgentSecurityScheme, InspectAgentCardResponse } from "@/lib/types/agents";
+import { describe, expect, it } from "vitest";
+import { agentPerUserOAuthFormValues } from "./agentAuthFields";
+import { authForRequirement, seededPerUserOAuth } from "./agentSheet";
+
+function inspected(scheme: AgentSecurityScheme): InspectAgentCardResponse {
+	return { capabilities: {}, signature_count: 0, security_schemes: [scheme], security_requirements: [[scheme.name]] };
+}
+
+describe("authForRequirement", () => {
+	it("asks each caller to sign in for an authorization-code scheme, prefilled from the card", () => {
+		const auth = authForRequirement(
+			inspected({
+				name: "user",
+				type: "oauth2",
+				flow: "authorization_code",
+				authorization_url: "https://as.example/authorize",
+				token_url: "https://as.example/token",
+				oauth2_metadata_url: "https://as.example/.well-known/oauth-authorization-server",
+				scopes: ["tasks.read"],
+			}),
+			0,
+		);
+		expect(auth?.type).toBe("per_user_oauth");
+		expect(auth?.per_user_oauth).toEqual({
+			authorization_server_metadata_url: "https://as.example/.well-known/oauth-authorization-server",
+			authorize_url: "https://as.example/authorize",
+			token_url: "https://as.example/token",
+			scopes: ["tasks.read"],
+		});
+		expect(auth?.security_schemes).toEqual(["user"]);
+	});
+
+	it("asks each caller to sign in for an OpenID Connect scheme, at its discovery document", () => {
+		const auth = authForRequirement(
+			inspected({
+				name: "oidc",
+				type: "openIdConnect",
+				authorization_url: "https://idp.example/.well-known/openid-configuration",
+				openid_connect_url: "https://idp.example/.well-known/openid-configuration",
+			}),
+			0,
+		);
+		expect(auth?.type).toBe("per_user_oauth");
+		expect(auth?.per_user_oauth?.authorization_server_metadata_url).toBe("https://idp.example/.well-known/openid-configuration");
+		expect(auth?.per_user_oauth?.authorize_url).toBeUndefined();
+	});
+
+	it("takes another scheme's endpoints as a set and keeps the client entered so far", () => {
+		const first = seededPerUserOAuth(agentPerUserOAuthFormValues({ client_id: { value: "agent-app", ref: "" } }), {
+			authorize_url: "https://as-a.example/authorize",
+			token_url: "https://as-a.example/token",
+			scopes: ["a.read"],
+		});
+		const second = seededPerUserOAuth(first.values, {
+			authorization_server_metadata_url: "https://idp-b.example/.well-known/openid-configuration",
+		});
+		expect(second.values.per_user_oauth).toMatchObject({
+			authorization_server_metadata_url: "https://idp-b.example/.well-known/openid-configuration",
+			authorize_url: "",
+			token_url: "",
+			client_id: { value: "agent-app", ref: "" },
+		});
+		expect(second.scopesText).toBe("");
+	});
+
+	it("serves a client-credentials scheme with Bifrost's own client", () => {
+		const auth = authForRequirement(
+			inspected({ name: "service", type: "oauth2", flow: "client_credentials", token_url: "https://as.example/token", scopes: ["a"] }),
+			0,
+		);
+		expect(auth?.type).toBe("oauth");
+		expect(auth?.oauth?.token_url).toBe("https://as.example/token");
+		expect(auth?.per_user_oauth).toBeUndefined();
+	});
+});
