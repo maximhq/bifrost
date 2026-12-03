@@ -376905,6 +376905,141 @@
           }
         }
       ]
+    },
+    {
+      "name": "428. Anthropic models list names and descriptions (anthropic-models-description)",
+      "description": "/anthropic/v1/models feeds Claude Code's /model picker (CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1), which shows display_name and description. Bifrost now sends description, prefers a catalog display_name/description attribute over provider values, and merges rows that share an id once the provider prefix is stripped. Case 1 sets both attributes on a listed Anthropic model through PUT /api/models/catalog, reads them back from the list, and restores the original attributes. Case 2 lists every provider and asserts each id appears once.",
+      "item": [
+        {
+          "name": "anthropic /anthropic/v1/models returns catalog display_name and description - anthropic-models-description",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var base = pm.variables.replaceIn('{{baseUrl}}');",
+                  "pm.variables.set('amdSetupError', '');",
+                  "pm.variables.set('amdTarget', '');",
+                  "function fail(msg) { pm.variables.set('amdSetupError', msg); }",
+                  "pm.sendRequest({ url: base + '/anthropic/v1/models', method: 'GET', header: { 'x-bf-model-provider': 'anthropic' } }, function (err, res) {",
+                  "  if (err || res.code !== 200) { return fail('list models: ' + (err || res.code + ' ' + res.text())); }",
+                  "  var ids = (res.json().data || []).map(function (m) { return m.id; }).filter(function (id) { return id.indexOf('claude') !== -1; });",
+                  "  if (!ids.length) { return fail('no claude models listed for anthropic'); }",
+                  "  pm.sendRequest({ url: base + '/api/models/details?provider=anthropic&limit=500', method: 'GET' }, function (e2, r2) {",
+                  "    if (e2 || r2.code !== 200) { return fail('model details: ' + (e2 || r2.code + ' ' + r2.text())); }",
+                  "    var byName = {};",
+                  "    (r2.json().models || []).forEach(function (m) { if (m.provider === 'anthropic') { byName[m.name] = m; } });",
+                  "    var target = null;",
+                  "    for (var i = 0; i < ids.length; i++) { if (byName[ids[i]]) { target = ids[i]; break; } }",
+                  "    if (!target) { return fail('no listed claude id has a catalog row: ' + ids.slice(0, 10).join(', ')); }",
+                  "    var original = byName[target].additional_attributes || {};",
+                  "    var attrs = JSON.parse(JSON.stringify(original));",
+                  "    attrs.display_name = 'Harness Picker Name';",
+                  "    attrs.description = 'Harness picker description';",
+                  "    pm.sendRequest({ url: base + '/api/models/catalog', method: 'PUT', header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: JSON.stringify([{ model: target, provider: 'anthropic', additional_attributes: attrs }]) } }, function (e3, r3) {",
+                  "      if (e3 || r3.code !== 204) { return fail('catalog PUT: ' + (e3 || r3.code + ' ' + r3.text())); }",
+                  "      pm.variables.set('amdTarget', target);",
+                  "      pm.variables.set('amdOriginal', JSON.stringify(original));",
+                  "    });",
+                  "  });",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var base = pm.variables.replaceIn('{{baseUrl}}');",
+                  "var setupError = pm.variables.get('amdSetupError');",
+                  "var target = pm.variables.get('amdTarget');",
+                  "var code = pm.response.code;",
+                  "var text = pm.response.text();",
+                  "var rows = code === 200 ? (pm.response.json().data || []) : [];",
+                  "pm.test('setup set catalog attributes on a listed anthropic model', function () { pm.expect(setupError, setupError).to.equal(''); pm.expect(target, 'no target').to.not.equal(''); });",
+                  "pm.test('list status is 200', function () { pm.expect(code, 'failed: ' + text).to.eql(200); });",
+                  "var row = rows.filter(function (m) { return m.id === target; })[0];",
+                  "pm.test('catalog display_name reaches the Anthropic list', function () { pm.expect(row, target + ' missing: ' + text.slice(0, 500)).to.be.an('object'); pm.expect(row.display_name).to.equal('Harness Picker Name'); });",
+                  "pm.test('catalog description reaches the Anthropic list', function () { pm.expect(row && row.description, JSON.stringify(row)).to.equal('Harness picker description'); });",
+                  "pm.test('every description is a non-empty string or absent', function () { var bad = rows.filter(function (m) { return m.hasOwnProperty('description') && (typeof m.description !== 'string' || m.description === ''); }).map(function (m) { return m.id; }); pm.expect(bad, 'bad descriptions').to.eql([]); });",
+                  "if (target) {",
+                  "  pm.sendRequest({ url: base + '/api/models/catalog', method: 'PUT', header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: JSON.stringify([{ model: target, provider: 'anthropic', additional_attributes: JSON.parse(pm.variables.get('amdOriginal') || '{}') }]) } }, function (err, res) {",
+                  "    pm.test('restored the original catalog attributes', function () { pm.expect(err, 'sendRequest error: ' + err).to.equal(null); pm.expect(res.code, 'failed: ' + res.text()).to.eql(204); });",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-model-provider",
+                "value": "anthropic"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "models"
+              ]
+            }
+          }
+        },
+        {
+          "name": "anthropic /anthropic/v1/models lists each id once across providers - anthropic-models-description",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('list status is 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200); });",
+                  "var rows = (pm.response.json().data || []);",
+                  "pm.test('listing is non-empty', function () { pm.expect(rows.length, pm.response.text().slice(0, 300)).to.be.above(0); });",
+                  "pm.test('every model id appears exactly once across providers', function () {",
+                  "  var seen = {}; var dups = [];",
+                  "  rows.forEach(function (m) { if (seen[m.id]) { dups.push(m.id); } seen[m.id] = true; });",
+                  "  pm.expect(dups.slice(0, 10), rows.length + ' rows, ' + dups.length + ' duplicates').to.eql([]);",
+                  "});",
+                  "pm.test('every display_name is a string', function () {",
+                  "  var bad = rows.filter(function (m) { return typeof m.display_name !== 'string'; }).map(function (m) { return m.id; });",
+                  "  pm.expect(bad, 'non-string display_name').to.eql([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-bf-model-provider",
+                "value": "all"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/models",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "models"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
