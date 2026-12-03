@@ -791,6 +791,6 @@ func injectToolsAsGatewayDoes(t *testing.T, ctx *schemas.BifrostContext, manager
 	})
 	added, _ := ctx.Value(schemas.BifrostContextKeyMCPAddedTools).([]string)
 	if !slices.Contains(added, mcp.ToolTypeExecuteToolCode) {
-		t.Fatalf("injection did not add %s (added: %v): the code mode client is not connected, so this test would not exercise code mode", mcp.ToolTypeExecuteToolCode, added)
+		t.Fatalf("injection did not add %s (added: %v): the code mode client did not connect, or the request filter removed all of its tools, so this test would not exercise code mode", mcp.ToolTypeExecuteToolCode, added)
 	}
 }
