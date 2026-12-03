@@ -780,6 +780,25 @@ func (s *Store) withParamsEntryOverrides(paramsData map[string]json.RawMessage) 
 		}
 		out[model] = patched
 	}
+	// The provider's own "<provider>/<model>" row gets the same patch, so a
+	// provider-qualified lookup sees the saved flags too. A patch saved on the
+	// qualified name itself already owns that row.
+	for _, key := range keys {
+		p := patches[key]
+		qualified := p.provider + "/" + p.model
+		raw, exists := paramsData[qualified]
+		if !exists || !paramsRowMatchesProvider(gjson.GetBytes(raw, "provider").String(), p.provider) {
+			continue
+		}
+		if _, own := patches[paramsPatchKey(p.provider, qualified)]; own {
+			continue
+		}
+		if patched, err := patchParamsBlob(raw, p.provider, p.patches...); err == nil {
+			out[qualified] = patched
+		} else if s.logger != nil {
+			s.logger.Warn("datasheet override: failed to patch model parameters for %s: %v", qualified, err)
+		}
+	}
 	s.entryOverridesMu.Lock()
 	s.paramsUpstream.store(upstream)
 	s.entryOverridesMu.Unlock()
