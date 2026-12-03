@@ -20,7 +20,7 @@ AgentCreateRequest:
     forward_accepted_credential_overrides_auth:
       type: boolean
       description: Allow the forwarded credential to override configured upstream authentication. Refused
-        when runtime_auth type is token_exchange.
+        when runtime_auth type is token_exchange or per_user_oauth.
     discovery_auth:
       $ref: '#/AgentDiscoveryAuth'
     runtime_auth:
@@ -71,13 +71,16 @@ AgentCreateRequest:
   - agent_card_url
 AgentDiscoveryAuth:
   description: Authentication for fetching the agent card. Same as AgentUpstreamAuth, except that
-    token_exchange is not accepted, since card discovery has no caller identity to exchange.
+    token_exchange and per_user_oauth are not accepted, since card discovery has no caller to exchange
+    for or sign in.
   allOf:
   - $ref: '#/AgentUpstreamAuth'
   - properties:
       type:
         not:
-          const: token_exchange
+          enum:
+          - token_exchange
+          - per_user_oauth
 AgentUpstreamAuth:
   type: object
   properties:
@@ -88,6 +91,7 @@ AgentUpstreamAuth:
       - headers
       - oauth
       - token_exchange
+      - per_user_oauth
     headers:
       type: object
       additionalProperties:
@@ -97,6 +101,9 @@ AgentUpstreamAuth:
     token_exchange:
       $ref: ./tokenexchange.yaml#/TokenExchangeConfig
       description: Required when type is token_exchange, and only allowed then.
+    per_user_oauth:
+      $ref: '#/AgentPerUserOAuthConfig'
+      description: Optional when type is per_user_oauth, and only allowed then.
     security_schemes:
       type: array
       items:
@@ -107,20 +114,35 @@ AgentUpstreamAuth:
       $ref: '#/AgentUpstreamTLSConfig'
   required:
   - type
-  if:
-    properties:
-      type:
-        const: token_exchange
-  then:
-    required:
-    - token_exchange
-  else:
-    not:
+  allOf:
+  - if:
+      properties:
+        type:
+          const: token_exchange
+    then:
       required:
       - token_exchange
+    else:
+      not:
+        required:
+        - token_exchange
+  - if:
+      properties:
+        type:
+          const: per_user_oauth
+    then: {}
+    else:
+      not:
+        required:
+        - per_user_oauth
   description: Upstream authentication. Header auth requires nonempty headers. OAuth uses client
-    credentials and requires client_id, client_secret, and a token, discovery, or provider URL. Interactive
-    OAuth is not supported. token_exchange (Bifrost Enterprise with an identity provider that has an
+    credentials and requires client_id, client_secret, and a token, discovery, or provider URL. per_user_oauth
+    has each caller (the Bifrost user, else the virtual key) sign in once at the agent's authorization
+    server, and sends that caller's token as Authorization Bearer on every proxied call; a caller without a
+    usable token gets the A2A Unauthenticated error with the sign-in link in its ErrorInfo metadata
+    (authorizationUrl). It is accepted only on runtime_auth, never on discovery_auth, and is refused together
+    with forward_accepted_credential_overrides_auth. Its client_id and client_secret are fully masked in
+    responses; send a masked value back to keep the stored one. token_exchange (Bifrost Enterprise with an identity provider that has an
     exchange client) exchanges each caller's identity for a token scoped to the agent and sends it as
     Authorization Bearer on every proxied call. It is accepted only on runtime_auth, never on discovery_auth,
     and is refused together with forward_accepted_credential_overrides_auth or while
@@ -132,6 +154,62 @@ AgentUpstreamAuth:
     dashboard authentication for card inspection, creation, and updates. Operator
     declarations in config.json may use these references. Preserving stored secrets
     through masked placeholders on an update also requires dashboard authentication.
+AgentPerUserOAuthConfig:
+  type: object
+  description: Per-user OAuth settings. Every field is optional. Endpoints left out are read from
+    authorization_server_metadata_url or discovered from the agent (RFC 9728, RFC 8414). Without client_id,
+    Bifrost registers itself at the first sign-in with its Client ID Metadata Document
+    (<a2a_external_client_url>/api/oauth/agent-client-metadata.json) when the authorization server supports
+    it or use_client_metadata_document is true, else with Dynamic Client Registration (RFC 7591). Callers
+    are sent back to <a2a_external_client_url>/api/oauth/callback. URLs must be absolute HTTP(S) URLs
+    without user info or fragment. Changing any field, or the agent card URL, asks every caller to sign in
+    again.
+  properties:
+    authorization_server_metadata_url:
+      type: string
+      format: uri
+      description: Authorization server metadata (RFC 8414) to read the endpoints from instead of
+        discovering them.
+    authorize_url:
+      type: string
+      format: uri
+    token_url:
+      type: string
+      format: uri
+    registration_url:
+      type: string
+      format: uri
+      description: Dynamic Client Registration endpoint (RFC 7591).
+    client_id:
+      $ref: ./common.yaml#/EnvVar
+      description: A client registered by hand at the authorization server. Leave empty to let Bifrost
+        register itself.
+    client_secret:
+      $ref: ./common.yaml#/EnvVar
+      description: Secret of a confidential client. Requires client_id.
+    scopes:
+      type: array
+      items:
+        type: string
+        pattern: ^\S+$
+    resource:
+      type: string
+      format: uri
+      description: Resource indicator (RFC 8707) sent with the sign-in.
+    use_client_metadata_document:
+      type: boolean
+      description: Register with Bifrost's Client ID Metadata Document even when the authorization server
+        does not advertise support. Cannot be combined with client_id.
+  dependentRequired:
+    client_secret:
+    - client_id
+  not:
+    properties:
+      use_client_metadata_document:
+        const: true
+    required:
+    - use_client_metadata_document
+    - client_id
 AgentUpstreamOAuthConfig:
   type: object
   properties:
@@ -182,7 +260,7 @@ AgentUpdateRequest:
     forward_accepted_credential_overrides_auth:
       type: boolean
       description: Allow the forwarded credential to override configured upstream authentication. Refused
-        when runtime_auth type is token_exchange.
+        when runtime_auth type is token_exchange or per_user_oauth.
     discovery_auth:
       $ref: '#/AgentDiscoveryAuth'
     runtime_auth:
@@ -567,6 +645,23 @@ AgentInspectedSecurityScheme:
       type: array
       items:
         type: string
+    flow:
+      type: string
+      enum:
+      - authorization_code
+      - client_credentials
+      - implicit
+      - device_code
+      description: OAuth 2.0 flow the scheme advertises.
+    oauth2_metadata_url:
+      type: string
+      description: Authorization server metadata URL (RFC 8414) an OAuth 2.0 scheme advertises.
+    openid_connect_url:
+      type: string
+      description: OpenID Connect discovery URL of an OpenID Connect scheme.
+    pkce_required:
+      type: boolean
+      description: Whether an authorization-code flow requires PKCE.
   required:
   - name
   - type
@@ -591,7 +686,7 @@ AgentRegistrationView:
     forward_accepted_credential_overrides_auth:
       type: boolean
       description: Allow the forwarded credential to override configured upstream authentication. Refused
-        when runtime_auth type is token_exchange.
+        when runtime_auth type is token_exchange or per_user_oauth.
     discovery_auth:
       $ref: '#/AgentDiscoveryAuth'
     runtime_auth:
@@ -1911,3 +2006,121 @@ A2ASendMessageResponse:
     - message
   - required:
     - task
+AgentConnection:
+  type: object
+  description: A caller's per-user OAuth connection to a per_user_oauth agent (kind connection), or a sign-in
+    in progress for an owner that has no connection yet (kind sign_in). It never carries a token.
+  properties:
+    id:
+      type: string
+    kind:
+      type: string
+      enum:
+      - connection
+      - sign_in
+    agent_name:
+      type: string
+    auth_mode:
+      type: string
+      enum:
+      - user
+      - vk
+      description: Who the connection belongs to, a Bifrost user or a virtual key.
+    user_id:
+      type: string
+    user:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+    virtual_key:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+    status:
+      type: string
+      description: active, or needs_reauth when the owner must sign in again, for a connection; pending for a
+        sign-in.
+    status_reason:
+      type: string
+      description: Why a connection left active, such as the agent rejecting its token or its settings changing.
+    scopes:
+      type: array
+      items:
+        type: string
+    expires_at:
+      type: string
+      format: date-time
+      description: When the token expires, or when a sign-in's link stops working.
+    last_refreshed_at:
+      type: string
+      format: date-time
+    created_at:
+      type: string
+      format: date-time
+    can_reconnect:
+      type: boolean
+      description: Whether the caller may reconnect it. A user's connection is reconnected only by that user; a
+        sign-in is never reconnected.
+    can_revoke:
+      type: boolean
+      description: Whether the caller may revoke it.
+  required:
+  - id
+  - kind
+  - agent_name
+  - auth_mode
+  - status
+  - created_at
+  - can_reconnect
+  - can_revoke
+AgentConnectionsListResponse:
+  type: object
+  properties:
+    connections:
+      type: array
+      items:
+        $ref: '#/AgentConnection'
+    total:
+      type: integer
+    limit:
+      type: integer
+    offset:
+      type: integer
+  required:
+  - connections
+  - total
+  - limit
+  - offset
+AgentConnectRequest:
+  type: object
+  properties:
+    agent_name:
+      type: string
+      description: The per_user_oauth agent to sign in to.
+    origin:
+      type: string
+      enum:
+      - home
+      description: Return the browser to the dashboard's Home page after the sign-in, which adds
+        sign_in=connected|failed, agent and, on failure, error. Without it, the sign-in returns to the Agent
+        Connections page.
+  required:
+  - agent_name
+AgentSignInStartResponse:
+  type: object
+  properties:
+    flow_id:
+      type: string
+      description: ID of the sign-in.
+    authorize_url:
+      type: string
+      description: The agent's authorization server URL for the browser to open.
+  required:
+  - flow_id
+  - authorize_url

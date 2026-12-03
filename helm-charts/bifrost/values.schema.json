@@ -5856,9 +5856,9 @@
               "discovery_auth": {
                 "allOf": [
                   { "$ref": "#/properties/bifrost/properties/agents/$defs/upstreamAuth" },
-                  { "not": { "properties": { "type": { "const": "token_exchange" } }, "required": ["type"] } }
+                  { "not": { "properties": { "type": { "enum": ["token_exchange", "per_user_oauth"] } }, "required": ["type"] } }
                 ],
-                "description": "Authentication used when fetching the upstream Agent Card. token_exchange is not accepted: card discovery never carries a caller identity."
+                "description": "Authentication used when fetching the upstream Agent Card. token_exchange and per_user_oauth are not accepted: card discovery never carries a caller identity."
               },
               "runtime_auth": {
                 "$ref": "#/properties/bifrost/properties/agents/$defs/upstreamAuth",
@@ -5891,11 +5891,11 @@
             "required": ["name", "agent_card_url"],
             "additionalProperties": false,
             "if": {
-              "properties": { "runtime_auth": { "properties": { "type": { "const": "token_exchange" } }, "required": ["type"] } },
+              "properties": { "runtime_auth": { "properties": { "type": { "enum": ["token_exchange", "per_user_oauth"] } }, "required": ["type"] } },
               "required": ["runtime_auth"]
             },
             "then": {
-              "$comment": "The caller's own token must never replace the exchanged one, so the override is refused with token exchange.",
+              "$comment": "The caller's own credential must never replace the exchanged or signed-in token, so the override is refused with token exchange and per-user OAuth.",
               "properties": { "forward_accepted_credential_overrides_auth": { "const": false } }
             }
           },
@@ -5906,8 +5906,8 @@
               "properties": {
                 "type": {
                   "type": "string",
-                  "enum": ["none", "headers", "oauth", "token_exchange"],
-                  "description": "Authentication type. 'token_exchange' (runtime_auth only, Enterprise builds only) exchanges each caller's identity for a token scoped to the agent; it needs token_exchange."
+                  "enum": ["none", "headers", "oauth", "token_exchange", "per_user_oauth"],
+                  "description": "Authentication type. 'token_exchange' (runtime_auth only, Enterprise builds only) exchanges each caller's identity for a token scoped to the agent; it needs token_exchange. 'per_user_oauth' (runtime_auth only) sends the token each caller (a user, else a virtual key) signed in to the agent with; its per_user_oauth block is optional."
                 },
                 "headers": {
                   "type": "object",
@@ -5953,6 +5953,9 @@
                 },
                 "token_exchange": {
                   "$ref": "#/properties/bifrost/properties/agents/$defs/tokenExchange"
+                },
+                "per_user_oauth": {
+                  "$ref": "#/properties/bifrost/properties/agents/$defs/perUserOAuth"
                 },
                 "security_schemes": {
                   "type": "array",
@@ -6001,8 +6004,75 @@
                   },
                   "then": { "required": ["token_exchange"] },
                   "else": { "not": { "required": ["token_exchange"] } }
+                },
+                {
+                  "$comment": "The per_user_oauth block only applies to that type, where it is optional.",
+                  "if": {
+                    "properties": { "type": { "const": "per_user_oauth" } },
+                    "required": ["type"]
+                  },
+                  "else": { "not": { "required": ["per_user_oauth"] } }
                 }
               ]
+            },
+            "perUserOAuth": {
+              "type": "object",
+              "description": "Per-user OAuth configuration for runtime_auth type 'per_user_oauth', in config.json names: each caller signs in at the agent's authorization server and is forwarded with their own token. Every field is optional: endpoints left out are read from authorization_server_metadata_url or discovered from the agent, and without client_id Bifrost registers with its Client ID Metadata Document, else dynamically, at the first sign-in. Sign-in needs bifrost.client.a2aExternalClientUrl.",
+              "properties": {
+                "client_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "OAuth client ID of a client registered by hand (can use env. or vault. prefix)."
+                },
+                "client_secret": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "OAuth client secret for a confidential client (can use env. or vault. prefix). Requires client_id."
+                },
+                "authorize_url": {
+                  "type": "string",
+                  "format": "uri",
+                  "pattern": "^https?://[^@/?#\\s]+(?:[/?][^#]*)?$"
+                },
+                "token_url": {
+                  "type": "string",
+                  "format": "uri",
+                  "pattern": "^https?://[^@/?#\\s]+(?:[/?][^#]*)?$"
+                },
+                "registration_url": {
+                  "type": "string",
+                  "format": "uri",
+                  "pattern": "^https?://[^@/?#\\s]+(?:[/?][^#]*)?$",
+                  "description": "Dynamic Client Registration endpoint (RFC 7591)."
+                },
+                "scopes": {
+                  "type": "array",
+                  "items": { "type": "string", "pattern": "^\\S+$" }
+                },
+                "resource": {
+                  "type": "string",
+                  "format": "uri",
+                  "pattern": "^https?://[^@/?#\\s]+(?:[/?][^#]*)?$",
+                  "description": "Resource indicator (RFC 8707) sent with the sign-in."
+                },
+                "use_client_metadata_document": {
+                  "type": "boolean",
+                  "description": "Register with Bifrost's Client ID Metadata Document even if the authorization server does not advertise support. Cannot be combined with client_id."
+                },
+                "authorization_server_metadata_url": {
+                  "type": "string",
+                  "format": "uri",
+                  "pattern": "^https?://[^@/?#\\s]+(?:[/?][^#]*)?$",
+                  "description": "Authorization server metadata (RFC 8414) to read the endpoints from instead of discovering them."
+                }
+              },
+              "dependentRequired": { "client_secret": ["client_id"] },
+              "not": {
+                "$comment": "The client metadata document's URL is the client ID, so a client_id cannot be set with it.",
+                "properties": { "use_client_metadata_document": { "const": true } },
+                "required": ["use_client_metadata_document", "client_id"]
+              },
+              "additionalProperties": false
             },
             "tokenExchange": {
               "type": "object",

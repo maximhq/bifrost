@@ -2547,3 +2547,285 @@ agent-push-callback:
         application/json:
           schema:
             $ref: ../../schemas/management/agents.yaml#/A2AEvent
+agent-connections:
+  get:
+    operationId: agent_connections_get
+    summary: List agent connections
+    description: |
+      Lists the per-user OAuth connections users and virtual keys hold to `per_user_oauth` agents, then the
+      pending, unexpired sign-ins of owners that have no connection yet, newest first. A sign-in for an
+      owner that already has a connection is a reconnect and is reported through that connection. Every
+      filter is repeatable or comma-separated. No row carries a token.
+    tags:
+    - Agent Gateway
+    security:
+    - ManagementBearerAuth: []
+    - BasicAuth: []
+    parameters:
+    - name: agent
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Agent names.
+    - name: auth_mode
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Owner kinds, `user` or `vk`. Any other value answers 400.
+    - name: user_id
+      in: query
+      required: false
+      schema:
+        type: string
+    - name: virtual_key_id
+      in: query
+      required: false
+      schema:
+        type: string
+    - name: status
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Statuses, such as `active`, `needs_reauth` and `pending`. Sign-ins are listed only when the
+        filter is empty or includes `pending`.
+    - name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+      description: Page size. A value outside 1 to 200 answers 400.
+    - name: offset
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+      description: Page offset. A negative value answers 400.
+    responses:
+      '200':
+        description: Success
+        content:
+          application/json:
+            schema:
+              $ref: ../../schemas/management/agents.yaml#/AgentConnectionsListResponse
+      '400':
+        description: 'An unknown auth_mode, or an invalid limit or offset: `limit must be between 1 and 200`,
+          `offset must be zero or more`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+      '401':
+        $ref: ../../openapi.yaml#/components/responses/Unauthorized
+      '403':
+        $ref: ../../openapi.yaml#/components/responses/Forbidden
+      '500':
+        $ref: ../../openapi.yaml#/components/responses/InternalError
+agent-connections-connect:
+  post:
+    operationId: agent_connections_connect_post
+    summary: Connect your own account to an agent
+    description: |
+      Starts the signed-in user's own sign-in to a `per_user_oauth` agent, or reuses their pending one, and
+      returns the authorization server's URL for the browser to open. The connection belongs to the user.
+
+      Needs a signed-in user who may call the agent; an agent they may not call answers 404, as if it did
+      not exist. OSS grants agents to virtual keys only, so on an OSS gateway this answers 403 without a
+      signed-in user and 404 otherwise.
+    tags:
+    - Agent Gateway
+    security:
+    - ManagementBearerAuth: []
+    - BasicAuth: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: ../../schemas/management/agents.yaml#/AgentConnectRequest
+    responses:
+      '200':
+        description: Sign-in started
+        content:
+          application/json:
+            schema:
+              $ref: ../../schemas/management/agents.yaml#/AgentSignInStartResponse
+      '400':
+        description: '`agent_name is required`, or an unknown origin'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+      '401':
+        $ref: ../../openapi.yaml#/components/responses/Unauthorized
+      '403':
+        description: '`Connecting to an agent needs a signed-in user.`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+      '404':
+        description: '`Agent not found`, when the user may not call the agent, or `Agent not found, or it does
+          not use per-user OAuth`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+      '409':
+        description: '`Signing in was started again elsewhere; try again`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+      '500':
+        description: 'The sign-in could not start, for example `agent <name> needs callers to sign in, but this
+          gateway has no external URL to receive the sign-in` or `the OAuth client for agent <name> was registered
+          for a different Bifrost URL: an admin must re-register it`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+      '503':
+        description: '`OAuth provider not configured`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+agent-connection-reauth:
+  post:
+    operationId: agent_connection_reauth_post
+    summary: Reconnect an agent connection
+    description: Starts a new sign-in for an existing connection, as its owner, and returns the authorization
+      server's URL for the browser to open. Completing it replaces the connection's token. A user's
+      connection is reconnected only by that user; a virtual key's by anyone who can see it.
+    tags:
+    - Agent Gateway
+    security:
+    - ManagementBearerAuth: []
+    - BasicAuth: []
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Connection ID.
+    responses:
+      '200':
+        description: Sign-in started
+        content:
+          application/json:
+            schema:
+              $ref: ../../schemas/management/agents.yaml#/AgentSignInStartResponse
+      '401':
+        $ref: ../../openapi.yaml#/components/responses/Unauthorized
+      '403':
+        description: '`Only the user a connection belongs to can reconnect it.`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+      '404':
+        description: '`Agent connection not found`, or `Agent not found, or it does not use per-user OAuth`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+      '409':
+        description: '`Signing in was started again elsewhere; try again`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+      '500':
+        $ref: ../../openapi.yaml#/components/responses/InternalError
+      '503':
+        description: '`OAuth provider not configured`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+agent-connection:
+  delete:
+    operationId: agent_connection_delete
+    summary: Revoke an agent connection
+    description: Deletes a connection's token and the pending sign-ins for its owner and agent, or cancels a
+      pending sign-in. The owner's next call to the agent asks them to sign in again. A user can always
+      revoke their own; another user's is refused unless the deployment allows it, as OSS does.
+    tags:
+    - Agent Gateway
+    security:
+    - ManagementBearerAuth: []
+    - BasicAuth: []
+    parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Connection or sign-in ID.
+    responses:
+      '204':
+        description: Revoked
+      '401':
+        $ref: ../../openapi.yaml#/components/responses/Unauthorized
+      '403':
+        description: '`You can only revoke your own agent connections.`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+      '404':
+        description: '`Agent connection not found`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+      '500':
+        $ref: ../../openapi.yaml#/components/responses/InternalError
+agent-oauth-reregister:
+  post:
+    operationId: agent_oauth_reregister_post
+    summary: Re-register an agent's OAuth client
+    description: For a `per_user_oauth` agent, deletes the OAuth client Bifrost prepared at the authorization
+      server and the pending sign-ins, and marks every connection to the agent needs_reauth. The next sign-in
+      prepares a client for the gateway's current `a2a_external_client_url`. Use it after that URL or the
+      authorization server changes. Disabled agents can be re-registered too.
+    tags:
+    - Agent Gateway
+    security:
+    - ManagementBearerAuth: []
+    - BasicAuth: []
+    parameters:
+    - name: name
+      in: path
+      required: true
+      schema:
+        type: string
+    responses:
+      '204':
+        description: Re-registered
+      '401':
+        $ref: ../../openapi.yaml#/components/responses/Unauthorized
+      '403':
+        $ref: ../../openapi.yaml#/components/responses/Forbidden
+      '404':
+        description: '`Agent not found, or it does not use per-user OAuth`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
+      '500':
+        description: '`Failed to re-register the agent''s OAuth client`, or `The agent''s OAuth client was reset
+          in database but failed to reload in-memory state`'
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BifrostError
