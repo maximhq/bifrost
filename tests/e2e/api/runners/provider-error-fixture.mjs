@@ -178,16 +178,19 @@ const server = http.createServer((req, res) => {
 			if (body === null || typeof body !== "object" || Array.isArray(body)) {
 				return send(400, {}, errorBody("request body must be a JSON object", "invalid_request_error", "invalid_body"));
 			}
-			hits[body.model] = (hits[body.model] || 0) + 1;
+			// A model that is not a string names no behaviour: it is answered as an unknown model instead of
+			// being used as a key or in a message, which could throw and stop the shared fixture.
+			const model = typeof body.model === "string" ? body.model : "";
+			hits[model] = (hits[model] || 0) + 1;
 			if (req.headers.authorization !== "Bearer test-key") {
 				return send(401, {}, errorBody("Incorrect API key provided", "invalid_request_error", "invalid_api_key"));
 			}
-			if (body.model !== "upstream-rerank-voyage") {
-				return send(404, {}, errorBody(`unknown fixture model ${body.model}`, "invalid_request_error", "model_not_found"));
+			if (model !== "upstream-rerank-voyage") {
+				return send(404, {}, errorBody(`unknown fixture model ${model}`, "invalid_request_error", "model_not_found"));
 			}
 			const docs = Array.isArray(body.documents) ? body.documents : [];
 			const data = docs.map((_, i) => docs.length - 1 - i).map((index, rank) => ({ index, relevance_score: 0.9 - rank * 0.1 }));
-			return send(200, {}, JSON.stringify({ object: "list", data, model: body.model, usage: { total_tokens: 26 } }));
+			return send(200, {}, JSON.stringify({ object: "list", data, model, usage: { total_tokens: 26 } }));
 		});
 		return;
 	}
