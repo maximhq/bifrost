@@ -561,6 +561,12 @@ func TestCollidingToolNamesStayConsistent(t *testing.T) {
 		seen := map[string]bool{}
 		for _, file := range files {
 			stub := readFileContent(t, mode, file)
+			// readToolFile matches file names case-insensitively, so the
+			// uppercase path must read the same stub, suffixed names included.
+			upper := "servers/crm/" + strings.ToUpper(strings.TrimSuffix(strings.TrimPrefix(file, "servers/crm/"), ".pyi")) + ".pyi"
+			if got := readFileContent(t, mode, upper); got != stub {
+				t.Fatalf("%s reads another stub than %s:\n%s\nwant:\n%s", upper, file, got, stub)
+			}
 			description := ""
 			for _, d := range descriptions {
 				if strings.Contains(stub, d) {
@@ -584,6 +590,9 @@ func TestCollidingToolNamesStayConsistent(t *testing.T) {
 			}
 			if doc := getToolDocsContent(t, mode, "crm", docs[1]); !strings.Contains(doc, description) {
 				t.Fatalf("getToolDocs(%s) documents another tool:\n%s", docs[1], doc)
+			}
+			if doc := getToolDocsContent(t, mode, "crm", strings.ToUpper(docs[1])); !strings.Contains(doc, description) {
+				t.Fatalf("getToolDocs(%s) documents another tool:\n%s", strings.ToUpper(docs[1]), doc)
 			}
 			var called string
 			result := runSandbox(context.Background(), schemas.MCPCodeModeLimits{}.WithDefaults(), "result = crm."+def[1]+"()", bindings,
