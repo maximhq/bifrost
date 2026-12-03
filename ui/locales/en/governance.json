@@ -629,14 +629,14 @@
 		"columns": {
 			"name": "Name",
 			"members": "Members",
-			"belongsTo": "Belongs to",
+			"belongsTo": "Belongs To",
 			"virtualKeys": "Virtual Keys",
 			"budget": "Budget",
 			"rateLimits": "Rate Limits",
 			"created": "Created"
 		},
 		"actionsAria": "Actions for {{name}}",
-		"viewLogs": "View logs",
+		"viewLogs": "View Logs",
 		"entries": "{{from}}-{{to}} of {{total}} entries",
 		"previousPage": "Previous page",
 		"nextPage": "Next page",
