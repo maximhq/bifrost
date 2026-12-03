@@ -145,10 +145,12 @@ type OAuth2Token struct {
 }
 
 // UserOAuthCompletion is what completing a per-user OAuth flow established: the
-// caller the new token belongs to and the MCP client it is for.
+// caller the new token belongs to and the upstream it is for. MCPClientID is
+// Upstream.ID for an MCP client and empty for an agent.
 type UserOAuthCompletion struct {
 	AuthMode    MCPAuthMode // the flow's mode, naming which identity keys the token
 	Identity    string      // the user ID, the virtual key ID or the session ID, per AuthMode
+	Upstream    UpstreamRef
 	MCPClientID string
 }
 

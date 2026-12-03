@@ -48,6 +48,7 @@ type testConfigStore struct {
 	oauthTokens  map[string]*tables.TableMCPOauthToken
 	oauthFlows   map[string]*tables.TableMCPOauthFlow
 	mcpClients   map[string]*schemas.MCPClientConfig
+	agents       map[string]*schemas.AgentRegistration
 	locks        map[string]tables.TableDistributedLock
 }
 
@@ -1415,6 +1416,34 @@ func TestInitiateUserOAuthFlow_RecordsTheOriginOfTheLatestSignIn(t *testing.T) {
 
 	require.Equal(t, flowID, reusedID, "the pending row is reused")
 	assert.Empty(t, store.oauthFlows[reusedID].Origin)
+}
+
+// TestInitiateUserOAuthFlow_KeepsUpstreamsApart pins that a caller's pending
+// sign-ins for an MCP client and for an agent with the same ID are separate
+// rows, each reused only by later sign-ins for its own upstream.
+func TestInitiateUserOAuthFlow_KeepsUpstreamsApart(t *testing.T) {
+	store := newTestConfigStore()
+	oauthConfigID := "user-oauth-config"
+	seedAdminOauthConfig(store, oauthConfigID)
+	provider, err := NewOAuth2Provider(store, testLiveStore(t), bifrost.NewDefaultLogger(schemas.LogLevelError))
+	require.NoError(t, err)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
+	const redirect = "http://localhost/api/oauth/callback"
+
+	_, mcpFlow, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "shared-id", redirect, schemas.MCPAuthModeUser, "")
+	require.NoError(t, err)
+	_, agentFlow, err := provider.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.AgentRef("shared-id"), redirect, schemas.MCPAuthModeUser, "")
+	require.NoError(t, err)
+	require.NotEqual(t, mcpFlow, agentFlow)
+	assert.Equal(t, schemas.MCPClientRef("shared-id"), store.oauthFlows[mcpFlow].Upstream())
+	assert.Equal(t, schemas.AgentRef("shared-id"), store.oauthFlows[agentFlow].Upstream())
+	assert.Empty(t, store.oauthFlows[agentFlow].MCPClientID)
+
+	_, again, err := provider.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.AgentRef("shared-id"), redirect, schemas.MCPAuthModeUser, "")
+	require.NoError(t, err)
+	assert.Equal(t, agentFlow, again, "the agent's pending sign-in is reused")
+	assert.Len(t, store.oauthFlows, 2)
 }
 
 // TestPerUserOAuthSweepWorker_SweepsAbandonedSharedInstall reproduces an

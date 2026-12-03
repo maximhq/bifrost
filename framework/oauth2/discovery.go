@@ -679,6 +679,56 @@ func fetchSingleAuthServerMetadata(ctx context.Context, issuer string, usable fu
 	return nil, fmt.Errorf("no valid metadata found for issuer: %s", issuer)
 }
 
+// fetchAuthorizationServerMetadataURL reads the authorization server metadata
+// document at metadataURL, entered by an admin in place of discovery. A URL in
+// the RFC 8414 or OpenID Connect well-known form names its issuer, which the
+// document must match (RFC 8414 3.3); any other URL is trusted as entered.
+func fetchAuthorizationServerMetadataURL(ctx context.Context, metadataURL string) (*OAuthMetadata, error) {
+	req, err := http.NewRequestWithContext(requestContext(ctx), http.MethodGet, metadataURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("invalid authorization server metadata URL: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := newOAuthDiscoveryHTTPClient(ctx, 10*time.Second).Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read authorization server metadata: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("authorization server metadata returned HTTP %d", resp.StatusCode)
+	}
+	var metadata OAuthMetadata
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&metadata); err != nil {
+		return nil, fmt.Errorf("failed to parse authorization server metadata: %w", err)
+	}
+	if issuer, ok := wellKnownMetadataIssuer(metadataURL); ok && metadata.Issuer != issuer {
+		return nil, fmt.Errorf("%w: metadata at %s names issuer %q, expected %q", ErrIssuerMismatch, metadataURL, metadata.Issuer, issuer)
+	}
+	return &metadata, nil
+}
+
+// wellKnownMetadataIssuer returns the issuer a well-known metadata URL names:
+// https://as/.well-known/oauth-authorization-server/tenant names
+// https://as/tenant (RFC 8414 3.1), and
+// https://as/tenant/.well-known/openid-configuration names https://as/tenant
+// (OpenID Connect Discovery 4). ok is false for any other URL.
+func wellKnownMetadataIssuer(metadataURL string) (issuer string, ok bool) {
+	u, err := url.Parse(metadataURL)
+	if err != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	origin := u.Scheme + "://" + u.Host
+	for _, prefix := range []string{"/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"} {
+		if rest, found := strings.CutPrefix(u.Path, prefix); found && (rest == "" || strings.HasPrefix(rest, "/")) {
+			return origin + rest, true
+		}
+	}
+	if before, found := strings.CutSuffix(u.Path, "/.well-known/openid-configuration"); found {
+		return origin + before, true
+	}
+	return "", false
+}
+
 // resourceMatchesServerURL reports whether a protected resource metadata resource
 // identifies serverURL: same scheme, host and port (case and default ports
 // normalized), and a path equal to serverURL's path or a path-segment prefix of it.

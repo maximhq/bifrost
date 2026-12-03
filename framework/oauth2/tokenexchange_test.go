@@ -603,6 +603,13 @@ func (s *testConfigStore) GetMCPClientByID(_ context.Context, id string) (*table
 	}, nil
 }
 
+// GetAgentRegistration returns the seeded registration, nil when there is none.
+func (s *testConfigStore) GetAgentRegistration(_ context.Context, name string) (*schemas.AgentRegistration, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.agents[name], nil
+}
+
 func (s *testConfigStore) GetMCPClientByOauthConfigID(_ context.Context, oauthConfigID string) (*tables.TableMCPClient, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
