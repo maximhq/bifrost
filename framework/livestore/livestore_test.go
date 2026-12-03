@@ -79,6 +79,8 @@ type fixture struct {
 	hook   atomic.Pointer[func()] // runs inside the groups ByID read, after the query
 	// childHook runs inside the read of a group's items, after the query.
 	childHook atomic.Pointer[func()]
+	// itemHook runs inside the items ByID read, after the query.
+	itemHook atomic.Pointer[func()]
 	// readErr runs before the groups ByID query; an error it returns fails the read.
 	readErr atomic.Pointer[func() error]
 	// pageHook runs inside the groups Page read, after the page's records are built.
@@ -144,7 +146,11 @@ func newFixture(t *testing.T) *fixture {
 	byID := items.ByID
 	items.ByID = func(ctx context.Context, db *gorm.DB, ids []string) ([]*item, error) {
 		f.byID.Add(1)
-		return byID(ctx, db, ids)
+		recs, err := byID(ctx, db, ids)
+		if h := f.itemHook.Load(); h != nil {
+			(*h)()
+		}
+		return recs, err
 	}
 	idOf := items.ID
 	items.ID = func(i *item) string {
@@ -842,7 +848,7 @@ func TestParentRefreshKeepsAChildThatMovedToAnotherParent(t *testing.T) {
 	}
 }
 
-// TestLoad checks reading on a miss: one query for concurrent misses, the negative cache, the
+// TestLoad checks reading on a miss: one refresh for concurrent misses, the negative cache, the
 // primary key, and the errors for indexes that cannot load.
 func TestLoad(t *testing.T) {
 	f := newFixture(t)
@@ -863,8 +869,10 @@ func TestLoad(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if n := f.byID.Load(); n != 1 {
-		t.Fatalf("concurrent misses ran %d queries", n)
+	// The misses share one refresh, which reads i9 twice: i9 names group g1, whose lock its first
+	// read did not hold, so the row is read again with that lock held.
+	if n := f.byID.Load(); n != 2 {
+		t.Fatalf("concurrent misses ran %d queries, want one refresh's read and its read under g1's lock", n)
 	}
 	if it, ok := f.items.GetBy("label", "l9"); !ok || it.ID != "i9" {
 		t.Fatalf("a loaded record must be indexed too, got %+v, %v", it, ok)
@@ -875,14 +883,14 @@ func TestLoad(t *testing.T) {
 			t.Fatalf("Load nope = %v, %v", ok, err)
 		}
 	}
-	if n := f.byID.Load(); n != 2 {
+	if n := f.byID.Load(); n != 3 {
 		t.Fatalf("the negative cache must stop the second query, got %d queries", n)
 	}
 	*clock = clock.Add(2 * time.Minute)
 	if _, _, err := f.items.Load(ctx, "nope"); err != nil {
 		t.Fatal(err)
 	}
-	if n := f.byID.Load(); n != 3 {
+	if n := f.byID.Load(); n != 4 {
 		t.Fatalf("an expired miss must query again, got %d queries", n)
 	}
 }
@@ -2116,6 +2124,43 @@ func TestConcurrentReadsCostAtMostTwoReads(t *testing.T) {
 				t.Fatalf("%d callers made %d reads, want the first and one shared follow-up", callers, n)
 			}
 		})
+	}
+}
+
+// TestLoadWaiterReturnsWhenItsContextEnds checks that a Load waiting for another caller's read of
+// the same ID returns its context's error once that context ends, instead of staying parked until
+// the other read publishes, and that the read it waited on still completes.
+func TestLoadWaiterReturnsWhenItsContextEnds(t *testing.T) {
+	f := newFixture(t)
+	f.seed(t)
+	f.load(t)
+	queried, release, _ := holdFirstGroupRead(t, f)
+	first := make(chan error, 1)
+	go func() {
+		_, _, err := f.groups.Load(context.Background(), "g9")
+		first <- err
+	}()
+	<-queried
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	waiter := make(chan error, 1)
+	go func() {
+		_, _, err := f.groups.Load(ctx, "g9")
+		waiter <- err
+	}()
+	waitForReads(t, &f.groups.reads, "g9", 2)
+	cancel()
+	select {
+	case err := <-waiter:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("the waiter whose context ended got %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a Load whose context ended stayed parked behind another caller's read")
+	}
+	release()
+	if err := <-first; err != nil {
+		t.Fatalf("the read the waiter left = %v", err)
 	}
 }
 
