@@ -711,6 +711,27 @@ func TestBoundHyphenAliasDocumentsItsOwnTool(t *testing.T) {
 	}
 }
 
+// A case-insensitive reference names only the tool whose callable name it
+// lowercases to: SEARCH reads crm-search, not crm-ſearch, even though Unicode
+// case folding maps ſ (U+017F) to s, in both listing orders. Uppercase
+// suffixed names are covered by TestCollidingToolNamesStayConsistent.
+func TestCaseInsensitiveReferenceIgnoresUnicodeFolding(t *testing.T) {
+	mode := newDiscoveryCodeMode(schemas.CodeModeBindingLevelTool)
+	manager := mode.clientManager.(*testClientManager)
+	manager.clients["crm"] = &schemas.MCPClientState{Name: "crm", ExecutionConfig: &schemas.MCPClientConfig{ID: "crm-id", Name: "crm", IsCodeModeClient: true}}
+	longS := discoveryTestTool("crm-ſearch", "Search with a long s", "q")
+	plain := discoveryTestTool("crm-search", "Search the plain way", "q")
+	for _, tools := range [][]schemas.ChatTool{{longS, plain}, {plain, longS}} {
+		manager.tools["crm"] = tools
+		if stub := readFileContent(t, mode, "servers/crm/SEARCH.pyi"); !strings.Contains(stub, "Search the plain way") {
+			t.Fatalf("readToolFile(servers/crm/SEARCH.pyi) with order %s, %s reads another tool:\n%s", tools[0].Function.Name, tools[1].Function.Name, stub)
+		}
+		if doc := getToolDocsContent(t, mode, "crm", "SEARCH"); !strings.Contains(doc, "Search the plain way") {
+			t.Fatalf("getToolDocs(SEARCH) with order %s, %s documents another tool:\n%s", tools[0].Function.Name, tools[1].Function.Name, doc)
+		}
+	}
+}
+
 // Servers whose names differ only by case: the path or server name discovery
 // returns reads that exact server's file and docs, not an ambiguity error or
 // whichever server map iteration reaches first.
