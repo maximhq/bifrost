@@ -2887,12 +2887,33 @@ func hashAgentUpstreamAuth(h hash.Hash, label string, auth *schemas.UpstreamAuth
 	if exchange := auth.TokenExchange; exchange != nil {
 		hashAgentTokenExchange(h, label+":token_exchange", exchange)
 	}
+	if perUserOAuth := auth.PerUserOAuth; perUserOAuth != nil {
+		hashAgentPerUserOAuth(h, label+":per_user_oauth", perUserOAuth)
+	}
 	if auth.TLS != nil {
 		writeHashField(h, label+":tls:insecure_skip_verify", strconv.FormatBool(auth.TLS.InsecureSkipVerify))
 		hashAgentSecretVar(h, label+":tls:ca_cert_pem", auth.TLS.CACertPEM)
 		hashAgentSecretVar(h, label+":tls:client_cert_pem", auth.TLS.ClientCertPEM)
 		hashAgentSecretVar(h, label+":tls:client_key_pem", auth.TLS.ClientKeyPEM)
 	}
+}
+
+// hashAgentPerUserOAuth contributes a per_user_oauth block to an agent
+// registration hash. Scopes are sorted for deterministic hashing.
+func hashAgentPerUserOAuth(h hash.Hash, label string, perUserOAuth *schemas.AgentPerUserOAuth) {
+	hashAgentSecretVar(h, label+":client_id", perUserOAuth.ClientID)
+	hashAgentSecretVar(h, label+":client_secret", perUserOAuth.ClientSecret)
+	writeHashField(h, label+":authorize_url", perUserOAuth.AuthorizeURL)
+	writeHashField(h, label+":token_url", perUserOAuth.TokenURL)
+	writeHashField(h, label+":registration_url", perUserOAuth.RegistrationURL)
+	scopes := slices.Clone(perUserOAuth.Scopes)
+	sort.Strings(scopes)
+	for _, scope := range scopes {
+		writeHashField(h, label+":scope", scope)
+	}
+	writeHashField(h, label+":resource", perUserOAuth.Resource)
+	writeHashField(h, label+":use_client_metadata_document", strconv.FormatBool(perUserOAuth.UseClientMetadataDocument))
+	writeHashField(h, label+":authorization_server_metadata_url", perUserOAuth.AuthorizationServerMetadataURL)
 }
 
 // hashAgentTokenExchange contributes a token_exchange block to an agent

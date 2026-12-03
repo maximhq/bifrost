@@ -32,6 +32,7 @@ type UpstreamAuth struct {
 	Headers         map[string]SecretVar `json:"headers,omitempty"`
 	OAuth           *UpstreamOAuthConfig `json:"oauth,omitempty"`
 	TokenExchange   *TokenExchangeConfig `json:"token_exchange,omitempty"` // runtime auth only
+	PerUserOAuth    *AgentPerUserOAuth   `json:"per_user_oauth,omitempty"` // runtime auth only
 	SecuritySchemes []string             `json:"security_schemes,omitempty"`
 	Advanced        bool                 `json:"advanced,omitempty"`
 	TLS             *UpstreamTLSConfig   `json:"tls,omitempty"`
@@ -46,6 +47,51 @@ type UpstreamOAuthConfig struct {
 	ClientSecret *SecretVar `json:"client_secret"`
 	Scopes       []string   `json:"scopes,omitempty"`
 	Resource     string     `json:"resource,omitempty"`
+}
+
+// AgentPerUserOAuth configures per_user_oauth runtime auth: each caller signs
+// in at the agent's authorization server and is forwarded with their own token.
+// The field names are those of an MCP client's oauth_config. Endpoints left
+// empty are read from AuthorizationServerMetadataURL or discovered from the
+// agent; without a client ID the client is registered at the first sign-in.
+type AgentPerUserOAuth struct {
+	ClientID                       *SecretVar `json:"client_id,omitempty"`
+	ClientSecret                   *SecretVar `json:"client_secret,omitempty"`
+	AuthorizeURL                   string     `json:"authorize_url,omitempty"`
+	TokenURL                       string     `json:"token_url,omitempty"`
+	RegistrationURL                string     `json:"registration_url,omitempty"`
+	Scopes                         []string   `json:"scopes,omitempty"`
+	Resource                       string     `json:"resource,omitempty"`
+	UseClientMetadataDocument      bool       `json:"use_client_metadata_document,omitempty"`
+	AuthorizationServerMetadataURL string     `json:"authorization_server_metadata_url,omitempty"`
+}
+
+// Clone returns a deep copy of c.
+func (c *AgentPerUserOAuth) Clone() *AgentPerUserOAuth {
+	if c == nil {
+		return nil
+	}
+	clone := *c
+	clone.ClientID = c.ClientID.Clone()
+	clone.ClientSecret = c.ClientSecret.Clone()
+	clone.Scopes = slices.Clone(c.Scopes)
+	return &clone
+}
+
+// DiffersFrom reports whether other changes any input of c, so the client
+// prepared from c no longer applies. A nil block reads as an empty one.
+func (c *AgentPerUserOAuth) DiffersFrom(other *AgentPerUserOAuth) bool {
+	if c == nil {
+		c = &AgentPerUserOAuth{}
+	}
+	if other == nil {
+		other = &AgentPerUserOAuth{}
+	}
+	return !c.ClientID.Equals(other.ClientID) || !c.ClientSecret.Equals(other.ClientSecret) ||
+		c.AuthorizeURL != other.AuthorizeURL || c.TokenURL != other.TokenURL || c.RegistrationURL != other.RegistrationURL ||
+		!slices.Equal(c.Scopes, other.Scopes) || c.Resource != other.Resource ||
+		c.UseClientMetadataDocument != other.UseClientMetadataDocument ||
+		c.AuthorizationServerMetadataURL != other.AuthorizationServerMetadataURL
 }
 
 // UpstreamTLSConfig applies to HTTP and gRPC upstream connections.
@@ -81,6 +127,12 @@ func (a *UpstreamAuth) Redacted() *UpstreamAuth {
 		tokenExchange.ResourceClientSecret = a.TokenExchange.ResourceClientSecret.FullyRedacted()
 		tokenExchange.ResourcePrivateKey = a.TokenExchange.ResourcePrivateKey.FullyRedacted()
 		copy.TokenExchange = tokenExchange
+	}
+	if a.PerUserOAuth != nil {
+		perUserOAuth := a.PerUserOAuth.Clone()
+		perUserOAuth.ClientID = a.PerUserOAuth.ClientID.FullyRedacted()
+		perUserOAuth.ClientSecret = a.PerUserOAuth.ClientSecret.FullyRedacted()
+		copy.PerUserOAuth = perUserOAuth
 	}
 	if a.TLS != nil {
 		tlsConfig := *a.TLS

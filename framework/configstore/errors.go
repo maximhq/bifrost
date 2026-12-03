@@ -68,3 +68,7 @@ func (e *ErrUnresolvedKeys) Error() string {
 
 // ErrOAuthConfigChanged is returned when an oauth config was rebound by another caller first.
 var ErrOAuthConfigChanged = errors.New("oauth config was changed concurrently")
+
+// ErrAgentSettingsChanged is returned when an agent's OAuth client was prepared
+// from settings a registration write has since replaced.
+var ErrAgentSettingsChanged = errors.New("the agent's settings changed while its OAuth client was prepared")
