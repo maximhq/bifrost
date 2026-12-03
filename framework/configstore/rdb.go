@@ -5800,8 +5800,6 @@ func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rate
 
 	type budgetOwners struct {
 		ID               string
-		TeamID           *string
-		CustomerID       *string
 		VirtualKeyID     *string
 		ProviderConfigID *uint
 		ModelConfigID    *string
@@ -5809,20 +5807,14 @@ func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rate
 	var budgetRows []budgetOwners
 	for chunk := range slices.Chunk(budgetIDs, calendarAlignmentChunk) {
 		var rows []budgetOwners
-		if err := db.Model(&tables.TableBudget{}).Select("id", "team_id", "customer_id", "virtual_key_id", "provider_config_id", "model_config_id").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+		if err := db.Model(&tables.TableBudget{}).Select("id", "virtual_key_id", "provider_config_id", "model_config_id").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
 			return nil, nil, fmt.Errorf("failed to read budget owners: %w", err)
 		}
 		budgetRows = append(budgetRows, rows...)
 	}
-	var teamIDs, customerIDs, keyIDs, modelConfigIDs []string
+	var keyIDs, modelConfigIDs []string
 	var providerConfigIDs []uint
 	for _, b := range budgetRows {
-		if b.TeamID != nil {
-			teamIDs = append(teamIDs, *b.TeamID)
-		}
-		if b.CustomerID != nil {
-			customerIDs = append(customerIDs, *b.CustomerID)
-		}
 		if b.VirtualKeyID != nil {
 			keyIDs = append(keyIDs, *b.VirtualKeyID)
 		}
@@ -5847,13 +5839,15 @@ func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rate
 			keyIDs = append(keyIDs, row.VirtualKeyID)
 		}
 	}
-	teams, err := ownerAlignment(db, &tables.TableTeam{}, teamIDs)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read team alignment: %w", err)
-	}
-	customers, err := ownerAlignment(db, &tables.TableCustomer{}, customerIDs)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read customer alignment: %w", err)
+	recordOwned := map[string]bool{}
+	for chunk := range slices.Chunk(budgetIDs, calendarAlignmentChunk) {
+		ids, err := alignedRecordLimits(db, "governance_budgets", chunk)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to read record alignment: %w", err)
+		}
+		for _, id := range ids {
+			recordOwned[id] = true
+		}
 	}
 	keys, err := ownerAlignment(db, &tables.TableVirtualKey{}, keyIDs)
 	if err != nil {
@@ -5864,8 +5858,7 @@ func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rate
 		return nil, nil, fmt.Errorf("failed to read model config alignment: %w", err)
 	}
 	for _, b := range budgetRows {
-		budgets[b.ID] = (b.TeamID != nil && teams[*b.TeamID]) ||
-			(b.CustomerID != nil && customers[*b.CustomerID]) ||
+		budgets[b.ID] = recordOwned[b.ID] ||
 			(b.VirtualKeyID != nil && keys[*b.VirtualKeyID]) ||
 			(b.ModelConfigID != nil && modelConfigs[*b.ModelConfigID]) ||
 			(b.ProviderConfigID != nil && keys[keyOfProviderConfig[*b.ProviderConfigID]])
@@ -5877,6 +5870,17 @@ func GetLimitCalendarAlignment(ctx context.Context, tx *gorm.DB, budgetIDs, rate
 		}
 	}
 	return budgets, rateLimits, nil
+}
+
+// alignedRecordLimits returns the ids of table's rows in chunk that a calendar-aligned record of any
+// entity type owns.
+func alignedRecordLimits(db *gorm.DB, table string, chunk []string) ([]string, error) {
+	var ids []string
+	err := db.Table(table).
+		Joins("JOIN governance_entities ON governance_entities.entity_type = "+table+".owner_type AND governance_entities.id = "+table+".owner_id").
+		Where(table+".id IN ? AND governance_entities.calendar_aligned = ?", chunk, true).
+		Pluck(table+".id", &ids).Error
+	return ids, err
 }
 
 // rateLimitChunkAlignment records in aligned whether each existing rate limit of chunk is linked by an
@@ -5896,7 +5900,12 @@ func rateLimitChunkAlignment(db *gorm.DB, chunk []string, aligned map[string]boo
 			}
 		}
 	}
-	for _, model := range []any{&tables.TableTeam{}, &tables.TableCustomer{}, &tables.TableVirtualKey{}, &tables.TableModelConfig{}} {
+	owned, err := alignedRecordLimits(db, "governance_rate_limits", chunk)
+	if err != nil {
+		return err
+	}
+	markLinked(owned)
+	for _, model := range []any{&tables.TableVirtualKey{}, &tables.TableModelConfig{}} {
 		var linked []string
 		if err := db.Model(model).Where("rate_limit_id IN ? AND calendar_aligned = ?", chunk, true).Pluck("rate_limit_id", &linked).Error; err != nil {
 			return err

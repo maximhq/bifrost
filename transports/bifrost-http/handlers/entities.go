@@ -322,7 +322,7 @@ func (h *GovernanceHandler) updateEntity(ctx *fasthttp.RequestCtx) {
 	// A record governed by an access profile cannot also carry budgets and a rate limit of its own:
 	// they would be a second cap on the same keys.
 	if req.setsOwnLimits() {
-		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, t.Slug, id)
+		governedBy, err := governance.LegacyLimitsGovernedBy(ctx, nil, t.Slug, id)
 		if err != nil {
 			logger.Error("failed to check whether %s %s is governed: %v", t.Slug, id, err)
 			SendError(ctx, fasthttp.StatusServiceUnavailable, "unable to verify whether an access profile governs this record, please retry")

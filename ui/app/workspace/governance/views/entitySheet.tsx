@@ -443,7 +443,7 @@ export default function EntitySheet({ open, onOpenChange, entityType, typeName, 
 						</div>
 					</div>
 
-					<SheetFooter className="bg-card sticky bottom-0 flex-row justify-end gap-2 border-t px-4 py-4 md:px-6">
+					<SheetFooter className="bg-card sticky bottom-0 flex-row justify-end gap-2 border-t px-4 py-4 md:px-8">
 						<Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={loading}>
 							{tCommon("cancel")}
 						</Button>

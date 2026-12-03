@@ -1,4 +1,3 @@
-import { EntityTypeIcon } from "@/components/entities/entityTypeIcon";
 import { NoPermissionView } from "@/components/noPermissionView";
 import PageTitle from "@/components/pageTitle";
 import { RateLimitDisplay } from "@/components/rateLimitDisplay";
@@ -17,20 +16,16 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdownMenu";
 import { Input } from "@/components/ui/input";
-import { Progress } from "@/components/ui/progress";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useActionParam } from "@/hooks/useActionParam";
 import { useEntityTypes } from "@/hooks/useEntityTypes";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
-import { resetDurationLabels } from "@/lib/constants/governance";
 import { getLocale } from "@/lib/i18n";
 import { parseAsSafeString } from "@/lib/queryParamsParser";
 import { getErrorMessage } from "@/lib/store";
 import { useDeleteEntityMutation, useGetEntitiesQuery, useLazyGetEntitiesQuery } from "@/lib/store/apis/entitiesApi";
 import type { EntityRecord, EntityType } from "@/lib/types/entities";
-import type { Budget } from "@/lib/types/governance";
 import { entityLogSearch, entityRbacResource, entityTestIdPrefix } from "@/lib/utils/entityRbac";
-import { formatCurrency } from "@/lib/utils/governance";
 import { useEntityProfileLimits } from "@enterprise/components/access-profiles/fragments/entityAccessProfileSection";
 import { EntityDetailSheet } from "@enterprise/components/entities/entityDetailSheet";
 import { RbacOperation, useRbac } from "@enterprise/lib";
@@ -42,10 +37,10 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { CreateEntitySheet } from "./createEntitySheet";
 import { EntitiesEmptyState } from "./entitiesEmptyState";
+import { BudgetSummary, ParentBadges } from "./entityRecordCells";
 import { typePlural } from "@/lib/utils/entityTypeName";
 
 const PAGE_SIZE = 20;
-const MAX_PARENT_BADGES = 2;
 const ACTIONS_COLUMN_CLASS = `sticky right-0 z-10 w-[56px] min-w-[56px] text-right ${PIN_SHADOW_RIGHT}`;
 
 /** The list every entity type shares; the type comes from the route. */
@@ -177,7 +172,7 @@ export function EntityListView({ entityType }: { entityType: string }) {
 							/>
 						</div>
 						{canCreate && (
-							<Button className="sm:ml-auto" data-testid={`${prefix}-create-btn`} onClick={() => setIsCreateOpen(true)}>
+							<Button className="h-9 sm:ml-auto" data-testid={`${prefix}-create-btn`} onClick={() => setIsCreateOpen(true)}>
 								<Plus className="h-4 w-4" />
 								{t("entities.add", { name: typeName })}
 							</Button>
@@ -193,9 +188,9 @@ export function EntityListView({ entityType }: { entityType: string }) {
 						<div className="text-muted-foreground py-12 text-center text-sm">{t("entities.noMatch", { plural: plural.toLowerCase() })}</div>
 					) : (
 						<>
-							<div className="grow overflow-auto rounded-md border" data-testid={`${prefix}-table-container`}>
+							<div className="grow overflow-auto rounded-sm border" data-testid={`${prefix}-table-container`}>
 								<Table className="min-w-[1100px]">
-									<TableHeader className="sticky top-0">
+									<TableHeader className="bg-muted sticky top-0">
 										<TableRow>
 											<TableHead>{t("entities.columns.name")}</TableHead>
 											<TableHead className="w-28 text-center">{t("entities.columns.members")}</TableHead>
@@ -364,7 +359,7 @@ export function EntityListView({ entityType }: { entityType: string }) {
 							data-testid={`${prefix}-delete-confirm-btn`}
 							onClick={handleDelete}
 							disabled={isDeleting}
-							className="bg-red-600 hover:bg-red-700"
+							className="bg-destructive hover:bg-destructive/90"
 						>
 							{isDeleting ? t("entities.deleting") : t("entities.deleteTitle", { name: typeName })}
 						</AlertDialogAction>
@@ -372,44 +367,5 @@ export function EntityListView({ entityType }: { entityType: string }) {
 				</AlertDialogContent>
 			</AlertDialog>
 		</>
-	);
-}
-
-/** Parent records as badges, primary first, with "+N" after two. */
-function ParentBadges({ record }: { record: EntityRecord }) {
-	const parents = [...(record.parents ?? [])].sort((a, b) => Number(b.is_primary) - Number(a.is_primary));
-	if (parents.length === 0) return <span className="text-muted-foreground text-sm">—</span>;
-	const shown = parents.slice(0, MAX_PARENT_BADGES);
-	return (
-		<div className="flex flex-wrap items-center gap-1">
-			{shown.map((p) => (
-				<Badge key={`${p.entity_type}:${p.id}`} variant="secondary" className="max-w-40 gap-1 truncate font-normal">
-					<EntityTypeIcon slug={p.entity_type} className="h-3 w-3 shrink-0" />
-					<span className="truncate">{p.name}</span>
-				</Badge>
-			))}
-			{parents.length > shown.length && <Badge variant="outline">+{parents.length - shown.length}</Badge>}
-		</div>
-	);
-}
-
-/** The budget closest to its limit, with how many others the record holds. */
-function BudgetSummary({ budgets }: { budgets: Budget[] }) {
-	const { t } = useTranslation("governance");
-	if (budgets.length === 0) return <span className="text-muted-foreground text-sm">—</span>;
-	const pct = (b: Budget) => (b.max_limit > 0 ? (b.current_usage / b.max_limit) * 100 : 0);
-	const tightest = [...budgets].sort((a, b) => pct(b) - pct(a))[0];
-	const used = Math.min(pct(tightest), 100);
-	return (
-		<div className="space-y-1">
-			<div className="flex items-center justify-between gap-2 text-xs">
-				<span>
-					{formatCurrency(tightest.current_usage)} / {formatCurrency(tightest.max_limit)}
-				</span>
-				<span className="text-muted-foreground">{resetDurationLabels[tightest.reset_duration] ?? tightest.reset_duration}</span>
-			</div>
-			<Progress value={used} className="h-1.5" />
-			{budgets.length > 1 && <p className="text-muted-foreground text-xs">{t("entities.moreBudgets", { count: budgets.length - 1 })}</p>}
-		</div>
 	);
 }
