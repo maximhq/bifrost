@@ -1298,17 +1298,6 @@ func TestOnKeyUpdated_DisabledKeySkipsFetchButInvalidatesCache(t *testing.T) {
 	}
 }
 
-// reloadProviderConfigStore is the minimum ConfigStore ReloadProvider needs:
-// it only ever calls GetProvider before touching the model catalog.
-type reloadProviderConfigStore struct {
-	configstore.ConfigStore
-	provider *configstoreTables.TableProvider
-}
-
-func (s *reloadProviderConfigStore) GetProvider(context.Context, schemas.ModelProvider) (*configstoreTables.TableProvider, error) {
-	return s.provider, nil
-}
-
 // newReloadProviderServer builds a BifrostHTTPServer wired for ReloadProvider
 // with model discovery guaranteed to write nothing.
 //
@@ -1327,19 +1316,14 @@ func (s *reloadProviderConfigStore) GetProvider(context.Context, schemas.ModelPr
 // server never has.
 func newReloadProviderServer(t testing.TB, catalog *modelcatalog.ModelCatalog, provider schemas.ModelProvider, keys []schemas.Key, keyless bool) *BifrostHTTPServer {
 	customProviderConfig := &schemas.CustomProviderConfig{
-		IsKeyLess:       keyless,
-		AllowedRequests: &schemas.AllowedRequests{ListModels: false},
+		BaseProviderType: schemas.OpenAI,
+		IsKeyLess:        keyless,
+		AllowedRequests:  &schemas.AllowedRequests{ListModels: false},
 	}
 	return &BifrostHTTPServer{
 		Ctx:    schemas.NewBifrostContext(context.Background(), schemas.NoDeadline),
 		Client: &bifrost.Bifrost{},
-		Config: libtest.FileOnly(t, &lib.Config{
-			ConfigStore: &reloadProviderConfigStore{provider: &configstoreTables.TableProvider{
-				Name:                 string(provider),
-				CustomProviderConfig: customProviderConfig,
-			}},
-			ModelCatalog: catalog,
-		}, map[schemas.ModelProvider]configstore.ProviderConfig{
+		Config: libtest.WithProviders(t, &lib.Config{ModelCatalog: catalog}, map[schemas.ModelProvider]configstore.ProviderConfig{
 			provider: {
 				CustomProviderConfig: customProviderConfig,
 			},

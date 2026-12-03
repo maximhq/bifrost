@@ -56,7 +56,8 @@ type ProviderManager interface {
 	RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error
 	GetModelsForProvider(provider schemas.ModelProvider) []string
 	GetUnfilteredModelsForProvider(provider schemas.ModelProvider) []string
-	// UpsertModelPricingAttributes writes the additional_attributes JSON on pricing rows.
+	// UpsertModelPricingAttributes writes the additional_attributes JSON on pricing rows, then
+	// reloads pricing; a failed reload after the write is a *lib.SavedNotAppliedError.
 	UpsertModelPricingAttributes(ctx context.Context, entries []ModelPricingAttributesEntry) error
 	OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
 	OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
@@ -545,6 +546,8 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 		}
 		if lib.IsSavedNotApplied(err) {
 			lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
+			SendReloadFailure(ctx, "Provider created")
+			return
 		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to add provider: %v", err))
 		return
@@ -553,6 +556,12 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 
 	if err := h.reloadProviderAfterCreate(ctx, payload.Provider); err != nil {
 		logger.Warn("Failed to reload provider %s after add: %v", payload.Provider, err)
+		if lib.IsSavedNotApplied(err) {
+			// The provider is saved; only memory did not follow, so the row stays.
+			lib.RecordAuditChange(ctx, "provider.created", "provider", string(payload.Provider), string(payload.Provider), nil, auditProviderConfig(config.Redacted()))
+			SendReloadFailure(ctx, "Provider created")
+			return
+		}
 		// Configuration first: while it is stored, a request can lazily prepare a stopped provider again.
 		rollbackErr := h.config.RemoveProvider(context.Background(), payload.Provider)
 		h.stopRuntimeProvider(payload.Provider)
@@ -800,6 +809,8 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 				logger.Warn("Failed to add provider %s: %v", provider, err)
 				if lib.IsSavedNotApplied(err) {
 					lib.RecordAuditChange(ctx, "provider.created", "provider", string(provider), string(provider), nil, auditProviderConfig(config.Redacted()))
+					SendReloadFailure(ctx, "Provider created")
+					return
 				}
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to add provider: %v", err))
 				return
@@ -819,9 +830,14 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 		} else if lib.IsSavedNotApplied(err) {
 			lib.RecordAuditChange(ctx, "provider.updated", "provider", string(provider), string(provider), before, auditProviderConfig(config.Redacted()))
 		}
+		if lib.IsSavedNotApplied(err) {
+			SendReloadFailure(ctx, "Provider updated")
+			return
+		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to update provider: %v", err))
 		return
 	}
+	rec := lib.RecordAuditChange(ctx, "provider.updated", "provider", string(provider), string(provider), before, auditProviderConfig(config.Redacted()))
 	// Attempt model discovery (also triggers cluster broadcast via ReloadProvider).
 	// For keyless providers, model discovery is skipped but we still need to
 	// call ReloadProvider directly so the config change is broadcast to cluster peers.
@@ -830,11 +846,19 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 		defer cancel()
 		if _, reloadErr := h.manager.ReloadProvider(ctxWithTimeout, provider, false); reloadErr != nil {
 			logger.Warn("ReloadProvider failed for keyless provider %s: %v", provider, reloadErr)
+			if lib.IsSavedNotApplied(reloadErr) {
+				SendReloadFailure(ctx, "Provider updated")
+				return
+			}
 		}
 	} else {
 		err = h.attemptModelDiscovery(ctx, provider, payload.CustomProviderConfig)
 		if err != nil {
 			logger.Warn("Model discovery failed for provider %s: %v", provider, err)
+			if lib.IsSavedNotApplied(err) {
+				SendReloadFailure(ctx, "Provider updated")
+				return
+			}
 		}
 	}
 	// A base URL, proxy, or credential fixed here is just as likely to be what
@@ -845,7 +869,6 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	stored, ok := h.config.LiveStore.Collections.Providers.Get(string(provider))
 	if !ok {
 		logger.Warn("Failed to get redacted config for provider %s: %v", provider, lib.ErrNotFound)
-		lib.RecordAuditChange(ctx, "provider.updated", "provider", string(provider), string(provider), before, auditProviderConfig(config.Redacted()))
 		// Fall back to the saved config, redacted
 		sanitized := config.Redacted()
 		response := h.getProviderResponseFromConfig(provider, *sanitized, ProviderStatusActive)
@@ -856,7 +879,7 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	redactedConfig := stored.Config.Redacted()
 	response := h.getProviderResponseFromConfig(provider, *redactedConfig, ProviderStatusActive)
 
-	lib.RecordAuditChange(ctx, "provider.updated", "provider", string(provider), string(provider), before, auditProviderConfig(redactedConfig))
+	rec.SetAfter(auditProviderConfig(redactedConfig))
 	SendJSON(ctx, response)
 }
 
@@ -1988,6 +2011,13 @@ func (h *ProviderHandler) upsertModelCatalogEntries(ctx *fasthttp.RequestCtx) {
 	}
 
 	if err := h.manager.UpsertModelPricingAttributes(ctx, payload); err != nil {
+		if lib.IsSavedNotApplied(err) {
+			// The entries are saved; only the pricing reload failed, so the change is recorded.
+			logger.Error("failed to reload pricing after the model catalog update: %v", err)
+			lib.RecordAuditChange(ctx, "model_catalog.updated", "model_catalog", "model_catalog", "Model catalog", nil, map[string]any{"count": len(payload), "entries": payload})
+			SendReloadFailure(ctx, "Model catalog updated")
+			return
+		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to upsert catalog entries: %v", err))
 		return
 	}

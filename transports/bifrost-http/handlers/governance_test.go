@@ -2026,7 +2026,7 @@ func TestRotateVirtualKey_ReloadFailureReturnsPlaintext(t *testing.T) {
 		t.Fatalf("encryption status = %q, want the row encrypted", stored.EncryptionStatus)
 	}
 	var resp struct {
-		Warning    string `json:"warning"`
+		Loaded     *bool `json:"loaded"`
 		VirtualKey struct {
 			Value   string                          `json:"value"`
 			Budgets []configstoreTables.TableBudget `json:"budgets"`
@@ -2035,8 +2035,8 @@ func TestRotateVirtualKey_ReloadFailureReturnsPlaintext(t *testing.T) {
 	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if resp.VirtualKey.Value != stored.Value.GetValue() || resp.VirtualKey.Value == "sk-bf-old" || resp.Warning == "" {
-		t.Fatalf("response = %s, want the new plaintext value and a warning", ctx.Response.Body())
+	if resp.VirtualKey.Value != stored.Value.GetValue() || resp.VirtualKey.Value == "sk-bf-old" || resp.Loaded == nil || *resp.Loaded {
+		t.Fatalf("response = %s, want the new plaintext value and loaded false", ctx.Response.Body())
 	}
 	if len(resp.VirtualKey.Budgets) != 1 || resp.VirtualKey.Budgets[0].ID != "budget-enc" {
 		t.Fatalf("response = %s, want the key's model config budget", ctx.Response.Body())
@@ -2064,13 +2064,13 @@ func TestRotateVirtualKeys_ReloadFailureCountsAsRotated(t *testing.T) {
 	var resp struct {
 		VirtualKeys []json.RawMessage `json:"virtual_keys"`
 		Errors      map[string]string `json:"errors"`
-		Warnings    map[string]string `json:"warnings"`
+		Loaded      map[string]bool   `json:"loaded"`
 	}
 	if err := json.Unmarshal(ctx.Response.Body(), &resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if len(resp.VirtualKeys) != 1 || len(resp.Errors) != 0 || resp.Warnings["vk-1"] == "" {
-		t.Fatalf("expected vk-1 rotated with a warning, got %s", string(ctx.Response.Body()))
+	if loaded, ok := resp.Loaded["vk-1"]; len(resp.VirtualKeys) != 1 || len(resp.Errors) != 0 || !ok || loaded {
+		t.Fatalf("expected vk-1 rotated with loaded false, got %s", string(ctx.Response.Body()))
 	}
 	changes, _ := ctx.UserValue(configstore.AuditChangesUserValueKey).([]configstore.AuditChange)
 	if len(changes) != 1 {

@@ -212,6 +212,10 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusConflict, "API key names must be unique across providers. Choose a different name")
 			return
 		}
+		if lib.IsSavedNotApplied(err) {
+			SendReloadFailure(ctx, "Provider key created")
+			return
+		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to create provider key: %v", err))
 		return
 	}
@@ -227,7 +231,8 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 	rec := lib.RecordAuditChange(ctx, "provider_key.created", "provider_key", written.ID, written.Name, nil, written)
 	redactedKey, err := h.redactedKeyOf(ctx, provider, key.ID)
 	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get created provider key: %v", err))
+		logger.Error("failed to read back created provider key %s: %v", key.ID, err)
+		SendReloadFailure(ctx, "Provider key created")
 		return
 	}
 
@@ -366,6 +371,10 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusConflict, "API key names must be unique across providers. Choose a different name")
 			return
 		}
+		if lib.IsSavedNotApplied(err) {
+			SendReloadFailure(ctx, "Provider key updated")
+			return
+		}
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to update provider key: %v", err))
 		return
 	}
@@ -381,7 +390,8 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 	rec := lib.RecordAuditChange(ctx, "provider_key.updated", "provider_key", keyID, written.Name, before, written)
 	redactedKey, err := h.redactedKeyOf(ctx, provider, keyID)
 	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get updated provider key: %v", err))
+		logger.Error("failed to read back updated provider key %s: %v", keyID, err)
+		SendReloadFailure(ctx, "Provider key updated")
 		return
 	}
 

@@ -376,7 +376,7 @@ func (h *AgentGatewayHandler) create(ctx *fasthttp.RequestCtx) {
 	reloadErr := reloadGrantingVirtualKeys(workCtx, h.governanceManager, view.VirtualKeyIDs)
 	if err := errors.Join(refreshErr, reloadErr); err != nil {
 		logger.Error("failed to reload in-memory state after creating agent %s: %v", view.Name, err)
-		sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "Agent created in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Agent created")
 		return
 	}
 	ctx.SetStatusCode(fasthttp.StatusCreated)
@@ -455,7 +455,7 @@ func (h *AgentGatewayHandler) update(ctx *fasthttp.RequestCtx) {
 	reloadErr := reloadGrantingVirtualKeys(workCtx, h.governanceManager, previous.VirtualKeyIDs, view.VirtualKeyIDs)
 	if err := errors.Join(refreshErr, reloadErr); err != nil {
 		logger.Error("failed to reload in-memory state after updating agent %s: %v", view.Name, err)
-		sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "Agent updated in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Agent updated")
 		return
 	}
 	SendJSON(ctx, view)
@@ -511,7 +511,7 @@ func (h *AgentGatewayHandler) delete(ctx *fasthttp.RequestCtx) {
 	reloadErr := reloadGrantingVirtualKeys(workCtx, h.governanceManager, previous.VirtualKeyIDs)
 	if err := errors.Join(refreshErr, reloadErr, saveErr); err != nil {
 		logger.Error("failed to reload in-memory state after deleting agent %s: %v", name, err)
-		sendAgentGatewayError(ctx, fasthttp.StatusInternalServerError, "Agent deleted in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Agent deleted")
 		return
 	}
 	ctx.SetStatusCode(fasthttp.StatusNoContent)

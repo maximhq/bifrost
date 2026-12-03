@@ -655,6 +655,39 @@ func perUserDiscoveryOn(config *schemas.MCPClientConfig) bool {
 	return config != nil && config.PerUserDiscovery != nil && *config.PerUserDiscovery
 }
 
+// settleBootstrapToken settles the admin's bootstrap-verification token of a per_user_oauth
+// client whose row is saved: it is promoted to the client's admin sign-in, which periodic tool
+// discovery reads, or deleted when per_user_discovery is on and the client keeps no admin
+// sign-in. A failure is logged: the client works without it, but its tool list cannot be
+// refreshed until the admin repairs the discovery credential.
+func (h *MCPHandler) settleBootstrapToken(ctx context.Context, oauthConfigID, clientID string, keepsAdminDiscovery bool) {
+	if !keepsAdminDiscovery {
+		if revokeErr := h.oauthHandler.RevokeToken(ctx, oauthConfigID); revokeErr != nil {
+			logger.Warn(fmt.Sprintf("failed to revoke admin bootstrap token after verification of MCP client %s: %v", clientID, revokeErr))
+		}
+		return
+	}
+	if promoteErr := h.store.ConfigStore.PromoteSharedOauthTokenToAdmin(ctx, oauthConfigID, clientID); promoteErr != nil {
+		logger.Warn(fmt.Sprintf("failed to retain admin bootstrap token for MCP client %s: %v", clientID, promoteErr))
+	}
+}
+
+// clearSavedBootstrapRecord clears the pending verification record of a client bootstrapped from
+// config.json whose OAuth completion saved its row although memory did not follow, and reports
+// whether the record was cleared. A client that was not bootstrapped has no record to clear. A
+// failure is logged: the client returns to pending_verification on restart until verification
+// runs again.
+func (h *MCPHandler) clearSavedBootstrapRecord(ctx context.Context, clientID string, configBootstrap bool) bool {
+	if !configBootstrap {
+		return false
+	}
+	if err := h.store.ConfigStore.ClearMCPClientPendingVerification(ctx, clientID); err != nil {
+		logger.Error(fmt.Sprintf("[OAuth Complete] MCP client %s completed authorization, but clearing its pending bootstrap config failed: %v. It returns to pending_verification on restart; re-run verification to retry.", clientID, err))
+		return false
+	}
+	return true
+}
+
 // activateVerifiedClient hands the runtime the result of config's admin
 // verification once the store has recorded it: the discovery it found, whose
 // resources, prompts and instructions are written to the row first (the full
@@ -663,19 +696,25 @@ func perUserDiscoveryOn(config *schemas.MCPClientConfig) bool {
 // passed. That config goes through the credential update, the same path a
 // completed OAuth sign-in takes to end a client's pending_verification. A
 // client already verified has nothing left to update there, which is not a
-// failure. Any other failure is only logged: the store has the record, which
+// failure. A failure to load the record into memory is returned, a
+// *lib.SavedNotAppliedError the caller answers as a saved change memory did
+// not follow. Any other failure is only logged: the store has the record, which
 // the client is read from again when it is next loaded.
-func (h *MCPHandler) activateVerifiedClient(ctx context.Context, config *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) {
+func (h *MCPHandler) activateVerifiedClient(ctx context.Context, config *schemas.MCPClientConfig, discovery *schemas.MCPDiscovery) error {
 	if perUserDiscoveryOn(config) {
 		verified := *config
 		verified.PendingVerification = false
 		if err := h.updateMCPClientCredentialsWithRetry(ctx, config.ID, &verified); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
+			if lib.IsSavedNotApplied(err) {
+				return err
+			}
 			logger.Warn(fmt.Sprintf("failed to activate MCP client %s after its verification: %v", config.ID, err))
 		}
-		return
+		return nil
 	}
 	h.persistMCPDiscovery(ctx, config.ID, discovery)
 	h.manager.SetClientDiscovery(config.ID, discovery)
+	return nil
 }
 
 // recordAdminVerification records in the store that config, still waiting for
@@ -950,7 +989,9 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 		}
 		reloadErr = errors.Join(reloadErr, err)
 	}
-	h.activateVerifiedClient(ctx, clientConfig, discovery)
+	if err := h.activateVerifiedClient(ctx, clientConfig, discovery); err != nil {
+		reloadErr = errors.Join(reloadErr, err)
+	}
 
 	// Retain the admin's sample header values as the auth_mode='admin'
 	// credential so the periodic tool syncer (ClientToolSyncer.performSync)
@@ -1167,7 +1208,9 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 		}
 		reloadErr = errors.Join(reloadErr, err)
 	}
-	h.activateVerifiedClient(ctx, clientConfig, discovery)
+	if err := h.activateVerifiedClient(ctx, clientConfig, discovery); err != nil {
+		reloadErr = errors.Join(reloadErr, err)
+	}
 
 	// Retain the admin credential for the periodic tool syncer and the
 	// refresh worker. Deliberately last, mirroring verify-headers: on a
@@ -2973,6 +3016,15 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			}
 		}
 		if err := h.manager.AddMCPClient(bifrostCtx, schemasConfig); err != nil {
+			if lib.IsSavedNotApplied(err) {
+				// The client is saved; only memory did not follow, so the row stays and is linked
+				// into the config.json Virtual MCPs that name it, as a loaded client is.
+				logger.Error(fmt.Sprintf("failed to reload MCP client %s after create: %v", schemasConfig.ID, err))
+				lib.RecordAuditChange(ctx, "mcp_client.created", "mcp_client", schemasConfig.ID, schemasConfig.Name, nil, auditMCPClient(h.store, schemasConfig))
+				h.relinkConfigVirtualMCPs(ctx, schemasConfig.Name)
+				SendReloadFailure(ctx, "MCP client created")
+				return
+			}
 			if delErr := h.store.ConfigStore.DeleteMCPClientConfig(ctx, schemasConfig.ID); delErr != nil {
 				logger.Error(fmt.Sprintf("Failed to roll back MCP client config after AddMCPClient failure: %v", delErr))
 				lib.RecordAuditChange(ctx, "mcp_client.created", "mcp_client", schemasConfig.ID, schemasConfig.Name, nil, auditMCPClient(h.store, schemasConfig))
@@ -3138,6 +3190,21 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		if err := h.manager.AddMCPClient(bifrostCtx, schemasConfig); err != nil {
+			if lib.IsSavedNotApplied(err) {
+				// The client is saved; only memory did not follow, so the row stays, is linked into
+				// the config.json Virtual MCPs that name it and keeps the admin credential, as a
+				// loaded client does.
+				logger.Error(fmt.Sprintf("failed to reload MCP client %s after create: %v", schemasConfig.ID, err))
+				lib.RecordAuditChange(ctx, "mcp_client.created", "mcp_client", schemasConfig.ID, schemasConfig.Name, nil, auditMCPClient(h.store, schemasConfig))
+				h.relinkConfigVirtualMCPs(ctx, schemasConfig.Name)
+				if adminResponse != nil {
+					if retainErr := h.store.OAuthProvider.RetainExchangeAdminCredential(ctx, schemasConfig, adminResponse); retainErr != nil {
+						logger.Warn(fmt.Sprintf("failed to retain admin exchange credential for MCP client %s: %v", schemasConfig.ID, retainErr))
+					}
+				}
+				SendReloadFailure(ctx, "MCP client created")
+				return
+			}
 			if delErr := h.store.ConfigStore.DeleteMCPClientConfig(ctx, schemasConfig.ID); delErr != nil {
 				logger.Error(fmt.Sprintf("Failed to roll back MCP client config after AddMCPClient failure: %v", delErr))
 				lib.RecordAuditChange(ctx, "mcp_client.created", "mcp_client", schemasConfig.ID, schemasConfig.Name, nil, auditMCPClient(h.store, schemasConfig))
@@ -3440,6 +3507,15 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		}
 	}
 	if err := h.manager.AddMCPClient(bifrostCtx, schemasConfig); err != nil {
+		if lib.IsSavedNotApplied(err) {
+			// The client is saved; only memory did not follow, so the row stays and is linked
+			// into the config.json Virtual MCPs that name it, as a loaded client is.
+			logger.Error(fmt.Sprintf("failed to reload MCP client %s after create: %v", schemasConfig.ID, err))
+			lib.RecordAuditChange(ctx, "mcp_client.created", "mcp_client", schemasConfig.ID, schemasConfig.Name, nil, auditMCPClient(h.store, schemasConfig))
+			h.relinkConfigVirtualMCPs(ctx, schemasConfig.Name)
+			SendReloadFailure(ctx, "MCP client created")
+			return
+		}
 		// Delete the created config from config store
 		if h.store.ConfigStore != nil {
 			if err := h.store.ConfigStore.DeleteMCPClientConfig(ctx, schemasConfig.ID); err != nil {
@@ -4275,7 +4351,8 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			if err != nil {
 				// The flip committed with every resolved field of this request.
 				lib.RecordAuditChange(ctx, "mcp_client.updated", "mcp_client", id, name, before, auditMCPClient(h.store, mcpClientAfterUpdate(existingConfig, schemasConfig)))
-				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("per_user_discovery was changed, but reading the client back failed, so the running client does not have the change yet; send the request again to apply it: %v", err))
+				logger.Error(fmt.Sprintf("per_user_discovery of MCP client %s was changed, but reading the client back failed, so the running client does not have the change yet; the same request sent again applies it: %v", id, err))
+				SendReloadFailure(ctx, "MCP client updated")
 				return
 			}
 			pendingVerification = stored.PendingVerification
@@ -4310,6 +4387,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	// needs_session_stickiness with one of those other changes. The dial failure is
 	// folded into the final response instead of an early one.
 	var sharedConnectErr error
+	// notLoadedErr records a saved edit that memory did not follow, from the client update or
+	// the credential update below. Like sharedConnectErr it does not end the request: every
+	// later step still runs, and the request then answers the saved-but-not-loaded 500.
+	var notLoadedErr error
 	if err := h.manager.UpdateMCPClient(ctx, id, schemasConfig); err != nil {
 		// ErrMCPEnableConnectFailed joins ErrMCPSharedConnectFailedAfterUpdate
 		// here for the same reason: the runtime already committed the change
@@ -4324,6 +4405,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			// checker retrying the dial. Keep the persisted row.
 			logger.Error(fmt.Sprintf("MCP client %s updated, but its shared connection could not be established: %v", id, err))
 			sharedConnectErr = err
+		} else if lib.IsSavedNotApplied(err) {
+			// The edit is saved; only memory did not follow, so the row keeps it.
+			logger.Error(fmt.Sprintf("failed to reload MCP client %s after update: %v", id, err))
+			notLoadedErr = err
 		} else {
 			// Rollback DB update to keep DB and memory in sync, unless it flipped
 			// per_user_discovery (see the read-back above).
@@ -4381,7 +4466,11 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		if err := h.updateMCPClientCredentialsWithRetry(ctx, id, schemasConfig); err != nil &&
 			!errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
 			logger.Error(fmt.Sprintf("MCP client %s updated, but applying the new headers or TLS settings to the live client failed: %v", id, err))
-			if isPerCallConnection {
+			// Memory not following the saved edit is the saved-but-not-loaded answer, not a
+			// partial success, which is only for a client that could not connect.
+			if lib.IsSavedNotApplied(err) {
+				notLoadedErr = err
+			} else if isPerCallConnection {
 				toolRefreshErr = err
 			} else {
 				sharedConnectErr = err
@@ -4609,6 +4698,10 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	}
 	if keysReloadErr != nil {
 		logger.Error(fmt.Sprintf("failed to reload the virtual keys granting MCP client %s after update: %v", id, keysReloadErr))
+		SendReloadFailure(ctx, "MCP client updated")
+		return
+	}
+	if notLoadedErr != nil {
 		SendReloadFailure(ctx, "MCP client updated")
 		return
 	}
@@ -5194,8 +5287,22 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to load MCP client: %v", err))
 				return
 			}
+			// The new token is saved; the sign-in is recorded whenever memory follows it or only
+			// failed to.
+			recordReauthorized := func() {
+				h.recordMCPClientAction(ctx, "mcp_client.oauth_completed", reauthClientConfig.ID, reauthClientConfig.Name, map[string]any{
+					"auth_type":       reauthClientConfig.AuthType,
+					"oauth_config_id": oauthConfigID,
+					"outcome":         "reauthorized",
+				})
+			}
 			if err := h.updateMCPClientCredentialsWithRetry(bifrostCtx, reauthClientConfig.ID, reauthClientConfig); err != nil && !errors.Is(err, schemas.ErrMCPReconnectNotApplicable) {
 				logger.Error(fmt.Sprintf("Failed to apply refreshed OAuth credentials to the live MCP client %s: %v", reauthClientConfig.ID, err))
+				if lib.IsSavedNotApplied(err) {
+					recordReauthorized()
+					SendReloadFailure(ctx, "MCP client OAuth credentials updated")
+					return
+				}
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("OAuth credentials refreshed but applying them to the live client failed: %v", err))
 				return
 			}
@@ -5211,11 +5318,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			if h.manager.RequiresPerCallConnection(reauthClientConfig) {
 				successMsg = "MCP client re-authorized and tools refreshed successfully"
 			}
-			h.recordMCPClientAction(ctx, "mcp_client.oauth_completed", reauthClientConfig.ID, reauthClientConfig.Name, map[string]any{
-				"auth_type":       reauthClientConfig.AuthType,
-				"oauth_config_id": oauthConfigID,
-				"outcome":         "reauthorized",
-			})
+			recordReauthorized()
 			SendJSON(ctx, map[string]any{"status": "success", "message": successMsg})
 			return
 		}
@@ -5337,6 +5440,21 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 				return
 			}
 			if err := h.updateMCPClientWithRetry(bifrostCtx, mcpClientConfig.ID, mcpClientConfig); err != nil {
+				if lib.IsSavedNotApplied(err) {
+					// The update is saved; only memory did not follow, so the row keeps it. As for a
+					// loaded client, what verification found is stored and handed to the runtime, and
+					// the bootstrap token and bootstrap record are settled. A verified record that
+					// also fails to load is the same saved-but-not-loaded answer.
+					logger.Error(fmt.Sprintf("[OAuth Complete] failed to reload MCP client %s after update: %v", mcpClientConfig.ID, err))
+					if activationErr := h.activateVerifiedClient(ctx, mcpClientConfig, discovery); activationErr != nil {
+						logger.Error(fmt.Sprintf("[OAuth Complete] failed to load the verified record of MCP client %s: %v", mcpClientConfig.ID, activationErr))
+					}
+					h.settleBootstrapToken(ctx, oauthConfigID, mcpClientConfig.ID, keepsAdminDiscovery)
+					bootstrapCleared := h.clearSavedBootstrapRecord(ctx, mcpClientConfig.ID, configBootstrap)
+					h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, bootstrapCleared, len(tools))
+					SendReloadFailure(ctx, "MCP client updated")
+					return
+				}
 				if rollbackErr := h.store.ConfigStore.UpdateMCPClientConfig(ctx, mcpClientConfig.ID, &oldDBConfig); rollbackErr != nil {
 					logger.Error(fmt.Sprintf("Failed to rollback MCP client DB update: %v. please restart bifrost to keep core and database in sync", rollbackErr))
 					// The update stays saved but the bootstrap record was never cleared, so no bootstrap outcome.
@@ -5371,6 +5489,22 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 
 			// Add MCP client to manager (skips connection for per_user_oauth)
 			if err := h.manager.AddMCPClient(bifrostCtx, mcpClientConfig); err != nil {
+				if lib.IsSavedNotApplied(err) {
+					// The client is saved; only memory did not follow, so the row stays and the
+					// pending entry it came from is done.
+					logger.Error(fmt.Sprintf("[OAuth Complete] failed to reload MCP client %s after create: %v", mcpClientConfig.ID, err))
+					h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, configBootstrap, len(tools))
+					if removeErr := h.oauthHandler.RemovePendingMCPClient(oauthConfigID); removeErr != nil {
+						logger.Warn(fmt.Sprintf("[OAuth Complete] Failed to clear pending MCP client config: %v", removeErr))
+					}
+					// The row is saved, so its bootstrap token is settled as for a loaded client:
+					// periodic discovery finds the admin sign-in once memory catches up. It is
+					// linked into the config.json Virtual MCPs that name it the same way.
+					h.settleBootstrapToken(ctx, oauthConfigID, mcpClientConfig.ID, keepsAdminDiscovery)
+					h.relinkConfigVirtualMCPs(ctx, mcpClientConfig.Name)
+					SendReloadFailure(ctx, "MCP client created")
+					return
+				}
 				// Clean up DB entry on failure
 				if h.store.ConfigStore != nil {
 					if delErr := h.store.ConfigStore.DeleteMCPClientConfig(ctx, mcpClientConfig.ID); delErr != nil {
@@ -5386,8 +5520,9 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			h.relinkConfigVirtualMCPs(ctx, mcpClientConfig.Name)
 		}
 
-		// Set discovered tools on the client
-		h.activateVerifiedClient(ctx, mcpClientConfig, discovery)
+		// Set discovered tools on the client. A failure to load the activated record into memory
+		// is answered once the steps below that the saved client still needs have run.
+		activationErr := h.activateVerifiedClient(ctx, mcpClientConfig, discovery)
 
 		// Retain the admin's bootstrap-verification token instead of
 		// discarding it via RevokeToken: promote the row CompleteOAuthFlow
@@ -5406,13 +5541,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 		// until the admin repairs the discovery credential.
 		// A client with per_user_discovery on keeps no admin sign-in: the token
 		// is deleted instead, the same way a failed verification deletes it.
-		if !keepsAdminDiscovery {
-			if revokeErr := h.oauthHandler.RevokeToken(ctx, oauthConfigID); revokeErr != nil {
-				logger.Warn(fmt.Sprintf("failed to revoke admin bootstrap token after verification of MCP client %s: %v", mcpClientConfig.ID, revokeErr))
-			}
-		} else if promoteErr := h.store.ConfigStore.PromoteSharedOauthTokenToAdmin(ctx, oauthConfigID, mcpClientConfig.ID); promoteErr != nil {
-			logger.Warn(fmt.Sprintf("failed to retain admin bootstrap token for MCP client %s: %v", mcpClientConfig.ID, promoteErr))
-		}
+		h.settleBootstrapToken(ctx, oauthConfigID, mcpClientConfig.ID, keepsAdminDiscovery)
 
 		// For clients bootstrapped from config.json, record that
 		// verification succeeded, dropping the bootstrap stash with it.
@@ -5443,6 +5572,10 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			}
 		}
 
+		if activationErr != nil {
+			sendMCPClientReloadError(ctx, "verifying it", activationErr)
+			return
+		}
 		logger.Debug(fmt.Sprintf("[OAuth Complete] Per-user OAuth MCP client verified and created: %s (%d tools)", mcpClientConfig.ID, len(tools)))
 		message := fmt.Sprintf("OAuth configuration verified successfully. %d tools discovered. Each user will authenticate individually when using this MCP server.", len(tools))
 		if isUpdateFlow {
@@ -5501,6 +5634,17 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 				// below instead of rolling back the DB update that already
 				// succeeded.
 				logger.Debug(fmt.Sprintf("[OAuth Complete] Client %s uses per-call connections; nothing to reconnect after OAuth update", mcpClientConfig.ID))
+			} else if lib.IsSavedNotApplied(err) {
+				// The new credentials are saved; only memory did not follow, so the row keeps them,
+				// and the pending entry and bootstrap record are cleared as for a loaded client.
+				logger.Error(fmt.Sprintf("[OAuth Complete] failed to reload MCP client %s after its OAuth update: %v", mcpClientConfig.ID, err))
+				if removeErr := h.oauthHandler.RemovePendingMCPClient(oauthConfigID); removeErr != nil {
+					logger.Warn(fmt.Sprintf("[OAuth Complete] Failed to clear pending MCP client config: %v", removeErr))
+				}
+				bootstrapCleared := h.clearSavedBootstrapRecord(ctx, mcpClientConfig.ID, configBootstrap)
+				h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, bootstrapCleared, len(mcpClientConfig.DiscoveredTools))
+				SendReloadFailure(ctx, "MCP client OAuth credentials updated")
+				return
 			} else {
 				if rollbackErr := h.store.ConfigStore.UpdateMCPClientConfig(ctx, mcpClientConfig.ID, &oldDBConfig); rollbackErr != nil {
 					logger.Error(fmt.Sprintf("Failed to rollback MCP client DB update: %v. please restart bifrost to keep core and database in sync", rollbackErr))
@@ -5537,6 +5681,18 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 
 		// Add MCP client to Bifrost and connect
 		if err := h.manager.AddMCPClient(bifrostCtx, mcpClientConfig); err != nil {
+			if lib.IsSavedNotApplied(err) {
+				// The client is saved; only memory did not follow, so the row stays and the
+				// pending entry it came from is done.
+				logger.Error(fmt.Sprintf("[OAuth Complete] failed to reload MCP client %s after create: %v", mcpClientConfig.ID, err))
+				h.recordMCPClientOAuthCompletion(ctx, mcpClientConfig, oauthConfigID, isUpdateFlow, configBootstrap, len(mcpClientConfig.DiscoveredTools))
+				if removeErr := h.oauthHandler.RemovePendingMCPClient(oauthConfigID); removeErr != nil {
+					logger.Warn(fmt.Sprintf("[OAuth Complete] Failed to clear pending MCP client config: %v", removeErr))
+				}
+				h.relinkConfigVirtualMCPs(ctx, mcpClientConfig.Name)
+				SendReloadFailure(ctx, "MCP client created")
+				return
+			}
 			if h.store.ConfigStore != nil {
 				if delErr := h.store.ConfigStore.DeleteMCPClientConfig(ctx, mcpClientConfig.ID); delErr != nil {
 					logger.Warn(fmt.Sprintf("Failed to rollback MCP client config after add failure: %v", delErr))

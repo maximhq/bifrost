@@ -690,6 +690,35 @@ func (s *BifrostHTTPServer) refreshRows(ctx context.Context, refs []livestore.Re
 	return lib.RefreshLiveStore(ctx, live, refs, opts...)
 }
 
+// readDBRowWithRetries reads, from the config store rather than the live store, a row a write just
+// committed, for a reload. A read that fails with an error is retried livestore.DefaultWriteRetryWait
+// apart until ctx's deadline or, when it has none, for livestore.DefaultWriteRetryBudget, as the
+// reload's live-store refresh is. A missing row is returned at once; read handles waiting for a row
+// not readable yet. The write stands whatever this returns, so a failure is a
+// *lib.SavedNotAppliedError.
+func readDBRowWithRetries[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(livestore.DefaultWriteRetryBudget)
+	}
+	for {
+		row, err := read(ctx)
+		if err == nil {
+			return row, nil
+		}
+		if errors.Is(err, configstore.ErrNotFound) || ctx.Err() != nil || !time.Now().Add(livestore.DefaultWriteRetryWait).Before(deadline) {
+			return row, &lib.SavedNotAppliedError{Err: err}
+		}
+		timer := time.NewTimer(livestore.DefaultWriteRetryWait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return row, &lib.SavedNotAppliedError{Err: err}
+		case <-timer.C:
+		}
+	}
+}
+
 // evictVirtualKeyCaches drops the OAuth tokens, header credentials and per-user discoveries bound
 // to a key, after the key changed or was deleted.
 func (s *BifrostHTTPServer) evictVirtualKeyCaches(id string) {
@@ -699,37 +728,29 @@ func (s *BifrostHTTPServer) evictVirtualKeyCaches(id string) {
 }
 
 // ReloadVirtualKey brings a written virtual key into memory and returns its row. The row is read
-// first, retried while it is not yet visible; the key is then refreshed in the live store, which
-// re-reads its budgets, rate limit and key-scoped model configs with it, so a model config the
-// write removed stops enforcing too, and the token, credential and discovery caches bound to the
-// key are dropped. The row returned carries the usage and last resets counted in memory for its
-// limits and its provider configs' limits. The live store is refreshed even without the governance
-// plugin, whose absence is still the error returned.
+// first through readDBRowWithRetries, each read waiting while the row is not visible yet
+// (lib.DBLookupMaxRetries reads, 2*lib.DBLookupDelay apart); the key is then refreshed in the
+// live store, which re-reads its budgets, rate limit and key-scoped model configs with it, so a
+// model config the write removed stops enforcing too, and the token, credential and discovery
+// caches bound to the key are dropped. The row returned carries the usage and last resets counted
+// in memory for its limits and its provider configs' limits. The live store is refreshed even
+// without the governance plugin, whose absence is still the error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
 // adoptCalendarBeforeRefresh.
 func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableVirtualKey, error) {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
-	preloadedVk, err := s.Config.ConfigStore.RetryOnNotFound(ctx, func(ctx context.Context) (any, error) {
-		preloadedVk, err := s.Config.ConfigStore.GetVirtualKey(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		return preloadedVk, nil
-	}, lib.DBLookupMaxRetries, 2*lib.DBLookupDelay)
+	virtualKey, err := readDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableVirtualKey, error) {
+		row, err := s.Config.ConfigStore.RetryOnNotFound(ctx, func(ctx context.Context) (any, error) {
+			return s.Config.ConfigStore.GetVirtualKey(ctx, id)
+		}, lib.DBLookupMaxRetries, 2*lib.DBLookupDelay)
+		vk, _ := row.(*tables.TableVirtualKey)
+		return vk, err
+	})
 	if err != nil {
 		logger.Error("failed to load virtual key: %v", err)
 		return nil, err
-	}
-	if preloadedVk == nil {
-		logger.Error("virtual key not found")
-		return nil, fmt.Errorf("virtual key not found")
-	}
-	virtualKey, ok := preloadedVk.(*tables.TableVirtualKey)
-	if !ok || virtualKey == nil {
-		logger.Error("virtual key type assertion failed")
-		return nil, fmt.Errorf("virtual key type assertion failed")
 	}
 	governancePlugin, pluginErr := s.getGovernancePlugin()
 	if pluginErr == nil {
@@ -904,7 +925,9 @@ func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...l
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
-	preloadedTeam, err := s.Config.ConfigStore.GetTeam(ctx, id)
+	preloadedTeam, err := readDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableTeam, error) {
+		return s.Config.ConfigStore.GetTeam(ctx, id)
+	})
 	if err != nil {
 		logger.Error("failed to load relationships for created team: %v", err)
 		return nil, err
@@ -951,7 +974,9 @@ func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts 
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
-	preloadedCustomer, err := s.Config.ConfigStore.GetCustomer(ctx, id)
+	preloadedCustomer, err := readDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableCustomer, error) {
+		return s.Config.ConfigStore.GetCustomer(ctx, id)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -997,8 +1022,8 @@ func (s *BifrostHTTPServer) ModelConfigIndexKey(model string, provider *string) 
 	return governance.CanonicalModelConfigName(model, provider)
 }
 
-// modelConfigReloadReadTimeout bounds the store read a model config reload makes on the server's
-// own context, since it no longer inherits the caller's deadline.
+// modelConfigReloadReadTimeout bounds each store read a model config reload makes on the server's
+// own context, since it does not inherit the caller's context.
 const modelConfigReloadReadTimeout = 30 * time.Second
 
 // ReloadModelConfig brings a written model config into memory, with its budgets and rate limit,
@@ -1013,10 +1038,20 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 	}
 	// The reload loads the row it was told to load, whoever triggered it, so it reads on the
 	// server's own context: the caller's row-visibility scope must not stop a config the caller
-	// just wrote (for a target it cannot see) from reaching memory and peers.
-	readCtx, cancel := context.WithTimeout(s.backgroundCtx(), modelConfigReloadReadTimeout)
-	defer cancel()
-	preloadedMC, err := s.Config.ConfigStore.GetModelConfigByID(readCtx, id)
+	// just wrote (for a target it cannot see) from reaching memory and peers. It keeps the caller's
+	// deadline, so a failed read retries within it, or within the write budget when there is none.
+	readCtx := s.backgroundCtx()
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithDeadline(readCtx, deadline)
+		defer cancel()
+	}
+	preloadedMC, err := readDBRowWithRetries(readCtx, func(ctx context.Context) (*tables.TableModelConfig, error) {
+		// Each read is bounded on its own, so one that stalls ends even without a caller deadline.
+		ctx, cancel := context.WithTimeout(ctx, modelConfigReloadReadTimeout)
+		defer cancel()
+		return s.Config.ConfigStore.GetModelConfigByID(ctx, id)
+	})
 	if err != nil {
 		logger.Error("failed to load model config: %v", err)
 		return nil, err
@@ -1064,17 +1099,22 @@ func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas
 	}
 
 	// Load provider from DB
-	providerInfo, err := s.Config.ConfigStore.GetProvider(ctx, provider)
+	providerInfo, err := readDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableProvider, error) {
+		return s.Config.ConfigStore.GetProvider(ctx, provider)
+	})
 	if err != nil {
 		logger.Error("failed to load provider: %v", err)
 		return nil, err
 	}
 
 	// Refresh the provider, which re-reads its budget and rate limit with it while keeping the
-	// usage and last resets counted in memory. With governance enabled, answer with them. The live
-	// store follows the database with or without governance, but only governance's answer depends
-	// on the refresh, so only with governance does a failed refresh fail the reload.
-	refreshErr := s.refreshRow(ctx, livestore.KindProvider, string(provider), opts...)
+	// usage and last resets counted in memory; with governance enabled, answer with them. A failed
+	// refresh fails the reload with or without governance, as every reload does: memory did not
+	// follow the write.
+	if err := s.refreshRow(ctx, livestore.KindProvider, string(provider), opts...); err != nil {
+		logger.Error("failed to reload provider %s: %v", provider, err)
+		return nil, err
+	}
 	var governanceStore governance.GovernanceStore
 	if s.Config.IsPluginLoaded(s.getGovernancePluginName()) {
 		governancePlugin, err := s.getGovernancePlugin()
@@ -1083,13 +1123,6 @@ func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas
 		} else {
 			governanceStore = governancePlugin.GetGovernanceStore()
 		}
-	}
-	if refreshErr != nil {
-		if governanceStore != nil {
-			logger.Error("failed to reload provider %s: %v", provider, refreshErr)
-			return nil, refreshErr
-		}
-		logger.Warn("failed to refresh provider %s in the live store: %v", provider, refreshErr)
 	}
 	if governanceStore != nil {
 		overlayBudgetUsage(ctx, governanceStore, providerInfo.Budget)
@@ -2406,7 +2439,7 @@ func (s *BifrostHTTPServer) UpsertModelPricingAttributes(ctx context.Context, en
 		return err
 	}
 	if err := s.Config.ModelCatalog.ReloadPricing(ctx); err != nil {
-		return fmt.Errorf("failed to reload pricing cache after attribute write: %w", err)
+		return &lib.SavedNotAppliedError{Err: fmt.Errorf("failed to reload pricing cache after attribute write: %w", err)}
 	}
 	return nil
 }

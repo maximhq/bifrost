@@ -233,8 +233,11 @@ func (h *VirtualMCPHandler) createVirtualMCP(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
 		return
 	}
-	h.refreshDefinition(ctx, def.ID)
 	lib.RecordAuditChange(ctx, "virtual_mcp.created", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, nil, h.toResponse(def, nil))
+	if err := h.refreshDefinition(ctx, def.ID); err != nil {
+		SendReloadFailure(ctx, "Virtual MCP created")
+		return
+	}
 	ctx.SetStatusCode(fasthttp.StatusCreated)
 	SendJSON(ctx, map[string]any{"virtual_mcp": h.toResponse(def, nil)})
 }
@@ -281,8 +284,11 @@ func (h *VirtualMCPHandler) updateVirtualMCP(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
 		return
 	}
-	h.refreshDefinition(ctx, def.ID)
 	rec := lib.RecordAuditChange(ctx, "virtual_mcp.updated", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, before, h.toResponse(def, nil))
+	if err := h.refreshDefinition(ctx, def.ID); err != nil {
+		SendReloadFailure(ctx, "Virtual MCP updated")
+		return
+	}
 	resp, err := h.withVKs(ctx, def)
 	if err != nil {
 		h.logger.Error("failed to load VK assignments for virtual MCP %d: %v", def.ID, err)
@@ -408,19 +414,21 @@ func (h *VirtualMCPHandler) detachVirtualKey(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, map[string]any{"success": true})
 }
 
-// refreshDefinition updates the governance cache after a definition write. A failure is logged, not
-// returned: the write already persisted, and the cache still rebuilds at startup.
-func (h *VirtualMCPHandler) refreshDefinition(ctx context.Context, id uint) {
+// refreshDefinition updates the governance cache after a definition write and returns a failure,
+// which the caller answers as a saved change memory did not follow: the write already persisted.
+func (h *VirtualMCPHandler) refreshDefinition(ctx context.Context, id uint) error {
 	if h.governanceManager == nil {
-		return
+		return nil
 	}
 	if err := h.governanceManager.ReloadVirtualMCP(ctx, id); err != nil {
 		h.logger.Error("failed to refresh virtual MCP %d in cache: %v", id, err)
+		return err
 	}
+	return nil
 }
 
-// removeDefinition drops a deleted definition from the governance cache. A failure is logged, as
-// for refreshDefinition.
+// removeDefinition drops a deleted definition from the governance cache. A failure is logged: the
+// delete already persisted.
 func (h *VirtualMCPHandler) removeDefinition(ctx context.Context, id uint) {
 	if h.governanceManager == nil {
 		return

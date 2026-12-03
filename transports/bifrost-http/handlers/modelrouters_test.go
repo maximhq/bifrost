@@ -897,8 +897,10 @@ func TestModelRouterRoutingClearsConditionAndKeepsStoredOnRefusal(t *testing.T) 
 }
 
 // TestModelRouterReloadFailures pins what a write answers when it was saved but
-// the manager could not serve it: 500 with a hint to restart, and the store
-// keeps the write, so the saved state and the served state differ until then.
+// the manager could not serve it: the saved-but-not-loaded 500, which names the
+// change and carries no error text, and the store keeps the write, so the saved
+// state and the served state differ until then. A delete still answers its own
+// way.
 func TestModelRouterReloadFailures(t *testing.T) {
 	h, manager, store := modelRouterHandler(t)
 	modelRouterOK(t, h.createModelRouter, routerBody("support", "Support"), nil)
@@ -919,9 +921,10 @@ func TestModelRouterReloadFailures(t *testing.T) {
 		handler fasthttp.RequestHandler
 		body    string
 		params  map[string]string
+		saved   string // the change the saved-but-not-loaded answer names
 		stored  func(t *testing.T)
 	}{
-		{"create", h.createModelRouter, routerBody("late", "Late"), nil, func(t *testing.T) {
+		{"create", h.createModelRouter, routerBody("late", "Late"), nil, "Model router created", func(t *testing.T) {
 			late := read(t, "late")
 			assert.Equal(t, "Late", late.Name, "the router is stored")
 			assert.Equal(t, &configstore.ModelRouterRouting{Scope: "global", Priority: 1}, late.Routing)
@@ -929,21 +932,21 @@ func TestModelRouterReloadFailures(t *testing.T) {
 			status, _ := call(t, h.createModelRouter, routerBody("late", "Late"), nil)
 			assert.Equal(t, fasthttp.StatusConflict, status, "sending the create again is refused: the first one was stored")
 		}},
-		{"update", h.updateModelRouter, `{"name":"Renamed"}`, support, func(t *testing.T) {
+		{"update", h.updateModelRouter, `{"name":"Renamed"}`, support, "Model router updated", func(t *testing.T) {
 			assert.Equal(t, "Renamed", read(t, "support").Name, "the new name is stored")
 		}},
-		{"targets", h.setModelRouterTargets, `{"targets":[{"tier":"SIMPLE","provider":"openai","model":"gpt-4o-mini","weight":1}]}`, support, func(t *testing.T) {
+		{"targets", h.setModelRouterTargets, `{"targets":[{"tier":"SIMPLE","provider":"openai","model":"gpt-4o-mini","weight":1}]}`, support, "Model router targets updated", func(t *testing.T) {
 			assert.Len(t, read(t, "support").Targets, 1, "the new targets are stored")
 			assert.Equal(t, []string{"support"}, manager.reloadedTargets)
 		}},
-		{"routing", h.setModelRouterRouting, `{"enabled":true,"priority":5}`, support, func(t *testing.T) {
+		{"routing", h.setModelRouterRouting, `{"enabled":true,"priority":5}`, support, "Model router routing updated", func(t *testing.T) {
 			assert.Equal(t, &configstore.ModelRouterRouting{Enabled: true, Scope: "global", Priority: 5}, read(t, "support").Routing, "the new routing is stored")
 			assert.Equal(t, []string{"support"}, manager.reloadedRouting)
 		}},
-		{"reset", h.resetModelRouter, "", support, func(t *testing.T) {
+		{"reset", h.resetModelRouter, "", support, "Model router reset", func(t *testing.T) {
 			assert.Equal(t, builtIn.Normalized().Keywords, read(t, "support").Keywords, "the built-in phrases are stored")
 		}},
-		{"delete", h.deleteModelRouter, "", support, func(t *testing.T) {
+		{"delete", h.deleteModelRouter, "", support, "", func(t *testing.T) {
 			_, err := store.GetModelRouter(context.Background(), "support")
 			assert.ErrorIs(t, err, configstore.ErrNotFound, "the router is deleted")
 			assert.Equal(t, []string{"support"}, manager.removedRouters)
@@ -954,8 +957,13 @@ func TestModelRouterReloadFailures(t *testing.T) {
 			status, body := call(t, step.handler, step.body, step.params)
 			assert.Equal(t, fasthttp.StatusInternalServerError, status, "%v", body)
 			message := modelRouterErrorMessage(body)
-			assert.Contains(t, message, "plugin is restarting", "the answer says why the router is not served")
-			assert.Contains(t, message, "please restart bifrost to sync with the database")
+			if step.saved != "" {
+				assert.Equal(t, step.saved+" in database but failed to reload in-memory state", message)
+				assert.NotContains(t, message, "plugin is restarting", "the answer carries no error text")
+			} else {
+				assert.Contains(t, message, "plugin is restarting", "the answer says why the router is not served")
+				assert.Contains(t, message, "please restart bifrost to sync with the database")
+			}
 			step.stored(t)
 		})
 	}

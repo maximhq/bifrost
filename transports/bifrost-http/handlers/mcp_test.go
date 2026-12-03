@@ -835,6 +835,77 @@ func (vkAssignmentFailingStore) CreateVirtualKeyMCPConfig(context.Context, *conf
 	return errors.New("database unavailable")
 }
 
+// savedNotLoadedError is what a manager returns for a write whose row is saved but whose
+// in-memory refresh failed.
+func savedNotLoadedError() error {
+	return &lib.SavedNotAppliedError{Err: errors.New("database unreachable")}
+}
+
+// credentialsNotLoadedManager applies every update, but reports the row behind a credential update
+// as saved and not loaded into memory.
+type credentialsNotLoadedManager struct {
+	*openAPIRecordingManager
+}
+
+// UpdateMCPClientCredentials records the call and reports the saved row as not loaded.
+func (m credentialsNotLoadedManager) UpdateMCPClientCredentials(ctx context.Context, id string, c *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
+	_ = m.openAPIRecordingManager.UpdateMCPClientCredentials(ctx, id, c, opts...)
+	return savedNotLoadedError()
+}
+
+// TestUpdateMCPClient_SavedButNotLoadedStillAppliesTheRestOfTheUpdate checks that an update whose
+// client row is saved but not loaded into memory, by the client update or by the credential update
+// after it, still saves the virtual key assignments the request sent and reloads those keys, then
+// answers the saved-but-not-loaded 500 with the update recorded once.
+func TestUpdateMCPClient_SavedButNotLoadedStillAppliesTheRestOfTheUpdate(t *testing.T) {
+	for _, step := range []string{"client update", "credential update"} {
+		t.Run(step, func(t *testing.T) {
+			ctx := context.Background()
+			h, mgr := newOpenAPITestHandler(t)
+			status, respBody := doMCPRequest(t, h.addMCPClient, fasthttp.MethodPost,
+				`{"name":"notes","connection_type":"http","connection_string":"https://mcp.example.com/mcp","auth_type":"headers","headers":{"X-Api-Key":"old"}}`, "", false)
+			require.Equal(t, fasthttp.StatusOK, status, respBody)
+			require.Len(t, mgr.added, 1)
+			id := mgr.added[0].ID
+			loadMCPClient(t, h, id)
+			row, err := h.store.ConfigStore.GetMCPClientByID(ctx, id)
+			require.NoError(t, err)
+			active := true
+			require.NoError(t, h.store.ConfigStore.CreateVirtualKey(ctx, &configtables.TableVirtualKey{ID: "vk-add", Name: "vk-add", Value: *schemas.NewSecretVar("sk-bf-vk-add"), IsActive: &active}))
+			governance := &reloadCountingGovernanceManager{}
+			h.governanceManager = governance
+
+			body := `{"vk_configs":[{"virtual_key_id":"vk-add","tools_to_execute":["*"]}]}`
+			if step == "client update" {
+				mgr.updateErr = savedNotLoadedError()
+				h.manager = withEvictions(mgr, &evictionLog{})
+			} else {
+				body = `{"headers":{"X-Api-Key":"new"},"vk_configs":[{"virtual_key_id":"vk-add","tools_to_execute":["*"]}]}`
+				h.manager = withEvictions(credentialsNotLoadedManager{mgr}, &evictionLog{})
+			}
+			var req fasthttp.Request
+			req.Header.SetMethod(fasthttp.MethodPut)
+			req.Header.SetContentType("application/json")
+			req.SetBodyString(body)
+			rctx := initCtx(&req)
+			rctx.SetUserValue("id", id)
+			h.updateMCPClient(rctx)
+
+			if step == "credential update" {
+				require.Len(t, mgr.reconnected, 1, "fixture check: the credential update ran")
+			}
+			granting, err := h.store.ConfigStore.GetVirtualKeyMCPConfigsByMCPClientID(ctx, row.ID)
+			require.NoError(t, err)
+			require.Len(t, granting, 1, "the virtual key assignment is saved")
+			assert.Equal(t, "vk-add", granting[0].VirtualKeyID)
+			assert.Equal(t, [][]string{{"vk-add"}}, governance.reloadedBatches, "the assigned key is reloaded")
+			assert.Equal(t, fasthttp.StatusInternalServerError, rctx.Response.StatusCode(), string(rctx.Response.Body()))
+			assert.Contains(t, string(rctx.Response.Body()), "MCP client updated in database but failed to reload in-memory state")
+			requireSingleAuditChange(t, rctx, "mcp_client.updated")
+		})
+	}
+}
+
 // =============================================================================
 // GET /api/mcp/library installed flag
 // =============================================================================
@@ -4141,6 +4212,102 @@ func TestCompleteMCPClientOAuth_BootstrapRollbackFailureIsNotRecordedAsBootstrap
 			var after map[string]any
 			require.NoError(t, json.Unmarshal(change.After, &after))
 			assert.Equal(t, "credentials_updated", after["outcome"], string(change.After))
+		})
+	}
+}
+
+// runtimeNotLoadedManager applies every runtime update of an MCP client, but reports the saved row
+// as not loaded into memory.
+type runtimeNotLoadedManager struct {
+	*verificationRecorder
+}
+
+// UpdateMCPClient reports the saved row as not loaded.
+func (m runtimeNotLoadedManager) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
+	return savedNotLoadedError()
+}
+
+// UpdateMCPClientCredentials reports the saved row as not loaded.
+func (m runtimeNotLoadedManager) UpdateMCPClientCredentials(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
+	return savedNotLoadedError()
+}
+
+// TestCompleteMCPClientOAuth_SavedButNotLoadedStillSettlesTheSignIn checks that an OAuth completion
+// whose client row is saved but not loaded into memory still runs the writes that settle the
+// sign-in: a client bootstrapped from config.json has its pending verification record cleared, a
+// per-user OAuth client with per_user_discovery on has the admin's sign-in deleted, a per-user OAuth
+// update with shared discovery stores everything verification found and hands it to the runtime,
+// and a shared OAuth update drops the pending client entry it came from. It then answers the
+// saved-but-not-loaded 500 with the completion recorded once.
+func TestCompleteMCPClientOAuth_SavedButNotLoadedStillSettlesTheSignIn(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		authType  schemas.MCPAuthType
+		bootstrap bool // the client row waits for its admin step; otherwise a pending entry updates it
+		reauth    bool // no pending entry either: a signed-in shared client completes a reauthorize
+		perUser   bool
+		outcome   string
+	}{
+		{name: "per-user OAuth bootstrap", authType: schemas.MCPAuthTypePerUserOauth, bootstrap: true, perUser: true, outcome: "bootstrap_verified"},
+		{name: "shared OAuth bootstrap", authType: schemas.MCPAuthTypeOauth, bootstrap: true, outcome: "bootstrap_verified"},
+		{name: "per-user OAuth update with shared discovery", authType: schemas.MCPAuthTypePerUserOauth, outcome: "credentials_updated"},
+		{name: "shared OAuth update", authType: schemas.MCPAuthTypeOauth, outcome: "credentials_updated"},
+		{name: "shared OAuth reauthorize", authType: schemas.MCPAuthTypeOauth, reauth: true, outcome: "reauthorized"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			h, recorder := newVerificationHandler(t, newVerificationRuntime(t))
+			oauthRow := &configtables.TableOauthConfig{
+				ID: "oauth-wiki", ClientID: schemas.NewSecretVar("bifrost"), TokenURL: "https://idp.invalid/token",
+				AuthorizeURL: "https://idp.invalid/authorize", RedirectURI: "http://localhost/api/oauth/callback", Status: "authorized",
+			}
+			require.NoError(t, h.store.ConfigStore.CreateOauthConfig(ctx, oauthRow))
+			client := &schemas.MCPClientConfig{
+				ID: "client-wiki", Name: "wiki", ConnectionType: schemas.MCPConnectionTypeHTTP,
+				ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp"), AuthType: tc.authType,
+				OauthConfigID: schemas.Ptr("oauth-wiki"), ToolsToExecute: []string{"*"}, PerUserDiscovery: schemas.Ptr(tc.perUser),
+			}
+			if tc.bootstrap {
+				client.PendingOAuthConfig, client.PendingVerification = &schemas.OAuth2Config{}, true
+			}
+			require.NoError(t, h.store.ConfigStore.CreateMCPClientConfig(ctx, client))
+			if !tc.bootstrap && !tc.reauth {
+				require.NoError(t, h.oauthHandler.StorePendingMCPClient("oauth-wiki", *client))
+			}
+			require.NoError(t, h.store.ConfigStore.CreateOauthToken(ctx, &configtables.TableMCPOauthToken{
+				ID: "token-admin", AuthMode: "shared", OauthConfigID: "oauth-wiki", Status: "active", AccessToken: "admin-token", TokenType: "Bearer",
+			}))
+			h.manager = withEvictions(runtimeNotLoadedManager{verificationRecorder: recorder}, &evictionLog{})
+
+			var req fasthttp.Request
+			req.Header.SetMethod(fasthttp.MethodPost)
+			rctx := initCtx(&req)
+			rctx.SetUserValue("id", "oauth-wiki")
+			h.completeMCPClientOAuth(rctx)
+
+			stored, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, "client-wiki")
+			require.NoError(t, err)
+			assert.False(t, stored.PendingVerification, "the client is no longer pending its admin step")
+			pending, err := h.oauthHandler.GetPendingMCPClient("oauth-wiki")
+			require.NoError(t, err)
+			assert.Nil(t, pending, "the pending client entry is dropped")
+			if tc.perUser {
+				staging, err := h.store.ConfigStore.GetSharedOauthTokenByConfigID(ctx, "oauth-wiki")
+				require.NoError(t, err)
+				assert.Nil(t, staging, "the admin's sign-in is deleted")
+			}
+			if tc.authType == schemas.MCPAuthTypePerUserOauth && !tc.perUser {
+				assert.Contains(t, stored.DiscoveredTools, "wiki-search", "the tool list is stored")
+				assert.Equal(t, "Search before you write.", stored.DiscoveredInstructions, "the rest of the discovery is stored")
+				assert.Len(t, stored.DiscoveredPrompts, 1, "the prompts are stored")
+				assert.Equal(t, []string{"client-wiki"}, recorder.toolsSet, "the runtime is handed the discovery")
+			}
+			assert.Equal(t, fasthttp.StatusInternalServerError, rctx.Response.StatusCode(), string(rctx.Response.Body()))
+			assert.Contains(t, string(rctx.Response.Body()), "in database but failed to reload in-memory state")
+			change := requireSingleAuditChange(t, rctx, "mcp_client.oauth_completed")
+			var after map[string]any
+			require.NoError(t, json.Unmarshal(change.After, &after))
+			assert.Equal(t, tc.outcome, after["outcome"], string(change.After))
 		})
 	}
 }

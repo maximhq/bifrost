@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -662,6 +663,18 @@ func requireRecordedOrNone(t *testing.T, changes []configstore.AuditChange, reco
 	}
 }
 
+// requireSavedNotLoaded asserts the one answer for a saved write memory could not follow: a 500
+// whose message is "<saved> in database but failed to reload in-memory state", carrying no error
+// text.
+func requireSavedNotLoaded(t *testing.T, ctx *fasthttp.RequestCtx, saved string) {
+	t.Helper()
+	requireStatus(t, ctx, fasthttp.StatusInternalServerError)
+	body := string(ctx.Response.Body())
+	if !strings.Contains(body, saved+" in database but failed to reload in-memory state") || strings.Contains(body, errCommitPointInjected.Error()) {
+		t.Fatalf("body = %s, want the saved-but-not-loaded answer for %q and no error text", body, saved)
+	}
+}
+
 func requireStatus(t *testing.T, ctx *fasthttp.RequestCtx, want int) {
 	t.Helper()
 	if got := ctx.Response.StatusCode(); got != want {
@@ -689,7 +702,7 @@ func TestCommitPoint_VirtualKeyUpdateRecordedWhenReloadFails(t *testing.T) {
 	ctx.SetUserValue("vk_id", vkID)
 	h.updateVirtualKey(ctx)
 
-	requireStatus(t, ctx, fasthttp.StatusInternalServerError)
+	requireSavedNotLoaded(t, ctx, "Virtual key updated")
 	change := requireCommitPointChange(t, ctx, "virtual_key.updated", "description", "second")
 	requireNoSecret(t, change, value)
 }
@@ -716,7 +729,7 @@ func TestCommitPoint_BudgetOverrideRecordedWhenReloadFails(t *testing.T) {
 	req.SetUserValue("budget_id", "budget-override")
 	h.updateVirtualKeyBudgetOverride(req)
 
-	requireStatus(t, req, fasthttp.StatusInternalServerError)
+	requireSavedNotLoaded(t, req, "Budget override updated")
 	change := requireCommitPointChange(t, req, "virtual_key.budget_override_updated", "override_mode", "cycles")
 	var after struct {
 		Amount    *float64 `json:"override_amount"`
@@ -751,6 +764,9 @@ func TestCommitPoint_TeamUpdate(t *testing.T) {
 			ctx.SetUserValue("team_id", "team-1")
 			h.updateTeam(ctx)
 			requireStatus(t, ctx, tc.status)
+			if tc.status == fasthttp.StatusInternalServerError {
+				requireSavedNotLoaded(t, ctx, "Team updated")
+			}
 			requireCommitPointChange(t, ctx, "team.updated", "name", "after")
 		})
 	}
@@ -772,6 +788,9 @@ func TestCommitPoint_CustomerUpdate(t *testing.T) {
 			ctx.SetUserValue("customer_id", "cust-audit")
 			h.updateCustomer(ctx)
 			requireStatus(t, ctx, tc.status)
+			if tc.status == fasthttp.StatusInternalServerError {
+				requireSavedNotLoaded(t, ctx, "Customer updated")
+			}
 			requireCommitPointChange(t, ctx, "customer.updated", "name", "Renamed Customer")
 		})
 	}
@@ -809,6 +828,14 @@ func TestCommitPoint_GovernanceCreates(t *testing.T) {
 				ctx := newTestRequestCtx(tc.body)
 				tc.create(h)(ctx)
 				requireStatus(t, ctx, status)
+				if fail {
+					requireSavedNotLoaded(t, ctx, map[string]string{
+						"virtual_key.created":  "Virtual key created",
+						"team.created":         "Team created",
+						"customer.created":     "Customer created",
+						"model_config.created": "Model config created",
+					}[tc.event])
+				}
 				change := requireCommitPointChange(t, ctx, tc.event, tc.field, tc.want)
 				if strings.Contains(string(change.After), `"value"`) {
 					t.Fatalf("after snapshot carries a key value: %s", change.After)
@@ -857,6 +884,9 @@ func TestCommitPoint_ModelConfigUpdate(t *testing.T) {
 			ctx.SetUserValue("mc_id", "mc-1")
 			h.updateModelConfig(ctx)
 			requireStatus(t, ctx, tc.status)
+			if tc.status == fasthttp.StatusInternalServerError {
+				requireSavedNotLoaded(t, ctx, "Model config updated")
+			}
 			requireCommitPointChange(t, ctx, "model_config.updated", "model_name", "gpt-4.1")
 		})
 	}
@@ -877,7 +907,7 @@ func TestCommitPoint_ProviderGovernanceRecordedWhenUsageResetFails(t *testing.T)
 	ctx.SetUserValue("provider_name", "openai")
 	h.updateProviderGovernance(ctx)
 
-	requireStatus(t, ctx, fasthttp.StatusInternalServerError)
+	requireSavedNotLoaded(t, ctx, "Provider governance updated")
 	change := requireCommitPointChange(t, ctx, "provider_governance.updated", "provider", "openai")
 	var after ProviderGovernanceResponse
 	if err := json.Unmarshal(change.After, &after); err != nil {
@@ -888,6 +918,93 @@ func TestCommitPoint_ProviderGovernanceRecordedWhenUsageResetFails(t *testing.T)
 	}
 }
 
+// TestCommitPoint_ProviderGovernanceAnswersSavedNotLoadedWhenReloadFails checks a provider
+// governance save whose in-memory reload fails records the change and answers the
+// saved-but-not-loaded 500, instead of answering success with memory behind the database.
+func TestCommitPoint_ProviderGovernanceAnswersSavedNotLoadedWhenReloadFails(t *testing.T) {
+	h, manager, store := newCommitPointGovernanceHandler(t)
+	if err := store.AddProvider(context.Background(), schemas.OpenAI, configstore.ProviderConfig{}); err != nil {
+		t.Fatalf("add provider: %v", err)
+	}
+	manager.fail = "ReloadModelConfig"
+	ctx := newTestRequestCtx(`{"budgets":[{"max_limit":10,"reset_duration":"1d"}]}`)
+	ctx.SetUserValue("provider_name", "openai")
+	h.updateProviderGovernance(ctx)
+
+	requireSavedNotLoaded(t, ctx, "Provider governance updated")
+	requireCommitPointChange(t, ctx, "provider_governance.updated", "provider", "openai")
+}
+
+// TestProviderGovernanceUpdateThatStoresNothingAnswersWhatIsStored checks that a provider
+// governance update leaving a provider with no budget and no rate limit, which stores nothing,
+// answers and records the provider as stored, with none of the request's settings.
+func TestProviderGovernanceUpdateThatStoresNothingAnswersWhatIsStored(t *testing.T) {
+	h, _, store := newCommitPointGovernanceHandler(t)
+	if err := store.AddProvider(context.Background(), schemas.OpenAI, configstore.ProviderConfig{}); err != nil {
+		t.Fatalf("add provider: %v", err)
+	}
+	ctx := newTestRequestCtx(`{"calendar_aligned":true}`)
+	ctx.SetUserValue("provider_name", "openai")
+	h.updateProviderGovernance(ctx)
+
+	requireStatus(t, ctx, fasthttp.StatusOK)
+	provider := "openai"
+	if _, err := store.GetModelConfig(context.Background(), configstoreTables.ModelConfigScopeGlobal, nil, configstoreTables.ModelConfigAllModels, &provider); !errors.Is(err, configstore.ErrNotFound) {
+		t.Fatalf("fixture check: expected nothing stored, got err=%v", err)
+	}
+	var body struct {
+		Provider ProviderGovernanceResponse `json:"provider"`
+	}
+	if err := json.Unmarshal(ctx.Response.Body(), &body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if want := (ProviderGovernanceResponse{Provider: "openai"}); !reflect.DeepEqual(body.Provider, want) {
+		t.Fatalf("answer = %s, want the provider with no governance", ctx.Response.Body())
+	}
+	change := requireSingleAuditChange(t, ctx, "provider_governance.updated")
+	var after ProviderGovernanceResponse
+	if err := json.Unmarshal(change.After, &after); err != nil {
+		t.Fatalf("decode after: %v", err)
+	}
+	if after.CalendarAligned {
+		t.Fatalf("after = %s, want calendar_aligned false as stored", change.After)
+	}
+}
+
+// failingVirtualMCPReloadManager fails every Virtual MCP reload, as a reload whose re-read ran out
+// of retries does.
+type failingVirtualMCPReloadManager struct{ GovernanceManager }
+
+// ReloadVirtualMCP reports that the definition was saved but not loaded.
+func (failingVirtualMCPReloadManager) ReloadVirtualMCP(context.Context, uint, ...livestore.RefreshOption) error {
+	return &lib.SavedNotAppliedError{Err: errCommitPointInjected}
+}
+
+// TestCommitPoint_VirtualMCPWritesAnswerSavedNotLoadedWhenReloadFails checks a Virtual MCP create
+// or update whose in-memory reload fails keeps the saved row, records the change and answers the
+// saved-but-not-loaded 500, instead of answering success with memory behind the database.
+func TestCommitPoint_VirtualMCPWritesAnswerSavedNotLoadedWhenReloadFails(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := setupPricingOverrideHandlerStore(t)
+	h := &VirtualMCPHandler{store: &lib.Config{ConfigStore: store}, governanceManager: failingVirtualMCPReloadManager{}, logger: &mockLogger{}}
+
+	create := newTestRequestCtx(`{"name":"research"}`)
+	h.createVirtualMCP(create)
+	requireSavedNotLoaded(t, create, "Virtual MCP created")
+	requireCommitPointChange(t, create, "virtual_mcp.created", "name", "research")
+	def, err := store.GetVirtualMCPByName(context.Background(), "research")
+	if err != nil {
+		t.Fatalf("the created definition is saved: %v", err)
+	}
+
+	update := runWithParams(h.updateVirtualMCP, `{"name":"renamed"}`, map[string]string{"id": strconv.FormatUint(uint64(def.ID), 10)})
+	requireSavedNotLoaded(t, update, "Virtual MCP updated")
+	requireCommitPointChange(t, update, "virtual_mcp.updated", "name", "renamed")
+	if _, err := store.GetVirtualMCPByName(context.Background(), "renamed"); err != nil {
+		t.Fatalf("the update is saved: %v", err)
+	}
+}
+
 func TestCommitPoint_PricingOverrideRecordedWhenUpsertFails(t *testing.T) {
 	h, manager, _ := newCommitPointGovernanceHandler(t)
 	manager.fail = "UpsertPricingOverride"
@@ -895,13 +1012,13 @@ func TestCommitPoint_PricingOverrideRecordedWhenUpsertFails(t *testing.T) {
 
 	create := newTestRequestCtx(body)
 	h.createPricingOverride(create)
-	requireStatus(t, create, fasthttp.StatusInternalServerError)
+	requireSavedNotLoaded(t, create, "Pricing override saved")
 	created := requireCommitPointChange(t, create, "pricing_override.created", "name", "Override")
 
 	update := newTestRequestCtx(`{"name":"Renamed","scope_kind":"global","match_type":"exact","pattern":"gpt-4.1","request_types":["chat_completion"],"patch":{"input_cost_per_token":2}}`)
 	update.SetUserValue("id", created.TargetID)
 	h.updatePricingOverride(update)
-	requireStatus(t, update, fasthttp.StatusInternalServerError)
+	requireSavedNotLoaded(t, update, "Pricing override saved")
 	requireCommitPointChange(t, update, "pricing_override.updated", "name", "Renamed")
 }
 
@@ -937,7 +1054,7 @@ func TestCommitPoint_ProviderKeyCreateRecordedWhenReadBackFails(t *testing.T) {
 	ctx.SetUserValue("provider", string(schemas.OpenAI))
 	h.createProviderKey(ctx)
 
-	requireStatus(t, ctx, fasthttp.StatusInternalServerError)
+	requireSavedNotLoaded(t, ctx, "Provider key created")
 	keys, err := store.GetProviderKeys(context.Background(), schemas.OpenAI)
 	if err != nil || len(keys) != 1 {
 		t.Fatalf("expected the key to be stored, got %+v %v", keys, err)
@@ -957,7 +1074,7 @@ func TestCommitPoint_ProviderKeyUpdateRecordedWhenReadBackFails(t *testing.T) {
 	ctx.SetUserValue("key_id", "key-1")
 	h.updateProviderKey(ctx)
 
-	requireStatus(t, ctx, fasthttp.StatusInternalServerError)
+	requireSavedNotLoaded(t, ctx, "Provider key updated")
 	change := requireCommitPointChange(t, ctx, "provider_key.updated", "name", "renamed-key")
 	requireNoSecret(t, change, oldSecret)
 	requireNoSecret(t, change, newSecret)
@@ -1056,6 +1173,48 @@ func TestCommitPoint_MCPClientUpdateRuntimeFailure(t *testing.T) {
 	}
 }
 
+// notLoadedUpdateMCPManager reports an MCP client update as saved but not loaded into memory, as an
+// update whose re-read ran out of retries does.
+type notLoadedUpdateMCPManager struct {
+	fakeMCPManagerVerifyOnly
+}
+
+// UpdateMCPClient reports the saved edit as not loaded.
+func (*notLoadedUpdateMCPManager) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
+	return &lib.SavedNotAppliedError{Err: errCommitPointInjected}
+}
+
+// TestCommitPoint_MCPClientUpdateKeepsTheEditWhenOnlyTheReloadFails checks an MCP client update
+// whose re-read into memory fails keeps the saved edit instead of writing the old row back, records
+// the change and answers the saved-but-not-loaded 500.
+func TestCommitPoint_MCPClientUpdateKeepsTheEditWhenOnlyTheReloadFails(t *testing.T) {
+	SetLogger(&mockLogger{})
+	existing := &schemas.MCPClientConfig{ID: "client-nl", Name: "nl_mcp", EndpointSlug: "nl-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone, ConnectionString: schemas.NewSecretVar("http://upstream.invalid/mcp")}
+	store := libtest.MCPClients(t, &lib.Config{
+		MCPConfig:    &schemas.MCPConfig{},
+		ClientConfig: &configstore.ClientConfig{},
+	}, existing)
+	cfgStore := &rollbackStore{}
+	store.ConfigStore = cfgStore
+	h := &MCPHandler{store: store, manager: &notLoadedUpdateMCPManager{}}
+
+	disabled := true
+	body, err := json.Marshal(MCPClientUpdateRequest{Disabled: &disabled})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.SetUserValue("id", existing.ID)
+	ctx.Request.SetBody(body)
+	h.updateMCPClient(ctx)
+
+	requireSavedNotLoaded(t, ctx, "MCP client updated")
+	if cfgStore.updates != 1 {
+		t.Fatalf("expected the write alone, with no rollback write, got %d writes", cfgStore.updates)
+	}
+	requireRecordedOrNone(t, liveAuditChanges(ctx), true, "mcp_client.updated")
+}
+
 // storedDiscoveryRollbackStore holds per_user_discovery on in the stored row and fails the rollback write.
 type storedDiscoveryRollbackStore struct {
 	rollbackStore
@@ -1129,7 +1288,7 @@ func TestCommitPoint_MCPClientDiscoveryFlipReadBackFailure(t *testing.T) {
 	ctx.SetUserValue("id", client.ID)
 	h.updateMCPClient(ctx)
 
-	requireStatus(t, ctx, fasthttp.StatusInternalServerError)
+	requireSavedNotLoaded(t, ctx, "MCP client updated")
 	change := requireCommitPointChange(t, ctx, "mcp_client.updated", "per_user_discovery", true)
 	var after map[string]any
 	if err := json.Unmarshal(change.After, &after); err != nil {
@@ -1214,6 +1373,25 @@ func TestCommitPoint_ProviderCreateRollback(t *testing.T) {
 	}
 }
 
+// TestCommitPoint_ProviderCreateKeepsTheRowWhenOnlyTheReloadFails checks a provider create whose
+// follow-up reload fails to load the saved row into memory keeps the provider instead of rolling
+// it back, records the change and answers the saved-but-not-loaded 500.
+func TestCommitPoint_ProviderCreateKeepsTheRowWhenOnlyTheReloadFails(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	cfg := libtest.WithProviders(t, &lib.Config{ClientConfig: &configstore.ClientConfig{}}, nil, nil)
+	h := &ProviderHandler{
+		config:  cfg,
+		manager: &mockProviderManager{reloadErr: &lib.SavedNotAppliedError{Err: errCommitPointInjected}},
+	}
+	ctx := newTestRequestCtx(string(commitPointProviderBody(t)))
+	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+	h.addProvider(ctx)
+
+	requireSavedNotLoaded(t, ctx, "Provider created")
+	requireCreatedProviderRecorded(t, ctx, cfg)
+}
+
 // newProviderRefreshFailingConfig saves providers to sqlite while its live store has no database to re-read them from.
 func newProviderRefreshFailingConfig(t *testing.T) *lib.Config {
 	t.Helper()
@@ -1246,6 +1424,7 @@ func TestCommitPoint_ProviderCreateRefreshFailure(t *testing.T) {
 	ctx := newTestRequestCtx(string(commitPointProviderBody(t)))
 	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
 	h.addProvider(ctx)
+	requireSavedNotLoaded(t, ctx, "Provider created")
 	requireCreatedProviderRecorded(t, ctx, cfg)
 }
 
@@ -1257,6 +1436,7 @@ func TestCommitPoint_ProviderUpsertRefreshFailure(t *testing.T) {
 	ctx.Request.Header.SetMethod(fasthttp.MethodPut)
 	ctx.SetUserValue("provider", "audit-openai")
 	h.updateProvider(ctx)
+	requireSavedNotLoaded(t, ctx, "Provider created")
 	requireCreatedProviderRecorded(t, ctx, cfg)
 }
 
@@ -1382,17 +1562,24 @@ func TestCommitPoint_ModelRouterWritesRecordedWhenServingFails(t *testing.T) {
 		handler fasthttp.RequestHandler
 		body    string
 		params  map[string]string
+		saved   string // the change the saved-but-not-loaded answer names; deletes answer their own way
 	}{
-		{"model_router.created", h.createModelRouter, routerBody("late", "Late"), nil},
-		{"model_router.updated", h.updateModelRouter, `{"name":"Renamed"}`, support},
-		{"model_router.targets_updated", h.setModelRouterTargets, `{"targets":[{"tier":"SIMPLE","provider":"openai","model":"gpt-4o-mini","weight":1}]}`, support},
-		{"model_router.routing_updated", h.setModelRouterRouting, `{"enabled":true,"priority":5}`, support},
-		{"model_router.reset", h.resetModelRouter, "", support},
-		{"model_router.deleted", h.deleteModelRouter, "", support},
+		{"model_router.created", h.createModelRouter, routerBody("late", "Late"), nil, "Model router created"},
+		{"model_router.updated", h.updateModelRouter, `{"name":"Renamed"}`, support, "Model router updated"},
+		{"model_router.targets_updated", h.setModelRouterTargets, `{"targets":[{"tier":"SIMPLE","provider":"openai","model":"gpt-4o-mini","weight":1}]}`, support, "Model router targets updated"},
+		{"model_router.routing_updated", h.setModelRouterRouting, `{"enabled":true,"priority":5}`, support, "Model router routing updated"},
+		{"model_router.reset", h.resetModelRouter, "", support, "Model router reset"},
+		{"model_router.deleted", h.deleteModelRouter, "", support, ""},
 	} {
 		t.Run(step.event, func(t *testing.T) {
 			ctx := runWithParams(step.handler, step.body, step.params)
 			requireStatus(t, ctx, fasthttp.StatusInternalServerError)
+			if step.saved != "" {
+				requireSavedNotLoaded(t, ctx, step.saved)
+				if strings.Contains(string(ctx.Response.Body()), manager.serveErr.Error()) {
+					t.Fatalf("body = %s, want no error text", ctx.Response.Body())
+				}
+			}
 			changes := liveAuditChanges(ctx)
 			if len(changes) != 1 || changes[0].EventName != step.event {
 				t.Fatalf("want one %s change, got %+v", step.event, changes)
@@ -1620,13 +1807,13 @@ func TestCommitPoint_RoutingRuleWritesRecordedWhenReloadFails(t *testing.T) {
 
 	createCtx := newTestRequestCtx(`{"name":"audit-rule","cel_expression":"true","targets":[{"provider":"openai","weight":1}]}`)
 	failing.createRoutingRule(createCtx)
-	requireStatus(t, createCtx, fasthttp.StatusInternalServerError)
+	requireSavedNotLoaded(t, createCtx, "Routing rule created")
 	created := requireCommitPointChange(t, createCtx, "routing_rule.created", "name", "audit-rule")
 
 	updateCtx := newTestRequestCtx(`{"name":"audit-rule-renamed","cel_expression":"true","targets":[{"provider":"openai","weight":1}]}`)
 	updateCtx.SetUserValue("rule_id", created.TargetID)
 	failing.updateRoutingRule(updateCtx)
-	requireStatus(t, updateCtx, fasthttp.StatusInternalServerError)
+	requireSavedNotLoaded(t, updateCtx, "Routing rule updated")
 	requireCommitPointChange(t, updateCtx, "routing_rule.updated", "name", "audit-rule-renamed")
 
 	successCtx := newTestRequestCtx(`{"name":"audit-rule-final","cel_expression":"true","targets":[{"provider":"openai","weight":1}]}`)
@@ -1849,7 +2036,7 @@ func TestCommitPoint_WebhookUpdate(t *testing.T) {
 	dropping := NewWebhookHandler(droppingReloadWebhookManager{configWebhookManager{config}}, config, nil)
 	missingCtx := newWebhookRequestCtx(body("audit-hook-missing"), map[string]string{"id": id})
 	dropping.updateWebhookEndpoint(missingCtx)
-	requireStatus(t, missingCtx, fasthttp.StatusInternalServerError)
+	requireSavedNotLoaded(t, missingCtx, "Webhook endpoint updated")
 	requireCommitPointChange(t, missingCtx, "webhook.updated", "name", "audit-hook-missing")
 }
 

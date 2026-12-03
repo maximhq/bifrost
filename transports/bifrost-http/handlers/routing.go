@@ -753,7 +753,8 @@ func (h *RoutingHandler) createRoutingRule(ctx *fasthttp.RequestCtx) {
 	lib.RecordAuditChange(ctx, "routing_rule.created", "routing_rule", rule.ID, rule.Name, nil, rule)
 	// Update in-memory store via manager callback
 	if err := h.manager.ReloadRoutingRule(ctx, rule.ID); err != nil {
-		SendError(ctx, 500, fmt.Sprintf("Failed to reload routing rule in memory: %v, please restart bifrost to sync with the database", err))
+		logger.Error("failed to reload routing rule %s after create: %v", rule.ID, err)
+		SendReloadFailure(ctx, "Routing rule created")
 		return
 	}
 	SendJSON(ctx, map[string]interface{}{
@@ -891,7 +892,8 @@ func (h *RoutingHandler) updateRoutingRule(ctx *fasthttp.RequestCtx) {
 	lib.RecordAuditChange(ctx, "routing_rule.updated", "routing_rule", rule.ID, rule.Name, before, rule)
 	// Update in-memory store via manager callback
 	if err := h.manager.ReloadRoutingRule(ctx, rule.ID); err != nil {
-		SendError(ctx, 500, fmt.Sprintf("Failed to reload routing rule in memory: %v, please restart bifrost to sync with the database", err))
+		logger.Error("failed to reload routing rule %s after update: %v", rule.ID, err)
+		SendReloadFailure(ctx, "Routing rule updated")
 		return
 	}
 	SendJSON(ctx, map[string]interface{}{
