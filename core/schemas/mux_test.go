@@ -3237,6 +3237,21 @@ func TestToChatMessages_KeepsReasoningOnlyTurn(t *testing.T) {
 	}
 }
 
+func TestToBifrostChatResponse_ReasoningOnlyOutput(t *testing.T) {
+	chatResp := (&BifrostResponsesResponse{
+		Status: Ptr(ResponsesResponseStatusCompleted),
+		Output: reasoningOnlyResponse(),
+	}).ToBifrostChatResponse()
+
+	if chatResp == nil || len(chatResp.Choices) != 1 {
+		t.Fatalf("expected one choice, got %#v", chatResp)
+	}
+	msg := chatResp.Choices[0].Message
+	if msg == nil || msg.ChatAssistantMessage == nil || msg.ChatAssistantMessage.Reasoning == nil || *msg.ChatAssistantMessage.Reasoning != "thinking" {
+		t.Fatalf("reasoning-only choice missing reasoning: %#v", msg)
+	}
+}
+
 func BenchmarkToChatMessagesReasoningOnly(b *testing.B) {
 	input := reasoningOnlyResponse()
 	for b.Loop() {

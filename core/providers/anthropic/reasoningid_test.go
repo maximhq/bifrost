@@ -652,7 +652,7 @@ func outputKinds(msgs []schemas.ResponsesMessage) []string {
 
 // A non-streaming response is converted to Responses and back before the client sees it
 // on /anthropic/v1/messages. Claude's thinking blocks must come back where it wrote them,
-// or replaying the turn is rejected as a modified thinking block (issue #9156).
+// or replaying the turn is rejected as a modified thinking block.
 func TestResponsesRoundTripKeepsInterleavedThinkingOrder(t *testing.T) {
 	ctx := &schemas.BifrostContext{}
 	resp := &AnthropicMessageResponse{
@@ -782,5 +782,43 @@ func BenchmarkToAnthropicResponsesResponseTrailingThinking(b *testing.B) {
 	converted := resp.ToBifrostResponsesResponse(ctx)
 	for b.Loop() {
 		ToAnthropicResponsesResponse(ctx, converted)
+	}
+}
+
+// Computer calls follow the same rule as function calls: a thinking run that arrives after
+// a computer call stays after it, so a signed interleaved turn replays unchanged.
+func TestToAnthropicResponsesResponseKeepsThinkingAfterComputerCall(t *testing.T) {
+	reasoning := func(sig string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			Type: schemas.Ptr(schemas.ResponsesMessageTypeReasoning),
+			Role: schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+			Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{
+				{Type: schemas.ResponsesOutputMessageContentTypeReasoning, Text: schemas.Ptr("think " + sig), Signature: schemas.Ptr(sig)},
+			}},
+		}
+	}
+	computerCall := func(id string) schemas.ResponsesMessage {
+		return schemas.ResponsesMessage{
+			ID:     schemas.Ptr(id),
+			Type:   schemas.Ptr(schemas.ResponsesMessageTypeComputerCall),
+			Status: schemas.Ptr("completed"),
+			ResponsesToolMessage: &schemas.ResponsesToolMessage{
+				CallID: schemas.Ptr(id),
+				ResponsesComputerToolCall: &schemas.ResponsesComputerToolCall{
+					Actions: []schemas.ResponsesComputerToolCallAction{{Type: "screenshot"}},
+				},
+			},
+		}
+	}
+	ctx := &schemas.BifrostContext{}
+	bifrostResp := &schemas.BifrostResponsesResponse{
+		Model:  "claude-opus-5-5",
+		Output: []schemas.ResponsesMessage{reasoning("sig-a"), computerCall("cu_1"), reasoning("sig-b"), computerCall("cu_2")},
+	}
+	back := ToAnthropicResponsesResponse(ctx, bifrostResp)
+
+	want := []string{"thinking:sig-a", "tool:cu_1", "thinking:sig-b", "tool:cu_2"}
+	if got := blockLabels(back.Content); !reflect.DeepEqual(got, want) {
+		t.Fatalf("block order = %v, want %v", got, want)
 	}
 }

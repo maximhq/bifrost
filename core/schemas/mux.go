@@ -1232,6 +1232,9 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 	if pendingReasoning.Len() > 0 || len(pendingReasoningDetails) > 0 {
 		if len(chatMessages) == 0 || chatMessages[len(chatMessages)-1].Role != ChatMessageRoleAssistant {
 			chatMessages = append(chatMessages, ChatMessage{Role: ChatMessageRoleAssistant})
+			if sources != nil {
+				*sources = append(*sources, -1)
+			}
 		}
 		last := &chatMessages[len(chatMessages)-1]
 		if last.ChatAssistantMessage == nil {
