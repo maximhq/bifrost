@@ -373364,10 +373364,20 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var body = JSON.parse(pm.request.body.raw);",
-                  "body.messages[1].content = JSON.parse(pm.collectionVariables.get('deferredCodeExecContent') || '[]');",
-                  "body.messages[2].content[0].tool_use_id = pm.collectionVariables.get('deferredCodeExecCallId') || 'missing';",
-                  "pm.request.body.raw = JSON.stringify(body);"
+                  "var callId = pm.collectionVariables.get('deferredCodeExecCallId') || 'missing';",
+                  "pm.request.body.raw = JSON.stringify({",
+                  "  model: 'anthropic/claude-opus-5-5',",
+                  "  max_tokens: 2048,",
+                  "  tools: [",
+                  "    { type: 'web_search_20260209', name: 'web_search', max_uses: 2 },",
+                  "    { name: 'get_weather', description: 'Get the weather for a city', input_schema: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } }",
+                  "  ],",
+                  "  messages: [",
+                  "    { role: 'user', content: \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\" },",
+                  "    { role: 'assistant', content: JSON.parse(pm.collectionVariables.get('deferredCodeExecContent') || '[]') },",
+                  "    { role: 'user', content: [{ type: 'tool_result', tool_use_id: callId, content: '12 C, cloudy' }] }",
+                  "  ]",
+                  "});"
                 ]
               }
             },
@@ -373427,11 +373437,22 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var body = JSON.parse(pm.request.body.raw);",
-                  "body.messages[1].content = JSON.parse(pm.collectionVariables.get('deferredCodeExecContent') || '[]');",
-                  "body.messages[2].content[0].tool_use_id = pm.collectionVariables.get('deferredCodeExecCallId') || 'missing';",
-                  "body.messages[3].content = JSON.parse(pm.collectionVariables.get('deferredCodeExecContent2') || '[]');",
-                  "pm.request.body.raw = JSON.stringify(body);"
+                  "var callId = pm.collectionVariables.get('deferredCodeExecCallId') || 'missing';",
+                  "pm.request.body.raw = JSON.stringify({",
+                  "  model: 'anthropic/claude-opus-5-5',",
+                  "  max_tokens: 2048,",
+                  "  tools: [",
+                  "    { type: 'web_search_20260209', name: 'web_search', max_uses: 2 },",
+                  "    { name: 'get_weather', description: 'Get the weather for a city', input_schema: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } }",
+                  "  ],",
+                  "  messages: [",
+                  "    { role: 'user', content: \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\" },",
+                  "    { role: 'assistant', content: JSON.parse(pm.collectionVariables.get('deferredCodeExecContent') || '[]') },",
+                  "    { role: 'user', content: [{ type: 'tool_result', tool_use_id: callId, content: '12 C, cloudy' }] },",
+                  "    { role: 'assistant', content: JSON.parse(pm.collectionVariables.get('deferredCodeExecContent2') || '[]') },",
+                  "    { role: 'user', content: 'Thanks. Summarize that in one sentence.' }",
+                  "  ]",
+                  "});"
                 ]
               }
             },
@@ -373864,10 +373885,20 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "var body = JSON.parse(pm.request.body.raw);",
-                  "body.messages[1].content = JSON.parse(pm.collectionVariables.get('deferredCodeExecAzureContent') || '[]');",
-                  "body.messages[2].content[0].tool_use_id = pm.collectionVariables.get('deferredCodeExecAzureCallId') || 'missing';",
-                  "pm.request.body.raw = JSON.stringify(body);"
+                  "var callId = pm.collectionVariables.get('deferredCodeExecAzureCallId') || 'missing';",
+                  "pm.request.body.raw = JSON.stringify({",
+                  "  model: 'azure/claude-opus-5',",
+                  "  max_tokens: 2048,",
+                  "  tools: [",
+                  "    { type: 'web_search_20260209', name: 'web_search', max_uses: 2 },",
+                  "    { name: 'get_weather', description: 'Get the weather for a city', input_schema: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } }",
+                  "  ],",
+                  "  messages: [",
+                  "    { role: 'user', content: \"What's the weather in Berlin, and any news? Do both in this single reply: call get_weather and search the web, issuing both calls before reading either result.\" },",
+                  "    { role: 'assistant', content: JSON.parse(pm.collectionVariables.get('deferredCodeExecAzureContent') || '[]') },",
+                  "    { role: 'user', content: [{ type: 'tool_result', tool_use_id: callId, content: '12 C, cloudy' }] }",
+                  "  ]",
+                  "});"
                 ]
               }
             },

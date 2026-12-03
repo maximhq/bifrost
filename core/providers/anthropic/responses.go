@@ -1334,6 +1334,14 @@ func (state *AnthropicResponsesStreamState) storeCodeExecOutputItem(outputIdx *i
 	cloned := *item
 	if item.ResponsesToolMessage != nil {
 		clonedToolMsg := *item.ResponsesToolMessage
+		if ci := clonedToolMsg.ResponsesCodeInterpreterToolCall; ci != nil {
+			clonedCI := *ci
+			clonedToolMsg.ResponsesCodeInterpreterToolCall = &clonedCI
+		}
+		if cec := clonedToolMsg.ResponsesCodeExecutionCall; cec != nil {
+			clonedCEC := *cec
+			clonedToolMsg.ResponsesCodeExecutionCall = &clonedCEC
+		}
 		cloned.ResponsesToolMessage = &clonedToolMsg
 	}
 	state.OutputItems[*outputIdx] = &cloned
