@@ -1069,6 +1069,10 @@ func (t *codexTurn) feed(kind string, data []byte, headers map[string]string) {
 		StatusCode: fasthttp.StatusOK,
 		Headers:    headers,
 		Body:       chunk,
+		// The ID the turn's response has named so far. A turn that is interrupted or loses its
+		// connection ends in an error with no final chunk, so the chunks are the only place the
+		// pipeline can read it from. observe sets it before feeding the event that names it.
+		ResponseID: t.responseID,
 		ExtraFields: schemas.BifrostResponseExtraFields{
 			ChunkIndex:              t.chunks,
 			Latency:                 now.Sub(t.last).Milliseconds(),

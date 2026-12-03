@@ -162,12 +162,11 @@ func TestStreamPassthrough_ForwardedChunksCarryResponseIDBeforeHangup(t *testing
 	const first = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_abc123\"}}\n\n"
 	const second = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n"
 	for _, tc := range []struct {
-		name       string
-		hangUpAt   int
-		wantChunks []string
+		name        string
+		hangUpAfter string // the client hangs up once it has received this whole event
 	}{
-		{name: "cut off after the chunk that named the response", hangUpAt: 1, wantChunks: []string{"resp_abc123"}},
-		{name: "cut off after a later chunk", hangUpAt: 2, wantChunks: []string{"resp_abc123", "resp_abc123"}},
+		{name: "cut off after the event that named the response", hangUpAfter: first},
+		{name: "cut off after a later event", hangUpAfter: second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sendSecond := make(chan struct{})
@@ -194,7 +193,11 @@ func TestStreamPassthrough_ForwardedChunksCarryResponseIDBeforeHangup(t *testing
 			req, resp := streamGet(t, BuildStreamingClient(srv.client(5*time.Second)), "POST")
 			defer fasthttp.ReleaseRequest(req)
 
-			var forwardedIDs []string
+			// A read may return part of a frame, so chunks are not assumed to line up with events.
+			// What must hold: once the bytes forwarded so far include the whole response.created
+			// event, the chunk that completed it, and every chunk after, carries the ID.
+			var forwarded strings.Builder
+			var idsAfterEvent []string
 			var finals, errs int
 			runner := func(_ *schemas.BifrostContext, r *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 				switch {
@@ -203,7 +206,10 @@ func TestStreamPassthrough_ForwardedChunksCarryResponseIDBeforeHangup(t *testing
 				case r != nil && r.PassthroughResponse != nil && r.PassthroughResponse.Body == nil:
 					finals++
 				case r != nil && r.PassthroughResponse != nil:
-					forwardedIDs = append(forwardedIDs, r.PassthroughResponse.ResponseID)
+					forwarded.Write(r.PassthroughResponse.Body)
+					if strings.Contains(forwarded.String(), first) {
+						idsAfterEvent = append(idsAfterEvent, r.PassthroughResponse.ResponseID)
+					}
 				}
 				return r, err
 			}
@@ -222,15 +228,19 @@ func TestStreamPassthrough_ForwardedChunksCarryResponseIDBeforeHangup(t *testing
 
 			done := make(chan struct{})
 			go func() {
-				chunks := 0
+				var received strings.Builder
+				sentSecond := false
 				for chunk := range ch {
 					if chunk.BifrostPassthroughResponse == nil {
 						continue
 					}
-					chunks++
-					if chunks == tc.hangUpAt {
+					received.Write(chunk.BifrostPassthroughResponse.Body)
+					got := received.String()
+					switch {
+					case strings.Contains(got, tc.hangUpAfter):
 						cancel()
-					} else if chunks == 1 {
+					case strings.Contains(got, first) && !sentSecond:
+						sentSecond = true
 						close(sendSecond)
 					}
 				}
@@ -248,8 +258,13 @@ func TestStreamPassthrough_ForwardedChunksCarryResponseIDBeforeHangup(t *testing
 			if errs == 0 {
 				t.Fatal("expected the cancellation error to reach the post hooks")
 			}
-			if !slices.Equal(forwardedIDs, tc.wantChunks) {
-				t.Fatalf("forwarded chunk response IDs = %q, want %q", forwardedIDs, tc.wantChunks)
+			if len(idsAfterEvent) == 0 {
+				t.Fatal("no forwarded chunk completed the response.created event")
+			}
+			for i, id := range idsAfterEvent {
+				if id != "resp_abc123" {
+					t.Fatalf("chunk %d after the response was named carries ID %q, want %q", i, id, "resp_abc123")
+				}
 			}
 		})
 	}
