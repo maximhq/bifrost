@@ -937,6 +937,7 @@ type MCPClientCredentialsConfig struct {
 	AssertionAudience string     `json:"assertion_audience,omitempty"` // aud of the client assertion; empty: token_url
 	Scopes            []string   `json:"scopes,omitempty"`
 	Resource          *string    `json:"resource,omitempty"` // RFC 8707 resource indicator; nil: the server URL, "": omitted
+	Audience          string     `json:"audience,omitempty"` // non-standard audience parameter (Auth0); empty: not sent
 }
 
 // ClientAuth returns how Bifrost authenticates at the token endpoint.
@@ -1035,7 +1036,7 @@ func (c *MCPClientCredentialsConfig) Equal(o *MCPClientCredentialsConfig) bool {
 	return c.TokenURL == o.TokenURL && c.ClientID.Equals(o.ClientID) && c.ClientSecret.Equals(o.ClientSecret) &&
 		c.AuthMethod == o.AuthMethod && c.PrivateKey.Equals(o.PrivateKey) && c.KeyID == o.KeyID &&
 		c.SigningAlgorithm == o.SigningAlgorithm && c.AssertionAudience == o.AssertionAudience &&
-		slices.Equal(c.Scopes, o.Scopes) && resource(c.Resource) == resource(o.Resource)
+		slices.Equal(c.Scopes, o.Scopes) && resource(c.Resource) == resource(o.Resource) && c.Audience == o.Audience
 }
 
 // TargetChangedFrom reports whether c sends the credential somewhere other than
