@@ -805,6 +805,85 @@
               "description": "When content logging is disabled, offload the full content to object storage as hidden instead of dropping it. Hidden content is never served back through the API/UI — the database row stays metadata-only and is only readable with direct access to the storage bucket. Requires object storage to be configured on the logs store.",
               "default": false
             },
+            "objectStorageTags": {
+              "type": "object",
+              "description": "Tags on log objects in object storage, per log table (logs, mcp_logs, agent_logs, relay_logs). A table left out keeps its default tags; an empty list writes no tags. Each tag is {key, field} or {key, value}; values accept env.VAR_NAME. At most 10 per table. Maps to client.object_storage_tags.",
+              "properties": {
+                "logs": {
+                  "type": "array",
+                  "maxItems": 10,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "key": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "pattern": "\\S" }, { "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }], "not": { "pattern": "^\\s*[aA][wW][sS]:" } },
+                      "field": { "type": "string", "enum": ["provider", "model", "status", "object_type", "virtual_key_id", "virtual_key_name", "selected_key_id", "selected_key_name", "routing_rule_id", "routing_rule_name", "alias", "app", "stream", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
+                      "value": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }
+                    },
+                    "required": ["key"],
+                    "oneOf": [
+                      { "required": ["field"], "not": { "required": ["value"] } },
+                      { "required": ["value"], "not": { "required": ["field"] } }
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "mcp_logs": {
+                  "type": "array",
+                  "maxItems": 10,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "key": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "pattern": "\\S" }, { "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }], "not": { "pattern": "^\\s*[aA][wW][sS]:" } },
+                      "field": { "type": "string", "enum": ["tool_name", "server_label", "status", "virtual_key_id", "virtual_key_name", "app", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
+                      "value": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }
+                    },
+                    "required": ["key"],
+                    "oneOf": [
+                      { "required": ["field"], "not": { "required": ["value"] } },
+                      { "required": ["value"], "not": { "required": ["field"] } }
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "agent_logs": {
+                  "type": "array",
+                  "maxItems": 10,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "key": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "pattern": "\\S" }, { "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }], "not": { "pattern": "^\\s*[aA][wW][sS]:" } },
+                      "field": { "type": "string", "enum": ["agent_name", "operation", "record_kind", "status", "virtual_key_id", "virtual_key_name", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
+                      "value": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }
+                    },
+                    "required": ["key"],
+                    "oneOf": [
+                      { "required": ["field"], "not": { "required": ["value"] } },
+                      { "required": ["value"], "not": { "required": ["field"] } }
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "relay_logs": {
+                  "type": "array",
+                  "maxItems": 10,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "key": { "type": "string", "minLength": 1, "maxLength": 128, "allOf": [{ "pattern": "\\S" }, { "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }], "not": { "pattern": "^\\s*[aA][wW][sS]:" } },
+                      "field": { "type": "string", "enum": ["relay_name", "kind", "status", "method", "model", "app", "virtual_key_id", "virtual_key_name", "has_error", "date", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name", "business_unit_id", "business_unit_name", "project_id", "project_name"] },
+                      "value": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[\\p{L}\\p{N} +\\-=._:/@]*$" }
+                    },
+                    "required": ["key"],
+                    "oneOf": [
+                      { "required": ["field"], "not": { "required": ["value"] } },
+                      { "required": ["value"], "not": { "required": ["field"] } }
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
             "allowPerRequestContentStorageOverride": {
               "type": "boolean",
               "description": "Allow individual requests to override content storage via the x-bf-disable-content-logging header or context key, and to opt in to raw-byte persistence in logs via x-bf-store-raw-request-response. When false (default), the global disable_content_logging setting is authoritative and per-request storage overrides are ignored. Does not control sending raw bytes back to callers.",

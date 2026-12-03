@@ -426,6 +426,14 @@ bifrost:
     # object storage as hidden (DB row stays metadata-only, payload readable only via the bucket)
     # instead of dropping it. Requires storage.logsStore.objectStorage.enabled: true.
     # retainContentInObjectStorage: false
+    # objectStorageTags -- Tags on log objects in object storage, per table (logs, mcp_logs,
+    # agent_logs, relay_logs). A table left out keeps its default tags. Each tag sets a log
+    # field or a value; values accept env.VAR_NAME. At most 10 per table.
+    # objectStorageTags:
+    #   logs:
+    #     - { key: provider, field: provider }
+    #     - { key: team, value: platform }
+    #     - { key: env, value: env.DEPLOY_ENV }
     disableDbPingsInHealth: false
     dumpErrorsInConsoleLogs: false
     # Global webhook delivery settings; per-endpoint tuning lives on each bifrost.webhooks[] entry.
