@@ -447,3 +447,21 @@ func TestNetHTTPPoolTakesSharedTLSFromAProxiedExit(t *testing.T) {
 		t.Fatalf("targetTLS = %+v, want the exits' shared CA", targetTLS)
 	}
 }
+
+// A provider whose network_config.ca_cert_pem names an unset secret fails every request,
+// as a direct client does: a pool must not send them through its exits with default trust.
+func TestPoolFailsWhenNetworkTLSConfigIsInvalid(t *testing.T) {
+	exit := proxytest.NewHTTPRecorder(t, "a", "tcp4")
+	client := &fasthttp.Client{ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
+	client = ConfigureProxy(client, httpExitPool(schemas.PoolRoundRobin, exit), testLogger{})
+	client = ConfigureTLS(client, schemas.NetworkConfig{CACertPEM: schemas.NewSecretVar("env.BIFROST_POOL_TLS_TEST_UNSET_CA")}, testLogger{})
+	client = ConfigureDialer(client, false)
+
+	err := doPoolRequest(t.Context(), client, "http://pool-tls-target.example/")
+	if err == nil || !strings.Contains(err.Error(), "network_config.ca_cert_pem") {
+		t.Fatalf("err = %v, want the network_config.ca_cert_pem error", err)
+	}
+	if seen := len(exit.Seen()); seen != 0 {
+		t.Fatalf("exit saw %d requests, want none", seen)
+	}
+}

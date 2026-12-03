@@ -1458,6 +1458,10 @@ func ConfigureTLS(client *fasthttp.Client, networkConfig schemas.NetworkConfig, 
 	if err != nil {
 		logger.Error(err.Error())
 		client.Dial = dialErrorFunc(err.Error())
+		// A pool client sends every request through its exits' own dials, so they fail too.
+		if pool, ok := client.Transport.(*egressTransport); ok {
+			pool.wrapDials(func(fasthttp.DialFunc) fasthttp.DialFunc { return dialErrorFunc(err.Error()) })
+		}
 		return client
 	}
 	client.TLSConfig = tlsConfig

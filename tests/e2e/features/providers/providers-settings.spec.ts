@@ -304,8 +304,10 @@ test.describe("Provider Settings", () => {
       await expect(page.getByLabel("Proxy URL")).toBeHidden();
     };
 
-    // Mirrors SecretVar.IsRedacted: GET masks proxy URLs and credentials this way.
-    const isMasked = (value: unknown) => {
+    // Mirrors SecretVar.IsRedacted: GET returns each secret as {value, ...} with the value masked
+    // this way (a bare string is accepted too).
+    const isMasked = (secret: unknown) => {
+      const value = secret && typeof secret === "object" && "value" in secret ? secret.value : secret;
       if (typeof value !== "string" || value === "") return false;
       if (value.length <= 8) return /^\*+$/.test(value);
       if (value.length === 32 && value.slice(4, 28) === "*".repeat(24)) return true;
@@ -321,22 +323,19 @@ test.describe("Provider Settings", () => {
     };
 
     test.beforeEach(async ({ page }) => {
-      originalProxy = await getProxy(page);
+      // undefined until the stored proxy is read: afterEach then writes nothing back.
+      originalProxy = undefined;
+      const stored = await getProxy(page);
       // Once a test replaced the proxy, afterEach could only send the masked values back, which
       // would store the mask or drop the secret: leave such a proxy alone.
-      const masked = hasMaskedSecret(originalProxy);
-      if (masked) originalProxy = undefined;
+      const masked = hasMaskedSecret(stored);
       test.skip(masked, "the stored proxy carries values GET masks, so afterEach could not restore them");
+      originalProxy = stored;
     });
 
     // "No proxy" is restored as type none, which is what the proxy tab's remove button sends.
     test.afterEach(async ({ page }) => {
       if (originalProxy === undefined) return;
-      await putProxy(page, originalProxy ?? { type: "none" });
-    });
-
-    // "No proxy" is restored as type none, which is what the proxy tab's remove button sends.
-    test.afterEach(async ({ page }) => {
       await putProxy(page, originalProxy ?? { type: "none" });
     });
 
