@@ -273,6 +273,7 @@
             "minimaxai/minimax-m2-maas",
             "gemini-3.6-flash",
             "claude-fable-5-1",
+            "claude-fable-5-2",
             "gemini-3-pro-image",
             "gemini-3.7-flash",
             "gemini-3.1-flash-lite",
@@ -280,8 +281,15 @@
             "gemini-3.1-pro-preview",
             "gemini-3-flash-preview",
             "gemini-4-argon",
+            "gemini-4-carbon",
             "claude-opus-5-5",
-            "claude-sonnet-5-5"
+            "claude-sonnet-5-5",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra"
           ]
         },
         {
@@ -298,6 +306,7 @@
             "moonshotai/kimi-k2-thinking-maas",
             "minimaxai/minimax-m2-maas",
             "claude-fable-5-1",
+            "claude-fable-5-2",
             "claude-opus-5-5",
             "claude-sonnet-5-5"
           ]
@@ -320,11 +329,29 @@
             "gemini-3.1-pro-preview",
             "gemini-3-flash-preview",
             "gemini-4-argon",
+            "gemini-4-carbon",
             "gemini-3.7-flash-tier-priority"
           ],
           "aliases": {
             "gemini-3.7-flash-tier-priority": { "model_id": "gemini-3.7-flash", "service_tier": "priority" }
           }
+        },
+        {
+          "name": "Vertex Global (OpenAI)",
+          "vertex_key_config": {
+            "project_id": "env.VERTEX_PROJECT_ID",
+            "region": "global",
+            "auth_credentials": "env.VERTEX_CREDENTIALS"
+          },
+          "weight": 1,
+          "models": [
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra"
+          ]
         }
       ],
       "network_config": {
@@ -863,6 +890,10 @@
           "aliases": {
             "deepseek-v4-flash-anthropic": {
               "model_id": "deepseek-flash",
+              "use_anthropic_endpoints": true
+            },
+            "deepseek-v4-flash-served-anthropic": {
+              "model_id": "deepseek-v4-flash",
               "use_anthropic_endpoints": true
             },
             "deepseek-v4-pro-anthropic": {
