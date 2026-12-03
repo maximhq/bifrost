@@ -536,9 +536,11 @@ func matchesToolReference(requestedToolName, clientName, originalToolName string
 // findToolReference returns the index of the tool requestedToolName names, or
 // -1. Two raw names such as get-user and get_user share one canonical name, so
 // an identifier executeToolCode binds (see codemcp.CodeModeBindings) wins,
-// then an exact raw name, then the first loose match: a listed file or a
-// stub's name resolves to the tool it was shown for, and a bound alias to the
-// tool it calls.
+// then an exact raw name, then a callable name matched case-insensitively,
+// then the first loose match: a listed file or a stub's name resolves to the
+// tool it was shown for, in any case, and a bound alias to the tool it calls.
+// Callable names are lowercase and unique per server, so the case-insensitive
+// step names at most one tool, including a suffixed one such as get_user_2.
 func findToolReference(tools []schemas.ChatTool, requestedToolName, clientName string) int {
 	rawNames := make([]string, 0, len(tools))
 	for _, tool := range tools {
@@ -567,6 +569,12 @@ func findToolReference(tools []schemas.ChatTool, requestedToolName, clientName s
 		return match
 	case raw >= 0:
 		return raw
+	}
+	names := codemcp.CodeModeCallableNames(clientName, rawNames)
+	for i, tool := range tools {
+		if tool.Function != nil && strings.EqualFold(names[tool.Function.Name], requestedToolName) {
+			return i
+		}
 	}
 	return loose
 }

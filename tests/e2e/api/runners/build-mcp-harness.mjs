@@ -5946,13 +5946,11 @@ const INF84 = folder("INF-84 Ranked listToolFiles discovery", `Setup: dsa (send_
   createClient("INF-84", httpClient("inf-84-dsb", "dsb", "dsb", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register dsb as a code-mode client"),
   readConfig("INF-84"),
   putConfig("INF-84", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
-  listQuery("INF-84", "a query ranks the matching tools first, at most limit files", { query: "post a message to a chat channel", limit: 2 }, [A.custom("a lexical shortlist of two files, dsa's send_message first", [
+  listQuery("INF-84", "a query ranks the matching tools first, at most limit files", { query: "post a message to a chat channel", limit: 2 }, [A.custom("a lexical shortlist of exactly dsa's then dsb's send_message", [
     SHORTLIST,
-    "pm.expect(text, 'body: ' + pm.response.text()).to.match(/^# Ranked shortlist for this query \\(lexical match\\): \\d+ of \\d+ tools visible to this caller matched\\./);",
+    "pm.expect(text, 'body: ' + pm.response.text()).to.match(/^# Ranked shortlist for this query \\(lexical match\\): \\d+ of \\d+ tools visible to this caller matched\\.\\n# The discovery ranker was not used \\(it did not return a usable answer\\)\\./);",
     "pm.expect(text).to.include('# Not exhaustive: call listToolFiles without query for the complete listing.');",
-    "pm.expect(files.length).to.equal(2);",
-    "pm.expect(files[0]).to.equal('servers/dsa/send_message.pyi');",
-    "pm.expect(files).to.not.include('servers/dsa/create_issue.pyi');",
+    "pm.expect(files).to.eql(['servers/dsa/send_message.pyi', 'servers/dsb/send_message.pyi']);",
   ])]),
   listQuery("INF-84", "the shortlist covers only the clients the caller may see", { query: "send a message" }, [shortlistIs("# Ranked shortlist for this query (lexical match): 1 of 1 tools visible to this caller matched.", ["servers/dsb/send_message.pyi"])], [inc("clients", "dsb")]),
   listQuery("INF-84", "a query that is exactly a tool reference returns that tool", { query: "dsa.create_issue" }, [A.custom("one exact match", [
