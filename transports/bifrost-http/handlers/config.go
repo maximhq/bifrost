@@ -112,7 +112,7 @@ type ConfigManager interface {
 type ConfigHandler struct {
 	store         *lib.Config
 	configManager ConfigManager
-	saveMu        sync.Mutex // Serializes updateConfig from snapshot through publication
+	saveMu        sync.Mutex
 }
 
 // NewConfigHandler creates a new handler for configuration management.
@@ -332,8 +332,7 @@ type authConfigWithSetupToken struct {
 // Currently, it supports hot-reloading of the `drop_excess_requests` setting.
 // Note that settings like `prometheus_labels` cannot be changed at runtime.
 func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
-	// Overlapping saves would each snapshot the same live config and race its
-	// publication, so a later save could undo an earlier one.
+	// Serialize read-modify-write saves through publication.
 	h.saveMu.Lock()
 	defer h.saveMu.Unlock()
 
@@ -499,17 +498,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Snapshot the live config under the same lock used by reloads and runtime readers.
-	h.store.Mu.RLock()
-	currentSnapshot := *h.store.ClientConfig
-	currentSnapshot.A2APrivateAllowlist = slices.Clone(currentSnapshot.A2APrivateAllowlist)
-	h.store.Mu.RUnlock()
-	currentConfig := &currentSnapshot
-	// Build the update on an independent copy: the live config must not
-	// change until persistence succeeds, or a failed store write would leave
-	// memory ahead of the database. A shallow copy is enough because every
-	// edit below replaces a whole field; nothing mutates through the shared
-	// pointer or slice fields.
+	currentConfig, err := h.store.ConfigStore.GetClientConfig(ctx)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get client config from store: %v", err))
+		return
+	}
+	if currentConfig == nil {
+		currentConfig = &configstore.ClientConfig{EnforceVKObjectOwnership: true}
+	}
 	copied := *currentConfig
 	updatedConfig := &copied
 	before := lib.AuditSnapshot(currentConfig.Redacted())

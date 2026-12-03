@@ -48,7 +48,7 @@ The Bifrost integration tests use a centralized configuration system that routes
 
 The shared `config.json` trusts `localhost:8080` for generated SDK upload URLs. If you change the SDK endpoint, update `client.trusted_forwarded_hosts` to include the same hostname and port. The provider-harness CI runner adjusts its copy to the selected port.
 
-Synthetic-authority discovery tests use the separate `tests/integrations/forwarded-host/config.json` profile. Run that server separately from the ordinary SDK integration server; its `public.example.test:8443` authority is deliberately not the local SDK endpoint.
+Synthetic-authority discovery tests run in the hermetic MCP harness, which starts its own gateway and local upstreams. From the repository root, run `TESTS=AUTH-52,OAS-48,OAS-52 make run-mcp-harness-test`; no separate SDK integration profile is needed.
 
 ## 🚀 Features
 

@@ -65,6 +65,7 @@ harness_seed_app_dir "$APP_DIR"
 jq --arg authority "localhost:$PORT" \
   '.client.trusted_forwarded_hosts = [$authority]' \
   "$APP_DIR/config.json" > "$APP_DIR/config.json.tmp"
+mv "$APP_DIR/config.json.tmp" "$APP_DIR/config.json"
 
 # dbverify (on by default) asserts logged cost against the getbifrost.ai
 # datasheet. Point it at the app dir's sqlite logs DB explicitly - the Makefile's
@@ -154,24 +155,9 @@ run_harness() {
 
 echo ""
 echo "Running MCP trusted forwarded host discovery..."
-MCP_APP_DIR_REL="tmp/harness-forwarded-host-app"
-MCP_APP_DIR="$REPO_ROOT/$MCP_APP_DIR_REL"
-mkdir -p "$MCP_APP_DIR"
-cp "$REPO_ROOT/tests/integrations/forwarded-host/config.json" "$MCP_APP_DIR/config.json"
-harness_start_gateway "$MCP_APP_DIR" "$PORT" "$REPO_ROOT/tmp/bifrost-forwarded-host.log"
 MCP_EXIT=0
-make run-provider-harness-test \
-  CI=1 \
-  USE_INFISICAL=0 \
-  PARALLEL=0 \
-  PROVIDER=mcp \
-  FEATURE="307. MCP trusted forwarded host discovery" \
-  INCLUDE_PREVIEW=0 \
-  BASE_URL="$BASE_URL" \
-  APP_DIR="$MCP_APP_DIR_REL" \
-  DB_VERIFY=0 || MCP_EXIT=$?
-archive_attempt mcp
-harness_stop_gateway
+TESTS=AUTH-52,OAS-48,OAS-49,OAS-50,OAS-51,OAS-52,OAS-53,OAS-54,OAS-55,OAS-56,OAS-57,OAS-58,OAS-59,OAS-60 \
+  make run-mcp-harness-test BINARY="$HARNESS_BINARY" || MCP_EXIT=$?
 harness_start_gateway "$APP_DIR" "$PORT" "$SERVER_LOG"
 
 echo ""
@@ -271,7 +257,7 @@ if [ "$FINAL_ATTEMPT" -gt 0 ]; then
 fi
 
 if [ "$MCP_EXIT" -ne 0 ]; then
-  echo "MCP trusted forwarded host discovery failed (exit $MCP_EXIT). See tmp/harness-attempts/attempt-mcp/."
+  echo "MCP trusted forwarded host discovery failed (exit $MCP_EXIT). See tests/e2e/api/newman-reports/mcp-harness/."
   exit "$MCP_EXIT"
 fi
 

@@ -8711,6 +8711,10 @@ const docFields = () => A.custom("client_name Bifrost MCP Gateway, grant_types, 
 const AUTH52 = folder("AUTH-52 Bifrost's client metadata document", `Setup: no credential on the requests; first no mcp_external_client_url, then ${EXT_A}.`, [
   readConfig("AUTH-52"), extUrl("AUTH-52", null),
   docGet("AUTH-52", "on Bifrost's local http address", [docUnder("pm.variables.get('base_url')", "the base URL", "native"), docFields()]),
+  putConfig("AUTH-52", "setup: trust the public metadata authority", [
+    "cc.trusted_forwarded_hosts = (cc.trusted_forwarded_hosts || []).concat(['gw.example.test']);",
+    "cc.mcp_external_client_url = '';",
+  ], [A.status(200)]),
   docGet("AUTH-52", "with X-Forwarded-Proto https and Host gw.example.test", [docUnder(lit("https://gw.example.test"), "https://gw.example.test", "web"), docFields()], [{ key: "X-Forwarded-Proto", value: "https" }, { key: "Host", value: "gw.example.test" }]),
   extUrl("AUTH-52", EXT_A),
   docGet("AUTH-52", `with mcp_external_client_url ${EXT_A}, sent with Host gw.example.test`, [docUnder(lit(EXT_A), EXT_A, "web"), docFields()], [{ key: "Host", value: "gw.example.test" }]),

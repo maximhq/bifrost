@@ -1079,11 +1079,86 @@ func TestUpdateConfig_TrustedForwardedHosts(t *testing.T) {
 	require.Empty(t, persisted.TrustedForwardedHosts)
 }
 
+func TestUpdateConfig_OmittedFieldsUseDatabase(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	cfg.ClientConfig.TrustedForwardedHosts = []string{"revoked.example.com"}
+	cfg.ClientConfig.EnforceVKObjectOwnership = true
+	cfg.ClientConfig.MCPOpenAPIMaxSpecMB = 8
+	stored := *cfg.ClientConfig
+	stored.TrustedForwardedHosts = []string{"current.example.com"}
+	stored.EnforceVKObjectOwnership = false
+	stored.MCPOpenAPIMaxSpecMB = 64
+	stored.EnforceAuthOnInference = true
+	stored.BifrostURL = schemas.NewSecretVar("https://current.example.com")
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), &stored))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	ctx := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	h.updateConfig(ctx)
+	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	persisted, err := store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	assert.Equal(t, stored.TrustedForwardedHosts, persisted.TrustedForwardedHosts)
+	assert.False(t, persisted.EnforceVKObjectOwnership)
+	assert.Equal(t, 64, persisted.MCPOpenAPIMaxSpecMB)
+	assert.True(t, persisted.EnforceAuthOnInference)
+	assert.Equal(t, "https://current.example.com", persisted.BifrostURL.GetValue())
+	request := &fasthttp.RequestCtx{}
+	request.Request.SetHost("revoked.example.com")
+	assert.Empty(t, cfg.BuildBaseURL(request, ""), "an omitted authority list must not restore a revoked host")
+	request.Request.SetHost("current.example.com")
+	assert.Equal(t, "http://current.example.com", cfg.BuildBaseURL(request, ""))
+}
+
+type unavailableClientConfigStore struct{ configstore.ConfigStore }
+
+func (s unavailableClientConfigStore) GetClientConfig(context.Context) (*configstore.ClientConfig, error) {
+	return nil, errors.New("client config temporarily unavailable")
+}
+
+func TestUpdateConfig_ClientConfigReadFailureDoesNotWrite(t *testing.T) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(t)
+	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
+	cfg.ClientConfig.TrustedForwardedHosts = []string{"previous.example.com"}
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	cfg.ConfigStore = unavailableClientConfigStore{store}
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	ctx := putConfigCtx(`{"client_config":{"log_retention_days":8,"trusted_forwarded_hosts":["requested.example.com"]}}`)
+	h.updateConfig(ctx)
+	require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	assert.Contains(t, string(ctx.Response.Body()), "failed to get client config from store")
+	assert.Equal(t, []string{"previous.example.com"}, cfg.ClientConfig.TrustedForwardedHosts)
+	persisted, err := store.GetClientConfig(bgCtx())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"previous.example.com"}, persisted.TrustedForwardedHosts)
+}
+
+func BenchmarkUpdateConfig(b *testing.B) {
+	SetLogger(&mockLogger{})
+	store := newRealOAuth2Store(b)
+	cfg := newTestOAuth2Config(b, store, configtables.MCPServerAuthModeHeaders, false)
+	require.NoError(b, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	ctx := putConfigCtx(`{"client_config":{"log_retention_days":8}}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ctx.Response.Reset()
+		h.updateConfig(ctx)
+		if ctx.Response.StatusCode() != fasthttp.StatusOK {
+			b.Fatalf("status %d: %s", ctx.Response.StatusCode(), ctx.Response.Body())
+		}
+	}
+}
+
 type readBackClientConfigStore struct {
 	configstore.ConfigStore
 	failReads  int
 	reads      int
 	storedHost string
+	written    bool
 }
 
 func (s *readBackClientConfigStore) UpdateClientConfig(ctx context.Context, config *configstore.ClientConfig) error {
@@ -1091,12 +1166,16 @@ func (s *readBackClientConfigStore) UpdateClientConfig(ctx context.Context, conf
 	if s.storedHost != "" {
 		persisted.TrustedForwardedHosts = []string{s.storedHost}
 	}
-	return s.ConfigStore.UpdateClientConfig(ctx, &persisted)
+	if err := s.ConfigStore.UpdateClientConfig(ctx, &persisted); err != nil {
+		return err
+	}
+	s.written = true
+	return nil
 }
 
 func (s *readBackClientConfigStore) GetClientConfig(ctx context.Context) (*configstore.ClientConfig, error) {
 	s.reads++
-	if s.failReads > 0 {
+	if s.written && s.failReads > 0 {
 		s.failReads--
 		return nil, errors.New("client config temporarily unavailable")
 	}
@@ -1634,6 +1713,7 @@ func TestUpdateConfig_BrowserBaseURLChangeNeedsAdminSession(t *testing.T) {
 	SetLogger(&mockLogger{})
 	cfg := newTestOAuth2Config(t, newRealOAuth2Store(t), configtables.MCPServerAuthModeOAuth, false)
 	cfg.ClientConfig.OAuth2ServerConfig.BrowserBaseURL = schemas.NewSecretVar(testBrowserBase)
+	require.NoError(t, cfg.ConfigStore.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
 	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
 	put := func(browser string) *fasthttp.RequestCtx {
 		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"` + testIssuer + `","browser_base_url":"` + browser + `"}}}`)
@@ -1657,6 +1737,7 @@ func TestUpdateConfig_BrowserBaseURLChangeNeedsAdminSession(t *testing.T) {
 func TestUpdateConfig_AdditionalIssuers(t *testing.T) {
 	SetLogger(&mockLogger{})
 	cfg := withTunnelIssuer(newTestOAuth2Config(t, newRealOAuth2Store(t), configtables.MCPServerAuthModeOAuth, false))
+	require.NoError(t, cfg.ConfigStore.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
 	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
 	put := func(issuers string, bypassed bool) *fasthttp.RequestCtx {
 		ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"mcp_server_auth_mode":"oauth","oauth2_server_config":{"issuer_url":"` + testIssuer + `","additional_issuer_urls":` + issuers + `}}}`)
@@ -2023,6 +2104,7 @@ func TestUpdateConfig_CompatAllFlagsOffKeepsPluginLoaded(t *testing.T) {
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
 	cfg.ClientConfig.Compat = configstore.CompatConfig{ConvertTextToChat: true}
+	require.NoError(t, store.UpdateClientConfig(bgCtx(), cfg.ClientConfig))
 	cm := &recordingCompatConfigManager{}
 	h := &ConfigHandler{store: cfg, configManager: cm}
 
