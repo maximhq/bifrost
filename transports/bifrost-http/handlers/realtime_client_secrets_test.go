@@ -639,6 +639,10 @@ func (m *mockRealtimeMintingGovernancePlugin) IsMCPAllowedForUser(_ context.Cont
 	return false
 }
 
+func (m *mockRealtimeMintingGovernancePlugin) IsAgentAllowedForUser(_ context.Context, _, _ string) bool {
+	return false
+}
+
 func TestRealtimeClientSecretsEvaluateMintingGovernance_RequiresAccess(t *testing.T) {
 	t.Parallel()
 

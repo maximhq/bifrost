@@ -49,16 +49,19 @@ func ownedByCaller(authMode string, rowUserID *string, callerUserID string) bool
 	return authMode == string(schemas.MCPAuthModeUser) && callerUserID != "" && rowUserID != nil && *rowUserID == callerUserID
 }
 
+// OAuthTokenCacheEvictor drops a credential from the cached OAuth tokens on every node.
+type OAuthTokenCacheEvictor interface {
+	EvictOauthTokenCacheByID(ctx context.Context, tokenID string)
+}
+
 // revokeOAuthToken deletes a per-user OAuth credential with the pending
 // sign-ins for its binding, in one transaction, then evicts it on every node.
 // The sign-ins go even when the credential is already gone. A failed delete
 // leaves both, so the caller can retry.
-func revokeOAuthToken(ctx context.Context, store configstore.ConfigStore, cache MCPManager, tok *tables.TableMCPOauthToken) error {
+func revokeOAuthToken(ctx context.Context, store configstore.ConfigStore, cache OAuthTokenCacheEvictor, tok *tables.TableMCPOauthToken) error {
 	if err := store.DeleteOauthUserToken(ctx, tok); err != nil {
 		return fmt.Errorf("failed to delete credential: %w", err)
 	}
-	if cache != nil {
-		cache.EvictOauthTokenCacheByID(ctx, tok.ID)
-	}
+	cache.EvictOauthTokenCacheByID(ctx, tok.ID)
 	return nil
 }

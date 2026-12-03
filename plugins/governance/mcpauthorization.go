@@ -50,3 +50,10 @@ func mcpToolCallAllowed(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequ
 func (p *GovernancePlugin) IsMCPAllowedForUser(_ context.Context, _, _ string) bool {
 	return false
 }
+
+// IsAgentAllowedForUser reports whether userID may call the named agent. This
+// governance grants agents by virtual key only and knows no users, so it
+// allows none.
+func (p *GovernancePlugin) IsAgentAllowedForUser(_ context.Context, _, _ string) bool {
+	return false
+}

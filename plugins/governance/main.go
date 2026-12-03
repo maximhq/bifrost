@@ -114,6 +114,9 @@ type BaseGovernancePlugin interface {
 	// IsMCPAllowedForUser reports whether the user may call the MCP client named mcpClientName,
 	// so a dashboard surface can offer to connect their own credential to it.
 	IsMCPAllowedForUser(ctx context.Context, mcpClientName, userID string) bool
+	// IsAgentAllowedForUser reports whether the user may call the named agent,
+	// so a dashboard surface can offer to connect their own account to it.
+	IsAgentAllowedForUser(ctx context.Context, agentName, userID string) bool
 }
 
 // AttributeRoutingEmbeddingCostPlugin is an optional capability for governance
