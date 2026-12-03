@@ -469,9 +469,20 @@ It boots one gateway per log-store cell, because the store is read at boot only:
 | `sqlite+s3`, `postgres+s3` | Hybrid store over `lib/fake-s3.mjs` |
 | `sqlite+s3-exclude-types` | Hybrid, `relay` and `chat_completion` in `object_storage_exclude_request_types` |
 | `sqlite+s3-exclude-fields` | Hybrid, `request_body` in `object_storage_exclude_fields` |
+| `postgres+s3-multi-region` | Two gateways (`eu`, `us`) on one Postgres database, a fake S3 bucket each, listed as each other's `object_storage_peers` |
 
 Postgres cells need `POSTGRES_URL` (an admin connection; each cell gets a fresh database) and are
-skipped without it. Against each cell it runs:
+skipped without it.
+
+The `postgres+s3-multi-region` cell runs `run-multi-region-matrix.mjs` instead of the suites below. It
+is the cross-process twin of the `TestHybridMultiStore_*` tests in `framework/logstore`: a chat and a
+relay request are logged on one gateway, then read, listed and deleted through the other. The reads
+must return content only the origin object holds (an earlier chat turn, a relay body tail past the
+2 KiB database preview), the reader's bucket must stay empty, and the deletes must remove the objects
+from the origin bucket. Both directions run, and each gateway's startup log must not report its peer
+as unreachable. It needs `POSTGRES_URL` because the two processes share one logs database.
+
+Against every other cell it runs:
 
 - `run-content-logging-matrix.mjs`: every combination of client, virtual key, per-request
   header and OTel connector content settings. Each case sends an LLM request and a relay request
