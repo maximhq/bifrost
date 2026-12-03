@@ -93,3 +93,22 @@ test("upstream-zero-cost reports a zero usage.cost", async (t) => {
     .find((chunk) => chunk.usage);
   assert.equal(usage && usage.usage.cost, 0);
 });
+
+test("upstream-stall streams its first content chunk and then keeps the connection open", async (t) => {
+  const post = await startFixture(t);
+  const res = await post({ model: "upstream-stall~t1", messages: [{ role: "user", content: "hi" }], stream: true });
+  assert.equal(res.status, 200);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  while (!text.includes('"content":"hello"')) {
+    const { value, done } = await reader.read();
+    assert.equal(done, false, `the stream ended before its first content chunk: ${text}`);
+    text += decoder.decode(value, { stream: true });
+  }
+  assert.ok(!text.includes("[DONE]"), text);
+  // Nothing more arrives, and the connection stays open, for well past a request deadline in the harness.
+  const next = await Promise.race([reader.read().then(() => "data"), new Promise((r) => setTimeout(() => r("silent"), 1500))]);
+  assert.equal(next, "silent");
+  await reader.cancel();
+});

@@ -126,9 +126,9 @@ func TestOpenAIChatStreamUsageSSEFraming(t *testing.T) {
 	}
 }
 
-// A mid-stream provider error on the OpenAI integration's Responses routes must be
-// a typed "event: error" frame, the same framing the native /v1/responses handler
-// emits; chat streams keep bare data frames, and Anthropic keeps its own error event.
+// A mid-stream provider error on the OpenAI integration's Responses and image routes
+// must be a typed "event: error" frame, the same framing the native /v1 handlers
+// emit; chat streams keep bare data frames, and Anthropic keeps its own error event.
 func TestStreamErrorEventFramingPerRoute(t *testing.T) {
 	findRoute := func(routes []RouteConfig, method, path string) RouteConfig {
 		t.Helper()
@@ -159,6 +159,10 @@ func TestStreamErrorEventFramingPerRoute(t *testing.T) {
 		{"azure deployments chat", findRoute(openAIRoutes, "POST", "/openai/openai/deployments/{deploymentPath:*}"), schemas.ChatCompletionStreamRequest, "data: {", true, ""},
 		{"anthropic messages", findRoute(anthropicRoutes, "POST", "/anthropic/v1/messages"), schemas.ResponsesStreamRequest, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\"", false, ""},
 		{"azure deployments responses synthesized error", findRoute(openAIRoutes, "POST", "/openai/openai/deployments/{deploymentPath:*}"), "", "event: error\ndata: {", false, schemas.ResponsesStreamRequest},
+		{"openai image generation", findRoute(openAIRoutes, "POST", "/openai/v1/images/generations"), schemas.ImageGenerationStreamRequest, "event: error\ndata: {", false, ""},
+		{"openai image edit", findRoute(openAIRoutes, "POST", "/openai/v1/images/edits"), schemas.ImageEditStreamRequest, "event: error\ndata: {", false, ""},
+		{"openai image generation synthesized error", findRoute(openAIRoutes, "POST", "/openai/images/generations"), "", "event: error\ndata: {", false, schemas.ImageGenerationStreamRequest},
+		{"openai image edit synthesized error", findRoute(openAIRoutes, "POST", "/openai/images/edits"), "", "event: error\ndata: {", false, schemas.ImageEditStreamRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bifrostErr := &schemas.BifrostError{
@@ -184,6 +188,88 @@ func TestStreamErrorEventFramingPerRoute(t *testing.T) {
 			if tc.wantNoEvent {
 				require.NotContains(t, wire, "event:", "chat streams carry bare data frames: %q", wire)
 			}
+			require.NotContains(t, wire, "[DONE]")
+		})
+	}
+}
+
+// x-bf-request-timeout passing after the first chunk on an integration route: core's
+// forwarding closes the channel without the provider's timeout chunk, so the route must end
+// with its own error frame carrying request_timed_out, not [DONE].
+func TestStreamDeadlineAfterFirstChunkEndsWithTimeoutError(t *testing.T) {
+	route := func(routes []RouteConfig, method, path string) RouteConfig {
+		t.Helper()
+		for _, r := range routes {
+			if r.Method == method && r.Path == path {
+				return r
+			}
+		}
+		t.Fatalf("route %s %s not found", method, path)
+		return RouteConfig{}
+	}(CreateOpenAIRouteConfigs("/openai", &mockHandlerStore{}), "POST", "/openai/v1/chat/completions")
+
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(100*time.Millisecond))
+	defer ctx.Cancel()
+	stream := make(chan *schemas.BifrostStreamChunk, 1)
+	stream <- &schemas.BifrostStreamChunk{BifrostChatResponse: &schemas.BifrostChatResponse{
+		ID:     "chatcmpl-deadline",
+		Object: "chat.completion.chunk",
+		Model:  "gpt-4o-mini",
+		Choices: []schemas.BifrostResponseChoice{{
+			ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
+				Delta: &schemas.ChatStreamResponseChoiceDelta{Content: schemas.Ptr("partial answer")},
+			},
+		}},
+	}}
+	go func() {
+		<-ctx.Done()
+		close(stream)
+	}()
+
+	router := NewGenericRouter(nil, &mockHandlerStore{}, nil, nil, nil, bifrost.NewNoOpLogger())
+	httpCtx := &fasthttp.RequestCtx{}
+	router.handleStreaming(httpCtx, ctx, route, "", stream, ctx.Cancel)
+	body, err := io.ReadAll(httpCtx.Response.BodyStream())
+	require.NoError(t, err)
+	wire := string(body)
+	require.Contains(t, wire, "partial answer")
+	require.Contains(t, wire, string(schemas.RequestTimedOut), "wire stream: %q", wire)
+	require.NotContains(t, wire, "[DONE]", "a stream cut short by the deadline must not end as complete")
+}
+
+// An image stream on the OpenAI integration that the deadline ends gets the same typed
+// "event: error" frame as any other image stream error, not a bare data frame.
+func TestImageStreamDeadlineEndsWithTypedTimeoutError(t *testing.T) {
+	routes := CreateOpenAIRouteConfigs("/openai", &mockHandlerStore{})
+	for path, streamType := range map[string]schemas.RequestType{
+		"/openai/v1/images/generations": schemas.ImageGenerationStreamRequest,
+		"/openai/v1/images/edits":       schemas.ImageEditStreamRequest,
+	} {
+		t.Run(string(streamType), func(t *testing.T) {
+			var route RouteConfig
+			for _, r := range routes {
+				if r.Method == "POST" && r.Path == path {
+					route = r
+				}
+			}
+			require.Equal(t, path, route.Path, "route not found")
+
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(50*time.Millisecond))
+			defer ctx.Cancel()
+			stream := make(chan *schemas.BifrostStreamChunk)
+			go func() {
+				<-ctx.Done()
+				close(stream)
+			}()
+
+			router := NewGenericRouter(nil, &mockHandlerStore{}, nil, nil, nil, bifrost.NewNoOpLogger())
+			httpCtx := &fasthttp.RequestCtx{}
+			router.handleStreaming(httpCtx, ctx, route, streamType, stream, ctx.Cancel)
+			body, err := io.ReadAll(httpCtx.Response.BodyStream())
+			require.NoError(t, err)
+			wire := string(body)
+			require.True(t, strings.HasPrefix(wire, "event: error\ndata: {"), "wire stream: %q", wire)
+			require.Contains(t, wire, string(schemas.RequestTimedOut), "wire stream: %q", wire)
 			require.NotContains(t, wire, "[DONE]")
 		})
 	}
