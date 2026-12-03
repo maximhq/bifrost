@@ -26,8 +26,8 @@ type cachedUserToken struct {
 	expiresAt   *time.Time
 }
 
-// userTokenCache adapts a live-store cache to per-user MCP OAuth access-token
-// lookups: it owns the binding-key scheme, registers each entry under its
+// userTokenCache adapts a live-store cache to per-user OAuth access-token
+// lookups for MCP clients and agents: it owns the binding-key scheme, registers each entry under its
 // token row ID for targeted eviction (refresh, revoke, needs_reauth), treats
 // expired entries as misses via the validator so the database path keeps
 // every expiry and refresh decision, and provides the scoped bulk eviction
@@ -44,9 +44,8 @@ type userTokenCache struct {
 // userTokenCacheKey builds the cache key for a (mode, identity, target)
 // binding, plus an optional subject discriminator. The target is named by
 // kind and ID, so an MCP client and an agent sharing an ID never share an
-// entry; per-user OAuth tokens are always bound to an MCP client. identity is a
-// caller-asserted string (see the doc comment above) with no charset
-// restriction, so this goes through livestore.EncodeKey rather than a plain
+// entry. identity is a caller-asserted string (see the doc comment above)
+// with no charset restriction, so this goes through livestore.EncodeKey rather than a plain
 // separator join — see its doc comment for why a naive join lets an
 // identity value forge a component boundary and alias two distinct
 // bindings onto one cache entry.

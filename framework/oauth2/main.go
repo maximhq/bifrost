@@ -2557,11 +2557,11 @@ func (p *OAuth2Provider) EvictUserTokensByMCPClient(mcpClientID string) {
 	p.evictTarget(schemas.UpstreamKindMCPClient, mcpClientID)
 }
 
-// EvictUserTokensByAgent drops every token exchanged for the named agent,
-// across all auth modes and identities, with its held ID-JAG grants and
-// discovered upstream token endpoint. Used after the agent is updated,
-// reloaded or removed. Side-effect only and safe to call when the cache is
-// absent.
+// EvictUserTokensByAgent drops every cached token for the named agent,
+// exchanged or signed in per user, across all auth modes and identities,
+// with its held ID-JAG grants and discovered upstream token endpoint. Used
+// after the agent is updated, reloaded or removed. Side-effect only and safe
+// to call when the cache is absent.
 func (p *OAuth2Provider) EvictUserTokensByAgent(name string) {
 	if p == nil {
 		return
