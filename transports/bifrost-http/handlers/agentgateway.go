@@ -896,7 +896,7 @@ func (h *AgentGatewayHandler) refuseAgentTokenExchange(ctx *fasthttp.RequestCtx,
 			return true
 		}
 	}
-	if err := agent.ValidateTokenExchangeAuth(discoveryAuth, runtimeAuth, overridesAuth); err != nil {
+	if err := agent.ValidateCallerBoundAuth(discoveryAuth, runtimeAuth, overridesAuth); err != nil {
 		sendAgentGatewayError(ctx, fasthttp.StatusBadRequest, err.Error())
 		return true
 	}

@@ -20,11 +20,14 @@ type TokenExchanger interface {
 	EvictUserTokensByAgent(name string)
 }
 
-// tokenExchangeCall is the caller and agent a token_exchange runtime auth is
-// resolved for. Discovery passes the zero value, so it never exchanges.
-type tokenExchangeCall struct {
-	caller *schemas.BifrostContext
-	agent  *runtimeConfig
+// runtimeCall is the caller and agent a caller-bound runtime auth
+// (token_exchange, per_user_oauth) is resolved for, and the agent URL a
+// sign-in discovers its authorization server from. Discovery passes the zero
+// value, so it never uses a caller's credential.
+type runtimeCall struct {
+	caller      *schemas.BifrostContext
+	agent       *runtimeConfig
+	resourceURL string
 }
 
 // tokenExchangeTarget names the agent an exchanged token is scoped to. Agents
@@ -44,7 +47,7 @@ func (c *runtimeConfig) tokenExchangeTarget() schemas.TokenExchangeTarget {
 
 // exchangedAccessToken exchanges the caller's identity for a token for the
 // agent, reporting a failure as the native A2A error the caller can act on.
-func (m *Manager) exchangedAccessToken(call tokenExchangeCall) (string, error) {
+func (m *Manager) exchangedAccessToken(call runtimeCall) (string, error) {
 	if call.caller == nil || call.agent == nil {
 		return "", errors.New("token_exchange upstream auth applies only to runtime auth")
 	}
@@ -82,24 +85,34 @@ func (m *Manager) tokenExchangeError(agent *runtimeConfig, err error) error {
 	return a2a.NewError(a2a.ErrInternalError, fmt.Sprintf("token exchange for agent %s failed", agent.name))
 }
 
-// evictRejectedToken drops the caller's exchanged token for the agent when the
-// upstream answered 401, so the next request exchanges again. The request
-// itself is not retried.
-func (h *proxyRequestHandler) evictRejectedToken(ctx *schemas.BifrostContext, err error) {
-	if err == nil || h.manager.tokenExchanger == nil || h.config.runtimeAuth == nil || h.config.runtimeAuth.Type != schemas.MCPAuthTypeTokenExchange {
+// onUpstreamUnauthorized handles the upstream answering 401 to a call sent
+// with sentToken, the caller-bound bearer the gateway applied: an exchanged
+// token is dropped so the next request exchanges again, and a per-user token
+// is reported to the provider. The request itself is not retried.
+func (h *proxyRequestHandler) onUpstreamUnauthorized(ctx *schemas.BifrostContext, err error, sentToken string) {
+	auth := h.config.runtimeAuth
+	if err == nil || auth == nil {
 		return
 	}
 	var statusErr *upstreamHTTPStatusError
-	if errors.Is(err, a2a.ErrUnauthenticated) || errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized {
+	if !errors.Is(err, a2a.ErrUnauthenticated) && !(errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized) {
+		return
+	}
+	switch {
+	case auth.Type == schemas.MCPAuthTypeTokenExchange && h.manager.tokenExchanger != nil:
 		h.manager.tokenExchanger.EvictExchangedToken(ctx, h.config.tokenExchangeTarget())
+	case auth.Type == schemas.MCPAuthTypePerUserOauth && h.manager.userOAuth != nil:
+		h.reportRejectedUserToken(ctx, sentToken)
 	}
 }
 
-// evictExchangedTokens drops every caller's exchanged token for the named
-// agent after its configuration changed or it was removed.
-func (m *Manager) evictExchangedTokens(name string) {
-	if m.tokenExchanger == nil {
-		return
+// evictCallerTokens drops every caller's token for the named agent, exchanged
+// or signed in with, after its configuration changed or it was removed.
+func (m *Manager) evictCallerTokens(name string) {
+	if m.tokenExchanger != nil {
+		m.tokenExchanger.EvictUserTokensByAgent(name)
 	}
-	m.tokenExchanger.EvictUserTokensByAgent(name)
+	if m.userOAuth != nil {
+		m.userOAuth.EvictUserTokensByAgent(name)
+	}
 }
