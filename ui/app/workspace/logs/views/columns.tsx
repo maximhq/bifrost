@@ -24,6 +24,7 @@ import {
 	DisplayLogEntry,
 	LLMUsage,
 	LogEntry,
+	LogSafeguards,
 	ResponsesMessage,
 	ResponsesMessageContentBlock,
 } from "@/lib/types/logs";
@@ -388,11 +389,21 @@ export function LogMessageCell({
 // fallback attempts linked by parent_request_id. A settled batch or video nests
 // its cost row the same way, so a chain under one is "linked", not "fallbacks".
 function chainSummary(log: LogEntry, count: number, t: TFunction<"observability">): string {
-	if (log.batch_debug || log.video_debug) return t("logs.tree.linkedCount", { count });
+	if (log.batch_debug || log.video_debug || log.safeguards?.requested) return t("logs.tree.linkedCount", { count });
 	return t("logs.tree.fallbackCount", { count });
 }
 
+export function safeguardStageLabel(
+	safeguards: LogSafeguards,
+	t: (key: "logs.tree.classificationStage" | "logs.tree.toolsReviewStage" | "logs.tree.safeguardsClassifier") => string,
+): string {
+	if (safeguards.stage === 1) return t("logs.tree.classificationStage");
+	if (safeguards.stage === 2) return t("logs.tree.toolsReviewStage");
+	return t("logs.tree.safeguardsClassifier");
+}
+
 function nestedRowLabel(log: DisplayLogEntry, t: TFunction<"observability">): string {
+	if (log.safeguards?.stage) return safeguardStageLabel(log.safeguards, t);
 	if (log.__rowKind === "session-member") {
 		return log.__turn != null ? t("logs.tree.turnNumber", { turn: log.__turn }) : t("logs.tree.turn");
 	}
@@ -624,7 +635,20 @@ export const createColumns = (
 									style={{ paddingLeft: TREE_TRUNK_X[depth - 1] + 8 }}
 								>
 									<TreeBranch log={log} opensChildren={false} />
-									<span className="truncate">{nestedRowLabel(log, t)}</span>
+									{log.safeguards?.stage ? (
+										<Tooltip>
+											<TooltipTrigger asChild>
+												<span className="cursor-help truncate" data-testid="logs-safeguard-stage-label">
+													{nestedRowLabel(log, t)}
+												</span>
+											</TooltipTrigger>
+											<TooltipContent sideOffset={6} className="max-w-xs">
+												{log.safeguards.stage === 1 ? t("logs.tree.classificationStageHelp") : t("logs.tree.toolsReviewStageHelp")}
+											</TooltipContent>
+										</Tooltip>
+									) : (
+										<span className="truncate">{nestedRowLabel(log, t)}</span>
+									)}
 								</div>
 							);
 						}
@@ -873,6 +897,9 @@ export const createColumns = (
 							<TooltipContent>{t("logs.tree.sessionTotalTooltip", { count: sessionCount + 1 })}</TooltipContent>
 						</Tooltip>
 					);
+				}
+				if (groupedView && row.original.safeguards?.requested && row.original.children_cost) {
+					return <LogCostCell cost={(row.original.cost ?? 0) + row.original.children_cost} />;
 				}
 				if (row.original.cost == null) {
 					const batchCost = row.original.batch_debug?.accounting?.cost;

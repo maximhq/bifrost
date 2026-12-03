@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "Auto mode classifier",
 		"title": "Providers",
 		"configuredProviders": "Configured Providers",
 		"selectProvider": "Select a provider",
