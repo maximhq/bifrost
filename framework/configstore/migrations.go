@@ -620,6 +620,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_object_storage_tags_json_column"}, run: migrationAddObjectStorageTagsJSONColumn},
 	{IDs: []string{"add_relay_routes_table"}, run: migrationAddRelayRoutesTable},
 	{IDs: []string{"add_relay_grant_routes_column"}, run: migrationAddRelayGrantRoutesColumn},
+	{IDs: []string{"widen_batch_jobs_id_and_batch_id"}, run: migrationWidenProviderJobIDColumns},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -14531,6 +14532,41 @@ func migrationWidenProviderJobColumns(ctx context.Context, db *gorm.DB, logger s
 		},
 		Rollback: func(*gorm.DB) error {
 			return fmt.Errorf("%s is non-rollbackable: narrowing the columns would cut stored relay job statuses and routes", migrationName)
+		},
+	})
+}
+
+// migrationWidenProviderJobIDColumns makes batch_jobs.id and batch_id TEXT, so a provider job id of any
+// length is tracked; both hold that id, and varchar(512) and varchar(255) refused long ones on
+// postgres. varchar to text is metadata-only on postgres (no rewrite, indexes kept); sqlite never
+// enforced the lengths, so it is left alone. An id too long for a postgres index entry still fails
+// the insert, which the job's log row reports.
+func migrationWidenProviderJobIDColumns(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "widen_batch_jobs_id_and_batch_id"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	return RunSingleMigration(ctx, nil, db, logger, &migrator.Migration{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			for _, column := range []string{"id", "batch_id"} {
+				if !tx.Migrator().HasColumn(&tables.TableProviderJob{}, column) {
+					continue
+				}
+				if err := tx.Exec(`ALTER TABLE batch_jobs ALTER COLUMN ` + column + ` TYPE TEXT`).Error; err != nil {
+					return fmt.Errorf("failed to widen batch_jobs.%s: %w", column, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("%s is non-rollbackable: narrowing the columns would cut stored job ids", migrationName)
 		},
 	})
 }

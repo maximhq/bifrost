@@ -256,16 +256,10 @@ func jobSnapshotFor(cfg *schemas.RelayConfig, route schemas.RelayRouteConfig, ig
 	return string(data), nil
 }
 
-// maxRelayJobIDLength keeps the job row key (relay-job:{relay}:g{n}:{id}) within its column.
-const maxRelayJobIDLength = 160
-
 // validRelayJobID accepts printable ASCII without spaces, backslashes, ? or #, and no . or ..
 // path segment: the id is substituted into the poll path as is (an ARN keeps its slashes), so an
 // id the upstream returns must not be able to leave the configured path.
 func validRelayJobID(id string) bool {
-	if len(id) > maxRelayJobIDLength {
-		return false
-	}
 	for i := 0; i < len(id); i++ {
 		c := id[i]
 		if c <= ' ' || c >= 0x7f || c == '\\' || c == '?' || c == '#' {
@@ -937,7 +931,7 @@ func (route *compiledRoute) jobHandle(contentType string, body []byte) (*schemas
 		return nil, fmt.Errorf("the job id at %s is empty", route.job.IDPath)
 	}
 	if !validRelayJobID(id) {
-		return nil, fmt.Errorf("the job id at %s is not safe to poll with (%d bytes; printable ASCII, no spaces, \\, ?, # or . segments, at most %d bytes)", route.job.IDPath, len(id), maxRelayJobIDLength)
+		return nil, fmt.Errorf("the job id at %s is not safe to poll with (printable ASCII, no spaces, \\, ?, # or . segments)", route.job.IDPath)
 	}
 	return &schemas.RelayJobHandle{ID: id, IntervalSeconds: route.jobInterval, Params: route.jobParams, ReusedIDIsNewJob: route.job.ReusedIDIsNewJob, RouteKey: route.jobRouteKey}, nil
 }

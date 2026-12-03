@@ -2573,18 +2573,21 @@ export const statusChecks = folder("Async jobs: query, header, form, JSON and XM
     ],
   }),
   item({
-    name: "unsafe ids: a job id longer than 160 bytes is not tracked",
+    name: "long ids: a job id of 600 bytes is tracked and settles, as the job tables have no length cap",
     method: "POST",
-    url: "{{baseUrl}}/relay/{{relayGapJobs}}/v1/rest/jobs?tag={{relayReqId}}",
-    headers: { "x-request-id": "{{relayReqId}}", "Content-Type": "application/json" },
-    body: "{\"id\":\"jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj\"}",
+    url: "{{baseUrl}}/relay/{{relayGapJobs}}/v1/jobs2/start?tag={{relayReqId}}",
+    headers: { "x-request-id": "{{relayReqId}}", "x-kind": "path", "Content-Type": "application/json" },
+    body: "{\"id\":\"{{relayLongId}}\",\"finish_after_ms\":0,\"pages\":2}",
     pre: [
       ...mint("g117"),
+      "// The request id is random per run, so two runs in the same millisecond never share a job.",
+      "pm.variables.set('relayLongId', ('j'.repeat(600) + pm.variables.get('relayReqId')).slice(-600));",
     ],
     helpers: true,
     test: [
-      "expectStatus(200, 'unsafe id');",
-      "relayLog(function (row) { pm.test('unsafe id: billed its fee, with the row saying why the job was not tracked', function () { var dump = JSON.stringify(row); pm.expect(near(row.cost, 0.01), dump).to.be.true; pm.expect(row.job_status, dump).to.eql('untracked'); pm.expect(row.job_id === undefined || row.job_id === null, dump).to.be.true; pm.expect((row.job_debug || {}).outcome, dump).to.eql('untracked'); pm.expect((row.job_debug || {}).last_error || '', dump).to.include('not safe to poll'); }); });",
+      "expectStatus(200, 'long id');",
+      "relayLog(function (row) { pm.test('long id: billed its fee and opened the job under the full id', function () { var dump = JSON.stringify(row); pm.expect(near(row.cost, 0.01), dump).to.be.true; pm.expect(row.job_id, dump).to.eql(pm.variables.get('relayLongId')); pm.expect(row.job_status, dump).to.eql('started'); }); });",
+      "jobRows(pm.variables.get('relayLongId'), 1, function (logs) { pm.test('long id: the job was saved and settled under the full id', function () { var dump = JSON.stringify(logs); pm.expect(logs.length, dump).to.eql(1); pm.expect(logs[0].job_id, dump).to.eql(pm.variables.get('relayLongId')); }); });",
     ],
   }),
   item({

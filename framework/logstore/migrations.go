@@ -360,6 +360,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_tune_retention_autovacuum"}, run: migrationTuneRetentionAutovacuum},
 	{IDs: []string{"relay_logs_add_job_debug_widen_job_status"}, run: migrationRelayLogJobColumns},
 	{IDs: []string{"logs_add_object_store_id_column"}, run: migrationAddObjectStoreIDColumn},
+	{IDs: []string{"relay_logs_widen_job_id"}, run: migrationRelayLogWidenJobID},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -6257,6 +6258,32 @@ func migrationRelayLogJobColumns(ctx context.Context, db *gorm.DB, logger schema
 		},
 		Rollback: func(*gorm.DB) error {
 			return fmt.Errorf("relay_logs_add_job_debug_widen_job_status is non-rollbackable: dropping job_debug or narrowing job_status would lose recorded job details")
+		},
+	}})
+	return m.Migrate()
+}
+
+// migrationRelayLogWidenJobID makes relay_logs.job_id text, as batch_jobs keeps the id: an upstream
+// job id has no length cap, and one past 255 bytes failed the start and job rows' inserts on
+// Postgres, so the job never finished settling. varchar to text is metadata-only on Postgres (no
+// rewrite, index kept); SQLite does not enforce the length.
+func migrationRelayLogWidenJobID(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: "relay_logs_widen_job_id",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if tx.Dialector.Name() != "postgres" {
+				return nil
+			}
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			return tx.Exec("ALTER TABLE relay_logs ALTER COLUMN job_id TYPE TEXT").Error
+		},
+		Rollback: func(*gorm.DB) error {
+			return fmt.Errorf("relay_logs_widen_job_id is non-rollbackable: narrowing job_id would cut recorded job ids")
 		},
 	}})
 	return m.Migrate()
