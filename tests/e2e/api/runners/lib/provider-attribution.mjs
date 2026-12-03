@@ -43,6 +43,8 @@ export const MATCH_ORDER = [
   // After huggingface, whose router serves Baseten-hosted models; ahead of anthropic and
   // openai, which Baseten rows name through the /anthropic route and OpenAI-only fields.
   "baseten",
+  // Ahead of deepseek, whose name appears inside UncensoredLabs model ids.
+  "uncensoredlabs",
   "vertex",
   "azure",
   "bedrock_mantle",
