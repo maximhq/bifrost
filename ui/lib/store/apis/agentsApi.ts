@@ -33,9 +33,15 @@ export const agentsApi = baseApi.injectEndpoints({
 		}),
 
 		getAgentConnections: builder.query<GetAgentConnectionsResponse, AgentConnectionFilters>({
-			query: ({ agent, auth_mode, status, ...params }) => ({
+			query: ({ agent, auth_mode, status, user_id, ...params }) => ({
 				url: "/agents/connections",
-				params: { ...params, agent: agent?.join(","), auth_mode: auth_mode?.join(","), status: status?.join(",") },
+				params: {
+					...params,
+					agent: agent?.join(","),
+					auth_mode: auth_mode?.join(","),
+					status: status?.join(","),
+					user_id: user_id?.join(","),
+				},
 			}),
 			providesTags: ["AgentConnections"],
 		}),
