@@ -1403,6 +1403,74 @@ func TestVertexGeminiGCSAudioURLForwardedAsFileURI(t *testing.T) {
 		}
 	})
 
+	// System and developer messages keep only their text in the Gemini converter, so their audio
+	// is dropped like a tool result's. It must not be forwarded or typed either: an extensionless
+	// gs:// object in one of these messages cannot fail the request the way the same block in a
+	// user message does.
+	t.Run("system and developer audio is not forwarded", func(t *testing.T) {
+		const objectURL = "gs://bucket/audio/clip"
+		for _, role := range []schemas.ChatMessageRole{schemas.ChatMessageRoleSystem, schemas.ChatMessageRoleDeveloper} {
+			request := chatRequest("gemini-2.5-flash", objectURL, nil)
+			request.Input[0].Role = role
+			request.Input[0].Content.ContentBlocks = append([]schemas.ChatContentBlock{{
+				Type: schemas.ChatContentBlockTypeText,
+				Text: schemas.Ptr("You narrate clips."),
+			}}, request.Input[0].Content.ContentBlocks...)
+			request.Input = append(request.Input, schemas.ChatMessage{
+				Role: schemas.ChatMessageRoleUser,
+				Content: &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{
+					Type: schemas.ChatContentBlockTypeText,
+					Text: schemas.Ptr("Describe the clip."),
+				}}},
+			})
+
+			got, err := forwardGCSAudioChat(ctx, request)
+			if err != nil || got != request {
+				t.Fatalf("%s: got %#v, err = %v, want the same request and no error", role, got, err)
+			}
+			block := request.Input[0].Content.ContentBlocks[1]
+			if block.InputAudio == nil || block.File != nil {
+				t.Fatalf("%s: audio block rewritten: %#v", role, block)
+			}
+
+			// The converter keeps only the text, so the request still converts.
+			result, err := gemini.ToGeminiChatCompletionRequestWithImageURLSchemes(ctx, request, geminiImageURLSchemes...)
+			if err != nil {
+				t.Fatalf("%s: convert: %v", role, err)
+			}
+			if result.SystemInstruction == nil || len(result.SystemInstruction.Parts) != 1 ||
+				result.SystemInstruction.Parts[0].Text != "You narrate clips." {
+				t.Fatalf("%s: systemInstruction = %#v, want the text with the audio dropped", role, result.SystemInstruction)
+			}
+
+			// The inline batch pass takes the same message shape and must leave it alone too.
+			batchBody := map[string]interface{}{
+				"messages": []interface{}{
+					map[string]interface{}{
+						"role": string(role),
+						"content": []interface{}{
+							map[string]interface{}{"type": "text", "text": "You narrate clips."},
+							map[string]interface{}{
+								"type":        "input_audio",
+								"input_audio": map[string]interface{}{"url": objectURL},
+							},
+						},
+					},
+				},
+			}
+			forwarded, err := forwardGCSAudioBatchBody(batchBody, false)
+			if err != nil || !reflect.DeepEqual(forwarded, batchBody) {
+				t.Fatalf("%s batch: got %#v, err = %v, want the same body and no error", role, forwarded, err)
+			}
+		}
+
+		// The same block in a user message is the caller's input and still fails.
+		_, err := forwardGCSAudioChat(ctx, chatRequest("gemini-2.5-flash", objectURL, nil))
+		if err == nil || !providerUtils.IsInvalidRequestError(err) {
+			t.Fatalf("user: err = %v, want a 400", err)
+		}
+	})
+
 	t.Run("untouched", func(t *testing.T) {
 		for _, tc := range []struct{ model, url string }{
 			{"gemini-2.5-flash", "https://example.com/clip.wav"},

@@ -766,9 +766,14 @@ func chatInputForwardsGCSAudio(input []schemas.ChatMessage, isAnthropicFamily bo
 
 // chatMessageForwardsGCSAudio reports whether msg carries gs:// audio to forward.
 // Tool results are skipped: their media stays on the converter's text-placeholder
-// path, so a tool turn never fails on an audio URL it cannot type.
+// path, so a tool turn never fails on an audio URL it cannot type. System and
+// developer messages are skipped too: the Gemini converter keeps only their text.
 func chatMessageForwardsGCSAudio(msg schemas.ChatMessage, isAnthropicFamily bool) bool {
-	return msg.Role != schemas.ChatMessageRoleTool && msg.Content != nil &&
+	switch msg.Role {
+	case schemas.ChatMessageRoleTool, schemas.ChatMessageRoleSystem, schemas.ChatMessageRoleDeveloper:
+		return false
+	}
+	return msg.Content != nil &&
 		chatBlocksForwardGCSAudio(msg.Content.ContentBlocks, isAnthropicFamily)
 }
 
