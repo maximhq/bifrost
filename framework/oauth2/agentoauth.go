@@ -155,8 +155,9 @@ func (p *OAuth2Provider) preparedAgentClient(ctx context.Context, id, redirectUR
 // InitiateAgentUserOAuthFlow starts, or restarts in place, the sign-in of the
 // caller on ctx at the named agent's authorization server, preparing the
 // agent's client first when needed. The caller is a user or a virtual key, by
-// mode. It returns the Bifrost page the caller opens to sign in, and the
-// flow's ID.
+// mode. A sign-in already under way that has not expired is handed back as it
+// is, so a call the caller retries or polls while signing in does not undo it.
+// It returns the Bifrost page the caller opens to sign in, and the flow's ID.
 func (p *OAuth2Provider) InitiateAgentUserOAuthFlow(ctx context.Context, name string, spec AgentOAuthClientSpec, mode schemas.MCPAuthMode, origin string) (*schemas.OAuth2FlowInitiation, string, error) {
 	if mode != schemas.MCPAuthModeUser && mode != schemas.MCPAuthModeVK {
 		return nil, "", fmt.Errorf("an agent connection belongs to a user or a virtual key, not to auth mode %q", mode)
@@ -165,7 +166,7 @@ func (p *OAuth2Provider) InitiateAgentUserOAuthFlow(ctx context.Context, name st
 	if err != nil {
 		return nil, "", err
 	}
-	return p.initiateUserOAuthFlow(ctx, client.ID, schemas.AgentRef(name), spec.RedirectURI, mode, origin)
+	return p.initiateUserOAuthFlow(ctx, client.ID, schemas.AgentRef(name), spec.RedirectURI, mode, origin, true)
 }
 
 // GetAgentUserAccessToken returns the access token the identity signed in
