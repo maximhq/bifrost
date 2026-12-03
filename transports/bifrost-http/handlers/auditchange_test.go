@@ -1022,12 +1022,18 @@ func TestCommitPoint_PricingOverrideRecordedWhenUpsertFails(t *testing.T) {
 	requireCommitPointChange(t, update, "pricing_override.updated", "name", "Renamed")
 }
 
-// keyReadBackFailingStore commits key writes but fails the read-back that follows them.
+// keyReadBackFailingStore commits key writes but fails the read-back that follows them, with
+// readErr when it is set and errCommitPointInjected otherwise.
 type keyReadBackFailingStore struct {
 	configstore.ConfigStore
+	readErr error
 }
 
+// GetProviderKey fails every read of a key.
 func (s *keyReadBackFailingStore) GetProviderKey(context.Context, schemas.ModelProvider, string) (*configstoreTables.TableKey, error) {
+	if s.readErr != nil {
+		return nil, s.readErr
+	}
 	return nil, errCommitPointInjected
 }
 
@@ -1061,6 +1067,41 @@ func TestCommitPoint_ProviderKeyCreateRecordedWhenReadBackFails(t *testing.T) {
 	}
 	change := requireCommitPointChange(t, ctx, "provider_key.created", "name", "commit-key")
 	requireNoSecret(t, change, secret)
+}
+
+// TestCommitPoint_ProviderKeyWritesAnswerAKeyGoneOnReadBackAsNotFound checks a key write whose
+// read-back finds the key gone: it answers 404 as a read of the key does, after one read, and the
+// write's change is recorded.
+func TestCommitPoint_ProviderKeyWritesAnswerAKeyGoneOnReadBackAsNotFound(t *testing.T) {
+	key := schemas.Key{ID: "key-1", Name: "commit-key", Value: *schemas.NewSecretVar("sk-commit-point-gone-0123456789abcdef"), Weight: 1}
+	for _, tc := range []struct {
+		event string
+		body  string
+		keyID string
+	}{
+		{"provider_key.created", `{"name":"new-key","value":"sk-commit-point-new-0123456789abcdef","weight":1}`, ""},
+		{"provider_key.updated", `{"name":"renamed-key","weight":2}`, "key-1"},
+	} {
+		t.Run(tc.event, func(t *testing.T) {
+			h, _ := newKeyReadBackFailingHandler(t, key)
+			h.configStore.(*keyReadBackFailingStore).readErr = configstore.ErrNotFound
+			ctx := newTestRequestCtx(tc.body)
+			ctx.SetUserValue("provider", string(schemas.OpenAI))
+			if tc.keyID == "" {
+				h.createProviderKey(ctx)
+			} else {
+				ctx.SetUserValue("key_id", tc.keyID)
+				h.updateProviderKey(ctx)
+			}
+			requireStatus(t, ctx, fasthttp.StatusNotFound)
+			if body := string(ctx.Response.Body()); !strings.Contains(body, "Provider key not found") {
+				t.Fatalf("body = %s, want the key's not-found answer", body)
+			}
+			if changes := liveAuditChanges(ctx); len(changes) != 1 || changes[0].EventName != tc.event {
+				t.Fatalf("want one %s change, got %+v", tc.event, changes)
+			}
+		})
+	}
 }
 
 func TestCommitPoint_ProviderKeyUpdateRecordedWhenReadBackFails(t *testing.T) {
@@ -1254,22 +1295,55 @@ func TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsStoredDiscovery(t *testin
 	}
 }
 
-// readBackFailingMCPStore commits the client update and fails the read-back after it.
+// readBackFailingMCPStore commits the client update and fails the read-back after it, with readErr
+// when it is set and errCommitPointInjected otherwise.
 type readBackFailingMCPStore struct {
 	configstore.ConfigStore
 	updated bool
+	readErr error
 }
 
+// UpdateMCPClientConfig commits the update and arms the failing read-back.
 func (s *readBackFailingMCPStore) UpdateMCPClientConfig(ctx context.Context, id string, row *configstoreTables.TableMCPClient) error {
 	s.updated = true
 	return s.ConfigStore.UpdateMCPClientConfig(ctx, id, row)
 }
 
+// GetMCPClientConfigByID fails every read of a client once the update committed.
 func (s *readBackFailingMCPStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
 	if s.updated {
+		if s.readErr != nil {
+			return nil, s.readErr
+		}
 		return nil, errCommitPointInjected
 	}
 	return s.ConfigStore.GetMCPClientConfigByID(ctx, id)
+}
+
+// TestCommitPoint_MCPClientDiscoveryFlipReadBackFindsTheClientGone checks a committed
+// per_user_discovery flip whose read-back finds the client gone: it answers 404 as a read of the
+// client does, and the flip's change is recorded.
+func TestCommitPoint_MCPClientDiscoveryFlipReadBackFindsTheClientGone(t *testing.T) {
+	h, _ := newOpenAPITestHandler(t)
+	h.manager = withEvictions(h.manager, &evictionLog{})
+	client := headersNotesClient()
+	createSignInClient(t, h.store.ConfigStore, client, false)
+	loadMCPClient(t, h, client.ID)
+	h.store.ConfigStore = &readBackFailingMCPStore{ConfigStore: h.store.ConfigStore, readErr: configstore.ErrNotFound}
+
+	var req fasthttp.Request
+	req.Header.SetMethod(fasthttp.MethodPut)
+	req.Header.SetContentType("application/json")
+	req.SetBodyString(`{"per_user_discovery":true}`)
+	ctx := initCtx(&req)
+	ctx.SetUserValue("id", client.ID)
+	h.updateMCPClient(ctx)
+
+	requireStatus(t, ctx, fasthttp.StatusNotFound)
+	if body := string(ctx.Response.Body()); !strings.Contains(body, "MCP client not found") {
+		t.Fatalf("body = %s, want the client's not-found answer", body)
+	}
+	requireCommitPointChange(t, ctx, "mcp_client.updated", "per_user_discovery", true)
 }
 
 func TestCommitPoint_MCPClientDiscoveryFlipReadBackFailure(t *testing.T) {
@@ -1852,12 +1926,14 @@ func TestCommitPoint_ComplexityUpdateRecordedWhenReloadFails(t *testing.T) {
 	}
 }
 
-// skillReadBackFailStore commits skill writes and fails every read-back after the write.
+// skillReadBackFailStore commits skill writes and fails every read-back after the write, or only
+// the first one when failOnce is set.
 type skillReadBackFailStore struct {
 	configstore.ConfigStore
 	skill    *configstoreTables.TableSkill
 	getCalls int
 	failRead bool
+	failOnce bool
 }
 
 func (s *skillReadBackFailStore) GetSkillLean(context.Context, string) (*configstoreTables.TableSkill, error) {
@@ -1867,7 +1943,7 @@ func (s *skillReadBackFailStore) GetSkillLean(context.Context, string) (*configs
 
 func (s *skillReadBackFailStore) GetSkill(context.Context, string) (*configstoreTables.TableSkill, error) {
 	s.getCalls++
-	if s.failRead && s.getCalls > 1 {
+	if (s.failRead && s.getCalls > 1) || (s.failOnce && s.getCalls == 2) {
 		return nil, errCommitPointInjected
 	}
 	copied := *s.skill
@@ -1960,12 +2036,14 @@ func TestCommitPoint_VirtualMCPUpdateRecordedWhenKeyReadFails(t *testing.T) {
 	requireCommitPointChange(t, ctx, "virtual_mcp.updated", "name", "new-name")
 }
 
-// pluginCreateFailStore fails the rollback delete or the read-back after createPlugin commits.
+// pluginCreateFailStore fails the rollback delete or the read-back after a plugin write commits:
+// every read-back with failReadBack, only the first with failReadBackOnce.
 type pluginCreateFailStore struct {
 	configstore.ConfigStore
-	failDelete   bool
-	failReadBack bool
-	getCalls     int
+	failDelete       bool
+	failReadBack     bool
+	failReadBackOnce bool
+	getCalls         int
 }
 
 func (s *pluginCreateFailStore) DeletePlugin(ctx context.Context, name string, tx ...*gorm.DB) error {
@@ -1977,7 +2055,7 @@ func (s *pluginCreateFailStore) DeletePlugin(ctx context.Context, name string, t
 
 func (s *pluginCreateFailStore) GetPlugin(ctx context.Context, name string) (*configstoreTables.TablePlugin, error) {
 	s.getCalls++
-	if s.failReadBack && s.getCalls > 1 {
+	if (s.failReadBack && s.getCalls > 1) || (s.failReadBackOnce && s.getCalls == 2) {
 		return nil, errCommitPointInjected
 	}
 	return s.ConfigStore.GetPlugin(ctx, name)
@@ -2011,6 +2089,93 @@ func TestCommitPoint_PluginCreate(t *testing.T) {
 			h.createPlugin(ctx)
 
 			requireRecordedOrNone(t, liveAuditChanges(ctx), tc.wantRecorded, "plugin.created")
+		})
+	}
+}
+
+// proxyReadBackFailOnceStore commits proxy config writes and fails the first read after one.
+type proxyReadBackFailOnceStore struct {
+	configstore.ConfigStore
+	committed, failed bool
+}
+
+// UpdateProxyConfig commits the config and arms the failing read.
+func (s *proxyReadBackFailOnceStore) UpdateProxyConfig(ctx context.Context, config *configstoreTables.GlobalProxyConfig) error {
+	if err := s.ConfigStore.UpdateProxyConfig(ctx, config); err != nil {
+		return err
+	}
+	s.committed = true
+	return nil
+}
+
+// GetProxyConfig fails the first read after the write once, as a database that drops one query does.
+func (s *proxyReadBackFailOnceStore) GetProxyConfig(ctx context.Context) (*configstoreTables.GlobalProxyConfig, error) {
+	if s.committed && !s.failed {
+		s.failed = true
+		return nil, errCommitPointInjected
+	}
+	return s.ConfigStore.GetProxyConfig(ctx)
+}
+
+// TestCommitPoint_ReadBacksRetryAReadThatFailsOnce checks that a write whose read-back of the row it
+// committed fails once reads it again and answers as when the first read succeeds: a skill update or
+// version shift, a plugin create or update, and a proxy config save.
+func TestCommitPoint_ReadBacksRetryAReadThatFailsOnce(t *testing.T) {
+	SetLogger(&mockLogger{})
+	params := map[string]string{"id": "sk-1"}
+	skillStore := func() *skillReadBackFailStore {
+		return &skillReadBackFailStore{skill: &configstoreTables.TableSkill{ID: "sk-1", Name: "audit-skill", Description: "old", LatestVersion: "1.0.0"}, failOnce: true}
+	}
+	pluginBody := func(t *testing.T, body map[string]any) string {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		return string(encoded)
+	}
+	for _, tc := range []struct {
+		name       string
+		run        func(t *testing.T) *fasthttp.RequestCtx
+		wantStatus int
+	}{
+		{"skill update", func(t *testing.T) *fasthttp.RequestCtx {
+			h := &SkillsHandler{store: skillStore()}
+			return runWithParams(h.updateSkill, `{"description":"new","skill_md_body":"# body","version":"1.0.1"}`, params)
+		}, fasthttp.StatusOK},
+		{"skill version shift", func(t *testing.T) *fasthttp.RequestCtx {
+			h := &SkillsHandler{store: skillStore()}
+			return runWithParams(h.shiftVersion, `{"version":"1.0.1"}`, params)
+		}, fasthttp.StatusOK},
+		{"plugin create", func(t *testing.T) *fasthttp.RequestCtx {
+			store := &pluginCreateFailStore{ConfigStore: setupPricingOverrideHandlerStore(t), failReadBackOnce: true}
+			h := &PluginsHandler{manager: noopPluginManager{}, configStore: store}
+			ctx := newTestRequestCtx(pluginBody(t, map[string]any{"name": "audit-plugin", "enabled": false, "path": "/opt/bifrost/plugins/trusted.so"}))
+			ctx.Request.Header.SetMethod("POST")
+			h.createPlugin(ctx)
+			return ctx
+		}, fasthttp.StatusCreated},
+		{"plugin update", func(t *testing.T) *fasthttp.RequestCtx {
+			base := setupPricingOverrideHandlerStore(t)
+			if err := base.CreatePlugin(context.Background(), &configstoreTables.TablePlugin{Name: "otel", Enabled: true, Config: map[string]any{}}); err != nil {
+				t.Fatalf("seed plugin: %v", err)
+			}
+			h := &PluginsHandler{manager: noopPluginManager{}, configStore: &pluginCreateFailStore{ConfigStore: base, failReadBackOnce: true}}
+			ctx := newTestRequestCtx(`{"enabled":false,"config":{}}`)
+			ctx.Request.Header.SetMethod("PUT")
+			ctx.SetUserValue("name", "otel")
+			h.updatePlugin(ctx)
+			return ctx
+		}, fasthttp.StatusOK},
+		{"proxy config save", func(t *testing.T) *fasthttp.RequestCtx {
+			store := &proxyReadBackFailOnceStore{ConfigStore: setupPricingOverrideHandlerStore(t)}
+			h := &ConfigHandler{store: &lib.Config{ConfigStore: store}, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
+			ctx := newTestRequestCtx(`{"enabled":false,"type":"http","url":"http://proxy.example:8080"}`)
+			h.updateProxyConfig(ctx)
+			return ctx
+		}, fasthttp.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireStatus(t, tc.run(t), tc.wantStatus)
 		})
 	}
 }

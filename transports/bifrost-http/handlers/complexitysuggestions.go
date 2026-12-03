@@ -801,9 +801,8 @@ func (h *RoutingHandler) addModelRouterPhrases(ctx *fasthttp.RequestCtx) {
 	if !h.reloadModelRouter(ctx, routerID, "Model router updated") {
 		return
 	}
-	saved, err := h.configStore.GetModelRouter(ctx, routerID)
-	if err != nil {
-		sendModelRouterLoadError(ctx, routerID, err)
+	saved, ok := h.savedModelRouter(ctx, routerID, "Model router updated")
+	if !ok {
 		return
 	}
 	accepted := []string{}

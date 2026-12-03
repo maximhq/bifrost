@@ -8,6 +8,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -94,6 +95,23 @@ func (h *RoutingHandler) visibleModelRouter(path string, handler fasthttp.Reques
 func pathID(ctx *fasthttp.RequestCtx, name string) string {
 	id, _ := ctx.UserValue(name).(string)
 	return strings.TrimSpace(id)
+}
+
+// savedModelRouter reads a router back after its write committed and memory followed, retrying a
+// failed read within the request's deadline or the write budget, as a reload retries its re-read.
+// A read that keeps failing is logged and answered through sendReadBackFailure: a router no longer
+// found or one this version cannot read as reading the router answers it, any other failure with
+// the saved-but-not-loaded 500 for saved.
+func (h *RoutingHandler) savedModelRouter(ctx *fasthttp.RequestCtx, id, saved string) (*configstore.ModelRouter, bool) {
+	router, err := lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (*configstore.ModelRouter, error) {
+		return h.configStore.GetModelRouter(readCtx, id)
+	})
+	if err != nil {
+		logger.Error("failed to read back model router %s after its write: %v", id, err)
+		sendReadBackFailure(ctx, err, saved, func(err error) { sendModelRouterLoadError(ctx, id, err) })
+		return nil, false
+	}
+	return router, true
 }
 
 // sendModelRouterLoadError maps a failed router read to its status.
@@ -244,9 +262,8 @@ func (h *RoutingHandler) createModelRouter(ctx *fasthttp.RequestCtx) {
 	if !h.reloadModelRouter(ctx, router.ID, "Model router created") {
 		return
 	}
-	saved, err := h.configStore.GetModelRouter(ctx, router.ID)
-	if err != nil {
-		sendModelRouterLoadError(ctx, router.ID, err)
+	saved, ok := h.savedModelRouter(ctx, router.ID, "Model router created")
+	if !ok {
 		return
 	}
 	rec.SetAfter(saved)
@@ -316,9 +333,8 @@ func (h *RoutingHandler) updateModelRouter(ctx *fasthttp.RequestCtx) {
 	if !h.reloadModelRouter(ctx, id, "Model router updated") {
 		return
 	}
-	saved, err := h.configStore.GetModelRouter(ctx, id)
-	if err != nil {
-		sendModelRouterLoadError(ctx, id, err)
+	saved, ok := h.savedModelRouter(ctx, id, "Model router updated")
+	if !ok {
 		return
 	}
 	rec.SetAfter(saved)
@@ -395,9 +411,8 @@ func (h *RoutingHandler) resetModelRouter(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	// Read back with its targets and routing, which the reset keeps.
-	saved, err := h.configStore.GetModelRouter(ctx, id)
-	if err != nil {
-		sendModelRouterLoadError(ctx, id, err)
+	saved, ok := h.savedModelRouter(ctx, id, "Model router reset")
+	if !ok {
 		return
 	}
 	rec.SetAfter(saved)
@@ -532,9 +547,8 @@ func (h *RoutingHandler) setModelRouterTargets(ctx *fasthttp.RequestCtx) {
 		SendReloadFailure(ctx, "Model router targets updated")
 		return
 	}
-	saved, err := h.configStore.GetModelRouter(ctx, id)
-	if err != nil {
-		sendModelRouterLoadError(ctx, id, err)
+	saved, ok := h.savedModelRouter(ctx, id, "Model router targets updated")
+	if !ok {
 		return
 	}
 	rec.SetAfter(saved.Targets)
@@ -645,9 +659,8 @@ func (h *RoutingHandler) setModelRouterRouting(ctx *fasthttp.RequestCtx) {
 		SendReloadFailure(ctx, "Model router routing updated")
 		return
 	}
-	saved, err := h.configStore.GetModelRouter(ctx, id)
-	if err != nil {
-		sendModelRouterLoadError(ctx, id, err)
+	saved, ok := h.savedModelRouter(ctx, id, "Model router routing updated")
+	if !ok {
 		return
 	}
 	rec.SetAfter(saved.Routing)

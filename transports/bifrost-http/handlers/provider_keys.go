@@ -229,10 +229,10 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 
 	written := configstore.RedactedKey(key)
 	rec := lib.RecordAuditChange(ctx, "provider_key.created", "provider_key", written.ID, written.Name, nil, written)
-	redactedKey, err := h.redactedKeyOf(ctx, provider, key.ID)
+	redactedKey, err := h.readBackKey(ctx, provider, key.ID)
 	if err != nil {
 		logger.Error("failed to read back created provider key %s: %v", key.ID, err)
-		SendReloadFailure(ctx, "Provider key created")
+		sendReadBackFailure(ctx, err, "Provider key created", func(error) { sendProviderKeyNotFound(ctx) })
 		return
 	}
 
@@ -388,10 +388,10 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 
 	written := configstore.RedactedKey(mergedKey)
 	rec := lib.RecordAuditChange(ctx, "provider_key.updated", "provider_key", keyID, written.Name, before, written)
-	redactedKey, err := h.redactedKeyOf(ctx, provider, keyID)
+	redactedKey, err := h.readBackKey(ctx, provider, keyID)
 	if err != nil {
 		logger.Error("failed to read back updated provider key %s: %v", keyID, err)
-		SendReloadFailure(ctx, "Provider key updated")
+		sendReadBackFailure(ctx, err, "Provider key updated", func(error) { sendProviderKeyNotFound(ctx) })
 		return
 	}
 
@@ -555,6 +555,26 @@ func (h *ProviderHandler) providerKeys(ctx context.Context, provider schemas.Mod
 		return *list, nil
 	}
 	return nil, nil
+}
+
+// readBackKey reads a key back after its write committed, as redactedKeyOf does, retrying a failed
+// read within the request's deadline or the write budget, as a reload retries its re-read. A key
+// no longer found is not read again: it is returned as configstore.ErrNotFound, which
+// sendReadBackFailure answers with sendProviderKeyNotFound.
+func (h *ProviderHandler) readBackKey(ctx context.Context, provider schemas.ModelProvider, keyID string) (schemas.Key, error) {
+	return lib.ReadDBRowWithRetries(ctx, func(readCtx context.Context) (schemas.Key, error) {
+		key, err := h.redactedKeyOf(readCtx, provider, keyID)
+		if errors.Is(err, lib.ErrNotFound) {
+			return key, configstore.ErrNotFound
+		}
+		return key, err
+	})
+}
+
+// sendProviderKeyNotFound answers a request whose provider has no key with the requested ID, as
+// every key route answers it.
+func sendProviderKeyNotFound(ctx *fasthttp.RequestCtx) {
+	SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("Provider key not found: %v", lib.ErrNotFound))
 }
 
 // redactedKeyOf reads a provider's key with this ID as the keys API shows it, from the database

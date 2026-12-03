@@ -690,35 +690,6 @@ func (s *BifrostHTTPServer) refreshRows(ctx context.Context, refs []livestore.Re
 	return lib.RefreshLiveStore(ctx, live, refs, opts...)
 }
 
-// readDBRowWithRetries reads, from the config store rather than the live store, a row a write just
-// committed, for a reload. A read that fails with an error is retried livestore.DefaultWriteRetryWait
-// apart until ctx's deadline or, when it has none, for livestore.DefaultWriteRetryBudget, as the
-// reload's live-store refresh is. A missing row is returned at once; read handles waiting for a row
-// not readable yet. The write stands whatever this returns, so a failure is a
-// *lib.SavedNotAppliedError.
-func readDBRowWithRetries[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(livestore.DefaultWriteRetryBudget)
-	}
-	for {
-		row, err := read(ctx)
-		if err == nil {
-			return row, nil
-		}
-		if errors.Is(err, configstore.ErrNotFound) || ctx.Err() != nil || !time.Now().Add(livestore.DefaultWriteRetryWait).Before(deadline) {
-			return row, &lib.SavedNotAppliedError{Err: err}
-		}
-		timer := time.NewTimer(livestore.DefaultWriteRetryWait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return row, &lib.SavedNotAppliedError{Err: err}
-		case <-timer.C:
-		}
-	}
-}
-
 // evictVirtualKeyCaches drops the OAuth tokens, header credentials and per-user discoveries bound
 // to a key, after the key changed or was deleted.
 func (s *BifrostHTTPServer) evictVirtualKeyCaches(id string) {
@@ -728,7 +699,7 @@ func (s *BifrostHTTPServer) evictVirtualKeyCaches(id string) {
 }
 
 // ReloadVirtualKey brings a written virtual key into memory and returns its row. The row is read
-// first through readDBRowWithRetries, each read waiting while the row is not visible yet
+// first through lib.ReadDBRowWithRetries, each read waiting while the row is not visible yet
 // (lib.DBLookupMaxRetries reads, 2*lib.DBLookupDelay apart); the key is then refreshed in the
 // live store, which re-reads its budgets, rate limit and key-scoped model configs with it, so a
 // model config the write removed stops enforcing too, and the token, credential and discovery
@@ -741,7 +712,7 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opt
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
-	virtualKey, err := readDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableVirtualKey, error) {
+	virtualKey, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableVirtualKey, error) {
 		row, err := s.Config.ConfigStore.RetryOnNotFound(ctx, func(ctx context.Context) (any, error) {
 			return s.Config.ConfigStore.GetVirtualKey(ctx, id)
 		}, lib.DBLookupMaxRetries, 2*lib.DBLookupDelay)
@@ -925,7 +896,7 @@ func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...l
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
-	preloadedTeam, err := readDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableTeam, error) {
+	preloadedTeam, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableTeam, error) {
 		return s.Config.ConfigStore.GetTeam(ctx, id)
 	})
 	if err != nil {
@@ -974,7 +945,7 @@ func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts 
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
-	preloadedCustomer, err := readDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableCustomer, error) {
+	preloadedCustomer, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableCustomer, error) {
 		return s.Config.ConfigStore.GetCustomer(ctx, id)
 	})
 	if err != nil {
@@ -1046,7 +1017,7 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, op
 		readCtx, cancel = context.WithDeadline(readCtx, deadline)
 		defer cancel()
 	}
-	preloadedMC, err := readDBRowWithRetries(readCtx, func(ctx context.Context) (*tables.TableModelConfig, error) {
+	preloadedMC, err := lib.ReadDBRowWithRetries(readCtx, func(ctx context.Context) (*tables.TableModelConfig, error) {
 		// Each read is bounded on its own, so one that stalls ends even without a caller deadline.
 		ctx, cancel := context.WithTimeout(ctx, modelConfigReloadReadTimeout)
 		defer cancel()
@@ -1099,7 +1070,7 @@ func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas
 	}
 
 	// Load provider from DB
-	providerInfo, err := readDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableProvider, error) {
+	providerInfo, err := lib.ReadDBRowWithRetries(ctx, func(ctx context.Context) (*tables.TableProvider, error) {
 		return s.Config.ConfigStore.GetProvider(ctx, provider)
 	})
 	if err != nil {
