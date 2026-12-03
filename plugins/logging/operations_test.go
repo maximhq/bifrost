@@ -7655,3 +7655,99 @@ func TestRelayUntrackedJobMarksTheStartRow(t *testing.T) {
 	require.Equal(t, "started", *tracked.JobStatus)
 	require.Nil(t, tracked.JobDebugParsed)
 }
+
+// TestRealtimeTurnErrorsOnlyKeepsRawOffSuccessfulRows pins that a successful realtime turn on an
+// errors_only provider stores no raw payload, while its transcript is still built from the raw request.
+func TestRealtimeTurnErrorsOnlyKeepsRawOffSuccessfulRows(t *testing.T) {
+	plugin := &LoggerPlugin{}
+	result := &schemas.BifrostResponse{
+		ResponsesResponse: &schemas.BifrostResponsesResponse{
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.RealtimeRequest,
+				RawRequest:  `{"type":"conversation.item.input_audio_transcription.completed","transcript":"Hello."}`,
+				RawResponse: `{"type":"response.done"}`,
+			},
+		},
+	}
+	for _, tt := range []struct {
+		name       string
+		errorsOnly bool
+		status     string
+		wantStored bool
+	}{
+		{"all mode stores the turn", false, logStatusSuccess, true},
+		{"errors_only clears a successful turn", true, logStatusSuccess, false},
+		{"errors_only keeps a failed turn", true, logStatusError, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, true)
+			ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, tt.errorsOnly)
+
+			entry := &logstore.Log{Status: tt.status}
+			plugin.applyRealtimeOutputToEntry(entry, result, true, true)
+			applyLargePayloadPreviewsToEntry(ctx, entry, true)
+
+			if stored := entry.RawRequest != ""; stored != tt.wantStored {
+				t.Fatalf("raw request stored = %v (%q), want %v", stored, entry.RawRequest, tt.wantStored)
+			}
+			if stored := entry.RawResponse != ""; stored != tt.wantStored {
+				t.Fatalf("raw response stored = %v (%q), want %v", stored, entry.RawResponse, tt.wantStored)
+			}
+			if len(entry.InputHistoryParsed) != 1 {
+				t.Fatalf("len(InputHistoryParsed) = %d, want the user transcript in every mode", len(entry.InputHistoryParsed))
+			}
+		})
+	}
+}
+
+// TestApplyLargePayloadPreviewsToEntry_ErrorsOnlyMode pins that a provider in
+// raw_request_response_mode errors_only keeps the raw preview off successful rows.
+func TestApplyLargePayloadPreviewsToEntry_ErrorsOnlyMode(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		errorsOnly bool
+		status     string
+		wantStored bool
+	}{
+		{"all mode stores on success", false, logStatusSuccess, true},
+		{"errors_only skips success", true, logStatusSuccess, false},
+		{"errors_only stores on error", true, logStatusError, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, true)
+			ctx.SetValue(schemas.BifrostContextKeyCaptureRawErrorsOnly, tt.errorsOnly)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadRequestPreview, "request-preview")
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseMode, true)
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadResponsePreview, "response-preview")
+
+			entry := &logstore.Log{Status: tt.status}
+			applyLargePayloadPreviewsToEntry(ctx, entry, true)
+
+			if !entry.IsLargePayloadRequest || !entry.IsLargePayloadResponse {
+				t.Fatal("large payload flags must be set in every mode")
+			}
+			if stored := entry.RawRequest != ""; stored != tt.wantStored {
+				t.Fatalf("raw request stored = %v (%q), want %v", stored, entry.RawRequest, tt.wantStored)
+			}
+			if stored := entry.RawResponse != ""; stored != tt.wantStored {
+				t.Fatalf("raw response stored = %v (%q), want %v", stored, entry.RawResponse, tt.wantStored)
+			}
+
+			// Raw payloads already on the row (captured for a request that asked for them back)
+			// follow the same rule.
+			captured := &logstore.Log{Status: tt.status, RawRequest: "captured-request", RawResponse: "captured-response"}
+			ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, false)
+			ctx.SetValue(schemas.BifrostContextKeyLargeResponseMode, false)
+			applyLargePayloadPreviewsToEntry(ctx, captured, true)
+			if stored := captured.RawRequest != ""; stored != tt.wantStored {
+				t.Fatalf("captured raw request kept = %v, want %v", stored, tt.wantStored)
+			}
+			if stored := captured.RawResponse != ""; stored != tt.wantStored {
+				t.Fatalf("captured raw response kept = %v, want %v", stored, tt.wantStored)
+			}
+		})
+	}
+}

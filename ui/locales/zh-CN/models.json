@@ -143,7 +143,11 @@
 			"sendBackRawResponseHint": "可用请求头按请求覆盖：<code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "存储原始请求/响应",
 			"storeRawHelp": "将原始请求和响应载荷持久化到日志记录中。",
-			"storeRawHint": "可用请求头按请求覆盖：<code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "可用请求头按请求覆盖：<code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "应用范围",
+			"rawModeHelp": "选择上述原始请求/响应设置是应用于所有请求，还是仅应用于已到达提供商并失败的请求。",
+			"rawModeAll": "所有请求",
+			"rawModeErrorsOnly": "仅失败的请求"
 		},
 		"openaiConfig": "OpenAI 配置",
 		"network": {

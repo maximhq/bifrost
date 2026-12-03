@@ -4893,6 +4893,142 @@ func TestApplyRawCaptureSignals_RunsAfterPassthroughClear(t *testing.T) {
 	}
 }
 
+// TestApplyRawCaptureSignals_ErrorsOnlyMode pins that errors_only moves capture off the
+// success path and onto the error helpers, and that a later "all" attempt clears it.
+func TestApplyRawCaptureSignals_ErrorsOnlyMode(t *testing.T) {
+	tests := []struct {
+		name                                 string
+		config                               schemas.ProviderConfig
+		overrides                            map[schemas.BifrostContextKey]bool
+		wantReq, wantResp                    bool // captured on a successful attempt
+		wantReqOnError, wantRespOnError      bool // captured on a failed attempt
+		wantDropReq, wantDropResp, wantStore bool
+	}{
+		{
+			name:   "errors_only keeps a passthrough route's raw response on success",
+			config: schemas.ProviderConfig{RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			overrides: map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeyPassthroughOverridesPresent: true,
+				schemas.BifrostContextKeySendBackRawResponse:         true,
+			},
+			wantResp: true, wantRespOnError: true,
+		},
+		{
+			name:   "errors_only keeps header-requested sides on success",
+			config: schemas.ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			overrides: map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeyAllowPerRequestRawOverride: true,
+				schemas.BifrostContextKeySendBackRawRequest:         true,
+				schemas.BifrostContextKeySendBackRawResponse:        true,
+			},
+			wantReq: true, wantResp: true, wantReqOnError: true, wantRespOnError: true, wantStore: true,
+		},
+		{
+			name:   "errors_only ignores a header when per-request overrides are not allowed",
+			config: schemas.ProviderConfig{SendBackRawResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			overrides: map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeySendBackRawRequest: true,
+			},
+			wantRespOnError: true,
+		},
+		{
+			name:   "errors_only with a header turning a side off",
+			config: schemas.ProviderConfig{SendBackRawRequest: true, SendBackRawResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			overrides: map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeyAllowPerRequestRawOverride: true,
+				schemas.BifrostContextKeySendBackRawResponse:        false,
+			},
+			wantReqOnError: true,
+		},
+		{
+			name:    "all mode captures on every request",
+			config:  schemas.ProviderConfig{SendBackRawRequest: true, StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeAll},
+			wantReq: true, wantResp: true, wantReqOnError: true, wantRespOnError: true, wantDropResp: true, wantStore: true,
+		},
+		{
+			name:     "empty mode is all",
+			config:   schemas.ProviderConfig{SendBackRawResponse: true},
+			wantResp: true, wantRespOnError: true,
+		},
+		{
+			name:           "errors_only with store",
+			config:         schemas.ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			wantReqOnError: true, wantRespOnError: true, wantDropReq: true, wantDropResp: true, wantStore: true,
+		},
+		{
+			name:           "errors_only with send back request only",
+			config:         schemas.ProviderConfig{SendBackRawRequest: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+			wantReqOnError: true,
+		},
+		{
+			name:   "errors_only with every toggle off",
+			config: schemas.ProviderConfig{RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			for key, value := range tt.overrides {
+				ctx.SetValue(key, value)
+			}
+			applyRawCaptureSignals(ctx, &tt.config)
+			errorsOnly := tt.config.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly
+			for name, check := range map[string][2]bool{
+				"success raw request":  {providerUtils.ShouldSendBackRawRequest(ctx, false), tt.wantReq},
+				"success raw response": {providerUtils.ShouldSendBackRawResponse(ctx, false), tt.wantResp},
+				"error raw request":    {providerUtils.ShouldCaptureRawRequestOnError(ctx, false), tt.wantReqOnError},
+				"error raw response":   {providerUtils.ShouldCaptureRawResponseOnError(ctx, false), tt.wantRespOnError},
+			} {
+				if check[0] != check[1] {
+					t.Errorf("%s capture = %v, want %v", name, check[0], check[1])
+				}
+			}
+			for key, want := range map[schemas.BifrostContextKey]bool{
+				schemas.BifrostContextKeyCaptureRawErrorsOnly:      errorsOnly,
+				schemas.BifrostContextKeyDropRawRequestFromClient:  tt.wantDropReq,
+				schemas.BifrostContextKeyDropRawResponseFromClient: tt.wantDropResp,
+				schemas.BifrostContextKeyShouldStoreRawInLogs:      tt.wantStore,
+			} {
+				got, ok := ctx.Value(key).(bool)
+				if !ok || got != want {
+					t.Errorf("%s = %v (set=%v), want %v", key, got, ok, want)
+				}
+			}
+		})
+	}
+
+	// A fallback to an "all" provider on the same context must not inherit errors_only.
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	applyRawCaptureSignals(ctx, &schemas.ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly})
+	applyRawCaptureSignals(ctx, &schemas.ProviderConfig{StoreRawRequestResponse: true})
+	if errorsOnly, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawErrorsOnly).(bool); errorsOnly {
+		t.Error("RawErrorsOnly leaked from the previous attempt")
+	}
+	if !providerUtils.ShouldSendBackRawResponse(ctx, false) {
+		t.Error("success raw response capture = false, want true on the all-mode attempt")
+	}
+}
+
+func BenchmarkApplyRawCaptureSignals(b *testing.B) {
+	for _, bm := range []struct {
+		name   string
+		config schemas.ProviderConfig
+	}{
+		{"off", schemas.ProviderConfig{}},
+		{"all", schemas.ProviderConfig{StoreRawRequestResponse: true}},
+		{"errors_only", schemas.ProviderConfig{StoreRawRequestResponse: true, RawRequestResponseMode: schemas.RawRequestResponseModeErrorsOnly}},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				applyRawCaptureSignals(ctx, &bm.config)
+			}
+		})
+	}
+}
+
 // TestApplyProviderProxySignal_RewritesPerAttempt pins that each attempt publishes its
 // own provider's proxy, so a fallback from a proxied provider (Vertex behind a corporate
 // proxy) to a directly reachable one (Bedrock over a VPC endpoint) does not send the

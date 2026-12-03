@@ -687,6 +687,9 @@ export interface PassthroughPolicy {
 	allowed_routes: PassthroughRouteRule[];
 }
 
+// Which requests the raw request/response toggles apply to
+export type RawRequestResponseMode = "all" | "errors_only";
+
 // ProviderConfig matching Go's lib.ProviderConfig
 export interface ModelProviderConfig {
 	network_config?: NetworkConfig;
@@ -696,6 +699,7 @@ export interface ModelProviderConfig {
 	send_back_raw_response?: boolean;
 	store_raw_request_response?: boolean;
 	ignore_provider_cost?: boolean;
+	raw_request_response_mode?: RawRequestResponseMode;
 	custom_provider_config?: CustomProviderConfig;
 	openai_config?: OpenAIConfig;
 	prompt_cache?: PromptCacheConfig;
@@ -728,6 +732,7 @@ export interface AddProviderRequest {
 	send_back_raw_response?: boolean;
 	store_raw_request_response?: boolean;
 	ignore_provider_cost?: boolean;
+	raw_request_response_mode?: RawRequestResponseMode;
 	custom_provider_config?: CustomProviderConfig;
 	openai_config?: OpenAIConfig;
 	prompt_cache?: PromptCacheConfig;
@@ -744,6 +749,7 @@ export interface UpdateProviderRequest {
 	send_back_raw_response?: boolean;
 	store_raw_request_response?: boolean;
 	ignore_provider_cost?: boolean;
+	raw_request_response_mode?: RawRequestResponseMode;
 	custom_provider_config?: CustomProviderConfig;
 	openai_config?: OpenAIConfig;
 	prompt_cache?: PromptCacheConfig;

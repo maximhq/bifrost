@@ -28557,3 +28557,33 @@ func TestProcessProvider_KeyServiceTier(t *testing.T) {
 		})
 	}
 }
+
+// TestProcessProvider_RawRequestResponseMode pins that a config.json provider with an unknown
+// raw_request_response_mode is rejected at load instead of silently behaving as "all".
+func TestProcessProvider_RawRequestResponseMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode    schemas.RawRequestResponseMode
+		wantErr bool
+	}{
+		{mode: ""},
+		{mode: schemas.RawRequestResponseModeAll},
+		{mode: schemas.RawRequestResponseModeErrorsOnly},
+		{mode: "errors_onyl", wantErr: true},
+		{mode: "ERRORS_ONLY", wantErr: true},
+	} {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			cfg := configstore.ProviderConfig{
+				Keys:                    []schemas.Key{{Name: "k", Value: *schemas.NewSecretVar("sk-1"), Weight: 1}},
+				StoreRawRequestResponse: true,
+				RawRequestResponseMode:  tc.mode,
+			}
+			err := processProvider(nil, "openai", cfg, map[schemas.ModelProvider]configstore.ProviderConfig{})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("processProvider err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "raw_request_response_mode") {
+				t.Fatalf("expected the error to name raw_request_response_mode, got %v", err)
+			}
+		})
+	}
+}

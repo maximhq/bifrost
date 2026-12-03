@@ -622,6 +622,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_relay_grant_routes_column"}, run: migrationAddRelayGrantRoutesColumn},
 	{IDs: []string{"widen_batch_jobs_id_and_batch_id"}, run: migrationWidenProviderJobIDColumns},
 	{IDs: []string{"add_avatar_pricing_columns"}, run: migrationAddAvatarPricingColumns},
+	{IDs: []string{"add_raw_request_response_mode_column"}, run: migrationAddRawRequestResponseModeColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -16724,6 +16725,34 @@ func migrationAddIgnoreProviderCostColumn(ctx context.Context, db *gorm.DB, logg
 // rollbackIgnoreProviderCostColumn refuses to undo add_ignore_provider_cost_column.
 func rollbackIgnoreProviderCostColumn(*gorm.DB, schemas.Logger) error {
 	return fmt.Errorf("add_ignore_provider_cost_column is non-rollbackable: dropping ignore_provider_cost would discard every operator's per-provider setting and silently send those providers back to trusting their reported usage.cost; the column is additive and older binaries safely ignore it")
+}
+
+// migrationAddRawRequestResponseModeColumn adds the raw_request_response_mode column to config_providers.
+func migrationAddRawRequestResponseModeColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_raw_request_response_mode_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &tables.TableProvider{}, "raw_request_response_mode"); err != nil {
+				return fmt.Errorf("failed to add raw_request_response_mode column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			// Reversible: without the column every provider is back on the "all" default.
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableProvider{}, "raw_request_response_mode")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("failed to run migration %s: %w", migrationName, err)
+	}
+	return nil
 }
 
 // migrationAdd100kTokenPricingColumns adds the rates for prompts above 100k

@@ -566,6 +566,7 @@ func (h *WSRealtimeHandler) runRealtimeSession(
 	// for realtime WebSocket connections. Setting it on the session context ensures
 	// turn-level hooks can read it via shouldStoreRealtimeRawPayloads().
 	applyRealtimeRawStorageContext(bifrostCtx, h.client.ComputeRawStorageForProvider(bifrostCtx, providerKey))
+	applyRealtimeRawModeContext(bifrostCtx, h.client.RawErrorsOnlyForProvider(providerKey))
 
 	// Tag the session context with transport type for downstream logging/metadata.
 	bifrostCtx.SetValue(schemas.BifrostContextKeyRealtimeTransport, "websocket")

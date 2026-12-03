@@ -1592,6 +1592,7 @@ export const modelProviderConfigSchema = z.object({
 	send_back_raw_response: z.boolean().optional(),
 	store_raw_request_response: z.boolean().optional(),
 	ignore_provider_cost: z.boolean().optional(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]).optional(),
 	custom_provider_config: customProviderConfigSchema.optional(),
 });
 
@@ -1610,6 +1611,7 @@ export const formModelProviderConfigSchema = z.object({
 	send_back_raw_response: z.boolean().optional(),
 	store_raw_request_response: z.boolean().optional(),
 	ignore_provider_cost: z.boolean().optional(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]).optional(),
 	custom_provider_config: formCustomProviderConfigSchema.optional(),
 });
 
@@ -1629,6 +1631,7 @@ export const addProviderRequestSchema = z.object({
 	send_back_raw_response: z.boolean().optional(),
 	store_raw_request_response: z.boolean().optional(),
 	ignore_provider_cost: z.boolean().optional(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]).optional(),
 	custom_provider_config: customProviderConfigSchema.optional(),
 	openai_config: openaiConfigFormSchema.optional(),
 	prompt_cache: promptCacheFormSchema.optional(),
@@ -1646,6 +1649,7 @@ export const updateProviderRequestSchema = z.object({
 	send_back_raw_response: z.boolean().optional(),
 	store_raw_request_response: z.boolean().optional(),
 	ignore_provider_cost: z.boolean().optional(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]).optional(),
 	custom_provider_config: customProviderConfigSchema.optional(),
 	openai_config: openaiConfigFormSchema.optional(),
 	prompt_cache: promptCacheFormSchema.optional(),
@@ -1878,6 +1882,7 @@ export const debuggingFormSchema = z.object({
 	send_back_raw_request: z.boolean(),
 	send_back_raw_response: z.boolean(),
 	store_raw_request_response: z.boolean(),
+	raw_request_response_mode: z.enum(["all", "errors_only"]),
 });
 
 export type DebuggingFormSchema = z.infer<typeof debuggingFormSchema>;
