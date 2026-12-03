@@ -39,3 +39,24 @@ export class AgentGatewayPage extends BasePage {
     await this.page.getByTestId(`agent-edit-${name}-menu-item`).click();
   }
 }
+
+/** Page object for /workspace/agent-gateway/connections. */
+export class AgentConnectionsPage extends BasePage {
+  readonly table: Locator;
+  readonly emptyState: Locator;
+  readonly completedAlert: Locator;
+  readonly errorAlert: Locator;
+
+  constructor(page: Page) {
+    super(page);
+    this.table = page.getByTestId("agent-connections-table");
+    this.emptyState = page.getByTestId("agent-connections-empty");
+    this.completedAlert = page.getByTestId("agent-connections-completed-alert");
+    this.errorAlert = page.getByTestId("agent-connections-error-alert");
+  }
+
+  /** Opens the page directly, with the query string the OAuth callback redirects back with. */
+  async goto(query = ""): Promise<void> {
+    await this.page.goto(`/workspace/agent-gateway/connections${query}`);
+  }
+}
