@@ -13,8 +13,10 @@ import (
 // fakeUpdateCredsMCPManager is a minimal MCPManager test double: only
 // UpdateMCPClientCredentials has real behavior (scripted per call, tracked by
 // call count); every other method is an unused no-op, since
-// updateMCPClientCredentialsWithRetry only ever calls that one method.
+// updateMCPClientCredentialsWithRetry only ever calls that one method. The cache
+// evictions come from the embedded nil MCPManager and panic if called.
 type fakeUpdateCredsMCPManager struct {
+	MCPManager
 	err       error // returned on every call
 	callCount int
 }
@@ -71,7 +73,7 @@ func TestUpdateMCPClientCredentialsWithRetry_NotApplicable_ReturnsImmediately(t 
 	mgr := &fakeUpdateCredsMCPManager{
 		err: fmt.Errorf("client uses per-call connections; there is no persistent connection to update: %w", schemas.ErrMCPReconnectNotApplicable),
 	}
-	h := &MCPHandler{mcpManager: mgr}
+	h := &MCPHandler{manager: mgr}
 
 	err := h.updateMCPClientCredentialsWithRetry(context.Background(), "client-1", &schemas.MCPClientConfig{})
 	if err == nil {
@@ -95,7 +97,7 @@ func TestUpdateMCPClientCredentialsWithRetry_TransientReconnectError_StillRetrie
 	mgr := &fakeUpdateCredsMCPManager{
 		err: errors.New("reconnect already in progress for this client"),
 	}
-	h := &MCPHandler{mcpManager: mgr}
+	h := &MCPHandler{manager: mgr}
 
 	err := h.updateMCPClientCredentialsWithRetry(context.Background(), "client-1", &schemas.MCPClientConfig{})
 	if err == nil {

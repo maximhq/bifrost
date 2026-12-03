@@ -368,7 +368,7 @@ func (m *topicFilterLogManager) GetStats(_ context.Context, filters *logstore.Se
 // checks the topic filter reaches the store from both.
 func TestLogsRoutesCarryTheTopicFilter(t *testing.T) {
 	mgr := &topicFilterLogManager{}
-	h := &LoggingHandler{logManager: mgr, redactedKeysManager: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.QueryArgs().Set("topic_ids", "topic-a,topic-b")
@@ -390,7 +390,7 @@ func TestLogsRoutesCarryTheTopicFilter(t *testing.T) {
 // rows, stats and histograms to every topic.
 func TestLogsRoutesRejectTopicIDsNamingNoTopic(t *testing.T) {
 	mgr := &topicFilterLogManager{}
-	h := &LoggingHandler{logManager: mgr, redactedKeysManager: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
+	h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}, config: &lib.Config{ClientConfig: &configstore.ClientConfig{}}}
 	routes := map[string]fasthttp.RequestHandler{
 		"GET /api/logs":           h.getLogs,
 		"GET /api/logs/stats":     h.getLogsStats,
@@ -1838,7 +1838,7 @@ func TestProjectFilterReachesEveryLogQuery(t *testing.T) {
 	for _, route := range routes {
 		t.Run(route.name, func(t *testing.T) {
 			mgr := &dashboardLogManager{}
-			h := &LoggingHandler{logManager: mgr, redactedKeysManager: noRedactedKeys{}}
+			h := &LoggingHandler{logManager: mgr, redactedKeysResolver: noRedactedKeys{}}
 			var req fasthttp.Request
 			req.SetRequestURI(route.uri)
 			ctx := &fasthttp.RequestCtx{}
@@ -2048,7 +2048,7 @@ func TestApplyCurrentRankingNames(t *testing.T) {
 	SetLogger(&mockLogger{})
 	var calls [][]string
 	h := &LoggingHandler{
-		redactedKeysManager: namedRedactedKeys{
+		redactedKeysResolver: namedRedactedKeys{
 			keys:  map[string]string{"key-1": "Key Now"},
 			vks:   map[string]string{"vk-1": "VK Now"},
 			rules: map[string]string{"rr-1": "Rule Now"},
@@ -2108,7 +2108,7 @@ func TestRankingEndpointsShowCurrentNames(t *testing.T) {
 			mgr := &dashboardLogManager{rankings: map[logstore.RankingDimension][]logstore.DimensionRankingWithTrend{
 				logstore.RankingDimensionVirtualKey: rankingRows("vk-1", "VK Old"),
 			}}
-			h := &LoggingHandler{logManager: mgr, redactedKeysManager: namedRedactedKeys{vks: map[string]string{"vk-1": "VK Now"}}}
+			h := &LoggingHandler{logManager: mgr, redactedKeysResolver: namedRedactedKeys{vks: map[string]string{"vk-1": "VK Now"}}}
 			var req fasthttp.Request
 			req.SetRequestURI(route.uri)
 			ctx := &fasthttp.RequestCtx{}

@@ -35,7 +35,7 @@ import (
 // LoggingHandler manages HTTP requests for logging operations
 type LoggingHandler struct {
 	logManager                     logging.LogManager
-	redactedKeysManager            RedactedKeysManager
+	redactedKeysResolver           RedactedKeysResolver
 	config                         *lib.Config
 	logRedactionMappingResolver    LogRedactionMappingResolver
 	mcpLogRedactionMappingResolver MCPLogRedactionMappingResolver
@@ -430,7 +430,9 @@ func parseParentRequestIDFilter(ctx *fasthttp.RequestCtx) string {
 	return ""
 }
 
-type RedactedKeysManager interface {
+// RedactedKeysResolver looks up the keys, virtual keys and routing rules a log names, with their
+// secrets redacted, so a log view can show what a request used.
+type RedactedKeysResolver interface {
 	GetAllRedactedKeys(ctx context.Context, ids []string) []schemas.Key
 	GetAllRedactedVirtualKeys(ctx context.Context, ids []string) []tables.TableVirtualKey
 	GetAllRedactedRoutingRules(ctx context.Context, ids []string) []tables.TableRoutingRule
@@ -453,7 +455,7 @@ type MCPLogRedactionMappingResolver interface {
 }
 
 // NewLoggingHandler creates a new logging handler instance
-func NewLoggingHandler(logManager logging.LogManager, redactedKeysManager RedactedKeysManager, config *lib.Config) (*LoggingHandler, error) {
+func NewLoggingHandler(logManager logging.LogManager, redactedKeysResolver RedactedKeysResolver, config *lib.Config) (*LoggingHandler, error) {
 	if config == nil || config.LiveStore == nil {
 		return nil, fmt.Errorf("logging handler: %w", livestore.ErrNoLiveStore)
 	}
@@ -466,11 +468,11 @@ func NewLoggingHandler(logManager logging.LogManager, redactedKeysManager Redact
 		return nil, err
 	}
 	return &LoggingHandler{
-		logManager:          logManager,
-		redactedKeysManager: redactedKeysManager,
-		config:              config,
-		filterDataCache:     filterData,
-		mcpFilterDataCache:  mcpFilterData,
+		logManager:           logManager,
+		redactedKeysResolver: redactedKeysResolver,
+		config:               config,
+		filterDataCache:      filterData,
+		mcpFilterDataCache:   mcpFilterData,
 	}, nil
 }
 
@@ -746,15 +748,15 @@ func (h *LoggingHandler) getLogSessionByID(ctx *fasthttp.RequestCtx) {
 	// that names no key of a kind skips that lookup: it has no name to resolve.
 	var redactedKeys []schemas.Key
 	if len(selectedKeyIDs) > 0 {
-		redactedKeys = h.redactedKeysManager.GetAllRedactedKeys(ctx, toSlice(selectedKeyIDs))
+		redactedKeys = h.redactedKeysResolver.GetAllRedactedKeys(ctx, toSlice(selectedKeyIDs))
 	}
 	var redactedVirtualKeys []tables.TableVirtualKey
 	if len(virtualKeyIDs) > 0 {
-		redactedVirtualKeys = h.redactedKeysManager.GetAllRedactedVirtualKeys(ctx, toSlice(virtualKeyIDs))
+		redactedVirtualKeys = h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, toSlice(virtualKeyIDs))
 	}
 	var redactedRoutingRules []tables.TableRoutingRule
 	if len(routingRuleIDs) > 0 {
-		redactedRoutingRules = h.redactedKeysManager.GetAllRedactedRoutingRules(ctx, toSlice(routingRuleIDs))
+		redactedRoutingRules = h.redactedKeysResolver.GetAllRedactedRoutingRules(ctx, toSlice(routingRuleIDs))
 	}
 
 	for i, log := range result.Logs {
@@ -1013,15 +1015,15 @@ func (h *LoggingHandler) getLogs(ctx *fasthttp.RequestCtx) {
 	// that names no key of a kind skips that lookup: it has no name to resolve.
 	var redactedKeys []schemas.Key
 	if len(selectedKeyIDs) > 0 {
-		redactedKeys = h.redactedKeysManager.GetAllRedactedKeys(ctx, toSlice(selectedKeyIDs))
+		redactedKeys = h.redactedKeysResolver.GetAllRedactedKeys(ctx, toSlice(selectedKeyIDs))
 	}
 	var redactedVirtualKeys []tables.TableVirtualKey
 	if len(virtualKeyIDs) > 0 {
-		redactedVirtualKeys = h.redactedKeysManager.GetAllRedactedVirtualKeys(ctx, toSlice(virtualKeyIDs))
+		redactedVirtualKeys = h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, toSlice(virtualKeyIDs))
 	}
 	var redactedRoutingRules []tables.TableRoutingRule
 	if len(routingRuleIDs) > 0 {
-		redactedRoutingRules = h.redactedKeysManager.GetAllRedactedRoutingRules(ctx, toSlice(routingRuleIDs))
+		redactedRoutingRules = h.redactedKeysResolver.GetAllRedactedRoutingRules(ctx, toSlice(routingRuleIDs))
 	}
 
 	// Add selected key, virtual key, and routing rule to the result
@@ -1300,15 +1302,15 @@ func (h *LoggingHandler) getLogByID(ctx *fasthttp.RequestCtx) {
 	// Assemble virtual key, selected key, and routing rule objects (gorm:"-" fields not
 	// populated by GetLog) so the detail view receives the same structure as the list endpoint.
 	if log.SelectedKeyID != "" && log.SelectedKeyName != "" {
-		redactedKeys := h.redactedKeysManager.GetAllRedactedKeys(ctx, []string{log.SelectedKeyID})
+		redactedKeys := h.redactedKeysResolver.GetAllRedactedKeys(ctx, []string{log.SelectedKeyID})
 		log.SelectedKey = findRedactedKey(redactedKeys, log)
 	}
 	if log.VirtualKeyID != nil && log.VirtualKeyName != nil && *log.VirtualKeyID != "" && *log.VirtualKeyName != "" {
-		redactedVirtualKeys := h.redactedKeysManager.GetAllRedactedVirtualKeys(ctx, []string{*log.VirtualKeyID})
+		redactedVirtualKeys := h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, []string{*log.VirtualKeyID})
 		log.VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
 	}
 	if log.RoutingRuleID != nil && log.RoutingRuleName != nil && *log.RoutingRuleID != "" && *log.RoutingRuleName != "" {
-		redactedRoutingRules := h.redactedKeysManager.GetAllRedactedRoutingRules(ctx, []string{*log.RoutingRuleID})
+		redactedRoutingRules := h.redactedKeysResolver.GetAllRedactedRoutingRules(ctx, []string{*log.RoutingRuleID})
 		log.RoutingRule = findRedactedRoutingRule(redactedRoutingRules, *log.RoutingRuleID, *log.RoutingRuleName)
 	}
 
@@ -2189,7 +2191,7 @@ func (h *LoggingHandler) rankingNameResolver(dim logstore.RankingDimension) Rank
 	if ok {
 		return fn
 	}
-	rk := h.redactedKeysManager
+	rk := h.redactedKeysResolver
 	var cs configstore.ConfigStore
 	if h.config != nil {
 		cs = h.config.ConfigStore
@@ -2812,7 +2814,7 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 		for i, key := range selectedKeys {
 			selectedKeyIDs[i] = key.ID
 		}
-		for _, selectedKey := range h.redactedKeysManager.GetAllRedactedKeys(ctx, selectedKeyIDs) {
+		for _, selectedKey := range h.redactedKeysResolver.GetAllRedactedKeys(ctx, selectedKeyIDs) {
 			redactedSelectedKeys[selectedKey.ID] = selectedKey
 		}
 	}
@@ -2822,7 +2824,7 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 		for i, key := range virtualKeys {
 			virtualKeyIDs[i] = key.ID
 		}
-		for _, virtualKey := range h.redactedKeysManager.GetAllRedactedVirtualKeys(ctx, virtualKeyIDs) {
+		for _, virtualKey := range h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, virtualKeyIDs) {
 			redactedVirtualKeys[virtualKey.ID] = virtualKey
 		}
 	}
@@ -2832,7 +2834,7 @@ func (h *LoggingHandler) getAvailableFilterData(ctx *fasthttp.RequestCtx) {
 		for i, rule := range routingRules {
 			routingRuleIDs[i] = rule.ID
 		}
-		for _, routingRule := range h.redactedKeysManager.GetAllRedactedRoutingRules(ctx, routingRuleIDs) {
+		for _, routingRule := range h.redactedKeysResolver.GetAllRedactedRoutingRules(ctx, routingRuleIDs) {
 			redactedRoutingRules[routingRule.ID] = routingRule
 		}
 	}
@@ -3649,7 +3651,7 @@ func (h *LoggingHandler) getMCPLogs(ctx *fasthttp.RequestCtx) {
 	// page whose logs name no virtual key skips the lookup.
 	var redactedVirtualKeys []tables.TableVirtualKey
 	if len(virtualKeyIDs) > 0 {
-		redactedVirtualKeys = h.redactedKeysManager.GetAllRedactedVirtualKeys(ctx, toSlice(virtualKeyIDs))
+		redactedVirtualKeys = h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, toSlice(virtualKeyIDs))
 	}
 
 	// Add virtual key to the result
@@ -3689,7 +3691,7 @@ func (h *LoggingHandler) getMCPLogByID(ctx *fasthttp.RequestCtx) {
 	}
 
 	if log.VirtualKeyID != nil && log.VirtualKeyName != nil && *log.VirtualKeyID != "" && *log.VirtualKeyName != "" {
-		redactedVirtualKeys := h.redactedKeysManager.GetAllRedactedVirtualKeys(ctx, []string{*log.VirtualKeyID})
+		redactedVirtualKeys := h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, []string{*log.VirtualKeyID})
 		log.VirtualKey = findRedactedVirtualKey(redactedVirtualKeys, *log.VirtualKeyID, *log.VirtualKeyName)
 	}
 
@@ -3945,7 +3947,7 @@ func (h *LoggingHandler) getMCPLogsFilterData(ctx *fasthttp.RequestCtx) {
 		// virtual key, and with no MCP virtual keys there is nothing to resolve.
 		redactedVirtualKeys := make(map[string]tables.TableVirtualKey)
 		if len(virtualKeyIDs) > 0 {
-			for _, virtualKey := range h.redactedKeysManager.GetAllRedactedVirtualKeys(ctx, virtualKeyIDs) {
+			for _, virtualKey := range h.redactedKeysResolver.GetAllRedactedVirtualKeys(ctx, virtualKeyIDs) {
 				redactedVirtualKeys[virtualKey.ID] = virtualKey
 			}
 		}

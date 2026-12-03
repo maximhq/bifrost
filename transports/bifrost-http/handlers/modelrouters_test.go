@@ -82,7 +82,7 @@ func modelRouterHandler(t *testing.T) (*RoutingHandler, *modelRouterManagerFake,
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &modelRouterManagerFake{}
-	return &RoutingHandler{configStore: store, routingManager: manager}, manager, store
+	return &RoutingHandler{configStore: store, manager: manager}, manager, store
 }
 
 // call runs a handler with a body and path parameters and returns the status
@@ -1124,7 +1124,7 @@ func (routerHidingStore) GetModelRouter(context.Context, string) (*configstore.M
 // route added later is covered too.
 func TestModelRouterRoutesRefuseARouterTheStoreHides(t *testing.T) {
 	SetLogger(&mockLogger{})
-	h := &RoutingHandler{configStore: routerHidingStore{}, routingManager: &suggestionManagerFake{}}
+	h := &RoutingHandler{configStore: routerHidingStore{}, manager: &suggestionManagerFake{}}
 	r := router.New()
 	h.RegisterRoutes(r)
 	params := strings.NewReplacer("{router_id}", "hidden", "{suggestion_id}", "s-1", "{run_id}", "run-1")

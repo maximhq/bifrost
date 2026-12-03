@@ -17,7 +17,9 @@ import (
 // fakeMCPManagerVerifyOnly is a minimal MCPManager test double for this path.
 // It records VerifyHeadersConnection and UpdateMCPClient calls so the test can
 // assert pre-flight verification ran and no live update happened on failure.
+// The embedded MCPManager is nil, so a cache eviction this path never makes panics.
 type fakeMCPManagerVerifyOnly struct {
+	MCPManager
 	verifyCalls int
 	updateCalls int
 }
@@ -106,7 +108,7 @@ func TestUpdateMCPClient_DisabledToEnabled_WithInvalidReplacementHeaders_Preflig
 	cfgStore := &mockUpdateConfigStore{}
 	store.ConfigStore = cfgStore
 	mgr := &fakeMCPManagerVerifyOnly{}
-	h := &MCPHandler{store: store, mcpManager: mgr}
+	h := &MCPHandler{store: store, manager: mgr}
 
 	// Build request body: enable the client and set replacement headers.
 	disabled := false

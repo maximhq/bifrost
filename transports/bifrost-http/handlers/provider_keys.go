@@ -217,7 +217,7 @@ func (h *ProviderHandler) createProviderKey(ctx *fasthttp.RequestCtx) {
 	}
 
 	if providerConfig.CustomProviderConfig == nil || !providerConfig.CustomProviderConfig.IsKeyLess {
-		if err := h.modelsManager.OnKeyAdded(ctx, provider, key); err != nil {
+		if err := h.manager.OnKeyAdded(ctx, provider, key); err != nil {
 			logger.Warn("Catalog refresh failed for provider %s after key create: %v", provider, err)
 		}
 	}
@@ -371,7 +371,7 @@ func (h *ProviderHandler) updateProviderKey(ctx *fasthttp.RequestCtx) {
 	}
 
 	if providerConfig.CustomProviderConfig == nil || !providerConfig.CustomProviderConfig.IsKeyLess {
-		if err := h.modelsManager.OnKeyUpdated(ctx, provider, mergedKey); err != nil {
+		if err := h.manager.OnKeyUpdated(ctx, provider, mergedKey); err != nil {
 			logger.Warn("Catalog refresh failed for provider %s after key update: %v", provider, err)
 		}
 	}
@@ -432,7 +432,7 @@ func (h *ProviderHandler) deleteProviderKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := h.modelsManager.OnKeyDeleted(ctx, provider, keyID); err != nil {
+	if err := h.manager.OnKeyDeleted(ctx, provider, keyID); err != nil {
 		logger.Warn("Catalog refresh failed for provider %s after key delete: %v", provider, err)
 	}
 	h.rearmComplexitySemanticClassifier(provider)
@@ -456,7 +456,7 @@ func (h *ProviderHandler) refreshProviderModels(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := h.modelsManager.RefreshLiveModelsForAllKeys(ctx, provider); err != nil {
+	if err := h.manager.RefreshLiveModelsForAllKeys(ctx, provider); err != nil {
 		if errors.Is(err, ErrRefreshInProgress) {
 			SendError(ctx, fasthttp.StatusConflict, err.Error())
 			return
@@ -503,7 +503,7 @@ func (h *ProviderHandler) refreshProviderKeyModels(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := h.modelsManager.RefreshLiveModelsForKey(ctx, provider, keyID); err != nil {
+	if err := h.manager.RefreshLiveModelsForKey(ctx, provider, keyID); err != nil {
 		if errors.Is(err, ErrRefreshInProgress) {
 			SendError(ctx, fasthttp.StatusConflict, err.Error())
 			return

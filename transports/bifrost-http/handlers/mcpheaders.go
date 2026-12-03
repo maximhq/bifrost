@@ -32,22 +32,20 @@ import (
 // creation happens in the unified POST /api/mcp/client handler — mirrors
 // the per-user OAuth shape.
 type MCPPerUserHeadersHandler struct {
-	store        *lib.Config
-	mcpManager   MCPManager
-	cacheManager MCPCredentialCacheManager // drops caches on every node after revoke; nil skips that
-	tempTokens   *temptoken.Service        // optional — set when a temp-token service is wired; flowSubmit uses it to revoke the bound token on completion
+	store      *lib.Config
+	manager    MCPManager         // verifies submitted headers and drops caches on every node after revoke
+	tempTokens *temptoken.Service // optional: set when a temp-token service is wired; flowSubmit uses it to revoke the bound token on completion
 }
 
 // NewMCPPerUserHeadersHandler constructs the handler. tempTokens is optional —
 // pass nil if the deployment does not run the temp-token service (the
 // auth-page URL will then only be usable from a dashboard-authenticated
 // browser session).
-func NewMCPPerUserHeadersHandler(mcpManager MCPManager, cacheManager MCPCredentialCacheManager, store *lib.Config, tempTokens *temptoken.Service) *MCPPerUserHeadersHandler {
+func NewMCPPerUserHeadersHandler(manager MCPManager, store *lib.Config, tempTokens *temptoken.Service) *MCPPerUserHeadersHandler {
 	return &MCPPerUserHeadersHandler{
-		store:        store,
-		mcpManager:   mcpManager,
-		cacheManager: cacheManager,
-		tempTokens:   tempTokens,
+		store:      store,
+		manager:    manager,
+		tempTokens: tempTokens,
 	}
 }
 
@@ -262,7 +260,7 @@ func (h *MCPPerUserHeadersHandler) flowSubmit(ctx *fasthttp.RequestCtx) {
 	// the caller's discovery below, for a client that keeps one per caller.
 	var discovery *schemas.MCPDiscovery
 	if config.ConnectionType != schemas.MCPConnectionTypeOpenAPI {
-		verified, verifyErr := h.mcpManager.VerifyHeadersConnection(bifrostCtx, config, filtered)
+		verified, verifyErr := h.manager.VerifyHeadersConnection(bifrostCtx, config, filtered)
 		if verifyErr != nil {
 			SendError(ctx, fasthttp.StatusUnprocessableEntity, fmt.Sprintf("Verification failed: %v", verifyErr))
 			return
@@ -402,7 +400,7 @@ func (h *MCPPerUserHeadersHandler) revoke(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusNotFound, "credential not found")
 		return
 	}
-	if !isCredentialActionAllowed(ctx, h.mcpManager, MCPCredentialActionRevoke, cred.AuthMode, cred.UserID) {
+	if !isCredentialActionAllowed(ctx, h.manager, MCPCredentialActionRevoke, cred.AuthMode, cred.UserID) {
 		SendError(ctx, fasthttp.StatusForbidden, "You can only revoke your own credentials.")
 		return
 	}
@@ -435,7 +433,7 @@ func (h *MCPPerUserHeadersHandler) revoke(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to revoke credential: %v", err))
 		return
 	}
-	evictRevokedCredentialDiscovery(ctx, h.cacheManager, credMode, credIdentity, cred.MCPClientID)
+	evictRevokedCredentialDiscovery(ctx, h.manager, credMode, credIdentity, cred.MCPClientID)
 	credClientName := cred.MCPClientID
 	if cred.MCPClient != nil && cred.MCPClient.Name != "" {
 		credClientName = cred.MCPClient.Name

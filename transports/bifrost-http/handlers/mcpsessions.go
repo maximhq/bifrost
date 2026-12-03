@@ -26,27 +26,10 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// MCPCredentialCacheManager invalidates cached per-user MCP credentials
-// (OAuth access tokens and header credentials) after a database write that
-// bypasses the owning provider's own write paths. The base server
-// implementation evicts from local memory; a clustered deployment overrides
-// it to also notify peers so their caches stay current. Handlers call it
-// directly after successful writes, so the server must always wire it (it is
-// nil-safe internally when no provider is configured, but the interface
-// value itself must be non-nil).
-type MCPCredentialCacheManager interface {
-	EvictOauthTokenCacheByID(ctx context.Context, tokenID string)
-	EvictOauthTokenCacheByMCPClient(ctx context.Context, mcpClientID string)
-	EvictMCPHeaderCredentialCacheByID(ctx context.Context, credentialID string)
-	EvictMCPHeaderCredentialCacheByMCPClient(ctx context.Context, mcpClientID string)
-	EvictMCPPerUserDiscoveryCache(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string)
-	EvictMCPPerUserDiscoveryCacheByMCPClient(ctx context.Context, mcpClientID string)
-}
-
 // evictRevokedCredentialDiscovery drops the cached discovery made with a revoked
 // credential of mode and identity, on every node: its row was deleted with the
 // credential. Only user and virtual-key callers keep one.
-func evictRevokedCredentialDiscovery(ctx context.Context, cache MCPCredentialCacheManager, mode schemas.MCPAuthMode, identity, mcpClientID string) {
+func evictRevokedCredentialDiscovery(ctx context.Context, cache MCPManager, mode schemas.MCPAuthMode, identity, mcpClientID string) {
 	if cache == nil || identity == "" || (mode != schemas.MCPAuthModeUser && mode != schemas.MCPAuthModeVK) {
 		return
 	}
@@ -56,16 +39,16 @@ func evictRevokedCredentialDiscovery(ctx context.Context, cache MCPCredentialCac
 // MCPSessionsHandler serves the sessions tab API.
 type MCPSessionsHandler struct {
 	store *lib.Config
-	// mcpCredentialCacheManager invalidates cached per-user credentials after
-	// this handler writes token or credential rows directly through the
-	// configstore.
-	mcpCredentialCacheManager MCPCredentialCacheManager
-	mcpManager                MCPManager // discovers a caller's tools again on refresh, and says which MCP clients a user may connect to
+	// manager invalidates cached per-user credentials after this handler
+	// writes token or credential rows directly through the configstore,
+	// discovers a caller's tools again on refresh, and says which MCP clients a
+	// user may connect to and whether the caller may act on others' credentials.
+	manager MCPManager
 }
 
 // NewMCPSessionsHandler creates the handler.
-func NewMCPSessionsHandler(store *lib.Config, mcpCredentialCacheManager MCPCredentialCacheManager, mcpManager MCPManager) *MCPSessionsHandler {
-	return &MCPSessionsHandler{store: store, mcpCredentialCacheManager: mcpCredentialCacheManager, mcpManager: mcpManager}
+func NewMCPSessionsHandler(store *lib.Config, manager MCPManager) *MCPSessionsHandler {
+	return &MCPSessionsHandler{store: store, manager: manager}
 }
 
 // RegisterRoutes registers the sessions tab routes.
@@ -372,7 +355,7 @@ func (h *MCPSessionsHandler) list(ctx *fasthttp.RequestCtx) {
 	})
 
 	caller := callerUserIDFromCtx(ctx)
-	refreshOthers := h.mcpManager != nil && h.mcpManager.IsMCPCredentialActionAllowedOnOthers(ctx, MCPCredentialActionRefresh)
+	refreshOthers := h.manager != nil && h.manager.IsMCPCredentialActionAllowedOnOthers(ctx, MCPCredentialActionRefresh)
 	for i := range rows {
 		rows[i].OwnedByCaller = ownedByCaller(rows[i].AuthMode, rows[i].UserID, caller)
 		// Flow rows are completed via /api/oauth/per-user/flows/{id}/start, not
@@ -657,7 +640,7 @@ func (h *MCPSessionsHandler) refresh(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "Invalid session id")
 		return
 	}
-	if h.mcpManager == nil {
+	if h.manager == nil {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "MCP session refresh is unavailable")
 		return
 	}
@@ -675,7 +658,7 @@ func (h *MCPSessionsHandler) refresh(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusForbidden, "Only the bound user can refresh this session's tools.")
 		return
 	}
-	if !isCredentialActionAllowed(ctx, h.mcpManager, MCPCredentialActionRefresh, string(session.mode), session.userID) {
+	if !isCredentialActionAllowed(ctx, h.manager, MCPCredentialActionRefresh, string(session.mode), session.userID) {
 		SendError(ctx, fasthttp.StatusForbidden, "You can only refresh tools for your own MCP sessions.")
 		return
 	}
@@ -780,9 +763,9 @@ func (h *MCPSessionsHandler) readStoredCredential(ctx context.Context, config *s
 // the way verifying it at sign-in or submit does.
 func (h *MCPSessionsHandler) discoverWithStoredCredential(ctx context.Context, config *schemas.MCPClientConfig, session *refreshSession, credential storedCredential) (*schemas.MCPDiscovery, error) {
 	if session.kind == "header" {
-		return h.mcpManager.VerifyHeadersConnection(ctx, config, credential.headers)
+		return h.manager.VerifyHeadersConnection(ctx, config, credential.headers)
 	}
-	return h.mcpManager.VerifyPerUserOAuthConnection(ctx, config, credential.accessToken)
+	return h.manager.VerifyPerUserOAuthConnection(ctx, config, credential.accessToken)
 }
 
 // refreshAuditKind is the audit record kind of a refreshed row.
@@ -993,7 +976,7 @@ func (h *MCPSessionsHandler) connect(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	config, err := h.store.ConfigStore.GetMCPClientConfigByID(ctx, req.MCPClientID)
-	if err != nil || config == nil || h.mcpManager == nil || !h.mcpManager.IsMCPAllowedForUser(ctx, config.Name, userID) {
+	if err != nil || config == nil || h.manager == nil || !h.manager.IsMCPAllowedForUser(ctx, config.Name, userID) {
 		SendError(ctx, fasthttp.StatusNotFound, "MCP server not found")
 		return
 	}
@@ -1146,7 +1129,7 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	if headerCred != nil {
-		if !isCredentialActionAllowed(ctx, h.mcpManager, MCPCredentialActionRevoke, headerCred.AuthMode, headerCred.UserID) {
+		if !isCredentialActionAllowed(ctx, h.manager, MCPCredentialActionRevoke, headerCred.AuthMode, headerCred.UserID) {
 			SendError(ctx, fasthttp.StatusForbidden, revokeOthersRefused)
 			return
 		}
@@ -1180,8 +1163,8 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
 			return
 		}
-		h.mcpCredentialCacheManager.EvictMCPHeaderCredentialCacheByID(ctx, headerCred.ID)
-		evictRevokedCredentialDiscovery(ctx, h.mcpCredentialCacheManager, credMode, credIdentity, headerCred.MCPClientID)
+		h.manager.EvictMCPHeaderCredentialCacheByID(ctx, headerCred.ID)
+		evictRevokedCredentialDiscovery(ctx, h.manager, credMode, credIdentity, headerCred.MCPClientID)
 		logger.Debug("[mcp/sessions] revoked header credential: id=%s mcp_client=%s mode=%s", rowID, headerCred.MCPClientID, headerCred.AuthMode)
 		lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", headerCred.ID, mcpSessionAuditName(headerCred.MCPClient, headerCred.MCPClientID), auditMCPSession("header_credential", headerCred.MCPClientID, headerCred.AuthMode, headerCred.UserID, headerCred.VirtualKeyID), nil)
 		ctx.SetStatusCode(fasthttp.StatusNoContent)
@@ -1194,7 +1177,7 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	if headerFlow != nil {
-		if !isCredentialActionAllowed(ctx, h.mcpManager, MCPCredentialActionRevoke, headerFlow.FlowMode, headerFlow.UserID) {
+		if !isCredentialActionAllowed(ctx, h.manager, MCPCredentialActionRevoke, headerFlow.FlowMode, headerFlow.UserID) {
 			SendError(ctx, fasthttp.StatusForbidden, revokeOthersRefused)
 			return
 		}
@@ -1219,7 +1202,7 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	if oauthFlow != nil {
-		if !isCredentialActionAllowed(ctx, h.mcpManager, MCPCredentialActionRevoke, oauthFlow.FlowMode, oauthFlow.UserID) {
+		if !isCredentialActionAllowed(ctx, h.manager, MCPCredentialActionRevoke, oauthFlow.FlowMode, oauthFlow.UserID) {
 			SendError(ctx, fasthttp.StatusForbidden, revokeOthersRefused)
 			return
 		}
@@ -1238,7 +1221,7 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 		_ = err
 		return
 	}
-	if !isCredentialActionAllowed(ctx, h.mcpManager, MCPCredentialActionRevoke, tok.AuthMode, tok.UserID) {
+	if !isCredentialActionAllowed(ctx, h.manager, MCPCredentialActionRevoke, tok.AuthMode, tok.UserID) {
 		SendError(ctx, fasthttp.StatusForbidden, revokeOthersRefused)
 		return
 	}
@@ -1261,8 +1244,8 @@ func (h *MCPSessionsHandler) revoke(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to delete MCP session")
 		return
 	}
-	h.mcpCredentialCacheManager.EvictOauthTokenCacheByID(ctx, tok.ID)
-	evictRevokedCredentialDiscovery(ctx, h.mcpCredentialCacheManager, rowMode, rowIdentity, tok.MCPClientID)
+	h.manager.EvictOauthTokenCacheByID(ctx, tok.ID)
+	evictRevokedCredentialDiscovery(ctx, h.manager, rowMode, rowIdentity, tok.MCPClientID)
 	logger.Debug("[mcp/sessions] revoked: token=%s mcp_client=%s mode=%s", rowID, tok.MCPClientID, tok.AuthMode)
 	lib.RecordAuditChange(ctx, "mcp_session.revoked", "mcp_session", tok.ID, mcpSessionAuditName(tok.MCPClient, tok.MCPClientID), auditMCPSession("oauth_token", tok.MCPClientID, tok.AuthMode, tok.UserID, tok.VirtualKeyID), nil)
 	ctx.SetStatusCode(fasthttp.StatusNoContent)

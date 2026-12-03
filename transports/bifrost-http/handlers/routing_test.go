@@ -97,7 +97,7 @@ func TestComplexityAnalyzerConfigGetDegradesOnUnreadableConfig(t *testing.T) {
 	require.ErrorIs(t, err, configstore.ErrConfigUnreadable,
 		"the store must mark this as unreadable, not as an infrastructure failure")
 
-	handler := &RoutingHandler{configStore: store, routingManager: &mockRoutingManager{}}
+	handler := &RoutingHandler{configStore: store, manager: &mockRoutingManager{}}
 	ctx := newTestRequestCtx("")
 	handler.getComplexityAnalyzerConfig(ctx)
 
@@ -115,8 +115,8 @@ func TestComplexityAnalyzerConfigGetDegradesOnUnreadableConfig(t *testing.T) {
 func TestComplexityAnalyzerConfigGetStillFailsWhenStoreUnreachable(t *testing.T) {
 	SetLogger(&mockLogger{})
 	handler := &RoutingHandler{
-		configStore:    unreachableConfigStore{},
-		routingManager: &mockRoutingManager{},
+		configStore: unreachableConfigStore{},
+		manager:     &mockRoutingManager{},
 	}
 
 	ctx := newTestRequestCtx("")
@@ -130,8 +130,8 @@ func TestComplexityAnalyzerConfigGetReturnsDefaultsWhenUnset(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &RoutingHandler{
-		configStore:    store,
-		routingManager: &mockRoutingManager{},
+		configStore: store,
+		manager:     &mockRoutingManager{},
 	}
 
 	ctx := newTestRequestCtx("")
@@ -159,7 +159,7 @@ func TestRetryComplexitySemanticWarmup(t *testing.T) {
 	t.Run("accepts a failed warmup", func(t *testing.T) {
 		handler := &RoutingHandler{
 			configStore: setupPricingOverrideHandlerStore(t),
-			routingManager: &mockRoutingManager{
+			manager: &mockRoutingManager{
 				retryStarted: true,
 				retryStatus:  complexity.SemanticStatusInfo{State: complexity.SemanticStatusWarming, Total: 3},
 			},
@@ -176,8 +176,8 @@ func TestRetryComplexitySemanticWarmup(t *testing.T) {
 
 	t.Run("rejects a non-failed warmup", func(t *testing.T) {
 		handler := &RoutingHandler{
-			configStore:    setupPricingOverrideHandlerStore(t),
-			routingManager: &mockRoutingManager{retryStatus: complexity.SemanticStatusInfo{State: complexity.SemanticStatusReady}},
+			configStore: setupPricingOverrideHandlerStore(t),
+			manager:     &mockRoutingManager{retryStatus: complexity.SemanticStatusInfo{State: complexity.SemanticStatusReady}},
 		}
 		ctx := newTestRequestCtx("")
 
@@ -195,7 +195,7 @@ func TestComplexityAnalyzerConfigSuggestionsAreRoutersOnly(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &mockRoutingManager{}
-	handler := &RoutingHandler{configStore: store, routingManager: manager}
+	handler := &RoutingHandler{configStore: store, manager: manager}
 
 	stored := complexity.DefaultAnalyzerConfig()
 	stored.Semantic = &complexity.SemanticConfig{Provider: "openai", EmbeddingModel: "text-embedding-3-small"}
@@ -226,8 +226,8 @@ func TestComplexityAnalyzerConfigPutPersistsAndReloads(t *testing.T) {
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &mockRoutingManager{}
 	handler := &RoutingHandler{
-		configStore:    store,
-		routingManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	cfg := complexity.DefaultAnalyzerConfig()
@@ -274,7 +274,7 @@ func TestComplexityAnalyzerConfigPutPersistsDecision(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &mockRoutingManager{}
-	handler := &RoutingHandler{configStore: store, routingManager: manager}
+	handler := &RoutingHandler{configStore: store, manager: manager}
 
 	cfg := complexity.DefaultAnalyzerConfig()
 	cfg.Classifier = complexity.ClassifierDecision
@@ -300,8 +300,8 @@ func TestComplexityAnalyzerConfigPutRejectsInvalidPayloads(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	handler := &RoutingHandler{
-		configStore:    store,
-		routingManager: &mockRoutingManager{},
+		configStore: store,
+		manager:     &mockRoutingManager{},
 	}
 
 	valid := complexity.DefaultAnalyzerConfig()
@@ -354,8 +354,8 @@ func TestComplexityAnalyzerConfigResetPersistsDefaultsAndReloads(t *testing.T) {
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &mockRoutingManager{}
 	handler := &RoutingHandler{
-		configStore:    store,
-		routingManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	custom := complexity.DefaultAnalyzerConfig()
@@ -462,8 +462,8 @@ func TestComplexityAnalyzerConfigResetReportsReloadFailure(t *testing.T) {
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &mockRoutingManager{reloadErr: errors.New("plugin is not wired")}
 	handler := &RoutingHandler{
-		configStore:    store,
-		routingManager: manager,
+		configStore: store,
+		manager:     manager,
 	}
 
 	custom := complexity.DefaultAnalyzerConfig()
@@ -569,7 +569,7 @@ func TestRoutingRuleFallbacksRoundTrip(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &reloadRecordingRoutingManager{}
-	handler := &RoutingHandler{configStore: store, routingManager: manager}
+	handler := &RoutingHandler{configStore: store, manager: manager}
 
 	created := `["anthropic/claude-sonnet-4","azure/",{"provider":"vertex","model":"gemini-2.5-pro","key_id":"k-1"},{"provider":"groq","model":"llama-3.1-8b-instant"},{"provider":"bedrock","model":"","key_id":"k-2"}]`
 	// An unpinned object is normalized to its legacy string; everything else comes back as sent.
@@ -653,7 +653,7 @@ func TestCreateRoutingRuleRejectsInvalidFallbacks(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &reloadRecordingRoutingManager{}
-	handler := &RoutingHandler{configStore: store, routingManager: manager}
+	handler := &RoutingHandler{configStore: store, manager: manager}
 
 	for _, fallbacks := range []string{
 		`["gpt-4o"]`,
@@ -683,7 +683,7 @@ func TestRoutingRuleDuplicatePriorityIsAConflict(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
 	manager := &reloadRecordingRoutingManager{}
-	handler := &RoutingHandler{configStore: store, routingManager: manager}
+	handler := &RoutingHandler{configStore: store, manager: manager}
 
 	create := func(t *testing.T, name string, priority int) *fasthttp.RequestCtx {
 		t.Helper()
@@ -758,7 +758,7 @@ func TestRoutingRuleDuplicatePriorityIsAConflict(t *testing.T) {
 func TestRoutingTargetTTFTTimeoutValidation(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := setupPricingOverrideHandlerStore(t)
-	handler := &RoutingHandler{configStore: store, routingManager: &mockRoutingManager{}}
+	handler := &RoutingHandler{configStore: store, manager: &mockRoutingManager{}}
 
 	targets := func(ttft string) string {
 		return fmt.Sprintf(`[{"provider":"openai","model":"gpt-4o-mini","weight":1%s}]`, ttft)
@@ -901,9 +901,9 @@ func TestRoutingWritesAnswer400WhenTheStoreRefusesTheScope(t *testing.T) {
 	base := setupPricingOverrideHandlerStore(t)
 	store := scopeRefusingStore{ConfigStore: base, unreadable: &atomic.Bool{}}
 	rules := &reloadRecordingRoutingManager{}
-	ruleHandler := &RoutingHandler{configStore: store, routingManager: rules}
+	ruleHandler := &RoutingHandler{configStore: store, manager: rules}
 	routers := &modelRouterManagerFake{}
-	routerHandler := &RoutingHandler{configStore: store, routingManager: routers}
+	routerHandler := &RoutingHandler{configStore: store, manager: routers}
 	ruleBody := func(name, userID string) string {
 		return fmt.Sprintf(`{"name":%q,"cel_expression":"model == \"gpt-4o\"","scope":"user","scope_id":%q,"targets":[{"provider":"openai","weight":1}]}`, name, userID)
 	}
@@ -961,9 +961,9 @@ func TestRoutingWritesAnswer400WhenTheStoreRefusesTheScope(t *testing.T) {
 	require.Equal(t, "failed to get model router: database is locked", modelRouterErrorMessage(body))
 	require.Empty(t, routers.reloadedRouting, "and reloads nothing")
 
-	plainRules := &RoutingHandler{configStore: base, routingManager: &reloadRecordingRoutingManager{}}
+	plainRules := &RoutingHandler{configStore: base, manager: &reloadRecordingRoutingManager{}}
 	status, body = call(t, plainRules.createRoutingRule, ruleBody("plain-store", "hidden-user"), nil)
 	require.Equal(t, fasthttp.StatusOK, status, "a store that holds no users accepts any user id: %v", body)
-	plainRouters := &RoutingHandler{configStore: base, routingManager: &modelRouterManagerFake{}}
+	plainRouters := &RoutingHandler{configStore: base, manager: &modelRouterManagerFake{}}
 	modelRouterOK(t, plainRouters.createModelRouter, modelRouterBody("plain-store", "Plain store", userRouting("hidden-user")), nil)
 }

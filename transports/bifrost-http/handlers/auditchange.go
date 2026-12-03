@@ -191,8 +191,8 @@ func (h *PluginsHandler) auditPlugin(plugin *configstoreTables.TablePlugin) json
 		Placement: plugin.Placement,
 		Order:     plugin.Order,
 	}
-	if configMap, ok := plugin.Config.(map[string]any); ok && h.pluginsLoader != nil {
-		if redacted, err := h.pluginsLoader.ExpandPluginConfigForAPI(plugin.Name, configMap); err == nil && redacted != nil {
+	if configMap, ok := plugin.Config.(map[string]any); ok && h.manager != nil {
+		if redacted, err := h.manager.ExpandPluginConfigForAPI(plugin.Name, configMap); err == nil && redacted != nil {
 			snap.Config = redacted
 		}
 	}

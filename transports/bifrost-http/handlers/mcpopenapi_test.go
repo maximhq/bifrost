@@ -118,7 +118,7 @@ func newOpenAPITestHandler(t *testing.T) (*MCPHandler, *openAPIRecordingManager)
 		MCPConfig:    &schemas.MCPConfig{},
 	})
 	mgr := &openAPIRecordingManager{live: store.LiveStore}
-	h := &MCPHandler{store: store, mcpManager: mgr}
+	h := &MCPHandler{store: store, manager: mgr}
 	return h, mgr
 }
 
@@ -787,7 +787,7 @@ func TestFlowSubmit_OpenAPIPerUserHeadersSavesWithoutMCPHandshake(t *testing.T) 
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))
 
-	headersHandler := NewMCPPerUserHeadersHandler(mgr, nil, h.store, nil)
+	headersHandler := NewMCPPerUserHeadersHandler(mgr, h.store, nil)
 	status, respBody := doMCPRequest(t, headersHandler.flowSubmit, fasthttp.MethodPost, `{"headers":{"x-user-token":"abc"}}`, flow.ID, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	cred, err := h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
@@ -810,7 +810,7 @@ func TestFlowSubmit_ExpiredFlowIsGone(t *testing.T) {
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))
 
-	headersHandler := NewMCPPerUserHeadersHandler(mgr, nil, h.store, nil)
+	headersHandler := NewMCPPerUserHeadersHandler(mgr, h.store, nil)
 	status, respBody := doMCPRequest(t, headersHandler.flowSubmit, fasthttp.MethodPost, `{"headers":{"x-user-token":"abc"}}`, flow.ID, false)
 	assert.Equal(t, fasthttp.StatusGone, status, respBody)
 	assert.Contains(t, respBody, "Headers submission flow has expired; restart from the API error link")

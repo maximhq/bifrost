@@ -21,7 +21,9 @@ import (
 	"gorm.io/gorm"
 )
 
-type PluginsLoader interface {
+// PluginManager applies saved plugin changes to the running server: it loads, reloads and removes
+// plugins and reports their status.
+type PluginManager interface {
 	GetPluginStatus(ctx context.Context) map[string]schemas.PluginStatus
 	GetLoadedPluginNames() []string
 	ReloadPlugin(ctx context.Context, name string, path *string, pluginConfig any, placement *schemas.PluginPlacement, order *int) error
@@ -41,9 +43,9 @@ type PluginsLoader interface {
 
 // PluginsHandler is the handler for the plugins API
 type PluginsHandler struct {
-	configStore   configstore.ConfigStore
-	pluginsLoader PluginsLoader
-	pluginLocks   sync.Map // plugin name -> *sync.Mutex, see lockPlugin
+	configStore configstore.ConfigStore
+	manager     PluginManager
+	pluginLocks sync.Map // plugin name -> *sync.Mutex, see lockPlugin
 }
 
 // lockPlugin serializes the saves of one plugin and returns the unlock. A save writes the row,
@@ -58,10 +60,10 @@ func (h *PluginsHandler) lockPlugin(name string) func() {
 }
 
 // NewPluginsHandler creates a new PluginsHandler
-func NewPluginsHandler(pluginsLoader PluginsLoader, configStore configstore.ConfigStore) *PluginsHandler {
+func NewPluginsHandler(manager PluginManager, configStore configstore.ConfigStore) *PluginsHandler {
 	return &PluginsHandler{
-		pluginsLoader: pluginsLoader,
-		configStore:   configStore,
+		manager:     manager,
+		configStore: configStore,
 	}
 }
 
@@ -88,7 +90,7 @@ type UpdatePluginRequest struct {
 // implements ConfigMarshallerPlugin. Returns config unchanged if the plugin is not
 // loaded or does not implement the interface. Returns an error if marshalling fails.
 func (h *PluginsHandler) normalizePluginConfig(name string, config map[string]any) (map[string]any, error) {
-	out, err := h.pluginsLoader.NormalizePluginConfig(name, config)
+	out, err := h.manager.NormalizePluginConfig(name, config)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +104,7 @@ func (h *PluginsHandler) normalizePluginConfig(name string, config map[string]an
 // ConfigMarshallerPlugin. Returns config unchanged if the plugin is not loaded or
 // does not implement the interface. Returns an error if redaction fails.
 func (h *PluginsHandler) expandPluginConfigForAPI(name string, config map[string]any) (map[string]any, error) {
-	out, err := h.pluginsLoader.ExpandPluginConfigForAPI(name, config)
+	out, err := h.manager.ExpandPluginConfigForAPI(name, config)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +139,7 @@ type PluginResponse struct {
 
 // buildPluginResponse constructs a PluginResponse, fetching plugin statuses once.
 func (h *PluginsHandler) buildPluginResponse(ctx context.Context, plugin *configstoreTables.TablePlugin) PluginResponse {
-	return h.buildPluginResponseWithStatuses(plugin, h.pluginsLoader.GetPluginStatus(ctx))
+	return h.buildPluginResponseWithStatuses(plugin, h.manager.GetPluginStatus(ctx))
 }
 
 // buildPluginResponseWithStatuses constructs a PluginResponse using pre-fetched statuses.
@@ -196,7 +198,7 @@ func (h *PluginsHandler) getBuiltinPlugins(ctx *fasthttp.RequestCtx) {
 // spans an observability connector can filter.
 func (h *PluginsHandler) getLoadedPlugins(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, map[string]any{
-		"plugins": h.pluginsLoader.GetLoadedPluginNames(),
+		"plugins": h.manager.GetLoadedPluginNames(),
 	})
 }
 
@@ -208,7 +210,7 @@ func (h *PluginsHandler) getPlugins(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to retrieve plugins")
 		return
 	}
-	pluginStatuses := h.pluginsLoader.GetPluginStatus(ctx)
+	pluginStatuses := h.manager.GetPluginStatus(ctx)
 	finalPlugins := []PluginResponse{}
 	for _, plugin := range plugins {
 		finalPlugins = append(finalPlugins, h.buildPluginResponseWithStatuses(plugin, pluginStatuses))
@@ -262,7 +264,7 @@ func (h *PluginsHandler) getPlugin(ctx *fasthttp.RequestCtx) {
 // refuseFixedBuiltinPlugin answers 400 and reports true when name is a built-in plugin the server
 // configures itself, which the plugins API may not create, change or delete.
 func (h *PluginsHandler) refuseFixedBuiltinPlugin(ctx *fasthttp.RequestCtx, name string) bool {
-	if !h.pluginsLoader.IsFixedBuiltinPlugin(name) {
+	if !h.manager.IsFixedBuiltinPlugin(name) {
 		return false
 	}
 	SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("The %s plugin is built in and configured by Bifrost; it cannot be created, changed or deleted through the plugins API", name))
@@ -350,7 +352,7 @@ func (h *PluginsHandler) createPlugin(ctx *fasthttp.RequestCtx) {
 
 	// Reload the plugin into memory if it's enabled
 	if request.Enabled {
-		if err := h.pluginsLoader.ReloadPlugin(ctx, request.Name, request.Path, normalizedConfig, request.Placement, request.Order); err != nil {
+		if err := h.manager.ReloadPlugin(ctx, request.Name, request.Path, normalizedConfig, request.Placement, request.Order); err != nil {
 			logger.Error("failed to load plugin: %v", err)
 			if rbErr := h.configStore.DeletePlugin(ctx, request.Name); rbErr != nil {
 				logger.Error("failed to rollback plugin creation: %v", rbErr)
@@ -544,7 +546,7 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 	rec.SetAfter(h.auditPlugin(plugin))
 	// We reload the plugin if its enabled, otherwise we stop it
 	if request.Enabled {
-		if err := h.pluginsLoader.ReloadPlugin(ctx, name, request.Path, mergedConfig, request.Placement, request.Order); err != nil {
+		if err := h.manager.ReloadPlugin(ctx, name, request.Path, mergedConfig, request.Placement, request.Order); err != nil {
 			logger.Error("failed to load plugin: %v", err)
 			if restoreErr := h.restorePluginRow(ctx, name, existingPlugin, err); restoreErr == nil {
 				rec.Discard()
@@ -555,7 +557,7 @@ func (h *PluginsHandler) updatePlugin(ctx *fasthttp.RequestCtx) {
 		rec.SetAfter(h.auditPlugin(plugin)) // the config can be redacted only once the plugin is loaded
 	} else {
 		ctx.SetUserValue(PluginDisabledKey, true)
-		if err := h.pluginsLoader.RemovePlugin(ctx, name); err != nil {
+		if err := h.manager.RemovePlugin(ctx, name); err != nil {
 			if !errors.Is(err, plugins.ErrPluginNotFound) {
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Plugin updated in database but failed to stop: %v", err))
 				return
@@ -645,7 +647,7 @@ func (h *PluginsHandler) deletePlugin(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	if err := h.pluginsLoader.RemovePlugin(ctx, name); err != nil {
+	if err := h.manager.RemovePlugin(ctx, name); err != nil {
 		if !errors.Is(err, plugins.ErrPluginNotFound) {
 			// The row is already gone, so the change is real even though the runtime stop failed.
 			lib.RecordAuditChange(ctx, "plugin.deleted", "plugin", name, name, before, nil)

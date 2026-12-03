@@ -47,14 +47,15 @@ func validateProviderBaseURLShape(raw string) error {
 	return nil
 }
 
-// ModelsManager defines the interface for managing provider models
-type ModelsManager interface {
+// ProviderManager applies saved provider, key and model changes to the running server.
+type ProviderManager interface {
 	// ReloadProvider reloads a provider after a write; isNew is set when the add endpoint created
 	// it, and unset when the update endpoint edited it.
 	ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool) (*tables.TableProvider, error)
 	RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error
 	GetModelsForProvider(provider schemas.ModelProvider) []string
 	GetUnfilteredModelsForProvider(provider schemas.ModelProvider) []string
+	// UpsertModelPricingAttributes writes the additional_attributes JSON on pricing rows.
 	UpsertModelPricingAttributes(ctx context.Context, entries []ModelPricingAttributesEntry) error
 	OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
 	OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
@@ -96,7 +97,7 @@ type ProviderHandler struct {
 	configStore   configstore.ConfigStore
 	config        *lib.Config
 	client        *bifrost.Bifrost
-	modelsManager ModelsManager
+	manager       ProviderManager
 	providerLocks [providerLockStripes]sync.Mutex // serializes create/update/delete per provider name
 }
 
@@ -117,12 +118,12 @@ func (h *ProviderHandler) lockProvider(provider schemas.ModelProvider) func() {
 }
 
 // NewProviderHandler creates a new provider handler instance
-func NewProviderHandler(modelsManager ModelsManager, config *lib.Config, client *bifrost.Bifrost) *ProviderHandler {
+func NewProviderHandler(manager ProviderManager, config *lib.Config, client *bifrost.Bifrost) *ProviderHandler {
 	return &ProviderHandler{
-		configStore:   config.ConfigStore,
-		config:        config,
-		client:        client,
-		modelsManager: modelsManager,
+		configStore: config.ConfigStore,
+		config:      config,
+		client:      client,
+		manager:     manager,
 	}
 }
 
@@ -826,7 +827,7 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	if payload.CustomProviderConfig != nil && payload.CustomProviderConfig.IsKeyLess {
 		ctxWithTimeout, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if _, reloadErr := h.modelsManager.ReloadProvider(ctxWithTimeout, provider, false); reloadErr != nil {
+		if _, reloadErr := h.manager.ReloadProvider(ctxWithTimeout, provider, false); reloadErr != nil {
 			logger.Warn("ReloadProvider failed for keyless provider %s: %v", provider, reloadErr)
 		}
 	} else {
@@ -875,7 +876,7 @@ func (h *ProviderHandler) deleteProvider(ctx *fasthttp.RequestCtx) {
 
 	// Any failure answers 500, a failed database delete included: a success would hide a provider
 	// that is still stored, or still served from memory. A provider already deleted is not a failure.
-	err = h.modelsManager.RemoveProvider(ctx, provider)
+	err = h.manager.RemoveProvider(ctx, provider)
 	if err != nil && !errors.Is(err, lib.ErrNotFound) {
 		if lib.IsSavedNotApplied(err) {
 			logger.Error("Provider %s deleted but runtime cleanup failed: %v", provider, err)
@@ -1462,7 +1463,7 @@ func (h *ProviderHandler) parseModelListQuery(ctx *fasthttp.RequestCtx, bifrostC
 	// Nothing resolved leaves the listing unfiltered: an unknown key, or a deployment with no
 	// governance at all, has nothing to narrow the listing by. So does a request nothing settled
 	// who it is; it is refused where it matters, and a listing is not that.
-	if access, err := h.modelsManager.ResolveAccess(bifrostCtx); err == nil && access != nil {
+	if access, err := h.manager.ResolveAccess(bifrostCtx); err == nil && access != nil {
 		query.HasVKFilter = true
 		query.Access = access
 	}
@@ -1556,9 +1557,9 @@ func (h *ProviderHandler) listManagementModelsForProvider(
 	provider schemas.ModelProvider,
 	query modelListQuery,
 ) ([]listedModel, error) {
-	models := h.modelsManager.GetModelsForProvider(provider)
+	models := h.manager.GetModelsForProvider(provider)
 	if query.Unfiltered {
-		models = h.modelsManager.GetUnfilteredModelsForProvider(provider)
+		models = h.manager.GetUnfilteredModelsForProvider(provider)
 		if catalog := h.config.ModelCatalog; query.IncludeAliases && catalog != nil {
 			// slices.Concat copies: the listing may share the catalog's memory.
 			models = slices.Concat(models, catalog.AliasNamesForProvider(provider))
@@ -1863,7 +1864,7 @@ func (h *ProviderHandler) reloadProviderAfterCreate(ctx *fasthttp.RequestCtx, pr
 	ctxWithTimeout, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	_, err := h.modelsManager.ReloadProvider(ctxWithTimeout, provider, true)
+	_, err := h.manager.ReloadProvider(ctxWithTimeout, provider, true)
 	return err
 }
 
@@ -1882,7 +1883,7 @@ func (h *ProviderHandler) attemptModelDiscovery(ctx *fasthttp.RequestCtx, provid
 	ctxWithTimeout, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	_, err := h.modelsManager.ReloadProvider(ctxWithTimeout, provider, false)
+	_, err := h.manager.ReloadProvider(ctxWithTimeout, provider, false)
 	if err != nil {
 		return err
 	}
@@ -1985,7 +1986,7 @@ func (h *ProviderHandler) upsertModelCatalogEntries(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	if err := h.modelsManager.UpsertModelPricingAttributes(ctx, payload); err != nil {
+	if err := h.manager.UpsertModelPricingAttributes(ctx, payload); err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to upsert catalog entries: %v", err))
 		return
 	}

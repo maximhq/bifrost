@@ -284,11 +284,11 @@ func TestElevenlabsScribeDiscoveryVirtualKey(t *testing.T) {
 		scribeVirtualKey("discovery-blocked", schemas.WhiteList{"*"}, schemas.BlackList{"scribe_v2"}, true),
 	}
 	handler, catalog, _ := newElevenlabsScribeHandler(t, []schemas.Key{scribeProviderKey()}, vks)
-	manager := &mockModelsManager{
+	manager := &mockProviderManager{
 		filtered:   map[schemas.ModelProvider][]string{schemas.Elevenlabs: catalog.GetModelsForProvider(schemas.Elevenlabs)},
 		unfiltered: map[schemas.ModelProvider][]string{schemas.Elevenlabs: catalog.GetUnfilteredModelsForProvider(schemas.Elevenlabs)},
 	}
-	management := &ProviderHandler{modelsManager: manager, config: handler.config}
+	management := &ProviderHandler{manager: manager, config: handler.config}
 	providerModels := [][]string{
 		{"elevenlabs/eleven_turbo_v2_5", "elevenlabs/dictation"},
 		{"elevenlabs/dictation"},
@@ -458,8 +458,8 @@ func TestApplyListModelsProviderFilterDelegatesToTheModelsManager(t *testing.T) 
 		// serve the request, and the response is filtered per model afterwards.
 		{Provider: "anthropic"},
 	}, nil)
-	manager := &mockModelsManager{access: grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)}
-	h := &CompletionHandler{modelsManager: manager}
+	manager := &mockProviderManager{access: grant.NewAccess([]schemas.Permit{permit}, "", nil, "", nil)}
+	h := &CompletionHandler{accessResolver: manager}
 
 	bifrostCtx := schemas.NewBifrostContext(context.Background(), time.Time{})
 
@@ -487,8 +487,8 @@ func TestApplyListModelsProviderFilterDelegatesToTheModelsManager(t *testing.T) 
 // Nothing resolved must leave the fan-out alone. Publishing an empty list here would mean "no
 // provider may serve this", turning an unrestricted request into one that lists nothing.
 func TestApplyListModelsProviderFilterLeavesFanOutAloneWhenNothingResolved(t *testing.T) {
-	manager := &mockModelsManager{}
-	h := &CompletionHandler{modelsManager: manager}
+	manager := &mockProviderManager{}
+	h := &CompletionHandler{accessResolver: manager}
 
 	bifrostCtx := schemas.NewBifrostContext(context.Background(), time.Time{})
 

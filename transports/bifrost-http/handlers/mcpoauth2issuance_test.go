@@ -1086,7 +1086,7 @@ func putConfigCtx(body string) *fasthttp.RequestCtx {
 // with auth_code_ttl above the cap is rejected with 400 in every mode — including
 // headers, so the API can never persist a value the load-time validator would
 // later reject at boot — before any live runtime mutation. The handler returns at
-// the validation, so configManager is never invoked (left nil).
+// the validation, so the manager is never invoked (left nil).
 func TestUpdateConfig_RejectsAuthCodeTTLAboveMax(t *testing.T) {
 	for _, mode := range []configtables.MCPServerAuthMode{
 		configtables.MCPServerAuthModeOAuth,
@@ -1119,11 +1119,11 @@ func TestUpdateConfig_RejectsAuthCodeTTLAboveMax(t *testing.T) {
 // issuer from the unauthenticated, per-request Host header. Starts from headers
 // mode with no OAuth2ServerConfig at all (the zero-config default) so the request
 // itself must supply everything needed to turn discovery on. The handler returns
-// at this validation, so configManager is never invoked (left nil), same
+// at this validation, so the manager is never invoked (left nil), same
 // harness shape as TestUpdateConfig_RejectsAuthCodeTTLAboveMax. The allowed
 // (headers-mode, no restriction) path isn't exercised here for the same reason
 // noted there: it proceeds into live-mutation code that needs a fully-wired
-// configManager, which this lightweight harness doesn't provide.
+// manager, which this lightweight harness doesn't provide.
 func TestUpdateConfig_RejectsMissingIssuerURLForDiscovery(t *testing.T) {
 	for _, mode := range []configtables.MCPServerAuthMode{
 		configtables.MCPServerAuthModeOAuth,
@@ -1460,7 +1460,7 @@ func TestHandleAuthorize_WildcardRefusesPrivateUseCallback(t *testing.T) {
 
 func TestUpdateConfig_RedirectPolicyWildcard(t *testing.T) {
 	_, _, cfg := newIssuanceHandler(t)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 	ctx := putConfigCtx(`{"client_config":{"log_retention_days":7,"oauth2_server_config":{"issuer_url":"https://bifrost.test","allowed_redirect_uris":["*"]}}}`)
 	h.updateConfig(ctx)
@@ -1499,7 +1499,7 @@ func TestUpdateConfig_RedirectPolicyRequiresAdmin(t *testing.T) {
 // must not snapshot the live config while another save publishes it.
 func TestUpdateConfig_ConcurrentSavesAreSerialized(t *testing.T) {
 	_, _, cfg := newIssuanceHandler(t)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -1527,7 +1527,7 @@ func TestUpdateConfig_ConcurrentSavesAreSerialized(t *testing.T) {
 // authenticated save publishes a new allowlist while an OAuth flow step reads it.
 func TestUpdateConfig_RedirectPolicyPublishRacesNoReader(t *testing.T) {
 	_, _, cfg := newIssuanceHandler(t)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, manager: stubConfigManager{}, pluginManager: noopPluginManager{}}
 
 	stop := make(chan struct{})
 	done := make(chan struct{})

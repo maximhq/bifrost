@@ -170,8 +170,8 @@ func postMCPClient(t *testing.T, body string) (int, string) {
 	t.Helper()
 	SetLogger(&mockLogger{})
 	h := &MCPHandler{
-		store:      &lib.Config{ConfigStore: newRealOAuth2Store(t), ClientConfig: &configstore.ClientConfig{}},
-		mcpManager: failingMCPManager{},
+		store:   &lib.Config{ConfigStore: newRealOAuth2Store(t), ClientConfig: &configstore.ClientConfig{}},
+		manager: failingMCPManager{},
 	}
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodPost)

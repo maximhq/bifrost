@@ -50,6 +50,12 @@ Copy the Prompts and PromptVersions registration in `registerCollections`: it sh
 
 ## 4. Write paths
 
+### Who does what
+- **The handler** does the database work: the write, the transaction (holders included, for a delete) and any row read. Then it makes one call to its manager (`h.manager`, a `<Domain>Manager`) with the IDs it wrote or deleted.
+- **The manager** (the server's implementation of that interface) makes memory follow: the live-store refresh or removal, the runtime start or stop, node state.
+- A handler may read the live store; it never calls `LiveStore.Refresh` or `RefreshKind` itself. A manager never writes the config store.
+- The exceptions and the lint are in AGENTS.md ("Handlers do the database work, managers make memory follow"): `cd tests/managersplit && GOWORK=off go test -count=1 ./...`.
+
 ### Delete
 1. Read the holders (records that refer to the entity) **inside the delete's transaction**, and refuse the delete if that read fails.
 2. After the commit, remove the record with a `Remove` ref (`livestore.Ref{Kind, ID, Remove: true}`), which reads nothing for the record itself; its `Cascade` children go in the same publish. Its `SetNull` children are re-read after the removal publishes, so the `Refresh` can still return that read's error, with the removal already published.

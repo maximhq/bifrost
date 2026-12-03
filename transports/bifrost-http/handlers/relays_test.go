@@ -292,7 +292,7 @@ func (r *relayMutationRecorder) DeleteRelay(ctx context.Context, name string) ([
 func TestRelaysHandlerDelegatesMutationsAndReloads(t *testing.T) {
 	_, store, _ := newRelaysTestHandler(t)
 	manager := relay.NewManager(store, nil)
-	recorder := &relayMutationRecorder{localRelayManager: localRelayManager{manager: manager}}
+	recorder := &relayMutationRecorder{localRelayManager: localRelayManager{runtime: manager}}
 	h := NewRelaysHandler(manager, recorder, nil, nil)
 
 	h.create(pteRequest("POST", `{"name":"tavily","base_url":"https://api.tavily.com","auth":{"type":"bearer"},"credential":{"value":"tvly-1"}}`, ""))
@@ -719,7 +719,7 @@ func TestRelayLogsFilterDataResolvesDeletedVirtualKeys(t *testing.T) {
 	for _, hideDeleted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("hide_deleted=%v", hideDeleted), func(t *testing.T) {
 			h, logs := relayLogsTestHandler(t, hideDeleted)
-			h.SetRedactedKeysManager(fakeRelayRedactedKeys{existing: []string{"vk-live"}})
+			h.SetRedactedKeysResolver(fakeRelayRedactedKeys{existing: []string{"vk-live"}})
 			now := time.Now().UTC()
 			_, err := logs.BatchCreateRelayLogsIfNotExists(context.Background(), []*logstore.RelayLog{
 				{ID: "a", RequestID: "a", Timestamp: now, RelayName: "docs", Status: logstore.RelayLogStatusSuccess, VirtualKeyID: schemas.Ptr("vk-live"), VirtualKeyName: schemas.Ptr("live")},

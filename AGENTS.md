@@ -244,6 +244,12 @@ Client HTTP Request
 
   A change applied on behalf of another process follows the same rules with `lib.DBLookupRetry()`. Every write path that re-reads (a collection's rows, or a deleted entity's holders) needs a test where that re-read fails, showing which of these outcomes it gives.
 
+- **Handlers do the database work, managers make memory follow**: the handler does every database write, transaction and row read a request needs, then makes one call to its manager with the IDs it wrote or deleted. The manager refreshes or removes live-store records, starts or stops the runtime and updates node state. A handler may read the live store.
+  - **Naming**: a handler receives its server through one `<Domain>Manager` interface per handler domain (`ProviderManager`, `MCPManager`, `GovernanceManager`, ...), held in a field named `manager`; `server.Managers` embeds them all. A second domain's manager keeps its domain name (`governanceManager` on the MCP handler). A core or framework runtime the handler drives keeps its own type name and sits in a field named `runtime` (`relay.Manager`, `agent.Manager`). A read-only helper keeps a role name (`AccessResolver`, `RedactedKeysResolver`, `MCPToolExecutor`).
+  - **Exceptions**: a change applied on behalf of another process (no handler runs, so it reads through the manager and never writes), config.json loaders (they run before handlers exist), a kind with no live-store collection (its manager re-reads it), node-owned state and background jobs, stores that own their table and cache, and request-path telemetry.
+
+  `TestRepositoryKeepsHandlersAndManagersApart` (`tests/managersplit`, a module of its own; run it with `cd tests/managersplit && GOWORK=off go test -count=1 ./...`) fails on a handler that calls `LiveStore.Refresh` or `RefreshKind` and on a manager method that writes the config store, directly or through a `lib.Config` method that does; when one genuinely cannot move, add it to `tests/managersplit/allowlist.txt` with its group and reason.
+
 ### Every change states its cost on the request flow
 
 Bifrost's value is ~11µs of overhead at 5,000 RPS, so every change is evaluated for the memory allocations and processing time it adds to the end-to-end flow, not only for correctness. Before a PR is opened:

@@ -276,7 +276,7 @@ func TestRelayStreamSurvivesPanicOnItsGoroutines(t *testing.T) {
 	}))
 	defer upstream.Close()
 	h := streamingRelay(t, "boom", upstream.URL)
-	h.manager.SetPluginPipeline(func() relay.PluginPipeline { return panickingRelayPipeline{} }, func(relay.PluginPipeline) {})
+	h.runtime.SetPluginPipeline(func() relay.PluginPipeline { return panickingRelayPipeline{} }, func(relay.PluginPipeline) {})
 	base := serveRelayGatewayHTTP(t, h)
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Post(base+"/relay/boom/s", "application/json", strings.NewReader(`{}`))

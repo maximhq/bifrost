@@ -58,6 +58,7 @@ Every piece of data a process keeps (configuration, runtime state, caches) lives
 - Only an explicit delete removes a record without reading it; a reload or reconcile that lists rows itself re-reads (plain ref) a held record its list does not name. `RefreshKind` lists and publishes under every record lock, so its removals stand.
 - A change another process made is applied with `lib.DBLookupRetry()`.
 - A write path that re-reads needs a test where the re-read fails; a delete needs a test that it removes without reading.
+- Handlers do the database work and managers make memory follow: flag a handler calling `LiveStore.Refresh` or `RefreshKind`, a manager method writing the config store (directly or through a `lib.Config` method), a new handler interface not named `<Domain>Manager`, and a core runtime field not named `runtime`. Exceptions are listed in `tests/managersplit/allowlist.txt` with a reason.
 
 ## MCP Harness
 
