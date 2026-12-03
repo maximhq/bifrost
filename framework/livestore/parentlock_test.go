@@ -16,20 +16,21 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// holdFirstItemRead makes the first items read after its query wait until release is called, and
-// returns a channel closed once that read has queried. Later reads run straight through.
-func holdFirstItemRead(t *testing.T, f *fixture) (queried <-chan struct{}, release func()) {
+// holdFirstRead sets hook, which a loader runs after its query, to make the first read that runs it
+// wait until release is called, and returns a channel closed once that read has queried. Later reads
+// run straight through.
+func holdFirstRead(t *testing.T, hook *atomic.Pointer[func()]) (queried <-chan struct{}, release func()) {
 	t.Helper()
 	done := make(chan struct{})
 	gate, release := newGate(t)
 	var reads atomic.Int32
-	hook := func() {
+	wait := func() {
 		if reads.Add(1) == 1 {
 			close(done)
 			<-gate
 		}
 	}
-	f.itemHook.Store(&hook)
+	hook.Store(&wait)
 	return done, release
 }
 
@@ -110,7 +111,7 @@ func TestAChildReadBeforeItsParentIsRemovedFollowsTheRemoval(t *testing.T) {
 			f.seed(t)
 			f.load(t)
 			f.mustExec(t, f.db.Create(&tc.child))
-			queried, release := holdFirstItemRead(t, f)
+			queried, release := holdFirstRead(t, &f.itemHook)
 
 			child := make(chan error, 1)
 			go func() { child <- f.s.Refresh(ctx, []Ref{{Kind: "item", ID: tc.child.ID}}) }()

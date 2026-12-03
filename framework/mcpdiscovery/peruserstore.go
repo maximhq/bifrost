@@ -270,8 +270,8 @@ func (s *PerUserStore) EvictDiscoveriesByMCPClient(mcpClientID string) {
 }
 
 // EvictDiscoveriesByVirtualKey reads every vk-mode binding of one virtual key
-// again, across clients: a deleted key's rows are gone, and a key that only
-// changed keeps its discoveries.
+// again, across clients, after the key changed: it keeps its discoveries. A
+// deleted key's bindings go with its removal from the live store.
 func (s *PerUserStore) EvictDiscoveriesByVirtualKey(virtualKeyID string) {
 	if s == nil || s.configStore == nil || virtualKeyID == "" {
 		return
