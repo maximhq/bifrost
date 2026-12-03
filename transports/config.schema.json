@@ -1015,6 +1015,9 @@
         "soniox": {
           "$ref": "#/$defs/provider"
         },
+        "iteracompute": {
+          "$ref": "#/$defs/provider"
+        },
         "vllm": {
           "$ref": "#/$defs/provider_with_vllm_config"
         },
@@ -4859,7 +4862,8 @@
                         "cloudflare",
                         "byteplus",
                         "baseten",
-                        "kimchi"
+                        "kimchi",
+                        "iteracompute"
                       ]
                     },
                     "embedding_model": {

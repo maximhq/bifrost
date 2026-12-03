@@ -1098,6 +1098,32 @@ export const ProviderIcons = {
 			</svg>
 		);
 	},
+	iteracompute: ({ size = "md", className = "" }: IconProps) => {
+		const resolvedSize = resolveSize(size);
+		return (
+			<svg
+				width={resolvedSize}
+				height={resolvedSize}
+				viewBox="0 0 500 500"
+				fill="none"
+				xmlns="http://www.w3.org/2000/svg"
+				className={className}
+			>
+				<title>IteraCompute</title>
+				<defs>
+					<linearGradient id="iteracompute-brand" x1="70" y1="450" x2="410" y2="45" gradientUnits="userSpaceOnUse">
+						<stop stopColor="#087DFF" />
+						<stop offset="0.52" stopColor="#2898FF" />
+						<stop offset="1" stopColor="#59BDFD" />
+					</linearGradient>
+				</defs>
+				<g fill="url(#iteracompute-brand)">
+					<path d="M449.856 137.5A225 225 0 1 0 185 463.834L185 359.544A130 130 0 1 1 367.583 185Z" />
+					<path d="M213 170H287V376A130 130 0 0 0 367.583 315L449.856 362.5A225 225 0 0 1 213 471.045Z" />
+				</g>
+			</svg>
+		);
+	},
 	soniox: ({ size = "md", className = "" }: IconProps) => {
 		const resolvedSize = resolveSize(size);
 		return (

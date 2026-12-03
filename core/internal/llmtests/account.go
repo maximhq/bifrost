@@ -490,9 +490,10 @@ func (account *ComprehensiveTestAccount) GetKeysForProvider(ctx context.Context,
 	case schemas.IteraCompute:
 		return []schemas.Key{
 			{
-				Value:  *schemas.NewSecretVar("env.ITERACOMPUTE_API_KEY"),
-				Models: []string{"*"},
-				Weight: 1.0,
+				Value:          *schemas.NewSecretVar("env.ITERACOMPUTE_API_KEY"),
+				Models:         []string{"*"},
+				Weight:         1.0,
+				UseForBatchAPI: bifrost.Ptr(true),
 			},
 		}, nil
 	case schemas.Parasail:
