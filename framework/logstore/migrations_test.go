@@ -1464,6 +1464,38 @@ func TestUserEmailColumnMigration(t *testing.T) {
 	}
 }
 
+func TestSafeguardsColumnMigration(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "safeguards.db")}, testLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+	db := store.db
+	require.True(t, db.Migrator().HasColumn(&Log{}, "safeguards"))
+	require.NoError(t, db.Migrator().DropColumn(&Log{}, "safeguards"))
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_safeguards_column").Error)
+	require.NoError(t, migrationAddSafeguardsColumn(ctx, db, testLogger{}))
+	require.True(t, db.Migrator().HasColumn(&Log{}, "safeguards"), "added to an existing logs table")
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_safeguards_column").Error)
+	require.NoError(t, migrationAddSafeguardsColumn(ctx, db, testLogger{}), "a rerun over an existing column succeeds")
+
+	row := &Log{ID: "reviewed", Timestamp: time.Now().UTC(), Object: "responses", Provider: "openai", Model: "m", Status: "success",
+		SafeguardsParsed: &LogSafeguards{Requested: true, Outcome: "flagged", ToolUses: map[string]string{"call": "flagged"}}}
+	require.NoError(t, store.Create(ctx, row))
+	got, err := store.FindByID(ctx, "reviewed")
+	require.NoError(t, err)
+	require.Equal(t, row.SafeguardsParsed, got.SafeguardsParsed)
+	listed, err := store.SearchLogs(ctx, SearchFilters{}, PaginationOptions{Limit: 5})
+	require.NoError(t, err)
+	require.Len(t, listed.Logs, 1)
+	require.Equal(t, row.SafeguardsParsed, listed.Logs[0].SafeguardsParsed, "the list view selects the column")
+
+	require.Error(t, safeguardsColumnMigration(ctx, testLogger{}).Rollback(db), "recorded verdicts cannot be regenerated")
+	require.True(t, db.Migrator().HasColumn(&Log{}, "safeguards"))
+	require.NoError(t, db.Exec("DELETE FROM logs").Error)
+	require.NoError(t, safeguardsColumnMigration(ctx, testLogger{}).Rollback(db))
+	require.False(t, db.Migrator().HasColumn(&Log{}, "safeguards"), "an empty column is dropped on rollback")
+}
+
 // TestUserEmailColumnMigration_NonRollbackable pins that rolling logs_add_user_email_column back is refused while any
 // table holds a recorded email: the snapshot cannot be rebuilt (relay exports carry only bodies), so the drop would delete it.
 func TestUserEmailColumnMigration_NonRollbackable(t *testing.T) {

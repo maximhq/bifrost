@@ -15,6 +15,7 @@ import (
 // provider that cannot express part of a request rejects or flattens it only
 // on its own attempt.
 type BifrostDecisionRequest struct {
+	SafeguardStage   int                    `json:"-"` // Internal review requests never execute tools.
 	Provider         ModelProvider          `json:"provider"`
 	Model            string                 `json:"model"`
 	Input            DecisionInput          `json:"input"`

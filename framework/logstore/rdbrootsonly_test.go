@@ -239,6 +239,29 @@ func TestCanUseMatViewFiltersExcludesRootsOnly(t *testing.T) {
 	require.False(t, canUseMatViewFilters(SearchFilters{RootsOnly: true}))
 }
 
+// The safety classification filter lists only classifier calls, and the grouped view
+// promotes them to roots because the turns they point at no longer match.
+func TestSearchLogsSafeguardClassifierOnly(t *testing.T) {
+	s, now := newRootsOnlyStore(t)
+	ctx := context.Background()
+	strPtr := func(v string) *string { return &v }
+	for _, l := range []Log{
+		{ID: "reviewed-turn", Timestamp: now, Status: "success", Provider: "openai", Safeguards: strPtr(`{"requested":true,"outcome":"flagged"}`)},
+		{ID: "classifier-1", Timestamp: now, Status: "success", Provider: "anthropic", ParentRequestID: strPtr("reviewed-turn"), Safeguards: strPtr(`{"stage":1}`)},
+		{ID: "classifier-2", Timestamp: now, Status: "error", Provider: "anthropic", ParentRequestID: strPtr("reviewed-turn"), Safeguards: strPtr(`{"stage":2}`)},
+		// A tool-use ID is client-controlled, so "stage" nested under tool_uses must not match.
+		{ID: "tool-named-stage", Timestamp: now, Status: "success", Provider: "openai", Safeguards: strPtr(`{"requested":true,"outcome":"flagged","tool_uses":{"stage":"flagged"}}`)},
+	} {
+		require.NoError(t, s.db.Create(&l).Error)
+	}
+	for _, rootsOnly := range []bool{false, true} {
+		result, err := s.SearchLogs(ctx, SearchFilters{SafeguardClassifierOnly: true, RootsOnly: rootsOnly}, PaginationOptions{Limit: 50})
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{"classifier-1", "classifier-2"}, logIDs(result.Logs), "roots only: %v", rootsOnly)
+	}
+	require.False(t, canUseMatViewFilters(SearchFilters{SafeguardClassifierOnly: true}))
+}
+
 func logIDs(logs []Log) []string {
 	ids := make([]string, 0, len(logs))
 	for _, log := range logs {

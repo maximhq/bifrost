@@ -877,6 +877,11 @@ func (p *LoggerPlugin) persistEvictedPartial(key any, pending *PendingLogData) {
 	// Request metadata (logging headers, isAsyncRequest) has no other source: the
 	// reconcile writes none, so the partial row must carry it.
 	partial.MetadataParsed = pending.InitialData.Metadata
+	if s := pending.InitialData.Safeguards; s != nil {
+		safeguards := *s
+		safeguards.Await = nil // A partial row is written now, not held for verdicts.
+		partial.SafeguardsParsed = &safeguards
+	}
 	partial.Status = logStatusProcessing
 	partial.CreatedAt = time.Now().UTC()
 	policy := p.resolveContentPolicy(nil)
@@ -930,6 +935,29 @@ func (p *LoggerPlugin) claimStaleMCPEntry(key any) (*logstore.MCPToolLog, bool) 
 // from cascading into request handling goroutines.
 func (p *LoggerPlugin) enqueueLogEntry(entry *logstore.Log, callback func(entry *logstore.Log)) {
 	if p.closed.Load() {
+		return
+	}
+	// A row under gateway safeguard review waits for its verdicts. It is held with the
+	// guardrail rows so Cleanup writes it if review is still running at shutdown.
+	if s := entry.SafeguardsParsed; s != nil && s.Await != nil {
+		subscribe := s.Await
+		s.Await = nil
+		p.heldGuardrailRows.Store(entry.ID, &writeQueueEntry{log: entry, callback: callback})
+		subscribe(func(outcomes map[string]string) {
+			if _, held := p.heldGuardrailRows.LoadAndDelete(entry.ID); !held {
+				return // Cleanup already wrote the row.
+			}
+			if outcomes != nil {
+				entry.SafeguardsParsed = addSafeguardOutcomes(entry.SafeguardsParsed, outcomes)
+			}
+			// Claimed above, so it is written here even if shutdown starts meanwhile.
+			if deferred := entry.DeferredGuardrail; deferred != nil {
+				entry.DeferredGuardrail = nil
+				p.holdForDeferredGuardrail(deferred, entry, callback)
+				return
+			}
+			p.writeHeldRow(entry, callback)
+		})
 		return
 	}
 	// A row whose output-monitor guardrail result is still pending is written
