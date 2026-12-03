@@ -102,6 +102,11 @@ func (m *recordingAgentRegistrationManager) DeleteAgentRegistration(context.Cont
 	return nil
 }
 
+// ResetAgentOAuthClient is not reached by these tests.
+func (m *recordingAgentRegistrationManager) ResetAgentOAuthClient(context.Context, string) error {
+	return nil
+}
+
 // TestAgentGatewayRegistrationMutationErrorClassifiesClientAndInternalFailures verifies registration errors do not leak internal details.
 func TestAgentGatewayRegistrationMutationErrorClassifiesClientAndInternalFailures(t *testing.T) {
 	h := &AgentGatewayHandler{}
