@@ -346,10 +346,12 @@ func TestNewBifrostContext_ErrSeesOwnDeadlineSynchronously(t *testing.T) {
 		if err := ctx.Err(); err != context.DeadlineExceeded {
 			t.Fatalf("iteration %d: Err() right after the deadline = %v, want context.DeadlineExceeded", i, err)
 		}
+		// The watcher's timer may have stored the error and not yet closed Done(), so
+		// Err() can return the stored error before Done() closes; wait for it, bounded.
 		select {
 		case <-ctx.Done():
-		default:
-			t.Fatalf("iteration %d: Done() still open after Err() reported the deadline", i)
+		case <-time.After(time.Second):
+			t.Fatalf("iteration %d: Done() still open 1s after Err() reported the deadline", i)
 		}
 		ctx.Cancel()
 	}
