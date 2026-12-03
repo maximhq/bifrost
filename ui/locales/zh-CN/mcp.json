@@ -1068,6 +1068,8 @@
 			"failedHintAgent": "你可以关闭此标签页并再次调用代理，以获取新的登录链接。",
 			"fallbackServer": "MCP 服务器",
 			"fallbackThisServer": "此 MCP 服务器",
+			"fallbackAgent": "代理",
+			"fallbackThisAgent": "此代理",
 			"signInRequiredTitle": "登录后继续",
 			"signInRequiredBody": "完成此身份验证需要登录 Bifrost 账户。正在带你前往登录页，完成后会返回此处继续。",
 			"signInRequiredAction": "登录 Bifrost"

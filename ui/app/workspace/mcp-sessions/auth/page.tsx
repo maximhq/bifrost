@@ -177,7 +177,10 @@ function OAuthAuthView() {
 		}
 	};
 
-	const mcpClientName = flow.mcp_client?.name || flow.mcp_client?.client_id || t("sessions.auth.fallbackServer");
+	const isAgent = flow.upstream_kind === "agent";
+	const upstreamName = isAgent
+		? flow.agent_name || t("sessions.auth.fallbackAgent")
+		: flow.mcp_client?.name || flow.mcp_client?.client_id || t("sessions.auth.fallbackServer");
 	const isReauth = flow.has_active_token === true;
 
 	return (
@@ -187,8 +190,8 @@ function OAuthAuthView() {
 			</div>
 			<h1 className="text-xl font-semibold tracking-tight">
 				{isReauth
-					? t("sessions.auth.reauthenticateWith", { name: mcpClientName })
-					: t("sessions.auth.authenticateWith", { name: mcpClientName })}
+					? t("sessions.auth.reauthenticateWith", { name: upstreamName })
+					: t("sessions.auth.authenticateWith", { name: upstreamName })}
 			</h1>
 			<p className="text-muted-foreground mt-2 text-sm">
 				{isReauth ? (
@@ -199,7 +202,11 @@ function OAuthAuthView() {
 			</p>
 
 			<dl className="bg-muted/40 mt-6 space-y-3 rounded-sm border p-4 text-sm">
-				<DetailRow label={t("sessions.auth.mcpClient")} value={mcpClientName} mono={!flow.mcp_client?.name} />
+				<DetailRow
+					label={isAgent ? t("sessions.auth.agent") : t("sessions.auth.mcpClient")}
+					value={upstreamName}
+					mono={isAgent || !flow.mcp_client?.name}
+				/>
 				<DetailRow label={t("sessions.columns.boundTo")} value={<BindingValue flow={flow} />} />
 				<DetailRow label={t("sessions.auth.flowExpires")} value={formatExpiry(flow.expires_at)} />
 			</dl>
@@ -217,7 +224,7 @@ function OAuthAuthView() {
 						</a>
 					</Button>
 				) : null}
-				<SessionsTabLink variant="ghost" />
+				<SessionsTabLink variant="ghost" agent={isAgent} />
 			</div>
 		</CenteredCard>
 	);
@@ -409,7 +416,10 @@ function HeadersBindingValue({ flow }: { flow: MCPHeadersFlowDetail }) {
 
 function CompletedFlowView({ flow }: { flow: MCPFlowDetail }) {
 	const { t } = useTranslation("mcp");
-	const mcpClientName = flow.mcp_client?.name || flow.mcp_client?.client_id || t("sessions.auth.fallbackThisServer");
+	const isAgent = flow.upstream_kind === "agent";
+	const upstreamName = isAgent
+		? flow.agent_name || t("sessions.auth.fallbackThisAgent")
+		: flow.mcp_client?.name || flow.mcp_client?.client_id || t("sessions.auth.fallbackThisServer");
 	// has_active_token wins over the flow's row status: a pending flow with an
 	// existing active token means OAuth was re-initiated unnecessarily.
 	const effectivelyAuthorized = flow.status === "authorized" || flow.has_active_token;
@@ -418,17 +428,21 @@ function CompletedFlowView({ flow }: { flow: MCPFlowDetail }) {
 		: flow.status === "expired"
 			? t("sessions.auth.flowExpired")
 			: t("sessions.auth.flowNoLonger");
-	const body = effectivelyAuthorized ? t("sessions.auth.alreadyStored", { name: mcpClientName }) : t("sessions.auth.triggerAgain");
+	const body = effectivelyAuthorized ? t("sessions.auth.alreadyStored", { name: upstreamName }) : t("sessions.auth.triggerAgain");
 	return (
 		<CenteredCard>
 			<h1 className="text-xl font-semibold tracking-tight">{title}</h1>
 			<p className="text-muted-foreground mt-2 text-sm">{body}</p>
 			<dl className="bg-muted/40 mt-6 space-y-3 rounded-sm border p-4 text-sm">
-				<DetailRow label={t("sessions.auth.mcpClient")} value={mcpClientName} mono={!flow.mcp_client?.name} />
+				<DetailRow
+					label={isAgent ? t("sessions.auth.agent") : t("sessions.auth.mcpClient")}
+					value={upstreamName}
+					mono={isAgent || !flow.mcp_client?.name}
+				/>
 				<DetailRow label={t("sessions.columns.boundTo")} value={<BindingValue flow={flow} />} />
 			</dl>
 			<div className="mt-6">
-				<SessionsTabLink />
+				<SessionsTabLink agent={isAgent} />
 			</div>
 		</CenteredCard>
 	);
@@ -505,7 +519,9 @@ function CenteredCard({ children }: { children: React.ReactNode }) {
 	);
 }
 
-function SessionsTabLink({ variant = "outline" }: { variant?: "outline" | "ghost" }) {
+// SessionsTabLink opens where the visitor manages this credential: MCP sessions, or
+// Agent Gateway connections for an agent's sign-in.
+function SessionsTabLink({ variant = "outline", agent = false }: { variant?: "outline" | "ghost"; agent?: boolean }) {
 	const { t } = useTranslation("mcp");
 	// Hide the link only when the visitor has no dashboard session — for them,
 	// /workspace/mcp-sessions would 401 and bounce to /login. Admins (cookie
@@ -517,7 +533,11 @@ function SessionsTabLink({ variant = "outline" }: { variant?: "outline" | "ghost
 	}
 	return (
 		<Button asChild variant={variant} data-testid="mcp-auth-sessions-tab-link">
-			<Link to="/workspace/mcp-sessions">{t("sessions.auth.openSessionsTab")}</Link>
+			{agent ? (
+				<Link to="/workspace/agent-gateway/connections">{t("sessions.auth.openAgentConnections")}</Link>
+			) : (
+				<Link to="/workspace/mcp-sessions">{t("sessions.auth.openSessionsTab")}</Link>
+			)}
 		</Button>
 	);
 }

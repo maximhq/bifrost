@@ -1068,6 +1068,8 @@
 			"failedHintAgent": "Puedes cerrar esta pestaña y volver a llamar al agente para obtener un nuevo enlace de inicio de sesión.",
 			"fallbackServer": "Servidor MCP",
 			"fallbackThisServer": "este servidor MCP",
+			"fallbackAgent": "Agente",
+			"fallbackThisAgent": "este agente",
 			"signInRequiredTitle": "Inicia sesión para continuar",
 			"signInRequiredBody": "Para completar esta autenticación se necesita una cuenta de Bifrost con sesión iniciada. Te llevamos a iniciar sesión; volverás aquí directamente para terminar.",
 			"signInRequiredAction": "Iniciar sesión en Bifrost"

@@ -1068,6 +1068,8 @@
 			"failedHintAgent": "You can close this tab and call the agent again to get a fresh sign-in link.",
 			"fallbackServer": "MCP server",
 			"fallbackThisServer": "this MCP server",
+			"fallbackAgent": "Agent",
+			"fallbackThisAgent": "this agent",
 			"signInRequiredTitle": "Sign in to continue",
 			"signInRequiredBody": "Completing this authentication needs a signed-in Bifrost account. Taking you to sign in — you'll come straight back here to finish.",
 			"signInRequiredAction": "Sign in to Bifrost"

@@ -1430,7 +1430,7 @@
 			"title": "Conexiones de agentes",
 			"description": "Conexiones OAuth que los usuarios y las claves virtuales mantienen con agentes que usan inicio de sesión por usuario. Vuelve a conectar una conexión que lo necesite o revoca el acceso.",
 			"owner": "Propietario",
-			"scopes": "Scopes",
+			"scopes": "Alcances",
 			"expires": "Caduca",
 			"lastRefreshed": "Última actualización",
 			"created": "Creado",

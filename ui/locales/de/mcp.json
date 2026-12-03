@@ -1068,6 +1068,8 @@
 			"failedHintAgent": "Du kannst diesen Tab schließen und den Agent erneut aufrufen, um einen neuen Anmeldelink zu erhalten.",
 			"fallbackServer": "MCP-Dienstleister",
 			"fallbackThisServer": "dieser MCP-Server",
+			"fallbackAgent": "Agent",
+			"fallbackThisAgent": "dieser Agent",
 			"signInRequiredTitle": "Zum Fortfahren anmelden",
 			"signInRequiredBody": "Für den Abschluss dieser Authentifizierung ist ein angemeldetes Bifrost-Konto erforderlich. Du wirst zur Anmeldung weitergeleitet – danach kommst du direkt hierher zurück, um fortzufahren.",
 			"signInRequiredAction": "Bei Bifrost anmelden"

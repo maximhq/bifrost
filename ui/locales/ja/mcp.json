@@ -1068,6 +1068,8 @@
 			"failedHintAgent": "このタブを閉じてエージェントをもう一度呼び出すと、新しいサインインリンクを取得できます。",
 			"fallbackServer": "MCP サーバー",
 			"fallbackThisServer": "この MCP サーバー",
+			"fallbackAgent": "エージェント",
+			"fallbackThisAgent": "このエージェント",
 			"signInRequiredTitle": "サインインして続行",
 			"signInRequiredBody": "この認証を完了するには、Bifrost アカウントでのサインインが必要です。サインイン画面に移動します。サインイン後、ここに戻って続きを完了できます。",
 			"signInRequiredAction": "Bifrost にサインイン"

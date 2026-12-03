@@ -9,6 +9,8 @@ export default function MCPSessionsAuthSuccessPage() {
 	// the client's tools with it.
 	const [tools] = useQueryState("tools");
 	const [client] = useQueryState("client");
+	// Set by the OAuth callback when the sign-in was for an Agent Gateway agent.
+	const [kind] = useQueryState("kind");
 	return (
 		<div className="mx-auto flex min-h-[60vh] w-full max-w-xl items-center justify-center p-6">
 			<div className="bg-card w-full rounded-sm border p-8 text-center shadow-sm">
@@ -16,7 +18,9 @@ export default function MCPSessionsAuthSuccessPage() {
 					<CheckCircle2 className="text-primary size-6" />
 				</div>
 				<h1 className="text-xl font-semibold tracking-tight">{t("sessions.auth.successTitle")}</h1>
-				<p className="text-muted-foreground mt-2 text-sm">{t("sessions.auth.successBody")}</p>
+				<p className="text-muted-foreground mt-2 text-sm">
+					{kind === "agent" ? t("sessions.auth.successBodyAgent") : t("sessions.auth.successBody")}
+				</p>
 				{tools === "pending" && client && <ToolsPendingNotice clientName={client} className="mt-6" />}
 			</div>
 		</div>

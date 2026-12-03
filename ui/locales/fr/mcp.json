@@ -1068,6 +1068,8 @@
 			"failedHintAgent": "Vous pouvez fermer cet onglet et appeler à nouveau l’agent pour obtenir un nouveau lien de connexion.",
 			"fallbackServer": "Serveur MCP",
 			"fallbackThisServer": "ce serveur MCP",
+			"fallbackAgent": "Agent",
+			"fallbackThisAgent": "cet agent",
 			"signInRequiredTitle": "Connectez-vous pour continuer",
 			"signInRequiredBody": "Pour terminer cette authentification, vous devez être connecté à un compte Bifrost. Redirection vers la connexion ; vous reviendrez ici pour terminer.",
 			"signInRequiredAction": "Se connecter à Bifrost"

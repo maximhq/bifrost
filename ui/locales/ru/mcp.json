@@ -1106,6 +1106,8 @@
 			"failedHintAgent": "Можно закрыть вкладку и снова вызвать агента, чтобы получить новую ссылку для входа.",
 			"fallbackServer": "MCP-сервер",
 			"fallbackThisServer": "этот MCP-сервер",
+			"fallbackAgent": "Агент",
+			"fallbackThisAgent": "этот агент",
 			"signInRequiredTitle": "Войдите, чтобы продолжить",
 			"signInRequiredBody": "Для завершения аутентификации требуется войти в учётную запись Bifrost. Сейчас вы перейдёте на страницу входа, а затем вернётесь сюда.",
 			"signInRequiredAction": "Войти в Bifrost"
