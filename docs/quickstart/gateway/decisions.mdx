@@ -318,7 +318,7 @@ A probe that is not rejected up front returns `200` either way. `ok` is `true` o
 }
 ```
 
-The probe is rejected with `400` before anything is sent when the model is not served on the provider's decisions endpoint (the models `GET /api/models?decisions=true` lists), and with `404` when the provider is not configured. It bypasses the plugin pipeline (routing rules, governance, caching, and request logs), so it tests the route itself, and each probe is a real, billed request. The HTTP access log still records the probe's method, path, and status like any other management call.
+The probe is rejected with `400` before anything is sent when the model is not served on the provider's decisions endpoint (the models `GET /api/models?decisions=true` lists) or `key_id` is not one of the provider's keys, and with `404` when the provider is not configured. The listing resolves a key alias through the catalog, which keeps one target per alias, so it does not check every key: with `key_id`, the alias is resolved through that key, and a listed alias still gets `400` when that key maps it to a model the decisions endpoint does not serve. The probe bypasses the plugin pipeline (routing rules, governance, caching, and request logs), so it tests the route itself, and each probe is a real, billed request. The HTTP access log still records the probe's method, path, and status like any other management call.
 
 ## Validation
 
