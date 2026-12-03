@@ -301,7 +301,7 @@ func TestOAuthCallback_DiscoversNothingForAClientWithoutPerUserDiscovery(t *test
 func TestOAuthCallback_StoresNothingWhenTheTokenIsRevokedDuringDiscovery(t *testing.T) {
 	cfg, store, client := newOAuthSignIn(t, true)
 	manager := &signInMCPManager{duringVerify: func() {
-		token, err := store.GetOauthUserTokenByMode(context.Background(), schemas.MCPAuthModeUser, "alice", client.ID)
+		token, err := store.GetOauthUserTokenByMode(context.Background(), schemas.MCPAuthModeUser, "alice", schemas.MCPClientRef(client.ID))
 		require.NoError(t, err)
 		require.NoError(t, store.DeleteOauthToken(context.Background(), token.ID))
 		cfg.OAuthProvider.EvictUserTokenByID(token.ID)

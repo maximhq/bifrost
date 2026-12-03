@@ -84,6 +84,152 @@ func seedMCPSessionsFixture(t *testing.T, store *RDBConfigStore) {
 		UserID: &uid, ExpiresAt: time.Now().Add(time.Hour),
 	}
 	require.NoError(t, store.DB().WithContext(ctx).Create(hf).Error)
+
+	seedAgentOauthRows(t, store, uid, vkID)
+}
+
+// seedAgentOauthRows adds an active agent credential for the user and for the
+// VK, and a pending agent sign-in for the user, so every MCP sessions query
+// runs with agent rows present and must leave them out.
+func seedAgentOauthRows(t *testing.T, store *RDBConfigStore, userID, vkID string) {
+	t.Helper()
+	db := store.DB()
+	require.NoError(t, db.Create(&tables.TableMCPOauthToken{
+		ID: "agent-tok-user", UpstreamKind: schemas.UpstreamKindAgent, AgentName: "github-prod", UserID: &userID, AuthMode: "user",
+		Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "agent:github-prod",
+	}).Error)
+	require.NoError(t, db.Create(&tables.TableMCPOauthToken{
+		ID: "agent-tok-vk", UpstreamKind: schemas.UpstreamKindAgent, AgentName: "github-prod", VirtualKeyID: &vkID, AuthMode: "vk",
+		Status: "active", AccessToken: "x", TokenType: "Bearer", OauthConfigID: "agent:github-prod",
+	}).Error)
+	require.NoError(t, db.Create(&tables.TableMCPOauthFlow{
+		ID: "agent-flow-user", State: "state-agent-flow-user", UpstreamKind: schemas.UpstreamKindAgent, AgentName: "github-prod",
+		OauthConfigID: "agent:github-prod", FlowMode: "user", Status: "pending", UserID: &userID, ExpiresAt: time.Now().Add(time.Hour),
+	}).Error)
+	vkFlowOwner := vkID
+	require.NoError(t, db.Create(&tables.TableMCPOauthFlow{
+		ID: "agent-flow-vk", State: "state-agent-flow-vk", UpstreamKind: schemas.UpstreamKindAgent, AgentName: "github-prod",
+		OauthConfigID: "agent:github-prod", FlowMode: "vk", Status: "pending", VirtualKeyID: &vkFlowOwner, ExpiresAt: time.Now().Add(time.Hour),
+	}).Error)
+}
+
+// TestMCPScansLeaveAgentOauthRowsAlone pins that the reconciles a VK or MCP
+// client change runs never orphan or delete an agent credential or sign-in:
+// those follow the agent's grants, not the VK's MCP allowlist. The agent is
+// named like the MCP client to show the kind, not the name, keeps them apart.
+func TestMCPScansLeaveAgentOauthRowsAlone(t *testing.T) {
+	store := setupMCPSessionsTestStore(t)
+	seedMCPSessionsFixture(t, store)
+	ctx := context.Background()
+
+	require.NoError(t, store.ReconcileOauthAfterVKChange(ctx, "vk-alpha"))
+	require.NoError(t, store.ReconcileOauthAfterMCPChange(ctx, "github-prod"))
+
+	mcpVK, err := store.GetOauthTokenByID(ctx, "tok-active")
+	require.NoError(t, err)
+	require.Equal(t, "orphaned", mcpVK.Status, "the VK grants no MCP client, so its MCP credential is orphaned")
+	for _, id := range []string{"agent-tok-user", "agent-tok-vk"} {
+		tok, err := store.GetOauthTokenByID(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, "active", tok.Status, id)
+	}
+	for _, id := range []string{"agent-flow-user", "agent-flow-vk"} {
+		flow, err := store.GetOauthUserSessionByID(ctx, id)
+		require.NoError(t, err)
+		require.NotNil(t, flow, id)
+	}
+
+	// The background refresh worker serves MCP credentials only: agent
+	// credentials refresh when a call needs them. tok-active is linked to its
+	// MCP client by client ID, which the worker's query accepts.
+	past := time.Now().Add(-time.Minute)
+	require.NoError(t, store.DB().Model(&tables.TableMCPOauthToken{}).Where("1 = 1").Update("expires_at", past).Error)
+	require.NoError(t, store.DB().Model(&tables.TableMCPOauthToken{}).Where("id = ?", "tok-active").Updates(map[string]any{"status": "active", "oauth_config_id": ""}).Error)
+	expiring, err := store.GetExpiringOauthTokens(ctx, time.Now(), []string{"user", "vk"})
+	require.NoError(t, err)
+	ids := make([]string, 0, len(expiring))
+	for _, tok := range expiring {
+		ids = append(ids, tok.ID)
+	}
+	require.Equal(t, []string{"tok-active"}, ids)
+}
+
+// TestOauthBindingLookupsAreScopedByUpstream pins that an MCP client and an
+// agent with the same ID never resolve to each other's token or flow, and that
+// CreateOauthToken upserts each binding's own row.
+func TestOauthBindingLookupsAreScopedByUpstream(t *testing.T) {
+	store := setupMCPSessionsTestStore(t)
+	seedMCPSessionsFixture(t, store)
+	ctx := context.Background()
+	uid := "user-42"
+	mcpRef, agentRef := schemas.MCPClientRef("github-prod"), schemas.AgentRef("github-prod")
+
+	tok, err := store.GetOauthUserTokenByMode(ctx, schemas.MCPAuthModeUser, uid, agentRef)
+	require.NoError(t, err)
+	require.Equal(t, "agent-tok-user", tok.ID)
+	tok, err = store.GetOauthUserTokenByMode(ctx, schemas.MCPAuthModeUser, uid, mcpRef)
+	require.NoError(t, err)
+	require.Nil(t, tok, "the user's MCP credential is orphaned, and the agent's must not stand in for it")
+
+	flow, err := store.GetOauthUserSessionByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeUser, uid, agentRef)
+	require.NoError(t, err)
+	require.Equal(t, "agent-flow-user", flow.ID)
+	flow, err = store.GetOauthUserSessionByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeUser, uid, mcpRef)
+	require.NoError(t, err)
+	require.Equal(t, "sess-pending", flow.ID)
+
+	require.NoError(t, store.CreateOauthToken(ctx, &tables.TableMCPOauthToken{
+		UpstreamKind: schemas.UpstreamKindAgent, AgentName: "github-prod", UserID: &uid, AuthMode: "user",
+		Status: "active", AccessToken: "fresh", TokenType: "Bearer", OauthConfigID: "agent:github-prod",
+	}))
+	tok, err = store.GetOauthUserTokenByMode(ctx, schemas.MCPAuthModeUser, uid, agentRef)
+	require.NoError(t, err)
+	require.Equal(t, "agent-tok-user", tok.ID, "the agent credential is replaced in place")
+	require.Equal(t, "fresh", tok.AccessToken)
+	mcpUser, err := store.GetOauthTokenByID(ctx, "tok-orphan")
+	require.NoError(t, err)
+	require.Equal(t, "x", mcpUser.AccessToken, "the MCP credential is untouched")
+
+	require.NoError(t, store.DeleteOauthUserSessionsByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeUser, uid, agentRef))
+	gone, err := store.GetOauthUserSessionByID(ctx, "agent-flow-user")
+	require.NoError(t, err)
+	require.Nil(t, gone)
+	kept, err := store.GetOauthUserSessionByID(ctx, "sess-pending")
+	require.NoError(t, err)
+	require.NotNil(t, kept)
+}
+
+// TestOauthRowsNormalizeUpstreamKind pins the BeforeSave rule: a row written
+// without a kind is an MCP row, and a row whose columns contradict its kind is
+// refused.
+func TestOauthRowsNormalizeUpstreamKind(t *testing.T) {
+	store := setupMCPSessionsTestStore(t)
+	ctx := context.Background()
+	uid := "user-1"
+
+	mcpTok := &tables.TableMCPOauthToken{ID: "mcp-tok", MCPClientID: "mcp-1", UserID: &uid, AuthMode: "user", Status: "active", AccessToken: "x", OauthConfigID: "cfg"}
+	require.NoError(t, store.CreateOauthToken(ctx, mcpTok))
+	require.Equal(t, schemas.UpstreamKindMCPClient, mcpTok.UpstreamKind)
+	stored, err := store.GetOauthTokenByID(ctx, mcpTok.ID)
+	require.NoError(t, err)
+	require.Equal(t, schemas.UpstreamKindMCPClient, stored.UpstreamKind)
+	require.NoError(t, store.CreateOauthToken(ctx, &tables.TableMCPOauthToken{ID: "mcp-tok-2", MCPClientID: "mcp-1", UserID: &uid, AuthMode: "user", Status: "active", AccessToken: "y", OauthConfigID: "cfg"}),
+		"an MCP upsert built without a kind replaces the MCP row")
+	replaced, err := store.GetOauthTokenByID(ctx, "mcp-tok")
+	require.NoError(t, err)
+	require.Equal(t, "y", replaced.AccessToken)
+
+	for name, tok := range map[string]*tables.TableMCPOauthToken{
+		"agent naming an MCP client": {UpstreamKind: schemas.UpstreamKindAgent, AgentName: "a", MCPClientID: "mcp-1", UserID: &uid, AuthMode: "user", AccessToken: "x"},
+		"agent without a name":       {UpstreamKind: schemas.UpstreamKindAgent, UserID: &uid, AuthMode: "user", AccessToken: "x"},
+		"MCP row naming an agent":    {MCPClientID: "mcp-2", AgentName: "a", UserID: &uid, AuthMode: "user", AccessToken: "x"},
+		"unknown kind":               {UpstreamKind: "tool", MCPClientID: "mcp-3", UserID: &uid, AuthMode: "user", AccessToken: "x"},
+	} {
+		require.ErrorContains(t, store.CreateOauthToken(ctx, tok), "invalid oauth token row", name)
+	}
+	require.ErrorContains(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+		ID: "f", State: "s", UpstreamKind: schemas.UpstreamKindAgent, OauthConfigID: "cfg", FlowMode: "user", UserID: &uid, ExpiresAt: time.Now(),
+	}), "invalid oauth flow row", "an agent sign-in names its agent")
 }
 
 func TestListOauthUserTokens_NoFilters(t *testing.T) {
@@ -263,14 +409,14 @@ func TestGetOauthUserSessionByID_ExcludesAdminMode(t *testing.T) {
 	require.Nil(t, got, "admin-mode flow must not be returned by a per-user-facing ID lookup")
 }
 
-// TestGetOauthUserSessionByModeIdentityAndMCPClient_AdminMode covers the
+// TestGetOauthUserSessionByModeIdentityAndUpstream_AdminMode covers the
 // admin branch added alongside MCPAuthModeAdmin: unlike the per-identity
 // modes, an admin-mode flow has no identity column at all, so the lookup is
 // scoped by (flow_mode='admin', mcp_client_id) alone. It also pins that the
 // pre-existing per-identity modes (user/vk/session) keep their original
 // behavior — still rejecting an empty identity, still resolving their own
 // rows by identity.
-func TestGetOauthUserSessionByModeIdentityAndMCPClient_AdminMode(t *testing.T) {
+func TestGetOauthUserSessionByModeIdentityAndUpstream_AdminMode(t *testing.T) {
 	store := setupMCPSessionsTestStore(t)
 	ctx := context.Background()
 
@@ -310,50 +456,50 @@ func TestGetOauthUserSessionByModeIdentityAndMCPClient_AdminMode(t *testing.T) {
 	require.NoError(t, store.DB().WithContext(ctx).Create(sessionFlow).Error)
 
 	// Admin mode is found with an empty identity — admin rows have none.
-	got, err := store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeAdmin, "", "mcp-1")
+	got, err := store.GetOauthUserSessionByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientRef("mcp-1"))
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, "flow-admin-1", got.ID)
 
 	// A different mcp_client_id's admin row is a distinct binding — resolves
 	// to its own row, not mcp-1's.
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeAdmin, "", "mcp-2")
+	got, err = store.GetOauthUserSessionByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientRef("mcp-2"))
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, "flow-admin-2", got.ID)
 
 	// A client with no admin row of its own must not fall through to another
 	// client's admin row.
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeAdmin, "", "mcp-3")
+	got, err = store.GetOauthUserSessionByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientRef("mcp-3"))
 	require.NoError(t, err)
 	require.Nil(t, got)
 
 	// Per-identity modes still require a non-empty identity (unaffected by
 	// the admin branch's identity-optional carve-out).
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeUser, "", "mcp-1")
+	got, err = store.GetOauthUserSessionByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeUser, "", schemas.MCPClientRef("mcp-1"))
 	require.NoError(t, err)
 	require.Nil(t, got, "user mode must still require non-empty identity")
 
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeVK, "", "mcp-1")
+	got, err = store.GetOauthUserSessionByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeVK, "", schemas.MCPClientRef("mcp-1"))
 	require.NoError(t, err)
 	require.Nil(t, got, "vk mode must still require non-empty identity")
 
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeSession, "", "mcp-1")
+	got, err = store.GetOauthUserSessionByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeSession, "", schemas.MCPClientRef("mcp-1"))
 	require.NoError(t, err)
 	require.Nil(t, got, "session mode must still require non-empty identity")
 
 	// Per-identity modes still resolve their own rows correctly by identity.
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeUser, uid, "mcp-1")
+	got, err = store.GetOauthUserSessionByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeUser, uid, schemas.MCPClientRef("mcp-1"))
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, "flow-user-1", got.ID)
 
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeVK, vkID, "mcp-1")
+	got, err = store.GetOauthUserSessionByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeVK, vkID, schemas.MCPClientRef("mcp-1"))
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, "flow-vk-1", got.ID)
 
-	got, err = store.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeSession, "sess-tok-1", "mcp-1")
+	got, err = store.GetOauthUserSessionByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeSession, "sess-tok-1", schemas.MCPClientRef("mcp-1"))
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Equal(t, "flow-session-1", got.ID)
@@ -479,7 +625,7 @@ func TestCompleteOauthUserSession(t *testing.T) {
 		seedMCPSessionsFixture(t, store)
 		flow, err := store.ClaimOauthUserSessionByState(ctx, "state-sess-pending")
 		require.NoError(t, err)
-		require.NoError(t, store.DeleteOauthUserSessionsByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeUser, uid, "github-prod"))
+		require.NoError(t, store.DeleteOauthUserSessionsByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeUser, uid, schemas.MCPClientRef("github-prod")))
 
 		require.ErrorIs(t, store.CompleteOauthUserSession(ctx, flow.ID, newToken()), ErrNotFound)
 		require.Equal(t, "orphaned", storedToken(t, store).Status, "the existing row is left as it was")
