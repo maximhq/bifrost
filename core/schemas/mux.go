@@ -1243,31 +1243,10 @@ func (cu *BifrostLLMUsage) ToResponsesResponseUsage() *ResponsesResponseUsage {
 	}
 
 	if cu.PromptTokensDetails != nil {
-		usage.InputTokensDetails = &ResponsesResponseInputTokens{
-			TextTokens:              cu.PromptTokensDetails.TextTokens,
-			AudioTokens:             cu.PromptTokensDetails.AudioTokens,
-			ImageTokens:             cu.PromptTokensDetails.ImageTokens,
-			CachedReadTokens:        cu.PromptTokensDetails.CachedReadTokens,
-			CachedWriteTokens:       cu.PromptTokensDetails.CachedWriteTokens,
-			CachedWriteTokenDetails: cu.PromptTokensDetails.CachedWriteTokenDetails,
-
-			StandardSpeechAudioTokens: cu.PromptTokensDetails.StandardSpeechAudioTokens,
-			CustomSpeechAudioTokens:   cu.PromptTokensDetails.CustomSpeechAudioTokens,
-		}
+		usage.InputTokensDetails = new(ResponsesResponseInputTokens(*cu.PromptTokensDetails))
 	}
 	if cu.CompletionTokensDetails != nil {
-		usage.OutputTokensDetails = &ResponsesResponseOutputTokens{
-			TextTokens:               cu.CompletionTokensDetails.TextTokens,
-			AcceptedPredictionTokens: cu.CompletionTokensDetails.AcceptedPredictionTokens,
-			AudioTokens:              cu.CompletionTokensDetails.AudioTokens,
-			ReasoningTokens:          cu.CompletionTokensDetails.ReasoningTokens,
-			RejectedPredictionTokens: cu.CompletionTokensDetails.RejectedPredictionTokens,
-			CitationTokens:           cu.CompletionTokensDetails.CitationTokens,
-			NumSearchQueries:         cu.CompletionTokensDetails.NumSearchQueries,
-
-			StandardSpeechAudioTokens: cu.CompletionTokensDetails.StandardSpeechAudioTokens,
-			CustomSpeechAudioTokens:   cu.CompletionTokensDetails.CustomSpeechAudioTokens,
-		}
+		usage.OutputTokensDetails = new(ResponsesResponseOutputTokens(*cu.CompletionTokensDetails))
 	}
 	usage.ToolUsage = cu.ToolUsage.DeepCopy()
 	usage.Iterations = slices.Clone(cu.Iterations)
@@ -1293,32 +1272,10 @@ func (ru *ResponsesResponseUsage) ToBifrostLLMUsage() *BifrostLLMUsage {
 	}
 
 	if ru.InputTokensDetails != nil {
-		usage.PromptTokensDetails = &ChatPromptTokensDetails{
-			TextTokens:              ru.InputTokensDetails.TextTokens,
-			AudioTokens:             ru.InputTokensDetails.AudioTokens,
-			ImageTokens:             ru.InputTokensDetails.ImageTokens,
-			CachedReadTokens:        ru.InputTokensDetails.CachedReadTokens,
-			CachedWriteTokens:       ru.InputTokensDetails.CachedWriteTokens,
-			CachedWriteTokenDetails: ru.InputTokensDetails.CachedWriteTokenDetails,
-
-			StandardSpeechAudioTokens: ru.InputTokensDetails.StandardSpeechAudioTokens,
-			CustomSpeechAudioTokens:   ru.InputTokensDetails.CustomSpeechAudioTokens,
-		}
+		usage.PromptTokensDetails = new(ChatPromptTokensDetails(*ru.InputTokensDetails))
 	}
 	if ru.OutputTokensDetails != nil {
-		usage.CompletionTokensDetails = &ChatCompletionTokensDetails{
-			TextTokens:               ru.OutputTokensDetails.TextTokens,
-			AcceptedPredictionTokens: ru.OutputTokensDetails.AcceptedPredictionTokens,
-			AudioTokens:              ru.OutputTokensDetails.AudioTokens,
-			ImageTokens:              ru.OutputTokensDetails.ImageTokens,
-			ReasoningTokens:          ru.OutputTokensDetails.ReasoningTokens,
-			RejectedPredictionTokens: ru.OutputTokensDetails.RejectedPredictionTokens,
-			CitationTokens:           ru.OutputTokensDetails.CitationTokens,
-			NumSearchQueries:         ru.OutputTokensDetails.NumSearchQueries,
-
-			StandardSpeechAudioTokens: ru.OutputTokensDetails.StandardSpeechAudioTokens,
-			CustomSpeechAudioTokens:   ru.OutputTokensDetails.CustomSpeechAudioTokens,
-		}
+		usage.CompletionTokensDetails = new(ChatCompletionTokensDetails(*ru.OutputTokensDetails))
 	}
 	usage.ToolUsage = ru.ToolUsage.DeepCopy()
 	usage.Iterations = slices.Clone(ru.Iterations) // advisor passes are priced from these, so they survive the round trip

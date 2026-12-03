@@ -7,6 +7,11 @@ import path from "node:path";
 
 const usageByModel = {
   zero: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  details: {
+    prompt_tokens: 5, completion_tokens: 2, total_tokens: 7,
+    prompt_tokens_details: { text_tokens: 5, audio_tokens: 0, video_tokens: 0, image_tokens: null },
+    completion_tokens_details: { reasoning_tokens: 0, audio_tokens: 0, image_tokens: 0, video_tokens: 2 },
+  },
   nonzero: { prompt_tokens: 204, completion_tokens: 2, total_tokens: 206 },
   "total-only": { total_tokens: 12 },
   "prompt-zero": { prompt_tokens: 0, total_tokens: 12 },
@@ -27,7 +32,11 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(body));
   };
-  if (req.method === "GET" && req.url === "/v1/models") {
+  if (req.method === "GET" && req.url === "/v1/auth/key" && req.headers.authorization === "Bearer fixture-only") {
+    json(200, { data: { label: "usage fixture" } });
+    return;
+  }
+  if (req.method === "GET" && ["/v1/models", "/v1/models/user"].includes(req.url)) {
     json(200, { object: "list", data: models.map(id => ({ id, object: "model", owned_by: "fixture" })) });
     return;
   }
@@ -47,12 +56,14 @@ const server = http.createServer(async (req, res) => {
     }
     const usage = usageByModel[body.model];
     if (req.url === "/v1/responses") {
-      if (body.reasoning?.mode !== "pro") throw new Error("expected reasoning.mode=pro on Responses route");
+      if (body.model !== "details" && body.reasoning?.mode !== "pro") throw new Error("expected reasoning.mode=pro on Responses route");
       var responseUsage;
       if (usage) {
         responseUsage = { total_tokens: usage.total_tokens };
         if (Object.hasOwn(usage, "prompt_tokens")) responseUsage.input_tokens = usage.prompt_tokens;
         if (Object.hasOwn(usage, "completion_tokens")) responseUsage.output_tokens = usage.completion_tokens;
+        if (usage.prompt_tokens_details) responseUsage.input_tokens_details = usage.prompt_tokens_details;
+        if (usage.completion_tokens_details) responseUsage.output_tokens_details = usage.completion_tokens_details;
       }
       const response = {
         id: "resp-zero-token-fixture", object: "response", created_at: 1,
@@ -100,18 +111,19 @@ await new Promise((resolve, reject) => {
   server.listen(0, "127.0.0.1", resolve);
 });
 const baseURL = `http://127.0.0.1:${server.address().port}`;
-const provider = {
-  keys: [{ name: "fixture", value: "fixture-only", models, weight: 1 }],
+const provider = (name) => ({
+  keys: [{ name, value: "fixture-only", models, weight: 1 }],
   network_config: { base_url: baseURL, allow_private_network: true, max_retries: 0 },
-};
+});
 try {
   fs.writeFileSync(path.join(profile, "config.json"), JSON.stringify({
     $schema: "https://www.getbifrost.ai/schema",
     client: { enforce_auth_on_inference: false, allow_per_request_raw_override: true },
     governance: { auth_config: { is_enabled: true, admin_username: "usage-fixture", admin_password: "fixture-only-password" } },
     providers: {
-      "zero-usage-fixture": { ...provider, custom_provider_config: { base_provider_type: "openai" } },
-      openai: provider,
+      "zero-usage-fixture": { ...provider("custom-usage-fixture"), custom_provider_config: { base_provider_type: "openai" } },
+      openai: provider("openai-usage-fixture"),
+      openrouter: provider("openrouter-usage-fixture"),
     },
   }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
 } catch (error) {

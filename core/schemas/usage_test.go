@@ -506,3 +506,115 @@ func TestBifrostLLMUsageAddTokenCounts(t *testing.T) {
 	require.Equal(t, 55, total.PromptTokensDetails.AudioTokens, "details it already had")
 	require.Equal(t, 250, total.PromptTokens)
 }
+
+func TestReportedZeroTokenDetails(t *testing.T) {
+	checkUsage := func(t *testing.T, want string, wire []byte, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		var body struct {
+			Usage    json.RawMessage
+			Response *struct{ Usage json.RawMessage }
+		}
+		require.NoError(t, json.Unmarshal(wire, &body))
+		if body.Response != nil {
+			body.Usage = body.Response.Usage
+		}
+		require.JSONEq(t, want, string(body.Usage))
+	}
+
+	t.Run("chat", func(t *testing.T) {
+		const input = `{"usage":{
+			"prompt_tokens":5,"completion_tokens":2,"total_tokens":7,
+			"prompt_tokens_details":{"text_tokens":5,"audio_tokens":0,"video_tokens":0,"image_tokens":null,
+				"cached_read_tokens":0,"cached_write_tokens":0,"custom_speech_audio_tokens":0},
+			"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"video_tokens":2,
+				"image_tokens":0,"accepted_prediction_tokens":null,"rejected_prediction_tokens":0}
+		}}`
+		const want = `{
+			"prompt_tokens":5,"completion_tokens":2,"total_tokens":7,
+			"prompt_tokens_details":{"text_tokens":5,"audio_tokens":0,"video_tokens":0,
+				"cached_read_tokens":0,"cached_write_tokens":0,"cached_tokens":0,"cache_write_tokens":0,
+				"custom_speech_audio_tokens":0},
+			"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"video_tokens":2,
+				"image_tokens":0,"rejected_prediction_tokens":0}
+		}`
+		var unary BifrostChatResponse
+		require.NoError(t, json.Unmarshal([]byte(input), &unary))
+		wire, err := json.Marshal(&unary)
+		checkUsage(t, want, wire, err)
+
+		var streamed BifrostChatResponse
+		require.NoError(t, Unmarshal([]byte(input), &streamed))
+		wire, err = MarshalSorted(&BifrostStreamChunk{BifrostChatResponse: &streamed})
+		checkUsage(t, want, wire, err)
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		const input = `{"usage":{
+			"input_tokens":5,"output_tokens":2,"total_tokens":7,
+			"input_tokens_details":{"text_tokens":5,"audio_tokens":0,"video_tokens":0,"image_tokens":null},
+			"output_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"video_tokens":2,
+				"image_tokens":0,"accepted_prediction_tokens":null,"rejected_prediction_tokens":0}
+		}}`
+		const want = `{
+			"input_tokens":5,"output_tokens":2,"total_tokens":7,
+			"input_tokens_details":{"text_tokens":5,"audio_tokens":0,"video_tokens":0,
+				"cached_read_tokens":0,"cached_write_tokens":0,"cached_tokens":0,"cache_write_tokens":0},
+			"output_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"video_tokens":2,
+				"image_tokens":0,"rejected_prediction_tokens":0}
+		}`
+		var unary BifrostResponsesResponse
+		require.NoError(t, json.Unmarshal([]byte(input), &unary))
+		wire, err := json.Marshal(&unary)
+		checkUsage(t, want, wire, err)
+
+		var streamed BifrostResponsesResponse
+		require.NoError(t, Unmarshal([]byte(input), &streamed))
+		wire, err = MarshalSorted(&BifrostStreamChunk{BifrostResponsesStreamResponse: &BifrostResponsesStreamResponse{
+			Type: ResponsesStreamResponseTypeCompleted, Response: &streamed,
+		}})
+		checkUsage(t, want, wire, err)
+	})
+}
+
+func TestReportedZeroTokenDetailsAcrossConversionsAndSums(t *testing.T) {
+	var original BifrostLLMUsage
+	require.NoError(t, Unmarshal([]byte(`{
+		"completion_tokens_details":{"reasoning_tokens":0,"video_tokens":2},
+		"prompt_tokens_details":{"audio_tokens":0,"video_tokens":0}
+	}`), &original))
+	converted := original.ToResponsesResponseUsage().ToBifrostLLMUsage().DeepCopy()
+	require.Zero(t, converted.CompletionTokensDetails.ReasoningTokens)
+	require.Zero(t, converted.PromptTokensDetails.AudioTokens)
+
+	withKnownZero := MergeBifrostLLMUsage(&original, converted)
+	wire, err := MarshalSorted(withKnownZero.CompletionTokensDetails)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"reasoning_tokens":0,"video_tokens":4}`, string(wire))
+
+	withUnknown := MergeBifrostLLMUsage(converted, &BifrostLLMUsage{TotalTokens: 10})
+	wire, err = MarshalSorted(withUnknown.CompletionTokensDetails)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"video_tokens":2}`, string(wire))
+}
+
+func BenchmarkChatTokenDetailsRoundTrip(b *testing.B) {
+	for name, input := range map[string]string{
+		"nonzero": `{"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20,"prompt_tokens_details":{"text_tokens":10,"cached_tokens":2},"completion_tokens_details":{"reasoning_tokens":3,"audio_tokens":2}}}`,
+		"zero":    `{"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20,"prompt_tokens_details":{"audio_tokens":0,"video_tokens":0,"cached_tokens":2},"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"image_tokens":0}}}`,
+	} {
+		b.Run(name, func(b *testing.B) {
+			data := []byte(input)
+			b.ReportAllocs()
+			for b.Loop() {
+				var response BifrostChatResponse
+				if err := Unmarshal(data, &response); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := MarshalSorted(&response); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

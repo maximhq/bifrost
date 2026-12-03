@@ -133,6 +133,7 @@ func cloneChatPromptTokensDetails(details *ChatPromptTokensDetails) *ChatPromptT
 		return nil
 	}
 	clone := *details
+	clone.VideoTokens = cloneInt(details.VideoTokens)
 	if details.CachedWriteTokenDetails != nil {
 		cachedWriteClone := *details.CachedWriteTokenDetails
 		clone.CachedWriteTokenDetails = &cachedWriteClone
@@ -146,6 +147,7 @@ func cloneChatCompletionTokensDetails(details *ChatCompletionTokensDetails) *Cha
 		return nil
 	}
 	clone := *details
+	clone.VideoTokens = cloneInt(details.VideoTokens)
 	clone.CitationTokens = cloneInt(details.CitationTokens)
 	clone.NumSearchQueries = cloneInt(details.NumSearchQueries)
 	clone.ImageTokens = cloneInt(details.ImageTokens)

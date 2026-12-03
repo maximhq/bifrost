@@ -2269,9 +2269,10 @@ func (u *BifrostLLMUsage) NormalizeReasoningTokens() {
 }
 
 type ChatPromptTokensDetails struct {
-	TextTokens  int `json:"text_tokens,omitempty"`
-	AudioTokens int `json:"audio_tokens,omitempty"`
-	ImageTokens int `json:"image_tokens,omitempty"`
+	TextTokens  int  `json:"text_tokens,omitempty"`
+	AudioTokens int  `json:"audio_tokens,omitempty"`
+	ImageTokens int  `json:"image_tokens,omitempty"`
+	VideoTokens *int `json:"video_tokens,omitempty"`
 
 	// For Providers which don't separate between cache creation and cache read tokens (like Openai, Gemini, etc), this is the total number of cached tokens read.
 	CachedReadTokens        int                          `json:"cached_read_tokens,omitempty"`
@@ -2281,6 +2282,8 @@ type ChatPromptTokensDetails struct {
 	// Parts of AudioTokens that Azure Voice Live handled with Azure Speech, which it bills at their own rates.
 	StandardSpeechAudioTokens int `json:"standard_speech_audio_tokens,omitempty"`
 	CustomSpeechAudioTokens   int `json:"custom_speech_audio_tokens,omitempty"`
+
+	reportedZeros tokenDetailZeros
 }
 
 type ChatCachedWriteTokenDetails struct {
@@ -2290,75 +2293,69 @@ type ChatCachedWriteTokenDetails struct {
 	CachedWriteTokens12h int `json:"cached_write_tokens_12h"` // OpenAI gpt-5.6+ ttl_12h_tokens
 }
 
-// UnmarshalJSON maps OpenAI's cached_tokens into CachedReadTokens for compatibility.
-func (d *ChatPromptTokensDetails) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		TextTokens              int                          `json:"text_tokens"`
-		AudioTokens             int                          `json:"audio_tokens"`
-		ImageTokens             int                          `json:"image_tokens"`
-		CachedReadTokens        int                          `json:"cached_read_tokens"`
-		CachedWriteTokens       int                          `json:"cached_write_tokens"`
-		CachedWriteTokenDetails *ChatCachedWriteTokenDetails `json:"cached_write_token_details"`
-		CachedTokens            *int                         `json:"cached_tokens"`
-		CacheWriteTokens        *int                         `json:"cache_write_tokens"`
+type promptTokenDetailsFields ChatPromptTokensDetails
 
-		StandardSpeechAudioTokens int `json:"standard_speech_audio_tokens"`
-		CustomSpeechAudioTokens   int `json:"custom_speech_audio_tokens"`
-	}
+type promptTokenDetailsInput struct {
+	promptTokenDetailsFields
+	CachedTokens     *int `json:"cached_tokens"`
+	CacheWriteTokens *int `json:"cache_write_tokens"`
+}
+
+// UnmarshalJSON maps the OpenAI cache aliases into the accounting fields.
+func (d *ChatPromptTokensDetails) UnmarshalJSON(data []byte) error {
+	var raw promptTokenDetailsInput
 	if err := Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	d.TextTokens = raw.TextTokens
-	d.AudioTokens = raw.AudioTokens
-	d.ImageTokens = raw.ImageTokens
-	d.CachedReadTokens = raw.CachedReadTokens
-	d.CachedWriteTokens = raw.CachedWriteTokens
-	d.CachedWriteTokenDetails = raw.CachedWriteTokenDetails
-	d.StandardSpeechAudioTokens = raw.StandardSpeechAudioTokens
-	d.CustomSpeechAudioTokens = raw.CustomSpeechAudioTokens
-	// OpenAI spec providers send just cached_tokens, not separate read and write tokens and we handle them as read tokens in pricing calculations.
-	if raw.CachedTokens != nil && raw.CachedReadTokens == 0 && raw.CachedWriteTokens == 0 {
-		d.CachedReadTokens = *raw.CachedTokens
-	}
-	// OpenAI's Responses API reports cache writes under cache_write_tokens (distinct from Bifrost's cached_write_tokens).
-	if raw.CacheWriteTokens != nil && d.CachedWriteTokens == 0 {
-		d.CachedWriteTokens = *raw.CacheWriteTokens
-	}
+	*d = raw.details(data)
 	return nil
 }
 
-// MarshalJSON emits cached_tokens (reads only, per the OpenAI spec and mirroring UnmarshalJSON above) alongside the individual fields.
-// Cache writes are reported separately via cached_write_tokens and are excluded from cached_tokens so that
-// OpenAI-spec consumers do not price cache writes as cache reads.
-func (d ChatPromptTokensDetails) MarshalJSON() ([]byte, error) {
-	type raw struct {
-		TextTokens              int                          `json:"text_tokens,omitempty"`
-		AudioTokens             int                          `json:"audio_tokens,omitempty"`
-		ImageTokens             int                          `json:"image_tokens,omitempty"`
-		CachedReadTokens        int                          `json:"cached_read_tokens,omitempty"`
-		CachedWriteTokens       int                          `json:"cached_write_tokens,omitempty"`
-		CachedWriteTokenDetails *ChatCachedWriteTokenDetails `json:"cached_write_token_details,omitempty"`
-		CachedTokens            int                          `json:"cached_tokens"`
-		// OpenAI's field name for cache writes (mirrors cached_tokens for reads) so the
-		// OpenAI SDK — which reads cache_write_tokens, not cached_write_tokens — finds it.
-		CacheWriteTokens int `json:"cache_write_tokens"`
-
-		StandardSpeechAudioTokens int `json:"standard_speech_audio_tokens,omitempty"`
-		CustomSpeechAudioTokens   int `json:"custom_speech_audio_tokens,omitempty"`
+func (raw *promptTokenDetailsInput) details(data []byte) ChatPromptTokensDetails {
+	d := ChatPromptTokensDetails(raw.promptTokenDetailsFields)
+	d.reportedZeros = readTokenDetailZeros(data)
+	// OpenAI's cached_tokens reports reads. Explicit read/write buckets take precedence.
+	if raw.CachedTokens != nil && d.CachedReadTokens == 0 && d.CachedWriteTokens == 0 {
+		d.CachedReadTokens = *raw.CachedTokens
 	}
-	return MarshalSorted(raw{
-		TextTokens:              d.TextTokens,
-		AudioTokens:             d.AudioTokens,
-		ImageTokens:             d.ImageTokens,
-		CachedReadTokens:        d.CachedReadTokens,
-		CachedWriteTokens:       d.CachedWriteTokens,
-		CachedWriteTokenDetails: d.CachedWriteTokenDetails,
-		CachedTokens:            d.CachedReadTokens,
-		CacheWriteTokens:        d.CachedWriteTokens,
+	if raw.CacheWriteTokens != nil && d.CachedWriteTokens == 0 {
+		d.CachedWriteTokens = *raw.CacheWriteTokens
+	}
+	return d
+}
 
-		StandardSpeechAudioTokens: d.StandardSpeechAudioTokens,
-		CustomSpeechAudioTokens:   d.CustomSpeechAudioTokens,
-	})
+type promptTokenDetailsWire struct {
+	*promptTokenDetailsFields
+	TextTokens                *int `json:"text_tokens,omitempty"`
+	AudioTokens               *int `json:"audio_tokens,omitempty"`
+	ImageTokens               *int `json:"image_tokens,omitempty"`
+	CachedReadTokens          *int `json:"cached_read_tokens,omitempty"`
+	CachedWriteTokens         *int `json:"cached_write_tokens,omitempty"`
+	StandardSpeechAudioTokens *int `json:"standard_speech_audio_tokens,omitempty"`
+	CustomSpeechAudioTokens   *int `json:"custom_speech_audio_tokens,omitempty"`
+	CachedTokens              int  `json:"cached_tokens"`
+	CacheWriteTokens          int  `json:"cache_write_tokens"`
+}
+
+func (d *ChatPromptTokensDetails) wire() promptTokenDetailsWire {
+	return promptTokenDetailsWire{
+		promptTokenDetailsFields:  (*promptTokenDetailsFields)(d),
+		TextTokens:                d.reportedZeros.wireCount(&d.TextTokens, zeroTextTokens),
+		AudioTokens:               d.reportedZeros.wireCount(&d.AudioTokens, zeroAudioTokens),
+		ImageTokens:               d.reportedZeros.wireCount(&d.ImageTokens, zeroImageTokens),
+		CachedReadTokens:          d.reportedZeros.wireCount(&d.CachedReadTokens, zeroCachedReadTokens),
+		CachedWriteTokens:         d.reportedZeros.wireCount(&d.CachedWriteTokens, zeroCachedWriteTokens),
+		StandardSpeechAudioTokens: d.reportedZeros.wireCount(&d.StandardSpeechAudioTokens, zeroStandardSpeechAudioTokens),
+		CustomSpeechAudioTokens:   d.reportedZeros.wireCount(&d.CustomSpeechAudioTokens, zeroCustomSpeechAudioTokens),
+		CachedTokens:              d.CachedReadTokens,
+		CacheWriteTokens:          d.CachedWriteTokens,
+	}
+}
+
+// MarshalJSON emits the OpenAI cache aliases alongside the individual fields.
+// Cached tokens count reads only, so consumers price cache writes separately.
+func (d ChatPromptTokensDetails) MarshalJSON() ([]byte, error) {
+	return MarshalSorted(d.wire())
 }
 
 type ChatCompletionTokensDetails struct {
@@ -2370,11 +2367,117 @@ type ChatCompletionTokensDetails struct {
 	NumSearchQueries         *int `json:"num_search_queries,omitempty"`
 	ReasoningTokens          int  `json:"reasoning_tokens,omitempty"`
 	ImageTokens              *int `json:"image_tokens,omitempty"`
+	VideoTokens              *int `json:"video_tokens,omitempty"`
 	RejectedPredictionTokens int  `json:"rejected_prediction_tokens,omitempty"`
 
 	// Parts of AudioTokens that Azure Voice Live handled with Azure Speech, which it bills at their own rates.
 	StandardSpeechAudioTokens int `json:"standard_speech_audio_tokens,omitempty"`
 	CustomSpeechAudioTokens   int `json:"custom_speech_audio_tokens,omitempty"`
+
+	reportedZeros tokenDetailZeros
+}
+
+type completionTokenDetailsFields ChatCompletionTokensDetails
+
+// UnmarshalJSON retains numeric zero presence separately from normalized counts.
+func (d *ChatCompletionTokensDetails) UnmarshalJSON(data []byte) error {
+	if err := Unmarshal(data, (*completionTokenDetailsFields)(d)); err != nil {
+		return err
+	}
+	d.reportedZeros = readTokenDetailZeros(data)
+	return nil
+}
+
+type completionTokenDetailsWire struct {
+	*completionTokenDetailsFields
+	TextTokens                *int `json:"text_tokens,omitempty"`
+	AcceptedPredictionTokens  *int `json:"accepted_prediction_tokens,omitempty"`
+	AudioTokens               *int `json:"audio_tokens,omitempty"`
+	ReasoningTokens           *int `json:"reasoning_tokens,omitempty"`
+	RejectedPredictionTokens  *int `json:"rejected_prediction_tokens,omitempty"`
+	StandardSpeechAudioTokens *int `json:"standard_speech_audio_tokens,omitempty"`
+	CustomSpeechAudioTokens   *int `json:"custom_speech_audio_tokens,omitempty"`
+}
+
+func (d *ChatCompletionTokensDetails) wire() completionTokenDetailsWire {
+	return completionTokenDetailsWire{
+		completionTokenDetailsFields: (*completionTokenDetailsFields)(d),
+		TextTokens:                   d.reportedZeros.wireCount(&d.TextTokens, zeroTextTokens),
+		AcceptedPredictionTokens:     d.reportedZeros.wireCount(&d.AcceptedPredictionTokens, zeroAcceptedPredictionTokens),
+		AudioTokens:                  d.reportedZeros.wireCount(&d.AudioTokens, zeroAudioTokens),
+		ReasoningTokens:              d.reportedZeros.wireCount(&d.ReasoningTokens, zeroReasoningTokens),
+		RejectedPredictionTokens:     d.reportedZeros.wireCount(&d.RejectedPredictionTokens, zeroRejectedPredictionTokens),
+		StandardSpeechAudioTokens:    d.reportedZeros.wireCount(&d.StandardSpeechAudioTokens, zeroStandardSpeechAudioTokens),
+		CustomSpeechAudioTokens:      d.reportedZeros.wireCount(&d.CustomSpeechAudioTokens, zeroCustomSpeechAudioTokens),
+	}
+}
+
+// MarshalJSON keeps explicitly reported zero counts in the token breakdown.
+func (d ChatCompletionTokensDetails) MarshalJSON() ([]byte, error) {
+	if d.reportedZeros == 0 {
+		return MarshalSorted(completionTokenDetailsFields(d))
+	}
+	return MarshalSorted(d.wire())
+}
+
+type tokenDetailZeros uint16
+
+const (
+	zeroTextTokens tokenDetailZeros = 1 << iota
+	zeroAudioTokens
+	zeroImageTokens
+	zeroCachedReadTokens
+	zeroCachedWriteTokens
+	zeroStandardSpeechAudioTokens
+	zeroCustomSpeechAudioTokens
+	zeroAcceptedPredictionTokens
+	zeroReasoningTokens
+	zeroRejectedPredictionTokens
+)
+
+func readTokenDetailZeros(data []byte) tokenDetailZeros {
+	var zeros tokenDetailZeros
+	// The view is scoped to this scan, just as in PreserveTokenCountZeros.
+	object := gjson.Parse(unsafe.String(unsafe.SliceData(data), len(data)))
+	object.ForEach(func(key, value gjson.Result) bool {
+		var field tokenDetailZeros
+		switch strings.ToLower(key.Str) {
+		case "text_tokens":
+			field = zeroTextTokens
+		case "audio_tokens":
+			field = zeroAudioTokens
+		case "image_tokens":
+			field = zeroImageTokens
+		case "cached_read_tokens":
+			field = zeroCachedReadTokens
+		case "cached_write_tokens":
+			field = zeroCachedWriteTokens
+		case "standard_speech_audio_tokens":
+			field = zeroStandardSpeechAudioTokens
+		case "custom_speech_audio_tokens":
+			field = zeroCustomSpeechAudioTokens
+		case "accepted_prediction_tokens":
+			field = zeroAcceptedPredictionTokens
+		case "reasoning_tokens":
+			field = zeroReasoningTokens
+		case "rejected_prediction_tokens":
+			field = zeroRejectedPredictionTokens
+		}
+		if isJSONNumberZero(value) {
+			zeros |= field
+		} else if value.Type != gjson.Null {
+			zeros &^= field
+		}
+		return true
+	})
+	return zeros
+}
+
+func (zeros tokenDetailZeros) wireCount(count *int, field tokenDetailZeros) *int {
+	if *count != 0 || zeros&field != 0 {
+		return count
+	}
+	return nil
 }
 
 // BifrostCost splits a request's cost into an input side, an output side, and an
@@ -2435,6 +2538,8 @@ func MergeBifrostLLMUsage(base, add *BifrostLLMUsage) *BifrostLLMUsage {
 			StandardSpeechAudioTokens: baseDetails.StandardSpeechAudioTokens + addDetails.StandardSpeechAudioTokens,
 			CustomSpeechAudioTokens:   baseDetails.CustomSpeechAudioTokens + addDetails.CustomSpeechAudioTokens,
 		}
+		merged.PromptTokensDetails.reportedZeros = baseDetails.reportedZeros & addDetails.reportedZeros
+		merged.PromptTokensDetails.VideoTokens = sumOptionalInts(baseDetails.VideoTokens, addDetails.VideoTokens)
 		if baseDetails.CachedWriteTokenDetails != nil || addDetails.CachedWriteTokenDetails != nil {
 			merged.PromptTokensDetails.CachedWriteTokenDetails = &ChatCachedWriteTokenDetails{
 				CachedWriteTokens5m: cachedWriteTokens5m(baseDetails) + cachedWriteTokens5m(addDetails),
@@ -2470,6 +2575,8 @@ func MergeBifrostLLMUsage(base, add *BifrostLLMUsage) *BifrostLLMUsage {
 		}
 		merged.CompletionTokensDetails.CitationTokens = sumOptionalInts(baseDetails.CitationTokens, addDetails.CitationTokens)
 		merged.CompletionTokensDetails.NumSearchQueries = sumOptionalInts(baseDetails.NumSearchQueries, addDetails.NumSearchQueries)
+		merged.CompletionTokensDetails.reportedZeros = baseDetails.reportedZeros & addDetails.reportedZeros
+		merged.CompletionTokensDetails.VideoTokens = sumOptionalInts(baseDetails.VideoTokens, addDetails.VideoTokens)
 		merged.CompletionTokensDetails.ImageTokens = sumOptionalInts(baseDetails.ImageTokens, addDetails.ImageTokens)
 	}
 
@@ -3080,21 +3187,8 @@ func (u *BifrostLLMUsage) DeepCopy() *BifrostLLMUsage {
 		e := *u.Estimation
 		c.Estimation = &e
 	}
-	if u.PromptTokensDetails != nil {
-		pd := *u.PromptTokensDetails
-		if u.PromptTokensDetails.CachedWriteTokenDetails != nil {
-			cw := *u.PromptTokensDetails.CachedWriteTokenDetails
-			pd.CachedWriteTokenDetails = &cw
-		}
-		c.PromptTokensDetails = &pd
-	}
-	if u.CompletionTokensDetails != nil {
-		cd := *u.CompletionTokensDetails
-		cd.CitationTokens = copyIntPtr(u.CompletionTokensDetails.CitationTokens)
-		cd.NumSearchQueries = copyIntPtr(u.CompletionTokensDetails.NumSearchQueries)
-		cd.ImageTokens = copyIntPtr(u.CompletionTokensDetails.ImageTokens)
-		c.CompletionTokensDetails = &cd
-	}
+	c.PromptTokensDetails = cloneChatPromptTokensDetails(u.PromptTokensDetails)
+	c.CompletionTokensDetails = cloneChatCompletionTokensDetails(u.CompletionTokensDetails)
 	if u.SearchUnits != nil {
 		su := *u.SearchUnits
 		c.SearchUnits = &su
