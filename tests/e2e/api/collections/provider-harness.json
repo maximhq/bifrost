@@ -373447,8 +373447,8 @@
       ]
     },
     {
-      "name": "419. xAI speech without a voice uses the eve default (xai audio) (PR #10265)",
-      "description": "xAI's /v1/tts falls back to the eve voice and ToXAISpeechRequest sends voice_id eve when the request names none, but the /v1/audio/speech handler rejected every voice-less request except ElevenLabs with 'voice is required for speech completion' before it reached the provider. Before the fix this case returned 400; after it, xAI answers with mp3 audio in the default voice.",
+      "name": "419. xAI speech voice handling: the eve default without a voice, a 400 for multi-speaker voices (xai audio) (PR #10265)",
+      "description": "xAI's /v1/tts falls back to the eve voice and ToXAISpeechRequest sends voice_id eve when the request names none, but the /v1/audio/speech handler rejected every voice-less request except ElevenLabs with 'voice is required for speech completion' before it reached the provider. Before the fix 419.1 returned 400; after it, xAI answers with mp3 audio in the default voice. /v1/tts speaks with one voice, so a voice array (multi-speaker config) is refused as an invalid request instead of being read with the default voice: 419.2 and 419.3 send one on the native and OpenAI drop-in routes and expect the exact 400 before any call to xAI (before the fix the request reached xAI and was spoken in the eve voice).",
       "item": [
         {
           "name": "419.1 xai/grok-tts native /v1/audio/speech without voice returns mp3 audio in the default voice (xai audio) - #10265",
@@ -373490,6 +373490,95 @@
                 "{{baseUrl}}"
               ],
               "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] 419.2 xai/grok-tts native /v1/audio/speech with a multi-speaker voice array is refused with 400 (xai audio) - #10265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('native multi-speaker: 400 invalid_request_error naming the unsupported voices', function () {",
+                  "  pm.expect(pm.response.code, 'expected a 400: ' + pm.response.text().slice(0, 500)).to.equal(400);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.is_bifrost_error, 'refused by Bifrost, not by xAI').to.equal(true);",
+                  "  pm.expect(body.error.type).to.equal('invalid_request_error');",
+                  "  pm.expect(body.error.message).to.equal('xai speech does not support multi-speaker voices');",
+                  "  pm.expect(body.extra_fields.provider).to.equal('xai');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"xai/grok-tts\",\n  \"input\": \"Hello from xAI through Bifrost.\",\n  \"voice\": [\n    { \"speaker\": \"A\", \"voice\": \"eve\" },\n    { \"speaker\": \"B\", \"voice\": \"rex\" }\n  ],\n  \"response_format\": \"mp3\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "audio",
+                "speech"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] 419.3 xai/grok-tts OpenAI drop-in /openai/v1/audio/speech with a multi-speaker voice array is refused with 400 (xai audio) - #10265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('drop-in multi-speaker: 400 invalid_request_error naming the unsupported voices', function () {",
+                  "  pm.expect(pm.response.code, 'expected a 400: ' + pm.response.text().slice(0, 500)).to.equal(400);",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.error.type).to.equal('invalid_request_error');",
+                  "  pm.expect(body.error.message).to.equal('xai speech does not support multi-speaker voices');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"xai/grok-tts\",\n  \"input\": \"Hello from xAI through Bifrost.\",\n  \"voice\": [\n    { \"speaker\": \"A\", \"voice\": \"eve\" },\n    { \"speaker\": \"B\", \"voice\": \"rex\" }\n  ],\n  \"response_format\": \"mp3\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/audio/speech",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
                 "v1",
                 "audio",
                 "speech"
