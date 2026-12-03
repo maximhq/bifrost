@@ -72,6 +72,9 @@ type upstreamHealthTracker struct {
 	// nextPruneAt is the earliest time a full tracker can free an entry: no tracked pair is idle
 	// before it, so a new pair arriving earlier is dropped without scanning every entry.
 	nextPruneAt time.Time
+	// generations counts each provider's removals. A stream outlives the worker that started it,
+	// so it records only while its provider is still in the generation the stream started in.
+	generations map[schemas.ModelProvider]uint64
 }
 
 // upstreamCooldownEffect is what a recorded failure does to the pair's cooldown.
@@ -213,16 +216,28 @@ func upstreamPoolCooldown(trail []schemas.KeyAttemptRecord, class schemas.Failur
 // lastSuccessAt back would let a failure between the two count as current again, and clearing
 // the pair would drop a newer failure's cooldown.
 func (t *upstreamHealthTracker) recordSuccess(provider schemas.ModelProvider, model string, now time.Time) {
+	t.recordSuccessIn(provider, model, nil, now)
+}
+
+// recordSuccessIn is recordSuccess for an outcome that counts only while provider is still in
+// generation gen; a nil gen always counts.
+func (t *upstreamHealthTracker) recordSuccessIn(provider schemas.ModelProvider, model string, gen *uint64, now time.Time) {
 	if model == "" {
 		return
 	}
 	t.mu.RLock()
+	if !t.inGenerationLocked(provider, gen) {
+		t.mu.RUnlock()
+		return
+	}
 	st := t.entries[upstreamHealthKey{provider, model}]
+	if st != nil {
+		st.mu.Lock()
+	}
 	t.mu.RUnlock()
 	if st == nil {
 		return
 	}
-	st.mu.Lock()
 	if now.Before(st.lastSuccessAt) || now.Before(st.lastFailureAt) {
 		st.mu.Unlock()
 		return
@@ -237,14 +252,15 @@ func (t *upstreamHealthTracker) recordSuccess(provider schemas.ModelProvider, mo
 // to the pair's cooldown. A stream that failed after reaching the client ends it: that counts as
 // a failure, but no other key could have taken over and the upstream did serve the pair.
 func (t *upstreamHealthTracker) recordFailure(provider schemas.ModelProvider, model string, class schemas.FailureClass, statusCode *int, retryAfterMs int64, effect upstreamCooldownEffect, now time.Time) {
-	t.recordFailureWith(provider, model, class, statusCode, effect, now, func(consecutive int) (time.Duration, bool) {
+	t.recordFailureWith(provider, model, class, statusCode, effect, now, nil, func(consecutive int) (time.Duration, bool) {
 		return upstreamCooldown(class, retryAfterMs, consecutive)
 	})
 }
 
 // recordFailureWith is recordFailure with the cooldown a cooldownStart sets given by cooldown,
-// from the pair's consecutive failures including this one.
-func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider, model string, class schemas.FailureClass, statusCode *int, effect upstreamCooldownEffect, now time.Time, cooldown func(consecutive int) (time.Duration, bool)) {
+// from the pair's consecutive failures including this one. A non-nil gen records the failure
+// only while provider is still in that generation.
+func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider, model string, class schemas.FailureClass, statusCode *int, effect upstreamCooldownEffect, now time.Time, gen *uint64, cooldown func(consecutive int) (time.Duration, bool)) {
 	if model == "" || !recordsUpstreamFailure(class) {
 		return
 	}
@@ -252,6 +268,10 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 	// t.mu stays held until the pair is locked: pruneLocked takes t.mu for writing, so it cannot
 	// drop the pair between the lookup and this update.
 	t.mu.RLock()
+	if !t.inGenerationLocked(provider, gen) {
+		t.mu.RUnlock()
+		return
+	}
 	st := t.entries[key]
 	if st != nil {
 		st.mu.Lock()
@@ -261,6 +281,10 @@ func (t *upstreamHealthTracker) recordFailureWith(provider schemas.ModelProvider
 		t.mu.Lock()
 		if t.entries == nil {
 			t.entries = make(map[upstreamHealthKey]*upstreamHealthState)
+		}
+		if !t.inGenerationLocked(provider, gen) {
+			t.mu.Unlock()
+			return
 		}
 		if st = t.entries[key]; st == nil {
 			if len(t.entries) >= upstreamHealthMaxEntries && !now.Before(t.nextPruneAt) {
@@ -343,8 +367,9 @@ func (t *upstreamHealthTracker) pruneLocked(now time.Time) {
 	t.nextPruneAt = next.Add(time.Nanosecond)
 }
 
-// removeProvider drops every tracked pair of provider, so a provider that is removed (and maybe
-// added again under the same name) reports no state from before.
+// removeProvider drops every tracked pair of provider and starts its next generation, so a
+// provider that is removed (and maybe added again under the same name) reports no state from
+// before, and a stream it started earlier cannot record for it again.
 func (t *upstreamHealthTracker) removeProvider(provider schemas.ModelProvider) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -353,6 +378,23 @@ func (t *upstreamHealthTracker) removeProvider(provider schemas.ModelProvider) {
 			delete(t.entries, key)
 		}
 	}
+	if t.generations == nil {
+		t.generations = make(map[schemas.ModelProvider]uint64)
+	}
+	t.generations[provider]++
+}
+
+// generation returns provider's current generation, which removeProvider advances.
+func (t *upstreamHealthTracker) generation(provider schemas.ModelProvider) uint64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.generations[provider]
+}
+
+// inGenerationLocked reports whether provider is still in generation gen; a nil gen always is.
+// Callers hold t.mu.
+func (t *upstreamHealthTracker) inGenerationLocked(provider schemas.ModelProvider, gen *uint64) bool {
+	return gen == nil || t.generations[provider] == *gen
 }
 
 // snapshot returns every tracked pair, sorted by provider then model. EffectiveRemainingFraction
@@ -488,7 +530,7 @@ func (bifrost *Bifrost) recordUpstreamOutcome(ctx *schemas.BifrostContext, provi
 		bifrost.upstreamHealth.recordFailure(provider, model, class, statusCode, retryAfter, cooldownKeep, now)
 		return
 	}
-	bifrost.upstreamHealth.recordFailureWith(provider, model, class, statusCode, cooldownStart, now, func(consecutive int) (time.Duration, bool) {
+	bifrost.upstreamHealth.recordFailureWith(provider, model, class, statusCode, cooldownStart, now, nil, func(consecutive int) (time.Duration, bool) {
 		return upstreamPoolCooldown(trail, class, retryAfter, consecutive, now)
 	})
 }
@@ -529,12 +571,15 @@ func upstreamPoolRefused(ctx *schemas.BifrostContext, poolSize int) bool {
 
 // recordUpstreamStreamEnd records how a stream that reached the client ended. A failure counts
 // toward the pair's failures but starts no cooldown: once the client had the stream no other
-// key could take over, and the upstream had served the pair.
-func (bifrost *Bifrost) recordUpstreamStreamEnd(provider schemas.ModelProvider, model string, err *schemas.BifrostError) {
+// key could take over, and the upstream had served the pair. gen is the provider's generation
+// when the stream started: a stream that ends after its provider was removed records nothing.
+func (bifrost *Bifrost) recordUpstreamStreamEnd(provider schemas.ModelProvider, model string, gen uint64, err *schemas.BifrostError) {
 	now := time.Now()
 	if err == nil {
-		bifrost.upstreamHealth.recordSuccess(provider, model, now)
+		bifrost.upstreamHealth.recordSuccessIn(provider, model, &gen, now)
 		return
 	}
-	bifrost.upstreamHealth.recordFailure(provider, model, ClassifyFailure(err), err.StatusCode, 0, cooldownEnd, now)
+	bifrost.upstreamHealth.recordFailureWith(provider, model, ClassifyFailure(err), err.StatusCode, cooldownEnd, now, &gen, func(consecutive int) (time.Duration, bool) {
+		return upstreamCooldown(ClassifyFailure(err), 0, consecutive)
+	})
 }

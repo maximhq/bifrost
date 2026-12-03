@@ -789,3 +789,46 @@ func TestUpstreamHealthRemoveProviderDropsItsPairs(t *testing.T) {
 		t.Fatalf("expected no pairs of a removed provider, got %+v", snap)
 	}
 }
+
+// A stream outlives the worker that started it. One that fails after its provider was removed
+// must not record health for the removed provider again.
+func TestUpstreamHealthStreamEndingAfterRemoveProviderRecordsNothing(t *testing.T) {
+	release := make(chan struct{})
+	client := newUpstreamHealthTestClient(t, 0, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		fmt.Fprint(w, `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"he"}}]}`+"\n\n")
+		fl.Flush()
+		<-release
+		fmt.Fprint(w, `data: {"error":{"message":"The server had an error while processing your request","type":"server_error"}}`+"\n\n")
+		fl.Flush()
+	})
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+	ch, err := client.ChatCompletionStreamRequest(ctx, upstreamHealthChatRequest())
+	if ch == nil {
+		t.Fatalf("expected the stream to start, got %v", err)
+	}
+	first, ok := <-ch
+	if !ok || first == nil || first.BifrostError != nil {
+		t.Fatalf("expected a first chunk, got %+v", first)
+	}
+	removed := make(chan error, 1)
+	go func() { removed <- client.RemoveProvider(schemas.OpenAI) }()
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatalf("remove provider: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("RemoveProvider waited for the running stream")
+	}
+	close(release)
+	_, errs := drainChatStream(ch)
+	if len(errs) != 1 {
+		t.Fatalf("expected the stream to fail after its first chunk, got errs=%v", errs)
+	}
+	if snap := client.UpstreamHealthSnapshot(time.Now()); len(snap) != 0 {
+		t.Fatalf("expected no pairs of a removed provider, got %+v", snap)
+	}
+}

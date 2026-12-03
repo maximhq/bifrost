@@ -8663,6 +8663,12 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// of the upstream health tracker sees: only one on the shared key pool does.
 		recordHealth := model != "" && req.RequestType != schemas.ListModelsRequest && !poolNarrowed &&
 			upstreamPoolShared(req.Context, baseProvider, req.RequestType)
+		// The provider's generation while this worker serves it: a stream outlives the worker, so
+		// it records its end only if the provider was not removed meanwhile.
+		var healthGen uint64
+		if recordHealth {
+			healthGen = bifrost.upstreamHealth.generation(provider.GetProviderKey())
+		}
 
 		// Execute request with retries. For streaming, the plugin pipeline,
 		// postHookRunner, and finalizer are allocated per-attempt inside the
@@ -8770,7 +8776,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					// the worker records the chain it ends. Reads only values fixed for this
 					// request, never the pooled req.
 					if recordHealth && IsFinalChunk(ctx) && !startup.IsStartupError(err) {
-						bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, err)
+						bifrost.recordUpstreamStreamEnd(provider.GetProviderKey(), originalModelRequested, healthGen, err)
 					}
 					if err != nil {
 						streamusage.Estimate(ctx, &schemas.BifrostRequest{ChatRequest: attemptChat, ResponsesRequest: attemptResponses, TextCompletionRequest: attemptText}, attemptResolvedModel, err)
