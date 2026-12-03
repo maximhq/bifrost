@@ -6,14 +6,20 @@ package agentgateway
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/maximhq/bifrost/tests/agentgateway/driver"
 	"github.com/maximhq/bifrost/tests/agentgateway/fixture"
 )
@@ -316,5 +322,172 @@ func TestTokenExchangeIsRefusedOutsideEnterprise(t *testing.T) {
 	}
 	if status != http.StatusOK || strings.Contains(string(respBody), "token_exchange") {
 		t.Fatalf("refused update changed the agent: HTTP %d: %s", status, respBody)
+	}
+}
+
+// TestPerUserOAuthForwardsEachCallersToken registers an agent whose card asks
+// callers to sign in at a chaosmock authorization server, and checks that a
+// caller without a connection is sent to sign in, that the sign-in completes
+// through Bifrost's callback, and that the agent then receives the token the
+// authorization server issued to that caller.
+//
+// Environment, besides TestLifecycle's: AGENTGATEWAY_VK (required; the
+// caller), AGENTGATEWAY_CHAOS_URL (required; a chaosmock fleet the gateway can
+// reach). The gateway's a2a_external_client_url must be AGENTGATEWAY_URL.
+func TestPerUserOAuthForwardsEachCallersToken(t *testing.T) {
+	gwURL, chaosURL, vk := os.Getenv("AGENTGATEWAY_URL"), os.Getenv("AGENTGATEWAY_CHAOS_URL"), os.Getenv("AGENTGATEWAY_VK")
+	if gwURL == "" || chaosURL == "" || vk == "" {
+		t.Skip("AGENTGATEWAY_URL, AGENTGATEWAY_CHAOS_URL and AGENTGATEWAY_VK must be set")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	defer cancel()
+	token := os.Getenv("AGENTGATEWAY_ADMIN_TOKEN")
+	if user := os.Getenv("AGENTGATEWAY_ADMIN_USER"); token == "" && user != "" {
+		var err error
+		if token, err = driver.Login(ctx, gwURL, user, os.Getenv("AGENTGATEWAY_ADMIN_PASS")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gw := driver.NewGateway(gwURL, token)
+	// The sign-in start binds the flow to a browser cookie that the callback
+	// must carry, so both requests share one cookie jar.
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw.HTTP.Jar = jar
+	noRedirect := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	chaos := func(method, path string, body string) []byte {
+		t.Helper()
+		request, err := http.NewRequestWithContext(ctx, method, chaosURL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		answer, _ := io.ReadAll(response.Body)
+		if response.StatusCode >= 300 {
+			t.Fatalf("%s %s: HTTP %d: %s", method, path, response.StatusCode, answer)
+		}
+		return answer
+	}
+
+	server := fmt.Sprintf("agent-as-%d", time.Now().UnixNano())
+	chaos(http.MethodPost, "/control", `{"add":"`+server+`"}`)
+	t.Cleanup(func() {
+		request, _ := http.NewRequest(http.MethodPost, chaosURL+"/control", strings.NewReader(`{"remove":"`+server+`"}`))
+		if response, err := http.DefaultClient.Do(request); err == nil {
+			_ = response.Body.Close()
+		}
+	})
+	chaos(http.MethodPost, "/control/"+server+"/auth", `{"auth":{"oauth":{"approve_as":"caller-a"}}}`)
+	metadataURL := chaosURL + "/.well-known/oauth-authorization-server/s/" + server + "/as"
+
+	fx, err := fixture.Start(envOr("AGENTGATEWAY_BIND", "127.0.0.1")+":0", envOr("AGENTGATEWAY_HOST", "127.0.0.1"), fixture.WithAuthorizationLog(), fixture.WithOAuthScheme(metadataURL, "tasks.read"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fx.Close() })
+	agent := fmt.Sprintf("per-user-oauth-%d", time.Now().UnixNano())
+	status, body, err := gw.Do(ctx, http.MethodPost, "/api/agents", map[string]any{
+		"name": agent, "agent_card_url": fx.CardURL, "enabled": true, "allow_by_default": true,
+		"credential_origins": []string{strings.TrimSuffix(fx.CardURL, "/.well-known/agent-card.json")},
+		"runtime_auth":       map[string]any{"type": "per_user_oauth", "per_user_oauth": map[string]any{"authorization_server_metadata_url": metadataURL, "scopes": []string{"tasks.read"}}},
+	}, nil)
+	if err != nil || status != http.StatusCreated {
+		t.Fatalf("register: HTTP %d: %s (%v)", status, body, err)
+	}
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := gw.DeleteAgent(c, agent); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
+
+	// Without a connection the call is refused with a sign-in link and never reaches the agent.
+	err = gw.Probe(ctx, agent, vk, "")
+	var refusal *a2a.Error
+	if !errors.As(err, &refusal) || !errors.Is(err, a2a.ErrUnauthenticated) {
+		t.Fatalf("first call = %v, want Unauthenticated", err)
+	}
+	if want := "sign in to agent " + agent + " to continue: open the sign-in link in this error's details"; refusal.Message != want {
+		t.Fatalf("refusal message = %q, want %q", refusal.Message, want)
+	}
+	metadata, _ := refusal.ErrorInfo().Value["metadata"].(map[string]any)
+	link, _ := metadata["authorizationUrl"].(string)
+	parsed, err := url.Parse(link)
+	if err != nil || parsed.Query().Get("flow") == "" {
+		t.Fatalf("sign-in link %q names no flow (metadata %v)", link, metadata)
+	}
+	if calls := fx.Calls(); len(calls) != 0 {
+		t.Fatalf("the agent was called before the caller signed in: %+v", calls)
+	}
+
+	// The sign-in: Bifrost's start answers the authorization server's URL,
+	// chaosmock approves as caller-a, and Bifrost's callback stores the token.
+	status, body, err = gw.Do(ctx, http.MethodGet, "/api/oauth/per-user/flows/"+parsed.Query().Get("flow")+"/start", nil, nil)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("flow start: HTTP %d: %s (%v)", status, body, err)
+	}
+	var start struct {
+		AuthorizeURL string `json:"authorize_url"`
+	}
+	if err := json.Unmarshal(body, &start); err != nil {
+		t.Fatal(err)
+	}
+	follow := func(target string) string {
+		t.Helper()
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := noRedirect.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		if response.StatusCode < 300 || response.StatusCode >= 400 {
+			answer, _ := io.ReadAll(response.Body)
+			t.Fatalf("GET %s: HTTP %d, want a redirect: %s", target, response.StatusCode, answer)
+		}
+		return response.Header.Get("Location")
+	}
+	callback := follow(start.AuthorizeURL)
+	if !strings.HasPrefix(callback, strings.TrimSuffix(gwURL, "/")+"/api/oauth/callback?") {
+		t.Fatalf("the authorization server sent the caller to %q, want Bifrost's callback", callback)
+	}
+	if landing := follow(callback); !strings.Contains(landing, "/auth-success") && !strings.Contains(landing, "completed=1") {
+		t.Fatalf("the callback sent the caller to %q, want the sign-in success page", landing)
+	}
+
+	// The agent now receives the token the authorization server issued to caller-a.
+	if err := gw.Probe(ctx, agent, vk, ""); err != nil {
+		t.Fatalf("call after signing in: %v", err)
+	}
+	var state struct {
+		OAuth struct {
+			Grants []struct {
+				Identity    string `json:"identity"`
+				AccessToken string `json:"access_token"`
+			} `json:"grants"`
+		} `json:"oauth"`
+	}
+	if err := json.Unmarshal(chaos(http.MethodGet, "/control/"+server, ""), &state); err != nil {
+		t.Fatal(err)
+	}
+	issued := ""
+	for _, grant := range state.OAuth.Grants {
+		if grant.Identity == "caller-a" {
+			issued = grant.AccessToken
+		}
+	}
+	calls := fx.Calls()
+	if issued == "" || len(calls) == 0 || calls[len(calls)-1].Authorization != "Bearer "+issued {
+		t.Fatalf("agent calls %+v, want the last to carry caller-a's token %q", calls, issued)
 	}
 }
