@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/framework/livestore/registry"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type (
@@ -3206,7 +3207,8 @@ func (gs *LocalGovernanceStore) dumpRateLimitBatch(ctx context.Context, tx *gorm
 	if !supportsBatchedDump(tx) {
 		for _, row := range batch {
 			updates := make(map[string]interface{}, 6)
-			for _, dimension := range []struct {
+			var guards [2]clause.Expression
+			for i, dimension := range []struct {
 				prefix   string
 				usage    int64
 				boundary time.Time
@@ -3215,7 +3217,9 @@ func (gs *LocalGovernanceStore) dumpRateLimitBatch(ctx context.Context, tx *gorm
 				{"token", row.TokenCurrentUsage, row.TokenLastReset, row.TokenUsageResetEpoch},
 				{"request", row.RequestCurrentUsage, row.RequestLastReset, row.RequestUsageResetEpoch},
 			} {
-				guard := dimension.prefix + "_last_reset <= ? AND " + dimension.prefix + "_usage_reset_epoch <= ?"
+				// SQLite stores time values with their original offsets. Compare instants.
+				guard := "julianday(" + dimension.prefix + "_last_reset) <= julianday(?) AND " + dimension.prefix + "_usage_reset_epoch <= ?"
+				guards[i] = gorm.Expr(guard, dimension.boundary, dimension.epoch)
 				for column, value := range map[string]interface{}{
 					dimension.prefix + "_current_usage":     dimension.usage,
 					dimension.prefix + "_last_reset":        dimension.boundary,
@@ -3225,7 +3229,7 @@ func (gs *LocalGovernanceStore) dumpRateLimitBatch(ctx context.Context, tx *gorm
 				}
 			}
 			if err := tx.WithContext(ctx).Session(&gorm.Session{SkipHooks: true}).Model(&configstoreTables.TableRateLimit{}).
-				Where("id = ?", row.ID).Updates(updates).Error; err != nil {
+				Where("id = ?", row.ID).Where(clause.Or(guards[:]...)).Updates(updates).Error; err != nil {
 				return fmt.Errorf("failed to dump rate limit %s: %w", row.ID, err)
 			}
 		}
@@ -3288,7 +3292,7 @@ func (gs *LocalGovernanceStore) writeBudgetBatch(ctx context.Context, tx *gorm.D
 			if err := tx.WithContext(ctx).
 				Session(&gorm.Session{SkipHooks: true}).
 				Model(&configstoreTables.TableBudget{}).
-				Where("id = ? AND last_reset < ? AND usage_reset_epoch <= ?", row.ID, row.LastReset, row.UsageResetEpoch).
+				Where("id = ? AND julianday(last_reset) < julianday(?) AND usage_reset_epoch <= ?", row.ID, row.LastReset, row.UsageResetEpoch).
 				Updates(map[string]interface{}{
 					"override_amount":           row.OverrideAmount,
 					"override_mode":             row.OverrideMode,
@@ -3301,7 +3305,7 @@ func (gs *LocalGovernanceStore) writeBudgetBatch(ctx context.Context, tx *gorm.D
 			if err := tx.WithContext(ctx).
 				Session(&gorm.Session{SkipHooks: true}).
 				Model(&configstoreTables.TableBudget{}).
-				Where("id = ? AND last_reset "+usageGuard+" ? AND usage_reset_epoch <= ?", row.ID, row.LastReset, row.UsageResetEpoch).
+				Where("id = ? AND julianday(last_reset) "+usageGuard+" julianday(?) AND usage_reset_epoch <= ?", row.ID, row.LastReset, row.UsageResetEpoch).
 				Updates(map[string]interface{}{
 					"current_usage":     row.CurrentUsage,
 					"last_reset":        row.LastReset,
@@ -3379,7 +3383,7 @@ func (gs *LocalGovernanceStore) resetRateLimitDimensionBatch(ctx context.Context
 			if err := tx.WithContext(ctx).
 				Session(&gorm.Session{SkipHooks: true}).
 				Model(&configstoreTables.TableRateLimit{}).
-				Where("id = ? AND "+boundaryColumn+" < ? AND "+epochColumn+" <= ?", row.ID, row.Boundary, row.UsageResetEpoch).
+				Where("id = ? AND julianday("+boundaryColumn+") < julianday(?) AND "+epochColumn+" <= ?", row.ID, row.Boundary, row.UsageResetEpoch).
 				Updates(map[string]interface{}{
 					usageColumn:    0,
 					boundaryColumn: row.Boundary,
