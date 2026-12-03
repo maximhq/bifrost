@@ -2456,3 +2456,18 @@ func TestSonic_ChatContentBlock_VideoURLRoundTrip(t *testing.T) {
 	assert.Contains(t, string(output), `"video_url"`)
 	assert.Contains(t, string(output), `data:video/mp4;base64,AAAA`)
 }
+
+func TestDeepCopyChatMessagePreservesVideoURL(t *testing.T) {
+	original := ChatMessage{
+		Role: ChatMessageRoleUser,
+		Content: &ChatMessageContent{ContentBlocks: []ChatContentBlock{{
+			Type:           ChatContentBlockTypeVideo,
+			VideoURLStruct: &ChatInputVideo{URL: "data:video/mp4;base64,AAAA"},
+		}}},
+	}
+	copied := DeepCopyChatMessage(original)
+	got := copied.Content.ContentBlocks[0].VideoURLStruct
+	require.NotNil(t, got, "deep copy dropped the video_url payload")
+	assert.Equal(t, "data:video/mp4;base64,AAAA", got.URL)
+	assert.NotSame(t, original.Content.ContentBlocks[0].VideoURLStruct, got)
+}
