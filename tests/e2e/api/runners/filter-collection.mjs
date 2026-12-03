@@ -163,6 +163,7 @@ const PROVIDER_KEYWORDS = {
   runware: ["runware", "runware/"],
   machgen: ["machgen", "machgen/"],
   typesafe: ["typesafe", "/typesafe", "jev-"],
+  uncensoredlabs: ["uncensoredlabs", "uncensoredlabs/"],
   // Not a provider: MCP management rows (OAuth discovery, client registration) name no model, so no
   // provider fork selects them. PROVIDER=mcp runs them, together with FEATURE to narrow the set.
   mcp: ["mcp"],
@@ -397,6 +398,14 @@ const itemMatchesProvider = (item, ancestorNames, provider = PROVIDER) => {
     buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("soniox");
   if (provider === "soniox") return isSoniox;
   if (isSoniox) return false;
+  // UncensoredLabs model ids carry upstream family names ("uncensoredlabs/deepseek-v4.1-flash-fast"),
+  // so the deepseek/minimax partitions would claim them too. Route them exclusively to uncensoredlabs.
+  // An UncensoredLabs row is known by its model prefix, name, URL or folder; prose in a request body is not identity.
+  const isUncensoredLabs =
+    /"model"\s*:\s*"uncensoredlabs\//.test(item.request?.body?.raw || "") ||
+    buildHaystack({ ...item, request: { ...item.request, body: undefined } }, ancestorNames).includes("uncensoredlabs");
+  if (provider === "uncensoredlabs") return isUncensoredLabs;
+  if (isUncensoredLabs) return false;
   // Hugging Face's router reaches Baseten-hosted models ("huggingface/baseten/..."), so those rows
   // contain "baseten" too. They call Hugging Face with a Hugging Face token, never the baseten
   // provider, so keep them out of the baseten partition. A Hugging Face row is known by what it
