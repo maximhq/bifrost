@@ -4493,7 +4493,8 @@ func safeguardsSurviveStrip(ctx *schemas.BifrostContext, model string) bool {
 		caps.SupportsSafeguards(anthropic.DefaultSupportsSafeguards(schemas.Bedrock, caps.Model()))
 }
 
-// extraParamsHasSafeguards accepts opaque JSON and programmatic parameter values.
+// extraParamsHasSafeguards accepts opaque JSON and programmatic parameter values. Empty
+// JSON and a JSON null count as absent.
 func extraParamsHasSafeguards(extraParams map[string]interface{}) bool {
 	v, exists := extraParams["safeguards"]
 	if !exists || v == nil {
@@ -4501,12 +4502,17 @@ func extraParamsHasSafeguards(extraParams map[string]interface{}) bool {
 	}
 	switch val := v.(type) {
 	case json.RawMessage:
-		return len(val) > 0
+		return rawJSONPresent(val)
 	case []byte:
-		return len(val) > 0
+		return rawJSONPresent(val)
 	default:
 		return true
 	}
+}
+
+func rawJSONPresent(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 func chatUsesAnthropicInvokePath(ctx *schemas.BifrostContext, request *schemas.BifrostChatRequest) bool {
