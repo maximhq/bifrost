@@ -50,8 +50,8 @@ type PassthroughStreamParams struct {
 	// ResponseID, when set, returns the response ID the stream has named so far, or "" before it
 	// has. Each forwarded chunk carries it, so plugins that follow the stream still hold the ID
 	// when the stream is cancelled, times out or fails mid-read and no final response is built.
-	// A chunk is forwarded before its own events are observed, so the ID first appears on the
-	// chunk after the one that named it.
+	// A chunk's complete events are observed before it is forwarded, so a chunk carries the ID
+	// it named itself.
 	ResponseID func() string
 }
 
@@ -242,6 +242,15 @@ func streamPassthrough(
 				extraFields.Latency = time.Since(lastChunkTime).Milliseconds()
 				lastChunkTime = time.Now()
 				chunkIndex++
+				// Observe the chunk's complete events before forwarding it, so the forwarded chunk
+				// can carry a response ID this very chunk named: a stream that fails or is cancelled
+				// right after its first chunk has no later chunk to put it on. Observing reads the
+				// bytes and never changes them.
+				terminal := false
+				if !params.SkipFraming {
+					pending.Write(chunk)
+					terminal = drainFrames()
+				}
 				// Forward the raw chunk to the client unchanged.
 				forwarded := &schemas.BifrostPassthroughResponse{
 					StatusCode:  params.StatusCode,
@@ -253,13 +262,9 @@ func streamPassthrough(
 					forwarded.ResponseID = params.ResponseID()
 				}
 				ProcessAndSendResponse(ctx, postHookRunner, &schemas.BifrostResponse{PassthroughResponse: forwarded}, ch, postHookSpanFinalizer)
-
-				if !params.SkipFraming {
-					pending.Write(chunk)
-					if drainFrames() {
-						finalize()
-						return
-					}
+				if terminal {
+					finalize()
+					return
 				}
 			}
 			if readErr == io.EOF {
