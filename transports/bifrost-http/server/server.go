@@ -277,8 +277,8 @@ func GovernanceLogTimestampPrecision(config *lib.Config) time.Duration {
 }
 
 // AddMCPClient adds a new MCP client to the in-memory store
-func (s *BifrostHTTPServer) AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig) error {
-	if err := s.Config.AddMCPClient(ctx, clientConfig.ID); err != nil {
+func (s *BifrostHTTPServer) AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
+	if err := s.Config.AddMCPClient(ctx, clientConfig.ID, opts...); err != nil {
 		return err
 	}
 	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
@@ -328,8 +328,8 @@ func (s *BifrostHTTPServer) RefreshMCPClientTools(ctx context.Context, id string
 }
 
 // UpdateMCPClient updates an MCP client in the in-memory store
-func (s *BifrostHTTPServer) UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig) error {
-	if err := s.Config.UpdateMCPClient(ctx, id); err != nil {
+func (s *BifrostHTTPServer) UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
+	if err := s.Config.UpdateMCPClient(ctx, id, opts...); err != nil {
 		return err
 	}
 	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
@@ -352,8 +352,8 @@ func (s *BifrostHTTPServer) SyncMCPServersAfterToolsChange(ctx context.Context, 
 }
 
 // UpdateMCPClientCredentials saves credentials and refreshes the MCP server configuration.
-func (s *BifrostHTTPServer) UpdateMCPClientCredentials(ctx context.Context, id string, newConfig *schemas.MCPClientConfig) error {
-	if err := s.Config.UpdateMCPClientCredentials(ctx, id); err != nil {
+func (s *BifrostHTTPServer) UpdateMCPClientCredentials(ctx context.Context, id string, newConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error {
+	if err := s.Config.UpdateMCPClientCredentials(ctx, id, opts...); err != nil {
 		return err
 	}
 	if err := s.MCPServerHandler.SyncMCPServer(ctx); err != nil {
@@ -515,7 +515,7 @@ func governancePluginNameFromContext(ctx context.Context) string {
 // RefreshPrompts brings the named prompts, with their versions, into memory after a write, or drops
 // them when removed is set. The live store holds prompts whether or not the prompts plugin is
 // loaded, so memory follows the database either way. With no IDs there is nothing to refresh.
-func (s *BifrostHTTPServer) RefreshPrompts(ctx context.Context, promptIDs []string, removed bool) error {
+func (s *BifrostHTTPServer) RefreshPrompts(ctx context.Context, promptIDs []string, removed bool, opts ...livestore.RefreshOption) error {
 	if len(promptIDs) == 0 {
 		return nil
 	}
@@ -523,7 +523,7 @@ func (s *BifrostHTTPServer) RefreshPrompts(ctx context.Context, promptIDs []stri
 	for _, id := range promptIDs {
 		refs = append(refs, livestore.Ref{Kind: livestore.KindPrompt, ID: id, Remove: removed})
 	}
-	return s.refreshRows(ctx, refs)
+	return s.refreshRows(ctx, refs, opts...)
 }
 
 // getGovernancePlugin safely retrieves the governance plugin with proper locking.
@@ -564,8 +564,8 @@ func (s *BifrostHTTPServer) liveStore() (*livestore.Store, error) {
 // budgets, rate limit and key-scoped model configs, a team's keys, and the limits of a team,
 // customer, model config or provider. Its callers have just read the row, so one that is gone by
 // now was deleted meanwhile and its record is removed.
-func (s *BifrostHTTPServer) refreshRow(ctx context.Context, kind livestore.Kind, id string) error {
-	return s.refreshRows(ctx, []livestore.Ref{{Kind: kind, ID: id}})
+func (s *BifrostHTTPServer) refreshRow(ctx context.Context, kind livestore.Kind, id string, opts ...livestore.RefreshOption) error {
+	return s.refreshRows(ctx, []livestore.Ref{{Kind: kind, ID: id}}, opts...)
 }
 
 // removeRecord drops a deleted row's record from the live store without reading the database, and
@@ -678,25 +678,16 @@ func adoptCalendarBeforeRefresh(ctx context.Context, store governance.Governance
 	}
 }
 
-// refreshRows runs one live store refresh of refs. A read that fails is retried with
-// lib.AdminRetry, unless opts are given, which then apply instead: its callers answer for a write
-// they just made, so when the retries run out the refresh keeps the previous records and returns
-// the read's error for the caller to report. A *livestore.MissingError it returns also matches
-// configstore.ErrNotFound, the error a reload of a missing row has always returned.
+// refreshRows runs one live store refresh of refs through lib.RefreshLiveStore: its callers answer
+// for a write they just made, so when the retries run out the refresh keeps the previous records
+// and returns a saved-but-not-loaded error for the caller to report. opts, when given, replace
+// lib.AdminRetry.
 func (s *BifrostHTTPServer) refreshRows(ctx context.Context, refs []livestore.Ref, opts ...livestore.RefreshOption) error {
 	live, err := s.liveStore()
 	if err != nil {
 		return err
 	}
-	if len(opts) == 0 {
-		opts = lib.AdminRetry()
-	}
-	err = live.Refresh(ctx, refs, opts...)
-	var missing *livestore.MissingError
-	if errors.As(err, &missing) {
-		return fmt.Errorf("%w: %w", configstore.ErrNotFound, err)
-	}
-	return err
+	return lib.RefreshLiveStore(ctx, live, refs, opts...)
 }
 
 // evictVirtualKeyCaches drops the OAuth tokens, header credentials and per-user discoveries bound
@@ -716,7 +707,7 @@ func (s *BifrostHTTPServer) evictVirtualKeyCaches(id string) {
 // plugin, whose absence is still the error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
 // adoptCalendarBeforeRefresh.
-func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string) (*tables.TableVirtualKey, error) {
+func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableVirtualKey, error) {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
@@ -750,7 +741,7 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string) (*t
 			adoptCalendarBeforeRefresh(ctx, store, switchedOn, pc.Budgets, pc.RateLimitID)
 		}
 	}
-	refreshErr := s.refreshRow(ctx, livestore.KindVirtualKey, id)
+	refreshErr := s.refreshRow(ctx, livestore.KindVirtualKey, id, opts...)
 	if pluginErr != nil {
 		return nil, pluginErr
 	}
@@ -779,7 +770,7 @@ func (s *BifrostHTTPServer) ReloadVirtualKey(ctx context.Context, id string) (*t
 // deleted meanwhile, and its record is dropped. It returns an error, having changed nothing, only
 // when a read fails, so the caller can fall back to ReloadVirtualKey per key, and, after
 // refreshing, the governance plugin's error when it is not loaded.
-func (s *BifrostHTTPServer) ReloadVirtualKeys(ctx context.Context, ids []string) error {
+func (s *BifrostHTTPServer) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	seen := make(map[string]struct{}, len(ids))
 	refs := make([]livestore.Ref, 0, len(ids))
 	for _, id := range ids {
@@ -793,7 +784,7 @@ func (s *BifrostHTTPServer) ReloadVirtualKeys(ctx context.Context, ids []string)
 		return nil
 	}
 	_, pluginErr := s.getGovernancePlugin()
-	err := s.refreshRows(ctx, refs)
+	err := s.refreshRows(ctx, refs, opts...)
 	if pluginErr != nil {
 		return pluginErr
 	}
@@ -806,19 +797,9 @@ func (s *BifrostHTTPServer) ReloadVirtualKeys(ctx context.Context, ids []string)
 	return nil
 }
 
-// ReloadVirtualMCP brings a written Virtual MCP definition into memory and returns its row.
-func (s *BifrostHTTPServer) ReloadVirtualMCP(ctx context.Context, id uint) (*tables.TableVirtualMCP, error) {
-	if s.Config == nil || s.Config.ConfigStore == nil {
-		return nil, nil
-	}
-	def, err := s.Config.ConfigStore.GetVirtualMCPByID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.refreshRow(ctx, livestore.KindVirtualMCP, registry.VirtualMCPKey(id)); err != nil {
-		return nil, err
-	}
-	return def, nil
+// ReloadVirtualMCP brings a written Virtual MCP definition into memory.
+func (s *BifrostHTTPServer) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
+	return s.refreshRow(ctx, livestore.KindVirtualMCP, registry.VirtualMCPKey(id), opts...)
 }
 
 // RemoveVirtualMCP drops a deleted Virtual MCP definition from memory. The delete handler reloads
@@ -831,8 +812,8 @@ func (s *BifrostHTTPServer) RemoveVirtualMCP(ctx context.Context, id uint) error
 // ReloadVirtualMCPAssignment brings a VK -> Virtual MCP assignment the caller wrote (attached) or
 // removed into memory. Assignments live on the key's record, so the key is refreshed either way;
 // id and attached let an implementation that propagates the change tell which one it was.
-func (s *BifrostHTTPServer) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool) error {
-	return s.refreshRow(ctx, livestore.KindVirtualKey, vkID)
+func (s *BifrostHTTPServer) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
+	return s.refreshRow(ctx, livestore.KindVirtualKey, vkID, opts...)
 }
 
 // ResetBudgetUsageInMemory clears usage for the given budgets in the governance
@@ -919,7 +900,7 @@ func (s *BifrostHTTPServer) RemoveVirtualKey(ctx context.Context, id string) err
 // refreshed even without the governance plugin, whose absence is still the error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
 // adoptCalendarBeforeRefresh.
-func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string) (*tables.TableTeam, error) {
+func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableTeam, error) {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
@@ -932,7 +913,7 @@ func (s *BifrostHTTPServer) ReloadTeam(ctx context.Context, id string) (*tables.
 	if pluginErr == nil && preloadedTeam != nil {
 		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedTeam.CalendarAligned && s.heldUnaligned(livestore.KindTeam, id), preloadedTeam.Budgets, preloadedTeam.RateLimitID)
 	}
-	refreshErr := s.refreshRow(ctx, livestore.KindTeam, id)
+	refreshErr := s.refreshRow(ctx, livestore.KindTeam, id, opts...)
 	if pluginErr != nil {
 		return nil, pluginErr
 	}
@@ -966,7 +947,7 @@ func (s *BifrostHTTPServer) RemoveTeam(ctx context.Context, id string) error {
 // even without the governance plugin, whose absence is still the error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
 // adoptCalendarBeforeRefresh.
-func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string) (*tables.TableCustomer, error) {
+func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableCustomer, error) {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
@@ -978,7 +959,7 @@ func (s *BifrostHTTPServer) ReloadCustomer(ctx context.Context, id string) (*tab
 	if pluginErr == nil && preloadedCustomer != nil {
 		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedCustomer.CalendarAligned && s.heldUnaligned(livestore.KindCustomer, id), preloadedCustomer.Budgets, preloadedCustomer.RateLimitID)
 	}
-	refreshErr := s.refreshRow(ctx, livestore.KindCustomer, id)
+	refreshErr := s.refreshRow(ctx, livestore.KindCustomer, id, opts...)
 	if pluginErr != nil {
 		return nil, pluginErr
 	}
@@ -1026,7 +1007,7 @@ const modelConfigReloadReadTimeout = 30 * time.Second
 // error returned.
 // A write switching calendar alignment on has its limits' open windows moved first; see
 // adoptCalendarBeforeRefresh.
-func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string) (*tables.TableModelConfig, error) {
+func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*tables.TableModelConfig, error) {
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
 	}
@@ -1044,7 +1025,7 @@ func (s *BifrostHTTPServer) ReloadModelConfig(ctx context.Context, id string) (*
 	if pluginErr == nil && preloadedMC != nil {
 		adoptCalendarBeforeRefresh(ctx, governancePlugin.GetGovernanceStore(), preloadedMC.CalendarAligned && s.heldUnaligned(livestore.KindModelConfig, id), preloadedMC.Budgets, preloadedMC.RateLimitID)
 	}
-	refreshErr := s.refreshRow(readCtx, livestore.KindModelConfig, id)
+	refreshErr := s.refreshRow(readCtx, livestore.KindModelConfig, id, opts...)
 	if pluginErr != nil {
 		return nil, pluginErr
 	}
@@ -1070,7 +1051,7 @@ func (s *BifrostHTTPServer) RemoveModelConfig(ctx context.Context, id string) er
 // ReloadProvider reloads persisted provider settings into the live client. isNew says whether the
 // write that called it added the provider rather than edited one; the reload is the same either
 // way, and a server that wraps this one can tell an operator's edit apart by it.
-func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool) (*tables.TableProvider, error) {
+func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas.ModelProvider, isNew bool, opts ...livestore.RefreshOption) (*tables.TableProvider, error) {
 	s.syncIgnoreProviderCost(provider)
 	if s.Config == nil || s.Config.ConfigStore == nil {
 		return nil, fmt.Errorf("config store not found")
@@ -1093,7 +1074,7 @@ func (s *BifrostHTTPServer) ReloadProvider(ctx context.Context, provider schemas
 	// usage and last resets counted in memory. With governance enabled, answer with them. The live
 	// store follows the database with or without governance, but only governance's answer depends
 	// on the refresh, so only with governance does a failed refresh fail the reload.
-	refreshErr := s.refreshRow(ctx, livestore.KindProvider, string(provider))
+	refreshErr := s.refreshRow(ctx, livestore.KindProvider, string(provider), opts...)
 	var governanceStore governance.GovernanceStore
 	if s.Config.IsPluginLoaded(s.getGovernancePluginName()) {
 		governancePlugin, err := s.getGovernancePlugin()
@@ -1471,9 +1452,9 @@ func (s *BifrostHTTPServer) ReloadComplexityAnalyzerConfig(ctx context.Context, 
 // gone was deleted meanwhile, so its record is dropped and configstore.ErrNotFound returned, as a
 // reload of a missing rule always has. Without the routing plugin it returns that plugin's error
 // after refreshing, so memory follows the database either way.
-func (s *BifrostHTTPServer) ReloadRoutingRule(ctx context.Context, id string) error {
+func (s *BifrostHTTPServer) ReloadRoutingRule(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	_, pluginErr := s.getRoutingPlugin()
-	err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindRoutingRule, ID: id}})
+	err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindRoutingRule, ID: id}}, opts...)
 	if err == nil {
 		if _, held := s.Config.LiveStore.Collections.RoutingRules.Get(id); !held {
 			err = configstore.ErrNotFound
@@ -1503,8 +1484,8 @@ func (s *BifrostHTTPServer) RemoveRoutingRule(ctx context.Context, id string) er
 // after a mutation. A row that is gone answers configstore.ErrNotFound, as
 // reading it from the config store did. A server that embeds this one may
 // override it to act after the refresh.
-func (s *BifrostHTTPServer) ReloadWebhookEndpoint(ctx context.Context, id string) error {
-	if err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindWebhookEndpoint, ID: id}}); err != nil {
+func (s *BifrostHTTPServer) ReloadWebhookEndpoint(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	if err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindWebhookEndpoint, ID: id}}, opts...); err != nil {
 		return err
 	}
 	if _, ok := s.Config.LiveStore.Collections.WebhookEndpoints.Get(id); !ok {
@@ -2370,11 +2351,11 @@ func (s *BifrostHTTPServer) ReloadPricingFromDBAndPopulateModelPool(ctx context.
 // UpsertPricingOverride brings a written pricing override into memory; the model catalog prices
 // with it once the live store holds it. A row gone by the time it is read was deleted meanwhile:
 // its record is dropped and configstore.ErrNotFound returned.
-func (s *BifrostHTTPServer) UpsertPricingOverride(ctx context.Context, override *tables.TablePricingOverride) error {
+func (s *BifrostHTTPServer) UpsertPricingOverride(ctx context.Context, override *tables.TablePricingOverride, opts ...livestore.RefreshOption) error {
 	if s.Config == nil || s.Config.ModelCatalog == nil {
 		return fmt.Errorf("pricing manager not found")
 	}
-	if err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindPricingOverride, ID: override.ID}}); err != nil {
+	if err := s.refreshRows(ctx, []livestore.Ref{{Kind: livestore.KindPricingOverride, ID: override.ID}}, opts...); err != nil {
 		return err
 	}
 	if _, held := s.Config.LiveStore.Collections.PricingOverrides.Get(override.ID); !held {

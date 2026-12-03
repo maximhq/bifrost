@@ -16,6 +16,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/complexity/suggest"
 	"gorm.io/gorm"
@@ -32,13 +33,13 @@ type modelRouterManagerFake struct {
 }
 
 // ReloadModelRouterTargets records a targets reload.
-func (m *modelRouterManagerFake) ReloadModelRouterTargets(_ context.Context, id string) error {
+func (m *modelRouterManagerFake) ReloadModelRouterTargets(_ context.Context, id string, opts ...livestore.RefreshOption) error {
 	m.reloadedTargets = append(m.reloadedTargets, id)
 	return m.serveErr
 }
 
 // ReloadModelRouter records a router reload.
-func (m *modelRouterManagerFake) ReloadModelRouter(_ context.Context, id string) error {
+func (m *modelRouterManagerFake) ReloadModelRouter(_ context.Context, id string, opts ...livestore.RefreshOption) error {
 	m.reloadedRouters = append(m.reloadedRouters, id)
 	return m.serveErr
 }
@@ -50,7 +51,7 @@ func (m *modelRouterManagerFake) RemoveModelRouter(_ context.Context, id string)
 }
 
 // ReloadModelRouterRouting records a routing reload.
-func (m *modelRouterManagerFake) ReloadModelRouterRouting(_ context.Context, id string) error {
+func (m *modelRouterManagerFake) ReloadModelRouterRouting(_ context.Context, id string, opts ...livestore.RefreshOption) error {
 	m.reloadedRouting = append(m.reloadedRouting, id)
 	return m.serveErr
 }

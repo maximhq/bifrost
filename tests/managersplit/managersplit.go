@@ -8,8 +8,8 @@
 //
 // It is a syntax check. It sees the config store through a selector or variable named
 // ConfigStore or configStore, or a local variable assigned from one; the configuration type
-// through a selector or variable named Config; and the live store through one named LiveStore. A
-// call through any other alias is not seen.
+// through a selector or variable named Config; and the live store through one named LiveStore or a
+// call to RefreshLiveStore. A call through any other alias is not seen.
 package managersplit
 
 import (
@@ -117,7 +117,7 @@ func StoreWriters(files []*ast.File, recv string) map[string]bool {
 }
 
 // HandlerRefreshes reports each function in files that calls Refresh or RefreshKind on the live
-// store.
+// store, or RefreshLiveStore, the helper that refreshes it after a write.
 func HandlerRefreshes(pkg string, files []*ast.File) []Finding {
 	var out []Finding
 	for _, file := range files {
@@ -128,8 +128,7 @@ func HandlerRefreshes(pkg string, files []*ast.File) []Finding {
 			}
 			found := false
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				sel, ok := calledSelector(n)
-				if ok && (sel.Sel.Name == "Refresh" || sel.Sel.Name == "RefreshKind") && lastName(sel.X) == "LiveStore" {
+				if refreshesLiveStore(n) {
 					found = true
 				}
 				return !found
@@ -141,6 +140,25 @@ func HandlerRefreshes(pkg string, files []*ast.File) []Finding {
 	}
 	sortFindings(out)
 	return out
+}
+
+// refreshesLiveStore reports whether n calls Refresh or RefreshKind on a selector or variable named
+// LiveStore, or a function named RefreshLiveStore.
+func refreshesLiveStore(n ast.Node) bool {
+	call, ok := n.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		return fun.Name == "RefreshLiveStore"
+	case *ast.SelectorExpr:
+		if fun.Sel.Name == "RefreshLiveStore" {
+			return true
+		}
+		return (fun.Sel.Name == "Refresh" || fun.Sel.Name == "RefreshKind") && lastName(fun.X) == "LiveStore"
+	}
+	return false
 }
 
 // ManagerWrites reports each config-store write a method of recv in files named in methods
@@ -293,16 +311,6 @@ func storeWrite(method string) bool {
 		}
 	}
 	return true
-}
-
-// calledSelector returns the selector a call node calls, when it calls one.
-func calledSelector(n ast.Node) (*ast.SelectorExpr, bool) {
-	call, ok := n.(*ast.CallExpr)
-	if !ok {
-		return nil, false
-	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	return sel, ok
 }
 
 // lastName returns the name an expression ends in: an identifier's name or a selector's last

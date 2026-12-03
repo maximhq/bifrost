@@ -16,6 +16,7 @@ import (
 
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -54,7 +55,7 @@ func (m *mockRoutingManager) ReloadComplexityAnalyzerConfig(_ context.Context, c
 	return m.reloadErr
 }
 
-func (m *mockRoutingManager) ReloadRoutingRule(_ context.Context, _ string) error {
+func (m *mockRoutingManager) ReloadRoutingRule(_ context.Context, _ string, opts ...livestore.RefreshOption) error {
 	return nil
 }
 
@@ -539,7 +540,7 @@ type reloadRecordingRoutingManager struct {
 	reloaded []string
 }
 
-func (m *reloadRecordingRoutingManager) ReloadRoutingRule(_ context.Context, id string) error {
+func (m *reloadRecordingRoutingManager) ReloadRoutingRule(_ context.Context, id string, opts ...livestore.RefreshOption) error {
 	m.reloaded = append(m.reloaded, id)
 	return nil
 }

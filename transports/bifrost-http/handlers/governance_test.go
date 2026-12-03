@@ -19,6 +19,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
@@ -185,12 +186,12 @@ type budgetOverrideTestGovernanceManager struct {
 }
 
 // ReloadVirtualKey records the reload and returns the current persisted virtual key.
-func (m *budgetOverrideTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+func (m *budgetOverrideTestGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	return m.store.GetVirtualKey(ctx, id)
 }
 
-func (m *mockRotateGovernanceManager) ReloadVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+func (m *mockRotateGovernanceManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	if m.reloadErr != nil {
 		return nil, m.reloadErr
@@ -198,55 +199,55 @@ func (m *mockRotateGovernanceManager) ReloadVirtualKey(ctx context.Context, id s
 	return m.store.GetVirtualKey(ctx, id)
 }
 
-func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error) {
-	return nil, nil
+func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
+	return nil
 }
 func (m *budgetOverrideTestGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool) error {
+func (m *budgetOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *budgetOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string) error {
+func (m *budgetOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	return nil
 }
 
-func (m *mockRotateGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error) {
-	return nil, nil
+func (m *mockRotateGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
+	return nil
 }
 func (m *mockRotateGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m *mockRotateGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool) error {
+func (m *mockRotateGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *mockRotateGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string) error {
+func (m *mockRotateGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	return nil
 }
 
-func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error) {
-	return nil, nil
+func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
+	return nil
 }
 func (m pricingOverrideTestGovernanceManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool) error {
+func (m pricingOverrideTestGovernanceManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m pricingOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string) error {
+func (m pricingOverrideTestGovernanceManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	return nil
 }
 
-func (m *providerGovernanceAdoptionManager) ReloadVirtualMCP(ctx context.Context, id uint) (*configstoreTables.TableVirtualMCP, error) {
-	return nil, nil
+func (m *providerGovernanceAdoptionManager) ReloadVirtualMCP(ctx context.Context, id uint, opts ...livestore.RefreshOption) error {
+	return nil
 }
 func (m *providerGovernanceAdoptionManager) RemoveVirtualMCP(ctx context.Context, id uint) error {
 	return nil
 }
-func (m *providerGovernanceAdoptionManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool) error {
+func (m *providerGovernanceAdoptionManager) ReloadVirtualMCPAssignment(ctx context.Context, vkID string, id uint, attached bool, opts ...livestore.RefreshOption) error {
 	return nil
 }
-func (m *providerGovernanceAdoptionManager) ReloadVirtualKeys(ctx context.Context, ids []string) error {
+func (m *providerGovernanceAdoptionManager) ReloadVirtualKeys(ctx context.Context, ids []string, opts ...livestore.RefreshOption) error {
 	return nil
 }
 
@@ -657,7 +658,7 @@ type modelConfigTestGovernanceManager struct {
 	store configstore.ConfigStore
 }
 
-func (m *modelConfigTestGovernanceManager) ReloadModelConfig(ctx context.Context, id string) (*configstoreTables.TableModelConfig, error) {
+func (m *modelConfigTestGovernanceManager) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
 	return m.store.GetModelConfigByID(ctx, id)
 }
 
@@ -4172,7 +4173,7 @@ func (m *mockCustomerGovernanceManager) AdoptCalendarAlignmentInMemory(_ context
 	return nil
 }
 
-func (m *mockCustomerGovernanceManager) ReloadCustomer(_ context.Context, _ string) (*configstoreTables.TableCustomer, error) {
+func (m *mockCustomerGovernanceManager) ReloadCustomer(_ context.Context, _ string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
 	return nil, nil
 }
 
@@ -6351,25 +6352,25 @@ type createReloadFailureGovernanceManager struct {
 var errCreateReload = errors.New("in-memory reload failed")
 
 // ReloadVirtualKey records id and fails.
-func (m *createReloadFailureGovernanceManager) ReloadVirtualKey(_ context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+func (m *createReloadFailureGovernanceManager) ReloadVirtualKey(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	return nil, errCreateReload
 }
 
 // ReloadTeam records id and fails.
-func (m *createReloadFailureGovernanceManager) ReloadTeam(_ context.Context, id string) (*configstoreTables.TableTeam, error) {
+func (m *createReloadFailureGovernanceManager) ReloadTeam(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	return nil, errCreateReload
 }
 
 // ReloadCustomer records id and fails.
-func (m *createReloadFailureGovernanceManager) ReloadCustomer(_ context.Context, id string) (*configstoreTables.TableCustomer, error) {
+func (m *createReloadFailureGovernanceManager) ReloadCustomer(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	return nil, errCreateReload
 }
 
 // ReloadModelConfig records id and fails.
-func (m *createReloadFailureGovernanceManager) ReloadModelConfig(_ context.Context, id string) (*configstoreTables.TableModelConfig, error) {
+func (m *createReloadFailureGovernanceManager) ReloadModelConfig(_ context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
 	m.reloadIDs = append(m.reloadIDs, id)
 	return nil, errCreateReload
 }

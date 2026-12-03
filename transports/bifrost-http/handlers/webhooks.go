@@ -21,6 +21,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/webhooks"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -33,7 +34,7 @@ import (
 // peers so their in-memory copies (read by the submit path and the delivery
 // worker) stay current.
 type WebhookEndpointManager interface {
-	ReloadWebhookEndpoint(ctx context.Context, id string) error
+	ReloadWebhookEndpoint(ctx context.Context, id string, opts ...livestore.RefreshOption) error
 	RemoveWebhookEndpoint(ctx context.Context, id string) error
 }
 

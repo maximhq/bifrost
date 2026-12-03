@@ -78,7 +78,7 @@ type AgentManager interface {
 	CreateAgentRegistration(ctx context.Context, req agent.CreateRequest) (schemas.AgentRegistrationView, error)
 	UpdateAgentRegistration(ctx context.Context, name string, req agent.UpdateRequest) (schemas.AgentRegistrationView, error)
 	// DeleteAgentRegistration deletes a registration. When the delete is saved but an in-memory
-	// follow-up fails, it returns an error wrapping ErrSavedButNotReloaded, which the handler answers
+	// follow-up fails, it returns a *lib.SavedNotAppliedError, which the handler answers
 	// as a saved delete whose memory is stale.
 	DeleteAgentRegistration(ctx context.Context, name string) error
 }
@@ -164,10 +164,10 @@ func (h *AgentGatewayHandler) RemoveRegistration(name string) {
 
 // refreshAgent brings one registration's row into the live store after this handler wrote it, or
 // drops its record after a delete. A row gone by the time it is read was deleted meanwhile, so its
-// record is dropped. A failed read is retried with lib.AdminRetry; when the retries run out the
-// previous record stays and the error is returned, for the caller to report.
+// record is dropped. It goes through lib.RefreshLiveStore: when the retries run out the previous
+// record stays and the error is returned, for the caller to report.
 func (h *AgentGatewayHandler) refreshAgent(ctx context.Context, name string, removed bool) error {
-	return h.config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindAgent, ID: name, Remove: removed}}, lib.AdminRetry()...)
+	return lib.RefreshLiveStore(ctx, h.config.LiveStore, []livestore.Ref{{Kind: livestore.KindAgent, ID: name, Remove: removed}})
 }
 
 // Close shuts the gateway down during server teardown, draining upstream clients.
@@ -500,7 +500,7 @@ func (h *AgentGatewayHandler) delete(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	saveErr := h.manager.DeleteAgentRegistration(workCtx, name)
-	if saveErr != nil && !errors.Is(saveErr, ErrSavedButNotReloaded) {
+	if saveErr != nil && !lib.IsSavedNotApplied(saveErr) {
 		h.managementError(ctx, saveErr)
 		return
 	}

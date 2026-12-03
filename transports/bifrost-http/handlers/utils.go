@@ -563,10 +563,13 @@ func RequestWorkContext(ctx context.Context, timeout time.Duration) (context.Con
 	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
 }
 
-// ErrSavedButNotReloaded marks an error a manager returns when its write is saved but a follow-up
-// that brings memory up to it failed: the handler answers it as a saved write whose in-memory state
-// is stale (a 500 that says so), not as a failed write.
-var ErrSavedButNotReloaded = errors.New("saved but not reloaded into memory")
+// SendReloadFailure answers a write whose rows are saved but whose in-memory reload failed with the
+// 500 every such write answers: "<saved> in database but failed to reload in-memory state", where
+// saved names the change ("Team updated"). The answer carries no error text or ID; the failure
+// itself is logged where it happened.
+func SendReloadFailure(ctx *fasthttp.RequestCtx, saved string) {
+	SendError(ctx, fasthttp.StatusInternalServerError, saved+" in database but failed to reload in-memory state")
+}
 
 // reloadGrantingVirtualKeys refreshes, in one batched reload, the virtual keys holding a grant that a
 // change to what they grant (an MCP client, an agent, a relay, a Virtual MCP) just touched. Each id

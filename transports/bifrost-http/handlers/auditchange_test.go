@@ -22,6 +22,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/framework/objectstore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -560,7 +561,7 @@ var errCommitPointInjected = errors.New("injected failure after commit")
 // commitPointReloadedAt marks a row returned by a commitPointTestManager reload, so a test can tell it from the commit-time row.
 var commitPointReloadedAt = time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
 
-func (m *commitPointTestManager) ReloadVirtualKey(ctx context.Context, id string) (*configstoreTables.TableVirtualKey, error) {
+func (m *commitPointTestManager) ReloadVirtualKey(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableVirtualKey, error) {
 	if m.fail == "ReloadVirtualKey" {
 		return nil, errCommitPointInjected
 	}
@@ -573,7 +574,7 @@ func (m *commitPointTestManager) ReloadVirtualKey(ctx context.Context, id string
 
 func (m *commitPointTestManager) RemoveVirtualKey(context.Context, string) error { return nil }
 
-func (m *commitPointTestManager) ReloadTeam(ctx context.Context, id string) (*configstoreTables.TableTeam, error) {
+func (m *commitPointTestManager) ReloadTeam(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableTeam, error) {
 	if m.fail == "ReloadTeam" {
 		return nil, errCommitPointInjected
 	}
@@ -584,7 +585,7 @@ func (m *commitPointTestManager) ReloadTeam(ctx context.Context, id string) (*co
 	return team, err
 }
 
-func (m *commitPointTestManager) ReloadCustomer(ctx context.Context, id string) (*configstoreTables.TableCustomer, error) {
+func (m *commitPointTestManager) ReloadCustomer(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableCustomer, error) {
 	if m.fail == "ReloadCustomer" {
 		return nil, errCommitPointInjected
 	}
@@ -595,7 +596,7 @@ func (m *commitPointTestManager) ReloadCustomer(ctx context.Context, id string) 
 	return customer, err
 }
 
-func (m *commitPointTestManager) ReloadModelConfig(ctx context.Context, id string) (*configstoreTables.TableModelConfig, error) {
+func (m *commitPointTestManager) ReloadModelConfig(ctx context.Context, id string, opts ...livestore.RefreshOption) (*configstoreTables.TableModelConfig, error) {
 	if m.fail == "ReloadModelConfig" {
 		return nil, errCommitPointInjected
 	}
@@ -613,7 +614,7 @@ func (m *commitPointTestManager) ResetBudgetUsageInMemory(context.Context, Budge
 	return nil
 }
 
-func (m *commitPointTestManager) UpsertPricingOverride(context.Context, *configstoreTables.TablePricingOverride) error {
+func (m *commitPointTestManager) UpsertPricingOverride(context.Context, *configstoreTables.TablePricingOverride, ...livestore.RefreshOption) error {
 	if m.fail == "UpsertPricingOverride" {
 		return errCommitPointInjected
 	}
@@ -997,7 +998,7 @@ type failingRuntimeUpdateMCPManager struct {
 	fakeMCPManagerVerifyOnly
 }
 
-func (*failingRuntimeUpdateMCPManager) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig) error {
+func (*failingRuntimeUpdateMCPManager) UpdateMCPClient(context.Context, string, *schemas.MCPClientConfig, ...livestore.RefreshOption) error {
 	return errors.New("runtime update failed")
 }
 
@@ -1607,7 +1608,7 @@ type failingRuleReloadManager struct {
 	RoutingManager
 }
 
-func (failingRuleReloadManager) ReloadRoutingRule(context.Context, string) error {
+func (failingRuleReloadManager) ReloadRoutingRule(context.Context, string, ...livestore.RefreshOption) error {
 	return errCommitPointInjected
 }
 
@@ -1829,7 +1830,7 @@ func TestCommitPoint_PluginCreate(t *testing.T) {
 // droppingReloadWebhookManager reports a clean reload but leaves the endpoint out of memory.
 type droppingReloadWebhookManager struct{ configWebhookManager }
 
-func (m droppingReloadWebhookManager) ReloadWebhookEndpoint(ctx context.Context, id string) error {
+func (m droppingReloadWebhookManager) ReloadWebhookEndpoint(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	return m.RemoveWebhookEndpoint(ctx, id)
 }
 

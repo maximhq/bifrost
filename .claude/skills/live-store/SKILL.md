@@ -66,8 +66,9 @@ The read-free removal is `Config.RemoveProviderKey` (`lib/config.go`); the retri
 
 ### Create or update
 Write, then re-read the written rows with `lib.AdminRetry()` (bounded by the request deadline, or a fixed budget when there is none). On failure memory keeps the previous record and the handler answers 500 ("saved but not reloaded").
-- Helpers: `Config.refreshRef` (`lib/config.go`), `refreshRow` / `refreshRows` (`server/server.go`, `AdminRetry` by default).
-- Errors: `lib.SavedNotAppliedError` / `lib.IsSavedNotApplied`, `handlers.ErrSavedButNotReloaded`.
+- Helper: `lib.RefreshLiveStore` (`lib/livestore.go`): `AdminRetry` by default, other options when given (a peer passes `lib.DBLookupRetry()`); `Config.refreshRef` and `refreshRow` / `refreshRows` (`server/server.go`) wrap it. The reload methods a manager offers take the same options.
+- Error: `lib.SavedNotAppliedError` / `lib.IsSavedNotApplied`, the only "saved but not loaded" marker; `RefreshLiveStore` returns it.
+- Answer: `handlers.SendReloadFailure(ctx, saved)`: 500 "<saved> in database but failed to reload in-memory state", no error text or ID.
 - Example: `Config.AddProviderKey` / `UpdateProviderKey`, and the `updateProviderKey` handler.
 
 ### Never write configuration from memory
@@ -106,7 +107,7 @@ What `framework/livestore` offers, by type: when to use each and the contract it
 - `Refresh(ctx, refs, opts...)` with `Ref{Kind, ID, Remove}`: re-reads the named rows. A row that is gone removes its record unless `RetryMissing` is given; a failed read publishes nothing; a refreshed parent re-reads its children; a lock per record makes the later of two reads of one row publish last. `Remove` refs publish first, with their `Cascade` children; their `SetNull` children are re-read after, and when that read fails `Refresh` returns its error with the removal already published. When the rows read give a unique key to a record while memory still gives it to another, that other record is re-read too (`Config.refreshRef`, `refreshRows`).
 - `RefreshKind(ctx, kind)`: re-reads every row of a small kind whose change messages name no row, and removes records whose rows are gone. Children are not followed, and every record lock is held (`AgentGatewayHandler.ResyncFromStore`, `ModelCatalog.ForceReloadPricing`).
 - `RefreshOption`: `RetryErrors(n, wait)` reads again after a failed read up to n times, for a caller that cannot report the failure back; `RetryErrorsWithin(budget, wait)` reads again until the context's deadline, or `budget` when it has none, for a caller answering for its own write (of the two, the one given last applies); `RetryMissing(n, wait)` re-reads a missing row up to n times, then leaves its record and reports it in a `MissingError`. None retries once the context has ended.
-- `lib.AdminRetry()` is `RetryErrorsWithin(DBLookupMaxRetries*DBLookupDelay, 2*DBLookupDelay)` alone: a row the writer cannot find was deleted since, so its record is removed. `lib.DBLookupRetry()` is `RetryMissing` and `RetryErrors`, each `DBLookupMaxRetries` times `2*DBLookupDelay` apart, so a missing row is never removed. Spread them: `Refresh(ctx, refs, lib.AdminRetry()...)`.
+- `lib.AdminRetry()` is `RetryErrorsWithin(livestore.DefaultWriteRetryBudget, livestore.DefaultWriteRetryWait)` alone, the bounds every writer shares: a row the writer cannot find was deleted since, so its record is removed. `lib.DBLookupRetry()` is `RetryMissing` and `RetryErrors`, each `DBLookupMaxRetries` times `2*DBLookupDelay` apart, so a missing row is never removed. Spread them: `Refresh(ctx, refs, lib.AdminRetry()...)`.
 - `DropTable(ctx, name)`: removes a table or state table with its entries, so a plugin that is removed or reloaded can register the name again. An unknown name does nothing; `internal:` names are refused (`LocalGovernanceStore.dropTables`).
 - `Close()` stops the background sweep (`Config.Close`). `DB()` is the database `LoadAll` read, nil before it and on a store loaded from records: a caller that must read rows the way a refresh will reads them there.
 

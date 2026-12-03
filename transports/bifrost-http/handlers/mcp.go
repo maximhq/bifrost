@@ -39,11 +39,11 @@ import (
 // handlers write the database; the manager makes memory follow. A deployment
 // may wrap its methods, for example to reach other nodes.
 type MCPManager interface {
-	AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig) error
+	AddMCPClient(ctx context.Context, clientConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error
 	RemoveMCPClient(ctx context.Context, id string) error
-	UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig) error
+	UpdateMCPClient(ctx context.Context, id string, updatedConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error
 	// UpdateMCPClientCredentials reconnects an existing MCP client using updated headers
-	UpdateMCPClientCredentials(ctx context.Context, id string, newConfig *schemas.MCPClientConfig) error
+	UpdateMCPClientCredentials(ctx context.Context, id string, newConfig *schemas.MCPClientConfig, opts ...livestore.RefreshOption) error
 	ReconnectMCPClient(ctx context.Context, id string) error
 	// RefreshMCPClientTools re-discovers a client's tools from its upstream
 	// server on demand and reports how many it serves afterwards. Unlike
@@ -678,19 +678,15 @@ func (h *MCPHandler) activateVerifiedClient(ctx context.Context, config *schemas
 	h.manager.SetClientDiscovery(config.ID, discovery)
 }
 
-// errVerificationNotReloaded marks a recordAdminVerification failure that came
-// after the store recorded the verification: only reading the row back into
-// memory failed. A retry would find the client verified and could not run the
-// step again, so the caller still activates the client before reporting it.
-var errVerificationNotReloaded = errors.New("verification recorded but not reloaded into memory")
-
 // recordAdminVerification records in the store that config, still waiting for
 // its admin step, passed it. Only a client with per_user_discovery on is read
 // from that record (see TableMCPClient.AwaitsAdminVerification), so only its
 // failure is returned, for the caller to report: the client works now but would
 // read as unverified again after a restart. For any other client the tools
 // already stored record the step, so a failure is only logged. Once the record
-// is written, a failure to reload the row wraps errVerificationNotReloaded.
+// is written, a failure to reload the row is a *lib.SavedNotAppliedError: a
+// retry would find the client verified and could not run the step again, so the
+// caller still activates the client before reporting it.
 func (h *MCPHandler) recordAdminVerification(ctx context.Context, config *schemas.MCPClientConfig) error {
 	if !config.PendingVerification {
 		return nil
@@ -698,7 +694,7 @@ func (h *MCPHandler) recordAdminVerification(ctx context.Context, config *schema
 	err := h.store.ConfigStore.ClearMCPClientPendingVerification(ctx, config.ID)
 	if err == nil {
 		if refreshErr := h.refreshMCPClientRow(ctx, config.ID); refreshErr != nil {
-			return fmt.Errorf("%w: MCP client %s: %w", errVerificationNotReloaded, config.ID, refreshErr)
+			return fmt.Errorf("MCP client %s: %w", config.ID, refreshErr)
 		}
 	}
 	if err != nil && !perUserDiscoveryOn(config) {
@@ -947,7 +943,7 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 	// verification. A record written but not reloaded is a failed reload like
 	// the one above.
 	if err := h.recordAdminVerification(ctx, clientConfig); err != nil {
-		if !errors.Is(err, errVerificationNotReloaded) {
+		if !lib.IsSavedNotApplied(err) {
 			logger.Error(fmt.Sprintf("[PARTIAL SUCCESS] MCP client %s was verified but recording the verification failed: %v. Retry this endpoint to re-run verification.", clientConfig.ID, err))
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Verified successfully but recording the verification failed. Retry this endpoint to re-run verification: %v", err))
 			return
@@ -1164,7 +1160,7 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 	// verification. A record written but not reloaded is a failed reload like
 	// the one above.
 	if err := h.recordAdminVerification(ctx, clientConfig); err != nil {
-		if !errors.Is(err, errVerificationNotReloaded) {
+		if !lib.IsSavedNotApplied(err) {
 			logger.Error(fmt.Sprintf("[PARTIAL SUCCESS] MCP client %s was verified but recording the verification failed: %v. Retry this endpoint to re-run verification.", clientConfig.ID, err))
 			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Verified successfully but recording the verification failed. Retry this endpoint to re-run verification: %v", err))
 			return
@@ -4613,7 +4609,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 	}
 	if keysReloadErr != nil {
 		logger.Error(fmt.Sprintf("failed to reload the virtual keys granting MCP client %s after update: %v", id, keysReloadErr))
-		SendError(ctx, fasthttp.StatusInternalServerError, "MCP client updated in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "MCP client updated")
 		return
 	}
 	// The partial-success sentences follow message as sentences of their own,
@@ -4692,7 +4688,7 @@ func (h *MCPHandler) deleteMCPClient(ctx *fasthttp.RequestCtx) {
 	}
 	if keysReloadErr != nil {
 		logger.Error(fmt.Sprintf("failed to reload the virtual keys granting MCP client %s after delete: %v", id, keysReloadErr))
-		SendError(ctx, fasthttp.StatusInternalServerError, "MCP client deleted in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "MCP client deleted")
 		return
 	}
 	SendJSON(ctx, map[string]any{
@@ -4812,18 +4808,18 @@ func (h *MCPHandler) persistMCPDiscovery(ctx context.Context, clientID string, d
 }
 
 // refreshMCPClientRow re-reads an MCP client's row into the live store after the handler wrote
-// the row itself rather than through the MCP manager, retrying a failed read with lib.AdminRetry.
-// When the retries run out it keeps the previous record and returns the error: the write stands,
-// and the caller reports that memory did not follow it.
+// the row itself rather than through the MCP manager, through lib.RefreshLiveStore. When the
+// retries run out it keeps the previous record and returns the error: the write stands, and the
+// caller reports that memory did not follow it.
 func (h *MCPHandler) refreshMCPClientRow(ctx context.Context, id string) error {
-	return h.store.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}}, lib.AdminRetry()...)
+	return lib.RefreshLiveStore(ctx, h.store.LiveStore, []livestore.Ref{{Kind: livestore.KindMCPClient, ID: id}})
 }
 
 // sendMCPClientReloadError logs and answers a failed post-write refresh of an MCP client: the row
 // was written, but memory still holds the previous client.
 func sendMCPClientReloadError(ctx *fasthttp.RequestCtx, action string, err error) {
 	logger.Error(fmt.Sprintf("failed to reload MCP client after %s: %v", action, err))
-	SendError(ctx, fasthttp.StatusInternalServerError, "MCP client updated in database but failed to reload in-memory state")
+	SendReloadFailure(ctx, "MCP client updated")
 }
 
 // updateMCPClientWithRetry calls manager.UpdateMCPClient with a short retry loop
@@ -5888,7 +5884,7 @@ func (h *MCPHandler) reloadVirtualMCPWithRetry(ctx context.Context, id uint) err
 	backoff := relinkReloadBackoff
 	var err error
 	for attempt := 1; attempt <= relinkReloadAttempts; attempt++ {
-		if _, err = h.governanceManager.ReloadVirtualMCP(ctx, id); err == nil {
+		if err = h.governanceManager.ReloadVirtualMCP(ctx, id); err == nil {
 			return nil
 		}
 		if attempt == relinkReloadAttempts {

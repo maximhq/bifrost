@@ -52,7 +52,7 @@ type RelayManager interface {
 	UpdateRelay(ctx context.Context, name string, cfg *schemas.RelayConfig) (*schemas.RelayConfig, error)
 	// DeleteRelay returns the ids of the virtual keys whose grants the delete took away. When the
 	// delete is saved but an in-memory follow-up fails, it returns those ids with an error wrapping
-	// ErrSavedButNotReloaded, which the handler answers as a saved delete whose memory is stale.
+	// a *lib.SavedNotAppliedError, which the handler answers as a saved delete whose memory is stale.
 	DeleteRelay(ctx context.Context, name string) ([]string, error)
 }
 
@@ -281,7 +281,7 @@ func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
 	// The keys whose cascade-deleted grants just disappeared stop carrying them in memory.
 	granted, err := h.manager.DeleteRelay(workCtx, name)
 	followUpErr := err
-	if err != nil && !errors.Is(err, ErrSavedButNotReloaded) {
+	if err != nil && !lib.IsSavedNotApplied(err) {
 		h.storeError(ctx, err)
 		return
 	}
@@ -291,7 +291,7 @@ func (h *RelaysHandler) delete(ctx *fasthttp.RequestCtx) {
 	}
 	if followUpErr != nil {
 		logger.Error("failed to reload in-memory state after deleting relay %s: %v", name, followUpErr)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Relay deleted in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Relay deleted")
 		return
 	}
 	ctx.SetStatusCode(fasthttp.StatusNoContent)

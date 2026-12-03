@@ -14,6 +14,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -23,7 +24,7 @@ type PromptManager interface {
 	// RefreshPrompts brings the named prompts, with their versions, into memory after a write, or
 	// drops them when removed is set, and tells listeners the repository changed. With no IDs it
 	// refreshes nothing: a session write changes nothing memory holds.
-	RefreshPrompts(ctx context.Context, promptIDs []string, removed bool) error
+	RefreshPrompts(ctx context.Context, promptIDs []string, removed bool, opts ...livestore.RefreshOption) error
 }
 
 // PromptsHandler handles prompt repository endpoints
@@ -48,7 +49,7 @@ func (h *PromptsHandler) refreshPrompts(ctx *fasthttp.RequestCtx, subject, actio
 	}
 	if err := h.manager.RefreshPrompts(ctx, promptIDs, removed); err != nil {
 		logger.Error("failed to reload %s after it was %s: %v", strings.ToLower(subject), action, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("%s %s in database but failed to reload in-memory state", subject, action))
+		SendReloadFailure(ctx, subject+" "+action)
 		return false
 	}
 	return true

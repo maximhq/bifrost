@@ -32,7 +32,7 @@ type configWebhookManager struct{ config *lib.Config }
 
 // ReloadWebhookEndpoint re-reads the endpoint into the live store; a row that is gone answers
 // configstore.ErrNotFound, as the server does.
-func (m configWebhookManager) ReloadWebhookEndpoint(ctx context.Context, id string) error {
+func (m configWebhookManager) ReloadWebhookEndpoint(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if err := m.config.LiveStore.Refresh(ctx, []livestore.Ref{{Kind: livestore.KindWebhookEndpoint, ID: id}}); err != nil {
 		return err
 	}
@@ -577,7 +577,7 @@ func TestWebhookHandlerPrivateEndpointRegistrationRequiresAuth(t *testing.T) {
 // failingReloadWebhookManager reports a reload failure after the database write has committed.
 type failingReloadWebhookManager struct{ configWebhookManager }
 
-func (failingReloadWebhookManager) ReloadWebhookEndpoint(context.Context, string) error {
+func (failingReloadWebhookManager) ReloadWebhookEndpoint(context.Context, string, ...livestore.RefreshOption) error {
 	return errors.New("reload failed")
 }
 

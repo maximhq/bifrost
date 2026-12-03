@@ -321,7 +321,7 @@ func (h *VirtualMCPHandler) deleteVirtualMCP(ctx *fasthttp.RequestCtx) {
 	h.removeDefinition(ctx, id)
 	if err := reloadGrantingVirtualKeys(ctx, h.governanceManager, assigned); err != nil {
 		h.logger.Error("failed to reload the virtual keys assigned virtual MCP %d after delete: %v", id, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Virtual MCP deleted in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Virtual MCP deleted")
 		return
 	}
 	SendJSON(ctx, map[string]any{"success": true})
@@ -366,7 +366,7 @@ func (h *VirtualMCPHandler) attachVirtualKey(ctx *fasthttp.RequestCtx) {
 	lib.RecordAuditChange(ctx, "virtual_mcp.virtual_key_attached", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, nil, map[string]any{"virtual_key_id": vkID, "virtual_key_name": vk.Name})
 	if err := h.refreshAttachment(ctx, vkID, id, true); err != nil {
 		h.logger.Error("failed to reload VK %s after attaching virtual MCP %d: %v", vkID, id, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Virtual MCP assignment attached in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Virtual MCP assignment attached")
 		return
 	}
 	SendJSON(ctx, map[string]any{"success": true})
@@ -402,7 +402,7 @@ func (h *VirtualMCPHandler) detachVirtualKey(ctx *fasthttp.RequestCtx) {
 	lib.RecordAuditChange(ctx, "virtual_mcp.virtual_key_detached", "virtual_mcp", strconv.FormatUint(uint64(def.ID), 10), def.Name, map[string]any{"virtual_key_id": vkID, "virtual_key_name": vkName}, nil)
 	if err := h.refreshAttachment(ctx, vkID, id, false); err != nil {
 		h.logger.Error("failed to reload VK %s after detaching virtual MCP %d: %v", vkID, id, err)
-		SendError(ctx, fasthttp.StatusInternalServerError, "Virtual MCP assignment detached in database but failed to reload in-memory state")
+		SendReloadFailure(ctx, "Virtual MCP assignment detached")
 		return
 	}
 	SendJSON(ctx, map[string]any{"success": true})
@@ -414,7 +414,7 @@ func (h *VirtualMCPHandler) refreshDefinition(ctx context.Context, id uint) {
 	if h.governanceManager == nil {
 		return
 	}
-	if _, err := h.governanceManager.ReloadVirtualMCP(ctx, id); err != nil {
+	if err := h.governanceManager.ReloadVirtualMCP(ctx, id); err != nil {
 		h.logger.Error("failed to refresh virtual MCP %d in cache: %v", id, err)
 	}
 }

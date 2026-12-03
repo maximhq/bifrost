@@ -8834,13 +8834,11 @@ func (c *Config) liveProviderKey(provider schemas.ModelProvider, keyID string) (
 	return rec, true
 }
 
-// refreshRef runs one refresh of a record on the live store, retrying a failed read with
-// AdminRetry; noun names the record's kind in the errors it returns.
-func (c *Config) refreshRef(ctx context.Context, noun string, ref livestore.Ref) error {
-	if c.LiveStore == nil {
-		return fmt.Errorf("%s %s: %w", noun, ref.ID, livestore.ErrNoLiveStore)
-	}
-	if err := c.LiveStore.Refresh(ctx, []livestore.Ref{ref}, AdminRetry()...); err != nil {
+// refreshRef brings one record a write just changed into the live store through RefreshLiveStore;
+// noun names the record's kind in the error it returns, which is a *SavedNotAppliedError. opts,
+// when given, replace AdminRetry for the read.
+func (c *Config) refreshRef(ctx context.Context, noun string, ref livestore.Ref, opts ...livestore.RefreshOption) error {
+	if err := RefreshLiveStore(ctx, c.LiveStore, []livestore.Ref{ref}, opts...); err != nil {
 		return fmt.Errorf("failed to refresh %s %s: %w", noun, ref.ID, err)
 	}
 	return nil
@@ -8852,8 +8850,9 @@ func (c *Config) liveMCPClient(id string) (*registry.MCPClient, bool) {
 }
 
 // refreshMCPClient re-reads an MCP client's row into the live store; a row that is gone removes it.
-func (c *Config) refreshMCPClient(ctx context.Context, id string) error {
-	return c.refreshRef(ctx, "MCP client", livestore.Ref{Kind: livestore.KindMCPClient, ID: id})
+// opts, when given, replace AdminRetry for the read.
+func (c *Config) refreshMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
+	return c.refreshRef(ctx, "MCP client", livestore.Ref{Kind: livestore.KindMCPClient, ID: id}, opts...)
 }
 
 // removeMCPClient drops a deleted MCP client from the live store without reading the database.
@@ -9847,7 +9846,9 @@ func (c *Config) AddProvider(ctx context.Context, provider schemas.ModelProvider
 		// refreshed into memory, and ErrAlreadyExists lets the caller proceed with an update.
 		if errors.Is(err, configstore.ErrAlreadyExists) {
 			if refreshErr := c.refreshProvider(ctx, provider); refreshErr != nil {
-				return refreshErr
+				// This call wrote nothing, so a failed read of the stored row is a plain failed
+				// add, not a saved-not-applied one.
+				return errors.New(refreshErr.Error())
 			}
 			logger.Info("provider %s already exists in DB, synced to memory", provider)
 			return fmt.Errorf("provider/provider key name %s: %w", provider, ErrAlreadyExists)
@@ -10060,7 +10061,7 @@ func (c *Config) SetBifrostClient(client *bifrost.Bifrost) {
 //
 // A client the live store held before the call is never dropped: the runtime refuses an ID it
 // already has and keeps serving that client, so the live store keeps it too.
-func (c *Config) AddMCPClient(ctx context.Context, id string) error {
+func (c *Config) AddMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
 	}
@@ -10068,7 +10069,7 @@ func (c *Config) AddMCPClient(ctx context.Context, id string) error {
 		return ErrNoConfigStore
 	}
 	_, held := c.liveMCPClient(id)
-	if err := c.refreshMCPClient(ctx, id); err != nil {
+	if err := c.refreshMCPClient(ctx, id, opts...); err != nil {
 		return err
 	}
 	c.restoreMCPDiscovery(ctx, id)
@@ -10090,7 +10091,7 @@ func (c *Config) AddMCPClient(ctx context.Context, id string) error {
 // failed: mcp.ErrMCPSharedConnectFailedAfterUpdate or mcp.ErrMCPEnableConnectFailed) is returned
 // once everything has applied. On any other error the caller rolls the row back and refreshes
 // its live-store record again.
-func (c *Config) UpdateMCPClient(ctx context.Context, id string) error {
+func (c *Config) UpdateMCPClient(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
 	}
@@ -10100,7 +10101,7 @@ func (c *Config) UpdateMCPClient(ctx context.Context, id string) error {
 	if _, ok := c.liveMCPClient(id); !ok {
 		return fmt.Errorf("MCP client '%s' not found", id)
 	}
-	if err := c.refreshMCPClient(ctx, id); err != nil {
+	if err := c.refreshMCPClient(ctx, id, opts...); err != nil {
 		return err
 	}
 	if _, ok := c.liveMCPClient(id); !ok {
@@ -10128,7 +10129,7 @@ func (c *Config) UpdateMCPClient(ctx context.Context, id string) error {
 // UpdateMCPClientCredentials reconnects an existing MCP client with the credentials the caller
 // has written to its row: the live store re-reads the row, the discovery store takes the discovery
 // the row holds when it has none for the client, then the runtime reconnects from them.
-func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string) error {
+func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string, opts ...livestore.RefreshOption) error {
 	if c.client == nil {
 		return fmt.Errorf("bifrost client not set")
 	}
@@ -10138,7 +10139,7 @@ func (c *Config) UpdateMCPClientCredentials(ctx context.Context, id string) erro
 	if _, ok := c.liveMCPClient(id); !ok {
 		return fmt.Errorf("MCP client %s not found in in-memory MCP config", id)
 	}
-	if err := c.refreshMCPClient(ctx, id); err != nil {
+	if err := c.refreshMCPClient(ctx, id, opts...); err != nil {
 		return err
 	}
 	c.restoreMCPDiscovery(ctx, id)
