@@ -18,14 +18,14 @@ import (
 
 // GetOauthUserTokenByMode is the test-double equivalent of the real store's
 // per-identity lookup (framework/configstore.RDBConfigStore's method of the
-// same name): scoped to (auth_mode, identity-for-that-mode, mcp_client_id)
+// same name): scoped to (auth_mode, identity-for-that-mode, upstream)
 // and, mirroring the real implementation, only returns rows whose Status is
 // "active".
-func (s *testConfigStore) GetOauthUserTokenByMode(_ context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthToken, error) {
+func (s *testConfigStore) GetOauthUserTokenByMode(_ context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) (*tables.TableMCPOauthToken, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, token := range s.oauthTokens {
-		if token.MCPClientID != mcpClientID || token.Status != "active" {
+		if token.Upstream() != upstream || token.Status != "active" {
 			continue
 		}
 		switch mode {

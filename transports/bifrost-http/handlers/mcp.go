@@ -5322,7 +5322,7 @@ func (h *MCPHandler) completeMCPClientOAuth(ctx *fasthttp.RequestCtx) {
 			// time a reauth is in flight — token presence/status alone can't
 			// tell a stale credential from a freshly-rotated one. The flow
 			// row can: see isPrematureOAuthCompletion's doc.
-			if pendingFlow, flowErr := h.store.ConfigStore.GetOauthUserSessionByModeIdentityAndMCPClient(ctx, schemas.MCPAuthModeAdmin, "", dbClient.ClientID); flowErr != nil {
+			if pendingFlow, flowErr := h.store.ConfigStore.GetOauthUserSessionByModeIdentityAndUpstream(ctx, schemas.MCPAuthModeAdmin, "", schemas.MCPClientRef(dbClient.ClientID)); flowErr != nil {
 				logger.Warn(fmt.Sprintf("failed to check for an in-flight reauth flow for MCP client %s: %v", dbClient.ClientID, flowErr))
 			} else if isPrematureOAuthCompletion(pendingFlow, time.Now()) {
 				SendError(ctx, fasthttp.StatusConflict, "Authorization has not completed yet: the browser flow may still be open, or the upstream provider rejected it before redirecting back. Wait for it to finish, or retry reauthorize.")

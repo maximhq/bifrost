@@ -1946,7 +1946,7 @@ func (m *MockConfigStore) ClaimOauthUserSessionByState(ctx context.Context, stat
 	return nil, nil
 }
 
-func (m *MockConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthFlow, error) {
+func (m *MockConfigStore) GetOauthUserSessionByModeIdentityAndUpstream(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) (*tables.TableMCPOauthFlow, error) {
 	return nil, nil
 }
 
@@ -1959,7 +1959,7 @@ func (m *MockConfigStore) UpdateOauthUserSession(ctx context.Context, session *t
 }
 
 // Per-user OAuth token CRUD
-func (m *MockConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthToken, error) {
+func (m *MockConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) (*tables.TableMCPOauthToken, error) {
 	return nil, nil
 }
 
@@ -1979,7 +1979,7 @@ func (m *MockConfigStore) DeleteOauthUserSession(ctx context.Context, id string)
 	return nil
 }
 
-func (m *MockConfigStore) DeleteOauthUserSessionsByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) error {
+func (m *MockConfigStore) DeleteOauthUserSessionsByModeIdentityAndUpstream(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) error {
 	return nil
 }
 

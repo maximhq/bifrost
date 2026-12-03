@@ -538,7 +538,7 @@ func TestMCPSessionsRevoke_HoldsAgainstASignInFinishingDuringIt(t *testing.T) {
 		location := callOAuthCallback(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), "state-1")
 
 		require.Equal(t, int32(fasthttp.StatusNoContent), revokeStatus.Load())
-		token, err := store.GetOauthUserTokenByMode(context.Background(), schemas.MCPAuthModeUser, "alice", client.ID)
+		token, err := store.GetOauthUserTokenByMode(context.Background(), schemas.MCPAuthModeUser, "alice", schemas.MCPClientRef(client.ID))
 		require.NoError(t, err)
 		assert.Nil(t, token, "the revoke holds: the sign-in that was finishing stores no token")
 		assert.NotContains(t, location, "auth-success")

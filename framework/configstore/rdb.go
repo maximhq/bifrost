@@ -90,6 +90,15 @@ func dbForUpdate(db *gorm.DB) *gorm.DB {
 	return db.Clauses(clause.Locking{Strength: "UPDATE"})
 }
 
+// whereUpstream scopes a query on mcp_oauth_tokens or mcp_oauth_flows to one
+// upstream: its kind and the column that names it.
+func whereUpstream(q *gorm.DB, upstream schemas.UpstreamRef) *gorm.DB {
+	if upstream.Kind == schemas.UpstreamKindAgent {
+		return q.Where("upstream_kind = ? AND agent_name = ?", schemas.UpstreamKindAgent, upstream.ID)
+	}
+	return q.Where("upstream_kind = ? AND mcp_client_id = ?", schemas.UpstreamKindMCPClient, upstream.ID)
+}
+
 // clientConfigAdvisoryLockKey serializes config_client writers across replicas; 1000001 is the configstore migration lock.
 const clientConfigAdvisoryLockKey = 1000002
 
@@ -8204,8 +8213,9 @@ func (s *RDBConfigStore) CreateOauthConfig(ctx context.Context, config *tables.T
 //     no mcp_client_id yet (still-linking bootstrap) always inserts fresh —
 //     that empty-mcp_client_id case is deliberately excluded from the index
 //     too, so multiple such rows can coexist without a collision.
-//   - per-identity: (auth_mode, identity_column, mcp_client_id) — matches
-//     idx_mcp_oauth_tokens_{user,vk,session}_mcp.
+//   - per-identity: (auth_mode, identity_column, upstream) — matches
+//     idx_mcp_oauth_tokens_{user,vk}_mcp_v2 and idx_mcp_oauth_tokens_session_mcp
+//     for MCP rows, idx_mcp_oauth_tokens_{user,vk}_agent for agent rows.
 //
 // Was two separate methods (a plain-insert CreateOauthToken for the shared
 // flow, an upserting CreateOauthUserToken for per-identity) until the shared
@@ -8244,16 +8254,16 @@ func (s *RDBConfigStore) CreateOauthToken(ctx context.Context, token *tables.Tab
 			Where("auth_mode = ? AND mcp_client_id = ?", "admin", token.MCPClientID).
 			First(&existing).Error
 	case token.UserID != nil && *token.UserID != "":
-		lookupErr = dbForUpdate(txDB).
-			Where("auth_mode = ? AND user_id = ? AND mcp_client_id = ?", token.AuthMode, *token.UserID, token.MCPClientID).
+		lookupErr = whereUpstream(dbForUpdate(txDB), token.Upstream()).
+			Where("auth_mode = ? AND user_id = ?", token.AuthMode, *token.UserID).
 			First(&existing).Error
 	case token.VirtualKeyID != nil && *token.VirtualKeyID != "":
-		lookupErr = dbForUpdate(txDB).
-			Where("auth_mode = ? AND virtual_key_id = ? AND mcp_client_id = ?", token.AuthMode, *token.VirtualKeyID, token.MCPClientID).
+		lookupErr = whereUpstream(dbForUpdate(txDB), token.Upstream()).
+			Where("auth_mode = ? AND virtual_key_id = ?", token.AuthMode, *token.VirtualKeyID).
 			First(&existing).Error
 	case token.SessionID != "":
-		lookupErr = dbForUpdate(txDB).
-			Where("auth_mode = ? AND session_id = ? AND mcp_client_id = ?", token.AuthMode, token.SessionID, token.MCPClientID).
+		lookupErr = whereUpstream(dbForUpdate(txDB), token.Upstream()).
+			Where("auth_mode = ? AND session_id = ?", token.AuthMode, token.SessionID).
 			First(&existing).Error
 	default:
 		lookupErr = gorm.ErrRecordNotFound
@@ -8589,24 +8599,24 @@ func (s *RDBConfigStore) CompleteOauthUserSession(ctx context.Context, sessionID
 	})
 }
 
-// GetOauthUserSessionByModeIdentityAndMCPClient returns the single flow row
-// bound to (mode, identity, mcp_client_id). This is the canonical lookup at
+// GetOauthUserSessionByModeIdentityAndUpstream returns the single flow row
+// bound to (mode, identity, upstream). This is the canonical lookup at
 // flow-init time: there's exactly one flow row per binding, and reauth always
 // updates it in place rather than inserting a new one. mode is always one of
 // the per-identity modes here (including MCPAuthModeAdmin as of the MCP client
-// reauthorize endpoint: scoped by flow_mode='admin' + mcp_client_id alone,
+// reauthorize endpoint: scoped by flow_mode='admin' + the MCP client alone,
 // no identity column).
 //
 // identity per mode: AuthModeUser=user_id, AuthModeVK=virtual_key_id,
 // AuthModeSession=raw session token (hashed for the lookup column).
-func (s *RDBConfigStore) GetOauthUserSessionByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthFlow, error) {
-	if strings.TrimSpace(mcpClientID) == "" {
+func (s *RDBConfigStore) GetOauthUserSessionByModeIdentityAndUpstream(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) (*tables.TableMCPOauthFlow, error) {
+	if strings.TrimSpace(upstream.ID) == "" {
 		return nil, nil
 	}
 	if mode != schemas.MCPAuthModeAdmin && strings.TrimSpace(identity) == "" {
 		return nil, nil
 	}
-	q := s.DB().WithContext(ctx).Where("mcp_client_id = ?", mcpClientID)
+	q := whereUpstream(s.DB().WithContext(ctx), upstream)
 	switch mode {
 	case schemas.MCPAuthModeUser:
 		q = q.Where("user_id = ?", identity)
@@ -8733,8 +8743,8 @@ func (s *RDBConfigStore) DeleteOauthUserSession(ctx context.Context, id string) 
 	return nil
 }
 
-// DeleteOauthUserSessionsByModeIdentityAndMCPClient hard-deletes any flow
-// (pending or completed) rows matching the given identity column + MCP client.
+// DeleteOauthUserSessionsByModeIdentityAndUpstream hard-deletes any flow
+// (pending or completed) rows matching the given identity column + upstream.
 // Used by revoke so a subsequent OAuth init for the same identity starts from a clean
 // slate instead of upserting the stale row (session mode) or accumulating dead flow
 // rows over time (vk/user modes, whose flow rows have random server-generated
@@ -8746,11 +8756,11 @@ func (s *RDBConfigStore) DeleteOauthUserSession(ctx context.Context, id string) 
 //   - AuthModeUser:    user_id
 //   - AuthModeVK:      virtual_key_id
 //   - AuthModeSession: raw session token (the store hashes for the lookup column)
-func (s *RDBConfigStore) DeleteOauthUserSessionsByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) error {
-	if strings.TrimSpace(identity) == "" || strings.TrimSpace(mcpClientID) == "" {
+func (s *RDBConfigStore) DeleteOauthUserSessionsByModeIdentityAndUpstream(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) error {
+	if strings.TrimSpace(identity) == "" || strings.TrimSpace(upstream.ID) == "" {
 		return nil
 	}
-	q := s.DB().WithContext(ctx).Where("mcp_client_id = ?", mcpClientID)
+	q := whereUpstream(s.DB().WithContext(ctx), upstream)
 	switch mode {
 	case schemas.MCPAuthModeUser:
 		q = q.Where("user_id = ?", identity)
@@ -8772,24 +8782,22 @@ func (s *RDBConfigStore) DeleteOauthUserSessionsByModeIdentityAndMCPClient(ctx c
 // a lookup. Also constrains on auth_mode so a row whose identity column was
 // accidentally populated by a different mode's write path cannot leak into a
 // mode it doesn't belong to.
-func (s *RDBConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthToken, error) {
-	if identity == "" || mcpClientID == "" {
+func (s *RDBConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) (*tables.TableMCPOauthToken, error) {
+	if identity == "" || upstream.ID == "" {
 		return nil, nil
 	}
 	var token tables.TableMCPOauthToken
 	var result *gorm.DB
+	q := whereUpstream(s.DB().WithContext(ctx), upstream)
 	switch mode {
 	case schemas.MCPAuthModeUser:
-		result = s.DB().WithContext(ctx).
-			Where("auth_mode = ? AND user_id = ? AND mcp_client_id = ? AND status = ?", string(schemas.MCPAuthModeUser), identity, mcpClientID, "active").
+		result = q.Where("auth_mode = ? AND user_id = ? AND status = ?", string(schemas.MCPAuthModeUser), identity, "active").
 			First(&token)
 	case schemas.MCPAuthModeVK:
-		result = s.DB().WithContext(ctx).
-			Where("auth_mode = ? AND virtual_key_id = ? AND mcp_client_id = ? AND status = ?", string(schemas.MCPAuthModeVK), identity, mcpClientID, "active").
+		result = q.Where("auth_mode = ? AND virtual_key_id = ? AND status = ?", string(schemas.MCPAuthModeVK), identity, "active").
 			First(&token)
 	case schemas.MCPAuthModeSession:
-		result = s.DB().WithContext(ctx).
-			Where("auth_mode = ? AND session_id = ? AND mcp_client_id = ? AND status = ?", string(schemas.MCPAuthModeSession), identity, mcpClientID, "active").
+		result = q.Where("auth_mode = ? AND session_id = ? AND status = ?", string(schemas.MCPAuthModeSession), identity, "active").
 			First(&token)
 	default:
 		return nil, fmt.Errorf("unknown auth mode: %s", mode)
@@ -9203,10 +9211,11 @@ func (s *RDBConfigStore) GetOauthUserTokenByID(ctx context.Context, id string) (
 // filter and don't use this. Pagination is handler-side because cross-table
 // de-dup with the pending-session list happens after the merge. Always
 // excludes auth_mode='shared' so the shared credential never leaks into the
-// per-identity sessions UI.
+// per-identity sessions UI, and agent credentials, which the MCP sessions UI
+// does not show.
 func (s *RDBConfigStore) ListOauthUserTokens(ctx context.Context, params MCPSessionsFilterParams) ([]tables.TableMCPOauthToken, error) {
 	query := s.ScopedDB(ctx).Model(&tables.TableMCPOauthToken{}).
-		Where("mcp_oauth_tokens.auth_mode IN ?", perUserOauthAuthModes)
+		Where("mcp_oauth_tokens.auth_mode IN ? AND mcp_oauth_tokens.upstream_kind = ?", perUserOauthAuthModes, schemas.UpstreamKindMCPClient)
 	query = applyMCPSessionFilters(query, params, mcpSessionFilterTable{
 		table:          "mcp_oauth_tokens",
 		authModeColumn: "auth_mode",
@@ -9230,10 +9239,11 @@ func (s *RDBConfigStore) ListOauthUserTokens(ctx context.Context, params MCPSess
 // flow row (the shared client's production authorize, or a per-user
 // client's bootstrap-test authorize) never leaks into the per-identity
 // sessions UI — mirrors ListOauthUserTokens' auth_mode='shared' exclusion.
+// Agent sign-ins are excluded too.
 func (s *RDBConfigStore) ListPendingOauthUserSessions(ctx context.Context, params MCPSessionsFilterParams) ([]tables.TableMCPOauthFlow, error) {
 	query := s.ScopedDB(ctx).Model(&tables.TableMCPOauthFlow{}).
 		Where("mcp_oauth_flows.status = ? AND mcp_oauth_flows.expires_at > ?", "pending", time.Now()).
-		Where("mcp_oauth_flows.flow_mode IN ?", perUserOauthFlowModes)
+		Where("mcp_oauth_flows.flow_mode IN ? AND mcp_oauth_flows.upstream_kind = ?", perUserOauthFlowModes, schemas.UpstreamKindMCPClient)
 	query = applyMCPSessionFilters(query, params, mcpSessionFilterTable{
 		table:          "mcp_oauth_flows",
 		authModeColumn: "flow_mode",
@@ -9694,7 +9704,7 @@ func (s *RDBConfigStore) CompleteMCPPerUserHeaderFlow(ctx context.Context, flowI
 
 // GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient returns the canonical
 // pending flow row for the (mode, identity, mcp_client) triple, or nil
-// when none exists. Mirrors GetOauthUserSessionByModeIdentityAndMCPClient.
+// when none exists. Mirrors GetOauthUserSessionByModeIdentityAndUpstream.
 // Used by InitiateUserSubmissionFlow to keep at most one pending row per
 // binding (re-init updates in place instead of inserting a duplicate).
 func (s *RDBConfigStore) GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPPerUserHeaderFlow, error) {
@@ -9736,7 +9746,7 @@ func (s *RDBConfigStore) UpdateMCPPerUserHeaderFlow(ctx context.Context, flow *t
 
 // DeleteMCPPerUserHeaderFlowsByModeIdentityAndMCPClient hard-deletes any
 // flow rows matching the binding. Mirrors
-// DeleteOauthUserSessionsByModeIdentityAndMCPClient.
+// DeleteOauthUserSessionsByModeIdentityAndUpstream.
 func (s *RDBConfigStore) DeleteMCPPerUserHeaderFlowsByModeIdentityAndMCPClient(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) error {
 	if identity == "" || mcpClientID == "" {
 		return nil
@@ -9929,8 +9939,9 @@ func reconcileVKDirectTokensDB(tx *gorm.DB, vkID string) error {
 	// UpsertCredential, ListPending* etc). Reconciliation matched on
 	// virtual_key_id alone; align with the convention so a stray non-VK
 	// row with virtual_key_id set can never be touched here.
+	// Agent credentials are not governed by the VK's MCP allowlist.
 	orphanQ := tx.Model(&tables.TableMCPOauthToken{}).
-		Where("auth_mode = ? AND virtual_key_id = ? AND status = ?", string(schemas.MCPAuthModeVK), vkID, "active")
+		Where("auth_mode = ? AND virtual_key_id = ? AND status = ? AND upstream_kind = ?", string(schemas.MCPAuthModeVK), vkID, "active", schemas.UpstreamKindMCPClient)
 	if len(allowedClientIDs) > 0 {
 		orphanQ = orphanQ.Where("mcp_client_id NOT IN ?", allowedClientIDs)
 	}
@@ -9940,7 +9951,7 @@ func reconcileVKDirectTokensDB(tx *gorm.DB, vkID string) error {
 
 	if len(allowedClientIDs) > 0 {
 		if err := tx.Model(&tables.TableMCPOauthToken{}).
-			Where("auth_mode = ? AND virtual_key_id = ? AND status = ? AND mcp_client_id IN ?", string(schemas.MCPAuthModeVK), vkID, "orphaned", allowedClientIDs).
+			Where("auth_mode = ? AND virtual_key_id = ? AND status = ? AND upstream_kind = ? AND mcp_client_id IN ?", string(schemas.MCPAuthModeVK), vkID, "orphaned", schemas.UpstreamKindMCPClient, allowedClientIDs).
 			Update("status", "active").Error; err != nil {
 			return fmt.Errorf("reactivate vk-keyed tokens for vk %s: %w", vkID, err)
 		}
@@ -9953,7 +9964,7 @@ func reconcileVKDirectTokensDB(tx *gorm.DB, vkID string) error {
 	// the next sweep pass cleans up finished/expired rows, and any token the
 	// in-flight exchange produces becomes immediately-orphaned (tidier than
 	// a hard error).
-	flowsQ := tx.Where("flow_mode = ? AND virtual_key_id = ? AND status = ?", string(schemas.MCPAuthModeVK), vkID, "pending")
+	flowsQ := tx.Where("flow_mode = ? AND virtual_key_id = ? AND status = ? AND upstream_kind = ?", string(schemas.MCPAuthModeVK), vkID, "pending", schemas.UpstreamKindMCPClient)
 	if len(allowedClientIDs) > 0 {
 		flowsQ = flowsQ.Where("mcp_client_id NOT IN ?", allowedClientIDs)
 	}
@@ -10085,7 +10096,7 @@ func (s *RDBConfigStore) ReconcileOauthAfterMCPChange(ctx context.Context, mcpCl
 		if err != nil {
 			return err
 		}
-		return reconcileVKCredentialsSetBased(tx, vkIDs, &tables.TableMCPOauthToken{}, "mcp_oauth_tokens", &tables.TableMCPOauthFlow{}, "mcp_oauth_flows")
+		return reconcileVKCredentialsSetBased(tx, vkIDs, &tables.TableMCPOauthToken{}, "mcp_oauth_tokens", &tables.TableMCPOauthFlow{}, "mcp_oauth_flows", true)
 	})
 }
 
@@ -10101,7 +10112,7 @@ func (s *RDBConfigStore) ReconcileMCPHeadersAfterMCPChange(ctx context.Context, 
 			return err
 		}
 		return reconcileVKCredentialsSetBased(tx, vkIDs, &tables.TableMCPPerUserHeaderCredential{}, "mcp_per_user_header_credentials",
-			&tables.TableMCPPerUserHeaderFlow{}, "mcp_per_user_header_flows")
+			&tables.TableMCPPerUserHeaderFlow{}, "mcp_per_user_header_flows", false)
 	})
 }
 
@@ -10136,12 +10147,21 @@ const vkDisallowsCredentialClientSQL = `(NOT ` + vkAllowsCredentialClientSQL + `
 // in turn leaves the same final state as the per-VK loop. On Postgres the rows are
 // first locked active-then-orphaned, each in (virtual_key_id, id) order, matching
 // the status order the per-VK path locks in so concurrent reconciles cannot deadlock.
-func reconcileVKCredentialsSetBased(tx *gorm.DB, vkIDs []string, credModel any, credTable string, flowModel any, flowTable string) error {
+func reconcileVKCredentialsSetBased(tx *gorm.DB, vkIDs []string, credModel any, credTable string, flowModel any, flowTable string, hasUpstreamKind bool) error {
 	if len(vkIDs) == 0 {
 		return nil
 	}
 	vkClause, vkArg := queryscope.InStrings(tx, credTable+".virtual_key_id", vkIDs)
 	flowVKClause, flowVKArg := queryscope.InStrings(tx, flowTable+".virtual_key_id", vkIDs)
+	// Agent rows in the OAuth tables are not governed by the VK's MCP allowlist.
+	mcpRows := func(table string) func(*gorm.DB) *gorm.DB {
+		return func(q *gorm.DB) *gorm.DB {
+			if !hasUpstreamKind {
+				return q
+			}
+			return q.Where(table+".upstream_kind = ?", schemas.UpstreamKindMCPClient)
+		}
+	}
 	vkMode := string(schemas.MCPAuthModeVK)
 
 	if tx.Dialector.Name() == "postgres" {
@@ -10152,7 +10172,7 @@ func reconcileVKCredentialsSetBased(tx *gorm.DB, vkIDs []string, credModel any, 
 		// orphaned one this pass already holds.
 		for _, status := range []string{"active", "orphaned"} {
 			var lockedIDs []string
-			if err := dbForUpdate(tx).Model(credModel).
+			if err := dbForUpdate(tx).Model(credModel).Scopes(mcpRows(credTable)).
 				Where(credTable+".auth_mode = ? AND "+credTable+".status = ? AND "+vkClause, vkMode, status, vkArg).
 				Order(credTable+".virtual_key_id, "+credTable+".id").
 				Pluck(credTable+".id", &lockedIDs).Error; err != nil {
@@ -10161,13 +10181,13 @@ func reconcileVKCredentialsSetBased(tx *gorm.DB, vkIDs []string, credModel any, 
 		}
 	}
 
-	if err := tx.Model(credModel).
+	if err := tx.Model(credModel).Scopes(mcpRows(credTable)).
 		Where(credTable+".auth_mode = ? AND "+credTable+".status = ? AND "+vkClause, vkMode, "active", vkArg).
 		Where(fmt.Sprintf(vkDisallowsCredentialClientSQL, credTable), true, true).
 		Update("status", "orphaned").Error; err != nil {
 		return fmt.Errorf("orphan vk-keyed rows in %s: %w", credTable, err)
 	}
-	if err := tx.Model(credModel).
+	if err := tx.Model(credModel).Scopes(mcpRows(credTable)).
 		Where(credTable+".auth_mode = ? AND "+credTable+".status = ? AND "+vkClause, vkMode, "orphaned", vkArg).
 		Where(fmt.Sprintf(vkAllowsCredentialClientSQL, credTable), true).
 		Update("status", "active").Error; err != nil {
@@ -10175,7 +10195,7 @@ func reconcileVKCredentialsSetBased(tx *gorm.DB, vkIDs []string, credModel any, 
 	}
 	// Pending-only, as in reconcileVKDirectTokensDB: an 'authorized' flow is mid
 	// token exchange and must not vanish under it.
-	if err := tx.
+	if err := tx.Scopes(mcpRows(flowTable)).
 		Where(flowTable+".flow_mode = ? AND "+flowTable+".status = ? AND "+flowVKClause, vkMode, "pending", flowVKArg).
 		Where(fmt.Sprintf(vkDisallowsCredentialClientSQL, flowTable), true, true).
 		Delete(flowModel).Error; err != nil {

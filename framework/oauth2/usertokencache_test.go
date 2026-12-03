@@ -353,9 +353,9 @@ type countingConfigStore struct {
 	getUserTokenByModeCalls atomic.Int64
 }
 
-func (s *countingConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity, mcpClientID string) (*tables.TableMCPOauthToken, error) {
+func (s *countingConfigStore) GetOauthUserTokenByMode(ctx context.Context, mode schemas.MCPAuthMode, identity string, upstream schemas.UpstreamRef) (*tables.TableMCPOauthToken, error) {
 	s.getUserTokenByModeCalls.Add(1)
-	return s.testConfigStore.GetOauthUserTokenByMode(ctx, mode, identity, mcpClientID)
+	return s.testConfigStore.GetOauthUserTokenByMode(ctx, mode, identity, upstream)
 }
 
 func newCountingConfigStore() *countingConfigStore {
@@ -591,7 +591,7 @@ type sessionTokenStore struct {
 }
 
 // GetOauthUserTokenByMode returns a copy of the session's token, nil when it has none.
-func (s *sessionTokenStore) GetOauthUserTokenByMode(_ context.Context, _ schemas.MCPAuthMode, identity, _ string) (*tables.TableMCPOauthToken, error) {
+func (s *sessionTokenStore) GetOauthUserTokenByMode(_ context.Context, _ schemas.MCPAuthMode, identity string, _ schemas.UpstreamRef) (*tables.TableMCPOauthToken, error) {
 	token, ok := s.bySession[identity]
 	if !ok {
 		return nil, nil
