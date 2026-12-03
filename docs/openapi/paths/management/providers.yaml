@@ -582,8 +582,9 @@ provider-decisions-probe:
 
       A probe that is not rejected up front (see below) returns `200` whether or not the route works:
       `ok` is true only for a usable answer (one predicate answer with a probability
-      from 0 to 1), and on failure `error` carries the probe's status code, error type,
-      code, and message, with the provider's credentials and any URL credentials removed.
+      from 0 to 1), and on failure `error` carries the probe's status code and message,
+      plus the error type and code when the error has them, with the provider's
+      credentials and any URL credentials removed.
       The status code is the provider's HTTP status when the provider answered with an
       error. Otherwise Bifrost assigns it: `504` (`request_timed_out`) when the probe's
       deadline, the provider's request timeout, passed while the probe waited for queue
