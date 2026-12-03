@@ -373133,6 +373133,130 @@
           }
         }
       ]
+    },
+    {
+      "name": "409. OpenRouter native Messages context edits (#10785)",
+      "description": "The Anthropic Messages route keeps context_management and OpenRouter provider preferences on the native wire. Buffered and streaming replies expose the selected provider, applied edits and cost.",
+      "item": [
+        {
+          "name": "openrouter/anthropic/claude-opus-5-5 /anthropic/v1/messages keeps native Messages context edits (buffered) - #10785",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenRouter accepted the native Messages request', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('OpenRouter returned the selected provider, context edits and billed cost', function () {",
+                  "  var message = pm.response.json();",
+                  "  pm.expect(message.provider).to.equal('Anthropic');",
+                  "  pm.expect(message.context_management.applied_edits).to.be.an('array');",
+                  "  pm.expect(message.usage.cost).to.be.a('number').and.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "context-management-2025-06-27"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openrouter/anthropic/claude-opus-5-5\",\"stream\":false,\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word ready.\"}],\"context_management\":{\"edits\":[{\"type\":\"clear_thinking_20251015\",\"keep\":\"all\"}]},\"extra_params\":{\"provider\":{\"only\":[\"anthropic\"],\"allow_fallbacks\":false}}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openrouter/anthropic/claude-opus-5-5 /anthropic/v1/messages keeps native Messages context edits (streamed) - #10785",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('OpenRouter accepted the native Messages request', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "pm.test('OpenRouter streamed the provider, context edits and billed cost', function () {",
+                  "  var events = pm.response.text().split('\\n').filter(function (line) { return line.startsWith('data: {'); }).map(function (line) { return JSON.parse(line.slice(6)); });",
+                  "  var start = events.find(function (item) { return item.type === 'message_start'; });",
+                  "  var delta = events.find(function (item) { return item.type === 'message_delta'; });",
+                  "  pm.expect(start.message.provider).to.equal('Anthropic');",
+                  "  pm.expect(delta.context_management.applied_edits).to.be.an('array');",
+                  "  pm.expect(delta.usage.cost).to.be.a('number').and.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "anthropic-beta",
+                "value": "context-management-2025-06-27"
+              },
+              {
+                "key": "x-bf-passthrough-extra-params",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openrouter/anthropic/claude-opus-5-5\",\"stream\":true,\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word ready.\"}],\"context_management\":{\"edits\":[{\"type\":\"clear_thinking_20251015\",\"keep\":\"all\"}]},\"extra_params\":{\"provider\":{\"only\":[\"anthropic\"],\"allow_fallbacks\":false}}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

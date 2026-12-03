@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/openai"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
@@ -440,8 +441,41 @@ func (provider *OpenRouterProvider) ChatCompletionStream(ctx *schemas.BifrostCon
 	)
 }
 
+const nativeMessagesResponseKey schemas.BifrostContextKey = "openrouter-native-messages-response"
+
+// NativeMessagesResponse reports whether the attempt used OpenRouter's native Messages wire.
+func NativeMessagesResponse(ctx *schemas.BifrostContext) bool {
+	return ctx.Value(nativeMessagesResponseKey) == true
+}
+
+// UsesNativeMessages reports whether the request carries Anthropic-only or OpenRouter routing parameters.
+func UsesNativeMessages(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) bool {
+	if request == nil || ctx.Value(schemas.BifrostContextKeyIntegrationType) != "anthropic" || !strings.HasPrefix(request.Model, "anthropic/") || request.Params == nil {
+		return false
+	}
+	// Messages-only parameters retain their native shape on this endpoint.
+	return request.Params.ExtraParams["context_management"] != nil || request.Params.ExtraParams["provider"] != nil
+}
+
+func messagesHeaders(key schemas.Key) map[string]string {
+	headers := openai.BearerAuthHeader(key)
+	headers["anthropic-version"] = "2023-06-01"
+	return headers
+}
+
 // Responses performs a responses request to the OpenRouter API.
 func (provider *OpenRouterProvider) Responses(ctx *schemas.BifrostContext, key schemas.Key, request *schemas.BifrostResponsesRequest) (*schemas.BifrostResponsesResponse, *schemas.BifrostError) {
+	native := UsesNativeMessages(ctx, request)
+	ctx.SetValue(nativeMessagesResponseKey, native)
+	if native {
+		return anthropic.HandleAnthropicResponsesRequest(
+			ctx, provider.client, provider.networkConfig.BaseURL+"/v1/messages", request,
+			anthropic.AnthropicRequestBuildConfig{
+				Provider: schemas.Anthropic, ShouldSendBackRawRequest: provider.sendBackRawRequest, ShouldSendBackRawResponse: provider.sendBackRawResponse,
+			},
+			messagesHeaders(key), provider.networkConfig.ExtraHeaders, nil, provider.logger,
+		)
+	}
 	return openai.HandleOpenAIResponsesRequest(
 		ctx,
 		provider.client,
@@ -461,6 +495,25 @@ func (provider *OpenRouterProvider) Responses(ctx *schemas.BifrostContext, key s
 
 // ResponsesStream performs a streaming responses request to the OpenRouter API.
 func (provider *OpenRouterProvider) ResponsesStream(ctx *schemas.BifrostContext, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context), key schemas.Key, request *schemas.BifrostResponsesRequest) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	native := UsesNativeMessages(ctx, request)
+	ctx.SetValue(nativeMessagesResponseKey, native)
+	if native {
+		body, err := anthropic.BuildAnthropicResponsesRequestBody(ctx, request, anthropic.AnthropicRequestBuildConfig{
+			Provider: schemas.Anthropic, IsStreaming: true, ShouldSendBackRawRequest: provider.sendBackRawRequest, ShouldSendBackRawResponse: provider.sendBackRawResponse,
+		})
+		if err != nil {
+			return nil, err
+		}
+		headers := messagesHeaders(key)
+		headers["Accept"] = "text/event-stream"
+		return anthropic.HandleAnthropicResponsesStream(
+			ctx, provider.streamingClient, provider.networkConfig.BaseURL+"/v1/messages", body,
+			headers, provider.networkConfig.ExtraHeaders, provider.networkConfig.StreamIdleTimeoutInSeconds, nil,
+			providerUtils.ShouldSendBackRawRequest(ctx, provider.sendBackRawRequest),
+			providerUtils.ShouldSendBackRawResponse(ctx, provider.sendBackRawResponse), schemas.OpenRouter,
+			postHookRunner, nil, nil, provider.logger, postHookSpanFinalizer,
+		)
+	}
 	return openai.HandleOpenAIResponsesStreaming(
 		ctx,
 		provider.streamingClient,

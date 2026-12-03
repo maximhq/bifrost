@@ -1,11 +1,19 @@
 package openrouter_test
 
 import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/internal/llmtests"
+	"github.com/maximhq/bifrost/core/providers/anthropic"
+	"github.com/maximhq/bifrost/core/providers/openrouter"
+	"github.com/tidwall/gjson"
 
 	"github.com/maximhq/bifrost/core/schemas"
 )
@@ -67,4 +75,63 @@ func TestOpenRouter(t *testing.T) {
 	t.Run("OpenRouterTests", func(t *testing.T) {
 		llmtests.RunAllComprehensiveTests(t, client, ctx, testConfig)
 	})
+}
+func TestOpenRouterAnthropicMessagesContextManagement(t *testing.T) {
+	for _, integration := range []string{"anthropic", "openai"} {
+		t.Run(integration, func(t *testing.T) {
+			wantPath := "/v1/responses"
+			if integration == "anthropic" {
+				wantPath = "/v1/messages"
+			}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != wantPath {
+					t.Errorf("request path = %q, want %q", r.URL.Path, wantPath)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if got := r.Header.Get("Authorization"); got != "Bearer openrouter-key" {
+					t.Error("missing the selected provider key")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if integration != "anthropic" {
+					io.WriteString(w, `{"id":"resp_test","object":"response","model":"anthropic/claude-opus-5-5","output":[],"status":"completed"}`)
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read upstream body: %v", err)
+				}
+				for path, want := range map[string]string{
+					"model":                           "anthropic/claude-opus-5-5",
+					"provider.only.0":                 "anthropic",
+					"provider.allow_fallbacks":        "false",
+					"context_management.edits.0.type": "clear_thinking_20251015",
+				} {
+					if got := gjson.GetBytes(body, path); !got.Exists() || got.String() != want {
+						t.Errorf("upstream %s = %q, want %q", path, got.String(), want)
+					}
+				}
+				io.WriteString(w, `{"id":"gen_test","type":"message","model":"anthropic/claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"ready"}],"stop_reason":"end_turn","usage":{"input_tokens":18,"output_tokens":5,"cost":0.000172}}`)
+			}))
+			defer upstream.Close()
+			provider := openrouter.NewOpenRouterProvider(&schemas.ProviderConfig{
+				NetworkConfig: schemas.NetworkConfig{BaseURL: upstream.URL, AllowPrivateNetwork: true},
+			}, bifrost.NewDefaultLogger(schemas.LogLevelError))
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx.SetValue(schemas.BifrostContextKeyIntegrationType, integration)
+			ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+			var messages anthropic.AnthropicMessageRequest
+			if err := schemas.Unmarshal([]byte(`{"model":"openrouter/anthropic/claude-opus-5-5","max_tokens":32,"messages":[{"role":"user","content":"Reply ready."}],"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}}`), &messages); err != nil {
+				t.Fatal(err)
+			}
+			messages.SetExtraParams(map[string]interface{}{"provider": map[string]interface{}{"only": []string{"anthropic"}, "allow_fallbacks": false}})
+			resp, bifrostErr := provider.Responses(ctx, schemas.Key{Value: *schemas.NewSecretVar("openrouter-key")}, messages.ToBifrostResponsesRequest(ctx))
+			if bifrostErr != nil {
+				t.Fatalf("responses failed: %+v", bifrostErr)
+			}
+			if integration == "anthropic" && (resp.Usage == nil || resp.Usage.Cost == nil || resp.Usage.Cost.TotalCost != .000172) {
+				t.Fatalf("response lost upstream cost: %+v", resp.Usage)
+			}
+		})
+	}
 }

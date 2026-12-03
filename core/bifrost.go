@@ -8347,6 +8347,18 @@ func applyRawCaptureSignals(ctx *schemas.BifrostContext, config *schemas.Provide
 	ctx.SetValue(schemas.BifrostContextKeyShouldStoreRawInLogs, effectiveStore)
 }
 
+// applyProviderAttemptSignals configures payload capture and proxy settings after the provider
+// and model are resolved. Native OpenRouter Messages replies contain fields that are only
+// available on the wire. A Bifrost-managed tool turn still needs the converted response.
+func applyProviderAttemptSignals(req *ChannelMessage, config *schemas.ProviderConfig, base schemas.ModelProvider, injectedTools bool) {
+	applyRawCaptureSignals(req.Context, config)
+	if !injectedTools && base == schemas.OpenRouter && openrouter.UsesNativeMessages(req.Context, req.ResponsesRequest) {
+		req.Context.SetValue(schemas.BifrostContextKeyCaptureRawResponse, true)
+		req.Context.SetValue(schemas.BifrostContextKeyDropRawResponseFromClient, false)
+	}
+	applyProviderProxySignal(req.Context, config)
+}
+
 // applyProviderProxySignal publishes the serving provider's proxy config on ctx so
 // fetches made on the provider's behalf from deep inside its converters (image and
 // document URLs, via providerUtils.FetchAndEncodeURL) leave through the same proxy
@@ -8682,8 +8694,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				}
 				injectedTools := bifrost.injectedToolsForAttempt(req.Context, config, &req.BifrostRequest, baseProvider, resolvedModel)
 				injectedTools = clearAnthropicPassthroughForInjectedTools(req.Context, injectedTools, &req.BifrostRequest)
-				applyRawCaptureSignals(req.Context, config)
-				applyProviderProxySignal(req.Context, config)
+				applyProviderAttemptSignals(req, config, baseProvider, injectedTools != nil)
 				// Snapshot per-attempt so postHookRunner doesn't observe a later retry's
 				// alias while this attempt's provider goroutine is still emitting chunks.
 				attemptResolvedModel := resolvedModel
@@ -8830,8 +8841,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 				}
 				injectedTools := bifrost.injectedToolsForAttempt(req.Context, config, &req.BifrostRequest, baseProvider, resolvedModel)
 				injectedTools = clearAnthropicPassthroughForInjectedTools(req.Context, injectedTools, &req.BifrostRequest)
-				applyRawCaptureSignals(req.Context, config)
-				applyProviderProxySignal(req.Context, config)
+				applyProviderAttemptSignals(req, config, baseProvider, injectedTools != nil)
 				attemptRoutingInfo = schemas.BuildRoutingInfo(req.Context, provider.GetProviderKey(), originalModelRequested, k)
 				if injectedTools != nil {
 					return bifrost.runInjectedTools(provider, config, req, k, injectedTools)
