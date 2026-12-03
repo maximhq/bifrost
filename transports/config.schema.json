@@ -444,6 +444,15 @@
           },
           "description": "Hostnames, IP addresses, or CIDR ranges (no schemes or ports) that the MCP OAuth chain (discovery, dynamic client registration, token requests) may reach even when they resolve to a loopback or private address. Applies only to MCP clients registered by an authenticated admin or declared in config.json; clients registered while dashboard auth was off stay public-only. Link-local and cloud metadata addresses are always refused and cannot be listed. As stored and served by the config API; changing it over the API requires an authenticated admin session. In config.json prefer mcp.tool_manager_config.oauth_private_allowlist, which takes precedence when both are set."
         },
+        "trusted_forwarded_hosts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [],
+          "description": "Exact public authorities (hostname and optional port) allowed when inferring self URLs. The first trimmed X-Forwarded-Host value takes priority, then Host; matching ignores case and includes the port. No match or an empty list disables request-derived public URLs. Explicit public URL overrides take priority. Values must not be URLs, paths or wildcard patterns; ports must be in the range 0-65535. Editable in Security settings or the config API and applies without a restart."
+        },
         "mcp_enable_temp_token_auth": {
           "type": "boolean",
           "description": "When true, Bifrost mints and accepts scoped temp tokens for MCP per-user OAuth and per-user-headers auth pages so anonymous browser visitors can complete the flow without a dashboard session. User-mode flows are never minted regardless of this setting \u2014 they always require SSO login.",

@@ -46,6 +46,10 @@ The Bifrost integration tests use a centralized configuration system that routes
   - Google: `http://localhost:8080/genai`
   - LiteLLM: `http://localhost:8080/litellm`
 
+The shared `config.json` trusts `localhost:8080` for generated SDK upload URLs. If you change the SDK endpoint, update `client.trusted_forwarded_hosts` to include the same hostname and port. The provider-harness CI runner adjusts its copy to the selected port.
+
+Synthetic-authority discovery tests run in the hermetic MCP harness, which starts its own gateway and local upstreams. From the repository root, run `TESTS=AUTH-52,OAS-48,OAS-52 make run-mcp-harness-test`; no separate SDK integration profile is needed.
+
 ## 🚀 Features
 
 - **🌉 Bifrost Gateway Integration**: All integrations route through Bifrost proxy

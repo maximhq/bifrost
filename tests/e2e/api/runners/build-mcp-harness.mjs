@@ -8711,6 +8711,10 @@ const docFields = () => A.custom("client_name Bifrost MCP Gateway, grant_types, 
 const AUTH52 = folder("AUTH-52 Bifrost's client metadata document", `Setup: no credential on the requests; first no mcp_external_client_url, then ${EXT_A}.`, [
   readConfig("AUTH-52"), extUrl("AUTH-52", null),
   docGet("AUTH-52", "on Bifrost's local http address", [docUnder("pm.variables.get('base_url')", "the base URL", "native"), docFields()]),
+  putConfig("AUTH-52", "setup: trust the public metadata authority", [
+    "cc.trusted_forwarded_hosts = (cc.trusted_forwarded_hosts || []).concat(['gw.example.test']);",
+    "cc.mcp_external_client_url = '';",
+  ], [A.status(200)]),
   docGet("AUTH-52", "with X-Forwarded-Proto https and Host gw.example.test", [docUnder(lit("https://gw.example.test"), "https://gw.example.test", "web"), docFields()], [{ key: "X-Forwarded-Proto", value: "https" }, { key: "Host", value: "gw.example.test" }]),
   extUrl("AUTH-52", EXT_A),
   docGet("AUTH-52", `with mcp_external_client_url ${EXT_A}, sent with Host gw.example.test`, [docUnder(lit(EXT_A), EXT_A, "web"), docFields()], [{ key: "Host", value: "gw.example.test" }]),
@@ -14002,6 +14006,345 @@ const NET14 = folder("NET-14 A middlebox that cuts idle connections", `Setup: ${
   deleteClient("NET-14", "net14-c"), ...netTeardown("NET-14"),
 ]);
 
+// Explicit empty values restore settings whose absent JSON fields would otherwise keep a saved value.
+const tfhRestore = (id) => putConfig(id, "teardown: restore public URL settings", [
+  "cc.trusted_forwarded_hosts = cc.trusted_forwarded_hosts || [];",
+  "cc.mcp_external_client_url = cc.mcp_external_client_url || '';",
+], [A.status(200)]);
+const tfhLocal = (id) => putConfig(id, "setup: trust the local gateway authority", [
+  "cc.trusted_forwarded_hosts = [pm.variables.get('base_url').replace(/^https?:\\/\\//, '').split('/')[0]];",
+  "cc.mcp_external_client_url = '';",
+], [A.status(200)]);
+
+const OAS48 = folder("OAS-48 Multiple trusted forwarded hosts, X-Forwarded-Host matches first", "Setup: mcp_server_auth_mode oauth with issuer_url set to the base URL; client.trusted_forwarded_hosts configured with test values.", [
+  readConfig("OAS-48"),
+  request("OAS-48", "setup: boot authorities read back from config.json", "GET", "/api/config", {
+    asserts: [A.status(200), A.custom("boot authorities match the gateway port", [
+      "var port = pm.variables.get('base_url').split(':').pop();",
+      "pm.expect(pm.response.json().client_config.trusted_forwarded_hosts, 'body: ' + pm.response.text()).to.eql(['localhost:' + port, '127.0.0.1:' + port]);",
+    ])],
+  }),
+  setMode("OAS-48", "oauth"),
+  putConfig("OAS-48", "setup: set trusted_forwarded_hosts to two values", [
+    "cc.trusted_forwarded_hosts = ['public1.example.test:8443', 'public2.example.test:443'];",
+  ], [A.status(200)]),
+  request("OAS-48", "get metadata with X-Forwarded-Host matching first trusted host", "GET", "/api/oauth/client-metadata.json", {
+    noAuth: true,
+    headers: [
+      { key: "Host", value: "internal.example.test:8081" },
+      { key: "X-Forwarded-Proto", value: "https" },
+      { key: "X-Forwarded-Host", value: "public1.example.test:8443" },
+    ],
+    asserts: [A.status(200), A.custom("metadata has first trusted host authority", [
+      "var doc = pm.response.json();",
+      "pm.expect(doc.client_uri, 'body: ' + pm.response.text()).to.equal('https://public1.example.test:8443');",
+      "pm.expect(doc.client_id, 'body: ' + pm.response.text()).to.equal('https://public1.example.test:8443/api/oauth/client-metadata.json');",
+    ])],
+  }),
+  request("OAS-48", "get metadata with X-Forwarded-Host matching second trusted host", "GET", "/api/oauth/client-metadata.json", {
+    noAuth: true,
+    headers: [
+      { key: "Host", value: "internal.example.test:8081" },
+      { key: "X-Forwarded-Proto", value: "https" },
+      { key: "X-Forwarded-Host", value: "public2.example.test:443" },
+    ],
+    asserts: [A.status(200), A.custom("metadata has second trusted host authority", [
+      "var doc = pm.response.json();",
+      "pm.expect(doc.client_uri, 'body: ' + pm.response.text()).to.equal('https://public2.example.test:443');",
+    ])],
+  }),
+  tfhRestore("OAS-48"),
+]);
+
+const OAS49 = folder("OAS-49 Trusted forwarded host case-insensitive matching", "Setup: mcp_server_auth_mode oauth with issuer_url set to the base URL; client.trusted_forwarded_hosts configured with mixed case.", [
+  readConfig("OAS-49"),
+  setMode("OAS-49", "oauth"),
+  putConfig("OAS-49", "setup: set trusted_forwarded_hosts with mixed case", [
+    "cc.trusted_forwarded_hosts = ['Public.Example.Test:8443'];",
+  ], [A.status(200)]),
+  request("OAS-49", "get metadata with lowercase X-Forwarded-Host", "GET", "/api/oauth/client-metadata.json", {
+    noAuth: true,
+    headers: [
+      { key: "Host", value: "internal.example.test:8081" },
+      { key: "X-Forwarded-Proto", value: "https" },
+      { key: "X-Forwarded-Host", value: "public.example.test:8443" },
+    ],
+    asserts: [A.status(200), A.custom("metadata uses exact canonical authority with original case", [
+      "var doc = pm.response.json();",
+      "pm.expect(doc.client_uri, 'body: ' + pm.response.text()).to.equal('https://Public.Example.Test:8443');",
+      "pm.expect(doc.client_id, 'body: ' + pm.response.text()).to.equal('https://Public.Example.Test:8443/api/oauth/client-metadata.json');",
+    ])],
+  }),
+  tfhRestore("OAS-49"),
+]);
+
+const OAS50 = folder("OAS-50 Fallback to Host header when X-Forwarded-Host absent", "Setup: mcp_server_auth_mode oauth with issuer_url set to the base URL; client.trusted_forwarded_hosts configured; request uses Host header without X-Forwarded-Host.", [
+  readConfig("OAS-50"),
+  setMode("OAS-50", "oauth"),
+  putConfig("OAS-50", "setup: set trusted_forwarded_hosts with the Host header value", [
+    "cc.trusted_forwarded_hosts = ['public.example.test:8443'];",
+  ], [A.status(200)]),
+  request("OAS-50", "get metadata without X-Forwarded-Host, with matching Host header", "GET", "/api/oauth/client-metadata.json", {
+    noAuth: true,
+    headers: [
+      { key: "Host", value: "public.example.test:8443" },
+      { key: "X-Forwarded-Proto", value: "https" },
+    ],
+    asserts: [A.status(200), A.custom("metadata uses Host header as fallback", [
+      "var doc = pm.response.json();",
+      "pm.expect(doc.client_uri, 'body: ' + pm.response.text()).to.equal('https://public.example.test:8443');",
+      "pm.expect(doc.client_id, 'body: ' + pm.response.text()).to.equal('https://public.example.test:8443/api/oauth/client-metadata.json');",
+    ])],
+  }),
+  tfhRestore("OAS-50"),
+]);
+
+const OAS51 = folder("OAS-51 X-Forwarded-Host first comma-separated value only", "Setup: mcp_server_auth_mode oauth; client.trusted_forwarded_hosts configured with only the first value that will appear in comma-separated list.", [
+  readConfig("OAS-51"),
+  setMode("OAS-51", "oauth"),
+  putConfig("OAS-51", "setup: set trusted_forwarded_hosts with only the first value that will appear", [
+    "cc.trusted_forwarded_hosts = ['public1.example.test:8443'];",
+  ], [A.status(200)]),
+  request("OAS-51", "get metadata with comma-separated forwarded hosts, using first", "GET", "/api/oauth/client-metadata.json", {
+    noAuth: true,
+    headers: [
+      { key: "Host", value: "internal.example.test:8081" },
+      { key: "X-Forwarded-Proto", value: "https" },
+      { key: "X-Forwarded-Host", value: "public1.example.test:8443, public2.example.test:443" },
+    ],
+    asserts: [A.status(200), A.custom("first forwarded host is used after trimming", [
+      "var doc = pm.response.json();",
+      "pm.expect(doc.client_uri, 'body: ' + pm.response.text()).to.equal('https://public1.example.test:8443');",
+    ])],
+  }),
+  request("OAS-51", "second value in comma-separated list is not accepted alone", "GET", "/api/oauth/client-metadata.json", {
+    noAuth: true,
+    headers: [
+      { key: "Host", value: "internal.example.test:8081" },
+      { key: "X-Forwarded-Proto", value: "https" },
+      { key: "X-Forwarded-Host", value: "public2.example.test:443, public1.example.test:8443" },
+    ],
+    asserts: [A.status(400), A.msgContains("Cannot determine a trusted public base URL")],
+  }),
+  tfhRestore("OAS-51"),
+]);
+
+const OAS52 = folder("OAS-52 No matching trusted forwarded host returns 400", "Setup: mcp_server_auth_mode oauth; client.trusted_forwarded_hosts configured; requests with non-matching forwarded hosts are rejected with safe error message.", [
+  readConfig("OAS-52"),
+  setMode("OAS-52", "oauth"),
+  putConfig("OAS-52", "setup: set trusted_forwarded_hosts with specific value", [
+    "cc.trusted_forwarded_hosts = ['public.example.test:8443'];",
+  ], [A.status(200)]),
+  request("OAS-52", "get metadata with non-matching X-Forwarded-Host", "GET", "/api/oauth/client-metadata.json", {
+    noAuth: true,
+    headers: [
+      { key: "Host", value: "internal.example.test:8081" },
+      { key: "X-Forwarded-Proto", value: "https" },
+      { key: "X-Forwarded-Host", value: "attacker.example.test:8443" },
+    ],
+    asserts: [A.status(400), A.custom("error message does not leak internal host and mentions setting", [
+      "var body = pm.response.text();",
+      "pm.expect(body, 'body').to.not.include('internal.example.test');",
+      "pm.expect(body, 'body').to.include('Cannot determine a trusted public base URL');",
+      "pm.expect(body, 'body').to.include('client.trusted_forwarded_hosts');",
+    ])],
+  }),
+  request("OAS-52", "get metadata with wrong port", "GET", "/api/oauth/client-metadata.json", {
+    noAuth: true,
+    headers: [
+      { key: "Host", value: "internal.example.test:8081" },
+      { key: "X-Forwarded-Proto", value: "https" },
+      { key: "X-Forwarded-Host", value: "public.example.test:443" },
+    ],
+    asserts: [A.status(400), A.msgContains("Cannot determine a trusted public base URL")],
+  }),
+  tfhRestore("OAS-52"),
+]);
+
+const OAS53 = folder("OAS-53 Empty trusted_forwarded_hosts array rejects forwarded requests", "Setup: mcp_server_auth_mode oauth; client.trusted_forwarded_hosts set to empty array; forwarded requests are rejected.", [
+  readConfig("OAS-53"),
+  setMode("OAS-53", "oauth"),
+  putConfig("OAS-53", "setup: set trusted_forwarded_hosts to empty array", [
+    "cc.trusted_forwarded_hosts = [];",
+  ], [A.status(200)]),
+  request("OAS-53", "get metadata with X-Forwarded-Host is rejected", "GET", "/api/oauth/client-metadata.json", {
+    noAuth: true,
+    headers: [
+      { key: "Host", value: "internal.example.test:8081" },
+      { key: "X-Forwarded-Proto", value: "https" },
+      { key: "X-Forwarded-Host", value: "public.example.test:8443" },
+    ],
+    asserts: [A.status(400), A.msgContains("Cannot determine a trusted public base URL")],
+  }),
+  tfhRestore("OAS-53"),
+]);
+
+const OAS54 = folder("OAS-54 Settings toggled live with hot reload", "Setup: mcp_server_auth_mode oauth; settings cleared to independent baseline; then toggled on and off with live effect.", [
+  readConfig("OAS-54"),
+  setMode("OAS-54", "oauth"),
+  putConfig("OAS-54", "setup: clear all overrides to independent baseline", [
+    "cc.trusted_forwarded_hosts = [];",
+    "cc.mcp_external_client_url = '';",
+  ], [A.status(200)]),
+  request("OAS-54", "get metadata fails when trusted_forwarded_hosts unset", "GET", "/api/oauth/client-metadata.json", {
+    noAuth: true,
+    headers: [
+      { key: "Host", value: "internal.example.test:8081" },
+      { key: "X-Forwarded-Proto", value: "https" },
+      { key: "X-Forwarded-Host", value: "public.example.test:8443" },
+    ],
+    asserts: [A.status(400), A.msgContains("Cannot determine a trusted public base URL")],
+  }),
+  putConfig("OAS-54", "set trusted_forwarded_hosts", [
+    "cc.trusted_forwarded_hosts = ['public.example.test:8443'];",
+  ], [A.status(200)]),
+  request("OAS-54", "get metadata succeeds after setting trusted_forwarded_hosts", "GET", "/api/oauth/client-metadata.json", {
+    noAuth: true,
+    headers: [
+      { key: "Host", value: "internal.example.test:8081" },
+      { key: "X-Forwarded-Proto", value: "https" },
+      { key: "X-Forwarded-Host", value: "public.example.test:8443" },
+    ],
+    asserts: [A.status(200)],
+  }),
+  putConfig("OAS-54", "clear authorities without restarting", [
+    "cc.trusted_forwarded_hosts = [];",
+    "cc.mcp_external_client_url = '';",
+  ], [A.status(200)]),
+  request("OAS-54", "metadata is refused after clearing authorities", "GET", "/api/oauth/client-metadata.json", {
+    noAuth: true, headers: [{ key: "X-Forwarded-Host", value: "public.example.test:8443" }],
+    asserts: [A.status(400), A.msgContains("Cannot determine a trusted public base URL")],
+  }),
+  tfhRestore("OAS-54"),
+]);
+
+const OAS55 = folder("OAS-55 Explicit mcp_external_client_url overrides discovery", "Setup: mcp_server_auth_mode oauth; client.trusted_forwarded_hosts and mcp_external_client_url configured; override base URL takes precedence, with paths appended.", [
+  readConfig("OAS-55"),
+  setMode("OAS-55", "oauth"),
+  putConfig("OAS-55", "setup: set trusted_forwarded_hosts and mcp_external_client_url base", [
+    "cc.trusted_forwarded_hosts = ['public.example.test:8443'];",
+    "cc.mcp_external_client_url = 'https://override.example.test/edge';",
+  ], [A.status(200)]),
+  request("OAS-55", "metadata uses explicit URL override base, appends paths", "GET", "/api/oauth/client-metadata.json", {
+    noAuth: true,
+    headers: [
+      { key: "Host", value: "internal.example.test:8081" },
+      { key: "X-Forwarded-Proto", value: "https" },
+      { key: "X-Forwarded-Host", value: "public.example.test:8443" },
+    ],
+    asserts: [A.status(200), A.custom("metadata uses override base and appends paths", [
+      "var doc = pm.response.json();",
+      "pm.expect(doc.client_uri, 'body: ' + pm.response.text()).to.equal('https://override.example.test/edge');",
+      "pm.expect(doc.client_id, 'body: ' + pm.response.text()).to.equal('https://override.example.test/edge/api/oauth/client-metadata.json');",
+      "pm.expect(doc.redirect_uris[0], 'body: ' + pm.response.text()).to.equal('https://override.example.test/edge/api/oauth/callback');",
+    ])],
+  }),
+  tfhRestore("OAS-55"),
+]);
+
+const OAS56 = folder("OAS-56 Session reauth requires a trusted public URL", "Setup: a verified per-user OAuth client on fleet server oas56, with a session signed in as alice; remove trusted authorities, then restore one for reauth.", [
+  ...puConfig("OAS-56", false),
+  tfhLocal("OAS-56"),
+  ...puConnect("OAS-56", "oas56"),
+  execTool("OAS-56", "setup: open the caller's flow", "oas56-echo_tool", [A.status(400), keepFlow("oas56_f")], { session: "oas56-session" }),
+  ...puFinish("OAS-56", "oas56_f", "alice", "the caller's flow"),
+  saveSession("OAS-56", "setup: find the caller's token", "oas56-u", sessionPred("oas56-session"), "oas56_row"),
+  putConfig("OAS-56", "remove every public URL source", ["cc.trusted_forwarded_hosts = [];", "cc.mcp_external_client_url = '';"], [A.status(200)]),
+  request("OAS-56", "reauth refuses an untrusted callback base", "POST", "/api/mcp/sessions/{{oas56_row}}/reauth", {
+    asserts: [A.status(400), A.msgContains("Cannot determine a trusted public base URL")],
+  }),
+  putConfig("OAS-56", "trust the forwarded public authority", ["cc.trusted_forwarded_hosts = ['public.example.test:8443'];", "cc.mcp_external_client_url = '';"], [A.status(200)]),
+  request("OAS-56", "reauth advertises only the trusted authority", "POST", "/api/mcp/sessions/{{oas56_row}}/reauth", {
+    headers: [{ key: "X-Forwarded-Proto", value: "https" }, { key: "X-Forwarded-Host", value: "public.example.test:8443" }],
+    asserts: [A.status(200), A.custom("authorize URL uses the trusted origin", [
+      "var b = pm.response.json();",
+      "pm.expect(b.session_id, 'body: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+      "pm.expect(b.authorize_url, 'body: ' + pm.response.text()).to.equal('https://public.example.test:8443/workspace/mcp-sessions/auth?flow=' + b.session_id);",
+    ])],
+  }),
+  deleteClient("OAS-56", "oas56-u"),
+  tfhRestore("OAS-56"),
+]);
+
+const OAS57 = folder("OAS-57 OAuth bootstrap rejects untrusted public URLs", "Setup: OAuth fleet server oas57; remove trusted authorities before registration, then trust the gateway's actual authority.", [
+  ...puConfig("OAS-57", false),
+  ...asServer("OAS-57", "oas57"),
+  putConfig("OAS-57", "remove public URL sources", ["cc.trusted_forwarded_hosts = [];", "cc.mcp_external_client_url = '';"], [A.status(200)]),
+  request("OAS-57", "registration refuses an untrusted callback base", "POST", "/api/mcp/client", {
+    body: oauthBody("oas57-o", "oas57", "oas57"),
+    asserts: [A.status(400), A.msgEquals("Failed to initiate OAuth flow: cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")],
+  }),
+  tfhLocal("OAS-57"),
+  ...connectOAuth("OAS-57", oauthBody("oas57-o", "oas57", "oas57"), "oas57", "admin", "the trusted OAuth client"),
+  deleteClient("OAS-57", "oas57-o"),
+  tfhRestore("OAS-57"),
+]);
+
+const OAS58 = folder("OAS-58 Reauthorization requires a trusted public URL", "Setup: a connected OAuth client on fleet server oas58; remove public URL sources before reauthorization, then restore the trusted gateway authority.", [
+  ...puConfig("OAS-58", false),
+  tfhLocal("OAS-58"),
+  ...asServer("OAS-58", "oas58"),
+  ...connectOAuth("OAS-58", oauthBody("oas58-o", "oas58", "oas58"), "oas58", "admin", "the OAuth client"),
+  putConfig("OAS-58", "remove public URL sources", ["cc.trusted_forwarded_hosts = [];", "cc.mcp_external_client_url = '';"], [A.status(200)]),
+  request("OAS-58", "reauthorization refuses an untrusted base", "POST", "/api/mcp/client/oas58-o/reauthorize", {
+    asserts: [A.status(400), A.msgContains("Cannot determine a trusted public base URL")],
+  }),
+  tfhLocal("OAS-58"),
+  request("OAS-58", "reauthorization uses the restored trusted base", "POST", "/api/mcp/client/oas58-o/reauthorize", {
+    asserts: [A.status(200), A.custom("authorize URL has the local callback", [
+      QS_FN, "var q = qs(pm.response.json().authorize_url);",
+      "pm.expect(q.redirect_uri, 'body: ' + pm.response.text()).to.equal(pm.variables.get('base_url') + '/api/oauth/callback');",
+    ])],
+  }),
+  deleteClient("OAS-58", "oas58-o"),
+  tfhRestore("OAS-58"),
+]);
+
+const OAS59 = folder("OAS-59 Boot client verification rejects an untrusted public URL with 400", "Setup: config.json declares pending OAuth client oas59-p; fleet server oas59 handles discovery. Verification must refuse missing public URL configuration with 400, not a provider error 500.", [
+  ...puConfig("OAS-59", false),
+  ...asServer("OAS-59", "oas59"),
+  putConfig("OAS-59", "remove public URL sources", ["cc.trusted_forwarded_hosts = [];", "cc.mcp_external_client_url = '';"], [A.status(200)]),
+  request("OAS-59", "verification refuses an untrusted callback base", "POST", "/api/mcp/client/oas59-p/initiate-verification", {
+    asserts: [A.status(400), A.msgContains("cannot determine a trusted public base URL")],
+  }),
+  tfhLocal("OAS-59"),
+  request("OAS-59", "verification succeeds with a trusted callback base", "POST", "/api/mcp/client/oas59-p/initiate-verification", {
+    asserts: [A.status(200), A.custom("authorize URL has the trusted callback", [
+      QS_FN, "var q = qs(pm.response.json().authorize_url);",
+      "pm.expect(q.redirect_uri, 'body: ' + pm.response.text()).to.equal(pm.variables.get('base_url') + '/api/oauth/callback');",
+    ])],
+  }),
+  tfhRestore("OAS-59"),
+]);
+
+const OAS60 = folder("OAS-60 Header reauth requires a trusted public callback URL", "Setup: per_user_headers client oas60h, verified with key-a; session oas60-session has submitted key-a. Clear both public URL settings, then trust public.example.test:8443.", [
+  ...puConfig("OAS-60", false),
+  tfhLocal("OAS-60"),
+  ...phClient("OAS-60", "oas60h"),
+  ...phCredential("OAS-60", "oas60h", "oas60-session", "oas60_credential"),
+  putConfig("OAS-60", "remove public URL sources", ["cc.trusted_forwarded_hosts = [];", "cc.mcp_external_client_url = '';"], [A.status(200)]),
+  request("OAS-60", "header reauth refuses missing public URL configuration with guidance", "POST", "/api/mcp/sessions/{{oas60_credential}}/reauth", {
+    asserts: [A.status(400), A.msgEquals("Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")],
+  }),
+  request("OAS-60", "the refusal created no pending header flow", "GET", "/api/mcp/sessions?kind=header&status=pending&mcp_client_id=oas60h-c", {
+    asserts: [A.status(200), A.jsonEquals("total_count", 0)],
+  }),
+  putConfig("OAS-60", "trust the public callback authority", ["cc.trusted_forwarded_hosts = ['public.example.test:8443'];"], [A.status(200)]),
+  request("OAS-60", "header reauth succeeds on the trusted public callback URL", "POST", "/api/mcp/sessions/{{oas60_credential}}/reauth", {
+    headers: [{ key: "X-Forwarded-Host", value: "public.example.test:8443" }, { key: "X-Forwarded-Proto", value: "https" }],
+    asserts: [A.status(200), A.jsonEquals("kind", "headers"), A.custom("the callback uses the trusted authority and the returned flow", [
+      "var b = pm.response.json();",
+      "pm.expect(b.session_id, 'body: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+      "pm.expect(b.authorize_url, 'body: ' + pm.response.text()).to.equal('https://public.example.test:8443/workspace/mcp-sessions/auth?flow=' + b.session_id + '&kind=headers');",
+    ])],
+  }),
+  request("OAS-60", "the successful reauth created one pending header flow", "GET", "/api/mcp/sessions?kind=header&status=pending&mcp_client_id=oas60h-c", {
+    asserts: [A.status(200), A.jsonEquals("total_count", 1)],
+  }),
+  deleteClient("OAS-60", "oas60h-c"),
+  tfhRestore("OAS-60"),
+]);
+
 const collection = {
   info: {
     _postman_id: "bifrost-mcp-harness",
@@ -14019,7 +14362,7 @@ const collection = {
     section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
-    section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
+    section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47, OAS48, OAS49, OAS50, OAS51, OAS52, OAS53, OAS54, OAS55, OAS56, OAS57, OAS58, OAS59, OAS60]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39]),
     section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82]),

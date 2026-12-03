@@ -55,12 +55,14 @@ export default function SecurityView() {
 		required_headers: string;
 		whitelisted_routes: string;
 		vk_rotation_cooldown: string;
+		trusted_forwarded_hosts: string;
 	}>({
 		allowed_origins: "",
 		allowed_headers: "",
 		required_headers: "",
 		whitelisted_routes: "",
 		vk_rotation_cooldown: "",
+		trusted_forwarded_hosts: "",
 	});
 
 	const [authConfig, setAuthConfig] = useState<AuthConfig>({
@@ -111,6 +113,7 @@ export default function SecurityView() {
 				required_headers: config?.required_headers?.join(", ") || "",
 				whitelisted_routes: config?.whitelisted_routes?.join(", ") || "",
 				vk_rotation_cooldown: formatCooldown(config?.vk_rotation_cooldown),
+				trusted_forwarded_hosts: config?.trusted_forwarded_hosts?.join(", ") || "",
 			});
 		}
 		if (bifrostConfig?.auth_config) {
@@ -153,6 +156,10 @@ export default function SecurityView() {
 		const serverWhitelistedRoutes = config.whitelisted_routes?.slice().sort().join(",");
 		const whitelistedRoutesChanged = localWhitelistedRoutes !== serverWhitelistedRoutes;
 
+		const localTrustedHosts = (localConfig.trusted_forwarded_hosts ?? []).slice().sort().join(",");
+		const serverTrustedHosts = (config.trusted_forwarded_hosts ?? []).slice().sort().join(",");
+		const trustedHostsChanged = localTrustedHosts !== serverTrustedHosts;
+
 		const enforceAuthOnInferenceChanged = localConfig.enforce_auth_on_inference !== config.enforce_auth_on_inference;
 		const allowDirectKeysChanged = localConfig.allow_direct_keys !== config.allow_direct_keys;
 		const deleteExpiredVirtualKeysChanged = localConfig.delete_expired_virtual_keys !== config.delete_expired_virtual_keys;
@@ -187,6 +194,7 @@ export default function SecurityView() {
 			headersChanged ||
 			requiredChanged ||
 			whitelistedRoutesChanged ||
+			trustedHostsChanged ||
 			authChanged ||
 			enforceAuthOnInferenceChanged ||
 			allowDirectKeysChanged ||
@@ -209,12 +217,12 @@ export default function SecurityView() {
 	const needsRestart = useMemo(() => {
 		if (!config) return false;
 
-		const localOrigins = localConfig.allowed_origins?.slice().sort().join(",");
-		const serverOrigins = config.allowed_origins?.slice().sort().join(",");
+		const localOrigins = (localConfig.allowed_origins ?? []).slice().sort().join(",");
+		const serverOrigins = (config.allowed_origins ?? []).slice().sort().join(",");
 		const originsChanged = localOrigins !== serverOrigins;
 
-		const localHeaders = localConfig.allowed_headers?.slice().sort().join(",");
-		const serverHeaders = config.allowed_headers?.slice().sort().join(",");
+		const localHeaders = (localConfig.allowed_headers ?? []).slice().sort().join(",");
+		const serverHeaders = (config.allowed_headers ?? []).slice().sort().join(",");
 		const headersChanged = localHeaders !== serverHeaders;
 
 		const enforceAuthOnInferenceChanged = localConfig.enforce_auth_on_inference !== config.enforce_auth_on_inference && IS_ENTERPRISE;
@@ -240,6 +248,11 @@ export default function SecurityView() {
 	const handleWhitelistedRoutesChange = useCallback((value: string) => {
 		setLocalValues((prev) => ({ ...prev, whitelisted_routes: value }));
 		setLocalConfig((prev) => ({ ...prev, whitelisted_routes: parseArrayFromText(value) }));
+	}, []);
+
+	const handleTrustedForwardedHostsChange = useCallback((value: string) => {
+		setLocalValues((prev) => ({ ...prev, trusted_forwarded_hosts: value }));
+		setLocalConfig((prev) => ({ ...prev, trusted_forwarded_hosts: parseArrayFromText(value) }));
 	}, []);
 
 	const handleConfigChange = useCallback((field: keyof CoreConfig, value: boolean) => {
@@ -856,6 +869,24 @@ export default function SecurityView() {
 							placeholder={t("security.originsPlaceholder")}
 							value={localValues.allowed_origins}
 							onChange={(e) => handleAllowedOriginsChange(e.target.value)}
+						/>
+					</div>
+				</div>
+				<div>
+					<div className="space-y-2 rounded-sm border p-4">
+						<div className="space-y-0.5">
+							<label htmlFor="trusted-forwarded-hosts" className="text-sm font-medium">
+								{t("security.trustedForwardedHosts")}
+							</label>
+							<p className="text-muted-foreground text-sm">{t("security.trustedForwardedHostsHelp")}</p>
+						</div>
+						<Textarea
+							id="trusted-forwarded-hosts"
+							data-testid="trusted-forwarded-hosts-textarea"
+							className="h-24"
+							placeholder={t("security.trustedForwardedHostsPlaceholder")}
+							value={localValues.trusted_forwarded_hosts}
+							onChange={(e) => handleTrustedForwardedHostsChange(e.target.value)}
 						/>
 					</div>
 				</div>

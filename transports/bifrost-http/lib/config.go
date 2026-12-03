@@ -64,6 +64,7 @@ import (
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 	"github.com/maximhq/bifrost/plugins/semanticcache"
 	"github.com/maximhq/bifrost/plugins/telemetry"
+	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
 )
 
@@ -111,8 +112,9 @@ type HandlerStore interface {
 	GetCustomProviderPassthrough(provider schemas.ModelProvider) (baseProvider schemas.ModelProvider, enabled bool, ok bool)
 	// GetMCPExternalClientURL returns the configured external base URL Bifrost uses as the
 	// redirect_uri when acting as an OAuth client to upstream MCP servers, or empty string
-	// if not configured (falls back to dynamic Host-header-based URL).
+	// if not configured.
 	GetMCPExternalClientURL() string
+	BuildBaseURL(ctx *fasthttp.RequestCtx, externalBaseURL string) string
 }
 
 // Retry backoff constants for validation
@@ -125,6 +127,28 @@ const (
 	DBLookupMaxRetries = 5
 	DBLookupDelay      = 1 * time.Second
 )
+
+// ReadClientConfig retries failed reads within the admin-write budget without publishing a partial update.
+func (c *Config) ReadClientConfig(ctx context.Context) (*configstore.ClientConfig, error) {
+	readCtx, cancel := context.WithTimeout(ctx, adminRetryBudget)
+	defer cancel()
+	for {
+		config, err := c.ConfigStore.GetClientConfig(readCtx)
+		if err == nil {
+			if config == nil {
+				return nil, fmt.Errorf("client config not found")
+			}
+			return config, nil
+		}
+		timer := time.NewTimer(2 * DBLookupDelay)
+		select {
+		case <-readCtx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("failed to read client config: %w: %v", readCtx.Err(), err)
+		case <-timer.C:
+		}
+	}
+}
 
 const (
 	// SourceOfTruthSplit preserves the current DB/config.json merge behavior.
@@ -1309,6 +1333,11 @@ func LoadConfig(ctx context.Context, configDirPath string) (*Config, error) {
 			applyV1Compat(&configData)
 		}
 	}
+	if configData.Client != nil {
+		if err := configstore.ValidateTrustedForwardedHosts(configData.Client.TrustedForwardedHosts); err != nil {
+			return nil, err
+		}
+	}
 
 	// 1. Encryption (before stores so BeforeSave hooks work correctly)
 	if err := initEncryption(&configData); err != nil {
@@ -1695,6 +1724,9 @@ func applyClientConfigDefaults(cc *configstore.ClientConfig) {
 // fails loudly at startup instead of diverging in-memory state from what the
 // operator wrote — and stays wrong (re-warned, unpersisted) on every restart.
 func validateClientConfig(cc *configstore.ClientConfig) error {
+	if err := configstore.ValidateTrustedForwardedHosts(cc.TrustedForwardedHosts); err != nil {
+		return err
+	}
 	// PUT /api/config rejects an unknown tokenizer family; config.json and stored rows
 	// reach the runtime here, so a typo fails boot instead of silently counting with
 	// the base encodings.

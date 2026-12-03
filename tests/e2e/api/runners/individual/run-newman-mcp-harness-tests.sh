@@ -306,12 +306,14 @@ write_config() {
     "enable_logging": true,
     "enforce_auth_on_inference": false,
     "max_request_body_size_mb": 100,
-    "bifrost_url": "http://127.0.0.1:$PORT"
+    "bifrost_url": "http://127.0.0.1:$PORT",
+    "trusted_forwarded_hosts": ["localhost:$PORT", "127.0.0.1:$PORT"]
   },
   "config_store": { "enabled": true, "type": "sqlite", "config": { "path": "$dir/config.db" } },
   "logs_store": { "enabled": true, "type": "sqlite", "config": { "path": "$dir/logs.db" } },
   "vector_store": { "enabled": true, "type": "chromem", "config": {} },
   "mcp": { "client_configs": [
+    { "client_id": "oas59-p", "name": "oas59_pending", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/oas59/mcp", "auth_type": "oauth", "tools_to_execute": ["*"] },
     { "client_id": "adm30-p", "name": "adm30_p", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/adm30/mcp", "auth_type": "oauth", "tools_to_execute": ["*"] },
     { "client_id": "adm35-p", "name": "adm35_p", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/adm35/mcp", "auth_type": "oauth", "tools_to_execute": ["*"] },
     { "client_id": "adm37-p", "name": "adm37_p", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/adm37/mcp", "auth_type": "oauth", "tools_to_execute": ["*"] },

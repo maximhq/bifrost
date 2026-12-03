@@ -60,6 +60,9 @@ func (s testHandlerStore) ShouldCaptureClientIP() bool                     { ret
 func (s testHandlerStore) IsProviderConfigured(schemas.ModelProvider) bool { return false }
 func (s testHandlerStore) GetMCPExternalServerURL() string                 { return "" }
 func (s testHandlerStore) GetMCPExternalClientURL() string                 { return "" }
+func (s testHandlerStore) BuildBaseURL(ctx *fasthttp.RequestCtx, external string) string {
+	return (&Config{}).BuildBaseURL(ctx, external)
+}
 
 func (s testHandlerStore) GetCustomProviderPassthrough(schemas.ModelProvider) (schemas.ModelProvider, bool, bool) {
 	return "", false, false
@@ -864,6 +867,7 @@ func TestConvertToBifrostContext_DirectKey_EnvPrefixNotResolved(t *testing.T) {
 	}
 }
 
+// TestBuildBaseURL checks override priority and exact trusted-host selection.
 func TestBuildBaseURL(t *testing.T) {
 	const host = "bifrost.example.com"
 	tests := []struct {
@@ -872,43 +876,95 @@ func TestBuildBaseURL(t *testing.T) {
 		host     string
 		xfProto  string
 		xbfProto string
+		xfHost   string
+		trusted  string
 		want     string
 	}{
-		{name: "defaults to http", host: host, want: "http://" + host},
-		{name: "x-forwarded-proto https", host: host, xfProto: "https", want: "https://" + host},
-		{name: "x-forwarded-proto comma list", host: host, xfProto: "https, http", want: "https://" + host},
-		{name: "x-forwarded-proto uppercase", host: host, xfProto: "HTTPS", want: "https://" + host},
-		{name: "x-bf-forwarded-proto https", host: host, xbfProto: "https", want: "https://" + host},
-		{name: "x-bf-forwarded-proto uppercase trimmed", host: host, xbfProto: " HTTPS ", want: "https://" + host},
-		{name: "x-bf-forwarded-proto comma list", host: host, xbfProto: "https, http", want: "https://" + host},
-		{name: "x-bf-forwarded-proto http stays http", host: host, xbfProto: "http", want: "http://" + host},
-		{name: "hostname missing", external: "https://:8080", host: host, want: "http://" + host},
-		{name: "empty fragment override rejected", external: "https://proxy.example.com#", host: host, want: "http://" + host},
-		{name: "userinfo override rejected", external: "https://user:password@proxy.example.com", host: host, want: "http://" + host},
-		{name: "query override rejected", external: "https://proxy.example.com?token=private", host: host, want: "http://" + host},
-		{name: "fragment override rejected", external: "https://proxy.example.com#private", host: host, want: "http://" + host},
-		{name: "non HTTP override rejected", external: "ftp://proxy.example.com", host: host, want: "http://" + host},
-		{name: "external override wins", external: "https://proxy.example.com", host: host, xfProto: "http", want: "https://proxy.example.com"},
+		{name: "unconfigured Host rejected", host: host, want: ""},
+		{name: "unconfigured forwarded host rejected", host: host, xfHost: "public.example.com:8443", xfProto: "https", want: ""},
+		{name: "configured Host defaults to http", host: host, trusted: host, want: "http://" + host},
+		{name: "configured Host compared case insensitively", host: "BIFROST.EXAMPLE.COM", trusted: host, want: "http://" + host},
+		{name: "configured Host includes exact port", host: host + ":8443", trusted: host + ":8443", want: "http://" + host + ":8443"},
+		{name: "configured Host missing port rejected", host: host, trusted: host + ":8443", want: ""},
+		{name: "configured Host different port rejected", host: host + ":443", trusted: host + ":8443", want: ""},
+		{name: "configured Host suffix rejected", host: host + ".attacker.example", trusted: host, want: ""},
+		{name: "configured Host works with untrusted forwarded header", host: host, trusted: host, xfHost: "attacker.example.com", want: "http://" + host},
+		{name: "trusted forwarded host wins", host: "attacker.example.com", trusted: "public.example.com", xfHost: "public.example.com", xfProto: "https", want: "https://public.example.com"},
+		{name: "trusted forwarded host includes port", host: host, trusted: "public.example.com:8443", xfHost: "PUBLIC.EXAMPLE.COM:8443", want: "http://public.example.com:8443"},
+		{name: "trusted forwarded host first hop", host: host, trusted: "public.example.com", xfHost: " public.example.com , internal.example.com", want: "http://public.example.com"},
+		{name: "trusted host in later hop rejected", host: host, trusted: "public.example.com", xfHost: "attacker.example.com, public.example.com", want: ""},
+		{name: "trusted host suffix rejected", host: host, trusted: "public.example.com", xfHost: "public.example.com.attacker.example", want: ""},
+		{name: "trusted host port mismatch rejected", host: host, trusted: "public.example.com:8443", xfHost: "public.example.com:9999", want: ""},
+		{name: "trusted host missing header rejects untrusted Host", host: host, trusted: "public.example.com", want: ""},
+		{name: "trusted host replaces missing Host", trusted: "public.example.com", xfHost: "public.example.com", want: "http://public.example.com"},
+		{name: "explicit URL beats trusted forwarded host", external: "https://configured.example.com/edge", host: host, trusted: "public.example.com", xfHost: "public.example.com", want: "https://configured.example.com/edge"},
+		{name: "trusted IPv6 authority", host: host, trusted: "[2001:db8::1]:8443", xfHost: "[2001:db8::1]:8443", want: "http://[2001:db8::1]:8443"},
+		{name: "trusted IPv6 Host", host: "[2001:db8::1]:8443", trusted: "[2001:db8::1]:8443", want: "http://[2001:db8::1]:8443"},
+		{name: "x-forwarded-proto https", host: host, trusted: host, xfProto: "https", want: "https://" + host},
+		{name: "x-forwarded-proto comma list", host: host, trusted: host, xfProto: "https, http", want: "https://" + host},
+		{name: "x-forwarded-proto uppercase", host: host, trusted: host, xfProto: "HTTPS", want: "https://" + host},
+		{name: "x-bf-forwarded-proto https", host: host, trusted: host, xbfProto: "https", want: "https://" + host},
+		{name: "x-bf-forwarded-proto uppercase trimmed", host: host, trusted: host, xbfProto: " HTTPS ", want: "https://" + host},
+		{name: "x-bf-forwarded-proto comma list", host: host, trusted: host, xbfProto: "https, http", want: "https://" + host},
+		{name: "x-bf-forwarded-proto http stays http", host: host, trusted: host, xbfProto: "http", want: "http://" + host},
+		{name: "hostname missing", external: "https://:8080", host: host, want: ""},
+		{name: "empty fragment override rejected", external: "https://proxy.example.com#", host: host, want: ""},
+		{name: "userinfo override rejected", external: "https://user:password@proxy.example.com", host: host, want: ""},
+		{name: "query override rejected", external: "https://proxy.example.com?token=private", host: host, want: ""},
+		{name: "fragment override rejected", external: "https://proxy.example.com#private", host: host, want: ""},
+		{name: "non HTTP override rejected", external: "ftp://proxy.example.com", host: host, want: ""},
+		{name: "external override wins without trusted host", external: "https://proxy.example.com", host: "attacker.example.com", xfProto: "http", want: "https://proxy.example.com"},
 		{name: "external override trailing slash trimmed", external: "https://proxy.example.com/", host: host, want: "https://proxy.example.com"},
 		{name: "external override surrounding whitespace trimmed", external: "  https://proxy.example.com/  ", host: host, xfProto: "http", want: "https://proxy.example.com"},
-		{name: "invalid external falls back to inference", external: "not-a-url", host: host, xbfProto: "https", want: "https://" + host},
+		{name: "invalid external uses configured Host", external: "not-a-url", host: host, trusted: host, xbfProto: "https", want: "https://" + host},
 		{name: "empty host yields empty", host: "", xbfProto: "https", want: ""},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{ClientConfig: &configstore.ClientConfig{}}
+			if tt.trusted != "" {
+				cfg.ClientConfig.TrustedForwardedHosts = []string{tt.trusted}
+			}
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.SetHost(tt.host)
+			ctx.Request.Header.Set("X-Forwarded-Host", tt.xfHost)
 			if tt.xfProto != "" {
 				ctx.Request.Header.Set("X-Forwarded-Proto", tt.xfProto)
 			}
 			if tt.xbfProto != "" {
 				ctx.Request.Header.Set("x-bf-forwarded-proto", tt.xbfProto)
 			}
-			if got := BuildBaseURL(ctx, tt.external); got != tt.want {
+			if got := cfg.BuildBaseURL(ctx, tt.external); got != tt.want {
 				t.Fatalf("BuildBaseURL() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestBuildBaseURL_ConfigIsolation(t *testing.T) {
+	first := &Config{ClientConfig: &configstore.ClientConfig{TrustedForwardedHosts: []string{"host.example.com", "Public.Example.com:8443"}}}
+	second := &Config{ClientConfig: &configstore.ClientConfig{TrustedForwardedHosts: []string{"other.example.com"}}}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetHost("host.example.com")
+	ctx.Request.Header.Set("X-Forwarded-Host", " public.example.com:8443 , other.example.com")
+	if got := first.BuildBaseURL(ctx, ""); got != "http://Public.Example.com:8443" {
+		t.Fatalf("forwarded match must precede a different trusted Host: %q", got)
+	}
+	if got := second.BuildBaseURL(ctx, ""); got != "" {
+		t.Fatalf("another Config must not inherit authorities or match a later hop: %q", got)
+	}
+	first.Mu.Lock()
+	first.ClientConfig.TrustedForwardedHosts = []string{"host.example.com"}
+	first.Mu.Unlock()
+	if got := first.BuildBaseURL(ctx, ""); got != "http://host.example.com" {
+		t.Fatalf("removing a forwarded authority must immediately fall back to trusted Host: %q", got)
+	}
+	first.Mu.Lock()
+	first.ClientConfig.TrustedForwardedHosts = nil
+	first.Mu.Unlock()
+	if got := first.BuildBaseURL(ctx, ""); got != "" {
+		t.Fatalf("clearing authorities must immediately disable inference: %q", got)
 	}
 }
 
@@ -916,19 +972,20 @@ func TestBuildBaseURL(t *testing.T) {
 // server.base_path (the browser reached Bifrost under it even when the proxy
 // strips it), while an explicit external URL is used exactly as configured.
 func TestBuildBaseURL_BasePath(t *testing.T) {
+	cfg := &Config{ClientConfig: &configstore.ClientConfig{TrustedForwardedHosts: []string{"abc.com"}}}
 	SetBasePath("/bifrost")
 	t.Cleanup(func() { SetBasePath("") })
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetHost("abc.com")
 	ctx.Request.Header.Set("X-Forwarded-Proto", "https")
-	if got := BuildBaseURL(ctx, ""); got != "https://abc.com/bifrost" {
+	if got := cfg.BuildBaseURL(ctx, ""); got != "https://abc.com/bifrost" {
 		t.Fatalf("BuildBaseURL() = %q, want https://abc.com/bifrost", got)
 	}
-	if got := BuildBaseURL(ctx, "") + "/api/oauth/callback"; got != "https://abc.com/bifrost/api/oauth/callback" {
+	if got := cfg.BuildBaseURL(ctx, "") + "/api/oauth/callback"; got != "https://abc.com/bifrost/api/oauth/callback" {
 		t.Fatalf("callback URL = %q", got)
 	}
-	if got := BuildBaseURL(ctx, "https://gw.example.com/edge"); got != "https://gw.example.com/edge" {
+	if got := cfg.BuildBaseURL(ctx, "https://gw.example.com/edge"); got != "https://gw.example.com/edge" {
 		t.Fatalf("BuildBaseURL() with external URL = %q, want it unchanged", got)
 	}
 	if got := WithBasePath("/workspace/logs"); got != "/bifrost/workspace/logs" {
@@ -936,8 +993,14 @@ func TestBuildBaseURL_BasePath(t *testing.T) {
 	}
 
 	SetBasePath("")
-	if got := BuildBaseURL(ctx, ""); got != "https://abc.com" {
+	if got := cfg.BuildBaseURL(ctx, ""); got != "https://abc.com" {
 		t.Fatalf("BuildBaseURL() without base path = %q, want https://abc.com", got)
+	}
+	cfg.ClientConfig.TrustedForwardedHosts = []string{"public.example.com"}
+	SetBasePath("/bifrost")
+	ctx.Request.Header.Set("X-Forwarded-Host", "public.example.com")
+	if got := cfg.BuildBaseURL(ctx, ""); got != "https://public.example.com/bifrost" {
+		t.Fatalf("trusted forwarded URL = %q", got)
 	}
 }
 
@@ -3267,14 +3330,32 @@ func BenchmarkBuildBaseURL(b *testing.B) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetHost("abc.com")
 	ctx.Request.Header.Set("X-Forwarded-Proto", "https")
+	cfg := &Config{ClientConfig: &configstore.ClientConfig{TrustedForwardedHosts: []string{"abc.com"}}}
 	for name, basePath := range map[string]string{"root": "", "prefixed": "/bifrost"} {
 		b.Run(name, func(b *testing.B) {
 			SetBasePath(basePath)
 			defer SetBasePath("")
 			b.ReportAllocs()
 			for b.Loop() {
-				_ = BuildBaseURL(ctx, "")
+				_ = cfg.BuildBaseURL(ctx, "")
 			}
 		})
 	}
+	for _, forwarded := range []string{"public.example.com", "attacker.example.com", " public.example.com , internal.example.com"} {
+		b.Run("forwarded/"+forwarded, func(b *testing.B) {
+			cfg.ClientConfig.TrustedForwardedHosts = []string{"public.example.com"}
+			ctx.Request.Header.Set("X-Forwarded-Host", forwarded)
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = cfg.BuildBaseURL(ctx, "")
+			}
+		})
+	}
+	b.Run("unconfigured", func(b *testing.B) {
+		cfg.ClientConfig.TrustedForwardedHosts = nil
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = cfg.BuildBaseURL(ctx, "")
+		}
+	})
 }

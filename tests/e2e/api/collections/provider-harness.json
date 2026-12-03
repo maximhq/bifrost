@@ -198439,6 +198439,7 @@
                 "exec": [
                   "var url = pm.response.headers.get('X-Goog-Upload-URL');",
                   "pm.test('initiation returns an upload url carrying an upload_id', function () { pm.expect(url, 'no X-Goog-Upload-URL header; body: ' + pm.response.text()).to.be.a('string').and.include('upload_id='); pm.expect(pm.response.headers.get('X-Goog-Upload-Status')).to.equal('active'); });",
+                  "pm.test('upload URL uses the reachable SDK endpoint without forwarded headers', function () { var base = pm.variables.get('baseUrl').replace(/\\/+$/, ''); pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); pm.expect(url, pm.response.text()).to.be.a('string'); pm.expect(url.indexOf(base + '/genai/upload/v1beta/files?upload_id='), 'unreachable upload URL: ' + url).to.equal(0); });",
                   "pm.collectionVariables.set('h153UploadUrl', url);"
                 ]
               }

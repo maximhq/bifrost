@@ -1014,6 +1014,7 @@ export interface CoreConfig {
 			};
 		};
 	};
+	trusted_forwarded_hosts?: string[];
 }
 
 export { DefaultCoreConfig } from "./coreConfigDefaults";

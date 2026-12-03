@@ -58,8 +58,13 @@ const (
 // handleClientMetadataDocument serves Bifrost's Client ID Metadata Document (unauthenticated). With a
 // hosted document configured, it is the content to publish there.
 func (h *OAuthHandler) handleClientMetadataDocument(ctx *fasthttp.RequestCtx) {
-	base := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
+	base := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
+	if base == "" {
+		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")
+		return
+	}
 	redirectURI := base + oauthCallbackPath
+	ctx.Response.Header.Add("Vary", "X-Forwarded-Host")
 	ctx.Response.Header.Set("Cache-Control", "public, max-age=3600")
 	SendJSON(ctx, map[string]any{
 		"client_id":                  h.oauthProvider.ClientMetadataDocumentURL(redirectURI),

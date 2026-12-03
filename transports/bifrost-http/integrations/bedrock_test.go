@@ -130,6 +130,10 @@ func (m *mockHandlerStore) GetMCPExternalClientURL() string {
 	return ""
 }
 
+func (m *mockHandlerStore) BuildBaseURL(ctx *fasthttp.RequestCtx, external string) string {
+	return (&lib.Config{}).BuildBaseURL(ctx, external)
+}
+
 func (m *mockHandlerStore) GetModelCatalog() *modelcatalog.ModelCatalog {
 	return m.modelCatalog
 }

@@ -42,3 +42,16 @@ func TestA2APrivateAllowlistRoundTrip(t *testing.T) {
 	require.NoError(t, stored.AfterFind(nil))
 	assert.Empty(t, stored.A2APrivateAllowlist)
 }
+
+func TestTrustedForwardedHostsRoundTrip(t *testing.T) {
+	config := &TableClientConfig{TrustedForwardedHosts: []string{"example.com", "api.example.com:8443"}}
+	require.NoError(t, config.BeforeSave(nil))
+	stored := &TableClientConfig{TrustedForwardedHostsJSON: config.TrustedForwardedHostsJSON}
+	require.NoError(t, stored.AfterFind(nil))
+	assert.Equal(t, config.TrustedForwardedHosts, stored.TrustedForwardedHosts)
+	stored.TrustedForwardedHosts = nil
+	require.NoError(t, stored.BeforeSave(nil))
+	assert.Empty(t, stored.TrustedForwardedHostsJSON)
+	require.NoError(t, stored.AfterFind(nil))
+	assert.Nil(t, stored.TrustedForwardedHosts)
+}

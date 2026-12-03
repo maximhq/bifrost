@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1118,12 +1119,53 @@ func callConnect(t *testing.T, h *MCPSessionsHandler, body, callerUserID string)
 	return ctx.Response.StatusCode(), answer
 }
 
+func TestMCPSessionsConnect_RefusesUntrustedCallbackBase(t *testing.T) {
+	cfg, _ := newConnectConfig(t, oauthNotesClient())
+	cfg.ClientConfig.MCPExternalClientURL = nil
+	cfg.ClientConfig.TrustedForwardedHosts = nil
+	h := NewMCPSessionsHandler(cfg, &evictionLog{}, accessByUser{allowed: map[string][]string{"alice": {"notes"}}})
+	status, answer := callConnect(t, h, `{"mcp_client_id":"client-notes"}`, "alice")
+	require.Equal(t, fasthttp.StatusBadRequest, status, answer)
+	assert.Contains(t, fmt.Sprint(answer), "Cannot determine a trusted public base URL")
+	assert.NotContains(t, answer, "authorize_url")
+	assert.NotContains(t, answer, "flow_id")
+}
+
+func TestMCPSessionsHeaders_RefuseUntrustedCallbackBase(t *testing.T) {
+	for _, reauth := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reauth=%v", reauth), func(t *testing.T) {
+			cfg, store := newSignInConfig(t)
+			client := headersNotesClient()
+			createSignInClient(t, store, client, false)
+			h := NewMCPSessionsHandler(cfg, &evictionLog{}, &signInMCPManager{})
+			bfCtx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.SetHost("untrusted.example.com")
+			ctx.SetUserValue(schemas.BifrostContextKeyUserID, "alice")
+			if reauth {
+				h.reauthHeaderCredential(ctx, bfCtx, &tables.TableMCPPerUserHeaderCredential{
+					ID: "credential", MCPClientID: client.ID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active",
+				})
+			} else {
+				h.connectHeaders(ctx, bfCtx, "alice", client)
+			}
+			require.Equal(t, fasthttp.StatusBadRequest, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+			assert.Contains(t, string(ctx.Response.Body()), "client.mcp_external_client_url or client.trusted_forwarded_hosts")
+			assert.NotContains(t, string(ctx.Response.Body()), "untrusted.example.com")
+			flow, err := store.GetMCPPerUserHeaderFlowByModeIdentityAndMCPClient(context.Background(), schemas.MCPAuthModeUser, "alice", client.ID)
+			require.NoError(t, err)
+			assert.Nil(t, flow, "refusal must not create a header submission flow")
+		})
+	}
+}
+
 // TestMCPSessionsConnect_StartsTheCallersOwnOAuthSignIn: a signed-in user connecting to a
 // per_user_oauth client they can reach gets the provider's authorize URL for a flow bound to
 // their own user ID, carrying the page they started from; without an origin the flow has none.
 // Connecting again reuses the pending flow.
 func TestMCPSessionsConnect_StartsTheCallersOwnOAuthSignIn(t *testing.T) {
 	cfg, store := newConnectConfig(t, oauthNotesClient())
+	cfg.ClientConfig.TrustedForwardedHosts = []string{"localhost:8080"}
 	h := NewMCPSessionsHandler(cfg, &evictionLog{}, accessByUser{allowed: map[string][]string{"alice": {"notes"}}})
 
 	status, answer := callConnect(t, h, `{"mcp_client_id":"client-notes","origin":"home"}`, "alice")

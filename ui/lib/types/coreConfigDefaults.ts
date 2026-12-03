@@ -51,4 +51,5 @@ export const DefaultCoreConfig: CoreConfig = {
 	entity_access_profile_mode: "union",
 	hidden_request_types: [],
 	routing_chain_max_depth: 10,
+	trusted_forwarded_hosts: [],
 };

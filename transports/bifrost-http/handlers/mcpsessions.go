@@ -876,7 +876,12 @@ func (h *MCPSessionsHandler) reauth(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
 		return
 	}
-	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
+	base := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
+	if base == "" {
+		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")
+		return
+	}
+	redirectURI := base + oauthCallbackPath
 	flow, sessionID, err := provider.InitiateUserOAuthFlow(bfCtx, tok.OauthConfigID, tok.MCPClientID, redirectURI, rowMode, "")
 	if err != nil {
 		logger.Error("[mcp/sessions] reauth flow init failed: token=%s err=%v", rowID, err)
@@ -934,9 +939,9 @@ func (h *MCPSessionsHandler) reauthHeaderCredential(ctx *fasthttp.RequestCtx, bf
 		return
 	}
 
-	baseURL := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
+	baseURL := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	if baseURL == "" {
-		SendError(ctx, fasthttp.StatusInternalServerError, "Could not derive callback base URL")
+		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")
 		return
 	}
 	initiation, err := provider.InitiateUserSubmissionFlow(bfCtx, rowMode, identity, cred.MCPClientID, baseURL)
@@ -1029,7 +1034,12 @@ func (h *MCPSessionsHandler) connectOAuth(ctx *fasthttp.RequestCtx, bfCtx *schem
 		return
 	}
 	bfCtx.SetValue(schemas.BifrostContextKeyUserID, userID)
-	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
+	baseURL := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
+	if baseURL == "" {
+		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")
+		return
+	}
+	redirectURI := baseURL + oauthCallbackPath
 	_, flowID, err := provider.InitiateUserOAuthFlow(bfCtx, *config.OauthConfigID, config.ID, redirectURI, schemas.MCPAuthModeUser, origin)
 	if err != nil {
 		logger.Error("[mcp/sessions] connect flow init failed: mcp_client=%s err=%v", config.ID, err)
@@ -1064,9 +1074,9 @@ func (h *MCPSessionsHandler) connectHeaders(ctx *fasthttp.RequestCtx, bfCtx *sch
 		SendError(ctx, fasthttp.StatusServiceUnavailable, "Per-user headers provider not configured")
 		return
 	}
-	baseURL := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
+	baseURL := h.store.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL())
 	if baseURL == "" {
-		SendError(ctx, fasthttp.StatusInternalServerError, "Could not derive callback base URL")
+		SendError(ctx, fasthttp.StatusBadRequest, "Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")
 		return
 	}
 	initiation, err := provider.InitiateUserSubmissionFlow(bfCtx, schemas.MCPAuthModeUser, userID, config.ID, baseURL)

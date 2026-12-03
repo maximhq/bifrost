@@ -112,7 +112,7 @@ type ConfigManager interface {
 type ConfigHandler struct {
 	store         *lib.Config
 	configManager ConfigManager
-	saveMu        sync.Mutex // Serializes updateConfig from snapshot through publication
+	saveMu        sync.Mutex
 }
 
 // NewConfigHandler creates a new handler for configuration management.
@@ -332,8 +332,7 @@ type authConfigWithSetupToken struct {
 // Currently, it supports hot-reloading of the `drop_excess_requests` setting.
 // Note that settings like `prometheus_labels` cannot be changed at runtime.
 func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
-	// Overlapping saves would each snapshot the same live config and race its
-	// publication, so a later save could undo an earlier one.
+	// Serialize read-modify-write saves through publication.
 	h.saveMu.Lock()
 	defer h.saveMu.Unlock()
 
@@ -499,17 +498,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	// Snapshot the live config under the same lock used by reloads and runtime readers.
-	h.store.Mu.RLock()
-	currentSnapshot := *h.store.ClientConfig
-	currentSnapshot.A2APrivateAllowlist = slices.Clone(currentSnapshot.A2APrivateAllowlist)
-	h.store.Mu.RUnlock()
-	currentConfig := &currentSnapshot
-	// Build the update on an independent copy: the live config must not
-	// change until persistence succeeds, or a failed store write would leave
-	// memory ahead of the database. A shallow copy is enough because every
-	// edit below replaces a whole field; nothing mutates through the shared
-	// pointer or slice fields.
+	currentConfig, err := h.store.ConfigStore.GetClientConfig(ctx)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to get client config from store: %v", err))
+		return
+	}
+	if currentConfig == nil {
+		currentConfig = &configstore.ClientConfig{EnforceVKObjectOwnership: true}
+	}
 	copied := *currentConfig
 	updatedConfig := &copied
 	before := lib.AuditSnapshot(currentConfig.Redacted())
@@ -773,6 +769,14 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
+	_, trustedHostsSent := clientConfigFields["trusted_forwarded_hosts"]
+	if trustedHostsSent {
+		if err := configstore.ValidateTrustedForwardedHosts(payload.ClientConfig.TrustedForwardedHosts); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	_, a2aAllowlistSent := clientConfigFields["a2a_private_allowlist"]
 	a2aAllowlistChanged := a2aAllowlistSent && !slices.Equal(payload.ClientConfig.A2APrivateAllowlist, currentConfig.A2APrivateAllowlist)
 	if a2aAllowlistChanged {
@@ -887,6 +891,9 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	}
 	if a2aAllowlistChanged {
 		updatedConfig.A2APrivateAllowlist = slices.Clone(payload.ClientConfig.A2APrivateAllowlist)
+	}
+	if trustedHostsSent {
+		updatedConfig.TrustedForwardedHosts = slices.Clone(payload.ClientConfig.TrustedForwardedHosts)
 	}
 
 	if !slices.Equal(payload.ClientConfig.PrometheusLabels, currentConfig.PrometheusLabels) {
@@ -1106,6 +1113,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to save configuration: %v", err))
 		return
 	}
+	rec := lib.RecordAuditChange(ctx, "config.updated", "config", "client_config", "client_config", before, updatedConfig.Redacted())
 
 	if shouldReloadCompat {
 		compatCfg := &compat.Config{
@@ -1120,26 +1128,16 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		if err := h.configManager.ReloadPlugin(ctx, compat.PluginName, nil, compatCfg, nil, nil); err != nil {
 			logger.Warn("failed to load compat plugin: %v", err)
 			if rollbackErr := h.store.ConfigStore.UpdateClientConfig(ctx, currentConfig); rollbackErr != nil {
-				lib.RecordAuditChange(ctx, "config.updated", "config", "client_config", "client_config", before, updatedConfig.Redacted())
 				logger.Error("failed to restore configuration after compat plugin reload failure, stored config now differs from the running gateway: %v", rollbackErr)
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to load compat plugin (%v) and the previous configuration could not be restored (%v); stored settings now differ from the running gateway, retry the save or restart", err, rollbackErr))
 				return
 			}
+			rec.Discard()
 			SendError(ctx, 400, "Failed to load compat plugin")
 			return
 		}
 	}
 
-	// Apply the in-memory change only after persistence succeeds, copying
-	// into the live struct (the same way ReloadClientConfigFromConfigStore
-	// publishes) so every holder of the pointer observes it. Mu orders the
-	// copy with readers such as the OAuth redirect policy check.
-	h.store.Mu.Lock()
-	*h.store.ClientConfig = *updatedConfig
-	h.store.Mu.Unlock()
-	// Recorded at the commit point: the reload, framework and auth steps below
-	// can fail without undoing this write.
-	lib.RecordAuditChange(ctx, "config.updated", "config", "client_config", "client_config", before, updatedConfig.Redacted())
 	// Publish a saved allowlist change here rather than relying on the reload
 	// below: if its store read fails, a removed host would stay reachable.
 	if allowlistChanged {
@@ -1147,12 +1145,16 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			logger.Warn("failed to apply mcp_oauth_private_allowlist: %v", err)
 		}
 	}
-	// Reloading client config from config store
 	if err := h.configManager.ReloadClientConfigFromConfigStore(ctx); err != nil {
 		logger.Warn("failed to reload client config from config store: %v", err)
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to reload client config from config store: %v", err))
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("client configuration saved but not loaded: %v", err))
 		return
 	}
+	// A reload may include a peer's write; the audit snapshot must stay tied to this commit.
+	h.store.Mu.RLock()
+	appliedConfig := *h.store.ClientConfig
+	h.store.Mu.RUnlock()
+	updatedConfig = &appliedConfig
 	// MCP settings reach the runtime only once the save has persisted, so a
 	// rejected or failed save never leaves them ahead of the database.
 	// Reload MCP tool manager config with all current values in one call

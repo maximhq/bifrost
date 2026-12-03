@@ -68,6 +68,9 @@ func (s testWSHandlerStore) ShouldCaptureClientIP() bool                     { r
 func (s testWSHandlerStore) IsProviderConfigured(schemas.ModelProvider) bool { return false }
 func (s testWSHandlerStore) GetMCPExternalServerURL() string                 { return "" }
 func (s testWSHandlerStore) GetMCPExternalClientURL() string                 { return "" }
+func (s testWSHandlerStore) BuildBaseURL(ctx *fasthttp.RequestCtx, external string) string {
+	return (&lib.Config{}).BuildBaseURL(ctx, external)
+}
 
 func (s testWSHandlerStore) GetCustomProviderPassthrough(schemas.ModelProvider) (schemas.ModelProvider, bool, bool) {
 	return "", false, false
