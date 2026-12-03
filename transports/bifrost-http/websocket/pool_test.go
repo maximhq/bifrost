@@ -1,6 +1,8 @@
 package websocket
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -97,7 +99,7 @@ func TestPoolGetAndReturn(t *testing.T) {
 	key := PoolKey{Provider: schemas.OpenAI, KeyID: "test-key", Endpoint: wsURL}
 
 	// Get a new connection (pool is empty, should dial)
-	conn, err := pool.Get(key, nil, nil)
+	conn, err := pool.Get(context.Background(), key, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, conn)
 	assert.Equal(t, schemas.OpenAI, conn.Provider())
@@ -108,7 +110,7 @@ func TestPoolGetAndReturn(t *testing.T) {
 	pool.Return(conn)
 
 	// Get again — should reuse the same connection
-	conn2, err := pool.Get(key, nil, nil)
+	conn2, err := pool.Get(context.Background(), key, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, conn2)
 	assert.Same(t, conn, conn2)
@@ -134,7 +136,7 @@ func TestPoolMaxIdlePerKey(t *testing.T) {
 	// Get 3 connections
 	var conns []*UpstreamConn
 	for range 3 {
-		conn, err := pool.Get(key, nil, nil)
+		conn, err := pool.Get(context.Background(), key, nil, nil)
 		require.NoError(t, err)
 		conns = append(conns, conn)
 	}
@@ -162,14 +164,14 @@ func TestPoolClose(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
 	key := PoolKey{Provider: schemas.OpenAI, KeyID: "test-key", Endpoint: wsURL}
 
-	conn, err := pool.Get(key, nil, nil)
+	conn, err := pool.Get(context.Background(), key, nil, nil)
 	require.NoError(t, err)
 	pool.Return(conn)
 
 	pool.Close()
 
 	// Getting from a closed pool should fail
-	_, err = pool.Get(key, nil, nil)
+	_, err = pool.Get(context.Background(), key, nil, nil)
 	assert.Error(t, err)
 }
 
@@ -188,7 +190,7 @@ func TestPoolDialIncludesHandshakeDetails(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
 	key := PoolKey{Provider: schemas.OpenAI, KeyID: "test-key", Endpoint: wsURL}
 
-	_, err := pool.Get(key, nil, nil)
+	_, err := pool.Get(context.Background(), key, nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "401 Unauthorized")
 	assert.Contains(t, err.Error(), "invalid websocket token")
@@ -208,7 +210,7 @@ func TestDialUpstreamCloseDoesNotAffectPoolCapacityCounters(t *testing.T) {
 	defer pool.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
-	unpooled, err := DialUpstream(wsURL, nil, schemas.OpenAI, "test-key", nil)
+	unpooled, err := DialUpstream(context.Background(), wsURL, nil, schemas.OpenAI, "test-key", nil)
 	require.NoError(t, err)
 	require.NotNil(t, unpooled)
 	require.NoError(t, unpooled.Close())
@@ -219,7 +221,7 @@ func TestDialUpstreamCloseDoesNotAffectPoolCapacityCounters(t *testing.T) {
 	assert.Equal(t, 0, inFlight)
 
 	key := PoolKey{Provider: schemas.OpenAI, KeyID: "test-key", Endpoint: wsURL}
-	pooled, err := pool.Get(key, nil, nil)
+	pooled, err := pool.Get(context.Background(), key, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, pooled)
 	pool.Discard(pooled)
@@ -241,7 +243,7 @@ func TestPoolExpiredConnection(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
 	key := PoolKey{Provider: schemas.OpenAI, KeyID: "test-key", Endpoint: wsURL}
 
-	conn, err := pool.Get(key, nil, nil)
+	conn, err := pool.Get(context.Background(), key, nil, nil)
 	require.NoError(t, err)
 	pool.Return(conn)
 
@@ -249,7 +251,7 @@ func TestPoolExpiredConnection(t *testing.T) {
 	time.Sleep(1500 * time.Millisecond)
 
 	// Get should dial a new connection (old one expired)
-	conn2, err := pool.Get(key, nil, nil)
+	conn2, err := pool.Get(context.Background(), key, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, conn2)
 	assert.NotSame(t, conn, conn2)
@@ -299,7 +301,7 @@ func TestPoolGetSkipsStaleIdleConnection(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
 	key := PoolKey{Provider: schemas.OpenAI, KeyID: "test-key", Endpoint: wsURL}
 
-	conn, err := pool.Get(key, nil, nil)
+	conn, err := pool.Get(context.Background(), key, nil, nil)
 	require.NoError(t, err)
 	pool.Return(conn)
 
@@ -311,7 +313,7 @@ func TestPoolGetSkipsStaleIdleConnection(t *testing.T) {
 		t.Fatal("server did not close the first connection in time")
 	}
 
-	freshConn, err := pool.Get(key, nil, nil)
+	freshConn, err := pool.Get(context.Background(), key, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, freshConn)
 	assert.NotSame(t, conn, freshConn)
@@ -353,7 +355,7 @@ func TestPoolGetDialsThroughConfiguredHTTPProxy(t *testing.T) {
 		URL:  schemas.NewSecretVar(proxyURL),
 	}
 
-	conn, err := pool.Get(key, nil, proxyConfig)
+	conn, err := pool.Get(context.Background(), key, nil, proxyConfig)
 	require.NoError(t, err)
 	require.NotNil(t, conn)
 	assert.EqualValues(t, 1, connectCount.Load(), "expected the WebSocket dial to route through the configured HTTP proxy via CONNECT")
@@ -388,6 +390,96 @@ func TestPoolGetFailsWithUnreachableProxy(t *testing.T) {
 		URL:  schemas.NewSecretVar("http://127.0.0.1:1"), // reserved, always-unreachable port
 	}
 
-	_, err := pool.Get(key, nil, proxyConfig)
+	_, err := pool.Get(context.Background(), key, nil, proxyConfig)
 	require.Error(t, err)
+}
+
+// TestPoolSessionStickyKeepsASessionOnOneExit checks a session_sticky pool of two CONNECT proxies:
+// every dial of one session goes through the same proxy, idle reuse keeps it there, and the
+// session is never handed a connection another session opened through the other proxy.
+func TestPoolSessionStickyKeepsASessionOnOneExit(t *testing.T) {
+	server := startTestWSServer(t)
+	defer server.Close()
+	urlA, countA := startTestHTTPProxy(t)
+	urlB, countB := startTestHTTPProxy(t)
+	proxyConfig := &schemas.ProxyConfig{Type: schemas.PoolProxy, Strategy: schemas.PoolSessionSticky, Exits: []schemas.PoolExit{
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(urlA)},
+		{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(urlB)},
+	}}
+	pool := NewPool(&schemas.WSPoolConfig{
+		MaxIdlePerKey:                5,
+		MaxTotalConnections:          10,
+		IdleTimeoutSeconds:           300,
+		MaxConnectionLifetimeSeconds: 3600,
+	})
+	defer pool.Close()
+	key := PoolKey{Provider: schemas.OpenAI, KeyID: "test-key", Endpoint: "ws" + strings.TrimPrefix(server.URL, "http")}
+	session := func(id string) context.Context {
+		return context.WithValue(context.Background(), schemas.BifrostContextKeySessionID, id)
+	}
+	counts := func() (int32, int32) { return countA.Load(), countB.Load() }
+
+	// Three dials for one session, none returned in between, so each opens a new connection.
+	sticky := session("session-1")
+	conns := make([]*UpstreamConn, 3)
+	for i := range conns {
+		conn, err := pool.Get(sticky, key, nil, proxyConfig)
+		require.NoError(t, err)
+		require.NoError(t, conn.WriteMessage(ws.TextMessage, []byte("ping")))
+		_, msg, err := conn.ReadMessage()
+		require.NoError(t, err)
+		require.Equal(t, "ping", string(msg))
+		conns[i] = conn
+	}
+	a, b := counts()
+	require.True(t, (a == 3 && b == 0) || (a == 0 && b == 3), "one session's dials went through both exits: %d and %d CONNECTs", a, b)
+	stickyOnA := a == 3
+
+	// Returned and borrowed again, the session gets its own connections back without dialing.
+	for _, conn := range conns {
+		pool.Return(conn)
+	}
+	for i := range conns {
+		conn, err := pool.Get(sticky, key, nil, proxyConfig)
+		require.NoError(t, err)
+		conns[i] = conn
+	}
+	a2, b2 := counts()
+	require.Equal(t, a, a2, "reuse dialed a new connection")
+	require.Equal(t, b, b2, "reuse dialed a new connection")
+	for _, conn := range conns {
+		pool.Discard(conn)
+	}
+
+	// Find a session that leaves through the other exit and park its connection in the pool.
+	var other *UpstreamConn
+	for i := 0; i < 64 && other == nil; i++ {
+		beforeA, beforeB := counts()
+		conn, err := pool.Get(session(fmt.Sprintf("other-%d", i)), key, nil, proxyConfig)
+		require.NoError(t, err)
+		afterA, afterB := counts()
+		if (stickyOnA && afterB > beforeB) || (!stickyOnA && afterA > beforeA) {
+			other = conn
+			continue
+		}
+		pool.Discard(conn)
+	}
+	require.NotNil(t, other, "no session id picked the other exit")
+	pool.Return(other)
+
+	// The sticky session's idle connections are gone, so it must dial through its own exit
+	// rather than borrow the other session's idle connection.
+	beforeA, beforeB := counts()
+	conn, err := pool.Get(sticky, key, nil, proxyConfig)
+	require.NoError(t, err)
+	afterA, afterB := counts()
+	if stickyOnA {
+		require.Equal(t, beforeA+1, afterA, "the session did not dial through its own exit")
+		require.Equal(t, beforeB, afterB)
+	} else {
+		require.Equal(t, beforeB+1, afterB, "the session did not dial through its own exit")
+		require.Equal(t, beforeA, afterA)
+	}
+	require.NotSame(t, other, conn, "the session was handed a connection opened through the other exit")
+	pool.Discard(conn)
 }

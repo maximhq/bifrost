@@ -1211,9 +1211,11 @@ func DialHTTPSProxyWithHopTLS(transport *http.Transport, hopTLS *tls.Config) {
 }
 
 // dialWebSocketUpstream opens the TCP stream to a WebSocket upstream: through the proxy
-// that proxy picks for scheme://addr, or directly when it picks none.
+// that proxy picks for scheme://addr, or directly when it picks none. The request proxy
+// sees carries ctx, so a session_sticky pool picks the exit of the session ctx carries.
 func dialWebSocketUpstream(ctx context.Context, proxy func(*http.Request) (*url.URL, error), scheme, addr string, proxyTLS *tls.Config) (net.Conn, error) {
-	proxyURL, err := proxy(&http.Request{URL: &url.URL{Scheme: scheme, Host: addr}})
+	probe := (&http.Request{URL: &url.URL{Scheme: scheme, Host: addr}}).WithContext(ctx)
+	proxyURL, err := proxy(probe)
 	if err != nil {
 		return nil, err
 	}

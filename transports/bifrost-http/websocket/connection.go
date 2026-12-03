@@ -4,6 +4,7 @@
 package websocket
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -24,6 +25,7 @@ type UpstreamConn struct {
 	provider  schemas.ModelProvider
 	keyID     string
 	endpoint  string
+	exit      string // session_sticky pool exit it was dialed through, "" otherwise; Pool.Return files it under it
 	createdAt time.Time
 	lastUsed  atomic.Int64 // unix nano
 
@@ -253,9 +255,11 @@ func isConnectionDead(err error) bool {
 	return msg == "EOF" || msg == "unexpected EOF"
 }
 
-// DialUpstream creates a new upstream connection without adding it to the pool.
-func DialUpstream(url string, headers http.Header, provider schemas.ModelProvider, keyID string, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
-	wsConn, resp, err := Dial(url, headers, proxyConfig)
+// DialUpstream creates a new upstream connection without adding it to the pool. ctx is the
+// session's context: it bounds the handshake and carries the session id a session_sticky
+// proxy pool picks its exit by.
+func DialUpstream(ctx context.Context, url string, headers http.Header, provider schemas.ModelProvider, keyID string, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
+	wsConn, resp, err := Dial(ctx, url, headers, proxyConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial upstream websocket %s: %w", url, wrapHandshakeError(resp, err))
 	}
@@ -263,8 +267,9 @@ func DialUpstream(url string, headers http.Header, provider schemas.ModelProvide
 }
 
 // Dial creates a new WebSocket connection to the given URL with the provided headers,
-// routed through proxyConfig if set (nil/NoProxy dials directly).
-func Dial(url string, headers http.Header, proxyConfig *schemas.ProxyConfig) (*ws.Conn, *http.Response, error) {
+// routed through proxyConfig if set (nil/NoProxy dials directly). ctx bounds the handshake
+// and reaches the proxy selector, so a session_sticky pool sees the session id it carries.
+func Dial(ctx context.Context, url string, headers http.Header, proxyConfig *schemas.ProxyConfig) (*ws.Conn, *http.Response, error) {
 	dialer := &ws.Dialer{
 		HandshakeTimeout: 10 * time.Second,
 	}
@@ -272,5 +277,5 @@ func Dial(url string, headers http.Header, proxyConfig *schemas.ProxyConfig) (*w
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid proxy configuration: %w", err)
 	}
-	return dialer.Dial(url, headers)
+	return dialer.DialContext(ctx, url, headers)
 }

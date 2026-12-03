@@ -1,6 +1,7 @@
 package websocket
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -21,6 +23,10 @@ type PoolKey struct {
 	Provider schemas.ModelProvider
 	KeyID    string
 	Endpoint string
+	// exit is set by Get, never by callers: under a session_sticky proxy pool it names the
+	// exit the session leaves through (see providerUtils.StickyPoolExit), so a session reuses
+	// only connections dialed through its own exit.
+	exit string
 }
 
 // Pool manages a pool of upstream WebSocket connections keyed by (provider, keyID, endpoint).
@@ -57,10 +63,14 @@ func NewPool(config *schemas.WSPoolConfig) *Pool {
 
 // Get retrieves an idle connection for the given key, or dials a new one.
 // The returned connection is removed from the idle pool and must be returned
-// via Return or discarded via Discard. proxyConfig is only consulted when a
-// new connection is dialed; idle connections were already dialed under
+// via Return or discarded via Discard. ctx is the session's context: a new
+// connection is dialed with it, and under a session_sticky proxy pool the
+// session id it carries picks the exit, so the session is only handed idle
+// connections dialed through that exit. Otherwise proxyConfig is only consulted
+// when a new connection is dialed; idle connections were already dialed under
 // whatever proxy configuration was in effect at the time.
-func (p *Pool) Get(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
+func (p *Pool) Get(ctx context.Context, key PoolKey, headers http.Header, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
+	key.exit = providerUtils.StickyPoolExit(ctx, proxyConfig)
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -103,7 +113,7 @@ func (p *Pool) Get(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyC
 	p.inFlight++
 	p.mu.Unlock()
 
-	conn, err := p.dial(key, headers, proxyConfig)
+	conn, err := p.dial(ctx, key, headers, proxyConfig)
 	if err != nil {
 		p.mu.Lock()
 		p.inFlight--
@@ -131,6 +141,7 @@ func (p *Pool) Return(conn *UpstreamConn) {
 		Provider: conn.provider,
 		KeyID:    conn.keyID,
 		Endpoint: conn.endpoint,
+		exit:     conn.exit,
 	}
 
 	p.mu.Lock()
@@ -183,12 +194,15 @@ func (p *Pool) Close() {
 
 // dial establishes a new WebSocket connection to the upstream endpoint
 // identified by key, forwarding the supplied HTTP headers during the handshake.
-func (p *Pool) dial(key PoolKey, headers http.Header, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
-	wsConn, resp, err := Dial(key.Endpoint, headers, proxyConfig)
+// The connection remembers key's exit, so Return files it under that exit.
+func (p *Pool) dial(ctx context.Context, key PoolKey, headers http.Header, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
+	wsConn, resp, err := Dial(ctx, key.Endpoint, headers, proxyConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial upstream websocket %s: %w", key.Endpoint, wrapHandshakeError(resp, err))
 	}
-	return newUpstreamConn(wsConn, key.Provider, key.KeyID, key.Endpoint), nil
+	conn := newUpstreamConn(wsConn, key.Provider, key.KeyID, key.Endpoint)
+	conn.exit = key.exit
+	return conn, nil
 }
 
 // wrapHandshakeError enriches a dial error with the HTTP status and a body
