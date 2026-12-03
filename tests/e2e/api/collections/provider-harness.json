@@ -373135,11 +373135,11 @@
       ]
     },
     {
-      "name": "418. Gemini transcription models answer with audioTranscription parts (gemini audio transcription) (PR #10266)",
-      "description": "Gemini's dedicated transcription model gemini-3.5-transcribe returns the transcript in candidates[].content.parts[].audioTranscription.text and sends no text part. ToBifrostTranscriptionResponse (core/providers/gemini/transcription.go) and the TranscriptionStream loop (core/providers/gemini/gemini.go) read only part.Text, so /v1/audio/transcriptions answered 200 with \"text\": \"\" and billed usage, and a streamed request emitted no delta and a done event with empty text. Both paths now read the transcript through transcriptText(), which prefers audioTranscription.text and falls back to text parts, so general models such as gemini-2.5-flash are unchanged (8.4.K covers them). The cases send tests/e2e/api/fixtures/sample.mp3, which says \"Hello, this is a sample test.\", on the native route, the OpenAI drop-in route, the native route with stream=true and the GenAI drop-in (as inlineData), and assert the transcript is present. Each case is red before the change (empty transcript) and green after. The GenAI drop-in reaches this code too: isTranscriptionRequest (transports/bifrost-http/integrations/genai.go) routes a /genai generateContent with an inline audio/* part to TranscriptionRequest, and the reply goes back out through ToGeminiTranscriptionResponse. That converter answers GenAI clients with the transcript in a text part, not in audioTranscription, so case 418.4 reads only text parts.",
+      "name": "420. Gemini transcription models answer with audioTranscription parts (gemini audio transcription) (PR #10266)",
+      "description": "Gemini's dedicated transcription model gemini-3.5-transcribe returns the transcript in candidates[].content.parts[].audioTranscription.text and sends no text part. ToBifrostTranscriptionResponse (core/providers/gemini/transcription.go) and the TranscriptionStream loop (core/providers/gemini/gemini.go) read only part.Text, so /v1/audio/transcriptions answered 200 with \"text\": \"\" and billed usage, and a streamed request emitted no delta and a done event with empty text. Both paths now read the transcript through transcriptText(), which prefers audioTranscription.text and falls back to text parts, so general models such as gemini-2.5-flash are unchanged (8.4.K covers them). The cases send tests/e2e/api/fixtures/sample.mp3, which says \"Hello, this is a sample test.\", on the native route, the OpenAI drop-in route, the native route with stream=true and the GenAI drop-in (as inlineData), and assert the transcript is present. Each case is red before the change (empty transcript) and green after. The GenAI drop-in reaches this code too: isTranscriptionRequest (transports/bifrost-http/integrations/genai.go) routes a /genai generateContent with an inline audio/* part to TranscriptionRequest, and the reply goes back out through ToGeminiTranscriptionResponse. That converter answers GenAI clients with the transcript in a text part, not in audioTranscription, so case 420.4 reads only text parts.",
       "item": [
         {
-          "name": "418.1 gemini/gemini-3.5-transcribe native /v1/audio/transcriptions returns the audioTranscription transcript (gemini audio transcription) - #10266",
+          "name": "420.1 gemini/gemini-3.5-transcribe native /v1/audio/transcriptions returns the audioTranscription transcript (gemini audio transcription) - #10266",
           "event": [
             {
               "listen": "test",
@@ -373190,7 +373190,7 @@
           }
         },
         {
-          "name": "418.2 gemini/gemini-3.5-transcribe OpenAI drop-in /openai/v1/audio/transcriptions returns the audioTranscription transcript (gemini audio transcription) - #10266",
+          "name": "420.2 gemini/gemini-3.5-transcribe OpenAI drop-in /openai/v1/audio/transcriptions returns the audioTranscription transcript (gemini audio transcription) - #10266",
           "event": [
             {
               "listen": "test",
@@ -373242,7 +373242,7 @@
           }
         },
         {
-          "name": "418.3 gemini/gemini-3.5-transcribe native /v1/audio/transcriptions stream=true streams the audioTranscription transcript (gemini audio transcription) - #10266",
+          "name": "420.3 gemini/gemini-3.5-transcribe native /v1/audio/transcriptions stream=true streams the audioTranscription transcript (gemini audio transcription) - #10266",
           "event": [
             {
               "listen": "test",
@@ -373307,7 +373307,7 @@
           }
         },
         {
-          "name": "418.4 gemini/gemini-3.5-transcribe GenAI drop-in /genai/v1beta/models/gemini-3.5-transcribe:generateContent with inlineData audio returns the transcript (gemini audio transcription) - #10266",
+          "name": "420.4 gemini/gemini-3.5-transcribe GenAI drop-in /genai/v1beta/models/gemini-3.5-transcribe:generateContent with inlineData audio returns the transcript (gemini audio transcription) - #10266",
           "event": [
             {
               "listen": "test",
