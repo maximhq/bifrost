@@ -636,6 +636,7 @@ Connecting from the dashboard's **Home** tab before a first call is a Bifrost En
 
 ### Things to know
 
+- **Authorization server network access.** Metadata discovery, client registration, token and refresh requests follow the MCP **OAuth Private Network Allowlist**, not `a2a_private_allowlist`, the agent's `credential_origins` or its TLS settings. An authorization server on a private address must be in that allowlist, or sign-in cannot start.
 - **Permissions (Enterprise).** Listing connections, connecting and reconnecting need **Agent Gateway** View; re-registering an agent's client needs **Agent Gateway** Update; revoking another user's connection needs **Agent Gateway** Delete. A role sees the connections its data access covers.
 - **Clusters.** Upgrade every node before registering a per-user OAuth agent. A node running an older version does not know the type and fails every call to that agent. Its MCP access reconciles also mark agent connections as needing a new sign-in, which callers then have to do again.
 
