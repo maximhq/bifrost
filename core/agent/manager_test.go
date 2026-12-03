@@ -125,6 +125,26 @@ func TestInspectCardIncludesAdvertisedMetadata(t *testing.T) {
 	require.Equal(t, []InspectedAgentExtension{{URI: "https://example.com/extensions/audit", Required: true}}, result.Extensions)
 }
 
+// Inspection names each OAuth scheme's flow with its endpoints, metadata URL,
+// PKCE requirement and scopes, and an OpenID Connect scheme's discovery URL.
+func TestInspectCardDescribesOAuthFlows(t *testing.T) {
+	card := &a2a.AgentCard{Name: "oauth-agent", SecuritySchemes: a2a.NamedSecuritySchemes{
+		"user": a2a.OAuth2SecurityScheme{
+			Oauth2MetadataURL: "https://as.example/.well-known/oauth-authorization-server",
+			Flows:             a2a.AuthorizationCodeOAuthFlow{AuthorizationURL: "https://as.example/authorize", TokenURL: "https://as.example/token", PKCERequired: true, Scopes: map[string]string{"tasks.write": "", "tasks.read": ""}},
+		},
+		"service": a2a.OAuth2SecurityScheme{Flows: a2a.ClientCredentialsOAuthFlow{TokenURL: "https://as.example/token"}},
+		"oidc":    a2a.OpenIDConnectSecurityScheme{OpenIDConnectURL: "https://idp.example/.well-known/openid-configuration"},
+	}}
+
+	require.Equal(t, []InspectedSecurityScheme{
+		{Name: "oidc", Type: "openIdConnect", AuthorizationURL: "https://idp.example/.well-known/openid-configuration", OpenIDConnectURL: "https://idp.example/.well-known/openid-configuration"},
+		{Name: "service", Type: "oauth2", Flow: "client_credentials", TokenURL: "https://as.example/token"},
+		{Name: "user", Type: "oauth2", Flow: "authorization_code", AuthorizationURL: "https://as.example/authorize", TokenURL: "https://as.example/token", Scopes: []string{"tasks.read", "tasks.write"},
+			OAuth2MetadataURL: "https://as.example/.well-known/oauth-authorization-server", PKCERequired: true},
+	}, inspectCard(card, nil).SecuritySchemes)
+}
+
 func TestWrapJSONStreamErrorReframesJSONReplyAsSSE(t *testing.T) {
 	newPair := func(accept, contentType, body string, status int) (*http.Request, *http.Response) {
 		req := httptest.NewRequest(http.MethodPost, "http://upstream/", nil)
