@@ -375,6 +375,13 @@ func ValidateObjectStorageTags(cfg tables.ObjectStorageTags) error {
 	return err
 }
 
+// CheckObjectStorageTags checks a tag config as ApplyObjectStorageTags would, without applying it: an env.VAR
+// unset on this node passes, since another node may hold it, while everything Apply rejects is rejected here.
+func CheckObjectStorageTags(cfg tables.ObjectStorageTags) error {
+	_, err := compileObjectTags(cfg, false, func(string) {})
+	return err
+}
+
 var (
 	defaultObjectTagSet = mustCompileDefaults()
 	activeObjectTags    atomic.Pointer[ObjectTagSet]

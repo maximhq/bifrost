@@ -446,6 +446,33 @@ func TestLoadClientConfig_InferenceAuthSetup(t *testing.T) {
 	}
 }
 
+// A tag config the runtime would reject must not reach the store: a stored copy would fail the next
+// startup too, even after the client section is removed from config.json.
+func TestLoadClientConfig_RejectedObjectStorageTagsAreNotStored(t *testing.T) {
+	SetLogger(&testLogger{})
+	store := &MockConfigStore{}
+	cfg := &Config{ConfigStore: store}
+	var first ConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"client":{"log_retention_days":7}}`), &first))
+	require.NoError(t, loadClientConfig(context.Background(), cfg, &first))
+	require.NotNil(t, store.clientConfig)
+	store.clientConfigUpdated = false
+
+	var bad ConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"client":{"log_retention_days":7,"object_storage_tags":{"logs":[{"key":"tool","field":"tool_name"}]}}}`), &bad))
+	err := loadClientConfig(context.Background(), cfg, &bad)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "object_storage_tags")
+	assert.False(t, store.clientConfigUpdated, "a rejected config is not written to the store")
+	assert.Nil(t, store.clientConfig.ObjectStorageTags)
+
+	// An env reference the node cannot resolve is not a reason to refuse the config.
+	var unset ConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"client":{"log_retention_days":7,"object_storage_tags":{"logs":[{"key":"env","value":"env.BIFROST_TEST_TAG_UNSET"}]}}}`), &unset))
+	require.NoError(t, loadClientConfig(context.Background(), cfg, &unset))
+	assert.True(t, store.clientConfigUpdated)
+}
+
 // Adding allowed_redirect_uris (or disable_vk_identity) to config.json on a
 // deployment whose DB row already holds the rest of oauth2_server_config must
 // reach the runtime config instead of being masked by a matching hash.

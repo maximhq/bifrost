@@ -377040,6 +377040,296 @@
           }
         }
       ]
+    },
+    {
+      "name": "429. Object storage tags over the API (object-storage-tags)",
+      "description": "client_config.object_storage_tags is saved and read through PUT and GET /api/config. A save validates every tag before any state changes: keys outside the allowed character set, keys starting with aws:, and tags with neither field nor value answer 400 with a message naming the rule. Saving tags needs no object storage connected. The folder ends by restoring the default tags with an empty map, so run it in order. The openai keyword is only a harness filter label; no provider calls are made.",
+      "item": [
+        {
+          "name": "[EXPECT-200] openai object-storage-tags: PUT /api/config saves a static and a field tag on logs",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('object-storage-tags save: answers 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"client_config\":{\"object_storage_tags\":{\"logs\":[{\"key\":\"team\",\"value\":\"platform\"},{\"key\":\"provider\",\"field\":\"provider\"}]}}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai object-storage-tags: GET /api/config reads the saved logs tags back",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('object-storage-tags read: answers 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var tags = ((pm.response.json().client_config || {}).object_storage_tags || {}).logs;",
+                  "pm.test('object-storage-tags read: the logs table carries the two saved tags in order', function () {",
+                  "  pm.expect(tags, 'failed: ' + txt.slice(0, 400)).to.be.an('array').with.lengthOf(2);",
+                  "  pm.expect(tags[0].key).to.eql('team');",
+                  "  var v = tags[0].value; var literal = (v && typeof v === 'object') ? v.value : v;",
+                  "  pm.expect(literal, 'a literal value reads back as the saved text').to.eql('platform');",
+                  "  pm.expect(tags[1].key).to.eql('provider');",
+                  "  pm.expect(tags[1].field).to.eql('provider');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai object-storage-tags: PUT /api/config rejects a key with a character outside the allowed set",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('object-storage-tags comma key: answers 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(400);",
+                  "});",
+                  "pm.test('object-storage-tags comma key: the error names the allowed characters', function () {",
+                  "  pm.expect(txt, 'failed: ' + txt.slice(0, 400)).to.include('only letters, digits, spaces');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"client_config\":{\"object_storage_tags\":{\"logs\":[{\"key\":\"a,b\",\"value\":\"x\"}]}}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai object-storage-tags: PUT /api/config rejects a key reserved by AWS",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('object-storage-tags aws key: answers 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(400);",
+                  "});",
+                  "pm.test('object-storage-tags aws key: the error says the prefix is reserved', function () {",
+                  "  pm.expect(txt, 'failed: ' + txt.slice(0, 400)).to.include('reserved by AWS');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"client_config\":{\"object_storage_tags\":{\"logs\":[{\"key\":\"aws:team\",\"value\":\"x\"}]}}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] openai object-storage-tags: PUT /api/config rejects a tag with neither field nor value",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('object-storage-tags empty tag: answers 400', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(400);",
+                  "});",
+                  "pm.test('object-storage-tags empty tag: the error asks for a field or a value', function () {",
+                  "  pm.expect(txt, 'failed: ' + txt.slice(0, 400)).to.include('needs a field or a value');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"client_config\":{\"object_storage_tags\":{\"logs\":[{\"key\":\"team\"}]}}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai object-storage-tags: PUT /api/config with an empty map restores the default tags",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('object-storage-tags restore: answers 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"client_config\":{\"object_storage_tags\":{}}}"
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-200] openai object-storage-tags: GET /api/config no longer lists a customised logs table",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "pm.test('object-storage-tags read after restore: answers 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "var tags = (pm.response.json().client_config || {}).object_storage_tags || {};",
+                  "pm.test('object-storage-tags read after restore: no table is customised', function () {",
+                  "  pm.expect(Object.keys(tags), 'failed: ' + txt.slice(0, 400)).to.eql([]);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/config",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "config"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

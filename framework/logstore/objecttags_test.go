@@ -170,6 +170,20 @@ func TestObjectTags_ApplyToleratesUnsetEnv(t *testing.T) {
 	assert.Equal(t, map[string]string{"team": "platform"}, BuildTags(fullLogRow()))
 }
 
+// CheckObjectStorageTags is the pre-save check for a config a node may not have every env var for: it
+// rejects what Apply would reject and accepts an unset env.VAR, which Apply drops with a warning.
+func TestObjectTags_CheckMatchesApply(t *testing.T) {
+	resetObjectTags(t)
+	unsetEnv := tables.ObjectStorageTags{"logs": {{Key: "env", Value: schemas.NewSecretVar("env.BIFROST_TEST_TAG_UNSET")}}}
+	require.NoError(t, CheckObjectStorageTags(unsetEnv))
+	require.Error(t, ValidateObjectStorageTags(unsetEnv), "the save-time check still needs the variable")
+	bad := tables.ObjectStorageTags{"logs": {{Key: "tool", Field: "tool_name"}}}
+	err := CheckObjectStorageTags(bad)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `unknown field "tool_name"`)
+	assert.Nil(t, activeObjectTags.Load(), "a check never applies anything")
+}
+
 func TestObjectTags_ApplyRejectsBadConfigAndKeepsPrevious(t *testing.T) {
 	resetObjectTags(t)
 	require.NoError(t, ApplyObjectStorageTags(tables.ObjectStorageTags{"logs": {{Key: "team", Value: schemas.NewSecretVar("platform")}}}, nil))
