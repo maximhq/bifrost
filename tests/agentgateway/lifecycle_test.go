@@ -418,8 +418,8 @@ func TestPerUserOAuthForwardsEachCallersToken(t *testing.T) {
 	if want := "sign in to agent " + agent + " to continue: open the sign-in link in this error's details"; refusal.Message != want {
 		t.Fatalf("refusal message = %q, want %q", refusal.Message, want)
 	}
-	metadata, _ := refusal.ErrorInfo().Value["metadata"].(map[string]any)
-	link, _ := metadata["authorizationUrl"].(string)
+	metadata, _ := refusal.ErrorInfo().Value["metadata"].(map[string]string)
+	link := metadata["authorizationUrl"]
 	parsed, err := url.Parse(link)
 	if err != nil || parsed.Query().Get("flow") == "" {
 		t.Fatalf("sign-in link %q names no flow (metadata %v)", link, metadata)
