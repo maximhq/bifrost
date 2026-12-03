@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/internal/llmtests"
@@ -107,6 +108,200 @@ func TestOllamaModelRetrieve(t *testing.T) {
 	_, bifrostErr = provider.ModelRetrieve(ctx, key, &schemas.BifrostModelRetrieveRequest{Model: "../api/tags"})
 	require.NotNil(t, bifrostErr)
 	require.Equal(t, schemas.Ptr(http.StatusBadRequest), bifrostErr.StatusCode)
+}
+
+const ollamaTagsResponseBody = `{
+	"models": [
+		{
+			"name": "qwen3.8:27b",
+			"model": "qwen3.8:27b",
+			"modified_at": "2026-12-03T14:12:21.286071123Z",
+			"size": 17741872154,
+			"digest": "aaee06c39dcf2437cde036998d960e1fc1494b8191be7cc9657d01e509097813",
+			"details": {
+				"parent_model": "qwen3.8:27b-q4_K_M",
+				"format": "gguf",
+				"family": "qwen35",
+				"families": ["qwen35"],
+				"parameter_size": "27.3B",
+				"quantization_level": "Q4_K_M",
+				"context_length": 262144,
+				"embedding_length": 5120,
+				"runner": "llamacpp"
+			},
+			"capabilities": ["completion", "vision", "tools", "thinking"]
+		},
+		{
+			"name": "gemma4:26b",
+			"model": "gemma4:26b",
+			"modified_at": "2026-12-03T13:55:13.291231496Z",
+			"size": 18731025629,
+			"digest": "001e5dafc3c77684c2307ebc6ab8e336e10c9b18eca52acf547d72fc83c3ca8c",
+			"details": {
+				"parent_model": "c4-targeted-20260929-26b/model-q4_K_M.gguf",
+				"format": "gguf",
+				"family": "gemma4",
+				"families": ["gemma4"],
+				"parameter_size": "25.2B",
+				"quantization_level": "Q4_K_M",
+				"context_length": 262144,
+				"embedding_length": 2816,
+				"runner": "llamacpp"
+			},
+			"capabilities": ["completion", "vision", "tools", "thinking"]
+		}
+	]
+}`
+
+const ollamaOpenAIModelsResponseBody = `{"object":"list","data":[{"id":"qwen3.8:27b","object":"model","created":1796307141,"owned_by":"library"},{"id":"gemma4:26b","object":"model","created":1796306113,"owned_by":"library"}]}`
+
+type ollamaListModelsRequestLog struct {
+	Path  string
+	Auth  string
+	Extra string
+}
+
+func listModelsRequestLog(log *[]ollamaListModelsRequestLog, mu *sync.Mutex, r *http.Request) {
+	mu.Lock()
+	*log = append(*log, ollamaListModelsRequestLog{
+		Path:  r.URL.Path,
+		Auth:  r.Header.Get("Authorization"),
+		Extra: r.Header.Get("X-Ollama-Test"),
+	})
+	mu.Unlock()
+}
+
+func newOllamaListModelsProvider(t *testing.T, baseURL string) *ollama.OllamaProvider {
+	t.Helper()
+	provider, err := ollama.NewOllamaProvider(&schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{
+			BaseURL:                        baseURL,
+			DefaultRequestTimeoutInSeconds: 30,
+			ExtraHeaders:                   map[string]schemas.SecretVar{"X-Ollama-Test": *schemas.NewSecretVar("present")},
+		},
+	}, bifrost.NewNoOpLogger())
+	require.NoError(t, err)
+	return provider
+}
+
+func ollamaListModelsKey() schemas.Key {
+	return schemas.Key{
+		ID:     "ollama-key",
+		Value:  *schemas.NewSecretVar("ollama-token"),
+		Models: schemas.WhiteList{"*"},
+	}
+}
+
+func modelsByID(response *schemas.BifrostListModelsResponse) map[string]schemas.Model {
+	models := make(map[string]schemas.Model, len(response.Data))
+	for _, model := range response.Data {
+		models[model.ID] = model
+	}
+	return models
+}
+
+func TestOllamaListModelsUsesNativeTags(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var requests []ollamaListModelsRequestLog
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		listModelsRequestLog(&requests, &mu, r)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/tags":
+			_, _ = fmt.Fprint(w, ollamaTagsResponseBody)
+		case "/v1/models":
+			_, _ = fmt.Fprint(w, ollamaOpenAIModelsResponseBody)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	providerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("request reached the provider-level base URL instead of the key's: %s", r.URL.Path)
+	}))
+	defer providerServer.Close()
+
+	provider := newOllamaListModelsProvider(t, providerServer.URL)
+	key := ollamaListModelsKey()
+	key.OllamaKeyConfig = &schemas.OllamaKeyConfig{URL: *schemas.NewSecretVar(server.URL)}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	response, bifrostErr := provider.ListModels(ctx, []schemas.Key{key}, &schemas.BifrostListModelsRequest{
+		Provider:   schemas.Ollama,
+		Unfiltered: true,
+	})
+	require.Nil(t, bifrostErr)
+
+	mu.Lock()
+	gotRequests := append([]ollamaListModelsRequestLog(nil), requests...)
+	mu.Unlock()
+	require.Equal(t, []ollamaListModelsRequestLog{{Path: "/api/tags", Auth: "Bearer ollama-token", Extra: "present"}}, gotRequests)
+
+	require.Len(t, response.Data, 2)
+	models := modelsByID(response)
+	qwen, ok := models["ollama/qwen3.8:27b"]
+	require.True(t, ok, "response missing qwen3.8:27b: %#v", response.Data)
+	_, ok = models["ollama/gemma4:26b"]
+	require.True(t, ok, "response missing gemma4:26b: %#v", response.Data)
+
+	modifiedAt, err := time.Parse(time.RFC3339Nano, "2026-12-03T14:12:21.286071123Z")
+	require.NoError(t, err)
+	require.NotNil(t, qwen.Created)
+	require.Equal(t, modifiedAt.Unix(), *qwen.Created)
+	require.NotNil(t, qwen.ContextLength)
+	require.Equal(t, 262144, *qwen.ContextLength)
+	require.NotNil(t, qwen.OwnedBy)
+	require.Equal(t, "library", *qwen.OwnedBy)
+	require.NotNil(t, qwen.Name)
+	require.Equal(t, "qwen3.8:27b", *qwen.Name)
+	require.Equal(t, []string{"completion", "vision", "tools", "thinking"}, qwen.SupportedMethods)
+}
+
+func TestOllamaListModelsFallsBackToOpenAIModelsWhenTagsMissing(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var requests []ollamaListModelsRequestLog
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		listModelsRequestLog(&requests, &mu, r)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/tags":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprint(w, `{"error":"not found"}`)
+		case "/v1/models":
+			_, _ = fmt.Fprint(w, ollamaOpenAIModelsResponseBody)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	provider := newOllamaListModelsProvider(t, server.URL)
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	response, bifrostErr := provider.ListModels(ctx, []schemas.Key{ollamaListModelsKey()}, &schemas.BifrostListModelsRequest{
+		Provider:   schemas.Ollama,
+		Unfiltered: true,
+	})
+	require.Nil(t, bifrostErr)
+
+	mu.Lock()
+	gotRequests := append([]ollamaListModelsRequestLog(nil), requests...)
+	mu.Unlock()
+	require.Equal(t, []ollamaListModelsRequestLog{
+		{Path: "/api/tags", Auth: "Bearer ollama-token", Extra: "present"},
+		{Path: "/v1/models", Auth: "Bearer ollama-token", Extra: "present"},
+	}, gotRequests)
+
+	models := modelsByID(response)
+	qwen, ok := models["ollama/qwen3.8:27b"]
+	require.True(t, ok, "response missing qwen3.8:27b: %#v", response.Data)
+	require.NotNil(t, qwen.Created)
+	require.Equal(t, int64(1796307141), *qwen.Created)
+	require.NotNil(t, qwen.OwnedBy)
+	require.Equal(t, "library", *qwen.OwnedBy)
 }
 
 const ollamaDecisionResponseBody = `{"model":"nimble","answers":{"is_red":{"type":"noul","noul":0.91}},"usage":{"input_tokens":42,"output_tokens":0}}`
