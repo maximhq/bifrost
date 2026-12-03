@@ -392361,7 +392361,7 @@
     },
     {
       "name": "451. UncensoredLabs provider (uncensoredlabs provider)",
-      "description": "UncensoredLabs exposes an OpenAI-compatible API for list models, chat completions (streaming and non-streaming), and stateless Responses (streaming and non-streaming). It does not serve legacy text completions or embeddings. These cases pin chat completions, chat streaming, Responses, and Responses streaming through the uncensoredlabs provider.",
+      "description": "UncensoredLabs exposes an OpenAI-compatible API for list models, chat completions (streaming and non-streaming), and stateless Responses (streaming and non-streaming). It does not serve legacy text completions or embeddings. These cases pin model listing, chat completions, chat streaming, Responses, and Responses streaming through the uncensoredlabs provider.",
       "item": [
         {
           "name": "/v1/chat/completions - answer through the UncensoredLabs chat API - uncensoredlabs/deepseek-v4.1-flash-fast",
@@ -392530,6 +392530,46 @@
               "path": [
                 "v1",
                 "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/models?provider=uncensoredlabs - lists UncensoredLabs models - uncensoredlabs",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('uncensoredlabs ListModels returns prefixed models', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'status ' + pm.response.code + ': ' + body).to.equal(200);",
+                  "  var ids = (pm.response.json().data || []).map(function (model) { return model.id; });",
+                  "  pm.expect(ids, 'no uncensoredlabs models returned: ' + body.slice(0, 500)).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(ids.some(function (id) { return id.indexOf('uncensoredlabs/') === 0; }), 'missing uncensoredlabs/ prefix: ' + body.slice(0, 500)).to.equal(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models?provider=uncensoredlabs",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "uncensoredlabs"
+                }
               ]
             }
           }
