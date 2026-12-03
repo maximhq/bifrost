@@ -5649,6 +5649,53 @@ func TestValidateConfigSchema_MCPTokenExchangeBlock(t *testing.T) {
 	}
 }
 
+// TestValidateConfigSchema_AgentPerUserOAuth pins per_user_oauth agent auth:
+// every field of the block is optional, the block is refused on any other
+// type, the type is refused for discovery, and the forwarded caller credential
+// cannot replace the signed-in token.
+func TestValidateConfigSchema_AgentPerUserOAuth(t *testing.T) {
+	schema := loadLocalSchema(t)
+	agentConfig := func(fields string) string {
+		return `{"agents": [{"name": "signin", "agent_card_url": "https://agent.example/card", ` + fields + `}]}`
+	}
+	const block = `{"client_id": "env.AGENT_CLIENT_ID", "client_secret": "vault.agent-secret", "authorize_url": "https://as.example/authorize", "token_url": "https://as.example/token", "registration_url": "https://as.example/register", "scopes": ["tasks.read"], "resource": "https://agent.example", "authorization_server_metadata_url": "https://as.example/.well-known/oauth-authorization-server"}`
+	for _, tc := range []struct {
+		name   string
+		fields string
+		reason string // a part of the refusal naming the rule, empty when accepted
+	}{
+		{"every field", `"runtime_auth": {"type": "per_user_oauth", "per_user_oauth": ` + block + `}`, ""},
+		{"no block", `"runtime_auth": {"type": "per_user_oauth"}`, ""},
+		{"empty block", `"runtime_auth": {"type": "per_user_oauth", "per_user_oauth": {}}`, ""},
+		{"unknown field", `"runtime_auth": {"type": "per_user_oauth", "per_user_oauth": {"server_url": "https://agent.example"}}`, "server_url"},
+		{"relative token URL", `"runtime_auth": {"type": "per_user_oauth", "per_user_oauth": {"token_url": "/token"}}`, "token_url"},
+		{"token URL with a fragment", `"runtime_auth": {"type": "per_user_oauth", "per_user_oauth": {"token_url": "https://as.example/token#x"}}`, "token_url"},
+		{"resource that is not HTTP", `"runtime_auth": {"type": "per_user_oauth", "per_user_oauth": {"resource": "urn:agent"}}`, "resource"},
+		{"empty client ID", `"runtime_auth": {"type": "per_user_oauth", "per_user_oauth": {"client_id": ""}}`, "client_id"},
+		{"secret without a client ID", `"runtime_auth": {"type": "per_user_oauth", "per_user_oauth": {"client_secret": "env.SECRET"}}`, "client_id"},
+		{"client document", `"runtime_auth": {"type": "per_user_oauth", "per_user_oauth": {"use_client_metadata_document": true}}`, ""},
+		{"client document with a client ID", `"runtime_auth": {"type": "per_user_oauth", "per_user_oauth": {"client_id": "env.AGENT_CLIENT_ID", "use_client_metadata_document": true}}`, "per_user_oauth"},
+		{"scope with a space", `"runtime_auth": {"type": "per_user_oauth", "per_user_oauth": {"scopes": ["a b"]}}`, "scopes"},
+		{"block on another type", `"runtime_auth": {"type": "none", "per_user_oauth": {}}`, "agent_upstream_auth/allOf"},
+		{"discovery", `"discovery_auth": {"type": "per_user_oauth"}`, "discovery_auth"},
+		{"forwarding alongside", `"forward_accepted_credential": true, "runtime_auth": {"type": "per_user_oauth"}`, ""},
+		{"overridden by the caller credential", `"forward_accepted_credential": true, "forward_accepted_credential_overrides_auth": true, "runtime_auth": {"type": "per_user_oauth"}`, "agents/items/allOf"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateConfigSchema([]byte(agentConfig(tc.fields)), schema)
+			if tc.reason == "" {
+				if err != nil {
+					t.Fatalf("expected the agent to be accepted, got: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("expected a refusal naming %q, got: %v", tc.reason, err)
+			}
+		})
+	}
+}
+
 // TestValidateConfigSchema_AgentTokenExchange pins token_exchange agent auth:
 // the block validates as it does on MCP clients, is required by the type and
 // refused on any other, is refused for discovery, and cannot be replaced by

@@ -2822,6 +2822,7 @@ func (s *BifrostHTTPServer) InitializeAgentGateway(ctx context.Context, managers
 	// A nil *OAuth2Provider stored in the interface would not compare equal to nil.
 	if s.Config.OAuthProvider != nil {
 		managerConfig.TokenExchanger = s.Config.OAuthProvider
+		managerConfig.UserOAuth = s.Config.OAuthProvider
 	}
 	manager, err := agent.NewManager(ctx, gatewayStore, logger, s.Config.GetA2AExternalClientURL(), nil, managerConfig)
 	if err != nil {

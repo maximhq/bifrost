@@ -2665,15 +2665,15 @@
           },
           "discovery_auth": {
             "$ref": "#/$defs/agent_upstream_auth",
-            "description": "Authentication used when fetching the upstream Agent Card. Cannot be token_exchange: discovery has no caller identity to exchange.",
+            "description": "Authentication used when fetching the upstream Agent Card. Cannot be token_exchange or per_user_oauth: discovery has no caller to exchange for or sign in.",
             "not": {
-              "properties": { "type": { "const": "token_exchange" } },
+              "properties": { "type": { "enum": ["token_exchange", "per_user_oauth"] } },
               "required": ["type"]
             }
           },
           "runtime_auth": {
             "$ref": "#/$defs/agent_upstream_auth",
-            "description": "Authentication attached to proxied upstream agent requests. token_exchange (Bifrost Enterprise) sends each caller's identity-provider token exchanged for one scoped to this agent."
+            "description": "Authentication attached to proxied upstream agent requests. token_exchange (Bifrost Enterprise) sends each caller's identity-provider token exchanged for one scoped to this agent; per_user_oauth sends the token each caller (a user, else a virtual key) signed in to the agent with."
           },
           "credential_origins": {
             "type": "array",
@@ -2707,9 +2707,9 @@
         ],
         "allOf": [
           {
-            "$comment": "The caller's credential cannot replace the exchanged token.",
+            "$comment": "The caller's credential cannot replace the exchanged or signed-in token.",
             "if": {
-              "properties": { "runtime_auth": { "properties": { "type": { "const": "token_exchange" } }, "required": ["type"] } },
+              "properties": { "runtime_auth": { "properties": { "type": { "enum": ["token_exchange", "per_user_oauth"] } }, "required": ["type"] } },
               "required": ["runtime_auth"]
             },
             "then": {
@@ -11097,9 +11097,10 @@
             "none",
             "headers",
             "oauth",
-            "token_exchange"
+            "token_exchange",
+            "per_user_oauth"
           ],
-          "description": "Authentication type. token_exchange is for runtime_auth only and needs Bifrost Enterprise."
+          "description": "Authentication type. token_exchange and per_user_oauth are for runtime_auth only; token_exchange needs Bifrost Enterprise and per_user_oauth a config store."
         },
         "headers": {
           "type": "object",
@@ -11152,6 +11153,64 @@
         "token_exchange": {
           "$ref": "#/$defs/token_exchange_config",
           "description": "Token-exchange configuration (for type 'token_exchange'): each caller's identity-provider token is exchanged per request for a token scoped to this agent's audience."
+        },
+        "per_user_oauth": {
+          "type": "object",
+          "description": "Per-user OAuth configuration (for type 'per_user_oauth'): each caller signs in at the agent's authorization server and is forwarded with their own token. Every field is optional: endpoints left out are read from authorization_server_metadata_url or discovered from the agent (RFC 9728, RFC 8414), and without client_id Bifrost registers with its Client ID Metadata Document, else dynamically (RFC 7591), at the first sign-in. Sign-in needs a2a_external_client_url.",
+          "properties": {
+            "client_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "OAuth client ID (can use env. or vault. prefix)."
+            },
+            "client_secret": {
+              "type": "string",
+              "minLength": 1,
+              "description": "OAuth client secret for a confidential client (can use env. or vault. prefix). Requires client_id."
+            },
+            "authorize_url": {
+              "type": "string",
+              "format": "uri",
+              "pattern": "^https?://[^@/?#\\s]+(?:[/?][^#]*)?$"
+            },
+            "token_url": {
+              "type": "string",
+              "format": "uri",
+              "pattern": "^https?://[^@/?#\\s]+(?:[/?][^#]*)?$"
+            },
+            "registration_url": {
+              "type": "string",
+              "format": "uri",
+              "pattern": "^https?://[^@/?#\\s]+(?:[/?][^#]*)?$",
+              "description": "Dynamic Client Registration endpoint (RFC 7591)."
+            },
+            "scopes": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^\\S+$" }
+            },
+            "resource": {
+              "type": "string",
+              "format": "uri",
+              "pattern": "^https?://[^@/?#\\s]+(?:[/?][^#]*)?$",
+              "description": "Resource indicator (RFC 8707) sent with the sign-in."
+            },
+            "use_client_metadata_document": {
+              "type": "boolean",
+              "description": "Register with Bifrost's Client ID Metadata Document even if the authorization server does not advertise support. Cannot be combined with client_id."
+            },
+            "authorization_server_metadata_url": {
+              "type": "string",
+              "format": "uri",
+              "pattern": "^https?://[^@/?#\\s]+(?:[/?][^#]*)?$",
+              "description": "Authorization server metadata (RFC 8414) to read the endpoints from instead of discovering them."
+            }
+          },
+          "dependentRequired": { "client_secret": ["client_id"] },
+          "not": {
+            "properties": { "use_client_metadata_document": { "const": true } },
+            "required": ["use_client_metadata_document", "client_id"]
+          },
+          "additionalProperties": false
         },
         "security_schemes": {
           "type": "array",
@@ -11234,6 +11293,13 @@
           },
           "then": { "required": ["token_exchange"] },
           "else": { "not": { "required": ["token_exchange"] } }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "per_user_oauth" } },
+            "required": ["type"]
+          },
+          "else": { "not": { "required": ["per_user_oauth"] } }
         }
       ]
     },
