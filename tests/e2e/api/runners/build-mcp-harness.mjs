@@ -5985,7 +5985,11 @@ const INF85 = folder("INF-85 External discovery ranker", `Setup: inf85 (send_mes
   createClient("INF-85", httpClient("inf-85-c", "inf85", "inf85", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: register inf85 as a code-mode client"),
   readConfig("INF-85"),
   putConfig("INF-85", "setup: set mcp_code_mode_binding_level \"tool\"", ["cc.mcp_code_mode_binding_level = 'tool';"], [A.status(200)]),
-  INF85_RANK({ title: "answers a stale revision", route: { json: { version: 1, revision: "stale", candidates: [] } } }),
+  INF85_RANK({ title: "answers a stale revision with an otherwise valid ranking", route: { json: { version: 1, revision: "stale", sufficient: 0.9, candidates: [
+    { id: "servers/inf85/send_message.pyi", relevance: 0 },
+    { id: "servers/inf85/search_messages.pyi", relevance: 0.4 },
+    { id: "servers/inf85/create_issue.pyi", relevance: 0.9 },
+  ] } } }),
   resetCounters("INF-85", "inf85"),
   listQuery("INF-85", "a ranker answer for another revision falls back to the lexical shortlist", INF85_QUERY, [INF85_LEXICAL], [inc("clients", "inf85")]),
   mockGet("INF-85", "inf85", "the ranker got one request with the bearer token, the query and the three visible tools", [A.custom("one POST /rank with version 1, the query, the token and the candidates in lexical order", [

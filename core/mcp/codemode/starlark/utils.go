@@ -539,8 +539,10 @@ func matchesToolReference(requestedToolName, clientName, originalToolName string
 // then an exact raw name, then a callable name matched case-insensitively,
 // then the first loose match: a listed file or a stub's name resolves to the
 // tool it was shown for, in any case, and a bound alias to the tool it calls.
-// Callable names are lowercase and unique per server, so the case-insensitive
-// step names at most one tool, including a suffixed one such as get_user_2.
+// Callable names are lowercase and unique per server, so comparing them with
+// the lowercased request names at most one tool, including a suffixed one such
+// as get_user_2. EqualFold would not: it folds ſ (U+017F) to s, so crm-ſearch
+// could answer a request for SEARCH ahead of crm-search.
 func findToolReference(tools []schemas.ChatTool, requestedToolName, clientName string) int {
 	rawNames := make([]string, 0, len(tools))
 	for _, tool := range tools {
@@ -571,8 +573,9 @@ func findToolReference(tools []schemas.ChatTool, requestedToolName, clientName s
 		return raw
 	}
 	names := codemcp.CodeModeCallableNames(clientName, rawNames)
+	lowered := strings.ToLower(requestedToolName)
 	for i, tool := range tools {
-		if tool.Function != nil && strings.EqualFold(names[tool.Function.Name], requestedToolName) {
+		if tool.Function != nil && names[tool.Function.Name] == lowered {
 			return i
 		}
 	}
