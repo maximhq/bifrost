@@ -747,3 +747,27 @@ func TestVertexChatRecursiveToolParameters(t *testing.T) {
 		})
 	}
 }
+
+// BenchmarkToBifrostChatCompletionStreamWholeFunctionCall measures the common stream shape:
+// thought text, then a function call sent whole, then the finish chunk.
+func BenchmarkToBifrostChatCompletionStreamWholeFunctionCall(b *testing.B) {
+	var chunks []*gemini.GenerateContentResponse
+	for _, raw := range []string{
+		`{"candidates":[{"content":{"role":"model","parts":[{"text":"Looking up the weather.","thought":true}]}}],"modelVersion":"gemini-3.7-flash"}`,
+		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather","id":"c1","args":{"city":"Paris","days":3}},"thoughtSignature":"c2lnbmF0dXJl"}]}}],"modelVersion":"gemini-3.7-flash"}`,
+		`{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":5,"totalTokenCount":10},"modelVersion":"gemini-3.7-flash"}`,
+	} {
+		var chunk gemini.GenerateContentResponse
+		require.NoError(b, json.Unmarshal([]byte(raw), &chunk))
+		chunks = append(chunks, &chunk)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		state := gemini.NewGeminiStreamState()
+		for _, chunk := range chunks {
+			if _, bErr, _ := chunk.ToBifrostChatCompletionStream(state); bErr != nil {
+				b.Fatal(bErr)
+			}
+		}
+	}
+}

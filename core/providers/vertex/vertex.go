@@ -1151,6 +1151,10 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 				if request.Params != nil {
 					applyVertexSessionRouting(ctx, key, request.Model, request.Params.PromptCacheKey, reqBody)
 				}
+				if len(reqBody.Tools) > 0 {
+					capModel := gemini.NormalizeModelName(schemas.ResolveCanonicalModel(ctx, request.Model))
+					gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel))
+				}
 				return reqBody, nil
 			},
 		)
@@ -1706,6 +1710,10 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 				stripVertexGeminiUnsupportedFields(reqBody)
 				if request.Params != nil {
 					applyVertexSessionRouting(ctx, key, request.Model, request.Params.PromptCacheKey, reqBody)
+				}
+				if len(reqBody.Tools) > 0 {
+					capModel := gemini.NormalizeModelName(schemas.ResolveCanonicalModel(ctx, request.Model))
+					gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel))
 				}
 				return reqBody, nil
 			},

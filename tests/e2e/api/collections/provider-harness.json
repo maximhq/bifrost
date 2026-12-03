@@ -363098,7 +363098,7 @@
     },
     {
       "name": "421. Gemini Responses stream sends a tool call's arguments in one delta (gemini tool call delta)",
-      "description": "Gemini returns each functionCall whole. The Responses stream converter (core/providers/gemini/responses.go, processGeminiFunctionCallPart) sends its arguments in one response.function_call_arguments.delta, and every event of the function_call item names it by a short fc_ item id. The thought signature rides only on call_id, which a replay hands back to Gemini.\n\nBefore the change the arguments were cut into 8-character deltas and each one carried the call_id (with the base64 thought signature appended) as item_id, so one tool call could reach hundreds of MB of SSE.\n\nCases: the streamed call on /v1/responses (also the producer of the replay history), on /openai/v1/responses, and on Vertex, which shares the Gemini converter; then a replay of the /v1/responses call proving the signature still round-trips through call_id.",
+      "description": "Gemini returns each functionCall whole. The Responses stream converter (core/providers/gemini/responses.go, processGeminiFunctionCallPart) sends its arguments in one response.function_call_arguments.delta, and every event of the function_call item names it by a short fc_ item id. The thought signature rides only on call_id, which a replay hands back to Gemini.\n\nBefore the change the arguments were cut into 8-character deltas and each one carried the call_id (with the base64 thought signature appended) as item_id, so one tool call could reach hundreds of MB of SSE.\n\nCases: the streamed call on /v1/responses (also the producer of the replay history), on /openai/v1/responses, and on Vertex, which shares the Gemini converter but streams Gemini 3 arguments (streamFunctionCallArguments, folder 429), so its deltas are several and join to the done arguments; then a replay of the /v1/responses call proving the signature still round-trips through call_id.",
       "item": [
         {
           "name": "gemini/gemini-3.7-flash native /v1/responses streamed tool call - gemini tool call delta",
@@ -363271,7 +363271,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('tool call arguments arrive in one delta under a short fc_ item id', function () {",
+                  "pm.test('streamed tool call arguments arrive under a short fc_ item id', function () {",
                   "  var body = pm.response.text();",
                   "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
                   "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
@@ -363295,10 +363295,10 @@
                   "    }",
                   "  });",
                   "  var deltas = events.filter(function (e) { return e.type === 'response.function_call_arguments.delta' && e.output_index === outputIndex; });",
-                  "  pm.expect(deltas.length, 'want the whole arguments in one delta; got ' + deltas.length + ' deltas').to.equal(1);",
+                  "  pm.expect(deltas.length, 'Vertex Gemini 3 streams the arguments (streamFunctionCallArguments); want several deltas, got ' + deltas.length).to.be.at.least(2);",
                   "  var done = events.filter(function (e) { return e.type === 'response.function_call_arguments.done' && e.output_index === outputIndex; });",
                   "  pm.expect(done, 'want one function_call_arguments.done').to.have.lengthOf(1);",
-                  "  pm.expect(deltas[0].delta, 'delta must equal the done arguments').to.equal(done[0].arguments);",
+                  "  pm.expect(deltas.map(function (e) { return e.delta; }).join(''), 'deltas must join to the done arguments').to.equal(done[0].arguments);",
                   "  var args = JSON.parse(done[0].arguments);",
                   "  pm.expect(args.content, 'content argument').to.be.a('string');",
                   "  pm.expect(args.content.length, 'content argument too short to tell one delta from many').to.be.at.least(200);",
@@ -370098,6 +370098,1181 @@
             }
           },
           "response": []
+        }
+      ]
+    },
+    {
+      "name": "429. Streamed tool call arguments (streamed tool arguments)",
+      "description": "Vertex Gemini 3 and newer can stream a function call's arguments: with toolConfig.functionCallingConfig.streamFunctionCallArguments the call arrives as a start part, partialArgs pieces (one JSON leaf each, a string split over several), and an empty end part (#9265). The gateway sets the flag itself (core/providers/gemini/streamedargs.go, ApplyStreamFunctionCallArguments, called from the Vertex Gemini stream builders) when every tool is a plain function declaration whose property names cannot be read as path syntax, and rebuilds the pieces as append-only JSON, so the arguments stream the way OpenAI streams them. A datasheet row (supports_stream_function_call_arguments) overrides the model-name default (Gemini 3+, except gemini-3.1-flash-lite).\n\nVertex rejects the flag on generateContent and next to any built-in tool, so the gateway never sends it there; those cases pin that the requests still succeed.\n\nCases: /v1/chat/completions stream (index-only deltas after the first, joined arguments are JSON, finish_reason tool_calls); /v1/responses stream (deltas of one fc_ item join to arguments.done, item completed, response.completed carries the call); web_search next to a function on /v1/responses stream (no 400); unary /v1/chat/completions (no 400); /anthropic/v1/messages stream (several input_json_delta pieces); /genai streamGenerateContent without the flag (the call arrives whole, no partialArgs or willContinue: every google-genai SDK user lands here, since the SDK refuses the flag in Gemini Developer API mode and its chat would replay any piece it got).\n\nOn /genai the client decides: Vertex gets the flag only when the request sets streamFunctionCallArguments, and the response then carries the call as Vertex streams it (start part, partialArgs pieces, empty end part), rebuilt from the gateway's argument deltas, so it holds on any upstream. History that replays such a call chunk by chunk, the way the SDK chat records it, is merged back into one call on the way in. Cases: /genai stream with the flag (pieces rebuild to the arguments; produces the replay); a replay of that stream as history (no 400); the flag next to googleSearch (Vertex would 400, so the gateway leaves it off upstream and the call still comes as pieces); unary generateContent with the flag (whole call); the flag with openai/gpt-4o-mini upstream (pieces from OpenAI's argument deltas).",
+      "item": [
+        {
+          "name": "vertex/gemini-3.7-flash /v1/chat/completions stream: tool call arguments arrive in several deltas - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('tool call arguments stream in several deltas that join to valid JSON', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error' || e.type === 'response.failed' || (e.response && e.response.error); });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var calls = {};",
+                  "  var finish = null;",
+                  "  events.forEach(function (e) {",
+                  "    (e.choices || []).forEach(function (choice) {",
+                  "      if (choice.finish_reason) { finish = choice.finish_reason; }",
+                  "      ((choice.delta && choice.delta.tool_calls) || []).forEach(function (tc) {",
+                  "        var call = calls[tc.index] || (calls[tc.index] = { ids: 0, names: 0, deltas: 0, args: '' });",
+                  "        var name = tc['function'] && tc['function'].name;",
+                  "        if (!call.first) { call.first = { id: tc.id, name: name }; }",
+                  "        if (tc.id) { call.ids++; call.id = tc.id; }",
+                  "        if (name) { call.names++; call.name = name; }",
+                  "        var a = tc['function'] && tc['function'].arguments;",
+                  "        if (a) { call.deltas++; call.args += a; }",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "  var indexes = Object.keys(calls);",
+                  "  pm.expect(indexes, 'want exactly one tool call; got ' + JSON.stringify(calls).slice(0, 500)).to.have.lengthOf(1);",
+                  "  var call = calls[indexes[0]];",
+                  "  pm.expect(call.ids, 'the call id comes once').to.equal(1);",
+                  "  pm.expect(call.names, 'the name comes once').to.equal(1);",
+                  "  pm.expect(call.first.id && call.first.name, 'id and name on the first delta: ' + JSON.stringify(call.first)).to.be.ok;",
+                  "  pm.expect(call.name, 'tool name').to.equal('write_file');",
+                  "  pm.expect(call.id, 'call id must carry the thought signature (_ts_)').to.include('_ts_');",
+                  "  pm.expect(call.deltas, 'Vertex streams the arguments; want several deltas, got ' + call.deltas).to.be.at.least(2);",
+                  "  var args;",
+                  "  pm.expect(function () { args = JSON.parse(call.args); }, 'joined arguments are not JSON: ' + call.args.slice(0, 500)).to.not.throw();",
+                  "  pm.expect(args.content, 'content argument').to.be.a('string');",
+                  "  pm.expect(args.content.length, 'content argument too short to stream').to.be.at.least(200);",
+                  "  pm.expect(finish, 'finish_reason').to.equal('tool_calls');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-3.7-flash\",\"stream\":true,\"max_tokens\":4096,\"reasoning_effort\":\"low\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"write_file\"}},\"messages\":[{\"role\":\"user\",\"content\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /v1/responses stream: function_call_arguments deltas join to the done arguments - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('arguments stream as deltas of one fc_ item that closes completed', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error' || e.type === 'response.failed' || (e.response && e.response.error); });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var added = events.filter(function (e) { return e.type === 'response.output_item.added' && e.item && e.item.type === 'function_call'; });",
+                  "  pm.expect(added, 'want exactly one function_call item; got ' + added.length).to.have.lengthOf(1);",
+                  "  var item = added[0].item;",
+                  "  var outputIndex = added[0].output_index;",
+                  "  pm.expect(item.id.indexOf('fc_'), 'item id must be an fc_ id, got ' + item.id.slice(0, 80)).to.equal(0);",
+                  "  pm.expect(item.call_id, 'call_id must carry the thought signature (_ts_)').to.include('_ts_');",
+                  "  var deltas = events.filter(function (e) { return e.type === 'response.function_call_arguments.delta' && e.output_index === outputIndex; });",
+                  "  pm.expect(deltas.length, 'Vertex streams the arguments; want several deltas, got ' + deltas.length).to.be.at.least(2);",
+                  "  deltas.forEach(function (e) {",
+                  "    pm.expect(e.item_id, 'delta item_id').to.equal(item.id);",
+                  "  });",
+                  "  var done = events.filter(function (e) { return e.type === 'response.function_call_arguments.done' && e.output_index === outputIndex; });",
+                  "  pm.expect(done, 'want one function_call_arguments.done').to.have.lengthOf(1);",
+                  "  pm.expect(done[0].item_id, 'arguments.done item_id').to.equal(item.id);",
+                  "  pm.expect(deltas.map(function (e) { return e.delta; }).join(''), 'deltas must join to the done arguments').to.equal(done[0].arguments);",
+                  "  var args = JSON.parse(done[0].arguments);",
+                  "  pm.expect(args.content.length, 'content argument too short to stream').to.be.at.least(200);",
+                  "  var itemDone = events.filter(function (e) { return e.type === 'response.output_item.done' && e.output_index === outputIndex; });",
+                  "  pm.expect(itemDone, 'want one output_item.done').to.have.lengthOf(1);",
+                  "  pm.expect(itemDone[0].item.status, 'item status').to.equal('completed');",
+                  "  pm.expect(itemDone[0].item.id, 'output_item.done id').to.equal(item.id);",
+                  "  pm.expect(itemDone[0].item.call_id, 'output_item.done call_id').to.equal(item.call_id);",
+                  "  pm.expect(itemDone[0].item.arguments, 'output_item.done arguments').to.equal(done[0].arguments);",
+                  "  var completed = events.filter(function (e) { return e.type === 'response.completed'; });",
+                  "  pm.expect(completed, 'want response.completed').to.have.lengthOf(1);",
+                  "  var at = function (e) { return events.indexOf(e); };",
+                  "  var order = [at(added[0])].concat(deltas.map(at), [at(done[0]), at(itemDone[0]), at(completed[0])]);",
+                  "  pm.expect(order, 'output_item.added, every delta, arguments.done, output_item.done, then response.completed: ' + JSON.stringify(order)).to.deep.equal(order.slice().sort(function (a, b) { return a - b; }));",
+                  "  var calls = (completed[0].response.output || []).filter(function (o) { return o.type === 'function_call'; });",
+                  "  pm.expect(calls, 'response.completed output carries the call').to.have.lengthOf(1);",
+                  "  pm.expect(calls[0].arguments, 'response.completed arguments').to.equal(done[0].arguments);",
+                  "  pm.expect(calls[0].id, 'response.completed id').to.equal(item.id);",
+                  "  pm.expect(calls[0].call_id, 'response.completed call_id').to.equal(item.call_id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-3.7-flash\",\"store\":false,\"stream\":true,\"max_output_tokens\":4096,\"reasoning\":{\"effort\":\"low\"},\"tools\":[{\"type\":\"function\",\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}],\"tool_choice\":{\"type\":\"function\",\"name\":\"write_file\"},\"input\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /v1/responses stream with web_search and a function tool is not rejected - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Vertex rejects streamFunctionCallArguments next to a built-in tool, so the gateway leaves it off', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error' || e.type === 'response.failed' || (e.response && e.response.error); });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var completed = events.filter(function (e) { return e.type === 'response.completed'; });",
+                  "  pm.expect(completed, 'want response.completed: ' + body.slice(-1500)).to.have.lengthOf(1);",
+                  "  var rr = completed[0].extra_fields && completed[0].extra_fields.raw_request;",
+                  "  if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "  pm.expect(rr, 'raw_request missing on response.completed - x-bf-send-back-raw-request not honored').to.be.an('object');",
+                  "  var tools = rr.tools || [];",
+                  "  var names = tools.filter(function (t) { return t.functionDeclarations; }).map(function (t) { return t.functionDeclarations.map(function (d) { return d.name; }).join(); });",
+                  "  pm.expect(names, 'the function reaches Vertex: ' + JSON.stringify(tools)).to.deep.equal(['write_file']);",
+                  "  pm.expect(tools.filter(function (t) { return t.googleSearch; }), 'googleSearch reaches Vertex: ' + JSON.stringify(tools)).to.have.lengthOf(1);",
+                  "  var fcc = rr.toolConfig && rr.toolConfig.functionCallingConfig;",
+                  "  pm.expect(fcc && fcc.streamFunctionCallArguments, 'the flag stays off upstream: ' + JSON.stringify(rr.toolConfig)).to.be.undefined;",
+                  "  events.filter(function (e) { return e.type === 'response.function_call_arguments.done'; }).forEach(function (e) {",
+                  "    pm.expect(function () { JSON.parse(e.arguments); }, 'arguments are not JSON: ' + e.arguments).to.not.throw();",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-3.7-flash\",\"store\":false,\"stream\":true,\"max_output_tokens\":4096,\"reasoning\":{\"effort\":\"low\"},\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}],\"input\":\"Call write_file with path notes.md and content set to one sentence about HTTP caching. Do not search the web.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /v1/chat/completions non-stream tool call is not rejected - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Vertex accepts streamFunctionCallArguments only on streamGenerateContent, so a unary call goes without it', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 2000)).to.equal(200);",
+                  "  var json = pm.response.json();",
+                  "  var calls = (json.choices && json.choices[0].message.tool_calls) || [];",
+                  "  pm.expect(calls, 'want one tool call: ' + pm.response.text().slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(calls[0]['function'].name, 'tool name').to.equal('write_file');",
+                  "  var args = JSON.parse(calls[0]['function'].arguments);",
+                  "  pm.expect(args.content, 'content argument').to.be.a('string').and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-3.7-flash\",\"max_tokens\":4096,\"reasoning_effort\":\"low\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"write_file\"}},\"messages\":[{\"role\":\"user\",\"content\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /anthropic/v1/messages stream: input_json_delta pieces join to the tool input - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the streamed arguments reach an Anthropic client as several input_json_delta pieces', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error' || e.type === 'response.failed' || (e.response && e.response.error); });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var starts = events.filter(function (e) { return e.type === 'content_block_start' && e.content_block && e.content_block.type === 'tool_use'; });",
+                  "  pm.expect(starts, 'want one tool_use block: ' + body.slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(starts[0].content_block.name, 'tool name').to.equal('write_file');",
+                  "  var pieces = events.filter(function (e) { return e.type === 'content_block_delta' && e.index === starts[0].index && e.delta && e.delta.type === 'input_json_delta'; });",
+                  "  pm.expect(pieces.length, 'want several input_json_delta pieces, got ' + pieces.length).to.be.at.least(2);",
+                  "  var joined = pieces.map(function (e) { return e.delta.partial_json; }).join('');",
+                  "  var input;",
+                  "  pm.expect(function () { input = JSON.parse(joined); }, 'joined input is not JSON: ' + joined.slice(0, 500)).to.not.throw();",
+                  "  pm.expect(input.content.length, 'content argument too short to stream').to.be.at.least(200);",
+                  "  var stop = events.filter(function (e) { return e.type === 'message_delta'; }).map(function (e) { return e.delta && e.delta.stop_reason; });",
+                  "  pm.expect(stop, 'stop_reason').to.include('tool_use');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-3.7-flash\",\"max_tokens\":4096,\"stream\":true,\"tools\":[{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}],\"tool_choice\":{\"type\":\"tool\",\"name\":\"write_file\"},\"messages\":[{\"role\":\"user\",\"content\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /genai streamGenerateContent without streamFunctionCallArguments: the functionCall arrives whole - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a /genai client that did not ask for streamed arguments gets the call whole', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 2000)).to.equal(200);",
+                  "  var parts = [];",
+                  "  pm.response.text().split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var chunk = JSON.parse(line.slice(5).trim());",
+                  "    pm.expect(chunk.error, 'SSE error: ' + JSON.stringify(chunk.error)).to.be.undefined;",
+                  "    (chunk.candidates || []).forEach(function (c) {",
+                  "      ((c.content && c.content.parts) || []).forEach(function (p) { if (p.functionCall) { parts.push(p.functionCall); } });",
+                  "    });",
+                  "  });",
+                  "  pm.expect(parts, 'want one whole functionCall part: ' + JSON.stringify(parts).slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(parts[0].name, 'function name').to.equal('write_file');",
+                  "  pm.expect(parts[0].partialArgs, 'partialArgs must not reach a /genai client that did not ask').to.be.undefined;",
+                  "  pm.expect(parts[0].willContinue, 'willContinue must not reach a /genai client that did not ask: the google-genai chat replays it and the SDK refuses it in Gemini Developer API mode').to.be.undefined;",
+                  "  pm.expect(parts[0].args && parts[0].args.content, 'whole args').to.be.a('string');",
+                  "  pm.expect(parts[0].args.content.length, 'content argument').to.be.at.least(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[\"write_file\"]}},\"generationConfig\":{\"maxOutputTokens\":4096}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-3.7-flash:streamGenerateContent?alt=sse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex/gemini-3.7-flash:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /genai streamGenerateContent with streamFunctionCallArguments set: the call streams as partialArgs - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a /genai client that asked gets a start part, partialArgs pieces and an empty end part', function () {",
+                  "  var body = pm.response.text();",
+                  "  var flags = [];",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var contents = [], starts = [], pieces = [], continuations = 0, ends = 0, whole = 0;",
+                  "  body.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var chunk = JSON.parse(line.slice(5).trim());",
+                  "    pm.expect(chunk.error, 'SSE error: ' + JSON.stringify(chunk.error)).to.be.undefined;",
+                  "    (chunk.candidates || []).forEach(function (c) {",
+                  "      if (c.content && c.content.parts && c.content.parts.length) { contents.push(c.content); }",
+                  "      ((c.content && c.content.parts) || []).forEach(function (p) {",
+                  "        var fc = p.functionCall;",
+                  "        if (!fc) { return; }",
+                  "        if (!!(fc.name || fc.partialArgs) !== (fc.willContinue === true)) { flags.push(fc); }",
+                  "        if (fc.args !== undefined) { whole++; }",
+                  "        if (fc.name) { starts.push(p); }",
+                  "        else if (fc.partialArgs) { continuations++; pieces = pieces.concat(fc.partialArgs); }",
+                  "        else { ends++; }",
+                  "        if (fc.name && fc.partialArgs) { pieces = pieces.concat(fc.partialArgs); }",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "  function rebuild(list) {",
+                  "    var root = {};",
+                  "    list.forEach(function (p) {",
+                  "      var path = p.jsonPath, marker = null;",
+                  "      if (/\\[\\]$/.test(path)) { marker = '['; path = path.slice(0, -2); } else if (/\\{\\}$/.test(path)) { marker = '{'; path = path.slice(0, -2); }",
+                  "      var steps = [], re = /\\.([^.\\[{]+)|\\[(\\d+)\\]/g, m;",
+                  "      while ((m = re.exec(path)) !== null) { steps.push(m[1] !== undefined ? m[1] : parseInt(m[2], 10)); }",
+                  "      var cur = root, stop = marker ? steps.length : steps.length - 1;",
+                  "      for (var i = 0; i < stop; i++) {",
+                  "        var next = i + 1 < steps.length ? steps[i + 1] : null;",
+                  "        if (cur[steps[i]] === undefined || cur[steps[i]] === null) { cur[steps[i]] = (next !== null ? typeof next === 'number' : marker === '[') ? [] : {}; }",
+                  "        cur = cur[steps[i]];",
+                  "      }",
+                  "      if (marker) { return; }",
+                  "      var last = steps[steps.length - 1];",
+                  "      if ('stringValue' in p) { cur[last] = (typeof cur[last] === 'string' ? cur[last] : '') + p.stringValue; }",
+                  "      else if ('numberValue' in p) { cur[last] = p.numberValue; }",
+                  "      else if ('boolValue' in p) { cur[last] = p.boolValue; }",
+                  "      else { cur[last] = null; }",
+                  "    });",
+                  "    return root;",
+                  "  }",
+                  "  pm.expect(starts, 'want one start part: ' + body.slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(starts[0].functionCall.name, 'function name').to.equal('write_file');",
+                  "  pm.expect(starts[0].functionCall.willContinue, 'the start part says more follow').to.equal(true);",
+                  "  pm.expect(starts[0].thoughtSignature, 'the first call carries the thought signature').to.be.a('string').and.not.empty;",
+                  "  pm.expect(whole, 'a streamed call never carries whole args').to.equal(0);",
+                  "  pm.expect(flags, 'willContinue is true on the start and every argument part, and not on the end part: ' + JSON.stringify(flags).slice(0, 800)).to.be.empty;",
+                  "  pm.expect(continuations, 'the arguments stream over several parts').to.be.at.least(2);",
+                  "  pm.expect(ends, 'one empty end part closes the call').to.equal(1);",
+                  "  var args = rebuild(pieces);",
+                  "  pm.expect(args.path, 'path argument').to.be.a('string');",
+                  "  pm.expect(args.content, 'content argument').to.be.a('string');",
+                  "  pm.expect(args.content.length, 'content argument too short to stream').to.be.at.least(200);",
+                  "  var result = { role: 'user', parts: [{ functionResponse: { name: 'write_file', id: starts[0].functionCall.id, response: { ok: true } } }] };",
+                  "  pm.collectionVariables.set('vertexStreamedArgsReplay', contents.map(function (c) { return JSON.stringify(c); }).concat([JSON.stringify(result)]).join(','));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[\"write_file\"],\"streamFunctionCallArguments\":true}},\"generationConfig\":{\"maxOutputTokens\":4096}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-3.7-flash:streamGenerateContent?alt=sse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex/gemini-3.7-flash:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /genai generateContent replaying the streamed call chunk by chunk as history is not rejected - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the pieces of a replayed streamed call merge back into one call, so the next turn goes through', function () {",
+                  "  pm.expect(pm.response.code, 'replay rejected: ' + pm.response.text().slice(0, 2000)).to.equal(200);",
+                  "  var json = pm.response.json();",
+                  "  pm.expect(json.candidates, 'candidates: ' + pm.response.text().slice(0, 1500)).to.be.an('array').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}]},{{vertexStreamedArgsReplay}}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}]}],\"generationConfig\":{\"maxOutputTokens\":1024}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-3.7-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex/gemini-3.7-flash:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /genai streamGenerateContent with streamFunctionCallArguments next to googleSearch is not rejected - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Vertex rejects the flag next to a built-in tool, so it stays off upstream and any call still comes as pieces', function () {",
+                  "  var body = pm.response.text();",
+                  "  var flags = [];",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var contents = [], starts = [], pieces = [], continuations = 0, ends = 0, whole = 0;",
+                  "  body.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var chunk = JSON.parse(line.slice(5).trim());",
+                  "    pm.expect(chunk.error, 'SSE error: ' + JSON.stringify(chunk.error)).to.be.undefined;",
+                  "    (chunk.candidates || []).forEach(function (c) {",
+                  "      if (c.content && c.content.parts && c.content.parts.length) { contents.push(c.content); }",
+                  "      ((c.content && c.content.parts) || []).forEach(function (p) {",
+                  "        var fc = p.functionCall;",
+                  "        if (!fc) { return; }",
+                  "        if (!!(fc.name || fc.partialArgs) !== (fc.willContinue === true)) { flags.push(fc); }",
+                  "        if (fc.args !== undefined) { whole++; }",
+                  "        if (fc.name) { starts.push(p); }",
+                  "        else if (fc.partialArgs) { continuations++; pieces = pieces.concat(fc.partialArgs); }",
+                  "        else { ends++; }",
+                  "        if (fc.name && fc.partialArgs) { pieces = pieces.concat(fc.partialArgs); }",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "  function rebuild(list) {",
+                  "    var root = {};",
+                  "    list.forEach(function (p) {",
+                  "      var path = p.jsonPath, marker = null;",
+                  "      if (/\\[\\]$/.test(path)) { marker = '['; path = path.slice(0, -2); } else if (/\\{\\}$/.test(path)) { marker = '{'; path = path.slice(0, -2); }",
+                  "      var steps = [], re = /\\.([^.\\[{]+)|\\[(\\d+)\\]/g, m;",
+                  "      while ((m = re.exec(path)) !== null) { steps.push(m[1] !== undefined ? m[1] : parseInt(m[2], 10)); }",
+                  "      var cur = root, stop = marker ? steps.length : steps.length - 1;",
+                  "      for (var i = 0; i < stop; i++) {",
+                  "        var next = i + 1 < steps.length ? steps[i + 1] : null;",
+                  "        if (cur[steps[i]] === undefined || cur[steps[i]] === null) { cur[steps[i]] = (next !== null ? typeof next === 'number' : marker === '[') ? [] : {}; }",
+                  "        cur = cur[steps[i]];",
+                  "      }",
+                  "      if (marker) { return; }",
+                  "      var last = steps[steps.length - 1];",
+                  "      if ('stringValue' in p) { cur[last] = (typeof cur[last] === 'string' ? cur[last] : '') + p.stringValue; }",
+                  "      else if ('numberValue' in p) { cur[last] = p.numberValue; }",
+                  "      else if ('boolValue' in p) { cur[last] = p.boolValue; }",
+                  "      else { cur[last] = null; }",
+                  "    });",
+                  "    return root;",
+                  "  }",
+                  "  pm.expect(whole, 'the client asked, so no call carries whole args').to.equal(0);",
+                  "  pm.expect(flags, 'willContinue is true on the start and every argument part, and not on the end part: ' + JSON.stringify(flags).slice(0, 800)).to.be.empty;",
+                  "  var finishes = [];",
+                  "  body.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    (JSON.parse(line.slice(5).trim()).candidates || []).forEach(function (c) { if (c.finishReason) { finishes.push(c.finishReason); } });",
+                  "  });",
+                  "  pm.expect(contents.length, 'the stream carries content: ' + body.slice(0, 1500)).to.be.above(0);",
+                  "  pm.expect(finishes[finishes.length - 1], 'the stream ends with STOP: ' + body.slice(-1500)).to.equal('STOP');",
+                  "  if (starts.length > 0) {",
+                  "    pm.expect(ends, 'each call ends with an empty part').to.equal(starts.length);",
+                  "    pm.expect(rebuild(pieces).content, 'content argument').to.be.a('string');",
+                  "  }",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Call write_file with path notes.md and content set to one sentence about HTTP caching. Do not search the web.\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}]},{\"googleSearch\":{}}],\"toolConfig\":{\"functionCallingConfig\":{\"streamFunctionCallArguments\":true}},\"generationConfig\":{\"maxOutputTokens\":4096}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-3.7-flash:streamGenerateContent?alt=sse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex/gemini-3.7-flash:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /genai generateContent with streamFunctionCallArguments set returns the call whole - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Vertex accepts the flag only on streamGenerateContent, so a unary call goes without it and returns whole args', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text().slice(0, 2000)).to.equal(200);",
+                  "  var parts = ((pm.response.json().candidates || [])[0] || {}).content;",
+                  "  var calls = ((parts && parts.parts) || []).filter(function (p) { return p.functionCall; });",
+                  "  pm.expect(calls, 'want one functionCall: ' + pm.response.text().slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(calls[0].functionCall.partialArgs, 'no pieces on a unary reply').to.be.undefined;",
+                  "  pm.expect(calls[0].functionCall.args && calls[0].functionCall.args.content, 'whole args').to.be.a('string').and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[\"write_file\"],\"streamFunctionCallArguments\":true}},\"generationConfig\":{\"maxOutputTokens\":4096}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/vertex/gemini-3.7-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "vertex/gemini-3.7-flash:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai/gpt-4o-mini /genai streamGenerateContent with streamFunctionCallArguments set: OpenAI argument deltas come as partialArgs - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the pieces follow the client\\'s ask on any upstream', function () {",
+                  "  var body = pm.response.text();",
+                  "  var flags = [];",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var contents = [], starts = [], pieces = [], continuations = 0, ends = 0, whole = 0;",
+                  "  body.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var chunk = JSON.parse(line.slice(5).trim());",
+                  "    pm.expect(chunk.error, 'SSE error: ' + JSON.stringify(chunk.error)).to.be.undefined;",
+                  "    (chunk.candidates || []).forEach(function (c) {",
+                  "      if (c.content && c.content.parts && c.content.parts.length) { contents.push(c.content); }",
+                  "      ((c.content && c.content.parts) || []).forEach(function (p) {",
+                  "        var fc = p.functionCall;",
+                  "        if (!fc) { return; }",
+                  "        if (!!(fc.name || fc.partialArgs) !== (fc.willContinue === true)) { flags.push(fc); }",
+                  "        if (fc.args !== undefined) { whole++; }",
+                  "        if (fc.name) { starts.push(p); }",
+                  "        else if (fc.partialArgs) { continuations++; pieces = pieces.concat(fc.partialArgs); }",
+                  "        else { ends++; }",
+                  "        if (fc.name && fc.partialArgs) { pieces = pieces.concat(fc.partialArgs); }",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "  function rebuild(list) {",
+                  "    var root = {};",
+                  "    list.forEach(function (p) {",
+                  "      var path = p.jsonPath, marker = null;",
+                  "      if (/\\[\\]$/.test(path)) { marker = '['; path = path.slice(0, -2); } else if (/\\{\\}$/.test(path)) { marker = '{'; path = path.slice(0, -2); }",
+                  "      var steps = [], re = /\\.([^.\\[{]+)|\\[(\\d+)\\]/g, m;",
+                  "      while ((m = re.exec(path)) !== null) { steps.push(m[1] !== undefined ? m[1] : parseInt(m[2], 10)); }",
+                  "      var cur = root, stop = marker ? steps.length : steps.length - 1;",
+                  "      for (var i = 0; i < stop; i++) {",
+                  "        var next = i + 1 < steps.length ? steps[i + 1] : null;",
+                  "        if (cur[steps[i]] === undefined || cur[steps[i]] === null) { cur[steps[i]] = (next !== null ? typeof next === 'number' : marker === '[') ? [] : {}; }",
+                  "        cur = cur[steps[i]];",
+                  "      }",
+                  "      if (marker) { return; }",
+                  "      var last = steps[steps.length - 1];",
+                  "      if ('stringValue' in p) { cur[last] = (typeof cur[last] === 'string' ? cur[last] : '') + p.stringValue; }",
+                  "      else if ('numberValue' in p) { cur[last] = p.numberValue; }",
+                  "      else if ('boolValue' in p) { cur[last] = p.boolValue; }",
+                  "      else { cur[last] = null; }",
+                  "    });",
+                  "    return root;",
+                  "  }",
+                  "  pm.expect(starts, 'want one start part: ' + body.slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(starts[0].functionCall.name, 'function name').to.equal('write_file');",
+                  "  pm.expect(whole, 'a streamed call never carries whole args').to.equal(0);",
+                  "  pm.expect(flags, 'willContinue is true on the start and every argument part, and not on the end part: ' + JSON.stringify(flags).slice(0, 800)).to.be.empty;",
+                  "  pm.expect(continuations, 'OpenAI streams the arguments, so several parts carry pieces').to.be.at.least(2);",
+                  "  pm.expect(ends, 'one empty end part closes the call').to.equal(1);",
+                  "  pm.expect(rebuild(pieces).content.length, 'content argument').to.be.at.least(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[\"write_file\"],\"streamFunctionCallArguments\":true}},\"generationConfig\":{\"maxOutputTokens\":2048}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/openai/gpt-4o-mini:streamGenerateContent?alt=sse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "openai/gpt-4o-mini:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai/gpt-4o-mini /genai streamGenerateContent with streamFunctionCallArguments set: a dotted map key goes out as a bracketed path - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a key with a dot goes out as $.labels[\\'service.name\\'] and rebuilds as that key', function () {",
+                  "  var body = pm.response.text();",
+                  "  var flags = [];",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var starts = [], pieces = [], ends = 0, whole = 0;",
+                  "  body.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var chunk = JSON.parse(line.slice(5).trim());",
+                  "    pm.expect(chunk.error, 'SSE error: ' + JSON.stringify(chunk.error)).to.be.undefined;",
+                  "    (chunk.candidates || []).forEach(function (c) {",
+                  "      ((c.content && c.content.parts) || []).forEach(function (p) {",
+                  "        var fc = p.functionCall;",
+                  "        if (!fc) { return; }",
+                  "        if (!!(fc.name || fc.partialArgs) !== (fc.willContinue === true)) { flags.push(fc); }",
+                  "        if (fc.args !== undefined) { whole++; }",
+                  "        if (fc.name) { starts.push(p); }",
+                  "        if (fc.partialArgs) { pieces = pieces.concat(fc.partialArgs); }",
+                  "        if (!fc.name && !fc.partialArgs) { ends++; }",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "  pm.expect(starts, 'want one start part: ' + body.slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(starts[0].functionCall.name, 'function name').to.equal('create_alert');",
+                  "  pm.expect(whole, 'a streamed call never carries whole args').to.equal(0);",
+                  "  pm.expect(flags, 'willContinue is true on the start and every argument part, and not on the end part: ' + JSON.stringify(flags).slice(0, 800)).to.be.empty;",
+                  "  pm.expect(ends, 'one empty end part closes the call').to.equal(1);",
+                  "  var paths = pieces.map(function (p) { return p.jsonPath; });",
+                  "  pm.expect(paths, 'the dotted key is bracketed: ' + JSON.stringify(paths)).to.include(\"$.labels['service.name']\");",
+                  "  pm.expect(paths, 'a hyphenated key is bracketed too: ' + JSON.stringify(paths)).to.include(\"$.labels['team-name']\");",
+                  "  pm.expect(paths, 'no dot form for a key that is not a plain name: ' + JSON.stringify(paths)).to.not.include('$.labels.team-name');",
+                  "  pm.expect(paths, 'no dot-form path splits the key: ' + JSON.stringify(paths)).to.not.include('$.labels.service.name');",
+                  "  function unescape(s) { return s.replace(/\\\\(.)/g, function (m, c) { return c === 'n' ? '\\n' : c === 't' ? '\\t' : c; }); }",
+                  "  var root = {};",
+                  "  pieces.forEach(function (p) {",
+                  "    var path = p.jsonPath, marker = null;",
+                  "    if (/\\[\\]$/.test(path)) { marker = '['; path = path.slice(0, -2); } else if (/\\{\\}$/.test(path)) { marker = '{'; path = path.slice(0, -2); }",
+                  "    var steps = [], re = /\\.([^.\\[{]+)|\\[(\\d+)\\]|\\['((?:[^'\\\\]|\\\\.)*)'\\]|\\[\"((?:[^\"\\\\]|\\\\.)*)\"\\]/g, m;",
+                  "    while ((m = re.exec(path)) !== null) {",
+                  "      if (m[1] !== undefined) { steps.push(m[1]); } else if (m[2] !== undefined) { steps.push(parseInt(m[2], 10)); } else { steps.push(unescape(m[3] !== undefined ? m[3] : m[4])); }",
+                  "    }",
+                  "    var cur = root, stop = marker ? steps.length : steps.length - 1;",
+                  "    for (var i = 0; i < stop; i++) {",
+                  "      var next = i + 1 < steps.length ? steps[i + 1] : null;",
+                  "      if (cur[steps[i]] === undefined || cur[steps[i]] === null) { cur[steps[i]] = (next !== null ? typeof next === 'number' : marker === '[') ? [] : {}; }",
+                  "      cur = cur[steps[i]];",
+                  "    }",
+                  "    if (marker) { return; }",
+                  "    var last = steps[steps.length - 1];",
+                  "    if ('stringValue' in p) { cur[last] = (typeof cur[last] === 'string' ? cur[last] : '') + p.stringValue; }",
+                  "    else if ('numberValue' in p) { cur[last] = p.numberValue; }",
+                  "    else if ('boolValue' in p) { cur[last] = p.boolValue; }",
+                  "    else { cur[last] = null; }",
+                  "  });",
+                  "  pm.expect(root.labels, 'labels: ' + JSON.stringify(root)).to.be.an('object');",
+                  "  pm.expect(root.labels['service.name'], 'the literal key survives: ' + JSON.stringify(root)).to.equal('checkout');",
+                  "  pm.expect(root.labels['team-name'], 'the hyphenated key survives: ' + JSON.stringify(root)).to.equal('payments');",
+                  "  pm.expect(root.labels.service, 'no nested object from a split key').to.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Call create_alert with title 'High latency' and labels service.name=checkout, team-name=payments and env=prod. Use those exact label keys.\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"create_alert\",\"description\":\"Create a monitoring alert.\",\"parametersJsonSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"labels\":{\"type\":\"object\",\"description\":\"Label key/value pairs, keys exactly as given.\",\"additionalProperties\":{\"type\":\"string\"}}},\"required\":[\"title\",\"labels\"]}}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[\"create_alert\"],\"streamFunctionCallArguments\":true}},\"generationConfig\":{\"maxOutputTokens\":512}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/openai/gpt-4o-mini:streamGenerateContent?alt=sse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "openai/gpt-4o-mini:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "deepseek/deepseek-v4-flash /genai streamGenerateContent with streamFunctionCallArguments set: a call cut off by maxOutputTokens gets no end part - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a call the token limit cut off streams its pieces but never claims to be finished', function () {",
+                  "  var body = pm.response.text();",
+                  "  var flags = [];",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var starts = [], pieces = [], ends = 0, whole = 0, finishes = [];",
+                  "  body.split(/\\r?\\n/).forEach(function (line) {",
+                  "    if (line.indexOf('data:') !== 0) { return; }",
+                  "    var chunk = JSON.parse(line.slice(5).trim());",
+                  "    pm.expect(chunk.error, 'SSE error: ' + JSON.stringify(chunk.error)).to.be.undefined;",
+                  "    (chunk.candidates || []).forEach(function (c) {",
+                  "      if (c.finishReason) { finishes.push(c.finishReason); }",
+                  "      ((c.content && c.content.parts) || []).forEach(function (p) {",
+                  "        var fc = p.functionCall;",
+                  "        if (!fc) { return; }",
+                  "        if (!!(fc.name || fc.partialArgs) !== (fc.willContinue === true)) { flags.push(fc); }",
+                  "        if (fc.args !== undefined) { whole++; }",
+                  "        if (fc.name) { starts.push(p); }",
+                  "        if (fc.partialArgs) { pieces = pieces.concat(fc.partialArgs); }",
+                  "        if (!fc.name && !fc.partialArgs) { ends++; }",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "  pm.expect(finishes[finishes.length - 1], 'the token limit ends the stream: ' + body.slice(-1500)).to.equal('MAX_TOKENS');",
+                  "  pm.expect(starts, 'want one start part: ' + body.slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(starts[0].functionCall.name, 'function name').to.equal('write_file');",
+                  "  pm.expect(whole, 'a streamed call never carries whole args').to.equal(0);",
+                  "  pm.expect(flags, 'willContinue is true on the start and every argument part, and not on the end part: ' + JSON.stringify(flags).slice(0, 800)).to.be.empty;",
+                  "  pm.expect(pieces.length, 'the arguments that arrived go out as pieces').to.be.above(0);",
+                  "  pm.expect(ends, 'a cut-off call gets no end part: ' + body.slice(-1500)).to.equal(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Call write_file with path notes.md and content set to a markdown note of at least 300 words about how HTTP caching works.\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[\"write_file\"],\"streamFunctionCallArguments\":true}},\"generationConfig\":{\"maxOutputTokens\":48}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/deepseek/deepseek-v4-flash:streamGenerateContent?alt=sse",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "deepseek/deepseek-v4-flash:streamGenerateContent"
+              ],
+              "query": [
+                {
+                  "key": "alt",
+                  "value": "sse"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai/gpt-4o-mini /genai generateContent replaying a streamed call cut off before its end part leaves the call out - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a replayed call that never got its end part is left out, so the next turn goes through', function () {",
+                  "  pm.expect(pm.response.code, 'replay rejected: ' + pm.response.text().slice(0, 2000)).to.equal(200);",
+                  "  var json = pm.response.json();",
+                  "  pm.expect(json.candidates, 'candidates: ' + pm.response.text().slice(0, 1500)).to.be.an('array').that.is.not.empty;",
+                  "  var parts = (json.candidates[0].content && json.candidates[0].content.parts) || [];",
+                  "  var text = parts.filter(function (p) { return typeof p.text === 'string' && p.text.length > 0; });",
+                  "  pm.expect(text.length, 'the reply carries text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Search for lighthouses near Portland.\"}]},{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"search\",\"id\":\"call_cut\",\"willContinue\":true}}]},{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"partialArgs\":[{\"jsonPath\":\"$.q\",\"stringValue\":\"light\",\"willContinue\":true}],\"willContinue\":true}}]},{\"role\":\"user\",\"parts\":[{\"text\":\"Never mind the search. Reply with just the word hello.\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"search\",\"description\":\"Search the web\",\"parameters\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]}}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"NONE\"}},\"generationConfig\":{\"maxOutputTokens\":64}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/openai/gpt-4o-mini:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "openai/gpt-4o-mini:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai/gpt-4o-mini /genai generateContent replaying a streamed call with model text before its end part keeps the call - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a replayed call that model text interrupts is kept, so its function response still has its call', function () {",
+                  "  pm.expect(pm.response.code, 'replay rejected: ' + pm.response.text().slice(0, 2000)).to.equal(200);",
+                  "  var json = pm.response.json();",
+                  "  pm.expect(json.candidates, 'candidates: ' + pm.response.text().slice(0, 1500)).to.be.an('array').that.is.not.empty;",
+                  "  var parts = (json.candidates[0].content && json.candidates[0].content.parts) || [];",
+                  "  var text = parts.filter(function (p) { return typeof p.text === 'string' && p.text.length > 0; });",
+                  "  pm.expect(text.length, 'the reply carries text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Search for lighthouses near Portland.\"}]},{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"search\",\"id\":\"call_mid\",\"willContinue\":true}}]},{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"partialArgs\":[{\"jsonPath\":\"$.q\",\"stringValue\":\"lighthouses Portland\",\"willContinue\":true}],\"willContinue\":true}}]},{\"role\":\"model\",\"parts\":[{\"text\":\"Searching now.\"}]},{\"role\":\"model\",\"parts\":[{\"functionCall\":{}}]},{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":\"search\",\"id\":\"call_mid\",\"response\":{\"results\":[\"Portland Head Light\"]}}}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"search\",\"description\":\"Search the web\",\"parameters\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]}}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"NONE\"}},\"generationConfig\":{\"maxOutputTokens\":64}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/openai/gpt-4o-mini:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "openai/gpt-4o-mini:generateContent"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai/gpt-4o-mini /genai generateContent replaying a cut-off streamed call followed by model text still leaves the call out - streamed tool arguments - #9265",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('model text after a cut-off call does not complete it, so the call is left out and the next turn goes through', function () {",
+                  "  pm.expect(pm.response.code, 'replay rejected: ' + pm.response.text().slice(0, 2000)).to.equal(200);",
+                  "  var json = pm.response.json();",
+                  "  pm.expect(json.candidates, 'candidates: ' + pm.response.text().slice(0, 1500)).to.be.an('array').that.is.not.empty;",
+                  "  var parts = (json.candidates[0].content && json.candidates[0].content.parts) || [];",
+                  "  var text = parts.filter(function (p) { return typeof p.text === 'string' && p.text.length > 0; });",
+                  "  pm.expect(text.length, 'the reply carries text: ' + pm.response.text().slice(0, 1500)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Search for lighthouses near Portland.\"}]},{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"search\",\"id\":\"call_cut_text\",\"willContinue\":true}}]},{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"partialArgs\":[{\"jsonPath\":\"$.q\",\"stringValue\":\"light\",\"willContinue\":true}],\"willContinue\":true}}]},{\"role\":\"model\",\"parts\":[{\"text\":\"Searching now.\"}]},{\"role\":\"user\",\"parts\":[{\"text\":\"Never mind the search. Reply with just the word hello.\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"search\",\"description\":\"Search the web\",\"parameters\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]}}]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"NONE\"}},\"generationConfig\":{\"maxOutputTokens\":64}}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/openai/gpt-4o-mini:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "openai/gpt-4o-mini:generateContent"
+              ]
+            }
+          }
         }
       ]
     }

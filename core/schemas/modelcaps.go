@@ -786,6 +786,15 @@ func (c ModelCaps) SupportsEagerInputStreaming(fallback bool) bool {
 	return fallback
 }
 
+// SupportsStreamFunctionCallArguments reports whether the model streams function call
+// arguments when asked (Vertex Gemini toolConfig.functionCallingConfig.streamFunctionCallArguments).
+func (c ModelCaps) SupportsStreamFunctionCallArguments(fallback bool) bool {
+	if c.record != nil && c.record.SupportsStreamFunctionCallArgs != nil {
+		return *c.record.SupportsStreamFunctionCallArgs
+	}
+	return fallback
+}
+
 // SupportsInterleavedThinking reports whether the model accepts interleaved
 // thinking between tool calls.
 func (c ModelCaps) SupportsInterleavedThinking(fallback bool) bool {
