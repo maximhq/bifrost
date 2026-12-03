@@ -634,6 +634,11 @@ Each listed row has a `kind` of `connection` or `sign_in`, and `can_reconnect` a
 Connecting from the dashboard's **Home** tab before a first call is a Bifrost Enterprise feature. `POST /api/agents/connections/connect` needs a signed-in user who may call the agent; OSS grants agents to virtual keys only, so on OSS it answers `403` without a signed-in user and `404` otherwise. Virtual-key callers sign in through the link in the error.
 </Note>
 
+### Things to know
+
+- **Permissions (Enterprise).** Listing connections, connecting and reconnecting need **Agent Gateway** View; re-registering an agent's client needs **Agent Gateway** Update; revoking another user's connection needs **Agent Gateway** Delete. A role sees the connections its data access covers.
+- **Clusters.** Upgrade every node before registering a per-user OAuth agent. A node running an older version does not know the type and fails every call to that agent. Its MCP access reconciles also mark agent connections as needing a new sign-in, which callers then have to do again.
+
 <span id="forward-bifrost-authentication" />
 
 ## Forward the caller's Bifrost authentication
