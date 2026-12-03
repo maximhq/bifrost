@@ -572,7 +572,7 @@ Bifrost picks the name in this order:
 
 The description comes from the catalog `description` attribute first, then from the provider.
 
-To set them, open **Model Catalog**, pick the model and click **Edit Model Attributes**. Fill in **Description**, and add a row under **Other Attributes** with the key `display_name` for a custom name. You can also write both through the API:
+To set them, open **Model Catalog**, pick the model and click **Edit Model Attributes**. Fill in **Description**, and add a row under **Other Attributes** with the key `display_name` for a custom name. You can also write both through the API. `PUT /api/models/catalog` replaces the model's whole `additional_attributes` map, so include every attribute you want to keep, such as existing tags, in the request:
 
 ```bash
 curl -X PUT http://localhost:8080/api/models/catalog \
@@ -589,7 +589,7 @@ curl -X PUT http://localhost:8080/api/models/catalog \
 
 Bifrost reloads the catalog after each save, so the next `/v1/models` call returns the new values. Claude Code caches the list in `~/.claude/cache/gateway-models.json` and refreshes it at startup, so restart Claude Code to see a change.
 
-Attributes are stored per provider. When several providers serve the same model ID, Bifrost returns one row for that ID and uses the best name and the first description it finds, so setting them on one provider is enough.
+Attributes are stored per provider. When several providers serve the same model ID, Bifrost returns one row for that ID. A catalog `display_name` or `description` on any of those providers beats the provider-reported values, so setting them on one provider is enough. If you set different values on two providers, the one listed first wins, so keep them the same or set them on one provider only.
 
 ## Auto mode classifier compatibility
 

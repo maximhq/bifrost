@@ -41,6 +41,7 @@ func (response *AnthropicListModelsResponse) ToBifrostListModelsResponse(provide
 	included := make(map[string]bool)
 
 	for _, model := range response.Data {
+		description := nonEmptyPtr(model.Description)
 		for _, result := range pipeline.FilterModel(model.ID) {
 			resolvedKey := strings.ToLower(result.ResolvedID)
 			if included[resolvedKey] {
@@ -49,6 +50,7 @@ func (response *AnthropicListModelsResponse) ToBifrostListModelsResponse(provide
 			entry := schemas.Model{
 				ID:              string(providerKey) + "/" + result.ResolvedID,
 				Name:            schemas.Ptr(model.DisplayName),
+				Description:     description,
 				Created:         schemas.Ptr(model.CreatedAt.Unix()),
 				MaxInputTokens:  model.MaxInputTokens,
 				MaxOutputTokens: model.MaxTokens,
@@ -89,18 +91,20 @@ func ToAnthropicListModelsResponse(response *schemas.BifrostListModelsResponse) 
 	// The provider prefix is stripped, so several providers can serve the same id; keep one row per id.
 	indexByID := make(map[string]int, len(response.Data))
 	nameRanks := make([]int, 0, len(response.Data))
+	descRanks := make([]int, 0, len(response.Data))
 	for _, model := range response.Data {
 		_, modelID := schemas.ParseModelString(model.ID, schemas.Anthropic)
 		displayName, nameRank := listModelDisplayName(&model, modelID)
-		description := listModelDescription(&model)
+		description, descRank := listModelDescription(&model)
 		if i, ok := indexByID[modelID]; ok {
 			existing := &anthropicResponse.Data[i]
 			if nameRank > nameRanks[i] {
 				existing.DisplayName = displayName
 				nameRanks[i] = nameRank
 			}
-			if existing.Description == "" {
+			if descRank > descRanks[i] {
 				existing.Description = description
+				descRanks[i] = descRank
 			}
 			continue
 		}
@@ -118,6 +122,7 @@ func ToAnthropicListModelsResponse(response *schemas.BifrostListModelsResponse) 
 		}
 		indexByID[modelID] = len(anthropicResponse.Data)
 		nameRanks = append(nameRanks, nameRank)
+		descRanks = append(descRanks, descRank)
 		anthropicResponse.Data = append(anthropicResponse.Data, anthropicModel)
 	}
 
@@ -134,7 +139,7 @@ func listModelDisplayName(model *schemas.Model, modelID string) (string, int) {
 		reported = strings.TrimSpace(*model.Name)
 	}
 	// Names generated from the id ("Claude Fable 5 1") lose to the catalog name ("Claude Fable 5.1").
-	generated := reported == "" || reported == modelID || reported == providerUtils.ToDisplayName(modelID)
+	generated := reported == "" || reported == modelID || nameGeneratedFromID(reported, modelID)
 	if !generated {
 		return reported, 2
 	}
@@ -144,15 +149,44 @@ func listModelDisplayName(model *schemas.Model, modelID string) (string, int) {
 	return reported, 0
 }
 
-// listModelDescription prefers the catalog description attribute over a provider-reported one.
-func listModelDescription(model *schemas.Model) string {
+// nameGeneratedFromID reports whether name is the id's tokens split on "-" or "_" and joined with spaces (what ToDisplayName produces), without allocating.
+func nameGeneratedFromID(name, id string) bool {
+	isSep := func(c byte) bool { return c == '-' || c == '_' }
+	i, j := 0, 0
+	for {
+		for i < len(id) && isSep(id[i]) {
+			i++
+		}
+		for j < len(name) && name[j] == ' ' {
+			j++
+		}
+		if i == len(id) || j == len(name) {
+			return i == len(id) && j == len(name)
+		}
+		si, sj := i, j
+		for i < len(id) && !isSep(id[i]) {
+			i++
+		}
+		for j < len(name) && name[j] != ' ' {
+			j++
+		}
+		if !strings.EqualFold(id[si:i], name[sj:j]) {
+			return false
+		}
+	}
+}
+
+// listModelDescription prefers the catalog description attribute over a provider-reported one; higher rank wins on duplicates.
+func listModelDescription(model *schemas.Model) (string, int) {
 	if desc := strings.TrimSpace(model.AdditionalAttributes["description"]); desc != "" {
-		return desc
+		return desc, 2
 	}
 	if model.Description != nil {
-		return strings.TrimSpace(*model.Description)
+		if desc := strings.TrimSpace(*model.Description); desc != "" {
+			return desc, 1
+		}
 	}
-	return ""
+	return "", 0
 }
 
 // ToBifrostModelRetrieveResponse converts an Anthropic model object to a Bifrost model retrieve response
@@ -165,10 +199,19 @@ func (model *AnthropicModel) ToBifrostModelRetrieveResponse(providerKey schemas.
 		Model: schemas.Model{
 			ID:              string(providerKey) + "/" + model.ID,
 			Name:            schemas.Ptr(model.DisplayName),
+			Description:     nonEmptyPtr(model.Description),
 			Created:         schemas.Ptr(model.CreatedAt.Unix()),
 			MaxInputTokens:  model.MaxInputTokens,
 			MaxOutputTokens: model.MaxTokens,
 			ProviderExtra:   model.Capabilities,
 		},
 	}
+}
+
+// nonEmptyPtr returns the trimmed string as a pointer, or nil when it is blank.
+func nonEmptyPtr(s string) *string {
+	if s = strings.TrimSpace(s); s == "" {
+		return nil
+	}
+	return &s
 }
