@@ -3,19 +3,35 @@ import {
 	tokenExchangeProfileFormValues,
 	tokenExchangeUpdatePayload,
 } from "@/components/tokenExchange/tokenExchangeFields";
-import { Form } from "@/components/ui/form";
+import { OAuthAdvancedFields } from "@/components/oauth/oauthAdvancedFields";
+import {
+	AlertDialog,
+	AlertDialogAction,
+	AlertDialogCancel,
+	AlertDialogContent,
+	AlertDialogDescription,
+	AlertDialogFooter,
+	AlertDialogHeader,
+	AlertDialogTitle,
+	AlertDialogTrigger,
+} from "@/components/ui/alertDialog";
+import { Button } from "@/components/ui/button";
+import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { HeadersTable } from "@/components/ui/headersTable";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { SecretVarInput } from "@/components/ui/secretVarInput";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import type { AgentAuthType, AgentOAuthConfig, AgentTLSConfig, AgentUpstreamAuth } from "@/lib/types/agents";
+import type { AgentAuthType, AgentOAuthConfig, AgentPerUserOAuthConfig, AgentTLSConfig, AgentUpstreamAuth } from "@/lib/types/agents";
 import type { TokenExchangeConfig } from "@/lib/types/mcp";
-import { type AgentTokenExchangeForm, type SecretVar } from "@/lib/types/schemas";
+import { type AgentPerUserOAuthForm, type AgentTokenExchangeForm, type SecretVar } from "@/lib/types/schemas";
 import { parseArrayFromText } from "@/lib/utils/array";
+import { useToast } from "@/hooks/use-toast";
+import { getErrorMessage } from "@/lib/store";
+import { useReregisterAgentOAuthClientMutation } from "@/lib/store/apis/agentsApi";
 import type { ParseKeys, TFunction } from "i18next";
-import { Info } from "lucide-react";
+import { Info, RotateCcw } from "lucide-react";
 import { type UseFormReturn, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 
@@ -27,6 +43,7 @@ const AUTH_TYPE_LABEL_KEYS: Record<AgentAuthType, ParseKeys<"observability">> = 
 	headers: "agentGateway.authFields.typeHeaders",
 	oauth: "agentGateway.authFields.typeOauth",
 	token_exchange: "agentGateway.authFields.typeTokenExchange",
+	per_user_oauth: "agentGateway.authFields.typePerUserOAuth",
 };
 
 export function hasTLS(tls?: AgentTLSConfig): boolean {
@@ -49,6 +66,7 @@ export function normalizeAuth(auth: AgentUpstreamAuth): AgentUpstreamAuth | unde
 		headers: Object.keys(auth.headers ?? {}).length ? auth.headers : undefined,
 		oauth: auth.type === "oauth" ? auth.oauth : undefined,
 		token_exchange: auth.type === "token_exchange" ? auth.token_exchange : undefined,
+		per_user_oauth: auth.type === "per_user_oauth" ? auth.per_user_oauth : undefined,
 		security_schemes: auth.security_schemes?.length ? auth.security_schemes : undefined,
 		advanced: auth.advanced || undefined,
 		tls,
@@ -216,9 +234,215 @@ export function offersTokenExchange(auth: AgentUpstreamAuth, isEnterprise: boole
 	return (isEnterprise && idpConfigured) || auth.type === "token_exchange";
 }
 
-/** canForwardedCredentialOverrideAuth is false for token exchange: the caller's identity-provider token must never reach the agent. */
+/**
+ * canForwardedCredentialOverrideAuth is false for the caller-bound types: the caller's
+ * identity-provider token must never reach the agent, and a per-user OAuth agent always
+ * receives the token its caller signed in with.
+ */
 export function canForwardedCredentialOverrideAuth(auth: AgentUpstreamAuth): boolean {
-	return auth.type !== "token_exchange";
+	return auth.type !== "token_exchange" && auth.type !== "per_user_oauth";
+}
+
+/** agentPerUserOAuthFormValues seeds the per-user OAuth form from a stored config, whose secrets arrive masked. */
+export function agentPerUserOAuthFormValues(config?: AgentPerUserOAuthConfig): AgentPerUserOAuthForm {
+	return {
+		per_user_oauth: {
+			authorization_server_metadata_url: config?.authorization_server_metadata_url ?? "",
+			authorize_url: config?.authorize_url ?? "",
+			token_url: config?.token_url ?? "",
+			registration_url: config?.registration_url ?? "",
+			resource: config?.resource ?? "",
+			client_id: config?.client_id ?? emptySecret(),
+			client_secret: config?.client_secret ?? emptySecret(),
+			use_client_metadata_document: config?.use_client_metadata_document ?? false,
+		},
+	};
+}
+
+/**
+ * agentPerUserOAuthPayload returns the per_user_oauth block of runtime_auth, with
+ * empty fields left out. The server replaces runtime_auth whole; masked secrets sent
+ * back as received keep their stored values.
+ */
+export function agentPerUserOAuthPayload(values: AgentPerUserOAuthForm, scopesText: string): AgentPerUserOAuthConfig {
+	const config = values.per_user_oauth;
+	const text = (value?: string) => value?.trim() || undefined;
+	const secret = (value?: SecretVar) => (value?.value || value?.ref ? value : undefined);
+	const scopes = parseArrayFromText(scopesText);
+	// With the client metadata document, the document's URL is the client ID and there is no secret.
+	const viaClientMetadataDocument = config.use_client_metadata_document === true;
+	return {
+		authorization_server_metadata_url: text(config.authorization_server_metadata_url),
+		authorize_url: text(config.authorize_url),
+		token_url: text(config.token_url),
+		registration_url: text(config.registration_url),
+		resource: text(config.resource),
+		client_id: viaClientMetadataDocument ? undefined : secret(config.client_id),
+		client_secret: viaClientMetadataDocument ? undefined : secret(config.client_secret),
+		scopes: scopes.length ? scopes : undefined,
+		use_client_metadata_document: viaClientMetadataDocument || undefined,
+	};
+}
+
+/**
+ * AgentOAuthReregister resets a per_user_oauth agent's prepared OAuth client after a
+ * confirmation: its pending sign-ins end and every caller signs in again.
+ */
+export function AgentOAuthReregister({ agentName }: { agentName: string }) {
+	const { t } = useTranslation("observability");
+	const { t: tCommon } = useTranslation("common");
+	const { toast } = useToast();
+	const [reregister, { isLoading }] = useReregisterAgentOAuthClientMutation();
+	const confirm = async () => {
+		try {
+			await reregister(agentName).unwrap();
+			toast({ title: t("agentGateway.authFields.perUserOAuthReregistered") });
+		} catch (error) {
+			toast({
+				title: t("agentGateway.authFields.perUserOAuthReregisterFailed"),
+				description: getErrorMessage(error),
+				variant: "destructive",
+			});
+		}
+	};
+	return (
+		<div className="flex items-center justify-between gap-4 rounded-md border p-3">
+			<div className="space-y-0.5">
+				<p className="text-sm font-medium">{t("agentGateway.authFields.perUserOAuthReregister")}</p>
+				<p className="text-muted-foreground text-xs">{t("agentGateway.authFields.perUserOAuthReregisterHelp")}</p>
+			</div>
+			<AlertDialog>
+				<AlertDialogTrigger asChild>
+					<Button type="button" variant="outline" size="sm" disabled={isLoading} data-testid="agent-runtime-per-user-oauth-reregister">
+						<RotateCcw className="h-4 w-4" />
+						{t("agentGateway.authFields.perUserOAuthReregisterAction")}
+					</Button>
+				</AlertDialogTrigger>
+				<AlertDialogContent>
+					<AlertDialogHeader>
+						<AlertDialogTitle>{t("agentGateway.authFields.perUserOAuthReregisterTitle", { name: agentName })}</AlertDialogTitle>
+						<AlertDialogDescription>{t("agentGateway.authFields.perUserOAuthReregisterConfirm")}</AlertDialogDescription>
+					</AlertDialogHeader>
+					<AlertDialogFooter>
+						<AlertDialogCancel>{tCommon("cancel")}</AlertDialogCancel>
+						<AlertDialogAction onClick={confirm} data-testid="agent-runtime-per-user-oauth-reregister-confirm">
+							{t("agentGateway.authFields.perUserOAuthReregisterAction")}
+						</AlertDialogAction>
+					</AlertDialogFooter>
+				</AlertDialogContent>
+			</AlertDialog>
+		</div>
+	);
+}
+
+/**
+ * AgentPerUserOAuthFields edits how each caller signs in at the agent's authorization
+ * server, and shows the redirect URI and client document to register Bifrost with it.
+ */
+export function AgentPerUserOAuthFields({
+	form,
+	scopesText,
+	onScopesTextChange,
+	externalBaseUrl,
+	showReauthWarning = false,
+	disabled,
+}: {
+	form: UseFormReturn<AgentPerUserOAuthForm>;
+	scopesText: string;
+	onScopesTextChange: (value: string) => void;
+	/** a2a_external_client_url, or empty when it is not set. */
+	externalBaseUrl: string;
+	/** Warns that saving the edited block asks every caller to sign in again. */
+	showReauthWarning?: boolean;
+	disabled?: boolean;
+}) {
+	const { t } = useTranslation("observability");
+	const testIdPrefix = "agent-runtime-per-user-oauth";
+	return (
+		<Form {...form}>
+			<div className="space-y-4">
+				<p className="text-muted-foreground text-sm">{t("agentGateway.authFields.perUserOAuthDesc")}</p>
+				{showReauthWarning && (
+					<div
+						className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800"
+						data-testid={`${testIdPrefix}-reauth-warning`}
+					>
+						<Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+						<p>{t("agentGateway.authFields.perUserOAuthReauthWarning")}</p>
+					</div>
+				)}
+				{externalBaseUrl ? (
+					<div className="bg-muted/40 space-y-2 rounded-md border p-3 text-xs" data-testid={`${testIdPrefix}-registration`}>
+						<p className="text-muted-foreground">{t("agentGateway.authFields.perUserOAuthRegisterHelp")}</p>
+						<div className="flex flex-col gap-0.5">
+							<span className="font-medium">{t("agentGateway.authFields.perUserOAuthRedirectUri")}</span>
+							<code className="break-all" data-testid={`${testIdPrefix}-redirect-uri`}>
+								{externalBaseUrl}/api/oauth/callback
+							</code>
+						</div>
+						<div className="flex flex-col gap-0.5">
+							<span className="font-medium">{t("agentGateway.authFields.perUserOAuthClientDocument")}</span>
+							<code className="break-all">{externalBaseUrl}/api/oauth/agent-client-metadata.json</code>
+						</div>
+					</div>
+				) : (
+					<div
+						className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800"
+						data-testid={`${testIdPrefix}-no-external-url`}
+					>
+						<Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+						<p>{t("agentGateway.authFields.perUserOAuthNoExternalUrl")}</p>
+					</div>
+				)}
+				<FormField
+					control={form.control}
+					name="per_user_oauth.authorization_server_metadata_url"
+					render={({ field }) => (
+						<FormItem className="flex flex-col gap-2">
+							<FormLabel>{t("agentGateway.authFields.perUserOAuthMetadataUrl")}</FormLabel>
+							<FormControl>
+								<Input
+									{...field}
+									value={field.value ?? ""}
+									disabled={disabled}
+									placeholder="https://auth.example.com/.well-known/oauth-authorization-server" // i18n-ignore: example URL
+									data-testid={`${testIdPrefix}-metadata-url-input`}
+								/>
+							</FormControl>
+							<p className="text-muted-foreground text-xs">{t("agentGateway.authFields.perUserOAuthMetadataUrlHelp")}</p>
+							<FormMessage />
+						</FormItem>
+					)}
+				/>
+				<OAuthAdvancedFields
+					control={form.control}
+					fieldPrefix="per_user_oauth"
+					disabled={disabled}
+					scopesRaw={scopesText}
+					onScopesRawChange={onScopesTextChange}
+					scopesLabel={t("agentGateway.authFields.scopes")}
+					scopesTestId={`${testIdPrefix}-scopes-input`}
+					resource={{ mode: "field" }}
+					resourceLabel={t("agentGateway.authFields.resource")}
+					resourceTestId={`${testIdPrefix}-resource-input`}
+					clientIdLabel={t("agentGateway.authFields.clientId")}
+					clientIdPlaceholder={t("agentGateway.authFields.perUserOAuthClientIdPlaceholder")}
+					clientIdHelperText={t("agentGateway.authFields.perUserOAuthClientIdHelp")}
+					clientIdTestId={`${testIdPrefix}-client-id-input`}
+					clientSecretLabel={t("agentGateway.authFields.clientSecret")}
+					clientSecretPlaceholder={t("agentGateway.authFields.clientSecretPlaceholder")}
+					clientSecretTestId={`${testIdPrefix}-client-secret-input`}
+					authorizeUrlLabel={t("agentGateway.authFields.perUserOAuthAuthorizeUrl")}
+					authorizeUrlTestId={`${testIdPrefix}-authorize-url-input`}
+					tokenUrlLabel={t("agentGateway.authFields.tokenUrl")}
+					tokenUrlTestId={`${testIdPrefix}-token-url-input`}
+					registrationUrlLabel={t("agentGateway.authFields.perUserOAuthRegistrationUrl")}
+					registrationUrlTestId={`${testIdPrefix}-registration-url-input`}
+					clientMetadataDocumentTestId={`${testIdPrefix}-client-metadata-document-switch`}
+				/>
+			</div>
+		</Form>
+	);
 }
 
 export function AgentTokenExchangeFields({
@@ -304,6 +528,7 @@ export function AuthFields({
 	disabled = false,
 	requiredHeaderKeys = [],
 	tokenExchangeFields,
+	perUserOAuthFields,
 	testIdPrefix,
 }: {
 	value: AgentUpstreamAuth;
@@ -313,6 +538,8 @@ export function AuthFields({
 	requiredHeaderKeys?: string[];
 	/** Fields of the token_exchange type; the type is offered only when they are given. */
 	tokenExchangeFields?: React.ReactNode;
+	/** Fields of the per_user_oauth type; the type is offered only when they are given. */
+	perUserOAuthFields?: React.ReactNode;
 	testIdPrefix?: string;
 }) {
 	const { t } = useTranslation("observability");
@@ -343,6 +570,11 @@ export function AuthFields({
 						<SelectItem value="oauth" data-testid={testIdPrefix && `${testIdPrefix}-type-option-oauth`}>
 							{t("agentGateway.authFields.typeOauthClientCredentials")}
 						</SelectItem>
+						{perUserOAuthFields && (
+							<SelectItem value="per_user_oauth" data-testid={testIdPrefix && `${testIdPrefix}-type-option-per_user_oauth`}>
+								{t(AUTH_TYPE_LABEL_KEYS.per_user_oauth)}
+							</SelectItem>
+						)}
 						{tokenExchangeFields && (
 							<SelectItem value="token_exchange" data-testid={testIdPrefix && `${testIdPrefix}-type-option-token_exchange`}>
 								{t(AUTH_TYPE_LABEL_KEYS.token_exchange)}
@@ -390,6 +622,7 @@ export function AuthFields({
 				</div>
 			)}
 			{value.type === "token_exchange" && tokenExchangeFields}
+			{value.type === "per_user_oauth" && perUserOAuthFields}
 		</fieldset>
 	);
 }

@@ -19,10 +19,18 @@ import { useIdentityProviderStatus } from "@/hooks/useIdentityProviderStatus";
 import { IS_ENTERPRISE } from "@/lib/constants/config";
 import { getErrorMessage, useGetCoreConfigQuery, useGetVirtualKeysQuery } from "@/lib/store";
 import { useCreateAgentMutation, useInspectAgentCardMutation, useUpdateAgentMutation } from "@/lib/store/apis/agentsApi";
-import type { AgentRegistrationView, AgentSecurityScheme, AgentUpstreamAuth, InspectAgentCardResponse } from "@/lib/types/agents";
+import type {
+	AgentPerUserOAuthConfig,
+	AgentRegistrationView,
+	AgentSecurityScheme,
+	AgentUpstreamAuth,
+	InspectAgentCardResponse,
+} from "@/lib/types/agents";
 import type { TokenExchangeConfig } from "@/lib/types/mcp";
 import {
+	type AgentPerUserOAuthForm,
 	type AgentTokenExchangeForm,
+	agentPerUserOAuthFormSchema,
 	agentTokenExchangeFormSchema,
 	resourceCredentialResendMessage,
 	resourceCredentialResendRequired,
@@ -36,9 +44,13 @@ import { useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
 import {
+	AgentOAuthReregister,
+	AgentPerUserOAuthFields,
 	AgentTokenExchangeFields,
 	AuthFields,
 	TLSFields,
+	agentPerUserOAuthFormValues,
+	agentPerUserOAuthPayload,
 	agentTokenExchangeFormValues,
 	agentTokenExchangePayload,
 	authSummary,
@@ -72,7 +84,8 @@ function headerName(scheme: AgentSecurityScheme): string | null {
 	return null;
 }
 
-function authForRequirement(result: InspectAgentCardResponse, index: number): AgentUpstreamAuth | null {
+/** authForRequirement maps the card's security requirement at index to runtime auth, or null when Bifrost cannot serve it. */
+export function authForRequirement(result: InspectAgentCardResponse, index: number): AgentUpstreamAuth | null {
 	const names = result.security_requirements[index] ?? [];
 	if (names.length === 0) return emptyAuth();
 	const schemes = names.map((name) => result.security_schemes.find((scheme) => scheme.name === name));
@@ -94,6 +107,22 @@ function authForRequirement(result: InspectAgentCardResponse, index: number): Ag
 	if (oauthSchemes.length && headers.length) return null;
 
 	const oauthScheme = oauthSchemes[0];
+	// Callers sign in themselves for an authorization-code or OpenID Connect scheme;
+	// any other OAuth scheme is served with Bifrost's own client credentials.
+	if (oauthScheme && (oauthScheme.type === "openIdConnect" || oauthScheme.flow === "authorization_code")) {
+		return {
+			...emptyAuth(),
+			type: "per_user_oauth",
+			per_user_oauth: {
+				authorization_server_metadata_url: oauthScheme.oauth2_metadata_url || oauthScheme.openid_connect_url,
+				authorize_url: oauthScheme.type === "oauth2" ? oauthScheme.authorization_url : undefined,
+				token_url: oauthScheme.token_url,
+				scopes: oauthScheme.scopes ?? [],
+			},
+			security_schemes: names,
+			tls: hasMutualTLS ? {} : undefined,
+		};
+	}
 	return {
 		...emptyAuth(),
 		type: oauthScheme ? "oauth" : headers.length ? "headers" : "none",
@@ -108,6 +137,29 @@ function authForRequirement(result: InspectAgentCardResponse, index: number): Ag
 			: undefined,
 		security_schemes: names,
 		tls: hasMutualTLS ? {} : undefined,
+	};
+}
+
+/**
+ * seededPerUserOAuth returns the per-user OAuth form filled from a card scheme: its
+ * endpoints and scopes replace the current ones as a set (empty where the card names
+ * none), while the client fields entered so far are kept.
+ */
+export function seededPerUserOAuth(
+	current: AgentPerUserOAuthForm,
+	fromCard: AgentPerUserOAuthConfig,
+): { values: AgentPerUserOAuthForm; scopesText: string } {
+	const seeded = agentPerUserOAuthFormValues(fromCard).per_user_oauth;
+	return {
+		values: {
+			per_user_oauth: {
+				...current.per_user_oauth,
+				authorization_server_metadata_url: seeded.authorization_server_metadata_url,
+				authorize_url: seeded.authorize_url,
+				token_url: seeded.token_url,
+			},
+		},
+		scopesText: (fromCard.scopes ?? []).join(", "),
 	};
 }
 
@@ -237,6 +289,19 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 	});
 	const storedTokenExchangeScopesText = (storedTokenExchange?.scopes ?? []).join(", ");
 	const [tokenExchangeScopesText, setTokenExchangeScopesText] = useState(storedTokenExchangeScopesText);
+	const storedPerUserOAuth = agent?.runtime_auth?.type === "per_user_oauth" ? agent.runtime_auth.per_user_oauth : undefined;
+	const perUserOAuthForm = useForm<AgentPerUserOAuthForm>({
+		resolver: zodResolver(agentPerUserOAuthFormSchema),
+		defaultValues: agentPerUserOAuthFormValues(storedPerUserOAuth),
+	});
+	const storedPerUserOAuthScopesText = (storedPerUserOAuth?.scopes ?? []).join(", ");
+	const [perUserOAuthScopesText, setPerUserOAuthScopesText] = useState(storedPerUserOAuthScopesText);
+	// Saving a changed block asks every caller to sign in again.
+	const perUserOAuthValues = perUserOAuthForm.watch();
+	const perUserOAuthEdited =
+		!!storedPerUserOAuth &&
+		JSON.stringify(agentPerUserOAuthPayload(perUserOAuthValues, perUserOAuthScopesText)) !==
+			JSON.stringify(agentPerUserOAuthPayload(agentPerUserOAuthFormValues(storedPerUserOAuth), storedPerUserOAuthScopesText));
 	const { idpConfigured, isEntraIdp } = useIdentityProviderStatus();
 	const overridesAuthAllowed = canForwardedCredentialOverrideAuth(runtimeAuth);
 	const [inspection, setInspection] = useState<InspectAgentCardResponse | null>(null);
@@ -286,6 +351,9 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 	const vkById = new Map((vksData?.virtual_keys ?? []).map((virtualKey) => [virtualKey.id, virtualKey]));
 	const { data: coreConfig } = useGetCoreConfigQuery({ fromDB: true });
 	const baseUrl = getExternalBaseUrl(coreConfig?.client_config, "a2a_external_client_url");
+	// Callers can sign in to a per_user_oauth agent only once the gateway's external URL is set.
+	const externalURL = coreConfig?.client_config?.a2a_external_client_url;
+	const externalURLConfigured = /^https?:\/\//i.test(externalURL?.value?.trim() ?? "");
 	const grpc = coreConfig?.agent_gateway
 		? {
 				baseDomain: coreConfig.agent_gateway.grpc_base_domain,
@@ -293,10 +361,19 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 			}
 		: undefined;
 
+	// seedPerUserOAuth takes the card scheme's endpoints and scopes as one set, so no
+	// endpoint of another scheme is kept, and keeps the client entered so far.
+	const seedPerUserOAuth = (fromCard: AgentPerUserOAuthConfig) => {
+		const seeded = seededPerUserOAuth(perUserOAuthForm.getValues(), fromCard);
+		perUserOAuthForm.reset(seeded.values, { keepDefaultValues: true });
+		setPerUserOAuthScopesText(seeded.scopesText);
+	};
+
 	const applyRequirement = (result: InspectAgentCardResponse, index: number) => {
 		setSelectedRequirement(index);
 		const next = authForRequirement(result, index);
 		if (!next) return;
+		if (next.per_user_oauth) seedPerUserOAuth(next.per_user_oauth);
 		setRuntimeAuth((current) => ({
 			...next,
 			headers: Object.fromEntries(
@@ -394,13 +471,21 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 			}
 			tokenExchange = agentTokenExchangePayload(values, tokenExchangeScopesText);
 		}
+		let perUserOAuth: AgentPerUserOAuthConfig | undefined;
+		if (runtimeAuth.type === "per_user_oauth") {
+			if (!(await perUserOAuthForm.trigger())) {
+				scrollTo(authRef);
+				return;
+			}
+			perUserOAuth = agentPerUserOAuthPayload(perUserOAuthForm.getValues(), perUserOAuthScopesText);
+		}
 		const payload = {
 			agent_card_url: agentCardUrl.trim(),
 			allow_by_default: allowByDefault,
 			forward_accepted_credential: forwardAcceptedCredential,
 			forward_accepted_credential_overrides_auth: forwardAcceptedCredentialOverridesAuth && overridesAuthAllowed,
 			discovery_auth: normalizeAuth(cardAuth),
-			runtime_auth: normalizeAuth({ ...runtimeAuth, advanced: manualMode, token_exchange: tokenExchange }),
+			runtime_auth: normalizeAuth({ ...runtimeAuth, advanced: manualMode, token_exchange: tokenExchange, per_user_oauth: perUserOAuth }),
 			virtual_key_ids: virtualKeyIds,
 			credential_origins: credentialOrigins.map((origin) => origin.value.trim()).filter(Boolean),
 			// An unchanged list is omitted on edit so the server keeps it as stored: the
@@ -599,6 +684,16 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 								disabled={authLocked}
 								requiredHeaderKeys={manualMode ? [] : requiredHeaderKeys}
 								testIdPrefix="agent-runtime-auth"
+								perUserOAuthFields={
+									<AgentPerUserOAuthFields
+										form={perUserOAuthForm}
+										scopesText={perUserOAuthScopesText}
+										onScopesTextChange={setPerUserOAuthScopesText}
+										externalBaseUrl={externalURLConfigured ? baseUrl : ""}
+										showReauthWarning={perUserOAuthEdited}
+										disabled={authLocked}
+									/>
+								}
 								tokenExchangeFields={
 									offersTokenExchange(runtimeAuth, IS_ENTERPRISE, idpConfigured) && (
 										<AgentTokenExchangeFields
@@ -612,6 +707,9 @@ export default function AgentSheet({ agent, onClose, onSaved }: AgentSheetProps)
 									)
 								}
 							/>
+						)}
+						{storedPerUserOAuth && agent && canSave && runtimeAuth.type === "per_user_oauth" && (
+							<AgentOAuthReregister agentName={agent.name} />
 						)}
 						<OptionGroup
 							title={t("agentGateway.sheet.tlsAndCerts")}

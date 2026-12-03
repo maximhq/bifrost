@@ -161,6 +161,9 @@ export interface MCPFlowDetail {
 	id: string;
 	flow_mode: AuthMode;
 	status: "pending" | "authorized" | "failed" | "expired";
+	// What the sign-in is for: an MCP client (mcp_client) or an Agent Gateway agent (agent_name).
+	upstream_kind?: "mcp_client" | "agent";
+	agent_name?: string;
 	mcp_client?: MCPClientSummary | null;
 	oauth_config_id: string;
 	user_id?: string | null;
