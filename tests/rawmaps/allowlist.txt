@@ -9,6 +9,7 @@
 
 syncmap	core	Bifrost.providerMutexes	core: OSS core cannot import livestore
 syncmap	core	Bifrost.requestQueues	core: OSS core cannot import livestore
+syncmap	core	Bifrost.responsesOnlyChatModels	core: OSS core cannot import livestore
 syncmap	core	Bifrost.retiredWorkerWaits	core: OSS core cannot import livestore
 syncmap	core	Bifrost.waitGroups	core: OSS core cannot import livestore
 lockedmap	core	PluginPipeline.postHookTimings	core: OSS core cannot import livestore
