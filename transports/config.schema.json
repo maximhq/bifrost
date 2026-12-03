@@ -5058,8 +5058,7 @@
                         "cloudflare",
                         "byteplus",
                         "baseten",
-                        "kimchi",
-                        "uncensoredlabs"
+                        "kimchi"
                       ]
                     },
                     "embedding_model": {
