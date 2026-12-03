@@ -177,7 +177,40 @@ function routeHeaderLines(step, jsNameOf) {
   return lines;
 }
 
+// A streamed route whose deadline passes after the stream started: the response keeps its 200 as an
+// event stream, carries at least one content frame, and ends with a request_timed_out error frame
+// after that content and no [DONE], so the partial output does not read as a complete answer.
+function streamCutAssertLines(step) {
+  const lines = [
+    "if (pm.response.code !== 200) { throw new Error('stream status ' + pm.response.code + ' body ' + pm.response.text()); }",
+    "var ct = pm.response.headers.get('content-type') || '';",
+    "if (ct.indexOf('text/event-stream') < 0) { throw new Error('content-type=' + ct + ' body ' + pm.response.text()); }",
+    "var txt = pm.response.text() || '';",
+    "var frames = txt.split('\\n').filter(function (l) { return l.indexOf('data:') === 0; }).map(function (l) { return l.slice(5).trim(); });",
+    "var firstContent = -1, timeoutAt = -1, done = 0;",
+    "frames.forEach(function (p, i) {",
+    "  if (p === '[DONE]') { done++; return; }",
+    "  var c = null; try { c = JSON.parse(p); } catch (e) { return; }",
+    "  if (c && c.error && c.error.type === 'request_timed_out') { if (timeoutAt < 0) { timeoutAt = i; } return; }",
+    "  var d = c && c.choices && c.choices[0] && c.choices[0].delta;",
+    "  if (firstContent < 0 && d && typeof d.content === 'string' && d.content.length > 0) { firstContent = i; }",
+    "});",
+    "if (firstContent < 0) { throw new Error('no content frame before the deadline: ' + txt.slice(0, 600)); }",
+    "if (timeoutAt < 0) { throw new Error('no request_timed_out frame: ' + txt.slice(-600)); }",
+    "if (firstContent > timeoutAt) { throw new Error('content after the request_timed_out frame: ' + txt.slice(-600)); }",
+    "if (timeoutAt !== frames.length - 1) { throw new Error('frames after the request_timed_out frame: ' + txt.slice(-600)); }",
+    "if (done !== 0) { throw new Error('[DONE] marks the cut stream as complete: ' + txt.slice(-600)); }",
+  ];
+  if (step.expectMaxMs) {
+    lines.push(`if (pm.response.responseTime >= ${step.expectMaxMs}) { throw new Error('the stream took ' + pm.response.responseTime + 'ms, expected under ${step.expectMaxMs}ms'); }`);
+  }
+  return lines;
+}
+
 function routeAssertLines(sid, step, jsNameOf) {
+  if (step.expectStreamCut) {
+    return streamCutAssertLines(step);
+  }
   if (step.expectStatus === 200 && step.endpoint === "anthropic") {
     // The /anthropic route answers in the Messages shape; routing info rides on the headers.
     const lines = [
@@ -537,6 +570,10 @@ function expandScenario(sc) {
           messages: [{ role: "user", content: "Reply with the single word: ok." }],
           max_tokens: 5,
         };
+        // stream sends the request as a stream (stream: true); expectStreamCut checks its framing.
+        if (step.stream) {
+          body.stream = true;
+        }
         // Request-level fallbacks. The /v1 OpenAI-compatible endpoint takes the
         // string "provider/model" form (not the {provider,model} object form).
         if (step.fallbacks) {
@@ -1399,6 +1436,17 @@ const SCENARIOS = [
       { type: "route", model: "catwiring-rto2-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto2-{{run_id}}" }, { providerRef: "c", model: "catwiring-rto2-{{run_id}}" }], requestTimeout: "1000ms", expectStatus: 504, expectErrorFieldType: "request_timed_out", expectErrorSubstr: "request timed out waiting for provider response: context deadline exceeded", expectMaxMs: 2000, label: "a 1000ms cap ends the chain while B is in flight with a 504 request_timed_out" },
       { type: "fixtureHits", hits: [{ model: "upstream-503~rto2-a-{{run_id}}", min: 1 }, { model: "upstream-slow~rto2-b-{{run_id}}", min: 1 }, { model: "upstream-ok~rto2-c-{{run_id}}", min: 0 }], label: "A and B were each called once and C never" },
       { type: "route", model: "catwiring-rto2-{{run_id}}", routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: "catwiring-rto2-{{run_id}}" }, { providerRef: "c", model: "catwiring-rto2-{{run_id}}" }], requestTimeout: "60s", expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, label: "under a 60s cap the slow B serves" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "request-timeout-cuts-a-started-stream",
+    title: "x-bf-request-timeout cuts a stream that already sent content with a request_timed_out frame, not [DONE]",
+    description: "A sends its first content chunk and then stays silent with the connection open. Under a 1000ms x-bf-request-timeout the streamed request keeps its 200 event stream: the content frame arrives, then the deadline ends the stream with a request_timed_out error frame as its last frame and no [DONE], within the cap plus a 1000ms allowance, so the partial output does not read as a complete answer (#10267).",
+    steps: [
+      { type: "addProvider", ref: "self", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "ka", models: ["catwiring-rto3-{{run_id}}"], aliases: { "catwiring-rto3-{{run_id}}": "upstream-stall~rto3-a-{{run_id}}" } })] },
+      { type: "route", model: "catwiring-rto3-{{run_id}}", routeRef: "self", useVk: false, stream: true, requestTimeout: "1000ms", expectStatus: 200, expectStreamCut: true, expectMaxMs: 2000, label: "a 1000ms cap ends the started stream with a request_timed_out frame after its content" },
+      { type: "fixtureHits", hits: [{ model: "upstream-stall~rto3-a-{{run_id}}", min: 1, max: 1 }], label: "A was called once" },
       { type: "cleanup" },
     ],
   },

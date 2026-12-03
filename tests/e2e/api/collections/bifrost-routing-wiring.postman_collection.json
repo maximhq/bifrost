@@ -29017,6 +29017,346 @@
       ]
     },
     {
+      "name": "x-bf-request-timeout cuts a stream that already sent content with a request_timed_out frame, not [DONE]",
+      "description": "A sends its first content chunk and then stays silent with the connection open. Under a 1000ms x-bf-request-timeout the streamed request keeps its 200 event stream: the content frame arrives, then the deadline ends the stream with a request_timed_out error frame as its last frame and no [DONE], within the cap plus a 1000ms allowance, so the partial output does not read as a complete answer (#10267).",
+      "item": [
+        {
+          "id": "rt-request-timeout-cuts-a-started-stream-01-add-provider",
+          "name": "01. add provider [request-timeout-cuts-a-started-stream]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [request-timeout-cuts-a-started-stream]\";",
+                  "pm.test(\"01. add provider [request-timeout-cuts-a-started-stream]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"provider\":\"catwiring-rt-request-timeout-cuts-a-started-stream-{{run_id}}\",\"custom_provider_config\":{\"base_provider_type\":\"openai\",\"is_key_less\":false},\"network_config\":{\"base_url\":\"{{fixture_url}}\",\"max_retries\":0}}"
+            }
+          }
+        },
+        {
+          "id": "rt-request-timeout-cuts-a-started-stream-02-add-key",
+          "name": "02. add key ka [request-timeout-cuts-a-started-stream]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var acceptable = [200,201];",
+                  "var cleanupReq = \"cleanup: delete provider [request-timeout-cuts-a-started-stream]\";",
+                  "pm.test(\"02. add key ka [request-timeout-cuts-a-started-stream]\", function () {",
+                  "  pm.expect(acceptable, 'status ' + pm.response.code + ' body ' + pm.response.text()).to.include(pm.response.code);",
+                  "});",
+                  "if (acceptable.indexOf(pm.response.code) < 0) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/providers/catwiring-rt-request-timeout-cuts-a-started-stream-{{run_id}}/keys",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "providers",
+                "catwiring-rt-request-timeout-cuts-a-started-stream-{{run_id}}",
+                "keys"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"id\":\"ka-{{run_id}}\",\"name\":\"catwiring-rt-request-timeout-cuts-a-started-stream-ka-{{run_id}}\",\"models\":[\"catwiring-rto3-{{run_id}}\"],\"enabled\":true,\"value\":\"test-key\",\"aliases\":{\"catwiring-rto3-{{run_id}}\":\"upstream-stall~rto3-a-{{run_id}}\"}}"
+            }
+          }
+        },
+        {
+          "id": "rt-request-timeout-cuts-a-started-stream-03-await-catalog",
+          "name": "03. wait for the catalog to list the provider's models [request-timeout-cuts-a-started-stream]",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "pm.collectionVariables.set('__cur_poll_key', pollKey);",
+                  "pm.collectionVariables.set('__cur_poll_attempt', String(attempt));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var maxAttempts = 8;",
+                  "var pollKey = '__poll_' + pm.info.requestName;",
+                  "var attempt = parseInt(pm.collectionVariables.get(pollKey) || '0', 10);",
+                  "var cleanupReq = \"cleanup: delete provider [request-timeout-cuts-a-started-stream]\";",
+                  "function assertNow() {",
+                  "  var providerName = 'catwiring-rt-request-timeout-cuts-a-started-stream-' + pm.variables.get('run_id');",
+                  "  var expected = [\"catwiring-rto3-{{run_id}}\"].map(function (m) { return pm.variables.replaceIn(m); });",
+                  "  if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
+                  "  var names = ((pm.response.json() || {}).models || []).filter(function (m) { return m.provider === providerName; })",
+                  "    .map(function (m) { return m.name; });",
+                  "  if (names.length === 0) { throw new Error('the catalog lists no models for ' + providerName + ' yet'); }",
+                  "  expected.forEach(function (m) {",
+                  "    if (names.indexOf(m) < 0) { throw new Error('the catalog does not list ' + m + ' for ' + providerName + ' yet: ' + JSON.stringify(names.slice(0, 20))); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "if (ok) {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"03. wait for the catalog to list the provider's models [request-timeout-cuts-a-started-stream]\", function () { pm.expect(true, 'assertion satisfied').to.be.true; });",
+                  "} else if (attempt < maxAttempts) {",
+                  "  pm.collectionVariables.set(pollKey, String(attempt + 1));",
+                  "  var sleepMs = Math.min(250 * Math.pow(2, attempt), 4000);",
+                  "  var start = Date.now(); while (Date.now() - start < sleepMs) {}",
+                  "  pm.execution.setNextRequest(pm.info.requestName);",
+                  "} else {",
+                  "  pm.collectionVariables.set(pollKey, '0');",
+                  "  pm.test(\"03. wait for the catalog to list the provider's models [request-timeout-cuts-a-started-stream]\", function () { throw new Error('gave up after ' + (maxAttempts + 1) + ' attempts: ' + errMsg); });",
+                  "  pm.execution.setNextRequest(cleanupReq);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/models?provider=catwiring-rt-request-timeout-cuts-a-started-stream-{{run_id}}&limit=1000",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "catwiring-rt-request-timeout-cuts-a-started-stream-{{run_id}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "1000"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rt-request-timeout-cuts-a-started-stream-04-route",
+          "name": "04. a 1000ms cap ends the started stream with a request_timed_out frame after its content [request-timeout-cuts-a-started-stream]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [request-timeout-cuts-a-started-stream]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('stream status ' + pm.response.code + ' body ' + pm.response.text()); }",
+                  "  var ct = pm.response.headers.get('content-type') || '';",
+                  "  if (ct.indexOf('text/event-stream') < 0) { throw new Error('content-type=' + ct + ' body ' + pm.response.text()); }",
+                  "  var txt = pm.response.text() || '';",
+                  "  var frames = txt.split('\\n').filter(function (l) { return l.indexOf('data:') === 0; }).map(function (l) { return l.slice(5).trim(); });",
+                  "  var firstContent = -1, timeoutAt = -1, done = 0;",
+                  "  frames.forEach(function (p, i) {",
+                  "    if (p === '[DONE]') { done++; return; }",
+                  "    var c = null; try { c = JSON.parse(p); } catch (e) { return; }",
+                  "    if (c && c.error && c.error.type === 'request_timed_out') { if (timeoutAt < 0) { timeoutAt = i; } return; }",
+                  "    var d = c && c.choices && c.choices[0] && c.choices[0].delta;",
+                  "    if (firstContent < 0 && d && typeof d.content === 'string' && d.content.length > 0) { firstContent = i; }",
+                  "  });",
+                  "  if (firstContent < 0) { throw new Error('no content frame before the deadline: ' + txt.slice(0, 600)); }",
+                  "  if (timeoutAt < 0) { throw new Error('no request_timed_out frame: ' + txt.slice(-600)); }",
+                  "  if (firstContent > timeoutAt) { throw new Error('content after the request_timed_out frame: ' + txt.slice(-600)); }",
+                  "  if (timeoutAt !== frames.length - 1) { throw new Error('frames after the request_timed_out frame: ' + txt.slice(-600)); }",
+                  "  if (done !== 0) { throw new Error('[DONE] marks the cut stream as complete: ' + txt.slice(-600)); }",
+                  "  if (pm.response.responseTime >= 2000) { throw new Error('the stream took ' + pm.response.responseTime + 'ms, expected under 2000ms'); }",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"04. a 1000ms cap ends the started stream with a request_timed_out frame after its content [request-timeout-cuts-a-started-stream]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "x-bf-request-timeout",
+                "value": "1000ms"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/chat/completions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"catwiring-rt-request-timeout-cuts-a-started-stream-{{run_id}}/catwiring-rto3-{{run_id}}\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word: ok.\"}],\"max_tokens\":5,\"stream\":true}"
+            }
+          }
+        },
+        {
+          "id": "rt-request-timeout-cuts-a-started-stream-05-fixture-hits",
+          "name": "05. A was called once [request-timeout-cuts-a-started-stream]",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var cleanupReq = \"cleanup: delete provider [request-timeout-cuts-a-started-stream]\";",
+                  "function assertNow() {",
+                  "  if (pm.response.code !== 200) { throw new Error('fixture hits status ' + pm.response.code); }",
+                  "  var hits = (((pm.response.json() || {}).data || [])[0] || {}).hits || {};",
+                  "  [{\"model\":\"upstream-stall~rto3-a-{{run_id}}\",\"min\":1,\"max\":1}].forEach(function (h) {",
+                  "    var model = pm.variables.replaceIn(h.model);",
+                  "    var n = hits[model] || 0;",
+                  "    var max = h.max === undefined ? h.min : h.max;",
+                  "    if (n < h.min || n > max) { throw new Error('the fixture saw ' + n + ' requests for ' + model + ', expected ' + h.min + (max === h.min ? '' : ' to ' + max)); }",
+                  "  });",
+                  "}",
+                  "var ok = true, errMsg = '';",
+                  "try { assertNow(); } catch (e) { ok = false; errMsg = e.message; }",
+                  "pm.test(\"05. A was called once [request-timeout-cuts-a-started-stream]\", function () { if (!ok) { throw new Error(errMsg); } });",
+                  "if (!ok) { pm.execution.setNextRequest(cleanupReq); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{fixture_url}}/__hits",
+              "host": [
+                "{{fixture_url}}"
+              ],
+              "path": [
+                "__hits"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Cleanup",
+          "item": [
+            {
+              "id": "rt-request-timeout-cuts-a-started-stream-cleanup-provider-self",
+              "name": "cleanup: delete provider [request-timeout-cuts-a-started-stream]",
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "pm.test(\"cleanup: delete provider [request-timeout-cuts-a-started-stream]\", function () {",
+                      "  pm.expect([200, 204, 404], 'cleanup status ' + pm.response.code).to.include(pm.response.code);",
+                      "});"
+                    ]
+                  }
+                }
+              ],
+              "request": {
+                "method": "DELETE",
+                "header": [],
+                "url": {
+                  "raw": "{{base_url}}/api/providers/catwiring-rt-request-timeout-cuts-a-started-stream-{{run_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "api",
+                    "providers",
+                    "catwiring-rt-request-timeout-cuts-a-started-stream-{{run_id}}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var required = [];",
+              "for (var i = 0; i < required.length; i++) {",
+              "  var v = required[i];",
+              "  if (!pm.variables.get(v) && !pm.environment.get(v)) {",
+              "    console.log('SKIP: missing ' + v);",
+              "    pm.execution.skipRequest();",
+              "    return;",
+              "  }",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
       "name": "Key service_tier enforced on request",
       "description": "A key with service_tier 'auto' is accepted at creation and requests route through it successfully. The tier is enforced: even a caller that sends no tier gets auto applied. Red before fix: key creation accepts the field and routing returns 200; this case was untested.",
       "item": [

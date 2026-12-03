@@ -373136,10 +373136,10 @@
     },
     {
       "name": "418. Total request timeout: x-bf-request-timeout caps retries and fallbacks (request timeout) (PR #10267)",
-      "description": "x-bf-request-timeout sets the deadline of the whole request. Its effect on retries and fallbacks is routing, covered by the routing harness (build-routing-wiring.mjs, request-timeout-caps-retries and request-timeout-caps-fallback-chain). This case pins the stream framing: a stream the deadline cuts after it started keeps its 200 and must end with a request_timed_out error frame instead of [DONE], so partial output does not read as complete.",
+      "description": "x-bf-request-timeout sets the deadline of the whole request. Its effect on retries and fallbacks is routing, covered by the routing harness (build-routing-wiring.mjs, request-timeout-caps-retries and request-timeout-caps-fallback-chain). This case pins the stream framing against a live upstream: a stream under the deadline ends with a request_timed_out error frame instead of [DONE], or with a plain 504 request_timed_out when the deadline passes before the first chunk. Whether content arrives before the deadline depends on the live upstream, so a stream that sent content and was then cut is pinned deterministically by the routing harness scenario request-timeout-cuts-a-started-stream, whose fixture upstream sends one content chunk and then stays open.",
       "item": [
         {
-          "name": "openai/gpt-4o-mini stream cut by x-bf-request-timeout after its first chunk ends with a request_timed_out error frame, not [DONE], via POST /v1/chat/completions - request timeout - #10267",
+          "name": "openai/gpt-4o-mini stream under a 3s x-bf-request-timeout ends with a request_timed_out error frame (or a 504 before the first chunk), never [DONE], via POST /v1/chat/completions - request timeout - #10267",
           "request": {
             "method": "POST",
             "header": [
