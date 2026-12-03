@@ -2890,9 +2890,9 @@ func (g *GenericRouter) handleStreamingRequest(ctx *fasthttp.RequestCtx, config 
 }
 
 // streamErrorEventType names the SSE event line for a mid-stream error object.
-// OpenAI Responses streams type every frame, and both the OpenAI API and the
-// native /v1/responses handler send a failure as "event: error", so the OpenAI
-// integration's Responses routes do the same. The error's request type decides it
+// OpenAI Responses and image streams type every frame, and both the OpenAI API and
+// the native /v1 handlers send a failure as "event: error", so the OpenAI
+// integration's Responses and image routes do the same. The error's request type decides it
 // (the Azure deployments route serves chat and responses on one path); an error
 // with none takes the request type of the stream it ends, and only when that is
 // unknown too does the route path decide. Chat and text completion streams keep
@@ -2906,7 +2906,8 @@ func streamErrorEventType(config RouteConfig, bifrostErr *schemas.BifrostError, 
 		requestType = streamRequestType
 	}
 	switch requestType {
-	case schemas.ResponsesStreamRequest, schemas.ResponsesRetrieveStreamRequest:
+	case schemas.ResponsesStreamRequest, schemas.ResponsesRetrieveStreamRequest,
+		schemas.ImageGenerationStreamRequest, schemas.ImageEditStreamRequest:
 		return string(schemas.ResponsesStreamResponseTypeError)
 	case "":
 		if strings.Contains(config.Path, "/responses") {
