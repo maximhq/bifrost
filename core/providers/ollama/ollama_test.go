@@ -304,6 +304,34 @@ func TestOllamaListModelsFallsBackToOpenAIModelsWhenTagsMissing(t *testing.T) {
 	require.Equal(t, "library", *qwen.OwnedBy)
 }
 
+var benchmarkOllamaListModelsResult *schemas.BifrostListModelsResponse
+
+func BenchmarkOllamaListModelsResponseToBifrost(b *testing.B) {
+	var response ollama.OllamaListModelsResponse
+	if err := json.Unmarshal([]byte(ollamaTagsResponseBody), &response); err != nil {
+		b.Fatal(err)
+	}
+	if len(response.Models) == 0 {
+		b.Fatal("benchmark catalog is empty")
+	}
+
+	baseModel := response.Models[0]
+	response.Models = make([]ollama.OllamaListModel, 100)
+	for i := range response.Models {
+		response.Models[i] = baseModel
+		modelID := fmt.Sprintf("bench-%d:latest", i)
+		response.Models[i].Name = modelID
+		response.Models[i].Model = modelID
+	}
+	allowedModels := schemas.WhiteList{"*"}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		benchmarkOllamaListModelsResult = response.ToBifrostListModelsResponse(schemas.Ollama, allowedModels, nil, nil, true)
+	}
+}
+
 const ollamaDecisionResponseBody = `{"model":"nimble","answers":{"is_red":{"type":"noul","noul":0.91}},"usage":{"input_tokens":42,"output_tokens":0}}`
 
 func newOllamaDecisionRequest(input schemas.DecisionInput) *schemas.BifrostDecisionRequest {
