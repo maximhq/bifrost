@@ -38,8 +38,9 @@ const (
 
 // Config holds the configuration for an object store.
 type Config struct {
-	Type   StoreType         `json:"type"`   // "s3", "gcs", or "azure"
-	Bucket schemas.SecretVar `json:"bucket"` // Bucket name, or Azure container name.
+	ID     string            `json:"id,omitempty"` // Names this store on the log rows it holds; required once peers are configured.
+	Type   StoreType         `json:"type"`         // "s3", "gcs", or "azure"
+	Bucket schemas.SecretVar `json:"bucket"`       // Bucket name, or Azure container name.
 
 	// Common fields (apply to all store types)
 	Prefix   string `json:"prefix,omitempty"`   // Key prefix for all stored objects. Default: "bifrost".

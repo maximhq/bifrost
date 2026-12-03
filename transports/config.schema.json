@@ -3911,6 +3911,12 @@
           "type": "object",
           "description": "Optional object storage for offloading LLM and MCP log payloads. When configured, full payloads are stored in S3/GCS/Azure Blob while the DB keeps lightweight index data. MCP log rows keep dashboard/table fields plus a 200-character input preview.",
           "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "Names this store on the log rows whose payloads it holds (object_store_id). Required when object_storage_peers is set. Give each region's store a different id."
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -4034,6 +4040,7 @@
           "then": {
             "properties": {
               "type": true,
+              "id": true,
               "bucket": { "required": ["value"] },
               "prefix": true,
               "region": {
@@ -4287,6 +4294,7 @@
             "else": {
             "properties": {
               "type": true,
+              "id": true,
               "bucket": { "required": ["value"] },
               "prefix": true,
               "credentials_json": {
@@ -4411,6 +4419,22 @@
             },
             "additionalProperties": false
             }
+          }
+        },
+        "object_storage_peers": {
+          "type": "array",
+          "description": "Other regions' object stores that share this logs database. Each takes the same fields as object_storage plus a required id. This node never writes to them: it reads and deletes a row's payload in the store its object_store_id names. Give the node read and delete access, for example through role_arn.",
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/properties/logs_store/properties/object_storage"
+              },
+              {
+                "required": [
+                  "id"
+                ]
+              }
+            ]
           }
         },
         "object_storage_exclude_request_types": {
@@ -6451,6 +6475,7 @@
       "description": "Azure Blob Storage. Supply a connection string, or a Blob service endpoint to use DefaultAzureCredential (including workload identity). Authentication is independent of inference-provider credentials.",
       "properties": {
         "type": { "const": "azure" },
+        "id": true,
         "bucket": { "$ref": "#/$defs/azure_storage_secret" },
         "prefix": true,
         "compress": true,
