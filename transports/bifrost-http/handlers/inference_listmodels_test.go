@@ -126,7 +126,9 @@ func newElevenlabsScribeHandler(tb testing.TB, keys []schemas.Key, virtualKeys [
 	})
 	require.NoError(tb, err)
 	tb.Cleanup(client.Shutdown)
-	return NewInferenceHandler(nil, client, config), catalog, calls
+	h, err := NewInferenceHandler(nil, client, config)
+	require.NoError(tb, err)
+	return h, catalog, calls
 }
 
 func scribeVirtualKey(name string, allowed schemas.WhiteList, blocked schemas.BlackList, allProviders bool) configtables.TableVirtualKey {
@@ -613,7 +615,8 @@ func TestResponsesRetrieveForwardsLastEventID(t *testing.T) {
 	client, err := bifrost.Init(t.Context(), schemas.BifrostConfig{Account: lib.NewBaseAccount(config), Logger: log})
 	require.NoError(t, err)
 	defer client.Shutdown()
-	h := NewInferenceHandler(nil, client, config)
+	h, err := NewInferenceHandler(nil, client, config)
+	require.NoError(t, err)
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod("GET")

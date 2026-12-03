@@ -110,9 +110,6 @@ func (h *MCPServerHandler) perUserDiscoveryClients() map[string]mcpPerUserDiscov
 // or nil when there is none. When the names cannot be read it returns the clients' connect tools
 // with the read error, and the caller keeps the names it already installed.
 func (h *MCPServerHandler) loadPerCallerEntries(ctx context.Context) (*perCallerEntries, error) {
-	if h.config == nil {
-		return nil, nil
-	}
 	clients := h.perUserDiscoveryClients()
 	if len(clients) == 0 {
 		return nil, nil

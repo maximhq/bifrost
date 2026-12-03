@@ -26,9 +26,22 @@ type VirtualMCPHandler struct {
 	logger            schemas.Logger
 }
 
-// NewVirtualMCPHandler creates a Virtual MCP handler.
-func NewVirtualMCPHandler(store *lib.Config, client *bifrost.Bifrost, governanceManager GovernanceManager, logger schemas.Logger) *VirtualMCPHandler {
-	return &VirtualMCPHandler{store: store, client: client, governanceManager: governanceManager, logger: logger}
+// NewVirtualMCPHandler creates a Virtual MCP handler. store, client, governanceManager and logger
+// are required.
+func NewVirtualMCPHandler(store *lib.Config, client *bifrost.Bifrost, governanceManager GovernanceManager, logger schemas.Logger) (*VirtualMCPHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("virtual mcp", "store")
+	}
+	if client == nil {
+		return nil, MissingDependency("virtual mcp", "client")
+	}
+	if governanceManager == nil {
+		return nil, MissingDependency("virtual mcp", "governanceManager")
+	}
+	if logger == nil {
+		return nil, MissingDependency("virtual mcp", "logger")
+	}
+	return &VirtualMCPHandler{store: store, client: client, governanceManager: governanceManager, logger: logger}, nil
 }
 
 // RegisterRoutes registers the Virtual MCP routes.
@@ -113,16 +126,14 @@ func (h *VirtualMCPHandler) validateToolSpecs(tools []configstoreTables.MCPToolS
 		return ""
 	}
 	known := map[string]bool{}
-	if h.client != nil {
-		clients, err := h.client.GetMCPClients()
-		if err != nil {
-			h.logger.Error("failed to list MCP clients for validation: %v", err)
-			return "could not validate MCP clients"
-		}
-		for _, c := range clients {
-			if c.Config != nil {
-				known[c.Config.ID] = true
-			}
+	clients, err := h.client.GetMCPClients()
+	if err != nil {
+		h.logger.Error("failed to list MCP clients for validation: %v", err)
+		return "could not validate MCP clients"
+	}
+	for _, c := range clients {
+		if c.Config != nil {
+			known[c.Config.ID] = true
 		}
 	}
 	var invalid []string
@@ -417,9 +428,6 @@ func (h *VirtualMCPHandler) detachVirtualKey(ctx *fasthttp.RequestCtx) {
 // refreshDefinition updates the governance cache after a definition write and returns a failure,
 // which the caller answers as a saved change memory did not follow: the write already persisted.
 func (h *VirtualMCPHandler) refreshDefinition(ctx context.Context, id uint) error {
-	if h.governanceManager == nil {
-		return nil
-	}
 	if err := h.governanceManager.ReloadVirtualMCP(ctx, id); err != nil {
 		h.logger.Error("failed to refresh virtual MCP %d in cache: %v", id, err)
 		return err
@@ -430,9 +438,6 @@ func (h *VirtualMCPHandler) refreshDefinition(ctx context.Context, id uint) erro
 // removeDefinition drops a deleted definition from the governance cache. A failure is logged: the
 // delete already persisted.
 func (h *VirtualMCPHandler) removeDefinition(ctx context.Context, id uint) {
-	if h.governanceManager == nil {
-		return
-	}
 	if err := h.governanceManager.RemoveVirtualMCP(ctx, id); err != nil {
 		h.logger.Error("failed to drop virtual MCP %d from cache: %v", id, err)
 	}
@@ -442,9 +447,6 @@ func (h *VirtualMCPHandler) removeDefinition(ctx context.Context, id uint) {
 // memory. A failure is returned so the caller answers it: until the key is reloaded, it keeps the
 // assignment it had before the write.
 func (h *VirtualMCPHandler) refreshAttachment(ctx context.Context, vkID string, id uint, attached bool) error {
-	if h.governanceManager == nil {
-		return nil
-	}
 	return h.governanceManager.ReloadVirtualMCPAssignment(ctx, vkID, id, attached)
 }
 

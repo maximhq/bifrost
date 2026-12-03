@@ -56,10 +56,15 @@ type RSSFeedsHandler struct {
 	runtime *rssfeed.Manager
 }
 
-// NewRSSFeedsHandler serves the feed API over store, fetching and caching feeds through manager.
-func NewRSSFeedsHandler(store configstore.ConfigStore, runtime *rssfeed.Manager) *RSSFeedsHandler {
+// NewRSSFeedsHandler serves the feed API over store, fetching and caching feeds through runtime,
+// which is required. store may be nil, or a config store without feeds; the feed routes then
+// answer that feeds are unavailable.
+func NewRSSFeedsHandler(store configstore.ConfigStore, runtime *rssfeed.Manager) (*RSSFeedsHandler, error) {
+	if runtime == nil {
+		return nil, MissingDependency("rss feeds", "runtime")
+	}
 	feedStore, _ := store.(configstore.RSSFeedStore)
-	return &RSSFeedsHandler{store: feedStore, runtime: runtime}
+	return &RSSFeedsHandler{store: feedStore, runtime: runtime}, nil
 }
 
 func (h *RSSFeedsHandler) RegisterRoutes(r *router.Router, middlewares ...schemas.BifrostHTTPMiddleware) {

@@ -83,27 +83,6 @@ type AgentManager interface {
 	DeleteAgentRegistration(ctx context.Context, name string) error
 }
 
-// localAgentManager is the AgentManager a handler uses when none is wired: it hands each write
-// straight to the agent runtime.
-type localAgentManager struct {
-	runtime *agent.Manager
-}
-
-// CreateAgentRegistration creates the registration through the runtime.
-func (m localAgentManager) CreateAgentRegistration(ctx context.Context, req agent.CreateRequest) (schemas.AgentRegistrationView, error) {
-	return m.runtime.Create(ctx, req)
-}
-
-// UpdateAgentRegistration updates the registration through the runtime.
-func (m localAgentManager) UpdateAgentRegistration(ctx context.Context, name string, req agent.UpdateRequest) (schemas.AgentRegistrationView, error) {
-	return m.runtime.Update(ctx, name, req)
-}
-
-// DeleteAgentRegistration deletes the registration through the runtime.
-func (m localAgentManager) DeleteAgentRegistration(ctx context.Context, name string) error {
-	return m.runtime.Delete(ctx, name)
-}
-
 // AgentGatewayHandler exposes the Agent Gateway over HTTP in two deliberately
 // separate security domains: administrative registration APIs behind the existing
 // dashboard middleware, and A2A protocol routes behind their own virtual-key
@@ -115,22 +94,30 @@ type AgentGatewayHandler struct {
 	// governanceManager reloads every virtual key an agent mutation granted or revoked, as the MCP
 	// client APIs do after changing VK assignments: the agent-side virtual_key_ids field writes the
 	// same grant rows the virtual-key-side agent_grants field writes, and the governance decision
-	// reads them from the cached key. Optional: without it, agent-side grant changes would only be
-	// observed after the next virtual-key reload.
+	// reads them from the cached key.
 	governanceManager GovernanceManager
 }
 
-// NewAgentGatewayHandler returns nil when a required dependency is missing. The
-// handler owns protocol dispatch and management only; request authentication is
+// NewAgentGatewayHandler builds the handler. runtime, manager, config (with its live store) and
+// governanceManager are required. The handler owns protocol dispatch and management only; request authentication is
 // supplied independently when protocol routes are registered.
-func NewAgentGatewayHandler(runtime *agent.Manager, manager AgentManager, config *lib.Config, governanceManager GovernanceManager) *AgentGatewayHandler {
-	if runtime == nil || config == nil {
-		return nil
+func NewAgentGatewayHandler(runtime *agent.Manager, manager AgentManager, config *lib.Config, governanceManager GovernanceManager) (*AgentGatewayHandler, error) {
+	if runtime == nil {
+		return nil, MissingDependency("agent gateway", "runtime")
+	}
+	if config == nil {
+		return nil, MissingDependency("agent gateway", "config")
+	}
+	if config.LiveStore == nil {
+		return nil, MissingDependency("agent gateway", "config.LiveStore")
+	}
+	if governanceManager == nil {
+		return nil, MissingDependency("agent gateway", "governanceManager")
 	}
 	if manager == nil {
-		manager = localAgentManager{runtime: runtime}
+		return nil, MissingDependency("agent gateway", "manager")
 	}
-	return &AgentGatewayHandler{runtime: runtime, manager: manager, config: config, governanceManager: governanceManager}
+	return &AgentGatewayHandler{runtime: runtime, manager: manager, config: config, governanceManager: governanceManager}, nil
 }
 
 // ResyncFromStore rebuilds every agent runtime from persisted registrations and re-reads every
@@ -166,14 +153,6 @@ func (h *AgentGatewayHandler) RemoveRegistration(ctx context.Context, name strin
 // record stays and the error is returned, for the caller to report.
 func (h *AgentGatewayHandler) refreshAgent(ctx context.Context, name string, removed bool) error {
 	return lib.RefreshLiveStore(ctx, h.config.LiveStore, []livestore.Ref{{Kind: livestore.KindAgent, ID: name, Remove: removed}})
-}
-
-// Close shuts the gateway down during server teardown, draining upstream clients.
-// It is nil-safe so shutdown does not need to know whether the gateway was enabled.
-func (h *AgentGatewayHandler) Close() {
-	if h != nil && h.runtime != nil {
-		h.runtime.Close()
-	}
 }
 
 // AgentGatewayAuthPolicy adapts live server configuration into the policy the core

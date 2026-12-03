@@ -113,6 +113,200 @@ func (o *Other) Direct() error { return o.Config.ConfigStore.DeleteThing(ctx, id
 	}
 }
 
+// TestConstructorsWithoutErrorReportsAConstructorWithoutAnErrorResult checks an exported
+// New...Handler function is reported unless it returns exactly two results, the last of them error,
+// named or not: one with no result, only an error, or more than two results is reported. An
+// unexported function, a method and a function not named New...Handler are skipped.
+func TestConstructorsWithoutErrorReportsAConstructorWithoutAnErrorResult(t *testing.T) {
+	files := parseSource(t, `package p
+func NewAHandler() (*A, error) { return nil, nil }
+func NewBHandler() *B { return nil }
+func NewCHandler() {}
+func NewDHandler() (*D, bool) { return nil, false }
+func NewEHandler() (h *E, err error) { return }
+func newFHandler() *F { return nil }
+func (x *X) NewGHandler() *G { return nil }
+func NewThing() *T { return nil }
+func NewHHandler() (*H, myerror) { return nil, nil }
+func NewIHandler() error { return nil }
+func NewJHandler() (a, b *J, err error) { return }
+`)
+	got := ConstructorsWithoutError(files)
+	want := []string{"NewBHandler", "NewCHandler", "NewDHandler", "NewHHandler", "NewIHandler", "NewJHandler"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// TestRepositoryHandlerConstructorsReturnAnError fails on an exported New...Handler function in the
+// handlers package that does not return (handler, error). Every handler constructor returns its
+// error and refuses a missing required dependency, so the server logs a wiring fault at boot and
+// goes on without that handler's routes.
+func TestRepositoryHandlerConstructorsReturnAnError(t *testing.T) {
+	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", "handlers"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range ConstructorsWithoutError(files) {
+		t.Errorf("handler constructor without a (handler, error) result: %s; return (handler, error) and refuse a missing required dependency", name)
+	}
+}
+
+// TestRequiredNilChecksReportsACheckOnARefusedDependency checks a nil comparison in a method is
+// reported when it is on a field the type's constructor fills from a dependency it refuses when
+// nil, directly or as a refused field of that dependency, either way round and through ||; and is
+// not reported for a dependency the constructor accepts as nil, a field of a refused dependency the
+// constructor does not refuse, the receiver itself, or a method of another type. A parenthesised
+// field or nil is the field or nil. The constructor's own check is read either way round too, and
+// only a branch that returns an error refuses: one that builds the handler without the dependency
+// accepts it as nil, and so does a constructor that already returned a handler in another mode
+// before the check, or that returns one without the field in another mode after it.
+func TestRequiredNilChecksReportsACheckOnARefusedDependency(t *testing.T) {
+	files := parseSource(t, `package p
+func NewAHandler(manager M, store *Config, optional O) (*AHandler, error) {
+	if manager == nil {
+		return nil, errMissing("a", "manager")
+	}
+	if store == nil || store.LiveStore == nil {
+		return nil, errMissing("a", "store")
+	}
+	return &AHandler{manager: manager, store: store, optional: optional, inner: &inner{store: store}}, nil
+}
+func (h *AHandler) one() bool { return h.manager == nil }
+func (h *AHandler) two() bool { return nil != h.store || h.store.LiveStore != nil }
+func (h *AHandler) kept() bool { return h == nil || h.optional == nil || h.store.ConfigStore == nil }
+func (g *inner) three() bool { return g.store == nil }
+func (o *Other) four() bool { return o.manager == nil }
+func NewBHandler(manager M) (*BHandler, error) {
+	if nil == manager {
+		return nil, errMissing("b", "manager")
+	}
+	return &BHandler{manager: manager}, nil
+}
+func (h *BHandler) five() bool { return h.manager == nil }
+func NewFHandler(optional O) (*FHandler, error) {
+	if optional == nil {
+		return &FHandler{}, nil
+	}
+	return &FHandler{optional: optional}, nil
+}
+func (h *FHandler) six() bool { return h.optional == nil }
+func (h *BHandler) seven() bool { return (h.manager) == nil }
+func NewKHandler(mode bool, dep D) (*KHandler, error) {
+	if mode {
+		return &KHandler{}, nil
+	}
+	if dep == nil {
+		return nil, errMissing("k", "dep")
+	}
+	return &KHandler{dep: dep}, nil
+}
+func (h *KHandler) eight() bool { return h.dep == nil }
+func NewMHandler(dep D, mode bool) (*MHandler, error) {
+	if dep == nil {
+		return nil, errMissing("m", "dep")
+	}
+	if mode {
+		return &MHandler{}, nil
+	}
+	return &MHandler{dep: dep}, nil
+}
+func (h *MHandler) nine() bool { return h.dep == nil }
+func (h *BHandler) ten() bool { return h.manager == (nil) }
+func NewNHandler(manager M) (*NHandler, error) {
+	if manager == (nil) {
+		return nil, errMissing("n", "manager")
+	}
+	return &NHandler{manager: manager}, nil
+}
+func (h *NHandler) eleven() bool { return h.manager == nil }
+`)
+	got := RequiredNilChecks(files)
+	want := []string{"AHandler.one: h.manager", "AHandler.two: h.store", "AHandler.two: h.store.LiveStore", "BHandler.five: h.manager", "BHandler.seven: h.manager", "BHandler.ten: h.manager", "NHandler.eleven: h.manager", "inner.three: g.store"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// TestRepositoryHandlerMethodsHoldNoNilCheckOnARequiredDependency fails on a nil comparison, in a
+// handler method, on a dependency the handler's constructor refuses when nil: the constructor
+// guarantees it, so the check is dead. A dependency absent in some modes is accepted as nil by its
+// constructor, which keeps its check out of this rule.
+func TestRepositoryHandlerMethodsHoldNoNilCheckOnARequiredDependency(t *testing.T) {
+	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", "handlers"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range RequiredNilChecks(files) {
+		t.Errorf("nil check on a dependency the constructor requires: %s; remove it, the constructor refuses a nil one", check)
+	}
+}
+
+// TestUnreadDependenciesReportsAFieldNoMethodReads checks a field a handler constructor fills
+// straight from a parameter is reported when no method of the built type reads it, and is not
+// reported when a method of the type, or of a struct embedding it, reads it, when the value is not
+// a bare parameter, or when the function is not an exported New...Handler. A method selecting a
+// field of the same name on another value, or on one of its own named fields (even one named after
+// a type something else embeds), does not read it; one reached through the receiver's own embedded
+// fields does, the receiver parenthesised or not. A read is credited to the type that declares the
+// field: an embedded struct's field of the same name is that struct's, and an embedder's own field
+// shadows the embedded one. Assigning the field, parenthesised or not, is not a read either: only a
+// use of its value is.
+func TestUnreadDependenciesReportsAFieldNoMethodReads(t *testing.T) {
+	files := parseSource(t, `package p
+type AHandler struct{ ctx C; store S; logger L; resolver R; derived D }
+type endpoint struct{ *AHandler }
+func NewAHandler(ctx C, store S, logger L, resolver R) (*AHandler, error) {
+	return &AHandler{ctx: ctx, store: store, logger: logger, resolver: resolver, derived: build(store)}, nil
+}
+func (h *AHandler) one() { h.store.Get() }
+func (e *endpoint) two() { e.resolver.Resolve() }
+func newBHandler(x X) (*B, error) { return &B{x: x}, nil }
+func (o *Other) three() { o.logger.Info() }
+func (h *AHandler) four(other *Other) { other.logger.Info(); h.store.ctx.Done() }
+type CHandler struct{ logger L; store S }
+func NewCHandler(logger L, store S) (*CHandler, error) { return &CHandler{logger: logger, store: store}, nil }
+func (h *CHandler) reset() { h.logger = nil; (h.logger) = nil; h.store = wrap(h.store) }
+type Dep struct{ ctx C }
+type Wrapper struct{ Dep }
+type DHandler struct{ ctx C; Dep *Dep }
+func NewDHandler(ctx C) (*DHandler, error) { return &DHandler{ctx: ctx}, nil }
+func (h *DHandler) use() { _ = h.Dep.ctx }
+type EHandler struct{ ctx C }
+type eOuter struct{ *EHandler }
+func NewEHandler(ctx C) (*EHandler, error) { return &EHandler{ctx: ctx}, nil }
+func (o *eOuter) use() { o.EHandler.ctx.Done() }
+type GHandler struct{ logger L }
+type gOuter struct{ *GHandler; logger L }
+func NewGHandler(logger L) (*GHandler, error) { return &GHandler{logger: logger}, nil }
+func (o *gOuter) use() { o.logger.Info() }
+type hDep struct{ ctx C }
+type HHandler struct{ ctx C; hDep }
+func NewHHandler(ctx C) (*HHandler, error) { return &HHandler{ctx: ctx}, nil }
+func (h *HHandler) use() { _ = h.hDep.ctx }
+type LHandler struct{ store S }
+func NewLHandler(store S) (*LHandler, error) { return &LHandler{store: store}, nil }
+func (h *LHandler) use() { (h).store.Get() }
+`)
+	got := UnreadDependencies(files)
+	want := []string{"NewAHandler: AHandler.ctx", "NewAHandler: AHandler.logger", "NewCHandler: CHandler.logger", "NewDHandler: DHandler.ctx", "NewGHandler: GHandler.logger", "NewHHandler: HHandler.ctx"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// TestRepositoryHandlerConstructorsStoreNoUnreadDependency fails on a field a handler constructor
+// fills from one of its parameters that no handler method reads: the parameter and the field go.
+func TestRepositoryHandlerConstructorsStoreNoUnreadDependency(t *testing.T) {
+	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", "handlers"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range UnreadDependencies(files) {
+		t.Errorf("handler constructor stores a dependency no method reads: %s; drop the parameter and the field", field)
+	}
+}
+
 // TestCompareNamesUnlistedAndStaleEntries checks the allowlist is exact: a finding it does not
 // name and an entry that names nothing are both reported, and an entry needs a group and a reason.
 func TestCompareNamesUnlistedAndStaleEntries(t *testing.T) {

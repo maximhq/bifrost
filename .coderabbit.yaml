@@ -174,7 +174,25 @@ reviews:
         - a manager method (a server method named in a handlers <Domain>Manager interface) that writes the config store,
           directly or through a lib.Config method that does, instead of the handler writing and passing the IDs;
         - a new interface a handler receives from the server not named <Domain>Manager, a handler field holding its own
-          domain's manager not named manager, or a field holding a core or framework runtime not named runtime.
+          domain's manager not named manager, or a field holding a core or framework runtime not named runtime;
+        - a New...Handler constructor in transports/bifrost-http/handlers without an error result, one that accepts a
+          required dependency (its manager, governanceManager, store, config or client, or a field of one its routes
+          need in every mode, such as config.LiveStore, config.ClientConfig, the OAuth provider or the per-user
+          discovery store) as nil instead of refusing it with handlers.MissingDependency (which wraps
+          handlers.ErrMissingDependency and names the handler and the parameter), and a server site that does not build the
+          handler through server.CreateHandler with its wiring and route registration in the same if-block (it logs
+          the error, leaves the routes unregistered and lets boot go on). A handler other code reaches before its
+          routes exist (the WebSocket hub, the relays and Agent Gateway handlers built with their managers) registers
+          its routes later with a comment saying why; do not flag it;
+        - a constructor parameter the handler only stores: a field no handler method reads goes with its parameter;
+        - a nil check, in a handler method or a helper it calls, on a dependency the handler's constructor requires
+          (h.manager == nil, h.config == nil, h.store.OAuthProvider != nil, or a local alias of one): the constructor
+          guarantees it, so the check is dead. A dependency absent in some modes (the config store, the logs store,
+          the temp-token service, an optional resolver) stays optional: the constructor accepts nil, its godoc says so,
+          and the method keeps its nil check; do not flag it. TestRepositoryHandlerConstructorsReturnAnError fails on a
+          constructor without an error result, TestRepositoryHandlerMethodsHoldNoNilCheckOnARequiredDependency on a
+          method's direct nil check on a field its constructor refuses inline,
+          and TestRepositoryHandlerConstructorsStoreNoUnreadDependency on a stored parameter no method reads.
         Exceptions: a change applied on behalf of another process, config.json loaders, a kind with no live-store
         collection, node-owned state and background jobs, stores that own their table and cache, and request-path
         telemetry. Each one is listed in tests/managersplit/allowlist.txt with its reason, and

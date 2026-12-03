@@ -74,7 +74,7 @@ func TestUpdateMCPClientCredentialsWithRetry_NotApplicable_ReturnsImmediately(t 
 	mgr := &fakeUpdateCredsMCPManager{
 		err: fmt.Errorf("client uses per-call connections; there is no persistent connection to update: %w", schemas.ErrMCPReconnectNotApplicable),
 	}
-	h := &MCPHandler{manager: mgr}
+	h := &MCPHandler{manager: mgr, governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	err := h.updateMCPClientCredentialsWithRetry(context.Background(), "client-1", &schemas.MCPClientConfig{})
 	if err == nil {
@@ -98,7 +98,7 @@ func TestUpdateMCPClientCredentialsWithRetry_TransientReconnectError_StillRetrie
 	mgr := &fakeUpdateCredsMCPManager{
 		err: errors.New("reconnect already in progress for this client"),
 	}
-	h := &MCPHandler{manager: mgr}
+	h := &MCPHandler{manager: mgr, governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	err := h.updateMCPClientCredentialsWithRetry(context.Background(), "client-1", &schemas.MCPClientConfig{})
 	if err == nil {

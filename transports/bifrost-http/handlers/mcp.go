@@ -130,21 +130,46 @@ type MCPHandler struct {
 	oauthHandler      *OAuthHandler
 }
 
-// NewMCPHandler creates a new MCP handler instance
+// NewMCPHandler creates a new MCP handler instance. manager, governanceManager, client, store (with
+// its OAuth and per-user headers providers and its live store) and oauthHandler are required.
 func NewMCPHandler(
 	manager MCPManager,
 	governanceManager GovernanceManager,
 	client *bifrost.Bifrost,
 	store *lib.Config,
 	oauthHandler *OAuthHandler,
-) *MCPHandler {
+) (*MCPHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("mcp", "manager")
+	}
+	if governanceManager == nil {
+		return nil, MissingDependency("mcp", "governanceManager")
+	}
+	if client == nil {
+		return nil, MissingDependency("mcp", "client")
+	}
+	if store == nil {
+		return nil, MissingDependency("mcp", "store")
+	}
+	if store.OAuthProvider == nil {
+		return nil, MissingDependency("mcp", "store.OAuthProvider")
+	}
+	if store.MCPHeadersProvider == nil {
+		return nil, MissingDependency("mcp", "store.MCPHeadersProvider")
+	}
+	if oauthHandler == nil {
+		return nil, MissingDependency("mcp", "oauthHandler")
+	}
+	if store.LiveStore == nil {
+		return nil, MissingDependency("mcp", "store.LiveStore")
+	}
 	return &MCPHandler{
 		client:            client,
 		store:             store,
 		manager:           manager,
 		governanceManager: governanceManager,
 		oauthHandler:      oauthHandler,
-	}
+	}, nil
 }
 
 // RegisterRoutes registers all MCP-related routes
@@ -341,10 +366,6 @@ func (h *MCPHandler) startMCPClientReauthorization(ctx *fasthttp.RequestCtx, rer
 	// registers, and the admin sign-in after it only verifies that registration.
 	if !reregisterClient && perUserDiscoveryOn(clientConfig) {
 		SendError(ctx, fasthttp.StatusBadRequest, "MCP client has per_user_discovery on and keeps no admin credential to refresh: each caller signs in with their own")
-		return
-	}
-	if h.store.OAuthProvider == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
 		return
 	}
 
@@ -590,10 +611,6 @@ func awaitsVerificationOnItsRegistration(config *schemas.MCPClientConfig) bool {
 // bootstrap: it discovers the tools with the admin's token, keeps that token as
 // the admin credential and clears the pending record.
 func (h *MCPHandler) initiateVerificationOnRegistration(ctx *fasthttp.RequestCtx, clientConfig *schemas.MCPClientConfig) {
-	if h.store.OAuthProvider == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider not configured")
-		return
-	}
 	redirectURI := lib.BuildBaseURL(ctx, h.store.GetMCPExternalClientURL()) + "/api/oauth/callback"
 	response, failed, err := h.startAdminSignIn(ctx, clientConfig, redirectURI, "Failed to initiate OAuth flow", "activate")
 	if err != nil {
@@ -1004,7 +1021,7 @@ func (h *MCPHandler) verifyMCPClientHeaders(ctx *fasthttp.RequestCtx) {
 	// since the client is verified and serving; it just means the tool list
 	// can't refresh (bootstrap) or the client keeps projecting needs_reauth
 	// until this endpoint is retried (repair).
-	if keepsAdminDiscovery && h.store.MCPHeadersProvider != nil {
+	if keepsAdminDiscovery {
 		if err := h.store.MCPHeadersProvider.UpsertCredential(ctx, &schemas.MCPHeadersUserCredential{
 			MCPClientID: clientConfig.ID,
 			AuthMode:    schemas.MCPAuthModeAdmin,
@@ -1079,7 +1096,7 @@ func (h *MCPHandler) verifyMCPClientExchange(ctx *fasthttp.RequestCtx) {
 	// retained admin credential actually needs repair. The write path below
 	// (activation, persistence, credential retention) is unconditional on
 	// success either way.
-	if h.store.OAuthProvider == nil || !h.store.OAuthProvider.TokenExchangeAvailable() {
+	if !h.store.OAuthProvider.TokenExchangeAvailable() {
 		SendError(ctx, fasthttp.StatusBadRequest, "token exchange is unavailable: user-identity authentication with an exchange client must be configured")
 		return
 	}
@@ -2184,10 +2201,8 @@ func (h *MCPHandler) reconnectMCPClient(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	var reconnectedState map[string]any
-	if h.client != nil {
-		if state, stateErr := h.getMCPClientRuntimeState(id); stateErr == nil && state != "" {
-			reconnectedState = map[string]any{"state": state}
-		}
+	if state, stateErr := h.getMCPClientRuntimeState(id); stateErr == nil && state != "" {
+		reconnectedState = map[string]any{"state": state}
 	}
 	h.recordMCPClientAction(ctx, "mcp_client.reconnected", id, "", reconnectedState)
 	SendJSON(ctx, map[string]any{
@@ -3005,7 +3020,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 		// verified and serves callers either way, and verify-headers can store
 		// the credential later. A client with per_user_discovery on keeps no
 		// admin credential: each caller discovers with their own.
-		if h.store.MCPHeadersProvider != nil && !perUserDiscoveryOn(schemasConfig) {
+		if !perUserDiscoveryOn(schemasConfig) {
 			if err := h.store.MCPHeadersProvider.UpsertCredential(ctx, &schemas.MCPHeadersUserCredential{
 				MCPClientID: schemasConfig.ID,
 				AuthMode:    schemas.MCPAuthModeAdmin,
@@ -3057,7 +3072,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, "auth_type 'token_exchange' is not supported")
 			return
 		}
-		if h.store.OAuthProvider == nil || !h.store.OAuthProvider.TokenExchangeAvailable() {
+		if !h.store.OAuthProvider.TokenExchangeAvailable() {
 			SendError(ctx, fasthttp.StatusBadRequest, "auth_type 'token_exchange' requires user-identity authentication with an exchange client to be configured")
 			return
 		}
@@ -3423,10 +3438,6 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 	// client then connects like a headers client.
 	var clientCredentials *schemas.MCPClientCredentialsConfig
 	if req.AuthType == string(schemas.MCPAuthTypeClientCredentials) {
-		if h.store.OAuthProvider == nil {
-			SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider is not available")
-			return
-		}
 		if req.ClientCredentials == nil {
 			SendError(ctx, fasthttp.StatusBadRequest, "client_credentials is required for client_credentials auth type")
 			return
@@ -3927,11 +3938,9 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			return
 		}
 		// Same check as at create.
-		if h.store.OAuthProvider != nil {
-			if err := h.store.OAuthProvider.ValidateTokenExchangeConfig(ctx, req.TokenExchange); err != nil {
-				SendError(ctx, fasthttp.StatusBadRequest, err.Error())
-				return
-			}
+		if err := h.store.OAuthProvider.ValidateTokenExchangeConfig(ctx, req.TokenExchange); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+			return
 		}
 	}
 	// A real change to the token_exchange scoping block invalidates the
@@ -3961,10 +3970,6 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 		}
 		req.ClientCredentials.KeepMaskedFrom(existingConfig.ClientCredentials)
 		if !req.ClientCredentials.Equal(existingConfig.ClientCredentials) {
-			if h.store.OAuthProvider == nil {
-				SendError(ctx, fasthttp.StatusServiceUnavailable, "OAuth provider is not available")
-				return
-			}
 			// An unauthenticated caller gets the public-address rule, as on create.
 			if authBypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); authBypassed {
 				requirePublicTarget = true
@@ -5928,9 +5933,9 @@ func (h *MCPHandler) refreshMCPClientOnAssignedVirtualKeys(ctx context.Context, 
 }
 
 // virtualKeysGrantingMCPClient lists the virtual keys holding a grant of the MCP client whose row id is
-// dbID, or nothing when no governance manager would reload them.
+// dbID, or nothing without a config store to read the grants from.
 func (h *MCPHandler) virtualKeysGrantingMCPClient(ctx context.Context, dbID uint) ([]string, error) {
-	if h.store == nil || h.store.ConfigStore == nil || h.governanceManager == nil {
+	if h.store.ConfigStore == nil {
 		return nil, nil
 	}
 	assignedVKs, err := h.store.ConfigStore.GetVirtualKeyMCPConfigsByMCPClientID(ctx, dbID)
@@ -6009,15 +6014,9 @@ func (h *MCPHandler) recordMCPClientOAuthCompletion(ctx *fasthttp.RequestCtx, cf
 // a failure is logged and never fails the client registration. A failed reload is retried here,
 // since the row is already rewritten and no later reconcile would report it again.
 func (h *MCPHandler) relinkConfigVirtualMCPs(ctx context.Context, clientName string) {
-	if h.store == nil {
-		return
-	}
 	ids, err := h.store.ReconcileFileVirtualMCPsForClient(ctx, clientName)
 	if err != nil {
 		logger.Warn(fmt.Sprintf("failed to link MCP client %q into config.json virtual MCPs: %v", clientName, err))
-		return
-	}
-	if h.governanceManager == nil {
 		return
 	}
 	for _, id := range ids {

@@ -117,8 +117,11 @@ func newOpenAPITestHandler(t *testing.T) (*MCPHandler, *openAPIRecordingManager)
 		ClientConfig: &configstore.ClientConfig{},
 		MCPConfig:    &schemas.MCPConfig{},
 	})
+	store.OAuthProvider = newTestOAuthProvider(t, store.ConfigStore, &mockLogger{})
+	store.MCPHeadersProvider = newTestHeadersProvider(t, store.ConfigStore, &mockLogger{})
+	store.MCPPerUserDiscoveryStore = newTestPerUserDiscovery(t, store.ConfigStore, &mockLogger{})
 	mgr := &openAPIRecordingManager{live: store.LiveStore}
-	h := &MCPHandler{store: store, manager: mgr}
+	h := &MCPHandler{store: store, manager: mgr, governanceManager: pricingOverrideTestGovernanceManager{}}
 	return h, mgr
 }
 
@@ -787,7 +790,8 @@ func TestFlowSubmit_OpenAPIPerUserHeadersSavesWithoutMCPHandshake(t *testing.T) 
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))
 
-	headersHandler := NewMCPPerUserHeadersHandler(mgr, h.store, nil)
+	headersHandler, err := NewMCPPerUserHeadersHandler(mgr, h.store, nil)
+	require.NoError(t, err)
 	status, respBody := doMCPRequest(t, headersHandler.flowSubmit, fasthttp.MethodPost, `{"headers":{"x-user-token":"abc"}}`, flow.ID, false)
 	require.Equal(t, fasthttp.StatusOK, status, respBody)
 	cred, err := h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
@@ -810,11 +814,12 @@ func TestFlowSubmit_ExpiredFlowIsGone(t *testing.T) {
 	}
 	require.NoError(t, h.store.ConfigStore.CreateMCPPerUserHeaderFlow(context.Background(), flow))
 
-	headersHandler := NewMCPPerUserHeadersHandler(mgr, h.store, nil)
+	headersHandler, err := NewMCPPerUserHeadersHandler(mgr, h.store, nil)
+	require.NoError(t, err)
 	status, respBody := doMCPRequest(t, headersHandler.flowSubmit, fasthttp.MethodPost, `{"headers":{"x-user-token":"abc"}}`, flow.ID, false)
 	assert.Equal(t, fasthttp.StatusGone, status, respBody)
 	assert.Contains(t, respBody, "Headers submission flow has expired; restart from the API error link")
-	_, err := h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
+	_, err = h.store.MCPHeadersProvider.GetCredentialByMode(context.Background(), schemas.MCPAuthModeSession, "session-1", client.ID)
 	assert.ErrorContains(t, err, "credential not found", "nothing is saved for an expired flow")
 }
 

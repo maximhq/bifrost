@@ -318,7 +318,7 @@ func TestAuditChange_MCPClientUpdateRecordedWhenVKAssignmentFails(t *testing.T) 
 	libtest.MCPClients(t, store, existing)
 	cfgStore := &auditVKUpdateStore{}
 	store.ConfigStore = cfgStore
-	h := &MCPHandler{store: store, manager: &fakeMCPManagerVerifyOnly{}}
+	h := &MCPHandler{store: store, manager: &fakeMCPManagerVerifyOnly{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	disabled := true
 	body, err := json.Marshal(MCPClientUpdateRequest{
@@ -367,7 +367,7 @@ func TestAuditChange_MCPClientDeleteRecordedWhenRuntimeRemovalFails(t *testing.T
 	}); err != nil {
 		t.Fatalf("create client: %v", err)
 	}
-	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: cfgStore, ClientConfig: &configstore.ClientConfig{}}, manager: failingRemoveMCPManager{}}
+	h := &MCPHandler{store: &lib.Config{LiveStore: liveStoreForTest(t), ConfigStore: cfgStore, ClientConfig: &configstore.ClientConfig{}}, manager: failingRemoveMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	var req fasthttp.Request
 	req.Header.SetMethod(fasthttp.MethodDelete)
@@ -1151,7 +1151,7 @@ func TestCommitPoint_MCPClientUpdateRuntimeFailure(t *testing.T) {
 			}, existing)
 			cfgStore := &rollbackStore{failRollback: tc.failRollback}
 			store.ConfigStore = cfgStore
-			h := &MCPHandler{store: store, manager: &failingRuntimeUpdateMCPManager{}}
+			h := &MCPHandler{store: store, manager: &failingRuntimeUpdateMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
 			disabled := true
 			body, err := json.Marshal(MCPClientUpdateRequest{Disabled: &disabled})
@@ -1196,7 +1196,7 @@ func TestCommitPoint_MCPClientUpdateKeepsTheEditWhenOnlyTheReloadFails(t *testin
 	}, existing)
 	cfgStore := &rollbackStore{}
 	store.ConfigStore = cfgStore
-	h := &MCPHandler{store: store, manager: &notLoadedUpdateMCPManager{}}
+	h := &MCPHandler{store: store, manager: &notLoadedUpdateMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	disabled := true
 	body, err := json.Marshal(MCPClientUpdateRequest{Disabled: &disabled})
@@ -1234,7 +1234,7 @@ func TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsStoredDiscovery(t *testin
 		ClientConfig: &configstore.ClientConfig{},
 	}, existing)
 	store.ConfigStore = &storedDiscoveryRollbackStore{rollbackStore{failRollback: true}}
-	h := &MCPHandler{store: store, manager: withEvictions(&failingRuntimeUpdateMCPManager{}, &evictionLog{})}
+	h := &MCPHandler{store: store, manager: withEvictions(&failingRuntimeUpdateMCPManager{}, &evictionLog{}), governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	disabled := true
 	body, err := json.Marshal(MCPClientUpdateRequest{Disabled: &disabled})
@@ -1350,6 +1350,7 @@ func TestCommitPoint_ProviderCreateRollback(t *testing.T) {
 			cfg.ConfigStore = store
 			h := &ProviderHandler{
 				config:  cfg,
+				client:  newProviderTestClient(t, cfg),
 				manager: &mockProviderManager{reloadErr: errCommitPointInjected},
 			}
 			ctx := newTestRequestCtx(string(commitPointProviderBody(t)))
@@ -1953,7 +1954,7 @@ func (virtualMCPKeysFailStore) GetVirtualKeyIDsForVirtualMCP(context.Context, ui
 
 func TestCommitPoint_VirtualMCPUpdateRecordedWhenKeyReadFails(t *testing.T) {
 	SetLogger(&mockLogger{})
-	h := &VirtualMCPHandler{store: &lib.Config{ConfigStore: virtualMCPKeysFailStore{}}, logger: &mockLogger{}}
+	h := &VirtualMCPHandler{store: &lib.Config{ConfigStore: virtualMCPKeysFailStore{}}, logger: &mockLogger{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 	ctx := runWithParams(h.updateVirtualMCP, `{"name":"new-name"}`, map[string]string{"id": "7"})
 	requireStatus(t, ctx, fasthttp.StatusInternalServerError)
 	requireCommitPointChange(t, ctx, "virtual_mcp.updated", "name", "new-name")
@@ -2033,7 +2034,10 @@ func TestCommitPoint_WebhookUpdate(t *testing.T) {
 	requireStatus(t, okCtx, fasthttp.StatusOK)
 	requireCommitPointChange(t, okCtx, "webhook.updated", "name", "audit-hook-renamed")
 
-	dropping := NewWebhookHandler(droppingReloadWebhookManager{configWebhookManager{config}}, config, nil)
+	dropping, err := NewWebhookHandler(droppingReloadWebhookManager{configWebhookManager{config}}, config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	missingCtx := newWebhookRequestCtx(body("audit-hook-missing"), map[string]string{"id": id})
 	dropping.updateWebhookEndpoint(missingCtx)
 	requireSavedNotLoaded(t, missingCtx, "Webhook endpoint updated")

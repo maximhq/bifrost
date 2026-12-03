@@ -1065,13 +1065,25 @@ func TestProviderWrites_TellTheReloadWhetherTheyAdded(t *testing.T) {
 	}
 }
 
+// newProviderTestClient builds a client over cfg. A rollback's runtime removal of a provider the
+// client never started answers "not found", which the handler ignores.
+func newProviderTestClient(t *testing.T, cfg *lib.Config) *bifrost.Bifrost {
+	t.Helper()
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{Account: lib.NewBaseAccount(cfg), Logger: bifrost.NewDefaultLogger(schemas.LogLevelError)})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	return client
+}
+
 func TestAddProvider_ReturnsErrorWhenRuntimeReloadFails(t *testing.T) {
 	SetLogger(&mockLogger{})
 	lib.SetLogger(&mockLogger{})
 
 	providerManager := &mockProviderManager{reloadErr: context.DeadlineExceeded}
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil)
 	h := &ProviderHandler{
-		config:  libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{}, nil),
+		config:  cfg,
+		client:  newProviderTestClient(t, cfg),
 		manager: providerManager,
 	}
 

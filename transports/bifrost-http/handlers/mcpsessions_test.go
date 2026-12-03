@@ -145,7 +145,8 @@ func TestRevokeMCPSession_PendingOAuthFlow(t *testing.T) {
 		ID: "token-1", AuthMode: "vk", VirtualKeyID: &vk, MCPClientID: "client-1", OauthConfigID: "oauth-config-1",
 		Status: "active", AccessToken: "secret", TokenType: "Bearer", Scopes: "null", CreatedAt: now, UpdatedAt: now,
 	}))
-	sessions := NewMCPSessionsHandler(h.store, &evictionLog{})
+	sessions, err := NewMCPSessionsHandler(h.store, &evictionLog{})
+	require.NoError(t, err)
 
 	status, body := doMCPRequest(t, sessions.revoke, fasthttp.MethodDelete, "", "flow-1", false)
 	require.Equal(t, fasthttp.StatusNoContent, status, body)
@@ -178,11 +179,20 @@ func TestFlowStart_ExpiredOAuthFlowIsGone(t *testing.T) {
 		ExpiresAt: expired, CreatedAt: expired.Add(-15 * time.Minute), UpdatedAt: expired,
 	}))
 	h.store.OAuthProvider = newTestOAuthProvider(t, h.store.ConfigStore, &mockLogger{})
-	sessions := NewMCPSessionsHandler(h.store, &evictionLog{})
+	sessions, err := NewMCPSessionsHandler(h.store, &evictionLog{})
+	require.NoError(t, err)
 
 	status, body := doMCPRequest(t, sessions.flowStart, fasthttp.MethodGet, "", "flow-expired", false)
 	assert.Equal(t, fasthttp.StatusGone, status, body)
 	assert.Contains(t, body, "OAuth flow is no longer pending; restart authentication")
+}
+
+// newMCPSessionsHandler builds the sessions handler over cfg, failing the test on an error.
+func newMCPSessionsHandler(t *testing.T, cfg *lib.Config, manager MCPManager) *MCPSessionsHandler {
+	t.Helper()
+	h, err := NewMCPSessionsHandler(cfg, manager)
+	require.NoError(t, err)
+	return h
 }
 
 // evictionLog records every cache eviction a handler asks for, one line per call.
@@ -350,7 +360,7 @@ func TestMCPSessionsRevoke_DropsTheRevokedCredentialsDiscovery(t *testing.T) {
 			}
 			log := &evictionLog{}
 
-			require.Equal(t, fasthttp.StatusNoContent, callRevoke(NewMCPSessionsHandler(cfg, log).revoke, rowID))
+			require.Equal(t, fasthttp.StatusNoContent, callRevoke(newMCPSessionsHandler(t, cfg, log).revoke, rowID))
 
 			assert.Nil(t, storedDiscovery(store, tc.mode, tc.identity, client.ID))
 			assert.NotNil(t, storedDiscovery(store, schemas.MCPAuthModeUser, "bob", client.ID), "other callers keep theirs")
@@ -376,7 +386,7 @@ func TestMCPSessionsRevoke_HoldsAgainstASignInFinishingDuringIt(t *testing.T) {
 
 		// The token endpoint is where the code exchange waits on the provider:
 		// the revoke runs there, before the new token comes back.
-		revoke := NewMCPSessionsHandler(cfg, &evictionLog{}).revoke
+		revoke := newMCPSessionsHandler(t, cfg, &evictionLog{}).revoke
 		var revokeStatus atomic.Int32
 		tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			revokeStatus.Store(int32(callRevoke(revoke, existingID)))
@@ -405,7 +415,7 @@ func TestMCPSessionsRevoke_HoldsAgainstASignInFinishingDuringIt(t *testing.T) {
 		require.NoError(t, store.CreateOauthToken(context.Background(), &tables.TableMCPOauthToken{ID: existingID, MCPClientID: client.ID, AuthMode: "user", UserID: schemas.Ptr("alice"), Status: "active", AccessToken: "old", TokenType: "Bearer", OauthConfigID: "oauth-notes"}))
 		createUserOAuthFlow(t, store, client.ID, "alice", "state-1")
 
-		location := callOAuthCallback(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state-1")
+		location := callOAuthCallback(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), "state-1")
 
 		require.Equal(t, int32(fasthttp.StatusNoContent), revokeStatus.Load())
 		token, err := store.GetOauthUserTokenByMode(context.Background(), schemas.MCPAuthModeUser, "alice", client.ID)
@@ -424,11 +434,11 @@ func TestMCPSessionsRevoke_HoldsAgainstASignInFinishingDuringIt(t *testing.T) {
 
 		// Verification dials the upstream with the submitted values: the revoke
 		// runs while it does.
-		revoke := NewMCPSessionsHandler(cfg, &evictionLog{}).revoke
+		revoke := newMCPSessionsHandler(t, cfg, &evictionLog{}).revoke
 		var revokeStatus int
 		manager := &signInMCPManager{duringVerify: func() { revokeStatus = callRevoke(revoke, existing.ID) }}
 
-		status, body := callSubmitHeaders(NewMCPPerUserHeadersHandler(manager, cfg, nil), "flow-1", "alice")
+		status, body := callSubmitHeaders(newSignInHeadersHandler(t, cfg, manager), "flow-1", "alice")
 
 		require.Equal(t, fasthttp.StatusNoContent, revokeStatus)
 		assert.Equal(t, fasthttp.StatusNotFound, status, string(body))
@@ -508,7 +518,8 @@ func TestMCPSessionsList_CarriesEachCallersDiscovery(t *testing.T) {
 	seedDiscovery(t, store, schemas.MCPAuthModeUser, "erin", notes.ID)
 	createHeadersFlow(t, store, &tables.TableMCPPerUserHeaderFlow{ID: "flow-dave", MCPClientID: notes.ID, FlowMode: string(schemas.MCPAuthModeUser), UserID: schemas.Ptr("dave")})
 
-	h := NewMCPSessionsHandler(cfg, &evictionLog{})
+	h, err := NewMCPSessionsHandler(cfg, &evictionLog{})
+	require.NoError(t, err)
 	rows := map[string]mcpSessionRow{}
 	for _, row := range callList(t, h, "").Sessions {
 		identity := ""
@@ -656,7 +667,7 @@ func TestMCPSessionsRefresh_DiscoversTheCallersToolsAgainWithTheirStoredCredenti
 			seedDiscovery(t, store, schemas.MCPAuthModeVK, "vk-1", client.ID)
 			manager := &signInMCPManager{}
 
-			status, body := callRefresh(NewMCPSessionsHandler(cfg, withEvictions(manager, &evictionLog{})), rowID, "")
+			status, body := callRefresh(newMCPSessionsHandler(t, cfg, withEvictions(manager, &evictionLog{})), rowID, "")
 
 			require.Equal(t, fasthttp.StatusOK, status, string(body))
 			var counts struct {
@@ -697,7 +708,7 @@ func TestMCPSessionsRefresh_LeavesOthersCredentialsToCallersTheServerAllows(t *t
 			seedDiscovery(t, store, schemas.MCPAuthModeVK, "vk-1", client.ID)
 			manager := &signInMCPManager{}
 
-			status, body := callRefresh(NewMCPSessionsHandler(cfg, withEvictions(keepsCallersToTheirOwn{manager}, &evictionLog{})), rowID, "alice")
+			status, body := callRefresh(newMCPSessionsHandler(t, cfg, withEvictions(keepsCallersToTheirOwn{manager}, &evictionLog{})), rowID, "alice")
 
 			require.Equal(t, fasthttp.StatusForbidden, status, string(body))
 			assert.Empty(t, tc.handed(manager), "nothing was dialed")
@@ -708,7 +719,7 @@ func TestMCPSessionsRefresh_LeavesOthersCredentialsToCallersTheServerAllows(t *t
 			seedDiscovery(t, store, schemas.MCPAuthModeUser, "alice", client.ID)
 			manager := &signInMCPManager{}
 
-			status, body := callRefresh(NewMCPSessionsHandler(cfg, withEvictions(keepsCallersToTheirOwn{manager}, &evictionLog{})), rowID, "alice")
+			status, body := callRefresh(newMCPSessionsHandler(t, cfg, withEvictions(keepsCallersToTheirOwn{manager}, &evictionLog{})), rowID, "alice")
 
 			require.Equal(t, fasthttp.StatusOK, status, string(body))
 			assert.Len(t, tc.handed(manager), 1, "one discovery, with the stored credential")
@@ -727,7 +738,8 @@ func TestMCPSessionsRefresh_OnlyTheBoundUserRefreshesTheirOwnSession(t *testing.
 			client, rowID := tc.seed(t, store, schemas.MCPAuthModeUser, "alice")
 			seedDiscovery(t, store, schemas.MCPAuthModeUser, "alice", client.ID)
 			manager := &signInMCPManager{}
-			h := NewMCPSessionsHandler(cfg, withEvictions(manager, &evictionLog{}))
+			h, err := NewMCPSessionsHandler(cfg, withEvictions(manager, &evictionLog{}))
+			require.NoError(t, err)
 
 			for _, other := range []string{"bob", ""} {
 				status, body := callRefresh(h, rowID, other)
@@ -754,7 +766,7 @@ func TestMCPSessionsRefresh_KeepsTheDiscoveryWhenDiscoveringFails(t *testing.T) 
 			seedDiscovery(t, store, schemas.MCPAuthModeVK, "vk-1", client.ID)
 			manager := &signInMCPManager{verifyErr: errors.New("upstream unavailable")}
 
-			status, body := callRefresh(NewMCPSessionsHandler(cfg, withEvictions(manager, &evictionLog{})), rowID, "")
+			status, body := callRefresh(newMCPSessionsHandler(t, cfg, withEvictions(manager, &evictionLog{})), rowID, "")
 
 			assert.Equal(t, fasthttp.StatusBadGateway, status, string(body))
 			assert.Contains(t, string(body), "upstream unavailable")
@@ -774,11 +786,11 @@ func TestMCPSessionsRefresh_StoresNothingForACredentialRevokedDuringIt(t *testin
 			cfg, store := newRefreshConfig(t)
 			client, rowID := tc.seed(t, store, schemas.MCPAuthModeVK, "vk-1")
 			seedDiscovery(t, store, schemas.MCPAuthModeVK, "vk-1", client.ID)
-			revoke := NewMCPSessionsHandler(cfg, &evictionLog{}).revoke
+			revoke := newMCPSessionsHandler(t, cfg, &evictionLog{}).revoke
 			var revokeStatus int
 			manager := &signInMCPManager{duringVerify: func() { revokeStatus = callRevoke(revoke, rowID) }}
 
-			status, body := callRefresh(NewMCPSessionsHandler(cfg, withEvictions(manager, &evictionLog{})), rowID, "")
+			status, body := callRefresh(newMCPSessionsHandler(t, cfg, withEvictions(manager, &evictionLog{})), rowID, "")
 
 			require.Equal(t, fasthttp.StatusNoContent, revokeStatus)
 			assert.Equal(t, fasthttp.StatusConflict, status, string(body))
@@ -811,7 +823,7 @@ func TestMCPSessionsRefresh_UsesTheTokenItsReadRefreshed(t *testing.T) {
 	seedDiscovery(t, store, schemas.MCPAuthModeVK, "vk-1", client.ID)
 	manager := &signInMCPManager{}
 
-	status, body := callRefresh(NewMCPSessionsHandler(cfg, withEvictions(manager, &evictionLog{})), token.ID, "")
+	status, body := callRefresh(newMCPSessionsHandler(t, cfg, withEvictions(manager, &evictionLog{})), token.ID, "")
 
 	require.Equal(t, fasthttp.StatusOK, status, string(body))
 	assert.Equal(t, []string{"fresh-token"}, manager.tokens, "discovered with the refreshed token")
@@ -871,7 +883,7 @@ func TestMCPSessionsRefresh_RefusesWhatItCannotRefresh(t *testing.T) {
 			rowID := tc.seed(t, store)
 			manager := &signInMCPManager{}
 
-			status, body := callRefresh(NewMCPSessionsHandler(cfg, withEvictions(manager, &evictionLog{})), rowID, "")
+			status, body := callRefresh(newMCPSessionsHandler(t, cfg, withEvictions(manager, &evictionLog{})), rowID, "")
 
 			assert.Equal(t, tc.status, status, string(body))
 			assert.Empty(t, manager.tokens, "nothing was dialed")
@@ -921,7 +933,7 @@ func TestMCPSessionsList_SaysWhichSessionsCanBeRefreshed(t *testing.T) {
 		var rctx fasthttp.RequestCtx
 		rctx.Init(&req, nil, nil)
 		rctx.SetUserValue(schemas.BifrostContextKeyUserID, "alice")
-		NewMCPSessionsHandler(cfg, manager).list(&rctx)
+		newMCPSessionsHandler(t, cfg, manager).list(&rctx)
 		require.Equal(t, fasthttp.StatusOK, rctx.Response.StatusCode(), string(rctx.Response.Body()))
 		var page mcpSessionsListResponse
 		require.NoError(t, json.Unmarshal(rctx.Response.Body(), &page))
@@ -1084,7 +1096,7 @@ func TestMCPSessionsRevoke_LeavesOthersRowsToCallersTheServerAllows(t *testing.T
 				var asked []MCPCredentialAction
 				policy := credentialsPolicy{others: tc.others, asked: &asked}
 
-				status := callRevokeAs(NewMCPSessionsHandler(cfg, withEvictions(policy, &evictionLog{})).revoke, seeded.id, tc.caller)
+				status := callRevokeAs(newMCPSessionsHandler(t, cfg, withEvictions(policy, &evictionLog{})).revoke, seeded.id, tc.caller)
 
 				own := kind.mode == schemas.MCPAuthModeUser && tc.caller == "alice"
 				want := fasthttp.StatusNoContent
@@ -1176,7 +1188,7 @@ func callConnect(t *testing.T, h *MCPSessionsHandler, body, callerUserID string)
 // Connecting again reuses the pending flow.
 func TestMCPSessionsConnect_StartsTheCallersOwnOAuthSignIn(t *testing.T) {
 	cfg, store := newConnectConfig(t, oauthNotesClient())
-	h := NewMCPSessionsHandler(cfg, withEvictions(accessByUser{allowed: map[string][]string{"alice": {"notes"}}}, &evictionLog{}))
+	h := newMCPSessionsHandler(t, cfg, withEvictions(accessByUser{allowed: map[string][]string{"alice": {"notes"}}}, &evictionLog{}))
 
 	status, answer := callConnect(t, h, `{"mcp_client_id":"client-notes","origin":"home"}`, "alice")
 
@@ -1206,7 +1218,7 @@ func TestMCPSessionsConnect_StartsTheCallersOwnOAuthSignIn(t *testing.T) {
 // client starts a submission flow bound to the caller's own user ID and names the headers to send.
 func TestMCPSessionsConnect_StartsTheCallersOwnHeaderSubmission(t *testing.T) {
 	cfg, store := newConnectConfig(t, headersNotesClient())
-	h := NewMCPSessionsHandler(cfg, withEvictions(accessByUser{allowed: map[string][]string{"alice": {"notes"}}}, &evictionLog{}))
+	h := newMCPSessionsHandler(t, cfg, withEvictions(accessByUser{allowed: map[string][]string{"alice": {"notes"}}}, &evictionLog{}))
 
 	status, answer := callConnect(t, h, `{"mcp_client_id":"client-notes","origin":"home"}`, "alice")
 
@@ -1267,7 +1279,7 @@ func TestMCPSessionsConnect_RefusesWhatItCannotConnect(t *testing.T) {
 				access = tc.access
 			}
 
-			status, answer := callConnect(t, NewMCPSessionsHandler(cfg, withEvictions(access, &evictionLog{})), tc.body, tc.caller)
+			status, answer := callConnect(t, newMCPSessionsHandler(t, cfg, withEvictions(access, &evictionLog{})), tc.body, tc.caller)
 
 			assert.Equal(t, tc.want, status, answer)
 			assert.NotContains(t, answer, "flow_id")
@@ -1310,7 +1322,7 @@ func TestMCPSessionsList_SaysWhichSessionsTheCallerOwns(t *testing.T) {
 		if caller != "" {
 			rctx.SetUserValue(schemas.BifrostContextKeyUserID, caller)
 		}
-		NewMCPSessionsHandler(cfg, withEvictions(gatewayCredentials{}, &evictionLog{})).list(&rctx)
+		newMCPSessionsHandler(t, cfg, withEvictions(gatewayCredentials{}, &evictionLog{})).list(&rctx)
 		require.Equal(t, fasthttp.StatusOK, rctx.Response.StatusCode(), string(rctx.Response.Body()))
 		var page mcpSessionsListResponse
 		require.NoError(t, json.Unmarshal(rctx.Response.Body(), &page))
@@ -1354,7 +1366,7 @@ func TestMCPSessionsConnect_NamesTheHeaderKeysTheCallersCredentialLacks(t *testi
 		Status: "needs_update", HeadersJSON: `{"x-api-key":"k"}`,
 	}))
 
-	status, answer := callConnect(t, NewMCPSessionsHandler(cfg, withEvictions(accessByUser{allowed: map[string][]string{"alice": {client.Name}}}, &evictionLog{})), `{"mcp_client_id":"client-notes"}`, "alice")
+	status, answer := callConnect(t, newMCPSessionsHandler(t, cfg, withEvictions(accessByUser{allowed: map[string][]string{"alice": {client.Name}}}, &evictionLog{})), `{"mcp_client_id":"client-notes"}`, "alice")
 
 	require.Equal(t, fasthttp.StatusOK, status, answer)
 	assert.Equal(t, []any{"x-api-key", "x-org"}, answer["required_header_keys"])

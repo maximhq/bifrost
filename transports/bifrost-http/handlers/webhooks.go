@@ -47,14 +47,20 @@ type WebhookHandler struct {
 
 // NewWebhookHandler creates a new webhook admin handler. The manager refreshes
 // (and, in a cluster, propagates) the in-memory endpoint store after each
-// mutation. The dispatcher may be nil when delivery is not configured; test
-// deliveries are then refused.
-func NewWebhookHandler(manager WebhookEndpointManager, store *lib.Config, dispatcher *webhooks.Dispatcher) *WebhookHandler {
+// mutation. manager and store are required. The dispatcher may be nil when delivery is not
+// configured; test deliveries are then refused.
+func NewWebhookHandler(manager WebhookEndpointManager, store *lib.Config, dispatcher *webhooks.Dispatcher) (*WebhookHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("webhook", "manager")
+	}
+	if store == nil {
+		return nil, MissingDependency("webhook", "store")
+	}
 	return &WebhookHandler{
 		manager:    manager,
 		store:      store,
 		dispatcher: dispatcher,
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the webhook admin routes.

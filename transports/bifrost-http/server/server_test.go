@@ -557,18 +557,26 @@ func TestAgentGatewayRoutesRegisteredAfterStartupInitialization(t *testing.T) {
 	SetLogger(agentGatewayRouteLogger{})
 	t.Cleanup(func() { SetLogger(nil) })
 	requireNoError(s.InitializeAgentGateway(context.Background(), nil))
-	firstHandler := s.AgentGatewayHandler
-	if firstHandler == nil {
-		t.Fatal("expected Agent Gateway handler to be initialized")
+	firstManager := s.agentGatewayManager
+	if firstManager == nil {
+		t.Fatal("expected Agent Gateway manager to be initialized")
 	}
 	defer s.CloseAgentGateway()
+	// The handler is built with the manager, so a change applied before the routes are registered
+	// reaches the agents through it; the routes wait for RegisterAgentGatewayRoutes.
+	firstHandler := s.AgentGatewayHandler
+	if firstHandler == nil {
+		t.Fatal("expected Agent Gateway handler to be built with its manager")
+	}
+	if status := routeStatus(s.Router, fasthttp.MethodGet, "/api/agents"); status != fasthttp.StatusTeapot {
+		t.Fatalf("/api/agents returned %d before its routes were registered, want the router's not-found", status)
+	}
 	requireNoError(s.InitializeAgentGateway(context.Background(), nil))
-	if s.AgentGatewayHandler != firstHandler {
-		t.Fatal("expected Agent Gateway handler to be constructed only once")
+	if s.agentGatewayManager != firstManager || s.AgentGatewayHandler != firstHandler {
+		t.Fatal("expected Agent Gateway manager and handler to be constructed only once")
 	}
 
-	s.AgentGatewayHandler.RegisterManagementRoutes(s.Router)
-	s.AgentGatewayHandler.RegisterProtocolRoutes(s.Router)
+	requireNoError(s.RegisterAgentGatewayRoutes(nil, nil))
 	s.Router.NotFound = func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusTeapot) }
 
 	for _, route := range []struct {
@@ -1422,8 +1430,12 @@ func newProviderRegistrationFixture(t *testing.T) *providerRegistrationFixture {
 	cfg.BasePlugins.Store(&[]schemas.BasePlugin{gov, routingPlugin})
 	s := &BifrostHTTPServer{Config: cfg, Client: client, Ctx: schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)}
 	r := router.New()
-	handlers.NewProviderHandler(s, cfg, client).RegisterRoutes(r)
-	handlers.NewInferenceHandler(s, client, cfg).RegisterRoutes(r)
+	providerHandler, err := handlers.NewProviderHandler(s, cfg, client)
+	require.NoError(t, err)
+	providerHandler.RegisterRoutes(r)
+	inferenceHandler, err := handlers.NewInferenceHandler(s, client, cfg)
+	require.NoError(t, err)
+	inferenceHandler.RegisterRoutes(r)
 	integrations.NewOpenAIRouter(client, cfg, s, noopTestLogger{}).RegisterRoutes(r)
 	createBody := fmt.Sprintf(`{"provider":%q,"network_config":{"base_url":%q,"allow_private_network":true,"max_retries":0},"concurrency_and_buffer_size":{"concurrency":1,"buffer_size":2},"custom_provider_config":{"base_provider_type":"openai","is_key_less":true,"allowed_requests":{"chat_completion":true,"chat_completion_stream":true,"responses":true,"responses_stream":true}}}`, target, upstream.URL)
 	return &providerRegistrationFixture{router: r, server: s, provider: target, createBody: createBody, targetCalls: &targetCalls, otherCalls: &otherCalls}
@@ -1541,8 +1553,12 @@ func startReloadWithRequest(t *testing.T, fixture *providerRegistrationFixture, 
 	t.Helper()
 	manager := &reloadWithRequest{BifrostHTTPServer: fixture.server, t: t, model: string(fixture.provider) + "/registration-model", fail: fail}
 	r := router.New()
-	handlers.NewProviderHandler(manager, fixture.server.Config, fixture.server.Client).RegisterRoutes(r)
-	handlers.NewInferenceHandler(fixture.server, fixture.server.Client, fixture.server.Config).RegisterRoutes(r)
+	providerHandler, err := handlers.NewProviderHandler(manager, fixture.server.Config, fixture.server.Client)
+	require.NoError(t, err)
+	providerHandler.RegisterRoutes(r)
+	inferenceHandler, err := handlers.NewInferenceHandler(fixture.server, fixture.server.Client, fixture.server.Config)
+	require.NoError(t, err)
+	inferenceHandler.RegisterRoutes(r)
 	fixture.router = r
 	baseURL, httpClient := fixture.startGateway(t)
 	manager.baseURL, manager.client = baseURL, httpClient
@@ -2472,7 +2488,7 @@ func TestIssue8212RetentionChange(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				cfg := &lib.Config{ConfigStore: cs, LogsStore: ls, ClientConfig: initial}
+				cfg := &lib.Config{ConfigStore: cs, LogsStore: ls, ClientConfig: initial, LiveStore: liveStoreForTest(t)}
 				s := &BifrostHTTPServer{Config: cfg}
 				manager, ok := ls.(logstore.LogRetentionManager)
 				if !ok {
@@ -2515,7 +2531,9 @@ func TestIssue8212RetentionChange(t *testing.T) {
 
 				// Exercise the production route and the actual server reload callback.
 				r := router.New()
-				handlers.NewConfigHandler(s, s, cfg).RegisterRoutes(r)
+				configHandler, err := handlers.NewConfigHandler(s, s, cfg)
+				require.NoError(t, err)
+				configHandler.RegisterRoutes(r)
 				var req fasthttp.Request
 				req.Header.SetMethod("PUT")
 				req.Header.SetContentType("application/json")

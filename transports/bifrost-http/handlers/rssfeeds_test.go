@@ -457,7 +457,11 @@ func TestRSSFeedWriteStoreFailureIs500(t *testing.T) {
 func TestRSSFeedRoutesAnswer503WhenTheConfigStoreLacksFeedStorage(t *testing.T) {
 	var store configstore.ConfigStore = struct{ configstore.ConfigStore }{}
 	r := router.New()
-	NewRSSFeedsHandler(store, nil).RegisterRoutes(r, RequireConfigStoreMiddleware(store))
+	feeds, err := rssfeed.NewManager(liveStoreForTest(t))
+	require.NoError(t, err)
+	h, err := NewRSSFeedsHandler(store, feeds)
+	require.NoError(t, err)
+	h.RegisterRoutes(r, RequireConfigStoreMiddleware(store))
 	for _, route := range []struct{ method, uri, body string }{
 		{fasthttp.MethodGet, "/api/rss/items?limit=50", ""},
 		{fasthttp.MethodGet, "/api/rss/feeds", ""},
