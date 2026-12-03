@@ -492,6 +492,66 @@ func TestListAllModelsContinuesPastPagesAPluginEmptied(t *testing.T) {
 	}
 }
 
+// cancelOnPagePlugin is modelDenyPlugin that also cancels the aggregate's context once it has
+// seen page listings.
+type cancelOnPagePlugin struct {
+	modelDenyPlugin
+	page   int32
+	seen   atomic.Int32
+	cancel func()
+}
+
+func (p *cancelOnPagePlugin) GetName() string { return "cancel-on-page" }
+func (p *cancelOnPagePlugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if resp != nil && resp.ListModelsResponse != nil && p.seen.Add(1) == p.page {
+		p.cancel()
+	}
+	return p.modelDenyPlugin.PostLLMHook(ctx, resp, bifrostErr)
+}
+
+// A cancellation that lands after a page a plugin emptied must still return the models earlier
+// pages collected, not an empty successful listing.
+func TestListAllModelsKeepsCollectedModelsOnCancellation(t *testing.T) {
+	ids := make([]string, 2*schemas.DefaultPageSize+1)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("model-%05d", i)
+	}
+	// Only the first model is allowed, so page 2 comes back empty with a token for page 3.
+	deny := make(map[string]bool, len(ids))
+	for _, id := range ids[1:] {
+		deny[id] = true
+	}
+	srv := httptest.NewServer(openAIStyleModelsHandler(ids...))
+	t.Cleanup(srv.Close)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	defer ctx.Cancel()
+	plugin := &cancelOnPagePlugin{modelDenyPlugin: modelDenyPlugin{deny: deny}, page: 2, cancel: ctx.Cancel}
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 10, srv.URL)
+	account.SetKeysForProvider(schemas.OpenAI, wildcardKey(schemas.OpenAI))
+	tuneProviderForTest(t, account, schemas.OpenAI)
+	client, initErr := Init(context.Background(), schemas.BifrostConfig{
+		Account:    account,
+		Logger:     NewNoOpLogger(),
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+	})
+	if initErr != nil {
+		t.Fatalf("Init failed: %v", initErr)
+	}
+	t.Cleanup(client.Shutdown)
+
+	resp, bfErr := client.ListAllModels(ctx, &schemas.BifrostListModelsRequest{})
+	if bfErr != nil {
+		t.Fatalf("ListAllModels returned error: %s", bfErr.GetErrorString())
+	}
+	want := []string{"openai/" + ids[0]}
+	if got := modelIDs(resp); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("aggregate listed %v; want %v collected before the cancellation", got, want)
+	}
+}
+
 // A single-provider list call keeps returning the poll error: the last-known
 // fallback belongs to the aggregate only.
 func TestListModelsRequestDoesNotServeLastKnownModels(t *testing.T) {

@@ -766,12 +766,10 @@ func (bifrost *Bifrost) ListAllModels(ctx *schemas.BifrostContext, req *schemas.
 
 			iterations := 0
 			for {
-				// check for context cancellation
-				select {
-				case <-ctx.Done():
+				// Stop on cancellation, but still send what earlier pages collected.
+				if ctx.Err() != nil {
 					bifrost.logger.Warn("context cancelled for provider %s", providerKey)
-					return
-				default:
+					break
 				}
 
 				iterations++
