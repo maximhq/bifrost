@@ -68,6 +68,8 @@ func newElevenlabsScribeHandler(tb testing.TB, keys []schemas.Key, virtualKeys [
 			} else {
 				fmt.Fprint(w, `[{"model_id":"eleven_turbo_v2_5","name":"Upstream Turbo"}]`)
 			}
+		case "/v1/models/gpt-4o-mini":
+			fmt.Fprint(w, `{"id":"gpt-4o-mini","object":"model","owned_by":"openai"}`)
 		case "/v1/speech-to-text":
 			calls.Add(1)
 			if err := r.ParseMultipartForm(1 << 20); err != nil {
