@@ -483,3 +483,40 @@ func TestPoolSessionStickyKeepsASessionOnOneExit(t *testing.T) {
 	require.NotSame(t, other, conn, "the session was handed a connection opened through the other exit")
 	pool.Discard(conn)
 }
+
+// TestPoolSessionStickyDropsIdleConnectionsOfAnEditedPool checks that idle connections filed
+// under a session_sticky pool the provider no longer has do not hold capacity: with room for one
+// connection, a session whose pool was edited, or replaced by a plain proxy, still gets one.
+func TestPoolSessionStickyDropsIdleConnectionsOfAnEditedPool(t *testing.T) {
+	server := startTestWSServer(t)
+	defer server.Close()
+	urlA, _ := startTestHTTPProxy(t)
+	urlB, _ := startTestHTTPProxy(t)
+	sticky := func(urls ...string) *schemas.ProxyConfig {
+		pool := &schemas.ProxyConfig{Type: schemas.PoolProxy, Strategy: schemas.PoolSessionSticky}
+		for _, u := range urls {
+			pool.Exits = append(pool.Exits, schemas.PoolExit{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(u)})
+		}
+		return pool
+	}
+	pool := NewPool(&schemas.WSPoolConfig{
+		MaxIdlePerKey:                5,
+		MaxTotalConnections:          1,
+		IdleTimeoutSeconds:           300,
+		MaxConnectionLifetimeSeconds: 3600,
+	})
+	defer pool.Close()
+	key := PoolKey{Provider: schemas.OpenAI, KeyID: "test-key", Endpoint: "ws" + strings.TrimPrefix(server.URL, "http")}
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeySessionID, "session-1")
+
+	for _, next := range []*schemas.ProxyConfig{sticky(urlB, urlA), {Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(urlA)}} {
+		old, err := pool.Get(ctx, key, nil, sticky(urlA, urlB))
+		require.NoError(t, err)
+		pool.Return(old)
+
+		conn, err := pool.Get(ctx, key, nil, next)
+		require.NoError(t, err, "the idle connection of the old pool still held the only slot")
+		require.True(t, old.IsClosed(), "the idle connection of the old pool was kept")
+		pool.Discard(conn)
+	}
+}

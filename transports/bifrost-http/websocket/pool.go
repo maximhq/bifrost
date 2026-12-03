@@ -70,7 +70,8 @@ func NewPool(config *schemas.WSPoolConfig) *Pool {
 // when a new connection is dialed; idle connections were already dialed under
 // whatever proxy configuration was in effect at the time.
 func (p *Pool) Get(ctx context.Context, key PoolKey, headers http.Header, proxyConfig *schemas.ProxyConfig) (*UpstreamConn, error) {
-	key.exit = providerUtils.StickyPoolExit(ctx, proxyConfig)
+	generation, exit := providerUtils.StickyPoolExit(ctx, proxyConfig)
+	key.exit = exit
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -99,6 +100,11 @@ func (p *Pool) Get(ctx context.Context, key PoolKey, headers http.Header, proxyC
 		return conn, nil
 	}
 
+	// Idle connections filed under another generation of the provider's sticky pool (or under a
+	// sticky pool the provider no longer has) can never be borrowed again: close them so they do
+	// not hold capacity until they expire.
+	p.dropStaleStickyIdleLocked(key.Provider, generation)
+
 	// Check total capacity (idle + in-flight) before dialing
 	totalIdle := 0
 	for _, c := range p.idle {
@@ -121,6 +127,22 @@ func (p *Pool) Get(ctx context.Context, key PoolKey, headers http.Header, proxyC
 		return nil, err
 	}
 	return conn, nil
+}
+
+// dropStaleStickyIdleLocked closes and forgets the provider's idle connections that were filed
+// under a session_sticky exit of a pool generation other than generation ("" when the provider
+// has no sticky pool now). Idle connections of the current generation, and ones filed without an
+// exit, stay. p.mu must be held.
+func (p *Pool) dropStaleStickyIdleLocked(provider schemas.ModelProvider, generation string) {
+	for k, conns := range p.idle {
+		if k.exit == "" || k.Provider != provider || (generation != "" && strings.HasPrefix(k.exit, generation+"/")) {
+			continue
+		}
+		for _, conn := range conns {
+			conn.Close()
+		}
+		delete(p.idle, k)
+	}
 }
 
 // Return puts a connection back into the idle pool for reuse.

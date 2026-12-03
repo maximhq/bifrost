@@ -74,22 +74,24 @@ func resolvePoolExit(proxyConfig *schemas.ProxyConfig, sessionID string) *schema
 	return proxyConfig.Exits[i].Proxy()
 }
 
-// StickyPoolExit names the exit a session_sticky pool sends the session ctx carries through,
-// or returns "" when proxyConfig is not a valid session_sticky pool or ctx has no session id.
-// The name covers the whole pool, so connections kept under it are not reused once the pool
-// changes. Callers that cache connections across requests (the WebSocket pool) file them under
-// it, so a session is never handed a connection another session opened through another exit.
-func StickyPoolExit(ctx context.Context, proxyConfig *schemas.ProxyConfig) string {
-	if proxyConfig == nil || proxyConfig.Type != schemas.PoolProxy || proxyConfig.Strategy != schemas.PoolSessionSticky {
-		return ""
-	}
-	sessionID := sessionIDOf(ctx)
-	if sessionID == "" || proxyConfig.ValidatePool() != nil {
-		return ""
+// StickyPoolExit names the exit a session_sticky pool sends the session ctx carries through.
+// generation names the pool itself (a hash of its stored form) and is "" when proxyConfig is
+// not a valid session_sticky pool; exit is generation plus the exit's index, and "" as well when
+// ctx has no session id. Callers that cache connections across requests (the WebSocket pool)
+// file them under exit, so a session is never handed a connection another session opened
+// through another exit, and drop connections whose generation is no longer the pool's.
+func StickyPoolExit(ctx context.Context, proxyConfig *schemas.ProxyConfig) (generation, exit string) {
+	if proxyConfig == nil || proxyConfig.Type != schemas.PoolProxy || proxyConfig.Strategy != schemas.PoolSessionSticky || proxyConfig.ValidatePool() != nil {
+		return "", ""
 	}
 	data, _ := proxyConfig.MarshalForStorage()
+	generation = fmt.Sprintf("%x", sha256.Sum256(data))
+	sessionID := sessionIDOf(ctx)
+	if sessionID == "" {
+		return generation, ""
+	}
 	i := poolExitIndex(proxyConfig.Strategy, sessionID, len(proxyConfig.Exits), nil)
-	return fmt.Sprintf("%x/%d", sha256.Sum256(data), i)
+	return generation, fmt.Sprintf("%s/%d", generation, i)
 }
 
 // egressExit is one exit of a pool as the fasthttp stack sees it.
