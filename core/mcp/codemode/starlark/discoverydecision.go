@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -216,6 +217,20 @@ func decisionRankResponse(req discoveryRankRequest, resp *schemas.BifrostDecisio
 	if !ok || relevant.Type != schemas.DecisionTypeChoice {
 		return out, errors.New("decision response has no choice answer")
 	}
+	// A reported choice must name an offered candidate whichever answer form
+	// carries the scores: probabilities over known candidates do not make an
+	// unknown choice valid.
+	var choice string
+	if relevant.Choice != nil {
+		id, ok := relevant.Choice.Key()
+		if !ok {
+			return out, errors.New("decision response has an empty choice")
+		}
+		if !slices.ContainsFunc(req.Candidates, func(c discoveryCandidate) bool { return c.ID == id }) {
+			return out, rankRejection{reason: "response names an unknown candidate", detail: fmt.Sprintf("%q", id)}
+		}
+		choice = id
+	}
 	if len(relevant.Probabilities) > 0 {
 		out.Candidates = make([]discoveryRankScore, 0, len(relevant.Probabilities))
 		for _, p := range relevant.Probabilities {
@@ -226,12 +241,8 @@ func decisionRankResponse(req discoveryRankRequest, resp *schemas.BifrostDecisio
 			out.Candidates = append(out.Candidates, discoveryRankScore{ID: id, Relevance: schemas.Ptr(p.Probability)})
 		}
 	} else {
-		if relevant.Choice == nil {
+		if choice == "" {
 			return out, errors.New("decision response has no choice")
-		}
-		id, ok := relevant.Choice.Key()
-		if !ok {
-			return out, errors.New("decision response has an empty choice")
 		}
 		relevance := 1.0
 		if c := relevant.Confidence; c != nil {
@@ -240,7 +251,7 @@ func decisionRankResponse(req discoveryRankRequest, resp *schemas.BifrostDecisio
 			}
 			relevance = *c
 		}
-		out.Candidates = []discoveryRankScore{{ID: id, Relevance: &relevance}}
+		out.Candidates = []discoveryRankScore{{ID: choice, Relevance: &relevance}}
 	}
 	if covered, ok := decisionAnswerNamed(resp.Answers, discoveryDecisionSufficientQuestion); ok &&
 		covered.Type == schemas.DecisionTypePredicate && covered.Probability != nil {

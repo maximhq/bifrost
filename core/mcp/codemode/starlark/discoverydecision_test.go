@@ -485,6 +485,26 @@ func TestListToolFilesDecisionRankerUnusableAnswerTriesFallbacks(t *testing.T) {
 		}
 	})
 
+	t.Run("an unknown choice beside valid probabilities is rejected", func(t *testing.T) {
+		unknownChoice := decisionAnswers(map[string]float64{"servers/github/create_issue.pyi": 0.9}, nil)
+		unknownChoice.Answers[0].Choice = &schemas.DecisionScalar{Str: schemas.Ptr("servers/github/unknown.pyi")}
+		out, requests, calls := run(t, map[string]func() (*schemas.BifrostDecisionResponse, *schemas.BifrostError){
+			"system-one":   func() (*schemas.BifrostDecisionResponse, *schemas.BifrostError) { return unknownChoice, nil },
+			"gpt-5-nano":   func() (*schemas.BifrostDecisionResponse, *schemas.BifrostError) { return usable, nil },
+			"claude-haiku": func() (*schemas.BifrostDecisionResponse, *schemas.BifrostError) { return refusal, nil },
+		})
+		if paths := shortlistPaths(out); !strings.Contains(out, "(discovery ranker)") || len(paths) != 1 || paths[0] != "servers/jira/create_issue.pyi" {
+			t.Fatalf("expected the fallback's ranking, got %v\n%s", paths, out)
+		}
+		if got := models(t, requests); got != "typesafe/system-one,openai/gpt-5-nano" {
+			t.Fatalf("unexpected models asked: %s", got)
+		}
+		if len(calls) != 2 || calls[0].Error == nil || calls[0].Error.Error == nil ||
+			calls[0].Error.Error.Message != "decision answer was rejected: response names an unknown candidate" || calls[1].Error != nil {
+			t.Fatalf("the unknown choice must be logged as a rejection without the echoed id, got %+v", calls)
+		}
+	})
+
 	t.Run("no model answers usably", func(t *testing.T) {
 		out, requests, calls := run(t, map[string]func() (*schemas.BifrostDecisionResponse, *schemas.BifrostError){
 			"system-one": func() (*schemas.BifrostDecisionResponse, *schemas.BifrostError) { return refusal, nil },
