@@ -1158,6 +1158,51 @@ test("routing-wiring: a trail check resolves run variables in the lines it expec
   assert.throws(() => new Function("pm", probe)(pm), /should not contain/, "an absent line naming {{run_id}} was not resolved before the check");
 });
 
+// fixtureHitsCheck runs the generated fixture-hits check with its expectations replaced by spec,
+// against a fixture that reports hits, and returns the error it throws (null when it passes).
+function fixtureHitsCheck(spec, hits) {
+  const check = routingWiringRequests().find((item) => item.id && item.id.endsWith("-fixture-hits"));
+  assert.ok(check, "no fixture-hits check found");
+  const src = listenScript(check, "test");
+  const body = src.slice(src.indexOf("function assertNow() {") + "function assertNow() {".length, src.indexOf("\n}\nvar ok = true"));
+  const probe = body.replace(/^ {2}\[\{.*\}\]\.forEach\(/m, () => `  ${JSON.stringify(spec)}.forEach(`);
+  assert.notStrictEqual(probe, body, "the fixture-hits check no longer lists its expectations as an array literal");
+  const pm = {
+    response: { code: 200, json: () => ({ data: [{ hits }] }) },
+    variables: { replaceIn: (v) => v.split("{{run_id}}").join("run7") },
+  };
+  try {
+    new Function("pm", probe)(pm);
+    return null;
+  } catch (e) {
+    return e;
+  }
+}
+
+test("routing-wiring: a fixture-hits check resolves {{run_id}} in the model it counts", () => {
+  assert.strictEqual(fixtureHitsCheck([{ model: "m~a-{{run_id}}", min: 1 }], { "m~a-run7": 1 }), null);
+  assert.match(String(fixtureHitsCheck([{ model: "m~a-{{run_id}}", min: 1 }], { "m~a-{{run_id}}": 1 })), /saw 0 requests for m~a-run7/);
+});
+
+test("routing-wiring: a fixture-hits check counts a model the fixture never saw as 0", () => {
+  assert.strictEqual(fixtureHitsCheck([{ model: "m", min: 0 }], {}), null);
+  assert.match(String(fixtureHitsCheck([{ model: "m", min: 1 }], {})), /saw 0 requests for m, expected 1$/);
+});
+
+test("routing-wiring: a fixture-hits check without max expects exactly min", () => {
+  assert.strictEqual(fixtureHitsCheck([{ model: "m", min: 2 }], { m: 2 }), null);
+  assert.match(String(fixtureHitsCheck([{ model: "m", min: 2 }], { m: 3 })), /saw 3 requests for m, expected 2$/);
+  assert.match(String(fixtureHitsCheck([{ model: "m", min: 2 }], { m: 1 })), /saw 1 requests for m, expected 2$/);
+});
+
+test("routing-wiring: a fixture-hits check accepts both bounds of min to max", () => {
+  const spec = [{ model: "m", min: 2, max: 4 }];
+  assert.strictEqual(fixtureHitsCheck(spec, { m: 2 }), null);
+  assert.strictEqual(fixtureHitsCheck(spec, { m: 4 }), null);
+  assert.match(String(fixtureHitsCheck(spec, { m: 1 })), /saw 1 requests for m, expected 2 to 4/);
+  assert.match(String(fixtureHitsCheck(spec, { m: 5 })), /saw 5 requests for m, expected 2 to 4/);
+});
+
 // Execute the collection's own folder scripts, not a copied implementation.
 const registrationFolder = JSON.parse(readFileSync(join(here, "provider-harness.json"), "utf8")).item.find(
   (item) => item.name === "378. Management-created provider prefixes route immediately (provider-prefix-registration)",

@@ -1378,7 +1378,7 @@ const SCENARIOS = [
   {
     id: "request-timeout-caps-retries",
     title: "x-bf-request-timeout ends a request whose primary keeps failing before its retries and fallback run out",
-    description: "A answers 503 to every attempt and may retry 20 times (100 to 200ms backoff); B, the caller's fallback, would answer at once. Under a 1500ms x-bf-request-timeout the request ends with a 504 request_timed_out within the cap plus a 1000ms allowance: A was tried more than once, so retries ran under the deadline, and B was never called, so the deadline also stops the fallback chain. Without the cap the same request runs out A's retries and B serves (#10010).",
+    description: "A answers 503 to every attempt and may retry 20 times (100 to 200ms backoff); B, the caller's fallback, would answer at once. Under a 1500ms x-bf-request-timeout the request ends with a 504 request_timed_out within the cap plus a 1000ms allowance: A was tried more than once, so retries ran under the deadline, and B was never called, so the deadline also stops the fallback chain. Without the cap the same request runs out A's retries and B serves (#10267).",
     steps: [
       { type: "addProvider", ref: "self", providerType: "fixture", networkConfig: { max_retries: 20, retry_backoff_initial: 100, retry_backoff_max: 200 }, keys: [key({ id: "ka", models: ["catwiring-rto1-{{run_id}}"], aliases: { "catwiring-rto1-{{run_id}}": "upstream-503~rto1-a-{{run_id}}" } })] },
       { type: "addProvider", ref: "b", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "kb", models: ["catwiring-rto1-{{run_id}}"], aliases: { "catwiring-rto1-{{run_id}}": "upstream-ok~rto1-b-{{run_id}}" } })] },
@@ -1391,7 +1391,7 @@ const SCENARIOS = [
   {
     id: "request-timeout-caps-fallback-chain",
     title: "x-bf-request-timeout cancels the fallback in flight and starts no later fallback",
-    description: "A answers 503 with no retries, its first fallback B answers only after 2s, and its second fallback C would answer at once. Under a 1000ms x-bf-request-timeout the deadline passes while B is in flight: the request ends with a 504 request_timed_out within the cap plus a 1000ms allowance and C is never called. With a 60s cap the same chain is served by B (#10010).",
+    description: "A answers 503 with no retries, its first fallback B answers only after 2s, and its second fallback C would answer at once. Under a 1000ms x-bf-request-timeout the deadline passes while B is in flight: the request ends with a 504 request_timed_out within the cap plus a 1000ms allowance and C is never called. With a 60s cap the same chain is served by B (#10267).",
     steps: [
       { type: "addProvider", ref: "self", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "ka", models: ["catwiring-rto2-{{run_id}}"], aliases: { "catwiring-rto2-{{run_id}}": "upstream-503~rto2-a-{{run_id}}" } })] },
       { type: "addProvider", ref: "b", providerType: "fixture", networkConfig: { max_retries: 0 }, keys: [key({ id: "kb", models: ["catwiring-rto2-{{run_id}}"], aliases: { "catwiring-rto2-{{run_id}}": "upstream-slow~rto2-b-{{run_id}}" } })] },

@@ -373135,11 +373135,11 @@
       ]
     },
     {
-      "name": "418. Total request timeout: x-bf-request-timeout caps retries and fallbacks (request timeout) (PR #10010)",
+      "name": "418. Total request timeout: x-bf-request-timeout caps retries and fallbacks (request timeout) (PR #10267)",
       "description": "x-bf-request-timeout sets the deadline of the whole request. Its effect on retries and fallbacks is routing, covered by the routing harness (build-routing-wiring.mjs, request-timeout-caps-retries and request-timeout-caps-fallback-chain). This case pins the stream framing: a stream the deadline cuts after it started keeps its 200 and must end with a request_timed_out error frame instead of [DONE], so partial output does not read as complete.",
       "item": [
         {
-          "name": "openai/gpt-4o-mini stream cut by x-bf-request-timeout after its first chunk ends with a request_timed_out error frame, not [DONE], via POST /v1/chat/completions - request timeout - #10010",
+          "name": "openai/gpt-4o-mini stream cut by x-bf-request-timeout after its first chunk ends with a request_timed_out error frame, not [DONE], via POST /v1/chat/completions - request timeout - #10267",
           "request": {
             "method": "POST",
             "header": [
@@ -373202,6 +373202,9 @@
                   "    var c = null;",
                   "    try { c = JSON.parse(p); } catch (e) { return; }",
                   "    if (c && c.error && c.error.type === 'request_timed_out' && timeoutAt === -1) { timeoutAt = i; }",
+                  "  });",
+                  "  pm.test('a stream that started keeps HTTP 200', function () {",
+                  "    pm.expect(pm.response.code, 'status ' + pm.response.code + ': ' + txt.slice(0, 400)).to.equal(200);",
                   "  });",
                   "  pm.test('the response is an event stream', function () {",
                   "    pm.expect(pm.response.headers.get('content-type') || '', 'content-type: ' + txt.slice(0, 400)).to.include('text/event-stream');",

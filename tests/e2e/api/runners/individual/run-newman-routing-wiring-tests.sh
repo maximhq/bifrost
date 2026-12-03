@@ -160,6 +160,9 @@ if (echo >/dev/tcp/127.0.0.1/"$FIXTURE_PORT") 2>/dev/null; then
 fi
 PROVIDER_ERROR_FIXTURE_PORT="$FIXTURE_PORT" node "$API_DIR/runners/provider-error-fixture.mjs" > /dev/null 2>&1 &
 FIXTURE_PID=$!
+# Installed before the readiness wait so a fixture that never listens is stopped on that exit too.
+stop_fixture() { kill "$FIXTURE_PID" 2>/dev/null || true; }
+trap stop_fixture EXIT
 fixture_waited=0
 until (echo >/dev/tcp/127.0.0.1/"$FIXTURE_PORT") 2>/dev/null; do
     if ! kill -0 "$FIXTURE_PID" 2>/dev/null || [ "$fixture_waited" -ge 20 ]; then
@@ -170,8 +173,6 @@ until (echo >/dev/tcp/127.0.0.1/"$FIXTURE_PORT") 2>/dev/null; do
     fixture_waited=$((fixture_waited + 1))
 done
 cmd+=(--env-var "fixture_url=http://127.0.0.1:$FIXTURE_PORT")
-stop_fixture() { kill "$FIXTURE_PID" 2>/dev/null || true; }
-trap stop_fixture EXIT
 
 if [ -n "$BIFROST_BINARY" ]; then
     source "$SCRIPT_DIR/../lib/clean-bifrost.sh"
