@@ -38,9 +38,9 @@ Unsupported operations return Bifrost's standard `UnsupportedOperationError`.
 <Tabs>
 <Tab title="Web UI">
 
-1. Navigate to **Models** > **Model Providers**.
-2. Add **Salad AI Gateway** and create a key.
-3. Paste your API key or use `env.SALAD_CLOUD_API_KEY`.
+1. Follow the [self-service setup guide](https://docs.salad.com/ai-gateway/tutorials/getting-started) to fund your SaladCloud organization and create an AI Gateway API key.
+2. In Bifrost, navigate to **Models** > **Model Providers** and add **Salad AI Gateway**.
+3. Paste your organization-specific AI Gateway API key or use `env.SALAD_CLOUD_API_KEY`.
 4. Set **Allowed Models** to `qwen3.6-35b-a3b`.
 5. Save the provider configuration.
 
@@ -138,7 +138,7 @@ Bifrost Responses request -> Chat Completions -> Bifrost Responses response
 
 | Model | Context | Max input | Max output | Input | Output | Input price | Output price |
 |-------|---------|-----------|------------|-------|--------|-------------|--------------|
-| `qwen3.6-35b-a3b` | 262,144 | 262,144 | 262,144 | Text, image | Text | $0.09/M tokens | $0.60/M tokens |
+| `qwen3.6-35b-a3b` | 262,144 | 262,144 | 262,144 | Text, image | Text | $0.06/M tokens | $0.95/M tokens |
 
 The model supports streaming, tool calling, structured output, and reasoning. Bifrost's Salad list-models implementation filters the upstream catalog to this model for the initial integration.
 
