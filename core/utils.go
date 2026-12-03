@@ -1035,13 +1035,15 @@ type commentaryHold struct {
 	itemID      string
 	outputIndex int // -1 when the added event carried none
 	text        strings.Builder
+	logprobs    []schemas.ContentLogProb
 }
 
 // holdCommentaryText applies the commentary hold to one converted chunk: it
-// buffers a commentary item's text deltas, drops them when a final_answer
-// message follows, and flushes them onto the chunk of whatever item follows
-// instead, or onto the terminal chunk when the stream ends on the commentary.
-// A message without phase is untouched, so its deltas stream live as before.
+// buffers a commentary item's text deltas and their logprobs, drops them when a
+// final_answer message follows, and flushes them onto the chunk of whatever item
+// follows instead, or onto the terminal chunk when the stream ends on the
+// commentary. A message without phase is untouched, so its deltas stream live as
+// before.
 func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.BifrostResponsesStreamResponse, hold *commentaryHold) *commentaryHold {
 	switch event.Type {
 	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
@@ -1066,6 +1068,9 @@ func holdCommentaryText(chunk *schemas.BifrostChatResponse, event *schemas.Bifro
 				hold.text.WriteString(*event.Delta)
 			}
 			if len(chunk.Choices) > 0 {
+				if lp := chunk.Choices[0].LogProbs; lp != nil {
+					hold.logprobs = append(hold.logprobs, lp.Content...)
+				}
 				chunk.Choices[0].LogProbs = nil
 				if chunk.Choices[0].ChatStreamResponseChoice != nil && chunk.Choices[0].Delta != nil {
 					chunk.Choices[0].Delta.Content = nil
@@ -1109,6 +1114,9 @@ func flushCommentaryText(chunk *schemas.BifrostChatResponse, hold *commentaryHol
 	}
 	text := hold.text.String()
 	choice.Delta.Content = &text
+	if len(hold.logprobs) > 0 {
+		chunk.Choices[0].LogProbs = &schemas.BifrostLogProbs{Content: hold.logprobs}
+	}
 }
 
 // customInputAsDelta returns a custom_tool_call_input.done event as a delta when no delta
