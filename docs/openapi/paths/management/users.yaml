@@ -42,6 +42,24 @@ users:
         description: Search by name or email
         schema:
           type: string
+      - name: sort_by
+        in: query
+        description: >-
+          Field to sort by. `name`, `email` and `role` sort A to Z by default and `created_at` newest first. `budget_used` is the fullest budget's share of its limit plus any active override,
+          `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request
+          windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and
+          `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts
+          read the limits the row shows (an access profile's when one governs it), and rows with nothing to
+          compare come last in either order.
+        schema:
+          type: string
+          enum: [name, email, role, created_at, budget_used, budget_spent, budget_limit, rate_limit_used, rate_limit_tokens, rate_limit_requests, rate_limit_token_limit, rate_limit_request_limit]
+      - name: sort_order
+        in: query
+        description: Sort direction
+        schema:
+          type: string
+          enum: [asc, desc]
     security:
       - ManagementBearerAuth: []
       - BasicAuth: []

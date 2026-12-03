@@ -143,6 +143,10 @@
 			"noData": "Sem dados de utilização de {{dimension}} disponíveis para este período.",
 			"attributedTooltipShort": "Atribuído — um pedido conta para cada {{dimension}} a que pertence, pelo que isto pode exceder a contagem real de pedidos.",
 			"attributedTooltipLong": "Um pedido conta para cada {{dimension}} a que pertence, pelo que isto pode exceder a contagem total de pedidos.",
+			"groupBy": "Agrupar por",
+			"groupByModel": "Modelo",
+			"groupByModelProvider": "Modelo + provedor",
+			"servedBy": "Servido por {{providers}}",
 			"newBadge": "novo",
 			"requestsCount_one": "{{formattedCount}} solicitação",
 			"requestsCount_other": "{{formattedCount}} solicitações"

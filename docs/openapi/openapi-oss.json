@@ -45489,6 +45489,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -46952,6 +46956,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -48426,6 +48434,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -49918,6 +49930,10 @@
                               "resource": {
                                 "type": "string",
                                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                              },
+                              "audience": {
+                                "type": "string",
+                                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                               }
                             },
                             "allOf": [
@@ -51283,6 +51299,10 @@
                       "resource": {
                         "type": "string",
                         "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+                      },
+                      "audience": {
+                        "type": "string",
+                        "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
                       }
                     },
                     "allOf": [
@@ -55647,7 +55667,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `VirtualKeys:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List virtual keys",
-        "description": "Returns a list of all virtual keys with their configurations.\n\n**Pagination:** with none of `limit`, `offset`, `search`, `export`, `sort_by` or a\nfilter parameter, the response holds every virtual key, including each key's `value`.\nAny of those parameters switches to the paged path: one page of at most 100 keys,\n25 by default, ordered by `created_at` ascending unless `sort_by` says otherwise. A\n`limit` above 100 is clamped to 100 without an error, so `?limit=1000` returns the\noldest 100 keys. Read `limit` and `total_count` from the response and page with\n`offset` until `offset >= total_count`. `export=true` raises the cap to 10,000 keys\nper page and defaults `limit` to 10,000.\n\n**Metadata filters:** add one `metadata_<key>=<value>` query parameter per metadata\nkey to match, where `<key>` is the metadata key itself (for example\n`?metadata_cost_center=cc-42&metadata_environment=prod`). Only virtual keys whose\nmetadata has every given key set to exactly the given value are returned. A key that\nis not 1-256 characters of letters, digits, '.', '_' and '-' is rejected with a 400.\nThese parameters have dynamic names, so they are described here rather than declared\nas individual parameters.\n",
+        "description": "Returns a list of all virtual keys with their configurations.\n\n**Pagination:** with none of `limit`, `offset`, `search`, `export`, `sort_by` or a\nfilter parameter, the response holds every virtual key, including each key's `value` (see `redact_values`).\nAny of those parameters switches to the paged path: one page of at most 100 keys,\n25 by default, ordered by `created_at` ascending unless `sort_by` says otherwise. A\n`limit` above 100 is clamped to 100 without an error, so `?limit=1000` returns the\noldest 100 keys. Read `limit` and `total_count` from the response and page with\n`offset` until `offset >= total_count`. `export=true` raises the cap to 10,000 keys\nper page and defaults `limit` to 10,000.\n\n**Metadata filters:** add one `metadata_<key>=<value>` query parameter per metadata\nkey to match, where `<key>` is the metadata key itself (for example\n`?metadata_cost_center=cc-42&metadata_environment=prod`). Only virtual keys whose\nmetadata has every given key set to exactly the given value are returned. A key that\nis not 1-256 characters of letters, digits, '.', '_' and '-' is rejected with a 400.\nThese parameters have dynamic names, so they are described here rather than declared\nas individual parameters.\n",
         "tags": [
           "Governance"
         ],
@@ -55656,6 +55676,15 @@
             "name": "from_memory",
             "in": "query",
             "description": "If true, returns virtual keys from in-memory cache instead of database. Filtering, sorting and pagination parameters are not applied in this mode; combining it with user_id is rejected with a 400.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "redact_values",
+            "in": "query",
+            "description": "If true, each virtual key's `value` is masked to its first and last 4 characters (for example `sk-b************************1234`). Works with every other parameter, including `from_memory`.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -55725,12 +55754,19 @@
           {
             "name": "sort_by",
             "in": "query",
-            "description": "Field to sort by",
+            "description": "Field to sort by. `budget_used` orders by the share of budget used on the key's fullest budget, against its limit plus any active override, then by amount spent. `budget_spent` orders by the most spent on any one budget, then by share used. `budget_limit` orders by the largest budget limit plus any active override, comparing amounts across reset windows as they are, then by amount spent. Both use the budgets the response shows, so a key governed by an access profile sorts by the profile's budgets, and keys with no budget come last in either order. `rate_limit_used` orders by the fuller of the token and request windows, `rate_limit_tokens` and `rate_limit_requests` by the tokens or requests used in the current window, and `rate_limit_token_limit` and `rate_limit_request_limit` by the largest token or request limit. They use the rate limit the response shows, and keys with nothing to compare come last.",
             "schema": {
               "type": "string",
               "enum": [
                 "name",
+                "budget_used",
                 "budget_spent",
+                "budget_limit",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests",
+                "rate_limit_token_limit",
+                "rate_limit_request_limit",
                 "created_at",
                 "status"
               ]
@@ -55995,6 +56031,15 @@
             "name": "from_memory",
             "in": "query",
             "description": "If true, returns virtual key from in-memory cache instead of database",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "redact_values",
+            "in": "query",
+            "description": "If true, each virtual key's `value` is masked to its first and last 4 characters (for example `sk-b************************1234`). Works with every other parameter, including `from_memory`.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -56548,7 +56593,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Teams:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List teams",
-        "description": "Returns a list of all teams.\n\n**Pagination:** without `limit`, `offset` or `search`, the response holds every\nteam. Any of the three switches to the paged path: one page of at most 100 teams,\n25 by default, ordered by `created_at` ascending. A `limit` above 100 is clamped\nto 100 without an error. Page with `offset` until `offset >= total_count`.\n",
+        "description": "Returns a list of all teams.\n\n**Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds\nevery team. Any of the four switches to the paged path: one page of at most 100\nteams, 25 by default, ordered by `sort_by` when it is set and by `created_at`\nascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page\nwith `offset` until `offset >= total_count`.\n",
         "tags": [
           "Governance"
         ],
@@ -56589,6 +56634,41 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "description": "Field to sort by. `member_count` and `customer_count` need Enterprise. `budget_used` is the fullest budget's share of its limit plus any active override, `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts compare an access profile's limits when one governs the team, and rows with nothing to compare come last in either order. Each row still shows the team's own budgets and rate limit.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "created_at",
+                "virtual_key_count",
+                "member_count",
+                "customer_count",
+                "budget_used",
+                "budget_spent",
+                "budget_limit",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests",
+                "rate_limit_token_limit",
+                "rate_limit_request_limit"
+              ]
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "Sort direction",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
           }
         ],
         "security": [
@@ -56606,6 +56686,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ListTeamsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
                 }
               }
             }
@@ -56904,7 +56994,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Customers:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "List customers",
-        "description": "Returns a list of all customers.\n\n**Pagination:** without `limit`, `offset` or `search`, the response holds every\ncustomer. Any of the three switches to the paged path: one page of at most 100\ncustomers, 25 by default, ordered by `created_at` ascending. A `limit` above 100\nis clamped to 100 without an error. Page with `offset` until `offset >= total_count`.\n",
+        "description": "Returns a list of all customers.\n\n**Pagination:** without `limit`, `offset`, `search` or `sort_by`, the response holds\nevery customer. Any of the four switches to the paged path: one page of at most 100\ncustomers, 25 by default, ordered by `sort_by` when it is set and by `created_at`\nascending otherwise. A `limit` above 100 is clamped to 100 without an error. Page\nwith `offset` until `offset >= total_count`.\n",
         "tags": [
           "Governance"
         ],
@@ -56937,6 +57027,40 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "description": "Field to sort by. `budget_used` is the fullest budget's share of its limit plus any active override, `budget_spent` the most spent on one budget, `budget_limit` the largest limit with any active override, `rate_limit_used` the fuller of the token and request windows, and `rate_limit_tokens` / `rate_limit_requests` the tokens or requests used, and `rate_limit_token_limit` / `rate_limit_request_limit` the largest token or request limit. Usage sorts compare an access profile's limits when one governs the customer, and rows with nothing to compare come last in either order. Each row still shows the customer's own budgets and rate limit.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "created_at",
+                "team_count",
+                "virtual_key_count",
+                "budget_used",
+                "budget_spent",
+                "budget_limit",
+                "rate_limit_used",
+                "rate_limit_tokens",
+                "rate_limit_requests",
+                "rate_limit_token_limit",
+                "rate_limit_request_limit"
+              ]
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "description": "Sort direction",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
           }
         ],
         "security": [
@@ -56954,6 +57078,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ListCustomersResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
                 }
               }
             }
@@ -71827,7 +71961,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Dashboard:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Get model usage histogram",
-        "description": "Returns time-bucketed model usage with success/error breakdown.\n",
+        "description": "Returns time-bucketed model usage with success/error breakdown.\nSeries are keyed by wire model. With `group_by=model` they are keyed by\ncanonical model name, falling back to the wire model.\n",
         "tags": [
           "Logging"
         ],
@@ -72178,6 +72312,19 @@
             "description": "Exact lookup on a log ID (which is the request ID). Takes precedence over the time range — start_time/end_time/period are ignored when it is set. roots_only is ignored too, so an ID naming a fallback child returns that child rather than collapsing it into its root.",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "description": "How models are grouped. `model_provider` is the default grouping.\n`model` merges usage across providers by canonical model name (from the\nkey alias config), falling back to the wire model.\n",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "model_provider",
+                "model"
+              ],
+              "default": "model_provider"
             }
           }
         ],
@@ -76578,7 +76725,7 @@
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Dashboard:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         },
         "summary": "Get model usage rankings",
-        "description": "Returns models ranked by usage with trend percentages versus the previous\ncomparable period. Accepts the same filter parameters as the histogram\nendpoints.\n",
+        "description": "Returns models ranked by usage with trend percentages versus the previous\ncomparable period. Accepts the same filter parameters as the histogram\nendpoints.\n\nBy default there is one row per wire model and provider. With\n`group_by=model` there is one row per canonical model name (falling back\nto the wire model); each row lists its `providers` and leaves `provider`\nempty.\n",
         "tags": [
           "Logging"
         ],
@@ -76949,6 +77096,19 @@
               "type": "boolean",
               "default": false
             }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "description": "How models are grouped. `model_provider` is the default grouping.\n`model` merges usage across providers by canonical model name (from the\nkey alias config), falling back to the wire model.\n",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "model_provider",
+                "model"
+              ],
+              "default": "model_provider"
+            }
           }
         ],
         "security": [
@@ -76974,10 +77134,23 @@
                             "description": "Aggregated stats for a single model over the query period",
                             "properties": {
                               "model": {
-                                "type": "string"
+                                "type": "string",
+                                "description": "Wire model, or the canonical model name when `group_by=model`"
+                              },
+                              "canonical_model_name": {
+                                "type": "string",
+                                "description": "Canonical model name from the key alias config, when set"
                               },
                               "provider": {
-                                "type": "string"
+                                "type": "string",
+                                "description": "Empty when `group_by=model`"
+                              },
+                              "providers": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                },
+                                "description": "Sorted providers that served this model; set only when `group_by=model`"
                               },
                               "total_requests": {
                                 "type": "integer",
@@ -77995,6 +78168,19 @@
               "type": "boolean",
               "default": false
             }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "description": "How models are grouped. `model_provider` is the default grouping.\n`model` merges usage across providers by canonical model name (from the\nkey alias config), falling back to the wire model.\n",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "model_provider",
+                "model"
+              ],
+              "default": "model_provider"
+            }
           }
         ],
         "security": [
@@ -78433,10 +78619,23 @@
                                     "description": "Aggregated stats for a single model over the query period",
                                     "properties": {
                                       "model": {
-                                        "type": "string"
+                                        "type": "string",
+                                        "description": "Wire model, or the canonical model name when `group_by=model`"
+                                      },
+                                      "canonical_model_name": {
+                                        "type": "string",
+                                        "description": "Canonical model name from the key alias config, when set"
                                       },
                                       "provider": {
-                                        "type": "string"
+                                        "type": "string",
+                                        "description": "Empty when `group_by=model`"
+                                      },
+                                      "providers": {
+                                        "type": "array",
+                                        "items": {
+                                          "type": "string"
+                                        },
+                                        "description": "Sorted providers that served this model; set only when `group_by=model`"
                                       },
                                       "total_requests": {
                                         "type": "integer",
@@ -79546,6 +79745,81 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/logs/app-icons": {
+      "get": {
+        "operationId": "listAppIcons",
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `Dashboard:View` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        },
+        "summary": "List custom app logos",
+        "description": "Returns the logo uploaded for each custom app label, without the\nmatching patterns, so dashboards can show logos to viewers who cannot\nread the mappings themselves.\n",
+        "tags": [
+          "Logging"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "icons"
+                  ],
+                  "properties": {
+                    "icons": {
+                      "type": "array",
+                      "description": "One logo per custom app label, taken from the oldest mapping that has one",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "app",
+                          "logo",
+                          "logo_mime"
+                        ],
+                        "properties": {
+                          "app": {
+                            "type": "string",
+                            "description": "App label the logo belongs to"
+                          },
+                          "logo": {
+                            "type": "string",
+                            "format": "byte",
+                            "description": "Base64-encoded logo image"
+                          },
+                          "logo_mime": {
+                            "type": "string",
+                            "description": "MIME type of `logo`, for example `image/png`"
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -88979,6 +89253,16 @@
           "403": {
             "description": "Caller lacks `WarpSession` View (enterprise)"
           },
+          "409": {
+            "description": "Warp's settings name a virtual key (`virtual_key_id`) that no longer\nexists, and the caller has no identity of their own to use instead.\nAn administrator chooses another key in Warp's settings.\n",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Conversation exceeds the server's history limit",
             "content": {
@@ -89707,7 +89991,7 @@
       "post": {
         "operationId": "inspect_agent_post",
         "summary": "Inspect agent card",
-        "description": "Fetch and validate an upstream A2A v1 card without registering the agent. Returns interfaces, capabilities, skills, security requirements, and warnings. Discovery credentials are used only for this fetch.",
+        "description": "Fetch and validate an upstream A2A v1 card without registering the agent. Returns interfaces, capabilities, skills, security requirements, and warnings. Discovery credentials are used only for this fetch and are sent as submitted, so masked placeholders are never replaced with stored values. To refetch the card of a saved agent, use POST /api/agents/{name}/inspect.",
         "tags": [
           "Agent Gateway"
         ],
@@ -89783,6 +90067,109 @@
         },
         "x-mint": {
           "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `AgentGateway:Create` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
+        }
+      }
+    },
+    "/api/agents/{name}/inspect": {
+      "post": {
+        "operationId": "inspect_saved_agent_post",
+        "summary": "Inspect saved agent card",
+        "description": "Refetch and validate the upstream A2A v1 card of a saved agent without changing its registration. Takes the same body as POST /api/agents/inspect. A masked credential placeholder in discovery_auth, as returned by GET /api/agents/{name}, is replaced with the stored value before the fetch.",
+        "tags": [
+          "Agent Gateway"
+        ],
+        "security": [
+          {
+            "ManagementBearerAuth": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentInspectResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — authenticated, but not permitted to perform this action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BifrostError"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentInspectRequest"
+              }
+            }
+          }
+        },
+        "x-mint": {
+          "content": "**Required Permissions**\n\n| Permission | Granted via |\n| --- | --- |\n| `AgentGateway:Update` | RBAC role or API key scope |\n\n[How permissions work](/api/procuring-api-keys#required-permissions)\n"
         }
       }
     },
@@ -114481,6 +114868,30 @@
                 ],
                 "description": "Full HTTPS URL where you host Bifrost's Client ID Metadata Document, for upstream MCP servers that cannot reach Bifrost. Bifrost presents it as its client_id. Publish the document served at /api/oauth/client-metadata.json there unchanged: its client_id must equal this URL with the scheme and host lowercased and a default :443 port removed, the form Bifrost presents, and its redirect_uris keep Bifrost's callback under mcp_external_client_url. Unset, the document is served under mcp_external_client_url. Must have a path, and no query or fragment. Send null to clear it. Supports env var syntax (\"env.MY_VAR\").\n"
               },
+              "mcp_oauth_client_name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 255,
+                "description": "Name Bifrost presents as its client_name to upstream MCP authorization servers, in its Client ID Metadata Document and in dynamic client registration. At most 255 bytes of UTF-8, with no control characters. Empty or null restores the default, \"Bifrost MCP Gateway\"; left out of an update, the stored value is kept. A dynamic registration keeps the name it was made with, and a copy of the document hosted at mcp_client_metadata_url must be published again after a change.\n"
+              },
+              "mcp_oauth_client_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization servers. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default: the Client ID Metadata Document uses mcp_external_client_url, or the URL the document was requested on when that is unset too, and dynamic client registration sends none. Left out of an update, the stored value is kept.\n"
+              },
+              "mcp_oauth_logo_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization servers, which load it on their consent page. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default, where none is sent; left out of an update, the stored value is kept.\n"
+              },
               "mcp_external_client_url": {
                 "oneOf": [
                   {
@@ -115421,6 +115832,30 @@
                   }
                 ],
                 "description": "Full HTTPS URL where you host Bifrost's Client ID Metadata Document, for upstream MCP servers that cannot reach Bifrost. Bifrost presents it as its client_id. Publish the document served at /api/oauth/client-metadata.json there unchanged: its client_id must equal this URL with the scheme and host lowercased and a default :443 port removed, the form Bifrost presents, and its redirect_uris keep Bifrost's callback under mcp_external_client_url. Unset, the document is served under mcp_external_client_url. Must have a path, and no query or fragment. Send null to clear it. Supports env var syntax (\"env.MY_VAR\").\n"
+              },
+              "mcp_oauth_client_name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 255,
+                "description": "Name Bifrost presents as its client_name to upstream MCP authorization servers, in its Client ID Metadata Document and in dynamic client registration. At most 255 bytes of UTF-8, with no control characters. Empty or null restores the default, \"Bifrost MCP Gateway\"; left out of an update, the stored value is kept. A dynamic registration keeps the name it was made with, and a copy of the document hosted at mcp_client_metadata_url must be published again after a change.\n"
+              },
+              "mcp_oauth_client_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization servers. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default: the Client ID Metadata Document uses mcp_external_client_url, or the URL the document was requested on when that is unset too, and dynamic client registration sends none. Left out of an update, the stored value is kept.\n"
+              },
+              "mcp_oauth_logo_uri": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512,
+                "description": "HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization servers, which load it on their consent page. At most 512 bytes, with no userinfo or fragment. Empty or null restores the default, where none is sent; left out of an update, the stored value is kept.\n"
               },
               "mcp_external_client_url": {
                 "oneOf": [
@@ -120827,6 +121262,10 @@
               "resource": {
                 "type": "string",
                 "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the\nMCP server URL. Empty string: not sent.\n"
+              },
+              "audience": {
+                "type": "string",
+                "description": "audience parameter sent on the token request, for authorization\nservers that choose the API from it rather than from resource, such as\nAuth0 (the API Identifier). Empty: not sent.\n"
               }
             },
             "allOf": [
@@ -133309,6 +133748,10 @@
             "type": "string",
             "description": "Which of the provider's configured keys the default model uses. A\nreference, not a credential, so it round-trips in the clear - there is\nnothing here worth redacting. Empty when the provider needs no key.\n"
           },
+          "virtual_key_id": {
+            "type": "string",
+            "description": "ID of the virtual key Warp's model calls present when the person asking\nhas no user identity of their own: the local admin, or a deployment\nwithout an identity provider. A reference, not the key. Absent when\nnone is set.\n"
+          },
           "additional_models": {
             "type": "array",
             "description": "The other models an operator has exposed. A chat request may name any of\nthem, or the default, by `provider` and `model`; nothing else is\naccepted. Omitted when only the default is configured.\n",
@@ -133490,6 +133933,10 @@
           "api_key_id": {
             "type": "string",
             "description": "Which of the provider's configured keys Warp should use. Empty is valid\nand common: a provider on a trusted network, or one using ambient IAM\ncredentials, needs no key at all.\n"
+          },
+          "virtual_key_id": {
+            "type": "string",
+            "description": "ID of a virtual key Warp's model calls present when the person asking\nhas no user identity of their own: the local admin, or a deployment\nwithout an identity provider. Needed for that caller while\n`enforce_auth_on_inference` is on; signed-in users are governed as\nthemselves and never use it. Omitted keeps the stored value, and `\"\"`\nclears it. A key that does not exist, or is inactive, is rejected with\n`400` when the value changes.\n"
           },
           "additional_models": {
             "type": "array",

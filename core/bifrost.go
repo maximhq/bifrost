@@ -7340,7 +7340,14 @@ func executeRequestWithRetries[T any](
 	// natural end of the function. Skipped when attempts == 0: the request
 	// never crossed core's retry-orchestration boundary, so there's nothing
 	// to record.
+	// The binding refusal a drop_block retry answered, kept so a retry the host also refuses
+	// returns this 400 rather than its own; the flag the retry set is cleared on the way out so
+	// a fallback or a reused context starts from the caller's own request.
+	var thinkingBindingErr *schemas.BifrostError
 	defer func() {
+		if thinkingBindingErr != nil {
+			ctx.ClearValue(schemas.BifrostContextKeyThinkingDropBlockRetry)
+		}
 		if attempts <= 0 {
 			return
 		}
@@ -7403,6 +7410,10 @@ func executeRequestWithRetries[T any](
 	// True iff the previous attempt failed on rejected encrypted reasoning and we stripped
 	// it. Used to skip backoff: the payload changed, so there is nothing to wait out.
 	lastWasEncryptedContentStrip := false
+	// True iff the previous attempt was refused as "bound to a different conversation" and the
+	// next one goes out with thinking.block_binding "drop_block"; the payload changes, so there
+	// is nothing to wait out.
+	lastWasThinkingDropBlockRetry := false
 	// True once the request was re-sent with the synthetic structured-output tool; granted once.
 	forcedStructuredOutputTool := false
 	// True iff the previous attempt was a native structured-output request the provider rejected
@@ -7604,7 +7615,7 @@ func executeRequestWithRetries[T any](
 			// credential swap or a stripped replay.
 			ctxEnded := false
 			stage := "before retry dispatch"
-			if !((lastWasPermanentKeyFailure && keyChanged) || lastWasEncryptedContentStrip || lastWasStructuredOutputForceTool) {
+			if !((lastWasPermanentKeyFailure && keyChanged) || lastWasEncryptedContentStrip || lastWasStructuredOutputForceTool || lastWasThinkingDropBlockRetry) {
 				backoff := calculateBackoff(attempts-1, config)
 				logger.Debug("sleeping for %s before retry", backoff)
 				ctxEnded = waitRetryBackoff(ctx, backoff)
@@ -7948,7 +7959,9 @@ func executeRequestWithRetries[T any](
 		// returns false when there is nothing to strip, so the extra attempt is spent
 		// only on requests that carry a token. Runs once per request.
 		lastWasEncryptedContentStrip = false
-		if !shouldRetry && !strippedEncryptedContent && shouldStripReasoningAfterClientError(bifrostError) &&
+		// Once a drop_block retry is in play the history stays as the client sent it: a strip here
+		// would mint blocks bound to a history the client does not hold (see thinkingBindingErr).
+		if !shouldRetry && !strippedEncryptedContent && thinkingBindingErr == nil && shouldStripReasoningAfterClientError(bifrostError) &&
 			stripUnverifiableReasoning(ctx, req) {
 			strippedEncryptedContent = true
 			lastWasEncryptedContentStrip = true
@@ -7960,6 +7973,20 @@ func executeRequestWithRetries[T any](
 				logger.Warn("upstream returned 400 for a request to %s/%s that replays encrypted reasoning; retrying once without it in case the token is the cause: %s", providerKey, model, errMessage)
 			}
 			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Stripped unverifiable encrypted reasoning content from the request to %s/%s and retrying once", providerKey, model))
+		}
+
+		// A thinking block "bound to a different conversation" is resent once with
+		// thinking.block_binding "drop_block" (see shouldRetryThinkingWithDropBlock). The flag on
+		// the context is what the provider builders read, for this request only.
+		lastWasThinkingDropBlockRetry = false
+		if !shouldRetry && shouldRetryThinkingWithDropBlock(ctx, req, bifrostError, schemas.ResolveBaseProvider(ctx, providerKey)) {
+			thinkingBindingErr = bifrostError
+			ctx.SetValue(schemas.BifrostContextKeyThinkingDropBlockRetry, true)
+			lastWasThinkingDropBlockRetry = true
+			extraAttempts++
+			shouldRetry = true
+			logger.Warn("%s/%s refused a replayed thinking block as bound to a different conversation; retrying once with thinking.block_binding drop_block: %s", providerKey, model, errMessage)
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelWarn, fmt.Sprintf("Thinking block bound to a different conversation on %s/%s; re-sending once with thinking.block_binding drop_block", providerKey, model))
 		}
 
 		// A provider marks a native structured-output request whose schema it rejected; the same
@@ -8043,6 +8070,12 @@ func executeRequestWithRetries[T any](
 	// Terminal routing-engine log entry is emitted by the defer at the top of
 	// the function so it runs on every return path, including the early
 	// returns from key-selection or tracer-missing.
+
+	// A drop_block retry the host refused too returns the binding 400 it answered, which
+	// clients that heal act on; a transient failure keeps its own error.
+	if bifrostError != nil && thinkingBindingErr != nil && bifrostError.StatusCode != nil && *bifrostError.StatusCode == 400 {
+		bifrostError = thinkingBindingErr
+	}
 
 	// On final error, clear selected_key so it only reflects a key that actually served a successful response.
 	// The attempt trail is the authoritative record of which keys were tried.

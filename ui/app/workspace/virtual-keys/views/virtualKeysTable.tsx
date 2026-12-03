@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdownMenu";
+import { SortableHeader, UsageSortHeader, useBudgetSortModes, useRateLimitSortModes } from "@/components/table/sortHeaders";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -40,16 +41,13 @@ import {
 	useLazyGetVirtualKeysQuery,
 	useUpdateVirtualKeyMutation,
 } from "@/lib/store";
-import { VirtualKey } from "@/lib/types/governance";
+import { VirtualKey, VirtualKeySortBy } from "@/lib/types/governance";
 import { cn } from "@/lib/utils";
 import { actionDisabledReason, formatCurrency, getEffectiveBudgetLimit } from "@/lib/utils/governance";
 import { virtualKeyMetadataKeyError } from "@/lib/utils/virtualKeyMetadata";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { Link } from "@tanstack/react-router";
 import {
-	ArrowDown,
-	ArrowUp,
-	ArrowUpDown,
 	Building2,
 	ChevronLeft,
 	ChevronRight,
@@ -75,7 +73,8 @@ import { useQueryState } from "nuqs";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { useVirtualKeyUsage } from "../hooks/useVirtualKeyUsage";
-import { sharedBudgetNote } from "../hooks/useVirtualKeyUsage.utils";
+import { sharedBudgetNote, summarizeProfileBudgets } from "../hooks/useVirtualKeyUsage.utils";
+import { ProfileBudgetSummary } from "./profileBudgetSummary";
 import VirtualKeyDetailSheet from "./virtualKeyDetailsSheet";
 import { VirtualKeysEmptyState } from "./virtualKeysEmptyState";
 import VirtualKeySheet from "./virtualKeySheet";
@@ -154,8 +153,17 @@ function downloadCSV(content: string) {
 
 function VKBudgetCell({ vk }: { vk: VirtualKey }) {
 	const { t } = useTranslation("models");
-	const { displayBudgets, isManagedByProfile, isOwnerGoverned, assignedUsers } = useVirtualKeyUsage(vk);
+	const { displayBudgets, isManagedByProfile, isOwnerGoverned, assignedUsers, managingProfiles } = useVirtualKeyUsage(vk);
 	const sharedNote = sharedBudgetNote(t, { isManagedByProfile, isOwnerGoverned, assignee: assignedUsers[0] });
+	if (managingProfiles.length > 1) {
+		return (
+			<ProfileBudgetSummary
+				summary={summarizeProfileBudgets(managingProfiles)}
+				calendarAligned={vk.calendar_aligned}
+				sharedNote={sharedNote}
+			/>
+		);
+	}
 	return <BudgetDisplay budgets={displayBudgets} calendarAligned={vk.calendar_aligned} sharedNote={sharedNote} />;
 }
 
@@ -691,7 +699,7 @@ export default function VirtualKeysTable({
 					team_id: teamFilter || undefined,
 					user_id: userFilter || undefined,
 					metadata: metadataFilterParam,
-					sort_by: (sortBy as "name" | "budget_spent" | "created_at" | "status") || undefined,
+					sort_by: (sortBy as VirtualKeySortBy) || undefined,
 					order: (order as "asc" | "desc") || undefined,
 				}).then((result) => {
 					if (result.data?.virtual_keys?.length) {
@@ -716,7 +724,7 @@ export default function VirtualKeysTable({
 					team_id: teamFilter || undefined,
 					user_id: userFilter || undefined,
 					metadata: metadataFilterParam,
-					sort_by: (sortBy as "name" | "budget_spent" | "created_at" | "status") || undefined,
+					sort_by: (sortBy as VirtualKeySortBy) || undefined,
 					order: (order as "asc" | "desc") || undefined,
 				}).then((result) => {
 					if (result.data?.virtual_keys?.length) {
@@ -762,19 +770,6 @@ export default function VirtualKeysTable({
 	// the user filter below, so the placeholder never promises what OSS cannot do.
 	const searchHint = UserPicker ? t("virtualKeys.searchHintWithUser") : t("virtualKeys.searchHintWithoutUser");
 
-	const toggleSort = (column: string) => {
-		if (sortBy === column) {
-			if (order === "asc") {
-				onSortChange(column, "desc");
-			} else {
-				// Clicking again clears sort
-				onSortChange("", "");
-			}
-		} else {
-			onSortChange(column, "asc");
-		}
-	};
-
 	const handleExportCSV = async () => {
 		if (exportScope === "current_page") {
 			downloadCSV(virtualKeysToCSV(virtualKeys));
@@ -796,7 +791,7 @@ export default function VirtualKeysTable({
 				team_id: teamFilter || undefined,
 				user_id: userFilter || undefined,
 				metadata: metadataFilterParam,
-				sort_by: (sortBy as "name" | "budget_spent" | "created_at" | "status") || undefined,
+				sort_by: (sortBy as VirtualKeySortBy) || undefined,
 				order: (order as "asc" | "desc") || undefined,
 				export: true,
 			}).unwrap();
@@ -815,16 +810,8 @@ export default function VirtualKeysTable({
 		setShowExportDialog(true);
 	};
 
-	const SortableHeader = ({ column, label }: { column: string; label: string }) => {
-		const isActive = sortBy === column;
-		const Icon = isActive ? (order === "desc" ? ArrowDown : ArrowUp) : ArrowUpDown;
-		return (
-			<Button variant="ghost" onClick={() => toggleSort(column)} data-testid={`vk-sort-${column}`} className="!px-0">
-				{label}
-				<Icon className={cn("ml-2 h-4 w-4", isActive && "text-foreground")} />
-			</Button>
-		);
-	};
+	const budgetSortModes = useBudgetSortModes();
+	const rateLimitSortModes = useRateLimitSortModes();
 
 	// True empty state: no VKs at all (not just filtered to zero)
 	if (totalCount === 0 && !hasActiveFilters) {
@@ -1134,16 +1121,46 @@ export default function VirtualKeysTable({
 									/>
 								</TableHead>
 								<TableHead className="w-[250px]">
-									<SortableHeader column="name" label={t("virtualKeys.name")} />
+									<SortableHeader
+										column="name"
+										label={t("virtualKeys.name")}
+										sortBy={sortBy}
+										order={order}
+										onSortChange={onSortChange}
+										testId="vk-sort-name"
+									/>
 								</TableHead>
 								<TableHead className="w-[160px]">{t("virtualKeys.assignedTo")}</TableHead>
 								<TableHead className="w-[440px]">{t("virtualKeys.key")}</TableHead>
 								<TableHead className="w-[200px]">
-									<SortableHeader column="budget_spent" label={t("virtualKeys.budget")} />
+									<UsageSortHeader
+										label={t("virtualKeys.budget")}
+										testId="vk-sort-budget"
+										modes={budgetSortModes}
+										sortBy={sortBy}
+										order={order}
+										onSortChange={onSortChange}
+									/>
 								</TableHead>
-								<TableHead className="w-[200px]">{t("virtualKeys.rateLimits")}</TableHead>
+								<TableHead className="w-[200px]">
+									<UsageSortHeader
+										label={t("virtualKeys.rateLimits")}
+										testId="vk-sort-rate-limit"
+										modes={rateLimitSortModes}
+										sortBy={sortBy}
+										order={order}
+										onSortChange={onSortChange}
+									/>
+								</TableHead>
 								<TableHead className="w-[180px]">
-									<SortableHeader column="status" label={t("virtualKeys.status")} />
+									<SortableHeader
+										column="status"
+										label={t("virtualKeys.status")}
+										sortBy={sortBy}
+										order={order}
+										onSortChange={onSortChange}
+										testId="vk-sort-status"
+									/>
 								</TableHead>
 								<TableHead className={`bg-muted sticky right-0 z-30 w-[56px] text-right ${PIN_SHADOW_RIGHT}`}></TableHead>
 							</TableRow>

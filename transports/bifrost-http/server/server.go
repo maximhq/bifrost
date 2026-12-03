@@ -164,6 +164,8 @@ type ServerCallbacks interface {
 	RetryModelRouterWarmup(ctx context.Context, id string) (complexity.SemanticStatusInfo, bool, error)
 	// Prompt repository related callbacks
 	ReloadPromptCache(ctx context.Context) error
+	// User-Agent mapping related callbacks
+	ReloadUserAgentMappings(ctx context.Context) error
 	// Webhook related callbacks
 	ReloadWebhookEndpoint(ctx context.Context, id string) error
 	RemoveWebhookEndpoint(ctx context.Context, id string) error
@@ -342,6 +344,12 @@ type BifrostHTTPServer struct {
 	// access-profile-managed VKs). Optional; wired at server init when available,
 	// otherwise left nil so the quota endpoint reads the VK's own budget rows.
 	ExternalQuotaBudgetResolver handlers.ExternalQuotaBudgetResolver
+	// ExternalGovernanceBatchResolver answers ExternalQuotaBudgetResolver for many keys at once,
+	// for the key list's usage sorts. Optional; nil on OSS builds.
+	ExternalGovernanceBatchResolver handlers.ExternalGovernanceBatchResolver
+	// ExternalEntityGovernanceResolver supplies the entity access profile limits the team and
+	// customer usage sorts order by. Optional; nil on OSS builds.
+	ExternalEntityGovernanceResolver handlers.ExternalEntityGovernanceResolver
 	// VirtualKeyAssigneeResolver supplies the user each VK is assigned to, batched
 	// per page. Optional; wired at server init when available, otherwise left nil
 	// so the VK read paths report no assignee (OSS has no user directory).
@@ -728,6 +736,24 @@ func (s *BifrostHTTPServer) getPromptsPluginName() string {
 // promptCacheReloadable is the prompts plugin's cache refresh entry point.
 type promptCacheReloadable interface {
 	Reload(ctx context.Context) error
+}
+
+type userAgentMappingReloadable interface {
+	ReloadUserAgentMappings(ctx context.Context) error
+}
+
+// ReloadUserAgentMappings re-reads custom User-Agent mappings into the logging plugin's matcher; no-op without the plugin.
+func (s *BifrostHTTPServer) ReloadUserAgentMappings(ctx context.Context) error {
+	plugin, err := lib.FindPluginAs[schemas.BasePlugin](s.Config, logging.PluginName)
+	if err != nil || plugin == nil {
+		return nil
+	}
+	reloader, ok := plugin.(userAgentMappingReloadable)
+	if !ok {
+		logger.Warn("plugin %s does not support user agent mapping reload", logging.PluginName)
+		return nil
+	}
+	return reloader.ReloadUserAgentMappings(ctx)
 }
 
 // ReloadPromptCache rebuilds the prompts plugin's in-memory index; no-op when the plugin is not loaded.
@@ -3122,7 +3148,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	loggerPlugin, _ := lib.FindPluginAs[*logging.LoggerPlugin](s.Config, logging.PluginName)
 	var govLogManager logging.LogManager
 	if loggerPlugin != nil {
-		loggingHandler = handlers.NewLoggingHandler(loggerPlugin.GetPluginLogManager(), s, s.Config)
+		loggingHandler = handlers.NewLoggingHandler(loggerPlugin.GetPluginLogManager(), s, callbacks, s.Config)
 		if resolverProvider, ok := callbacks.(LogRedactionMappingResolverProvider); ok {
 			loggingHandler.SetLogRedactionMappingResolver(resolverProvider.GetLogRedactionMappingResolver())
 		}
@@ -3148,6 +3174,8 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 		if err != nil {
 			return fmt.Errorf("failed to initialize governance handler: %v", err)
 		}
+		governanceHandler.SetExternalGovernanceBatchResolver(s.ExternalGovernanceBatchResolver)
+		governanceHandler.SetExternalEntityGovernanceResolver(s.ExternalEntityGovernanceResolver)
 		// Register the expired-key cleanup job before the dispatcher starts, since
 		// any node may claim it.
 		if s.SidekiqRunner != nil && s.Config != nil && s.Config.ConfigStore != nil {
@@ -3214,6 +3242,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 		VirtualKeyAssignees:  s.VirtualKeyAssigneeResolver,
 		UserGovernance:       s.WarpUserGovernanceReader,
 		CallerRestriction:    s.WarpCallerRestrictionResolver,
+		VirtualKeys:          s.virtualKeyCache,
 	})
 	if loggingHandler != nil {
 		loggingHandler.SetTopicLister(s.WarpHandler.Service())

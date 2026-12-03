@@ -10,7 +10,7 @@ Bifrost persists two types of data - **config** (providers, virtual keys, govern
 |-------|---------|---------|
 | `config_store` | Provider configs, virtual keys, governance rules | SQLite, PostgreSQL |
 | `logs_store` | Request/response logs shown in UI | SQLite, PostgreSQL, ClickHouse + optional S3/GCS/Azure Blob offload |
-| `vector_store` | Semantic response caching | Weaviate, Redis, Valkey, Qdrant, Pinecone |
+| `vector_store` | Semantic response caching | Weaviate, Redis, Valkey, Qdrant, Pinecone, pgvector, Chromem |
 
 <Note>
 If you use PostgreSQL for any store, the target database must be **UTF8 encoded**. See [PostgreSQL UTF8 Requirement](/quickstart/gateway/setting-up#postgresql-utf8-requirement).
@@ -636,7 +636,7 @@ Restart after changing storage configuration or credentials; identity tokens ref
 
 ## vector_store
 
-A vector store is required for [semantic caching](/features/semantic-caching). Choose from Weaviate, Redis/Valkey, Qdrant, or Pinecone.
+A vector store is required for [semantic caching](/features/semantic-caching). Choose from Weaviate, Redis/Valkey, Qdrant, Pinecone, pgvector, or Chromem.
 
 ### Weaviate
 
@@ -754,6 +754,62 @@ Pinecone is external-only.
 |-------|-------------|
 | `api_key` | Pinecone API key (supports `env.` prefix) |
 | `index_host` | Index host from Pinecone console (e.g. `your-index.svc.us-east1-gcp.pinecone.io`) |
+
+### pgvector
+
+pgvector keeps vectors in a PostgreSQL database with the [pgvector](https://github.com/pgvector/pgvector) extension, 0.8.0 or later. It can be the database the config or logs store uses, or a separate one; pgvector opens its own connection pool either way.
+
+```json
+{
+  "vector_store": {
+    "enabled": true,
+    "type": "pgvector",
+    "config": {
+      "host": "env.PG_HOST",
+      "port": "5432",
+      "user": "bifrost",
+      "password": "env.PG_PASSWORD",
+      "db_name": "bifrost",
+      "ssl_mode": "require"
+    }
+  }
+}
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `host`, `port`, `user`, `db_name`, `ssl_mode` | - | Connection settings, as for a PostgreSQL logs store. All required |
+| `password` / `password_command` | - | One of the two (`password` supports `env.` prefix) |
+| `max_idle_conns` | `5` | Idle connections in pgvector's pool |
+| `max_open_conns` | `50` | Open connections in pgvector's pool |
+| `conn_max_lifetime` | - | Maximum lifetime of a connection. No limit when unset |
+| `conn_max_idle_time` | `5m` | How long an idle connection is kept |
+| `statement_timeout` | `120s` | Maximum time for one statement. `"0"` leaves the server default |
+| `idle_in_transaction_session_timeout` | `120s` | Ends sessions left idle inside an open transaction. `"0"` leaves the server default |
+
+See [pgvector](/integrations/vector-databases/pgvector) for the extension requirements and how vectors are stored.
+
+### Chromem
+
+Chromem runs inside the Bifrost process, with no external service. Its data stays on one node and is never shared between replicas, so it suits small, single-node setups.
+
+```json
+{
+  "vector_store": {
+    "enabled": true,
+    "type": "chromem",
+    "config": {
+      "path": "/app/data/chromem",
+      "compress": false
+    }
+  }
+}
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `path` | - | Directory for file persistence. Leave out the `config` block, or `path`, for a memory-only store that re-populates on restart |
+| `compress` | `false` | Gzip-compress persisted documents. Only takes effect with `path`: the config schema rejects `compress: true` without it, and Bifrost itself ignores it there |
 
 ---
 

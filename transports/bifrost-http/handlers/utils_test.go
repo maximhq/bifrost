@@ -314,6 +314,7 @@ func TestSendBifrostError_StampsRootSpanForPreDispatchFailure(t *testing.T) {
 		schemas.AttrBifrostErrorType:    string(schemas.ErrorTypeCallerModelNotAvailable),
 		schemas.AttrRequestModel:        "claude-opus-5-5",
 		schemas.AttrBifrostProviderName: string(schemas.Vertex),
+		schemas.AttrLegacyRequestType:   string(schemas.ChatCompletionRequest),
 	} {
 		if got, _ := root.GetAttribute(key); got != want {
 			t.Errorf("root span %s = %v, want %v", key, got, want)

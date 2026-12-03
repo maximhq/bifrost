@@ -3106,6 +3106,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 		// converter branch has contributed its markers.
 		clampBedrockCachePoints(bedrockReq)
 	}
+	applyBedrockDropBlockRetry(ctx, bedrockReq, bifrostReq.Model)
 
 	return bedrockReq, nil
 }

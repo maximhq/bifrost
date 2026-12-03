@@ -294,7 +294,7 @@ func SendBifrostError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostError
 // latency) included, as GenericRouter.sendError writes them.
 func sendBifrostErrorWithContext(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) {
 	// Before sanitizing: the span keeps the unredacted detail core already stamps.
-	stampRootSpanError(ctx, bifrostErr)
+	lib.StampRootSpanError(ctx, bifrostErr)
 	bifrostErr = lib.SanitizeBifrostErrorForClient(bifrostErr)
 	if bifrostErr == nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, lib.ClientSafeInternalErrorMessage)
@@ -326,39 +326,6 @@ func sendBifrostErrorWithContext(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.B
 		logger.Warn(fmt.Sprintf("Failed to encode error response: %v", encodeErr))
 		ctx.SetStatusCode(fasthttp.StatusInternalServerError)
 		ctx.SetBodyString(fmt.Sprintf("Failed to encode error response: %v", encodeErr))
-	}
-}
-
-// stampRootSpanError records the failure identity on the root span. A request
-// rejected before dispatch has no llm.call span to carry it.
-func stampRootSpanError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostError) {
-	if bifrostErr == nil {
-		return
-	}
-	tracer, ok := ctx.UserValue(schemas.BifrostContextKeyTracer).(schemas.Tracer)
-	if !ok || tracer == nil {
-		return
-	}
-	traceID, _ := ctx.UserValue(schemas.BifrostContextKeyTraceID).(string)
-	if traceID == "" {
-		return
-	}
-	// A nil span ID resolves to the root span.
-	span := tracer.SpanFromHandle(tracer.GetSpanHandleByID(traceID, nil))
-	if span == nil {
-		return
-	}
-	span.SetAttributes(schemas.RootSpanErrorAttributes(bifrostErr,
-		schemas.ClassifyErrorType(bifrostErr, bifrostErr.ExtraFields.RequestType)))
-
-	// A request that reached a provider already propagated its resolved identity up.
-	ef := bifrostErr.ExtraFields
-	if _, exists := span.GetAttribute(schemas.AttrRequestModel); !exists && ef.OriginalModelRequested != "" {
-		span.SetAttribute(schemas.AttrRequestModel, ef.OriginalModelRequested)
-	}
-	if _, exists := span.GetAttribute(schemas.AttrProviderName); !exists && ef.Provider != "" {
-		span.SetAttribute(schemas.AttrProviderName, schemas.OTelProviderName(ef.Provider))
-		span.SetAttribute(schemas.AttrBifrostProviderName, string(ef.Provider))
 	}
 }
 

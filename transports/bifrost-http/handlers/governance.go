@@ -217,6 +217,24 @@ func lookupManagedByResolver(scope string) (ManagedByResolver, bool) {
 // tracked OUTSIDE the VK's own budget rows
 type ExternalQuotaBudgetResolver func(ctx context.Context, vk *configstoreTables.TableVirtualKey) (*ExternalQuotaBudgetResult, error)
 
+// ExternalGovernance is the budgets and effective rate limit that govern a key or an entity from
+// elsewhere, such as an access profile.
+type ExternalGovernance struct {
+	Budgets   []configstoreTables.TableBudget
+	RateLimit *configstoreTables.TableRateLimit
+}
+
+// ExternalGovernanceBatchResolver is ExternalQuotaBudgetResolver's budgets and rate limit for many
+// keys at once. The map holds an entry for every key governed from elsewhere; keys absent from it
+// keep their own.
+type ExternalGovernanceBatchResolver func(ctx context.Context, vks []*configstoreTables.TableVirtualKey) (map[string]ExternalGovernance, error)
+
+// ExternalEntityGovernanceResolver returns, keyed by entity id, the governance of the given teams,
+// customers or business units that comes from elsewhere (enterprise: the entity access profile a
+// list row shows in place of the entity's own limits). Entities absent from the map keep their own.
+// kind is "team", "customer" or "business_unit".
+type ExternalEntityGovernanceResolver func(ctx context.Context, kind string, ids []string) (map[string]ExternalGovernance, error)
+
 // VirtualKeyAssigneeResolver returns the user each of the given virtual keys is
 // assigned to, keyed by virtual key ID. Keys with no assignee are simply absent
 // from the map. Batched rather than per-key because the list endpoint resolves a
@@ -280,6 +298,12 @@ type GovernanceHandler struct {
 	// but whose usage lives outside the VK's own budget rows (enterprise
 	// access-profile-managed VKs). Injected at construction; nil on OSS builds.
 	externalQuotaBudgetResolver ExternalQuotaBudgetResolver
+	// externalGovernanceBatchResolver, when non-nil, answers externalQuotaBudgetResolver for a whole
+	// key list; the usage sorts use it. Nil on OSS builds.
+	externalGovernanceBatchResolver ExternalGovernanceBatchResolver
+	// externalEntityGovernanceResolver, when non-nil, supplies the entity profile limits the team and
+	// customer usage sorts order by. Nil on OSS builds.
+	externalEntityGovernanceResolver ExternalEntityGovernanceResolver
 	// virtualKeyAssigneeResolver, when non-nil, supplies the user each VK is
 	// assigned to (enterprise: the enterprise_virtual_key_users link). Injected at
 	// construction; nil on OSS builds, which have no user directory.
@@ -2017,6 +2041,9 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		// assigned_user would read as "assigned to nobody" rather than "unknown".
 		h.applyAssignees(ctx, hydratedVKs)
 		h.applyBusinessUnits(ctx, hydratedVKs)
+		if redactValuesRequested(ctx) {
+			maskVirtualKeyValues(hydratedVKs)
+		}
 		SendJSON(ctx, map[string]interface{}{
 			"virtual_keys": hydratedVKs,
 			"count":        len(hydratedVKs),
@@ -2092,7 +2119,13 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		} else if params.Offset < 0 {
 			params.Offset = 0
 		}
-		virtualKeys, totalCount, err := h.configStore.GetVirtualKeysPaginated(ctx, params)
+		var virtualKeys []configstoreTables.TableVirtualKey
+		var totalCount int64
+		if IsUsageSort(params.SortBy) {
+			virtualKeys, totalCount, err = h.getVirtualKeysSortedByUsage(ctx, params)
+		} else {
+			virtualKeys, totalCount, err = h.configStore.GetVirtualKeysPaginated(ctx, params)
+		}
 		if err != nil {
 			logger.Error("failed to retrieve virtual keys: %v", err)
 			SendError(ctx, 500, "Failed to retrieve virtual keys")
@@ -2109,6 +2142,9 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		}
 		h.applyAssignees(ctx, virtualKeyPtrs(virtualKeys))
 		h.applyBusinessUnits(ctx, virtualKeyPtrs(virtualKeys))
+		if redactValuesRequested(ctx) {
+			maskVirtualKeyValues(virtualKeyPtrs(virtualKeys))
+		}
 		SendJSON(ctx, map[string]interface{}{
 			"virtual_keys": virtualKeys,
 			"count":        len(virtualKeys),
@@ -2136,6 +2172,9 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 	}
 	h.applyAssignees(ctx, virtualKeyPtrs(virtualKeys))
 	h.applyBusinessUnits(ctx, virtualKeyPtrs(virtualKeys))
+	if redactValuesRequested(ctx) {
+		maskVirtualKeyValues(virtualKeyPtrs(virtualKeys))
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"virtual_keys": virtualKeys,
 		"count":        len(virtualKeys),
@@ -2143,6 +2182,18 @@ func (h *GovernanceHandler) getVirtualKeys(ctx *fasthttp.RequestCtx) {
 		"limit":        len(virtualKeys),
 		"offset":       0,
 	})
+}
+
+// redactValuesRequested reports whether the request sets redact_values=true.
+func redactValuesRequested(ctx *fasthttp.RequestCtx) bool {
+	return string(ctx.QueryArgs().Peek("redact_values")) == "true"
+}
+
+// maskVirtualKeyValues masks each key's value, keeping the first and last 4 characters.
+func maskVirtualKeyValues(vks []*configstoreTables.TableVirtualKey) {
+	for _, vk := range vks {
+		vk.Value = *vk.Value.Redacted()
+	}
 }
 
 // parseVirtualKeyMetadataFilters collects metadata_<key>=<value> query parameters, the same
@@ -2540,6 +2591,9 @@ func (h *GovernanceHandler) getVirtualKey(ctx *fasthttp.RequestCtx) {
 				h.applyExternalBudgets(ctx, &clone)
 				h.applyAssignees(ctx, []*configstoreTables.TableVirtualKey{&clone})
 				h.applyBusinessUnits(ctx, []*configstoreTables.TableVirtualKey{&clone})
+				if redactValuesRequested(ctx) {
+					maskVirtualKeyValues([]*configstoreTables.TableVirtualKey{&clone})
+				}
 				SendJSON(ctx, map[string]interface{}{
 					"virtual_key": &clone,
 				})
@@ -2573,6 +2627,9 @@ func (h *GovernanceHandler) getVirtualKey(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	if redactValuesRequested(ctx) {
+		maskVirtualKeyValues([]*configstoreTables.TableVirtualKey{vk})
+	}
 	SendJSON(ctx, map[string]interface{}{
 		"virtual_key":     vk,
 		"virtual_mcp_ids": vmcpIDs,
@@ -3426,17 +3483,32 @@ func (h *GovernanceHandler) getTeams(ctx *fasthttp.RequestCtx) {
 	limitStr := string(ctx.QueryArgs().Peek("limit"))
 	offsetStr := string(ctx.QueryArgs().Peek("offset"))
 	search := string(ctx.QueryArgs().Peek("search"))
+	sortBy, desc, ok := ListSortParams(ctx, "order", teamSortValues...)
+	if !ok {
+		return
+	}
 
-	if limitStr != "" || offsetStr != "" || search != "" {
+	if limitStr != "" || offsetStr != "" || search != "" || sortBy != "" {
 		limit, _ := strconv.Atoi(limitStr)
 		offset, _ := strconv.Atoi(offsetStr)
 		limit, offset = ClampPaginationParams(limit, offset)
-		teams, totalCount, err := h.configStore.GetTeamsPaginated(ctx, configstore.TeamsQueryParams{
-			Limit:      limit,
-			Offset:     offset,
-			Search:     search,
-			CustomerID: customerID,
-		})
+		fetch := func(offset, limit int) ([]configstoreTables.TableTeam, int64, error) {
+			return h.configStore.GetTeamsPaginated(ctx, configstore.TeamsQueryParams{
+				Limit:      limit,
+				Offset:     offset,
+				Search:     search,
+				CustomerID: customerID,
+			})
+		}
+		var teams []configstoreTables.TableTeam
+		var totalCount int64
+		var err error
+		if sortBy == "" {
+			teams, totalCount, err = fetch(offset, limit)
+		} else if teams, totalCount, err = LoadAllPages(fetch); err == nil {
+			h.sortTeams(ctx, teams, sortBy, desc)
+			teams = PageOf(teams, offset, limit)
+		}
 		if err != nil {
 			logger.Error("failed to retrieve teams: %v", err)
 			SendError(ctx, 500, fmt.Sprintf("Failed to retrieve teams: %v", err))
@@ -3851,16 +3923,31 @@ func (h *GovernanceHandler) getCustomers(ctx *fasthttp.RequestCtx) {
 	limitStr := string(ctx.QueryArgs().Peek("limit"))
 	offsetStr := string(ctx.QueryArgs().Peek("offset"))
 	search := string(ctx.QueryArgs().Peek("search"))
+	sortBy, desc, ok := ListSortParams(ctx, "order", customerSortValues...)
+	if !ok {
+		return
+	}
 
-	if limitStr != "" || offsetStr != "" || search != "" {
+	if limitStr != "" || offsetStr != "" || search != "" || sortBy != "" {
 		limit, _ := strconv.Atoi(limitStr)
 		offset, _ := strconv.Atoi(offsetStr)
 		limit, offset = ClampPaginationParams(limit, offset)
-		customers, totalCount, err := h.configStore.GetCustomersPaginated(ctx, configstore.CustomersQueryParams{
-			Limit:  limit,
-			Offset: offset,
-			Search: search,
-		})
+		fetch := func(offset, limit int) ([]configstoreTables.TableCustomer, int64, error) {
+			return h.configStore.GetCustomersPaginated(ctx, configstore.CustomersQueryParams{
+				Limit:  limit,
+				Offset: offset,
+				Search: search,
+			})
+		}
+		var customers []configstoreTables.TableCustomer
+		var totalCount int64
+		var err error
+		if sortBy == "" {
+			customers, totalCount, err = fetch(offset, limit)
+		} else if customers, totalCount, err = LoadAllPages(fetch); err == nil {
+			h.sortCustomers(ctx, customers, sortBy, desc)
+			customers = PageOf(customers, offset, limit)
+		}
 		if err != nil {
 			logger.Error("failed to retrieve customers: %v", err)
 			SendError(ctx, 500, "failed to retrieve customers")

@@ -8173,6 +8173,73 @@ const EP84 = folder("EP-84 Progress relay", "Setup: fleet servers ep84a (every r
   deleteClient("EP-84", "ep84-a"), deleteClient("EP-84", "ep84-b"), deleteClient("EP-84", "ep84-c"),
 ]);
 
+const EP85_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", "x-mcp-header": "Action" },
+  },
+  required: ["action"],
+};
+const ep85Server = (server, versions) => [
+  ...serveTools("EP-85", server, [{ name: "param_tool", inputSchema: EP85_SCHEMA, reply_headers: true }], "param_tool echoing request headers"),
+  setVersions("EP-85", server, versions),
+];
+const ep85HasHeader = (want) => A.custom(`upstream received Mcp-Param-Action=${lit(want)}`, [
+  "var r = pm.response.json().result || {};",
+  "pm.expect(r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+  "var body = JSON.parse(r.content[0].text);",
+  `pm.expect((body.headers || {})['Mcp-Param-Action'], 'headers: ' + JSON.stringify(body.headers)).to.equal(${lit(want)});`,
+]);
+const ep85LacksHeader = A.custom("upstream received no Mcp-Param-Action header", [
+  "var r = pm.response.json().result || {};",
+  "pm.expect(r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+  "var body = JSON.parse(r.content[0].text);",
+  "pm.expect(body.headers || {}, 'headers: ' + JSON.stringify(body.headers)).to.not.have.property('Mcp-Param-Action');",
+]);
+const EP85 = folder("EP-85 Annotated parameter headers (Mcp-Param-*)", "Setup: fleet servers ep85a (every revision) and ep85b (2025-11-25 only) each serving param_tool with x-mcp-header on action and reply_headers on; clients ep85_a (per-call HTTP on ep85a), ep85_b (per-call HTTP on ep85b), and ep85_c (code mode on ep85a).", [
+  ...ep85Server("ep85a", ALL_VERSIONS),
+  ...ep85Server("ep85b", ["2025-11-25"]),
+  createClient("EP-85", httpClient("ep85-a", "ep85_a", "ep85a", { tools_to_execute: ["*"] }), "setup: client ep85_a, per call on ep85a"),
+  createClient("EP-85", httpClient("ep85-b", "ep85_b", "ep85b", { tools_to_execute: ["*"] }), "setup: client ep85_b, per call on ep85b"),
+  createClient("EP-85", httpClient("ep85-c", "ep85_c", "ep85a", { tools_to_execute: ["*"], is_code_mode_client: true }), "setup: client ep85_c, code mode on ep85a"),
+  modernRpc("EP-85", "modern upstream call mirrors Mcp-Param-Action", "tools/call", { name: "ep85_a-param_tool", arguments: { action: "project.list" } },
+    [A.status(200), ep85HasHeader("project.list")], { name: "ep85_a-param_tool", headers: [{ key: "Mcp-Param-Action", value: "project.list" }] }),
+  modernRpc("EP-85", "legacy upstream call omits Mcp-Param-Action", "tools/call", { name: "ep85_b-param_tool", arguments: { action: "project.list" } },
+    [A.status(200), ep85LacksHeader], { name: "ep85_b-param_tool", headers: [{ key: "Mcp-Param-Action", value: "project.list" }] }),
+  code("EP-85", "code-mode modern call mirrors Mcp-Param-Action", 'r = ep85_c.param_tool(action="project.code")\nresult = r["headers"]["Mcp-Param-Action"]',
+    [A.status(200), noIsError(), contentHas('Return value: "project.code"')]),
+  deleteClient("EP-85", "ep85-a"), deleteClient("EP-85", "ep85-b"), deleteClient("EP-85", "ep85-c"),
+]);
+
+// An OpenAPI client's server runs inside Bifrost, so a /mcp call for one of its tools becomes a second MCP request
+// under the tool's own name. Both callers are checked: 2026-07-28 names the prefixed tool in Mcp-Name, 2025-11-25
+// sends no Mcp-Method or Mcp-Name at all.
+const EP86_PET = echoOf("GET", "/pets/7", "", "");
+const ep86Text = (title, check) => A.custom(title, [
+  "var r = pm.response.json().result || {};",
+  "pm.expect(r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+  "var text = ((r.content || [])[0] || {}).text;",
+  check,
+]);
+const ep86Pet = ep86Text("the result is the REST upstream's answer to GET /pets/7", `pm.expect(text, 'body: ' + pm.response.text()).to.equal(${lit(EP86_PET)});`);
+const ep86CodePath = ep86Text("the script returns the path the REST upstream saw", "pm.expect(text, 'body: ' + pm.response.text()).to.include('Return value: \"/pets/7\"');");
+const EP86_CODE = { code: 'r = ep86_m.getPetById(petId="7")\nresult = r["path"]' };
+const EP86_LEGACY = [MCP_ACCEPT, { key: "MCP-Protocol-Version", value: "2025-11-25" }];
+const EP86 = folder("EP-86 OpenAPI server tools on /mcp", `Setup: fleet server ep86, whose REST surface echoes every request; two OpenAPI clients from ${PETS_TEXT} with base_url ep86's REST surface: ep86 (direct tools) and ep86_m (code mode); anonymous callers on protocol ${MODERN} and on 2025-11-25.`, [
+  ...freshServer("EP-86", "ep86", ["echo_tool"]),
+  createClient("EP-86", oasClient("ep86-c", "ep86", "ep86"), "setup: create the OpenAPI client ep86"),
+  createClient("EP-86", oasClient("ep86-m", "ep86_m", "ep86", { is_code_mode_client: true }), "setup: create the OpenAPI code-mode client ep86_m"),
+  modernRpc("EP-86", `${MODERN} tools/call ep86-getPetById`, "tools/call", { name: "ep86-getPetById", arguments: { petId: "7" } }, [A.status(200), ep86Pet], { name: "ep86-getPetById" }),
+  rpc("EP-86", "2025-11-25 tools/call ep86-getPetById", call("ep86-getPetById", { petId: "7" }), { headers: EP86_LEGACY, asserts: [A.status(200), ep86Pet] }),
+  modernRpc("EP-86", `${MODERN} executeToolCode calls ep86_m.getPetById`, "tools/call", { name: "executeToolCode", arguments: EP86_CODE }, [A.status(200), ep86CodePath], { name: "executeToolCode" }),
+  rpc("EP-86", "2025-11-25 executeToolCode calls ep86_m.getPetById", call("executeToolCode", EP86_CODE), { headers: EP86_LEGACY, asserts: [A.status(200), ep86CodePath] }),
+  mockGet("EP-86", "ep86", "the REST upstream served the four calls", [A.custom("four GET /pets/7 requests", [
+    REST_CALLS,
+    "pm.expect(calls.map(function (x) { return [x.method, x.path]; }), 'body: ' + pm.response.text()).to.eql([['GET', '/pets/7'], ['GET', '/pets/7'], ['GET', '/pets/7'], ['GET', '/pets/7']]);",
+  ])]),
+  deleteClient("EP-86", "ep86-c"), deleteClient("EP-86", "ep86-m"),
+]);
+
 const SET27 = folder("SET-27 Max protocol version validation", "Setup: admin credentials; alpha (echo_tool); client set27-c, per call on alpha, with no cap.", [
   ...freshServer("SET-27", "alpha", ["echo_tool"]),
   createClient("SET-27", httpClient("set27-c", "set27_c", "alpha", { tools_to_execute: ["*"] }), "setup: create the client"),
@@ -8700,9 +8767,10 @@ const docUnder = (base, title, appType) => A.custom(`client_id, client_uri and r
   `pm.expect(d.redirect_uris, 'body: ' + pm.response.text()).to.eql([base + ${lit(CB_PATH)}]);`,
   `pm.expect(d.application_type, 'body: ' + pm.response.text()).to.equal(${lit(appType)});`,
 ]);
-const docFields = () => A.custom("client_name Bifrost MCP Gateway, grant_types, response_types code, token_endpoint_auth_method none, Cache-Control public, max-age=3600", [
+const docFields = () => A.custom("client_name Bifrost MCP Gateway, no logo_uri, grant_types, response_types code, token_endpoint_auth_method none, Cache-Control public, max-age=3600", [
   "var d = pm.response.json();",
   "pm.expect(d.client_name, 'body: ' + pm.response.text()).to.equal('Bifrost MCP Gateway');",
+  "pm.expect(d, 'body: ' + pm.response.text()).to.not.have.property('logo_uri');",
   "pm.expect(d.grant_types, 'body: ' + pm.response.text()).to.eql(['authorization_code', 'refresh_token']);",
   "pm.expect(d.response_types, 'body: ' + pm.response.text()).to.eql(['code']);",
   "pm.expect(d.token_endpoint_auth_method, 'body: ' + pm.response.text()).to.equal('none');",
@@ -8715,6 +8783,56 @@ const AUTH52 = folder("AUTH-52 Bifrost's client metadata document", `Setup: no c
   extUrl("AUTH-52", EXT_A),
   docGet("AUTH-52", `with mcp_external_client_url ${EXT_A}, sent with Host gw.example.test`, [docUnder(lit(EXT_A), EXT_A, "web"), docFields()], [{ key: "Host", value: "gw.example.test" }]),
   restoreConfig("AUTH-52"),
+]);
+
+// clientIdentity sets mcp_oauth_client_name, mcp_oauth_client_uri and mcp_oauth_logo_uri; "" restores a default.
+const clientIdentity = (name, uri, logo) => [`cc.mcp_oauth_client_name = ${lit(name)};`, `cc.mcp_oauth_client_uri = ${lit(uri)};`, `cc.mcp_oauth_logo_uri = ${lit(logo)};`];
+// docIdentity checks the document's client_name and client_uri (a script expression), and its logo_uri (none when "").
+const docIdentity = (name, uri, uriTitle, logo) => A.custom(`client_name ${name}, client_uri ${uriTitle}, ${logo ? `logo_uri ${logo}` : "no logo_uri"}`, [
+  "var d = pm.response.json();",
+  `pm.expect(d.client_name, 'body: ' + pm.response.text()).to.equal(${lit(name)});`,
+  `pm.expect(d.client_uri, 'body: ' + pm.response.text()).to.equal(${uri});`,
+  logo ? `pm.expect(d.logo_uri, 'body: ' + pm.response.text()).to.equal(${lit(logo)});` : "pm.expect(d, 'body: ' + pm.response.text()).to.not.have.property('logo_uri');",
+]);
+const ACME = { name: "Acme AI Gateway", uri: "https://acme.example.test", logo: "https://acme.example.test/logo.png" };
+const LINK_REFUSED = "must be an HTTPS URL of at most 512 bytes, with no userinfo or fragment";
+const identityRefused = (title, mutate, message) => putConfig("AUTH-69", title, mutate, [A.status(400), A.msgEquals(message)]);
+const AUTH69 = folder("AUTH-69 Bifrost's client name, client_uri and logo_uri", `Setup: ${ALLOWLIST_TEXT}, no mcp_external_client_url; mcp_oauth_client_name ${ACME.name}, mcp_oauth_client_uri ${ACME.uri}, mcp_oauth_logo_uri ${ACME.logo}; fleet server auth69 as an OAuth protected resource with dynamic registration; an OAuth client auth69-c on it, connected as id1. Then only the name is kept, refused values are sent, and all three are cleared.`, [
+  readConfig("AUTH-69"), extUrl("AUTH-69", null, clientIdentity(ACME.name, ACME.uri, ACME.logo), `, client name ${ACME.name}, client_uri ${ACME.uri}, logo_uri ${ACME.logo}`),
+  docGet("AUTH-69", "the document carries the configured name, client_uri and logo_uri", [docIdentity(ACME.name, lit(ACME.uri), ACME.uri, ACME.logo), A.custom("client_id and redirect_uris stay under the base URL", [
+    "var d = pm.response.json(); var base = pm.variables.get('base_url');",
+    `pm.expect(d.client_id, 'body: ' + pm.response.text()).to.equal(base + ${lit(DOC_PATH)});`,
+    `pm.expect(d.redirect_uris, 'body: ' + pm.response.text()).to.eql([base + ${lit(CB_PATH)}]);`,
+  ])]),
+  ...asServer("AUTH-69", "auth69"),
+  ...connectOAuth("AUTH-69", oauthBody("auth69-c", "auth69", "auth69"), "auth69", "id1", "the OAuth client"),
+  mockGet("AUTH-69", "auth69", "the dynamic registration carried the configured name, client_uri and logo_uri", [A.custom(`one registered client: client_name ${ACME.name}, client_uri ${ACME.uri}, logo_uri ${ACME.logo}`, [
+    "var c = pm.response.json().oauth.clients;",
+    "pm.expect(c.length, 'body: ' + pm.response.text()).to.equal(1);",
+    `pm.expect(c[0].client_name, JSON.stringify(c[0])).to.equal(${lit(ACME.name)});`,
+    `pm.expect(c[0].client_uri, JSON.stringify(c[0])).to.equal(${lit(ACME.uri)});`,
+    `pm.expect(c[0].logo_uri, JSON.stringify(c[0])).to.equal(${lit(ACME.logo)});`,
+  ])]),
+  execTool("AUTH-69", "execute", "auth69-echo_tool", [A.status(200)]),
+  extUrl("AUTH-69", null, clientIdentity(ACME.name, "", ""), `, client name ${ACME.name} only`),
+  docGet("AUTH-69", "with only the name, client_uri is the base URL and there is no logo_uri", [docIdentity(ACME.name, "pm.variables.get('base_url')", "the base URL", "")]),
+  request("AUTH-69", "reregister with only the name", "POST", "/api/mcp/client/auth69-c/reregister", { asserts: [A.status(200)] }),
+  mockGet("AUTH-69", "auth69", "the new registration carried the name and no client_uri or logo_uri", [A.custom(`the latest registered client: client_name ${ACME.name}, no client_uri, no logo_uri`, [
+    "var c = pm.response.json().oauth.clients; var last = c[c.length - 1];",
+    `pm.expect(last.client_name, JSON.stringify(c)).to.equal(${lit(ACME.name)});`,
+    "pm.expect(last, JSON.stringify(c)).to.not.have.property('client_uri');",
+    "pm.expect(last, JSON.stringify(c)).to.not.have.property('logo_uri');",
+  ])]),
+  identityRefused("a 256-byte client name is refused", [`cc.mcp_oauth_client_name = new Array(257).join('a');`], "mcp_oauth_client_name must be at most 255 bytes"),
+  identityRefused("a client name with a control character is refused", ["cc.mcp_oauth_client_name = 'Acme\\u0007Gateway';"], "mcp_oauth_client_name must not contain control characters"),
+  identityRefused("an http client_uri is refused", ["cc.mcp_oauth_client_uri = 'http://acme.example.test';"], `mcp_oauth_client_uri ${LINK_REFUSED}`),
+  identityRefused("a logo_uri with no scheme is refused", ["cc.mcp_oauth_logo_uri = 'acme.example.test/logo.png';"], `mcp_oauth_logo_uri ${LINK_REFUSED}`),
+  identityRefused("a logo_uri with userinfo is refused", ["cc.mcp_oauth_logo_uri = 'https://user:pass@acme.example.test/logo.png';"], `mcp_oauth_logo_uri ${LINK_REFUSED}`),
+  docGet("AUTH-69", "refused values leave the document as it was", [docIdentity(ACME.name, "pm.variables.get('base_url')", "the base URL", "")]),
+  extUrl("AUTH-69", null, clientIdentity("", "", ""), ", client name, client_uri and logo_uri cleared"),
+  docGet("AUTH-69", "after clearing, the document has the defaults", [docUnder("pm.variables.get('base_url')", "the base URL", "native"), docFields()]),
+  deleteClient("AUTH-69", "auth69-c"),
+  restoreConfig("AUTH-69"),
 ]);
 
 const AUTH53_DOC = EXT_A + DOC_PATH;
@@ -14040,9 +14158,9 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
-    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
+    section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
     section("SET Per-client settings", "Per-client setting tests.", [SET01, SET02, SET07, SET08, SET09, SET14, SET19, SET20, SET18, SET21, SET22, SET33, SET34, SET35, SET26, SET27, SET28, SET29, SET30, SET31, SET32, SET05, SET10, SET11, SET15, SET23]),
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39]),

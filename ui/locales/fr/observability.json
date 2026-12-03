@@ -143,6 +143,10 @@
 			"noData": "Aucune donnée d'utilisation de {{dimension}} n'est disponible pour cette période.",
 			"attributedTooltipShort": "Attribué - une requête est comptabilisée pour chaque {{dimension}} dont elle fait partie, cela peut donc dépasser le nombre réel de requêtes.",
 			"attributedTooltipLong": "Une requête est comptabilisée dans chaque {{dimension}} à laquelle elle appartient, cela peut donc dépasser le nombre total de requêtes.",
+			"groupBy": "Grouper par",
+			"groupByModel": "Modèle",
+			"groupByModelProvider": "Modèle + fournisseur",
+			"servedBy": "Servi par {{providers}}",
 			"newBadge": "nouveau",
 			"requestsCount_one": "{{formattedCount}} requête",
 			"requestsCount_other": "{{formattedCount}} requêtes"

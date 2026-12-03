@@ -61,6 +61,46 @@ func applyRankingLimit(q *gorm.DB, filters SearchFilters) *gorm.DB {
 	return q
 }
 
+// modelGroupColumns returns the SELECT columns and GROUP BY list for a model
+// ranking or histogram query. A ModelGroupByModel row carries its key as
+// model_key (ClickHouse rejects `expr AS model` as a cyclic alias) and, with
+// withProviders, the comma-joined providers as provider_list.
+func modelGroupColumns(dialect string, groupBy ModelGroupBy, withProviders bool) (selectCols, groupCols string) {
+	if groupBy != ModelGroupByModel {
+		if withProviders {
+			return "model, provider", "model, provider"
+		}
+		return "model", "model"
+	}
+	selectCols = modelGroupKeyExpr + " AS model_key"
+	if withProviders {
+		selectCols += ", " + providerListExpr(dialect) + " AS provider_list"
+	}
+	return selectCols, "model_key"
+}
+
+// providerListExpr aggregates the distinct providers of a group into one comma-joined string.
+func providerListExpr(dialect string) string {
+	switch dialect {
+	case "postgres":
+		return "STRING_AGG(DISTINCT provider, ',')"
+	case "clickhouse":
+		return "arrayStringConcat(groupUniqArray(provider), ',')"
+	default:
+		return "GROUP_CONCAT(DISTINCT provider)"
+	}
+}
+
+// splitProviderList turns a provider_list value into a sorted slice.
+func splitProviderList(list string) []string {
+	if list == "" {
+		return nil
+	}
+	providers := strings.Split(list, ",")
+	sort.Strings(providers)
+	return providers
+}
+
 // nonTerminalLogStatuses are the in-flight statuses structurally absent from
 // mv_logs_hourly (its DDL filters to terminalLogStatuses). Matview-backed
 // counts add these back from the raw table so totals match the row list and
@@ -2724,24 +2764,26 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 	var results []struct {
 		BucketTimestamp int64  `gorm:"column:bucket_timestamp"`
 		Model           string `gorm:"column:model"`
+		ModelKey        string `gorm:"column:model_key"`
 		Total           int64  `gorm:"column:total"`
 		Success         int64  `gorm:"column:success"`
 		Error           int64  `gorm:"column:error_count"`
 		Cancelled       int64  `gorm:"column:cancelled_count"`
 	}
 
+	groupSelect, groupCols := modelGroupColumns(dialect, filters.ModelGroupBy, false)
 	selectClause := fmt.Sprintf(`
 			%s as bucket_timestamp,
-			model,
+			%s,
 			COUNT(*) as total,
 			SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success,
 			SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error_count,
       		SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelled_count
-		`, unixBucketExpr(dialect, bucketSizeSeconds))
+		`, unixBucketExpr(dialect, bucketSizeSeconds), groupSelect)
 
 	if err := baseQuery.
 		Select(selectClause).
-		Group("bucket_timestamp, model").
+		Group("bucket_timestamp, " + groupCols).
 		Order("bucket_timestamp ASC").
 		Find(&results).Error; err != nil {
 		return nil, fmt.Errorf("failed to get model histogram: %w", err)
@@ -2752,6 +2794,9 @@ func (s *RDBLogStore) GetModelHistogram(ctx context.Context, filters SearchFilte
 	modelsSet := make(map[string]bool)
 
 	for _, r := range results {
+		if filters.ModelGroupBy == ModelGroupByModel {
+			r.Model = r.ModelKey
+		}
 		modelsSet[r.Model] = true
 		if bucket, exists := bucketMap[r.BucketTimestamp]; exists {
 			bucket.ByModel[r.Model] = ModelUsageStats{
@@ -3164,9 +3209,13 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 			return res, err
 		}
 	}
-	selectClause := `
-		model,
-		provider,
+	byModel := filters.ModelGroupBy == ModelGroupByModel
+	groupSelect, groupCols := modelGroupColumns(s.db.Dialector.Name(), filters.ModelGroupBy, true)
+	orderCols := "total_requests DESC, model ASC, provider ASC"
+	if byModel {
+		orderCols = "total_requests DESC, model_key ASC"
+	}
+	selectClause := groupSelect + `,
 		COUNT(*) as total_requests,
 		SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success_count,
 		SUM(total_tokens) as total_tokens,
@@ -3191,6 +3240,8 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 
 	var currentResults []struct {
 		Model              string          `gorm:"column:model"`
+		ModelKey           string          `gorm:"column:model_key"`
+		ProviderList       string          `gorm:"column:provider_list"`
 		CanonicalName      sql.NullString  `gorm:"column:canonical_name"`
 		Provider           string          `gorm:"column:provider"`
 		TotalRequests      int64           `gorm:"column:total_requests"`
@@ -3207,10 +3258,15 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 
 	if err := applyRankingLimit(currentQuery.
 		Select(currentSelectClause).
-		Group("model, provider").
-		Order("total_requests DESC, model ASC, provider ASC"), filters).
+		Group(groupCols).
+		Order(orderCols), filters).
 		Find(&currentResults).Error; err != nil {
 		return nil, fmt.Errorf("failed to get model rankings: %w", err)
+	}
+	if byModel {
+		for i := range currentResults {
+			currentResults[i].Model = currentResults[i].ModelKey
+		}
 	}
 
 	// Query previous period for trend comparison
@@ -3236,7 +3292,13 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 		// Only fetch previous-period data for (model, provider) pairs that
 		// appear in the current ranking so trend computation is accurate even
 		// when the previous period has more groups than the limit.
-		if len(currentResults) > 0 {
+		if byModel && len(currentResults) > 0 {
+			keys := make([]string, len(currentResults))
+			for i, r := range currentResults {
+				keys[i] = r.Model
+			}
+			prevQuery = prevQuery.Where(modelGroupKeyExpr+" IN ?", keys)
+		} else if len(currentResults) > 0 {
 			pairConditions := make([]string, len(currentResults))
 			pairArgs := make([]interface{}, 0, len(currentResults)*2)
 			for i, r := range currentResults {
@@ -3248,6 +3310,7 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 
 		var prevResults []struct {
 			Model              string          `gorm:"column:model"`
+			ModelKey           string          `gorm:"column:model_key"`
 			Provider           string          `gorm:"column:provider"`
 			TotalRequests      int64           `gorm:"column:total_requests"`
 			SuccessCount       int64           `gorm:"column:success_count"`
@@ -3260,12 +3323,15 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 
 		if err := prevQuery.
 			Select(selectClause).
-			Group("model, provider").
+			Group(groupCols).
 			Find(&prevResults).Error; err != nil {
 			return nil, fmt.Errorf("failed to get previous period model rankings: %w", err)
 		}
 
 		for _, r := range prevResults {
+			if byModel {
+				r.Model = r.ModelKey
+			}
 			key := modelProviderKey{provider: r.Provider, model: r.Model}
 			prevMap[key] = ModelRankingEntry{
 				Model:         r.Model,
@@ -3285,6 +3351,7 @@ func (s *RDBLogStore) GetModelRankings(ctx context.Context, filters SearchFilter
 		entry := ModelRankingEntry{
 			Model:          r.Model,
 			Provider:       r.Provider,
+			Providers:      splitProviderList(r.ProviderList),
 			TotalRequests:  r.TotalRequests,
 			SuccessCount:   r.SuccessCount,
 			TotalTokens:    r.TotalTokens.Int64,

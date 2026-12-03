@@ -431,6 +431,33 @@ ClientConfig:
         mcp_external_client_url. Unset, the document is served under mcp_external_client_url.
         Must have a path, and no query or fragment. Send null to clear it. Supports env var
         syntax ("env.MY_VAR").
+    mcp_oauth_client_name:
+      type: [string, 'null']
+      maxLength: 255
+      description: >
+        Name Bifrost presents as its client_name to upstream MCP authorization servers, in its
+        Client ID Metadata Document and in dynamic client registration. At most 255 bytes of
+        UTF-8, with no control characters. Empty or null restores the default, "Bifrost MCP
+        Gateway"; left out of an update, the stored value is kept. A dynamic registration keeps
+        the name it was made with, and a copy of the document hosted at mcp_client_metadata_url
+        must be published again after a change.
+    mcp_oauth_client_uri:
+      type: [string, 'null']
+      maxLength: 512
+      description: >
+        HTTPS URL of the page Bifrost presents as its client_uri to upstream MCP authorization
+        servers. At most 512 bytes, with no userinfo or fragment. Empty or null restores the
+        default: the Client ID Metadata Document uses mcp_external_client_url, or the URL the
+        document was requested on when that is unset too, and dynamic client registration sends
+        none. Left out of an update, the stored value is kept.
+    mcp_oauth_logo_uri:
+      type: [string, 'null']
+      maxLength: 512
+      description: >
+        HTTPS URL of the logo Bifrost presents as its logo_uri to upstream MCP authorization
+        servers, which load it on their consent page. At most 512 bytes, with no userinfo or
+        fragment. Empty or null restores the default, where none is sent; left out of an update,
+        the stored value is kept.
     mcp_external_client_url:
       oneOf:
         - type: string
