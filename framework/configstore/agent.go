@@ -368,8 +368,15 @@ func deleteAgentOauthState(tx *gorm.DB, name string, keepTokens bool) error {
 	if err != nil {
 		return fmt.Errorf("failed to clear the OAuth connections of agent %s: %w", name, err)
 	}
-	if err := tx.Delete(&tables.TableOauthConfig{}, "id = ?", tables.AgentOAuthConfigID(name)).Error; err != nil {
-		return fmt.Errorf("failed to delete the OAuth client of agent %s: %w", name, err)
+	// Deleting the loaded rows lets the vault callback remove the client's secret.
+	var clients []tables.TableOauthConfig
+	if err := tx.Where("id = ?", tables.AgentOAuthConfigID(name)).Find(&clients).Error; err != nil {
+		return fmt.Errorf("failed to load the OAuth client of agent %s: %w", name, err)
+	}
+	if len(clients) > 0 {
+		if err := tx.Delete(&clients).Error; err != nil {
+			return fmt.Errorf("failed to delete the OAuth client of agent %s: %w", name, err)
+		}
 	}
 	return nil
 }

@@ -728,6 +728,30 @@ func TestAgentRegistrationWritesClearAgentOauthState(t *testing.T) {
 	}
 }
 
+// Clearing an agent's OAuth state removes its prepared client's secret from
+// the vault along with the row.
+func TestAgentOauthClientSecretLeavesTheVault(t *testing.T) {
+	ctx := context.Background()
+	stored, removed := stubVaultHooks(t)
+	store := setupRDBTestStore(t)
+	RegisterVaultCallbacks(store.DB())
+	now := time.Now().UTC()
+	require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: "tasks", AgentCardURL: "https://agent.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now,
+		RuntimeAuth: &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth, PerUserOAuth: &schemas.AgentPerUserOAuth{}}}))
+	require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{ID: tables.AgentOAuthConfigID("tasks"), ClientSecret: schemas.NewSecretVar("registered-secret"),
+		RedirectURI: "https://gateway/api/oauth/callback", Status: "authorized"}))
+	var secretPath string
+	for path, value := range stored {
+		if value == "registered-secret" {
+			secretPath = path
+		}
+	}
+	require.NotEmpty(t, secretPath, "fixture check: the client secret went to the vault")
+
+	require.NoError(t, store.DeleteAgentRegistration(ctx, "tasks"))
+	require.Contains(t, *removed, secretPath)
+}
+
 // CreateAgentOauthClient stores a prepared client only while the agent has
 // the card URL and per_user_oauth settings it was prepared from.
 func TestCreateAgentOauthClientChecksTheRegistration(t *testing.T) {
