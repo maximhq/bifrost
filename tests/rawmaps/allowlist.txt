@@ -30,6 +30,7 @@ syncmap	core/mcp	MCPManager.perCallConns	core: OSS core cannot import livestore
 syncmap	core/mcp	MCPManager.reconnectingClients	core: OSS core cannot import livestore
 lockedmap	core/mcp	memoryDiscoveryStore.discoveries	core: OSS core cannot import livestore
 syncmap	core/mcp	skippedToolWarnings.clients	core: OSS core cannot import livestore
+lockedmap	core/mcp	skippedToolRecord.names	core: OSS core cannot import livestore; bounded by maxSkippedToolWarningsPerClient
 pkgsyncmap	core/mcp	progressRoutes	core: OSS core cannot import livestore; inflight: maps progress tokens to the call that sent them, removed when the call ends
 lockedmap	core/network	HTTPClientFactory.fasthttpClients	core: OSS core cannot import livestore
 lockedmap	core/network	HTTPClientFactory.httpClients	core: OSS core cannot import livestore

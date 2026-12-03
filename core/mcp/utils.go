@@ -1498,19 +1498,42 @@ const (
 	skipWarnUnsaved
 )
 
+// maxSkippedToolWarningsPerClient caps how many invalid tool names one client's record keeps.
+// A listing that never prunes (a caller's discovery) could otherwise grow it without limit when
+// the server keeps returning new invalid names; past the cap the oldest name is forgotten.
+const maxSkippedToolWarningsPerClient = 1024
+
 // skippedToolWarnings records, per client name, the invalid tools already warned about.
 type skippedToolWarnings struct {
-	clients sync.Map // client name -> *sync.Map of tool name -> struct{}
+	clients sync.Map // client name -> *skippedToolRecord
+}
+
+// skippedToolRecord is one client's warned tool names, oldest first in order.
+type skippedToolRecord struct {
+	mu    sync.Mutex
+	names map[string]struct{}
+	order []string
 }
 
 // firstTime records toolName under clientName and reports whether it was not there yet.
 func (w *skippedToolWarnings) firstTime(clientName, toolName string) bool {
-	tools, ok := w.clients.Load(clientName)
+	v, ok := w.clients.Load(clientName)
 	if !ok {
-		tools, _ = w.clients.LoadOrStore(clientName, &sync.Map{})
+		v, _ = w.clients.LoadOrStore(clientName, &skippedToolRecord{names: map[string]struct{}{}})
 	}
-	_, seen := tools.(*sync.Map).LoadOrStore(toolName, struct{}{})
-	return !seen
+	record := v.(*skippedToolRecord)
+	record.mu.Lock()
+	defer record.mu.Unlock()
+	if _, seen := record.names[toolName]; seen {
+		return false
+	}
+	if len(record.order) >= maxSkippedToolWarningsPerClient {
+		delete(record.names, record.order[0])
+		record.order = record.order[1:]
+	}
+	record.names[toolName] = struct{}{}
+	record.order = append(record.order, toolName)
+	return true
 }
 
 // prune deletes clientName's records whose tool name is not in keep.
@@ -1519,17 +1542,22 @@ func (w *skippedToolWarnings) prune(clientName string, keep map[string]struct{})
 		w.forget(clientName)
 		return
 	}
-	tools, ok := w.clients.Load(clientName)
+	v, ok := w.clients.Load(clientName)
 	if !ok {
 		return
 	}
-	record := tools.(*sync.Map)
-	record.Range(func(key, _ any) bool {
-		if _, kept := keep[key.(string)]; !kept {
-			record.Delete(key)
+	record := v.(*skippedToolRecord)
+	record.mu.Lock()
+	defer record.mu.Unlock()
+	order := make([]string, 0, len(record.order))
+	for _, name := range record.order {
+		if _, kept := keep[name]; kept {
+			order = append(order, name)
+		} else {
+			delete(record.names, name)
 		}
-		return true
-	})
+	}
+	record.order = order
 }
 
 // forget drops all of clientName's records.

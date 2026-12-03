@@ -571,6 +571,25 @@ func TestToolSync_SkippedToolWarningsAreBoundedAndFollowRename(t *testing.T) {
 	require.False(t, oldKept, "a rename drops the warning record kept under the old name")
 }
 
+// A listing that never prunes (a caller's discovery) must not grow a client's record without
+// limit when the server keeps returning new invalid names; names still in the record stay quiet.
+func TestToolSync_SkippedToolWarningsCappedPerClient(t *testing.T) {
+	var warned skippedToolWarnings
+	for i := 0; i < 3*maxSkippedToolWarningsPerClient; i++ {
+		require.True(t, warned.firstTime("partial", fmt.Sprintf("revision/%d", i)))
+	}
+	v, ok := warned.clients.Load("partial")
+	require.True(t, ok)
+	record := v.(*skippedToolRecord)
+	require.Len(t, record.names, maxSkippedToolWarningsPerClient, "the record keeps at most the cap")
+	require.Len(t, record.order, maxSkippedToolWarningsPerClient)
+
+	last := fmt.Sprintf("revision/%d", 3*maxSkippedToolWarningsPerClient-1)
+	require.False(t, warned.firstTime("partial", last), "a retained name is still suppressed")
+	require.True(t, warned.firstTime("partial", "revision/0"), "the oldest names were forgotten")
+	require.Len(t, record.names, maxSkippedToolWarningsPerClient)
+}
+
 // A caller's discovery sees only that caller's tools, and a pre-save verification may never
 // be saved: neither may prune the record, and the verification must not add to it.
 func TestToolSync_SkippedToolWarningsPerCallerAndUnsaved(t *testing.T) {
