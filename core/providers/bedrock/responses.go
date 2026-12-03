@@ -2465,6 +2465,17 @@ func (request *BedrockConverseRequest) ToBifrostResponsesRequest(ctx *schemas.Bi
 		bifrostReq.Params.ExtraParams["cache_control"] = cc
 	}
 
+	// Claude Code's auto-mode classifier request (safeguards) has no Converse field either.
+	// Carried opaque, it lets responsesUsesAnthropicInvokePath route a supported model to
+	// InvokeModel, where the Anthropic builder restores it with the dangerous-tool-use beta.
+	if extraParamsHasSafeguards(request.ExtraParams) {
+		sg := request.ExtraParams["safeguards"]
+		if bifrostReq.Params.ExtraParams == nil {
+			bifrostReq.Params.ExtraParams = make(map[string]interface{})
+		}
+		bifrostReq.Params.ExtraParams["safeguards"] = sg
+	}
+
 	// Convert additional model request fields to extra params
 	if request.AdditionalModelRequestFields.Len() > 0 {
 		fieldsToForward := request.AdditionalModelRequestFields
@@ -2688,15 +2699,21 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 					}
 
 					bedrockReq.AdditionalModelRequestFields.Set("reasoningConfig", config)
-				} else if levels, ok := converseReasoningEffortLevels(ctx, caps); ok {
-					// Converse exposes no token budget for these models, so express the
-					// budget as the effort it corresponds to.
-					defaultMaxTokens := providerUtils.GetMaxOutputTokensOrDefault(bifrostReq.Provider, bifrostReq.Model, DefaultCompletionMaxTokens)
-					if inferenceConfig.MaxTokens != nil {
-						defaultMaxTokens = *inferenceConfig.MaxTokens
+				} else if config := resolveConverseReasoningEffort(ctx, caps); config.field != "" {
+					effort := bifrostReq.Params.Reasoning.Effort
+					if config.field == schemas.FieldReasoningEffort && effort != nil && *effort == schemas.ReasoningEffortNone {
+						// An explicit "none" must not be replaced by a budget-derived effort.
+						config.set(bedrockReq.AdditionalModelRequestFields, caps, effort)
+					} else {
+						// Converse exposes no token budget for these models, so express the
+						// budget as the effort it corresponds to.
+						defaultMaxTokens := providerUtils.GetMaxOutputTokensOrDefault(bifrostReq.Provider, bifrostReq.Model, DefaultCompletionMaxTokens)
+						if inferenceConfig.MaxTokens != nil {
+							defaultMaxTokens = *inferenceConfig.MaxTokens
+						}
+						effort := providerUtils.GetReasoningEffortFromBudgetTokens(tokenBudget, MinimumReasoningMaxTokens, defaultMaxTokens)
+						config.set(bedrockReq.AdditionalModelRequestFields, caps, &effort)
 					}
-					effort := providerUtils.GetReasoningEffortFromBudgetTokens(tokenBudget, MinimumReasoningMaxTokens, defaultMaxTokens)
-					setConverseReasoningEffort(bedrockReq.AdditionalModelRequestFields, caps, levels, effort)
 				}
 			} else {
 				if bifrostReq.Params.Reasoning.Effort != nil && *bifrostReq.Params.Reasoning.Effort != "none" {
@@ -2764,8 +2781,8 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 								"budget_tokens": budgetTokens,
 							})
 						}
-					} else if levels, ok := converseReasoningEffortLevels(ctx, caps); ok {
-						setConverseReasoningEffort(bedrockReq.AdditionalModelRequestFields, caps, levels, *bifrostReq.Params.Reasoning.Effort)
+					} else if config := resolveConverseReasoningEffort(ctx, caps); config.field != "" {
+						config.set(bedrockReq.AdditionalModelRequestFields, caps, bifrostReq.Params.Reasoning.Effort)
 					}
 				} else {
 					if schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
@@ -2780,8 +2797,8 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 						bedrockReq.AdditionalModelRequestFields.Set("reasoningConfig", map[string]any{
 							"type": "disabled",
 						})
-					} else if levels, ok := converseReasoningEffortLevels(ctx, caps); ok {
-						setConverseReasoningEffort(bedrockReq.AdditionalModelRequestFields, caps, levels, "none")
+					} else if config := resolveConverseReasoningEffort(ctx, caps); config.field != "" {
+						config.set(bedrockReq.AdditionalModelRequestFields, caps, bifrostReq.Params.Reasoning.Effort)
 					}
 				}
 			}
@@ -2802,7 +2819,7 @@ func ToBedrockResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.
 			}
 		}
 		if bifrostReq.Params.ExtraParams != nil {
-			bedrockReq.ExtraParams = withoutTopLevelCacheControl(bifrostReq.Params.ExtraParams)
+			bedrockReq.ExtraParams = withoutConverseOnlyParams(bifrostReq.Params.ExtraParams)
 			if stop, ok := schemas.SafeExtractStringSlice(bifrostReq.Params.ExtraParams["stop"]); ok {
 				delete(bedrockReq.ExtraParams, "stop")
 				if !caps.FieldUnsupported(schemas.FieldStop, !converseAcceptsStopSequences(capModel)) {
