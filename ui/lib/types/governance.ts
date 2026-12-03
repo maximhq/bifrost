@@ -301,7 +301,7 @@ export interface BulkRotateVirtualKeysResponse {
 	message: string;
 	virtual_keys: VirtualKey[];
 	errors?: Record<string, string>;
-	warnings?: Record<string, string>; // saved, but not loaded into memory
+	loaded?: Record<string, boolean>; // per rotated key: false when saved but not loaded into memory
 }
 
 export interface CreateTeamRequest {
