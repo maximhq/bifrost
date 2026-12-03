@@ -165,15 +165,19 @@ function inferenceAssertLines(resolvedModel) {
 // scenario's provider are `<provider>/<model>`; `failedStatus` requires a
 // list_models_failed key status carrying an error for the provider;
 // `minResponseMs` requires the listing to have taken at least that long, which
-// proves a poll was held until the page deadline rather than failing fast.
-function listAllModelsAssertLines(sid, { subset = [], failedStatus = false, minResponseMs = 0 }) {
+// proves a poll was held until the page deadline rather than failing fast;
+// `maxResponseMs` requires it to have answered before that bound, which proves
+// the page deadline cut the poll off rather than the provider's own timeout.
+function listAllModelsAssertLines(sid, { subset = [], failedStatus = false, minResponseMs = 0, maxResponseMs = 0 }) {
   return [
     `var providerName = ${jsProviderName(sid)};`,
     `var expectSubset = ${JSON.stringify(subset)};`,
     `var expectFailedStatus = ${failedStatus ? "true" : "false"};`,
     `var minResponseMs = ${minResponseMs};`,
+    `var maxResponseMs = ${maxResponseMs};`,
     "if (pm.response.code !== 200) { throw new Error('/v1/models status ' + pm.response.code + ': ' + pm.response.text()); }",
     "if (pm.response.responseTime < minResponseMs) { throw new Error('/v1/models answered in ' + pm.response.responseTime + 'ms, before the ' + minResponseMs + 'ms page deadline: the upstream failed fast instead of hanging, so the deadline path was not exercised'); }",
+    "if (maxResponseMs > 0 && pm.response.responseTime >= maxResponseMs) { throw new Error('/v1/models answered in ' + pm.response.responseTime + 'ms, at or after the ' + maxResponseMs + 'ms bound: the page deadline did not cut the poll off, so the listing waited on the provider timeout instead'); }",
     "var body = pm.response.json();",
     "var ids = (body.data || []).map(function (m) { return m.id; })",
     "  .filter(function (id) { return id.indexOf(providerName + '/') === 0; });",
@@ -509,8 +513,10 @@ const GLOBAL_SCENARIOS = [
   // failing fast, which is what separates this from list-models-failing above.
   // The listing must take at least the page deadline, so a host where that
   // address fails fast fails the step instead of passing through the worker's
-  // fallback. The provider's own 15s request timeout stays above the page
-  // deadline and bounds the hung discovery, so cleanup does not wait on it.
+  // fallback, and must answer well before the provider's own 15s request
+  // timeout, so a listing that waited on that timeout instead of the page
+  // deadline fails too. That timeout bounds the hung discovery, so cleanup
+  // does not wait on it.
   // GET /v1/models with no provider must still list the key's allowed model for
   // this provider and report a list_models_failed key status for it.
   {
@@ -523,7 +529,7 @@ const GLOBAL_SCENARIOS = [
     steps: [
       { type: "addProvider", baseUrl: "http://192.0.2.1:81", requestTimeoutSeconds: 15, keys: [key({ id: "k1", models: [PROVIDERS[0].modelA] })] },
       { type: "assertModels", subset: [PROVIDERS[0].modelA], waitSeconds: 2, label: "catalog holds the key allow-list" },
-      { type: "assertListAllModels", subset: [PROVIDERS[0].modelA], failedStatus: true, minResponseMs: 9500, label: "aggregate keeps last-known models and reports the failed poll" },
+      { type: "assertListAllModels", subset: [PROVIDERS[0].modelA], failedStatus: true, minResponseMs: 9500, maxResponseMs: 13000, label: "aggregate keeps last-known models and reports the failed poll" },
       { type: "cleanup" },
     ],
   },
