@@ -3805,14 +3805,14 @@ const CONN09 = folder("CONN-09 Protocol errors and 5xx", "Setup: alpha (echo_too
   deleteClient("CONN-09", "conn09-c"),
 ]);
 
-const CONN10 = folder("CONN-10 Tool execution timeout", "Setup: alpha (echo_tool, add_tool); HTTP clients on alpha, auth none, per call, tools_to_execute [\"*\"]: conn10o with tool_execution_timeout 2s, then conn10d with the default timeout. alpha's faults are scoped to tools/call: latency 5s for the override, hang 35s for the default.", [
+const CONN10 = folder("CONN-10 Tool execution timeout", "Setup: alpha (echo_tool, add_tool); HTTP clients on alpha, auth none, per call, tools_to_execute [\"*\"]: conn10o with tool_execution_timeout 2s, then conn10d with the default timeout (180s). alpha's faults are scoped to tools/call: latency 5s for the override, latency 35s for the default, which the old 30s default cut off.", [
   ...freshServer("CONN-10", "alpha", ["echo_tool", "add_tool"]),
   createClient("CONN-10", httpClient("conn10-o", "conn10o", "alpha", { tool_execution_timeout: 2, tools_to_execute: ["*"] }), "setup: create conn10o with a 2s tool timeout"),
   mockPost("CONN-10", "alpha", "faults", "setup: alpha answers tools/call after 5s", { faults: { latency: "5s", methods: ["tools/call"] } }),
   execTool("CONN-10", "execute with the 2s override", "conn10o-echo_tool", [A.status(400), A.msgContains("MCP tool call timed out after 2s: conn10o-echo_tool"), responseTime(1500, 4500)]),
   createClient("CONN-10", httpClient("conn10-d", "conn10d", "alpha", { tools_to_execute: ["*"] }), "setup: create conn10d with the default tool timeout"),
-  mockPost("CONN-10", "alpha", "faults", "setup: alpha hangs 35s on tools/call", { faults: { hang: "35s", methods: ["tools/call"] } }),
-  execTool("CONN-10", "execute with the default timeout", "conn10d-echo_tool", [A.status(400), A.msgContains("timed out after 30s")]),
+  mockPost("CONN-10", "alpha", "faults", "setup: alpha answers tools/call after 35s", { faults: { latency: "35s", methods: ["tools/call"] } }),
+  execTool("CONN-10", "execute with the default timeout past 30s", "conn10d-echo_tool", [A.status(200), responseTime(34000, 60000)]),
   mockPost("CONN-10", "alpha", "faults/clear", "teardown: clear alpha's faults"),
   deleteClient("CONN-10", "conn10-o"), deleteClient("CONN-10", "conn10-d"),
 ]);

@@ -1514,8 +1514,8 @@ func (s *RDBConfigStore) GetMCPConfig(ctx context.Context) (*schemas.MCPConfig, 
 			// This will never happen, but just in case.
 			return &schemas.MCPConfig{
 				ToolManagerConfig: &schemas.MCPToolManagerConfig{
-					ToolExecutionTimeout: schemas.Duration(30 * time.Second), // default from TableClientConfig
-					MaxAgentDepth:        10,                                 // default from TableClientConfig
+					ToolExecutionTimeout: schemas.Duration(schemas.DefaultToolExecutionTimeout), // default from TableClientConfig
+					MaxAgentDepth:        10,                                                    // default from TableClientConfig
 				},
 			}, nil
 		}
