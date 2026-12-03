@@ -226,6 +226,24 @@ test.describe("LLM Logs", () => {
         .toMatch(/tool_call_names=get_weather/);
     });
 
+    test("should show only safety classification requests", async ({ logsPage, page }) => {
+      const filtered = page.waitForResponse(
+        (res) => res.url().includes("/api/logs?") && res.url().includes("safeguard_classifier_only=true"),
+      );
+      await logsPage.filterBySafetyClassificationOnly();
+      const response = await filtered;
+      expect(response.status(), await response.text()).toBe(200);
+
+      // Every row the filter returns is a classifier call, which carries a safeguards stage.
+      const body = (await response.json()) as { logs: { id: string; safeguards?: { stage?: number } }[] };
+      const unclassified = body.logs.filter((log) => !log.safeguards?.stage).map((log) => log.id);
+      expect(unclassified).toEqual([]);
+
+      await expect
+        .poll(() => page.url(), { timeout: 5000, intervals: [200, 300, 500] })
+        .toMatch(/safeguard_classifier_only=true/);
+    });
+
     test("should search logs by content", async ({ logsPage }) => {
       const searchInput = logsPage.searchInput;
       const isVisible = await searchInput.isVisible().catch(() => false);

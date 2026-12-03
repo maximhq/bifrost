@@ -49,3 +49,17 @@ describe("buildProviderUpdatePayload passthrough", () => {
 		);
 	});
 });
+describe("buildProviderUpdatePayload safeguards_classifier", () => {
+	const classifier = { classifier: { provider: "openai", model: "fast" }, reviewer: { provider: "openai", model: "review" } };
+	const saved = { ...provider, safeguards_classifier: classifier };
+	it("preserves the pair when another tab saves", () => {
+		expect(buildProviderUpdatePayload(saved, {}).safeguards_classifier).toEqual(classifier);
+	});
+	it("sends the replacement pair", () => {
+		const next = { ...classifier, reviewer: { provider: "other", model: "ns/review" } };
+		expect(buildProviderUpdatePayload(saved, { safeguards_classifier: next }).safeguards_classifier).toEqual(next);
+	});
+	it("sends an explicit null when cleared", () => {
+		expect(buildProviderUpdatePayload(saved, { safeguards_classifier: null }).safeguards_classifier).toBeNull();
+	});
+});
