@@ -102,10 +102,10 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 <Tab title="Go SDK">
 
 ```go
-messages := []schemas.BifrostMessage{
+messages := []schemas.ChatMessage{
     {
-        Role: "user",
-        Content: &schemas.BifrostMessageContent{
+        Role: schemas.ChatMessageRoleUser,
+        Content: &schemas.ChatMessageContent{
             Text: bifrost.Ptr("Explain distributed inference briefly."),
         },
     },

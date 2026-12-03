@@ -130,10 +130,16 @@ func (provider *SaladCloudProvider) GetProviderKey() schemas.ModelProvider {
 // ListModels performs a list models request to SaladCloud's API and exposes only
 // the model included in Bifrost's initial Salad AI Gateway integration.
 func (provider *SaladCloudProvider) ListModels(ctx *schemas.BifrostContext, keys []schemas.Key, request *schemas.BifrostListModelsRequest) (*schemas.BifrostListModelsResponse, *schemas.BifrostError) {
+	// The shared OpenAI helper paginates across keys. Request the full list
+	// so that models excluded by SaladCloud do not consume page slots.
+	unpaginated := *request
+	unpaginated.PageSize = 0
+	unpaginated.PageToken = ""
+
 	response, err := openai.HandleOpenAIListModelsRequest(
 		ctx,
 		provider.client,
-		request,
+		&unpaginated,
 		provider.networkConfig.BaseURL+providerUtils.GetPathFromContext(ctx, "/v1/models"),
 		keys,
 		provider.networkConfig.ExtraHeaders,
@@ -155,7 +161,7 @@ func (provider *SaladCloudProvider) ListModels(ctx *schemas.BifrostContext, keys
 	response.Data = models
 	response.NextPageToken = ""
 
-	return response, nil
+	return response.ApplyPagination(request.PageSize, request.PageToken), nil
 }
 
 // TextCompletion is not supported by the SaladCloud provider.

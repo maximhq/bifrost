@@ -150845,6 +150845,58 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "418. SaladCloud paginated model discovery (PR #3436)",
+      "description": "Verifies that SaladCloud filters unsupported models before pagination. Even with a one-entry page, the only supported model is returned and there is no remaining page. The Go provider fixture deterministically orders an unsupported upstream model first.",
+      "item": [
+        {
+          "name": "saladcloud qwen3.6-35b-a3b remains visible with page size one - #5859",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('SaladCloud listing status is 200', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.eql(200);",
+                  "});",
+                  "pm.test('the only listed model is qwen3.6-35b-a3b, with no second page', function () {",
+                  "  var body = pm.response.json();",
+                  "  pm.expect(body.data, pm.response.text()).to.have.lengthOf(1);",
+                  "  pm.expect(body.data[0].id, pm.response.text()).to.eql('saladcloud/qwen3.6-35b-a3b');",
+                  "  pm.expect(Boolean(body.next_page_token), pm.response.text()).to.eql(false);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models?provider=saladcloud&page_size=1",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "saladcloud"
+                },
+                {
+                  "key": "page_size",
+                  "value": "1"
+                }
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

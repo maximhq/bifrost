@@ -67,7 +67,7 @@ func TestSaladCloudListModelsOnlyReturns35B(t *testing.T) {
 			t.Errorf("unexpected authorization header: %q", authorization)
 		}
 		writer.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(writer, `{"object":"list","data":[{"id":"qwen3.6-35b-a3b","object":"model","owned_by":"salad"},{"id":"qwen3.6-27b","object":"model","owned_by":"salad"},{"id":"qwen3.5-9b","object":"model","owned_by":"salad"}]}`)
+		_, _ = fmt.Fprint(writer, `{"object":"list","data":[{"id":"a-model-not-on-the-list","object":"model","owned_by":"salad"},{"id":"qwen3.6-35b-a3b","object":"model","owned_by":"salad"},{"id":"qwen3.5-9b","object":"model","owned_by":"salad"}]}`)
 	}))
 	defer server.Close()
 
@@ -91,13 +91,16 @@ func TestSaladCloudListModelsOnlyReturns35B(t *testing.T) {
 			Value:  *schemas.NewSecretVar("test-key"),
 			Models: schemas.WhiteList{"*"},
 		}},
-		&schemas.BifrostListModelsRequest{Provider: schemas.SaladCloud, Unfiltered: true},
+		&schemas.BifrostListModelsRequest{Provider: schemas.SaladCloud, Unfiltered: true, PageSize: 1},
 	)
 	if bifrostErr != nil {
 		t.Fatalf("ListModels: %v", bifrostErr)
 	}
 	if len(response.Data) != 1 {
 		t.Fatalf("expected one listed model, got %d", len(response.Data))
+	}
+	if response.NextPageToken != "" {
+		t.Fatalf("filtered single-page listing returned a next-page token: %q", response.NextPageToken)
 	}
 	if response.Data[0].ID != "saladcloud/qwen3.6-35b-a3b" {
 		t.Fatalf("unexpected model ID: %s", response.Data[0].ID)
