@@ -144,7 +144,7 @@ func (h *OAuthHandler) handleOAuthCallback(ctx *fasthttp.RequestCtx) {
 
 	// Read where a per-user flow started before completing it: completion
 	// deletes the flow row on every failure after it claims it.
-	origin, mcpClientID := h.flowOrigin(ctx, state)
+	origin, upstream := h.flowOrigin(ctx, state)
 
 	// Per-user runtime flow (state lives in oauth_user_sessions).
 	completion, perUserErr := h.oauthProvider.CompleteUserOAuthFlow(ctx, state, code)
@@ -153,15 +153,19 @@ func (h *OAuthHandler) handleOAuthCallback(ctx *fasthttp.RequestCtx) {
 		// be replayed by anyone with log access while the flow is alive.
 		logger.Error("[oauth] per-user callback completion failed: err=%v", perUserErr)
 		const userMsg = "OAuth authentication failed. Please try again."
-		ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, userMsg, false, origin, mcpClientID), fasthttp.StatusFound)
+		ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, userMsg, false, origin, upstream), fasthttp.StatusFound)
 		return
 	}
 	if perUserErr == nil {
 		// One use: the flow is finished.
 		expireOAuthFlowCookie(ctx, state)
-		pendingClient := h.discoverAfterOAuthSignIn(ctx, completion)
-		redirect := perUserCallbackRedirect(ctx, h.store.ConfigStore, "", true, origin, mcpClientID)
-		if pendingClient != "" {
+		redirect := perUserCallbackRedirect(ctx, h.store.ConfigStore, "", true, origin, completion.Upstream)
+		// An agent keeps no per-caller discovery.
+		if completion.Upstream.Kind == schemas.UpstreamKindAgent {
+			ctx.Redirect(redirect, fasthttp.StatusFound)
+			return
+		}
+		if pendingClient := h.discoverAfterOAuthSignIn(ctx, completion); pendingClient != "" {
 			redirect = withToolsPending(redirect, pendingClient)
 		}
 		ctx.Redirect(redirect, fasthttp.StatusFound)
@@ -282,7 +286,7 @@ func (h *OAuthHandler) refuseCallbackFromAnotherBrowser(ctx *fasthttp.RequestCtx
 		// Whose browser this is cannot be told, so the code is not redeemed. The flow is left
 		// pending: the same browser can come back once the store answers again.
 		logger.Error("[oauth] per-user callback stopped, the flow could not be read: err=%v", err)
-		ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, "Authentication could not be completed. Please try again.", false, "", ""), fasthttp.StatusFound)
+		ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, "Authentication could not be completed. Please try again.", false, "", schemas.UpstreamRef{}), fasthttp.StatusFound)
 		return true
 	}
 	if flow == nil || flow.FlowMode == string(schemas.MCPAuthModeAdmin) {
@@ -301,7 +305,7 @@ func (h *OAuthHandler) refuseCallbackFromAnotherBrowser(ctx *fasthttp.RequestCtx
 		return false
 	}
 	logger.Warn("[oauth] per-user callback arrived without its flow cookie: flow=%s", flow.ID)
-	ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, oauthFlowOtherBrowserMessage, false, flow.Origin, flow.MCPClientID), fasthttp.StatusFound)
+	ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, oauthFlowOtherBrowserMessage, false, flow.Origin, flow.Upstream()), fasthttp.StatusFound)
 	return true
 }
 
@@ -384,7 +388,8 @@ func (h *OAuthHandler) handleCallbackError(ctx *fasthttp.RequestCtx, state, erro
 // per-user sessions page. An admin flow is marked failed; a per-user one stays pending for a retry.
 func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, userMsg string) {
 	isAdminTestFlow := false
-	var origin, mcpClientID string
+	var origin string
+	var upstream schemas.UpstreamRef
 	if state != "" {
 		flow, err := h.store.ConfigStore.GetOauthUserSessionByState(ctx, state)
 		switch {
@@ -397,7 +402,7 @@ func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, 
 			logger.Error("[oauth] failed to look up oauth flow by state for callback error: err=%v", err)
 		case flow != nil:
 			isAdminTestFlow = flow.FlowMode == "admin"
-			origin, mcpClientID = flow.Origin, flow.MCPClientID
+			origin, upstream = flow.Origin, flow.Upstream()
 			if isAdminTestFlow {
 				flow.Status = "failed"
 				if updateErr := h.store.ConfigStore.UpdateOauthUserSession(ctx, flow); updateErr != nil {
@@ -410,59 +415,71 @@ func (h *OAuthHandler) redirectCallbackFailure(ctx *fasthttp.RequestCtx, state, 
 		ctx.Redirect(lib.WithBasePath("/workspace/mcp-registry/oauth-callback?status=failed&error="+url.QueryEscape(userMsg)), fasthttp.StatusFound)
 		return
 	}
-	ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, userMsg, false, origin, mcpClientID), fasthttp.StatusFound)
+	ctx.Redirect(perUserCallbackRedirect(ctx, h.store.ConfigStore, userMsg, false, origin, upstream), fasthttp.StatusFound)
 }
 
 // flowOrigin returns the dashboard page the flow under state started from and
-// its MCP client. A failed lookup is logged and returns no origin, which keeps
+// its upstream. A failed lookup is logged and returns no origin, which keeps
 // the default page.
-func (h *OAuthHandler) flowOrigin(ctx context.Context, state string) (origin, mcpClientID string) {
-	if state == "" || h.store.ConfigStore == nil {
-		return "", ""
+func (h *OAuthHandler) flowOrigin(ctx context.Context, state string) (origin string, upstream schemas.UpstreamRef) {
+	if state == "" || h.store == nil || h.store.ConfigStore == nil {
+		return "", upstream
 	}
 	flow, err := h.store.ConfigStore.GetOauthUserSessionByState(ctx, state)
 	if err != nil {
 		logger.Warn("[oauth] failed to look up where the oauth flow started: err=%v", err)
-		return "", ""
+		return "", upstream
 	}
 	if flow == nil {
-		return "", ""
+		return "", upstream
 	}
-	return flow.Origin, flow.MCPClientID
+	return flow.Origin, flow.Upstream()
 }
 
 // perUserCallbackRedirect picks the post-callback destination for a per-user
 // flow. A sign-in started from a known dashboard page (origin) returns there,
-// naming the MCP client and whether it succeeded; only the pages listed here
+// naming the upstream and whether it succeeded; only the pages listed here
 // are ever redirected to. The origin alone decides it, whatever session cookie
 // the callback carries: only connect records an origin, and connect needs a
 // signed-in user, so the flow was started from that page; the page asks for a
 // sign-in again if the session has ended meanwhile. Otherwise the visitor's
-// dashboard session decides: admins land back on the sessions list (full
-// chrome) with either ?completed=1 (success) or ?error=... (failure), and
+// dashboard session decides: admins land back on the upstream's connections
+// list (MCP sessions or Agent Gateway connections, full chrome) with either
+// ?completed=1 (success) or ?error=... (failure), and
 // anonymous temp-token visitors land on the public MinimalShell pages
-// (/auth-success or /auth-failed) which don't require a cookie. This mirrors
+// (/auth-success or /auth-failed, with kind=agent for an agent's sign-in)
+// which don't require a cookie. This mirrors
 // the model used by the temp-token-aware UI: keep admins in the dashboard,
 // route end users to chrome-less landings. Paths carry server.base_path so the
 // browser lands back under the proxy prefix.
-func perUserCallbackRedirect(ctx *fasthttp.RequestCtx, store configstore.ConfigStore, userMsg string, success bool, origin, mcpClientID string) string {
+func perUserCallbackRedirect(ctx *fasthttp.RequestCtx, store configstore.ConfigStore, userMsg string, success bool, origin string, upstream schemas.UpstreamRef) string {
+	homeTab, upstreamParam, connections, landingKind := "access", "&mcp_client_id=", "/workspace/mcp-sessions", ""
+	if upstream.Kind == schemas.UpstreamKindAgent {
+		upstreamParam, connections, landingKind = "&agent=", "/workspace/agent-gateway/connections", "kind=agent"
+	}
 	switch origin {
 	case configstoreTables.MCPOauthFlowOriginHome:
 		if success {
-			return lib.WithBasePath("/workspace/home?tab=access&sign_in=connected&mcp_client_id=" + url.QueryEscape(mcpClientID))
+			return lib.WithBasePath("/workspace/home?tab=" + homeTab + "&sign_in=connected" + upstreamParam + url.QueryEscape(upstream.ID))
 		}
-		return lib.WithBasePath("/workspace/home?tab=access&sign_in=failed&mcp_client_id=" + url.QueryEscape(mcpClientID) + "&error=" + url.QueryEscape(userMsg))
+		return lib.WithBasePath("/workspace/home?tab=" + homeTab + "&sign_in=failed" + upstreamParam + url.QueryEscape(upstream.ID) + "&error=" + url.QueryEscape(userMsg))
 	}
 	cookieToken := string(ctx.Request.Header.Cookie("token"))
 	authenticated := cookieToken != "" && validateSession(ctx, store, cookieToken)
 	if success {
 		if authenticated {
-			return lib.WithBasePath("/workspace/mcp-sessions?completed=1")
+			return lib.WithBasePath(connections + "?completed=1")
+		}
+		if landingKind != "" {
+			return lib.WithBasePath("/workspace/mcp-sessions/auth-success?" + landingKind)
 		}
 		return lib.WithBasePath("/workspace/mcp-sessions/auth-success")
 	}
 	if authenticated {
-		return lib.WithBasePath("/workspace/mcp-sessions?error=" + url.QueryEscape(userMsg))
+		return lib.WithBasePath(connections + "?error=" + url.QueryEscape(userMsg))
+	}
+	if landingKind != "" {
+		return lib.WithBasePath("/workspace/mcp-sessions/auth-failed?error=" + url.QueryEscape(userMsg) + "&" + landingKind)
 	}
 	return lib.WithBasePath("/workspace/mcp-sessions/auth-failed?error=" + url.QueryEscape(userMsg))
 }

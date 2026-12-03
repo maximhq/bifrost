@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -511,6 +513,70 @@ func TestHandleOAuthCallback_PerUserFlowFinishesInTheBrowserThatStartedIt(t *tes
 			assert.NotEqual(t, string(c.Value()), flow.BrowserBindingHash, "the value itself is not stored")
 		})
 		assert.Equal(t, 1, seen)
+	})
+}
+
+// An agent's sign-in completes through the same callback as an MCP client's: it is finished only
+// in the browser that started it, stores the caller's token for the agent, runs no MCP tool
+// discovery and lands on the agent's sign-in pages.
+func TestHandleOAuthCallback_AgentSignIn(t *testing.T) {
+	tokenEndpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"alice-agent-token","token_type":"Bearer","expires_in":3600}`))
+	}))
+	t.Cleanup(tokenEndpoint.Close)
+	setup := func(t *testing.T) (*OAuthHandler, configstore.ConfigStore) {
+		SetLogger(&mockLogger{})
+		store := newRealOAuth2Store(t)
+		provider := newTestOAuthProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+		// No MCP manager: an agent's sign-in must not reach MCP tool discovery.
+		h := &OAuthHandler{store: libtest.WithSettings(t, &lib.Config{ConfigStore: store, OAuthProvider: provider}, libtest.Settings{Client: &configstore.ClientConfig{}}), oauthProvider: provider}
+		ctx := bgCtx()
+		require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{
+			ID: "agent-cfg", ClientID: schemas.NewSecretVar("agent-app"), AuthorizeURL: "https://auth.example.com/authorize", TokenURL: tokenEndpoint.URL,
+			RedirectURI: "http://localhost:8080/api/oauth/callback", Status: "authorized",
+		}))
+		alice := "alice"
+		require.NoError(t, store.CreateOauthUserSession(ctx, &tables.TableMCPOauthFlow{
+			ID: "flow-1", UpstreamKind: schemas.UpstreamKindAgent, AgentName: "tasks", OauthConfigID: "agent-cfg", State: "state-1", CodeVerifier: "verifier",
+			RedirectURI: "http://localhost:8080/api/oauth/callback", FlowMode: string(schemas.MCPAuthModeUser), UserID: &alice, Status: "pending", ExpiresAt: time.Now().Add(time.Minute),
+		}))
+		return h, store
+	}
+	callback := func(t *testing.T, h *OAuthHandler, fromStartingBrowser bool) string {
+		var req fasthttp.Request
+		req.SetRequestURI("/api/oauth/callback?state=state-1&code=c")
+		if fromStartingBrowser {
+			bindCallbackToStartingBrowser(t, h, &req)
+		}
+		ctx := initCtx(&req)
+		h.handleOAuthCallback(ctx)
+		require.Equal(t, fasthttp.StatusFound, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+		location, err := url.Parse(string(ctx.Response.Header.Peek(fasthttp.HeaderLocation)))
+		require.NoError(t, err)
+		return location.RequestURI()
+	}
+
+	t.Run("the starting browser signs the caller in to the agent", func(t *testing.T) {
+		h, store := setup(t)
+		assert.Equal(t, "/workspace/mcp-sessions/auth-success?kind=agent", callback(t, h, true))
+		token, err := store.GetOauthUserTokenByMode(bgCtx(), schemas.MCPAuthModeUser, "alice", schemas.AgentRef("tasks"))
+		require.NoError(t, err)
+		require.NotNil(t, token, "the caller's token is stored for the agent")
+		mcpToken, err := store.GetOauthUserTokenByMode(bgCtx(), schemas.MCPAuthModeUser, "alice", schemas.MCPClientRef("tasks"))
+		require.NoError(t, err)
+		assert.Nil(t, mcpToken, "nothing is stored for an MCP client of the same name")
+	})
+	t.Run("another browser is turned away to the agent's failure page", func(t *testing.T) {
+		h, store := setup(t)
+		location, err := url.QueryUnescape(callback(t, h, false))
+		require.NoError(t, err)
+		assert.Contains(t, location, "different browser")
+		assert.Contains(t, location, "kind=agent")
+		flow, err := store.GetOauthUserSessionByState(bgCtx(), "state-1")
+		require.NoError(t, err)
+		require.NotNil(t, flow)
+		assert.Equal(t, "pending", flow.Status)
 	})
 }
 
