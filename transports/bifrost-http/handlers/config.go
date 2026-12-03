@@ -930,6 +930,12 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 	// No restart needed - ReloadClientConfigFromConfigStore calls CorsMiddleware.UpdateConfig,
 	// which atomically swaps in a fresh immutable snapshot carrying the new value.
 	updatedConfig.DumpErrorsInConsoleLogs = payload.ClientConfig.DumpErrorsInConsoleLogs
+	// Provider clients read the User-Agent when they are built (at startup), so a
+	// change takes a restart.
+	if payload.ClientConfig.DisableProviderUserAgent != currentConfig.DisableProviderUserAgent {
+		restartReasons = append(restartReasons, "Provider User-Agent")
+	}
+	updatedConfig.DisableProviderUserAgent = payload.ClientConfig.DisableProviderUserAgent
 
 	enforceAuthOnInference := currentConfig.EnforceAuthOnInference
 	if payload.ClientConfig.HasInferenceAuthSetting() {

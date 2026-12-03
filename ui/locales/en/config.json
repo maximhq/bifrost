@@ -35,6 +35,8 @@
 		"disableDbPingsHelp": "If enabled, the /health endpoint will skip database connectivity checks and return OK immediately.",
 		"dumpErrors": "Dump Errors in Console Logs",
 		"dumpErrorsHelp": "If enabled, full error details are written to the server console logs. Useful for debugging, but may be noisy in production.",
+		"providerUserAgent": "Send Bifrost User-Agent to Providers",
+		"providerUserAgentHelp": "If enabled, provider API requests carry a <code>bifrost/&lt;version&gt;</code> User-Agent so a provider can tell the traffic comes from Bifrost. If disabled, the HTTP library's default goes out instead. A provider that sets its own User-Agent keeps it. Requires a restart.",
 		"asyncJobTtl": "Async Job Result TTL (seconds)",
 		"asyncJobTtlHelp": "Default time-to-live for async job results in seconds. Results are automatically cleaned up after expiry.",
 		"bifrostUrl": "Bifrost URL",

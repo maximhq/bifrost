@@ -14,6 +14,7 @@ export const DefaultCoreConfig: CoreConfig = {
 	vk_rotation_cooldown: 0,
 	disable_db_pings_in_health: false,
 	dump_errors_in_console_logs: false,
+	disable_provider_user_agent: false,
 	log_retention_days: 365,
 	enforce_auth_on_inference: true,
 	dual_credential_conflict_behavior: "prefer_idp",

@@ -283,6 +283,9 @@ func (c *bedrockRealtimeConn) openStreamLocked() *schemas.BifrostError {
 	}
 	req.ContentLength = -1
 	providerUtils.SetExtraHeadersHTTP(c.reqCtx, req, c.provider.networkConfig.ExtraHeaders, nil)
+	// This stream is sent with realtimeClient.Do, not DoHTTPRequest, so it sets the
+	// provider User-Agent itself.
+	providerUtils.SetUserAgentHTTP(req)
 	req.Header.Set("Content-Type", "application/vnd.amazon.eventstream")
 	req.Header.Set("X-Amz-Content-Sha256", sonicStreamingPayloadHash)
 	creds, credErr := c.credentials()

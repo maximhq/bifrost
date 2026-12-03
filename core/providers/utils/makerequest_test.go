@@ -9,14 +9,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
 
+	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -1164,170 +1163,248 @@ func TestSetExtraHeaders_ResolvesSecretVarValues(t *testing.T) {
 	}
 }
 
-// TestUserAgent_DefaultAndPreserved checks the header format,
-// `<product>/<version> <lang>/<version>`, while leaving every deliberate
-// choice alone: a provider header (GitHub Copilot needs its own), a
-// fasthttp.Client.Name, and a client that opted out of a default.
-func TestUserAgent_DefaultAndPreserved(t *testing.T) {
-	previous := BifrostVersion
-	BifrostVersion = "v9.9.9"
-	t.Cleanup(func() { BifrostVersion = previous })
+// setProviderUserAgentForTest sets the provider User-Agent for one test and restores
+// the default afterwards.
+func setProviderUserAgentForTest(t testing.TB, version string, enabled bool) {
+	t.Helper()
+	network.SetProviderUserAgent(version, enabled)
+	t.Cleanup(func() { network.SetProviderUserAgent("dev", true) })
+}
 
-	want := "bifrost/v9.9.9 Go/" + strings.TrimPrefix(runtime.Version(), "go")
+// fasthttpUserAgentServer starts a fasthttp server on loopback that records the
+// User-Agent of the last request, and returns its URL.
+func fasthttpUserAgentServer(t *testing.T, got *string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		*got = string(ctx.Request.Header.Peek("User-Agent"))
+	}}
+	go server.Serve(ln) //nolint:errcheck
+	t.Cleanup(func() { _ = server.Shutdown() })
+	return "http://" + ln.Addr().String() + "/v1/chat/completions"
+}
 
-	capture := func(t *testing.T, client *fasthttp.Client, setCallerValue bool) string {
+// netHTTPUserAgentServer starts an httptest server that records the User-Agent of
+// the last request.
+func netHTTPUserAgentServer(t *testing.T, got *string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*got = r.Header.Get("User-Agent")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestProviderUserAgent checks that provider clients send bifrost/<version> when a
+// request has no User-Agent of its own, and leave every deliberate choice alone: a
+// value the provider sets per request (GitHub Copilot needs its own), a client Name,
+// and a client that opted out of a default. With the setting off, nothing changes.
+func TestProviderUserAgent(t *testing.T) {
+	const want = "bifrost/v9.9.9"
+
+	// sendFasthttp builds the client the way providers do (ConfigureDialer), unless
+	// the case built it already, and sends one request with MakeRequestWithContext.
+	sendFasthttp := func(t *testing.T, client *fasthttp.Client, callerValue string, streaming bool) string {
 		t.Helper()
 		var got string
-		ln := fasthttputil.NewInmemoryListener()
-		server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
-			got = string(ctx.Request.Header.Peek("User-Agent"))
-		}}
-		go server.Serve(ln) //nolint:errcheck
-		defer ln.Close()
-
-		client.Dial = func(string) (net.Conn, error) { return ln.Dial() }
+		uri := fasthttpUserAgentServer(t, &got)
+		client = ConfigureDialer(client, false)
+		if streaming {
+			client = BuildStreamingClient(client)
+		}
 		req := fasthttp.AcquireRequest()
 		resp := fasthttp.AcquireResponse()
 		defer fasthttp.ReleaseRequest(req)
 		defer fasthttp.ReleaseResponse(resp)
-		req.SetRequestURI("http://test.local/v1/chat/completions")
-		req.Header.SetMethod("POST")
-		if setCallerValue {
-			req.Header.Set("User-Agent", "caller-app/1.0")
+		req.SetRequestURI(uri)
+		req.Header.SetMethod(http.MethodPost)
+		if callerValue != "" {
+			req.Header.Set("User-Agent", callerValue)
 		}
-
 		_, bifrostErr, wait := MakeRequestWithContext(context.Background(), client, req, resp)
-		if bifrostErr != nil {
-			t.Fatalf("request failed: %v", bifrostErr)
-		}
 		wait()
+		if bifrostErr != nil {
+			t.Fatalf("request failed: %v", bifrostErr.Error)
+		}
 		return got
 	}
 
-	t.Run("fasthttp default", func(t *testing.T) {
-		if got := capture(t, &fasthttp.Client{}, false); got != want {
-			t.Errorf("User-Agent = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("fasthttp caller value preserved", func(t *testing.T) {
-		if got := capture(t, &fasthttp.Client{}, true); got != "caller-app/1.0" {
-			t.Errorf("User-Agent = %q, want %q (a deliberate value must be preserved)", got, "caller-app/1.0")
-		}
-	})
-
-	// fasthttp applies Client.Name only when the request header is empty, so the
-	// helper must not fill the header first.
-	t.Run("fasthttp client name preserved", func(t *testing.T) {
-		if got := capture(t, &fasthttp.Client{Name: "provider-sdk/1.0"}, false); got != "provider-sdk/1.0" {
-			t.Errorf("User-Agent = %q, want %q (Client.Name must be preserved)", got, "provider-sdk/1.0")
-		}
-	})
-
-	// NoDefaultUserAgentHeader means the caller wants no default at all.
-	t.Run("fasthttp no default user agent", func(t *testing.T) {
-		if got := capture(t, &fasthttp.Client{NoDefaultUserAgentHeader: true}, false); got != "" {
-			t.Errorf("User-Agent = %q, want no header", got)
-		}
-	})
-
-	t.Run("net/http default", func(t *testing.T) {
+	// sendNetHTTP sends req to the test server with DoHTTPRequest.
+	sendNetHTTP := func(t *testing.T, edit func(*http.Request) *http.Request) string {
+		t.Helper()
 		var got string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			got = r.Header.Get("User-Agent")
-			w.WriteHeader(200)
-		}))
-		defer srv.Close()
-
-		req, err := http.NewRequestWithContext(context.Background(), "POST", srv.URL, nil)
+		srv := netHTTPUserAgentServer(t, &got)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL, nil)
 		if err != nil {
 			t.Fatalf("new request: %v", err)
 		}
+		if edit != nil {
+			req = edit(req)
+		}
 		resp, err := DoHTTPRequest(srv.Client(), req)
 		if err != nil {
 			t.Fatalf("request failed: %v", err)
 		}
 		resp.Body.Close()
-		if got != want {
-			t.Errorf("User-Agent = %q, want %q", got, want)
+		return got
+	}
+
+	t.Run("enabled", func(t *testing.T) {
+		setProviderUserAgentForTest(t, "v9.9.9", true)
+
+		fasthttpCases := []struct {
+			name        string
+			client      *fasthttp.Client
+			callerValue string
+			streaming   bool
+			want        string
+		}{
+			{name: "fasthttp default", client: &fasthttp.Client{}, want: want},
+			{name: "fasthttp streaming client", client: &fasthttp.Client{}, streaming: true, want: want},
+			{name: "fasthttp caller value preserved", client: &fasthttp.Client{}, callerValue: "caller-app/1.0", want: "caller-app/1.0"},
+			{name: "fasthttp client name preserved", client: &fasthttp.Client{Name: "provider-sdk/1.0"}, want: "provider-sdk/1.0"},
+			{name: "fasthttp no default user agent", client: &fasthttp.Client{NoDefaultUserAgentHeader: true}, want: ""},
+		}
+		for _, tc := range fasthttpCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := sendFasthttp(t, tc.client, tc.callerValue, tc.streaming); got != tc.want {
+					t.Errorf("User-Agent = %q, want %q", got, tc.want)
+				}
+			})
+		}
+
+		netHTTPCases := []struct {
+			name string
+			edit func(*http.Request) *http.Request
+			want string
+		}{
+			{name: "net/http default", want: want},
+			{name: "net/http caller value preserved", edit: func(r *http.Request) *http.Request {
+				r.Header.Set("User-Agent", "caller-app/1.0")
+				return r
+			}, want: "caller-app/1.0"},
+			// net/http omits the header when the value is empty, so an explicit
+			// empty value is a deliberate opt-out.
+			{name: "net/http empty value preserved", edit: func(r *http.Request) *http.Request {
+				r.Header.Set("User-Agent", "")
+				return r
+			}, want: ""},
+			// DoHTTPRequest is exported, so a caller can pass a struct-literal
+			// request whose Header is nil.
+			{name: "net/http nil header", edit: func(r *http.Request) *http.Request {
+				return (&http.Request{Method: r.Method, URL: r.URL}).WithContext(r.Context())
+			}, want: want},
+		}
+		for _, tc := range netHTTPCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := sendNetHTTP(t, tc.edit); got != tc.want {
+					t.Errorf("User-Agent = %q, want %q", got, tc.want)
+				}
+			})
 		}
 	})
 
-	t.Run("net/http caller value preserved", func(t *testing.T) {
-		var got string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			got = r.Header.Get("User-Agent")
-			w.WriteHeader(200)
-		}))
-		defer srv.Close()
+	// With disable_provider_user_agent set, the HTTP libraries' own defaults go out.
+	t.Run("disabled", func(t *testing.T) {
+		setProviderUserAgentForTest(t, "v9.9.9", false)
 
-		req, err := http.NewRequestWithContext(context.Background(), "POST", srv.URL, nil)
-		if err != nil {
-			t.Fatalf("new request: %v", err)
+		if got := sendFasthttp(t, &fasthttp.Client{}, "", false); got != "fasthttp" {
+			t.Errorf("fasthttp User-Agent = %q, want the library default %q", got, "fasthttp")
 		}
-		req.Header.Set("User-Agent", "caller-app/1.0")
-		resp, err := DoHTTPRequest(srv.Client(), req)
-		if err != nil {
-			t.Fatalf("request failed: %v", err)
-		}
-		resp.Body.Close()
-		if got != "caller-app/1.0" {
-			t.Errorf("User-Agent = %q, want %q (a deliberate value must be preserved)", got, "caller-app/1.0")
+		if got := sendNetHTTP(t, nil); got != netHTTPDefaultUserAgent {
+			t.Errorf("net/http User-Agent = %q, want the library default %q", got, netHTTPDefaultUserAgent)
 		}
 	})
 
-	// net/http omits the header when the value is empty, so an explicit empty
-	// value is a deliberate opt-out and must survive.
-	t.Run("net/http empty value preserved", func(t *testing.T) {
-		var got string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			got = r.Header.Get("User-Agent")
-			w.WriteHeader(200)
-		}))
-		defer srv.Close()
-
-		req, err := http.NewRequestWithContext(context.Background(), "POST", srv.URL, nil)
-		if err != nil {
-			t.Fatalf("new request: %v", err)
-		}
-		req.Header.Set("User-Agent", "")
-		resp, err := DoHTTPRequest(srv.Client(), req)
-		if err != nil {
-			t.Fatalf("request failed: %v", err)
-		}
-		resp.Body.Close()
-		if got != "" {
-			t.Errorf("User-Agent = %q, want no header", got)
+	// A client built while the setting was on keeps its Name: the value is read when
+	// provider clients are built, and changing it takes a restart.
+	t.Run("read when the client is built", func(t *testing.T) {
+		setProviderUserAgentForTest(t, "v9.9.9", true)
+		client := ConfigureDialer(&fasthttp.Client{}, false)
+		network.SetProviderUserAgent("v9.9.9", false)
+		if client.Name != want {
+			t.Errorf("client.Name = %q, want %q", client.Name, want)
 		}
 	})
+}
 
-	// DoHTTPRequest is exported, so a caller can hand it a struct-literal request
-	// whose Header is nil. http.Client would initialize that map later; the
-	// helper must not panic before it gets there.
-	t.Run("net/http nil header", func(t *testing.T) {
-		var got string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			got = r.Header.Get("User-Agent")
-			w.WriteHeader(200)
-		}))
-		defer srv.Close()
+// BenchmarkProviderUserAgent measures a provider request on each egress path:
+// MakeRequestWithContext on a client built by ConfigureDialer, and DoHTTPRequest.
+func BenchmarkProviderUserAgent(b *testing.B) {
+	for _, enabled := range []bool{true, false} {
+		name := "on"
+		if !enabled {
+			name = "off"
+		}
+		b.Run("fasthttp/"+name, func(b *testing.B) {
+			setProviderUserAgentForTest(b, "v9.9.9", enabled)
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				b.Fatalf("listen: %v", err)
+			}
+			server := &fasthttp.Server{Handler: func(*fasthttp.RequestCtx) {}}
+			go server.Serve(ln) //nolint:errcheck
+			b.Cleanup(func() { _ = server.Shutdown() })
+			client := ConfigureDialer(&fasthttp.Client{}, false)
+			uri := "http://" + ln.Addr().String() + "/v1/chat/completions"
+			req := fasthttp.AcquireRequest()
+			resp := fasthttp.AcquireResponse()
+			defer fasthttp.ReleaseRequest(req)
+			defer fasthttp.ReleaseResponse(resp)
+			ctx := context.Background()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				req.Reset()
+				req.SetRequestURI(uri)
+				req.Header.SetMethod(http.MethodPost)
+				_, bifrostErr, wait := MakeRequestWithContext(ctx, client, req, resp)
+				wait()
+				if bifrostErr != nil {
+					b.Fatalf("request failed: %v", bifrostErr.Error)
+				}
+			}
+		})
+		b.Run("nethttp/"+name, func(b *testing.B) {
+			setProviderUserAgentForTest(b, "v9.9.9", enabled)
+			srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			b.Cleanup(srv.Close)
+			client := srv.Client()
+			ctx := context.Background()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, nil)
+				if err != nil {
+					b.Fatalf("new request: %v", err)
+				}
+				resp, err := DoHTTPRequest(client, req)
+				if err != nil {
+					b.Fatalf("request failed: %v", err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		})
+	}
+}
 
-		u, err := url.Parse(srv.URL)
-		if err != nil {
-			t.Fatalf("parse url: %v", err)
-		}
-		req := &http.Request{Method: "POST", URL: u}
-		if req.Header != nil {
-			t.Fatalf("precondition: Header should be nil")
-		}
-
-		resp, err := DoHTTPRequest(srv.Client(), req)
-		if err != nil {
-			t.Fatalf("request failed: %v", err)
-		}
-		resp.Body.Close()
-		if got != want {
-			t.Errorf("User-Agent = %q, want %q", got, want)
-		}
-	})
+// BenchmarkProviderUserAgentPerRequest measures only the User-Agent work each request
+// does. A fasthttp client carries the value as Client.Name from when it is built, so
+// that path does none; net/http requests go through SetUserAgentHTTP.
+func BenchmarkProviderUserAgentPerRequest(b *testing.B) {
+	setProviderUserAgentForTest(b, "v9.9.9", true)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://test.local/v1/chat/completions", nil)
+	if err != nil {
+		b.Fatalf("new request: %v", err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		delete(req.Header, "User-Agent")
+		SetUserAgentHTTP(req)
+	}
 }
