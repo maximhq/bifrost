@@ -1065,7 +1065,7 @@ DecisionProbeError:
   properties:
     status_code:
       type: integer
-      description: HTTP status the request failed with
+      description: Status code of the failed probe, not of this HTTP response (which is 200). The provider's HTTP status when the call to it failed, or 502 when Bifrost found the answer unusable (a refusal or a missing or out-of-range probability)
     type:
       type: string
       description: Error type reported by the provider or Bifrost
