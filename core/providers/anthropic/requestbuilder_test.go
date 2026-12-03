@@ -4339,8 +4339,9 @@ func testThinkingBlockBindingRequestBuilders(t *testing.T, model string) {
 						t.Fatalf("build: %v", err)
 					}
 					sentType := providerUtils.GetJSONField(out, "thinking.type").String()
-					want := provider == schemas.Anthropic && (sentType == "adaptive" || sentType == "enabled")
-					if thinkingType != "disabled" && provider == schemas.Anthropic && !want {
+					takesBinding := provider == schemas.Anthropic || provider == schemas.Azure || provider == schemas.Vertex || provider == schemas.BedrockMantle || provider == schemas.Bedrock
+					want := takesBinding && (sentType == "adaptive" || sentType == "enabled")
+					if thinkingType != "disabled" && takesBinding && !want {
 						t.Fatalf("thinking mode lost: thinking.type = %q; body=%s", sentType, out)
 					}
 					got := providerUtils.GetJSONField(out, "thinking.block_binding")
@@ -4407,7 +4408,7 @@ func TestThinkingBlockBindingPassthroughExtraParamsDerivesBeta(t *testing.T) {
 	const model = "claude-sonnet-4-6"
 	thinking := map[string]interface{}{"type": "adaptive", "block_binding": map[string]interface{}{"prefix_mismatch_behavior": "drop_block"}}
 	chatInput := []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: new("hi")}}}
-	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Vertex} {
+	for _, provider := range []schemas.ModelProvider{schemas.Anthropic, schemas.Vertex, schemas.Bedrock, schemas.DeepSeek} {
 		for _, route := range []string{"chat", "chat-explicit-reasoning", "responses"} {
 			t.Run(fmt.Sprintf("%s/%s", provider, route), func(t *testing.T) {
 				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
@@ -4432,7 +4433,7 @@ func TestThinkingBlockBindingPassthroughExtraParamsDerivesBeta(t *testing.T) {
 				if got := providerUtils.GetJSONField(out, "thinking.block_binding.prefix_mismatch_behavior").String(); got != "drop_block" {
 					t.Fatalf("passthrough did not merge thinking.block_binding; body=%s", out)
 				}
-				want := provider == schemas.Anthropic
+				want := provider != schemas.DeepSeek
 				betas := FilterBetaHeadersForProvider(MergeBetaHeaders(ctx, nil), provider)
 				if slices.Contains(betas, AnthropicThinkingBindingControlsBetaHeader) != want {
 					t.Errorf("beta %s present = %v, want %v (betas: %v); body=%s", AnthropicThinkingBindingControlsBetaHeader, !want, want, betas, out)

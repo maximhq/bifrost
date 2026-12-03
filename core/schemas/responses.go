@@ -282,6 +282,7 @@ type BifrostResponsesResponse struct {
 	ToolUsage            *ToolUsage                          `json:"tool_usage,omitempty"` // Top-level like OpenAI; Usage.ToolUsage mirrors it for pricing and logging
 	ExtraFields          BifrostResponseExtraFields          `json:"extra_fields,omitzero"`
 	ProviderExtraFields  map[string]interface{}              `json:"provider_extra_fields,omitempty"`
+	InputTransformations *[]InputTransformation              `json:"input_transformations,omitempty"`
 	ProviderJob          *BifrostPassthroughJob              `json:"-"` // a stored run (Gemini Interaction) this response reports on, settled once by job accounting
 
 	// Perplexity-specific fields
@@ -296,6 +297,17 @@ type BifrostResponsesResponse struct {
 // divergence point. A nil *CacheDiagnostics means no divergence / not requested.
 type CacheDiagnostics struct {
 	CacheMissReason *CacheMissReason `json:"cache_miss_reason"`
+}
+
+// InputTransformation is one entry of Anthropic's input_transformations
+// (thinking-binding-controls-2026-08-01): a thinking block the API dropped, or let
+// through, instead of rejecting the request. Path is the block's place as sent.
+// BifrostResponsesResponse carries it for the Anthropic egress only: WithDefaults
+// does not copy it, so OpenAI-shaped surfaces never see it.
+type InputTransformation struct {
+	Type   string `json:"type"`
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
 // CacheMissReason identifies the first cache-prefix divergence point. The

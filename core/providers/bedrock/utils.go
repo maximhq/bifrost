@@ -1693,6 +1693,26 @@ func applyBedrockThinkingDisplayUpdates(bedrockReq *BedrockConverseRequest, caps
 	thinkingConfig["display"] = "omitted"
 }
 
+// applyBedrockThinkingBlockBinding attaches the caller's thinking.block_binding to a Converse
+// thinking config that can carry it (adaptive or enabled), with its beta in
+// additionalModelRequestFields.anthropic_beta, where Bedrock's edge leaves it for the model.
+// Converse honors the setting but returns no input_transformations.
+func applyBedrockThinkingBlockBinding(fields *schemas.OrderedMap, binding *anthropic.AnthropicThinkingBlockBinding) {
+	if fields == nil || binding == nil || binding.PrefixMismatchBehavior == nil || !anthropic.ProviderFeatures[schemas.Bedrock].ThinkingBinding {
+		return
+	}
+	raw, ok := fields.Get("thinking")
+	if !ok {
+		return
+	}
+	thinking, ok := raw.(map[string]any)
+	if !ok || (thinking["type"] != "adaptive" && thinking["type"] != "enabled") {
+		return
+	}
+	thinking["block_binding"] = map[string]any{"prefix_mismatch_behavior": *binding.PrefixMismatchBehavior}
+	appendAnthropicBetaToFields(fields, anthropic.AnthropicThinkingBindingControlsBetaHeader)
+}
+
 // applyBedrockFineGrainedToolStreaming opts a Claude Converse request into
 // fine-grained tool streaming. Without it Claude emits tool input one complete
 // JSON value at a time, so a long argument arrives as one burst after a long
