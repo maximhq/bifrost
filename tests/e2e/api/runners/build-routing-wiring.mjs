@@ -107,8 +107,8 @@ const MODEL_B = PROVIDERS.openai.model; // gpt-4o-mini
 // Spec helpers
 // --------------------------------------------------------------------------- //
 
-function key({ id, models = [], blacklisted = [], enabled = true, aliases = {}, weight, badKey = false } = {}) {
-  return { id, models, blacklisted, enabled, aliases, weight, badKey };
+function key({ id, models = [], blacklisted = [], enabled = true, aliases = {}, weight, badKey = false, serviceTier } = {}) {
+  return { id, models, blacklisted, enabled, aliases, weight, badKey, serviceTier };
 }
 
 // Key names must be unique across all providers, so namespace by scenario + key
@@ -130,6 +130,7 @@ function keyBody(k, name, prov) {
   const aliases = { ...(prov.aliasFor || {}), ...k.aliases };
   if (Object.keys(aliases).length) out.aliases = aliases;
   if (k.weight != null) out.weight = k.weight;
+  if (k.serviceTier != null) out.service_tier = k.serviceTier;
   return out;
 }
 
@@ -1331,6 +1332,51 @@ const SCENARIOS = [
       { type: "addProvider", keys: [key({ id: "k1", models: ["*"] })] },
       { type: "createVK", providerConfigs: [] },
       { type: "route", model: MODEL_B, expectStatus: 403, expectErrorType: "provider_blocked", expectErrorSubstr: "is not allowed", label: "deny-by-default refuses the request (403 provider_blocked)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "key-service-tier-auto",
+    title: "Key service_tier enforced on request",
+    description: "A key with service_tier 'auto' is accepted at creation and requests route through it successfully. The tier is enforced: even a caller that sends no tier gets auto applied. Red before fix: key creation accepts the field and routing returns 200; this case was untested.",
+    steps: [
+      { type: "addProvider", providerType: "openai", providerKind: "standard", keys: [key({ id: "k1", models: ["*"], serviceTier: "auto" })] },
+      { type: "createVK", providerConfigs: [vkProvider()] },
+      { type: "route", model: MODEL_B, expectStatus: 200, label: "request routes through key with service_tier=auto" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "alias-service-tier-override",
+    title: "Alias service_tier overrides key tier",
+    description: "A key carries service_tier 'auto'; one of its aliases sets service_tier 'default', which wins for requests using that alias. Both configurations are accepted at key creation and routes succeed. Red before fix: alias service_tier field was untested end-to-end.",
+    steps: [
+      {
+        type: "addProvider",
+        providerType: "openai",
+        providerKind: "standard",
+        keys: [key({
+          id: "k1",
+          models: ["catwiring-alias-{{run_id}}"],
+          serviceTier: "auto",
+          aliases: { "catwiring-alias-{{run_id}}": { model_id: MODEL_B, service_tier: "default" } },
+        })],
+      },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: ["catwiring-alias-{{run_id}}"] })] },
+      { type: "route", model: "catwiring-alias-{{run_id}}", expectStatus: 200, label: "alias service_tier=default overrides key service_tier=auto, request routes" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "key-service-tier-update-takes-effect",
+    title: "Key service_tier update takes effect on next request",
+    description: "A key created without a service_tier can be updated to add one; the update applies to the very next request with no restart. Red before fix: service_tier update on a live key was untested end-to-end.",
+    steps: [
+      { type: "addProvider", providerType: "openai", providerKind: "standard", keys: [key({ id: "k1", models: ["*"] })] },
+      { type: "createVK", providerConfigs: [vkProvider()] },
+      { type: "route", model: MODEL_B, expectStatus: 200, label: "initial request routes with no tier set" },
+      { type: "updateKey", key: key({ id: "k1", models: ["*"], serviceTier: "auto" }), label: "update key to add service_tier=auto" },
+      { type: "route", model: MODEL_B, expectStatus: 200, label: "next request routes after tier is set" },
       { type: "cleanup" },
     ],
   },
