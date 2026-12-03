@@ -50,6 +50,7 @@ The card's requirements select the request authentication fields. Fill in the cr
 
 - **Configure manually** lets you override an inaccurate card or choose a different authentication setup. Use **TLS and certificates** for a private CA or mutual TLS.
 - **Token exchange** (Bifrost Enterprise) calls the agent as each caller with a token your identity provider issues for the agent. See [Call the agent as the caller](./authentication#call-the-agent-as-the-caller-token-exchange).
+- **OAuth (each caller signs in)** has each caller sign in once at the agent's own authorization server, and sends the agent that caller's token. The card selects it when it advertises an OAuth authorization-code flow or OpenID Connect. See [Each caller signs in](./authentication#each-caller-signs-in-per-user-oauth).
 - **Forward Bifrost authentication** passes the caller's credentials to agents that use Bifrost for LLM or MCP calls. Enable it and configure your agent to reuse those credentials on its model and tool requests to preserve caller attribution.
 
 The [authentication guide](./authentication) explains auto-selection, overrides, and what happens when two credentials use the same header.

@@ -122,7 +122,7 @@ Controls the worker pool, logging pipeline, security, and SDK shims. All fields 
 | `mcp_oauth_client_uri` | string | - | HTTPS URL of the website shown with that name; when unset, Bifrost's own public URL is used |
 | `mcp_oauth_logo_uri` | string | - | HTTPS URL of the logo shown with that name; when unset, no logo is sent |
 | `a2a_private_allowlist` | array of strings | `[]` | Private hosts, IPs, or CIDRs permitted for Agent Gateway card, OAuth, and runtime connections; link-local and metadata addresses stay blocked |
-| `a2a_external_client_url` | string or secret reference | - | Public base URL required for Agent Gateway protocol operations; management remains available when unset |
+| `a2a_external_client_url` | string or secret reference | - | Public base URL required for Agent Gateway protocol operations; management remains available when unset. Agents with `per_user_oauth` runtime auth also send callers back to `<a2a_external_client_url>/api/oauth/callback` after they sign in |
 | `skills_external_client_url` | string or secret reference | - | Public base URL required for skills marketplace registration and serving; skill management and downloads remain available when unset |
 
 Full documentation: [Client Configuration](/deployment-guides/config-json/client).
@@ -142,10 +142,10 @@ Declare A2A registrations in the top-level `agents` array. Registrations are rec
 | `credential_origins` | array of strings | `[]` | Up to 32 unique additional runtime origins. Include scheme and optional port, without a path, userinfo, query, or fragment. The card origin is automatically permitted. |
 | `allowed_caller_headers` | array of strings | `["*"]` | Caller headers forwarded to the agent: header names or `regex:<pattern>` entries, `["*"]` for all, `[]` for none. See [caller headers](/features/agent-gateway/authentication#choose-which-caller-headers-reach-the-agent). |
 | `denied_caller_headers` | array of strings | `[]` | Caller headers never forwarded, even when allowed. `["*"]` blocks every caller header. |
-| `discovery_auth` | object | None | Authentication and TLS settings for card discovery. `type` is `none`, `headers`, or `oauth`; `token_exchange` is not accepted here. |
-| `runtime_auth` | object | None | Authentication and TLS settings for runtime requests. `type` is `none`, `headers`, `oauth`, or `token_exchange` (Bifrost Enterprise) with a `token_exchange` block of the same shape as an MCP client's; see [token exchange for agents](/features/agent-gateway/authentication#call-the-agent-as-the-caller-token-exchange). |
+| `discovery_auth` | object | None | Authentication and TLS settings for card discovery. `type` is `none`, `headers`, or `oauth`; `token_exchange` and `per_user_oauth` are not accepted here. |
+| `runtime_auth` | object | None | Authentication and TLS settings for runtime requests. `type` is `none`, `headers`, `oauth`, `token_exchange` or `per_user_oauth`. `token_exchange` (Bifrost Enterprise) takes a `token_exchange` block of the same shape as an MCP client's; see [token exchange for agents](/features/agent-gateway/authentication#call-the-agent-as-the-caller-token-exchange). `per_user_oauth` sends each caller's own token after they sign in at the agent's authorization server; its optional `per_user_oauth` block takes `authorization_server_metadata_url`, `authorize_url`, `token_url`, `registration_url`, `client_id`, `client_secret` (needs `client_id`), `scopes`, `resource` and `use_client_metadata_document` (not with `client_id`); see [per-user OAuth for agents](/features/agent-gateway/authentication#each-caller-signs-in-per-user-oauth). |
 | `forward_accepted_credential` | boolean | `false` | Forward the accepted caller credential to the agent. |
-| `forward_accepted_credential_overrides_auth` | boolean | `false` | Prefer the forwarded credential on a header collision. Not allowed with `runtime_auth.type` `token_exchange`. |
+| `forward_accepted_credential_overrides_auth` | boolean | `false` | Prefer the forwarded credential on a header collision. Not allowed with `runtime_auth.type` `token_exchange` or `per_user_oauth`. |
 | `virtual_key_ids` | array of strings | `[]` | Exact set of virtual keys granted access to this registration. |
 
 For a card at `https://cards.example.com/.well-known/agent-card.json` advertising `https://research.internal:9000`, configure both the network permission and the additional origin:
