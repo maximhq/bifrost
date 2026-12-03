@@ -373289,7 +373289,7 @@
     },
     {
       "name": "418. Custom provider boolean schema nodes (boolean-schema-nodes) (#9025 / PR #10276)",
-      "description": "Offline HTTP route coverage for custom_provider_config.boolean_schema_nodes_unsupported. Each row creates and deletes an OpenAI-base custom provider and a dummy key through /api/providers, then dispatches its main request through /v1/chat/completions or /v1/responses. The flagged, explicit-false and omitted-flag providers each cover streaming and non-streaming calls. Assertions inspect the serialized outbound extra_fields.raw_request, including the terminal SSE frame, rather than the submitted client body. Start runners/provider-error-fixture.mjs and an isolated gateway with provider_config/provider-error-fixture.config.json, and set the Postman variable providerErrorFixture to 1 (newman --env-var providerErrorFixture=1, or an environment file passed as ENV_FILE=<path> to make run-provider-harness-test; a bare make argument providerErrorFixture=1 is not forwarded); every row is skipped otherwise. No upstream credentials are needed. Select this whole folder with compat off. Set baseUrl to the isolated gateway and optionally providerErrorFixtureUrl (default http://127.0.0.1:8791); setupToken is required only when the management API uses the setup lock. With providerErrorFixture=1 set, missing prerequisites fail these rows rather than skipping coverage.",
+      "description": "Offline HTTP route coverage for custom_provider_config.boolean_schema_nodes_unsupported. Each row creates and deletes an OpenAI-base custom provider and a dummy key through /api/providers, then dispatches its main request through /v1/chat/completions or /v1/responses. The flagged, explicit-false and omitted-flag providers each cover streaming and non-streaming calls. Assertions inspect the serialized outbound extra_fields.raw_request, taken from the terminal SSE frame on streams, rather than the submitted client body. Start runners/provider-error-fixture.mjs and an isolated gateway with provider_config/provider-error-fixture.config.json, and set the Postman variable providerErrorFixture to 1 (newman --env-var providerErrorFixture=1, an environment file passed as ENV_FILE=<path> to make run-provider-harness-test, or make with providerErrorFixture=1 or PROVIDER_ERROR_FIXTURE=1, both forwarded as the Newman variable providerErrorFixture=1); every row is skipped otherwise. No upstream credentials are needed. Select this whole folder with compat off. Set baseUrl to the isolated gateway and optionally providerErrorFixtureUrl (default http://127.0.0.1:8791). When the management API uses the setup lock, set the Postman variable setupToken for the row scripts and, for make, also export BIFROST_E2E_SETUP_TOKEN (or BIFROST_SETUP_TOKEN) in the shell: the make preflight that enables raw-request echo runs before Newman and reads only those. With providerErrorFixture=1 set, missing prerequisites fail these rows rather than skipping coverage.",
       "event": [
         {
           "listen": "prerequest",
@@ -373360,9 +373360,11 @@
               "    if (!data || data === '[DONE]') { return; }",
               "    var frame; try { frame = JSON.parse(data); } catch (e) { return; }",
               "    frames.push(frame);",
-              "    var extra = frame.extra_fields || (frame.response || {}).extra_fields || {};",
-              "    if (extra.raw_request) { rr = extra.raw_request; }",
               "  });",
+              "  // The outbound request rides on the terminal frame: response.completed on Responses, the last JSON chunk on Chat.",
+              "  var terminalFrame = responses ? frames.filter(function (f) { return f.type === 'response.completed'; }).pop() : frames[frames.length - 1];",
+              "  var terminalExtra = terminalFrame ? (terminalFrame.extra_fields || (terminalFrame.response || {}).extra_fields || {}) : {};",
+              "  rr = terminalExtra.raw_request || null;",
               "  pm.test('stream is SSE and reaches its terminal event with text', function () {",
               "    pm.expect(pm.response.headers.get('content-type') || '').to.include('text/event-stream');",
               "    if (responses) {",
@@ -373417,6 +373419,9 @@
               "  var tools = JSON.parse(JSON.stringify(sent.tools));",
               "  if (responses) { tools[0].parameters = expected; } else { tools[0].function.parameters = expected; }",
               "  pm.expect(rr.tools).to.eql(tools);",
+              "  // eql ignores key order, so compare the parameters' key order at every depth as well.",
+              "  var keyOrder = function (v) { if (Array.isArray(v)) { return v.map(keyOrder); } if (v && typeof v === 'object') { return Object.keys(v).map(function (k) { return [k, keyOrder(v[k])]; }); } return null; };",
+              "  pm.expect(JSON.stringify(keyOrder(actual)), 'parameter key order').to.equal(JSON.stringify(keyOrder(expected)));",
               "});",
               "pm.test('store follows the fixture catalog capability on each endpoint', function () {",
               "  if (responses) {",
