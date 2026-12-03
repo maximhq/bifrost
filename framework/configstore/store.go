@@ -189,6 +189,17 @@ type CustomersQueryParams struct {
 	Search string
 }
 
+// AgentOauthConnectionsFilter narrows ListAgentOauthConnections; empty fields
+// match everything. Statuses match connection statuses, and "pending" selects
+// sign-ins in progress.
+type AgentOauthConnectionsFilter struct {
+	AgentNames    []string
+	AuthModes     []string // user or vk
+	UserIDs       []string
+	VirtualKeyIDs []string
+	Statuses      []string
+}
+
 // MCPSessionsFilterParams is the filter set shared across the four
 // MCP-sessions list methods (oauth tokens, pending oauth sessions,
 // per-user header credentials, pending per-user header flows).
@@ -456,6 +467,13 @@ type ConfigStore interface {
 	// per-user sign-in, refusing with ErrAgentSettingsChanged when the agent no
 	// longer has the card URL and per_user_oauth settings it was prepared from.
 	CreateAgentOauthClient(ctx context.Context, name, agentCardURL string, settings *schemas.AgentPerUserOAuth, client *tables.TableOauthConfig) error
+	// ResetAgentOauthClient deletes a per_user_oauth agent's prepared client
+	// and pending sign-ins and marks its connections needs_reauth, so the next
+	// sign-in prepares the client again. ErrNotFound when no such agent exists.
+	ResetAgentOauthClient(ctx context.Context, name string) error
+	// ListAgentOauthConnections returns the agent connections matching filter
+	// and the pending sign-ins of bindings without a connection yet, newest first.
+	ListAgentOauthConnections(ctx context.Context, filter AgentOauthConnectionsFilter) ([]tables.TableMCPOauthToken, []tables.TableMCPOauthFlow, error)
 
 	// Agent Gateway push relay persistence, mirroring agent.PushStore for the
 	// same wrapper-forwarding reason as the registration CRUD above.

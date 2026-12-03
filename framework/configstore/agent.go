@@ -128,7 +128,7 @@ func (s *RDBConfigStore) CreateAgentRegistration(ctx context.Context, registrati
 		// An agent of the same name deleted earlier may have left state a
 		// sign-in wrote after the delete.
 		var err error
-		if cleared, err = deleteAgentOauthState(tx, registration.Name, false); err != nil {
+		if cleared, err = deleteAgentOauthState(tx, registration.Name, false, ""); err != nil {
 			return err
 		}
 		row := registrationToTable(registration)
@@ -172,7 +172,7 @@ func (s *RDBConfigStore) UpdateAgentRegistration(ctx context.Context, registrati
 			keeps := usesPerUserOAuth(registration.RuntimeAuth) && existing.AgentCardURL == registration.AgentCardURL
 			if !keeps || existing.RuntimeAuth.PerUserOAuth.DiffersFrom(registration.RuntimeAuth.PerUserOAuth) {
 				var err error
-				if cleared, err = deleteAgentOauthState(tx, registration.Name, keeps); err != nil {
+				if cleared, err = deleteAgentOauthState(tx, registration.Name, keeps, "the agent's OAuth settings changed"); err != nil {
 					return err
 				}
 			}
@@ -331,7 +331,7 @@ func (s *RDBConfigStore) DeleteAgentRegistration(ctx context.Context, name strin
 			return err
 		}
 		var err error
-		if cleared, err = deleteAgentOauthState(tx, name, false); err != nil {
+		if cleared, err = deleteAgentOauthState(tx, name, false, ""); err != nil {
 			return err
 		}
 		return tx.Delete(&tables.TableAgentRegistration{}, "name = ?", name).Error
@@ -363,6 +363,79 @@ func (s *RDBConfigStore) CreateAgentOauthClient(ctx context.Context, name, agent
 	})
 }
 
+// ResetAgentOauthClient deletes the named per_user_oauth agent's prepared
+// client and pending sign-ins and marks its connections needs_reauth, under
+// the registration row lock registration writes take. An agent that does not
+// use per_user_oauth has no such state and answers ErrNotFound.
+func (s *RDBConfigStore) ResetAgentOauthClient(ctx context.Context, name string) error {
+	var cleared []tables.TableOauthConfig
+	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var registration tables.TableAgentRegistration
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&registration, "name = ?", name).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if !usesPerUserOAuth(registration.RuntimeAuth) {
+			return ErrNotFound
+		}
+		var err error
+		cleared, err = deleteAgentOauthState(tx, name, true, "an administrator re-registered the agent's OAuth client")
+		return err
+	})
+	if err == nil {
+		s.removeAgentClientSecrets(ctx, cleared)
+	}
+	return err
+}
+
+// ListAgentOauthConnections returns agent connections (credential rows of
+// user and virtual key owners) matching filter, and the pending, unexpired
+// sign-ins of bindings that have no connection yet, both newest first. A
+// sign-in for a binding with a connection is a reconnect of that connection
+// and is reported through it.
+func (s *RDBConfigStore) ListAgentOauthConnections(ctx context.Context, filter AgentOauthConnectionsFilter) ([]tables.TableMCPOauthToken, []tables.TableMCPOauthFlow, error) {
+	modes := filter.AuthModes
+	if len(modes) == 0 {
+		modes = []string{string(schemas.MCPAuthModeUser), string(schemas.MCPAuthModeVK)}
+	}
+	narrow := func(query *gorm.DB, table, modeColumn string) *gorm.DB {
+		query = query.Where(table+".upstream_kind = ? AND "+table+"."+modeColumn+" IN ?", schemas.UpstreamKindAgent, modes)
+		if len(filter.AgentNames) > 0 {
+			query = query.Where(table+".agent_name IN ?", filter.AgentNames)
+		}
+		if len(filter.UserIDs) > 0 {
+			query = query.Where(table+".user_id IN ?", filter.UserIDs)
+		}
+		if len(filter.VirtualKeyIDs) > 0 {
+			query = query.Where(table+".virtual_key_id IN ?", filter.VirtualKeyIDs)
+		}
+		return query
+	}
+	var tokens []tables.TableMCPOauthToken
+	tokenQuery := narrow(s.ScopedDB(ctx).Model(&tables.TableMCPOauthToken{}), "mcp_oauth_tokens", "auth_mode")
+	if len(filter.Statuses) > 0 {
+		tokenQuery = tokenQuery.Where("mcp_oauth_tokens.status IN ?", filter.Statuses)
+	}
+	if err := tokenQuery.Preload("VirtualKey", func(db *gorm.DB) *gorm.DB { return db.Select("id, name") }).
+		Order("mcp_oauth_tokens.created_at DESC").Find(&tokens).Error; err != nil {
+		return nil, nil, fmt.Errorf("failed to list agent OAuth connections: %w", err)
+	}
+	if len(filter.Statuses) > 0 && !slices.Contains(filter.Statuses, "pending") {
+		return tokens, nil, nil
+	}
+	var flows []tables.TableMCPOauthFlow
+	flowQuery := narrow(s.ScopedDB(ctx).Model(&tables.TableMCPOauthFlow{}), "mcp_oauth_flows", "flow_mode").
+		Where("mcp_oauth_flows.status = ? AND mcp_oauth_flows.expires_at > ?", "pending", time.Now()).
+		Where("NOT EXISTS (SELECT 1 FROM mcp_oauth_tokens t WHERE t.upstream_kind = mcp_oauth_flows.upstream_kind AND t.agent_name = mcp_oauth_flows.agent_name AND t.auth_mode = mcp_oauth_flows.flow_mode AND COALESCE(t.user_id, '') = COALESCE(mcp_oauth_flows.user_id, '') AND COALESCE(t.virtual_key_id, '') = COALESCE(mcp_oauth_flows.virtual_key_id, ''))")
+	if err := flowQuery.Preload("VirtualKey", func(db *gorm.DB) *gorm.DB { return db.Select("id, name") }).
+		Order("mcp_oauth_flows.created_at DESC").Find(&flows).Error; err != nil {
+		return nil, nil, fmt.Errorf("failed to list agent OAuth sign-ins: %w", err)
+	}
+	return tokens, flows, nil
+}
+
 // usesPerUserOAuth reports whether auth is per_user_oauth.
 func usesPerUserOAuth(auth *schemas.UpstreamAuth) bool {
 	return auth != nil && auth.Type == schemas.MCPAuthTypePerUserOauth
@@ -375,7 +448,7 @@ func usesPerUserOAuth(auth *schemas.UpstreamAuth) bool {
 // per_user_oauth; otherwise they are deleted. It returns the deleted client,
 // whose vault secrets the caller removes once the transaction commits
 // (removeAgentClientSecrets), so a rolled-back write keeps them.
-func deleteAgentOauthState(tx *gorm.DB, name string, keepTokens bool) ([]tables.TableOauthConfig, error) {
+func deleteAgentOauthState(tx *gorm.DB, name string, keepTokens bool, reason string) ([]tables.TableOauthConfig, error) {
 	upstream := schemas.AgentRef(name)
 	if err := whereUpstream(tx, upstream).Delete(&tables.TableMCPOauthFlow{}).Error; err != nil {
 		return nil, fmt.Errorf("failed to delete the OAuth sign-ins of agent %s: %w", name, err)
@@ -383,7 +456,7 @@ func deleteAgentOauthState(tx *gorm.DB, name string, keepTokens bool) ([]tables.
 	tokens := whereUpstream(tx.Model(&tables.TableMCPOauthToken{}), upstream)
 	var err error
 	if keepTokens {
-		err = tokens.Where("status = ?", "active").Updates(needsReauthColumns("the agent's OAuth settings changed")).Error
+		err = tokens.Where("status = ?", "active").Updates(needsReauthColumns(reason)).Error
 	} else {
 		err = tokens.Delete(&tables.TableMCPOauthToken{}).Error
 	}

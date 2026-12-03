@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -798,4 +799,76 @@ func TestCreateAgentOauthClientChecksTheRegistration(t *testing.T) {
 	stored, err := store.GetOauthConfigByID(ctx, tables.AgentOAuthConfigID("tasks"))
 	require.NoError(t, err)
 	require.NotNil(t, stored)
+}
+
+// Re-registering a per_user_oauth agent's client deletes the client and its
+// pending sign-ins and asks every caller to sign in again, leaving an MCP
+// client of the same name alone; an agent without per_user_oauth, or none,
+// answers ErrNotFound and changes nothing.
+func TestResetAgentOauthClient(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	now := time.Now().UTC()
+	register := func(name string, auth *schemas.UpstreamAuth) {
+		require.NoError(t, store.CreateAgentRegistration(ctx, &schemas.AgentRegistration{Name: name, AgentCardURL: "https://agent.example/card", Enabled: true, CreatedAt: now, UpdatedAt: now, RuntimeAuth: auth}))
+	}
+	register("plain", nil)
+	register("tasks", &schemas.UpstreamAuth{Type: schemas.MCPAuthTypePerUserOauth})
+	seedAgentOauthState(t, store)
+
+	require.ErrorIs(t, store.ResetAgentOauthClient(ctx, "plain"), ErrNotFound)
+	require.ErrorIs(t, store.ResetAgentOauthClient(ctx, "missing"), ErrNotFound)
+	require.NoError(t, store.ResetAgentOauthClient(ctx, "tasks"))
+	require.Equal(t, map[string]string{
+		"config agent:tasks": "false", "config mcp-config": "true",
+		"token agent-user": "needs_reauth", "token agent-vk": "needs_reauth", "flow agent-user": "false", "flow agent-vk": "false",
+		"token mcp_client-user": "active", "token mcp_client-vk": "active", "flow mcp_client-user": "true", "flow mcp_client-vk": "true",
+	}, agentOauthState(t, store))
+	token, err := store.GetOauthTokenByID(ctx, "agent-user")
+	require.NoError(t, err)
+	require.Equal(t, "an administrator re-registered the agent's OAuth client", token.StatusReason)
+}
+
+// Agent connections list only agent rows, by agent, owner and status; a
+// pending sign-in is listed only for a binding without a connection.
+func TestListAgentOauthConnections(t *testing.T) {
+	ctx := context.Background()
+	store := setupRDBTestStore(t)
+	seedAgentOauthState(t, store)
+	newcomer := "user-2"
+	require.NoError(t, store.CreateOauthUserSession(ctx, func() *tables.TableMCPOauthFlow {
+		flow := &tables.TableMCPOauthFlow{ID: "notes-user-2", State: "state-notes", RedirectURI: "https://gateway/api/oauth/callback", CodeVerifier: "verifier", FlowMode: "user", UserID: &newcomer, Status: "pending", ExpiresAt: time.Now().Add(time.Hour), OauthConfigID: tables.AgentOAuthConfigID("notes")}
+		flow.SetUpstream(schemas.AgentRef("notes"))
+		return flow
+	}()))
+	ids := func(filter AgentOauthConnectionsFilter) ([]string, []string) {
+		tokens, flows, err := store.ListAgentOauthConnections(ctx, filter)
+		require.NoError(t, err)
+		var tokenIDs, flowIDs []string
+		for _, token := range tokens {
+			tokenIDs = append(tokenIDs, token.ID)
+		}
+		for _, flow := range flows {
+			flowIDs = append(flowIDs, flow.ID)
+		}
+		slices.Sort(tokenIDs)
+		return tokenIDs, flowIDs
+	}
+	for _, test := range []struct {
+		name          string
+		filter        AgentOauthConnectionsFilter
+		tokens, flows []string
+	}{
+		{"everything", AgentOauthConnectionsFilter{}, []string{"agent-user", "agent-vk"}, []string{"notes-user-2"}},
+		{"one agent", AgentOauthConnectionsFilter{AgentNames: []string{"tasks"}}, []string{"agent-user", "agent-vk"}, nil},
+		{"one user", AgentOauthConnectionsFilter{UserIDs: []string{"user-1"}}, []string{"agent-user"}, nil},
+		{"one virtual key", AgentOauthConnectionsFilter{VirtualKeyIDs: []string{"vk-1"}}, []string{"agent-vk"}, nil},
+		{"virtual keys", AgentOauthConnectionsFilter{AuthModes: []string{"vk"}}, []string{"agent-vk"}, nil},
+		{"active only", AgentOauthConnectionsFilter{Statuses: []string{"active"}}, []string{"agent-user", "agent-vk"}, nil},
+		{"pending only", AgentOauthConnectionsFilter{Statuses: []string{"pending"}}, nil, []string{"notes-user-2"}},
+	} {
+		tokens, flows := ids(test.filter)
+		require.Equal(t, test.tokens, tokens, test.name)
+		require.Equal(t, test.flows, flows, test.name)
+	}
 }
