@@ -1879,6 +1879,8 @@ type ChatAssistantMessageToolCall struct {
 	Custom       *ChatAssistantMessageToolCallCustom  `json:"custom,omitempty"` // set for type "custom"; Function is then omitted on the wire
 	ExtraContent json.RawMessage                      `json:"extra_content,omitempty"`
 	CacheControl *CacheControl                        `json:"cache_control,omitempty"` // Anthropic-family cache breakpoint on the tool_use block
+
+	ThoughtSignature *string `json:"thoughtSignature,omitempty"` // Databricks' wire field for a Gemini signature; Bifrost carries it in ID after "_ts_"
 }
 
 // customToolCallWire encodes a tool call without its function object when it is a custom call.

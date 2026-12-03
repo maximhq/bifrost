@@ -531,11 +531,13 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 	// file types, Anthropic server tools, Anthropic-only tool flags) is still
 	// stripped — OpenRouter is otherwise an OpenAI-format endpoint.
 	keepCacheControl := req.Provider == schemas.OpenRouter
+	// Databricks needs a Gemini tool call's thoughtSignature replayed; no other target knows the field.
+	keepThoughtSignature := req.Provider == schemas.Databricks
 
 	// First pass: check if we need to modify any messages
 	needsCopy := false
 	for _, msg := range req.Messages {
-		if hasFieldsToStripInChatMessage(msg, keepCacheControl) {
+		if hasFieldsToStripInChatMessage(msg, keepCacheControl, keepThoughtSignature) {
 			needsCopy = true
 			break
 		}
@@ -546,7 +548,7 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 	if needsCopy {
 		processedMessages = make([]OpenAIMessage, len(req.Messages))
 		for i, msg := range req.Messages {
-			if !hasFieldsToStripInChatMessage(msg, keepCacheControl) {
+			if !hasFieldsToStripInChatMessage(msg, keepCacheControl, keepThoughtSignature) {
 				// No modification needed, use original
 				processedMessages[i] = msg
 				continue
@@ -567,12 +569,10 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 					}
 				}
 				needsToolCallStrip := false
-				if !keepCacheControl {
-					for _, toolCall := range msg.OpenAIChatAssistantMessage.ToolCalls {
-						if toolCall.CacheControl != nil {
-							needsToolCallStrip = true
-							break
-						}
+				for _, toolCall := range msg.OpenAIChatAssistantMessage.ToolCalls {
+					if (toolCall.CacheControl != nil && !keepCacheControl) || (toolCall.ThoughtSignature != nil && !keepThoughtSignature) {
+						needsToolCallStrip = true
+						break
 					}
 				}
 				if needsAnnotationStrip || needsToolCallStrip {
@@ -588,7 +588,12 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 					if needsToolCallStrip {
 						assistantCopy.ToolCalls = slices.Clone(msg.OpenAIChatAssistantMessage.ToolCalls)
 						for j := range assistantCopy.ToolCalls {
-							assistantCopy.ToolCalls[j].CacheControl = nil
+							if !keepCacheControl {
+								assistantCopy.ToolCalls[j].CacheControl = nil
+							}
+							if !keepThoughtSignature {
+								assistantCopy.ToolCalls[j].ThoughtSignature = nil
+							}
 						}
 					}
 					processedMessages[i].OpenAIChatAssistantMessage = &assistantCopy
@@ -1269,7 +1274,7 @@ func isAnthropicOnlyResponsesToolType(t schemas.ResponsesTool) bool {
 		t.Type == schemas.ResponsesToolTypeMemory
 }
 
-func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl bool) bool {
+func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl, keepThoughtSignature bool) bool {
 	if msg.Content != nil && msg.Content.ContentBlocks != nil {
 		for _, block := range msg.Content.ContentBlocks {
 			if block.CacheControl != nil && !keepCacheControl {
@@ -1293,11 +1298,9 @@ func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl bool) boo
 				return true
 			}
 		}
-		if !keepCacheControl {
-			for _, toolCall := range msg.OpenAIChatAssistantMessage.ToolCalls {
-				if toolCall.CacheControl != nil {
-					return true
-				}
+		for _, toolCall := range msg.OpenAIChatAssistantMessage.ToolCalls {
+			if (toolCall.CacheControl != nil && !keepCacheControl) || (toolCall.ThoughtSignature != nil && !keepThoughtSignature) {
+				return true
 			}
 		}
 	}

@@ -368996,6 +368996,1110 @@
           }
         }
       ]
+    },
+    {
+      "name": "428. Databricks Gemini thought signature round trip (databricks gemini thought signature)",
+      "description": "Gemini 3 endpoints on Databricks return a thought signature on every function call, as a non-standard `thoughtSignature` field on the OpenAI-shaped tool call, and answer the next turn with a 400 (\"Function call is missing a thought_signature in functionCall parts\") unless each replayed call carries it back in that same field. Bifrost parsed responses into a tool call type without that field and built requests from the same type, so the signature was lost in both directions and every multi-turn tool conversation on a Databricks-served Gemini model failed on turn 2.\n\nEach chain makes a tool call on turn 1 and replays it with a stub tool result on turn 2:\n\n- /v1/chat/completions and /openai/v1/chat/completions: the signature reaches the client inside the tool call id after `_ts_` and in a `reasoning.encrypted` `reasoning_details` entry with id `tool_call_<id>` (the way the Gemini provider returns it), never as the raw `thoughtSignature`; the replayed message reaches Databricks with the bare id and the signature back in `thoughtSignature`. A client that shortens the id to its base still gets the signature through from `reasoning_details`. Databricks uses the function name as the tool call id, so a function whose name already contains `_ts_` (`get_ts_weather`) or ends in `_ts` (`get_weather_ts`) keeps its id unsplit and carries the signature in `reasoning_details` only.\n- /v1/chat/completions streaming: the same, carried on the streamed tool call delta.\n- /v1/responses: Databricks serves it through chat completions; the signature rides in the function_call `call_id` after `_ts_` and is split back out on replay.\n- /genai generateContent: the functionCall part carries `thoughtSignature`, and replaying the model content unchanged sends it back.\n\nModel switches mid-conversation: the chat turn 1 is also replayed to databricks-gemini-3-1-flash-lite (another Gemini model), databricks-claude-sonnet-4-5 and openai/gpt-4o-mini, which must accept the signed id; and a tool call made by openai/gpt-4o-mini is replayed to the Databricks Gemini model, which gets Google's skip_thought_signature_validator placeholder for the unsigned call.\n\nTurn 2 of every chain must answer 200. A 400 naming the missing thought_signature means the signature was dropped on the way out or on the way back.",
+      "item": [
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions thought signature turn 1: tool call id and reasoning_details carry it",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('databricksGeminiChatTurn2Messages428');",
+                  "pm.collectionVariables.unset('databricksGeminiChatShortIdTurn2Messages428');",
+                  "pm.test('turn 1 returns a tool call whose id carries its thought signature', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body).to.eql(200);",
+                  "  var msg = pm.response.json().choices[0].message;",
+                  "  pm.expect(msg.tool_calls, 'no tool_calls came back, so turn 2 would test nothing: ' + body).to.be.an('array').that.is.not.empty;",
+                  "  var tc = msg.tool_calls[0];",
+                  "  pm.expect(tc.id, 'tool_calls[0].id does not carry the signature after _ts_: ' + JSON.stringify(tc)).to.include('_ts_');",
+                  "  pm.expect(tc, 'Databricks\\' raw thoughtSignature field must not reach the client').to.not.have.property('thoughtSignature');",
+                  "  var detailID = 'tool_call_' + tc.id.split('_ts_')[0];",
+                  "  var detail = (msg.reasoning_details || []).filter(function (d) { return d.id === detailID; })[0];",
+                  "  pm.expect(detail, 'no reasoning_details entry for ' + detailID + ': ' + JSON.stringify(msg.reasoning_details)).to.be.an('object');",
+                  "  pm.expect(detail.type, 'reasoning_details entry type').to.eql('reasoning.encrypted');",
+                  "  pm.expect(detail.signature, 'reasoning_details entry carries no signature').to.be.a('string').that.is.not.empty;",
+                  "});",
+                  "try {",
+                  "  var msg = pm.response.json().choices[0].message;",
+                  "  if (msg.tool_calls && msg.tool_calls.length) {",
+                  "    var messages = [{ role: 'user', content: \"What is the weather in Paris? Use the get_weather tool.\" }, msg];",
+                  "    msg.tool_calls.forEach(function (tc) {",
+                  "      messages.push({ role: 'tool', tool_call_id: tc.id, content: \"{\\\"city\\\":\\\"Paris\\\",\\\"temp_c\\\":18,\\\"sky\\\":\\\"cloudy\\\"}\" });",
+                  "    });",
+                  "    pm.collectionVariables.set('databricksGeminiChatTurn2Messages428', JSON.stringify(messages));",
+                  "    var shortCalls = msg.tool_calls.map(function (tc) {",
+                  "      return { id: tc.id.split('_ts_')[0], type: tc.type, function: { name: tc.function.name, arguments: tc.function.arguments } };",
+                  "    });",
+                  "    var shortMessages = [",
+                  "      { role: 'user', content: \"What is the weather in Paris? Use the get_weather tool.\" },",
+                  "      { role: 'assistant', content: msg.content, reasoning_details: msg.reasoning_details, tool_calls: shortCalls }",
+                  "    ];",
+                  "    shortCalls.forEach(function (tc) {",
+                  "      shortMessages.push({ role: 'tool', tool_call_id: tc.id, content: \"{\\\"city\\\":\\\"Paris\\\",\\\"temp_c\\\":18,\\\"sky\\\":\\\"cloudy\\\"}\" });",
+                  "    });",
+                  "    pm.collectionVariables.set('databricksGeminiChatShortIdTurn2Messages428', JSON.stringify(shortMessages));",
+                  "  }",
+                  "} catch (e) {}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_tokens\":2048,\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Paris? Use the get_weather tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions thought signature turn 2: replayed tool call keeps it",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('turn 2 accepts the replayed tool call', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(body, 'Databricks rejected the replay for a missing thought signature').to.not.include('missing a thought_signature');",
+                  "  pm.expect(pm.response.code, 'chat turn 2 failed: ' + body).to.eql(200);",
+                  "  var choice = pm.response.json().choices[0];",
+                  "  pm.expect(choice && choice.message, 'expected a message: ' + body).to.be.an('object');",
+                  "  var answered = (typeof choice.message.content === 'string' && choice.message.content.length > 0) || (choice.message.tool_calls || []).length > 0;",
+                  "  pm.expect(answered, 'expected an answer or a further tool call: ' + body).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_tokens\":2048,\"messages\":{{databricksGeminiChatTurn2Messages428}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions thought signature turn 2: shortened id replays it from reasoning_details",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('turn 2 accepts the replayed tool call', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(body, 'Databricks rejected the replay for a missing thought signature').to.not.include('missing a thought_signature');",
+                  "  pm.expect(pm.response.code, 'shortened id turn 2 failed: ' + body).to.eql(200);",
+                  "  var choice = pm.response.json().choices[0];",
+                  "  pm.expect(choice && choice.message, 'expected a message: ' + body).to.be.an('object');",
+                  "  var answered = (typeof choice.message.content === 'string' && choice.message.content.length > 0) || (choice.message.tool_calls || []).length > 0;",
+                  "  pm.expect(answered, 'expected an answer or a further tool call: ' + body).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_tokens\":2048,\"messages\":{{databricksGeminiChatShortIdTurn2Messages428}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions thought signature turn 1: function name holding _ts_ keeps its signature",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('databricksGeminiTsNameTurn2Messages428');",
+                  "pm.test('turn 1 returns the get_ts_weather call with an id that splits back correctly', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body).to.eql(200);",
+                  "  var msg = pm.response.json().choices[0].message;",
+                  "  pm.expect(msg.tool_calls, 'no tool_calls came back, so turn 2 would test nothing: ' + body).to.be.an('array').that.is.not.empty;",
+                  "  var tc = msg.tool_calls[0];",
+                  "  pm.expect(tc.function.name, 'unexpected tool: ' + JSON.stringify(tc)).to.eql('get_ts_weather');",
+                  "  pm.expect(tc, 'Databricks\\' raw thoughtSignature field must not reach the client').to.not.have.property('thoughtSignature');",
+                  "  var entry = (msg.reasoning_details || []).filter(function (d) {",
+                  "    if (!d.id || d.id.indexOf('tool_call_') !== 0) { return false; }",
+                  "    var base = d.id.slice('tool_call_'.length);",
+                  "    return tc.id === base || tc.id.split('_ts_')[0] === base;",
+                  "  })[0];",
+                  "  pm.expect(entry, 'no reasoning_details entry whose id matches tool call ' + tc.id + ' cut at its first _ts_: ' + JSON.stringify(msg.reasoning_details)).to.be.an('object');",
+                  "  pm.expect(entry.signature, 'reasoning_details entry carries no signature').to.be.a('string').that.is.not.empty;",
+                  "});",
+                  "try {",
+                  "  var msg = pm.response.json().choices[0].message;",
+                  "  if (msg.tool_calls && msg.tool_calls.length) {",
+                  "    var messages = [{ role: 'user', content: \"What is the weather in Paris? Use the get_ts_weather tool.\" }, msg];",
+                  "    msg.tool_calls.forEach(function (tc) {",
+                  "      messages.push({ role: 'tool', tool_call_id: tc.id, content: \"{\\\"city\\\":\\\"Paris\\\",\\\"temp_c\\\":18,\\\"sky\\\":\\\"cloudy\\\"}\" });",
+                  "    });",
+                  "    pm.collectionVariables.set('databricksGeminiTsNameTurn2Messages428', JSON.stringify(messages));",
+                  "  }",
+                  "} catch (e) {}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_tokens\":2048,\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Paris? Use the get_ts_weather tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_ts_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions thought signature turn 2: function name holding _ts_ replays it",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('turn 2 accepts the replayed tool call', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(body, 'Databricks rejected the replay for a missing thought signature').to.not.include('missing a thought_signature');",
+                  "  pm.expect(pm.response.code, 'function name holding _ts_ turn 2 failed: ' + body).to.eql(200);",
+                  "  var choice = pm.response.json().choices[0];",
+                  "  pm.expect(choice && choice.message, 'expected a message: ' + body).to.be.an('object');",
+                  "  var answered = (typeof choice.message.content === 'string' && choice.message.content.length > 0) || (choice.message.tool_calls || []).length > 0;",
+                  "  pm.expect(answered, 'expected an answer or a further tool call: ' + body).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_tokens\":2048,\"messages\":{{databricksGeminiTsNameTurn2Messages428}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_ts_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions thought signature turn 1: function name ending in _ts keeps its signature",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('databricksGeminiTsSuffixTurn2Messages428');",
+                  "pm.test('turn 1 returns the get_weather_ts call with an id that splits back correctly', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body).to.eql(200);",
+                  "  var msg = pm.response.json().choices[0].message;",
+                  "  pm.expect(msg.tool_calls, 'no tool_calls came back, so turn 2 would test nothing: ' + body).to.be.an('array').that.is.not.empty;",
+                  "  var tc = msg.tool_calls[0];",
+                  "  pm.expect(tc.function.name, 'unexpected tool: ' + JSON.stringify(tc)).to.eql('get_weather_ts');",
+                  "  pm.expect(tc, 'Databricks\\' raw thoughtSignature field must not reach the client').to.not.have.property('thoughtSignature');",
+                  "  var entry = (msg.reasoning_details || []).filter(function (d) {",
+                  "    if (!d.id || d.id.indexOf('tool_call_') !== 0) { return false; }",
+                  "    var base = d.id.slice('tool_call_'.length);",
+                  "    return tc.id === base || tc.id.split('_ts_')[0] === base;",
+                  "  })[0];",
+                  "  pm.expect(entry, 'no reasoning_details entry whose id matches tool call ' + tc.id + ' cut at its first _ts_: ' + JSON.stringify(msg.reasoning_details)).to.be.an('object');",
+                  "  pm.expect(entry.signature, 'reasoning_details entry carries no signature').to.be.a('string').that.is.not.empty;",
+                  "});",
+                  "try {",
+                  "  var msg = pm.response.json().choices[0].message;",
+                  "  if (msg.tool_calls && msg.tool_calls.length) {",
+                  "    var messages = [{ role: 'user', content: \"What is the weather in Paris? Use the get_weather_ts tool.\" }, msg];",
+                  "    msg.tool_calls.forEach(function (tc) {",
+                  "      messages.push({ role: 'tool', tool_call_id: tc.id, content: \"{\\\"city\\\":\\\"Paris\\\",\\\"temp_c\\\":18,\\\"sky\\\":\\\"cloudy\\\"}\" });",
+                  "    });",
+                  "    pm.collectionVariables.set('databricksGeminiTsSuffixTurn2Messages428', JSON.stringify(messages));",
+                  "  }",
+                  "} catch (e) {}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_tokens\":2048,\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Paris? Use the get_weather_ts tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather_ts\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions thought signature turn 2: function name ending in _ts replays it",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('turn 2 accepts the replayed tool call', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(body, 'Databricks rejected the replay for a missing thought signature').to.not.include('missing a thought_signature');",
+                  "  pm.expect(pm.response.code, 'function name ending in _ts turn 2 failed: ' + body).to.eql(200);",
+                  "  var choice = pm.response.json().choices[0];",
+                  "  pm.expect(choice && choice.message, 'expected a message: ' + body).to.be.an('object');",
+                  "  var answered = (typeof choice.message.content === 'string' && choice.message.content.length > 0) || (choice.message.tool_calls || []).length > 0;",
+                  "  pm.expect(answered, 'expected an answer or a further tool call: ' + body).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_tokens\":2048,\"messages\":{{databricksGeminiTsSuffixTurn2Messages428}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather_ts\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions thought signature model switch: turn 2 on databricks-gemini-3-1-flash-lite",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('turn 2 accepts the replayed tool call', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(body, 'Databricks rejected the replay for a missing thought signature').to.not.include('missing a thought_signature');",
+                  "  pm.expect(pm.response.code, 'switch to databricks-gemini-3-1-flash-lite turn 2 failed: ' + body).to.eql(200);",
+                  "  var choice = pm.response.json().choices[0];",
+                  "  pm.expect(choice && choice.message, 'expected a message: ' + body).to.be.an('object');",
+                  "  var answered = (typeof choice.message.content === 'string' && choice.message.content.length > 0) || (choice.message.tool_calls || []).length > 0;",
+                  "  pm.expect(answered, 'expected an answer or a further tool call: ' + body).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-1-flash-lite\",\"max_tokens\":2048,\"messages\":{{databricksGeminiChatTurn2Messages428}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions thought signature model switch: turn 2 on databricks-claude-sonnet-4-5",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('turn 2 accepts the replayed tool call', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(body, 'Databricks rejected the replay for a missing thought signature').to.not.include('missing a thought_signature');",
+                  "  pm.expect(pm.response.code, 'switch to databricks-claude-sonnet-4-5 turn 2 failed: ' + body).to.eql(200);",
+                  "  var choice = pm.response.json().choices[0];",
+                  "  pm.expect(choice && choice.message, 'expected a message: ' + body).to.be.an('object');",
+                  "  var answered = (typeof choice.message.content === 'string' && choice.message.content.length > 0) || (choice.message.tool_calls || []).length > 0;",
+                  "  pm.expect(answered, 'expected an answer or a further tool call: ' + body).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-claude-sonnet-4-5\",\"max_tokens\":2048,\"messages\":{{databricksGeminiChatTurn2Messages428}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions thought signature model switch: turn 2 on openai/gpt-4o-mini",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('turn 2 accepts the replayed tool call', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(body, 'Databricks rejected the replay for a missing thought signature').to.not.include('missing a thought_signature');",
+                  "  pm.expect(pm.response.code, 'switch to openai/gpt-4o-mini turn 2 failed: ' + body).to.eql(200);",
+                  "  var choice = pm.response.json().choices[0];",
+                  "  pm.expect(choice && choice.message, 'expected a message: ' + body).to.be.an('object');",
+                  "  var answered = (typeof choice.message.content === 'string' && choice.message.content.length > 0) || (choice.message.tool_calls || []).length > 0;",
+                  "  pm.expect(answered, 'expected an answer or a further tool call: ' + body).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"max_tokens\":2048,\"messages\":{{databricksGeminiChatTurn2Messages428}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions thought signature model switch in: turn 1 on openai/gpt-4o-mini",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('databricksGeminiSwitchInTurn2Messages428');",
+                  "pm.test('turn 1 on openai/gpt-4o-mini returns a tool call', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body).to.eql(200);",
+                  "  var msg = pm.response.json().choices[0].message;",
+                  "  pm.expect(msg.tool_calls, 'no tool_calls came back, so turn 2 would test nothing: ' + body).to.be.an('array').that.is.not.empty;",
+                  "});",
+                  "try {",
+                  "  var msg = pm.response.json().choices[0].message;",
+                  "  if (msg.tool_calls && msg.tool_calls.length) {",
+                  "    var messages = [{ role: 'user', content: \"What is the weather in Paris? Use the get_weather tool.\" }, msg];",
+                  "    msg.tool_calls.forEach(function (tc) {",
+                  "      messages.push({ role: 'tool', tool_call_id: tc.id, content: \"{\\\"city\\\":\\\"Paris\\\",\\\"temp_c\\\":18,\\\"sky\\\":\\\"cloudy\\\"}\" });",
+                  "    });",
+                  "    pm.collectionVariables.set('databricksGeminiSwitchInTurn2Messages428', JSON.stringify(messages));",
+                  "  }",
+                  "} catch (e) {}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"openai/gpt-4o-mini\",\"max_tokens\":256,\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Paris? Use the get_weather tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}],\"tool_choice\":\"required\"}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions thought signature model switch in: turn 2 replays the unsigned call to Databricks Gemini",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('turn 2 accepts the replayed tool call', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(body, 'Databricks rejected the replay for a missing thought signature').to.not.include('missing a thought_signature');",
+                  "  pm.expect(pm.response.code, 'switch in from openai/gpt-4o-mini turn 2 failed: ' + body).to.eql(200);",
+                  "  var choice = pm.response.json().choices[0];",
+                  "  pm.expect(choice && choice.message, 'expected a message: ' + body).to.be.an('object');",
+                  "  var answered = (typeof choice.message.content === 'string' && choice.message.content.length > 0) || (choice.message.tool_calls || []).length > 0;",
+                  "  pm.expect(answered, 'expected an answer or a further tool call: ' + body).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_tokens\":2048,\"messages\":{{databricksGeminiSwitchInTurn2Messages428}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions streaming thought signature turn 1: streamed tool call id carries it",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('databricksGeminiStreamTurn2Messages428');",
+                  "var calls = [];",
+                  "var sawRawField = false;",
+                  "var streamErrors = [];",
+                  "(pm.response.text() || '').split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data: {') !== 0) { return; }",
+                  "  var chunk;",
+                  "  try { chunk = JSON.parse(line.slice(6)); } catch (e) { return; }",
+                  "  if (chunk.error) { streamErrors.push(line); }",
+                  "  (chunk.choices || []).forEach(function (choice) {",
+                  "    ((choice.delta || {}).tool_calls || []).forEach(function (tc) {",
+                  "      var i = tc.index || 0;",
+                  "      calls[i] = calls[i] || { id: '', type: 'function', function: { name: '', arguments: '' } };",
+                  "      if (tc.id) { calls[i].id = tc.id; }",
+                  "      if (tc.function && tc.function.name) { calls[i].function.name = tc.function.name; }",
+                  "      if (tc.function && tc.function.arguments) { calls[i].function.arguments += tc.function.arguments; }",
+                  "      if (tc.thoughtSignature !== undefined) { sawRawField = true; }",
+                  "    });",
+                  "  });",
+                  "});",
+                  "pm.test('turn 1 streams a tool call whose id carries its thought signature', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body).to.eql(200);",
+                  "  pm.expect(calls.length, 'no tool call was streamed, so turn 2 would test nothing: ' + body).to.be.above(0);",
+                  "  pm.expect(calls[0].id, 'the streamed tool call id does not carry the signature after _ts_: ' + JSON.stringify(calls[0])).to.include('_ts_');",
+                  "  pm.expect(sawRawField, 'Databricks\\' raw thoughtSignature field must not reach the client').to.eql(false);",
+                  "  pm.expect(streamErrors.length, 'error frame in the stream: ' + streamErrors.join(' ')).to.eql(0);",
+                  "});",
+                  "if (calls.length && !streamErrors.length) {",
+                  "  var messages = [{ role: 'user', content: \"What is the weather in Paris? Use the get_weather tool.\" }, { role: 'assistant', content: null, tool_calls: calls }];",
+                  "  calls.forEach(function (tc) {",
+                  "    messages.push({ role: 'tool', tool_call_id: tc.id, content: \"{\\\"city\\\":\\\"Paris\\\",\\\"temp_c\\\":18,\\\"sky\\\":\\\"cloudy\\\"}\" });",
+                  "  });",
+                  "  pm.collectionVariables.set('databricksGeminiStreamTurn2Messages428', JSON.stringify(messages));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_tokens\":2048,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Paris? Use the get_weather tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/chat/completions streaming thought signature turn 2: replayed tool call keeps it",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('turn 2 streams an answer to the replayed tool call', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(body, 'Databricks rejected the replay for a missing thought signature').to.not.include('missing a thought_signature');",
+                  "  pm.expect(pm.response.code, 'streaming turn 2 failed: ' + body).to.eql(200);",
+                  "  var frames = body.split('\\n').filter(function (line) { return line.indexOf('data: {') === 0; });",
+                  "  pm.expect(frames.length, 'no data frames streamed: ' + body).to.be.above(0);",
+                  "  var answer = '';",
+                  "  var toolCalls = 0;",
+                  "  frames.forEach(function (line) {",
+                  "    var chunk = JSON.parse(line.slice(6));",
+                  "    pm.expect(chunk.error, 'error frame in the stream: ' + line).to.be.undefined;",
+                  "    (chunk.choices || []).forEach(function (choice) {",
+                  "      var delta = choice.delta || {};",
+                  "      if (typeof delta.content === 'string') { answer += delta.content; }",
+                  "      toolCalls += (delta.tool_calls || []).length;",
+                  "    });",
+                  "  });",
+                  "  pm.expect(answer.length > 0 || toolCalls > 0, 'expected an answer or a further tool call: ' + body).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_tokens\":2048,\"stream\":true,\"messages\":{{databricksGeminiStreamTurn2Messages428}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /openai/v1/chat/completions thought signature turn 1: tool call id carries it",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('databricksGeminiOpenAITurn2Messages428');",
+                  "pm.test('turn 1 returns a tool call whose id carries its thought signature', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body).to.eql(200);",
+                  "  var msg = pm.response.json().choices[0].message;",
+                  "  pm.expect(msg.tool_calls, 'no tool_calls came back, so turn 2 would test nothing: ' + body).to.be.an('array').that.is.not.empty;",
+                  "  var tc = msg.tool_calls[0];",
+                  "  pm.expect(tc.id, 'tool_calls[0].id does not carry the signature after _ts_: ' + JSON.stringify(tc)).to.include('_ts_');",
+                  "  pm.expect(tc, 'Databricks\\' raw thoughtSignature field must not reach the client').to.not.have.property('thoughtSignature');",
+                  "  var detailID = 'tool_call_' + tc.id.split('_ts_')[0];",
+                  "  var detail = (msg.reasoning_details || []).filter(function (d) { return d.id === detailID; })[0];",
+                  "  pm.expect(detail, 'no reasoning_details entry for ' + detailID + ': ' + JSON.stringify(msg.reasoning_details)).to.be.an('object');",
+                  "  pm.expect(detail.type, 'reasoning_details entry type').to.eql('reasoning.encrypted');",
+                  "  pm.expect(detail.signature, 'reasoning_details entry carries no signature').to.be.a('string').that.is.not.empty;",
+                  "});",
+                  "try {",
+                  "  var msg = pm.response.json().choices[0].message;",
+                  "  if (msg.tool_calls && msg.tool_calls.length) {",
+                  "    var messages = [{ role: 'user', content: \"What is the weather in Paris? Use the get_weather tool.\" }, msg];",
+                  "    msg.tool_calls.forEach(function (tc) {",
+                  "      messages.push({ role: 'tool', tool_call_id: tc.id, content: \"{\\\"city\\\":\\\"Paris\\\",\\\"temp_c\\\":18,\\\"sky\\\":\\\"cloudy\\\"}\" });",
+                  "    });",
+                  "    pm.collectionVariables.set('databricksGeminiOpenAITurn2Messages428', JSON.stringify(messages));",
+                  "  }",
+                  "} catch (e) {}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_tokens\":2048,\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Paris? Use the get_weather tool.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /openai/v1/chat/completions thought signature turn 2: replayed tool call keeps it",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('turn 2 accepts the replayed tool call', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(body, 'Databricks rejected the replay for a missing thought signature').to.not.include('missing a thought_signature');",
+                  "  pm.expect(pm.response.code, 'OpenAI route turn 2 failed: ' + body).to.eql(200);",
+                  "  var choice = pm.response.json().choices[0];",
+                  "  pm.expect(choice && choice.message, 'expected a message: ' + body).to.be.an('object');",
+                  "  var answered = (typeof choice.message.content === 'string' && choice.message.content.length > 0) || (choice.message.tool_calls || []).length > 0;",
+                  "  pm.expect(answered, 'expected an answer or a further tool call: ' + body).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_tokens\":2048,\"messages\":{{databricksGeminiOpenAITurn2Messages428}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/responses thought signature turn 1: function_call call_id carries it",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('databricksGeminiResponsesTurn2Input428');",
+                  "pm.test('turn 1 returns a function_call whose call_id carries the thought signature', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body).to.eql(200);",
+                  "  var calls = (pm.response.json().output || []).filter(function (item) { return item.type === 'function_call'; });",
+                  "  pm.expect(calls, 'no function_call came back, so turn 2 would test nothing: ' + body).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(calls[0].call_id, 'call_id does not carry the signature after _ts_: ' + JSON.stringify(calls[0])).to.include('_ts_');",
+                  "});",
+                  "try {",
+                  "  var calls = (pm.response.json().output || []).filter(function (item) { return item.type === 'function_call'; });",
+                  "  if (calls.length) {",
+                  "    var input = [{ role: 'user', content: \"What is the weather in Paris? Use the get_weather tool.\" }].concat(calls);",
+                  "    calls.forEach(function (call) {",
+                  "      input.push({ type: 'function_call_output', call_id: call.call_id, output: \"{\\\"city\\\":\\\"Paris\\\",\\\"temp_c\\\":18,\\\"sky\\\":\\\"cloudy\\\"}\" });",
+                  "    });",
+                  "    pm.collectionVariables.set('databricksGeminiResponsesTurn2Input428', JSON.stringify(input));",
+                  "  }",
+                  "} catch (e) {}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_output_tokens\":2048,\"input\":\"What is the weather in Paris? Use the get_weather tool.\",\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /v1/responses thought signature turn 2: replayed function_call keeps it",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('turn 2 accepts the replayed function_call', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(body, 'Databricks rejected the replay for a missing thought signature').to.not.include('missing a thought_signature');",
+                  "  pm.expect(pm.response.code, 'Responses turn 2 failed: ' + body).to.eql(200);",
+                  "  var output = pm.response.json().output || [];",
+                  "  pm.expect(output, 'expected output items: ' + body).to.be.an('array').that.is.not.empty;",
+                  "  var answered = output.some(function (item) {",
+                  "    if (item.type === 'function_call') { return true; }",
+                  "    return item.type === 'message' && (item.content || []).some(function (part) {",
+                  "      return part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0;",
+                  "    });",
+                  "  });",
+                  "  pm.expect(answered, 'expected answer text or a further function_call: ' + body).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"databricks/databricks-gemini-3-8-flash\",\"max_output_tokens\":2048,\"input\":{{databricksGeminiResponsesTurn2Input428}},\"tools\":[{\"type\":\"function\",\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /genai generateContent thought signature turn 1: functionCall part carries it",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.unset('databricksGeminiGenAITurn2Contents428');",
+                  "pm.test('turn 1 returns a functionCall part carrying its thoughtSignature', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(pm.response.code, 'request failed: ' + body).to.eql(200);",
+                  "  var content = ((pm.response.json().candidates || [])[0] || {}).content || {};",
+                  "  var calls = (content.parts || []).filter(function (part) { return part.functionCall; });",
+                  "  pm.expect(calls, 'no functionCall part came back, so turn 2 would test nothing: ' + body).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(calls[0].thoughtSignature, 'the functionCall part has no thoughtSignature: ' + JSON.stringify(calls[0])).to.be.a('string').that.is.not.empty;",
+                  "});",
+                  "try {",
+                  "  var content = ((pm.response.json().candidates || [])[0] || {}).content;",
+                  "  var calls = ((content && content.parts) || []).filter(function (part) { return part.functionCall; });",
+                  "  if (calls.length) {",
+                  "    var contents = [{ role: 'user', parts: [{ text: \"What is the weather in Paris? Use the get_weather tool.\" }] }, content, {",
+                  "      role: 'user',",
+                  "      parts: calls.map(function (part) {",
+                  "        return { functionResponse: { id: part.functionCall.id, name: part.functionCall.name, response: {\"city\":\"Paris\",\"temp_c\":18,\"sky\":\"cloudy\"} } };",
+                  "      })",
+                  "    }];",
+                  "    pm.collectionVariables.set('databricksGeminiGenAITurn2Contents428', JSON.stringify(contents));",
+                  "  }",
+                  "} catch (e) {}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"What is the weather in Paris? Use the get_weather tool.\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}],\"generationConfig\":{\"maxOutputTokens\":2048}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/databricks/databricks-gemini-3-8-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "databricks",
+                "databricks-gemini-3-8-flash:generateContent"
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "databricks/databricks-gemini-3-8-flash /genai generateContent thought signature turn 2: replayed functionCall part keeps it",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('turn 2 accepts the replayed functionCall part', function () {",
+                  "  var body = pm.response.text() || '';",
+                  "  pm.expect(body, 'Databricks rejected the replay for a missing thought signature').to.not.include('missing a thought_signature');",
+                  "  pm.expect(pm.response.code, 'GenAI turn 2 failed: ' + body).to.eql(200);",
+                  "  var candidates = pm.response.json().candidates || [];",
+                  "  pm.expect(candidates, 'expected a candidate: ' + body).to.be.an('array').that.is.not.empty;",
+                  "  var parts = ((candidates[0] || {}).content || {}).parts || [];",
+                  "  var answered = parts.some(function (part) {",
+                  "    return !!part.functionCall || (!part.thought && typeof part.text === 'string' && part.text.length > 0);",
+                  "  });",
+                  "  pm.expect(answered, 'expected answer text or a functionCall part: ' + body).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"contents\":{{databricksGeminiGenAITurn2Contents428}},\"tools\":[{\"functionDeclarations\":[{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}],\"generationConfig\":{\"maxOutputTokens\":2048}}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/genai/v1beta/models/databricks/databricks-gemini-3-8-flash:generateContent",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "genai",
+                "v1beta",
+                "models",
+                "databricks",
+                "databricks-gemini-3-8-flash:generateContent"
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }
