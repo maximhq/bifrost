@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -794,6 +795,8 @@ func TestUpstreamHealthRemoveProviderDropsItsPairs(t *testing.T) {
 // must not record health for the removed provider again.
 func TestUpstreamHealthStreamEndingAfterRemoveProviderRecordsNothing(t *testing.T) {
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
 	client := newUpstreamHealthTestClient(t, 0, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fl := w.(http.Flusher)
@@ -803,6 +806,9 @@ func TestUpstreamHealthStreamEndingAfterRemoveProviderRecordsNothing(t *testing.
 		fmt.Fprint(w, `data: {"error":{"message":"The server had an error while processing your request","type":"server_error"}}`+"\n\n")
 		fl.Flush()
 	})
+	// Cleanups run last-registered first, so this releases the handler before the test server's
+	// Close waits on it, even when an assertion below ends the test early.
+	t.Cleanup(releaseHandler)
 	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
 	ch, err := client.ChatCompletionStreamRequest(ctx, upstreamHealthChatRequest())
 	if ch == nil {
@@ -820,10 +826,10 @@ func TestUpstreamHealthStreamEndingAfterRemoveProviderRecordsNothing(t *testing.
 			t.Fatalf("remove provider: %v", err)
 		}
 	case <-time.After(10 * time.Second):
-		close(release)
+		releaseHandler()
 		t.Fatal("RemoveProvider waited for the running stream")
 	}
-	close(release)
+	releaseHandler()
 	_, errs := drainChatStream(ch)
 	if len(errs) != 1 {
 		t.Fatalf("expected the stream to fail after its first chunk, got errs=%v", errs)
