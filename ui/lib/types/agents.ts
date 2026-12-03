@@ -194,6 +194,7 @@ export interface AgentConnectionFilters {
 	agent?: string[];
 	auth_mode?: ("user" | "vk")[];
 	status?: string[];
+	user_id?: string[];
 	limit: number;
 	offset: number;
 }
