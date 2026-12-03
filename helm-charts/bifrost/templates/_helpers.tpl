@@ -1663,6 +1663,7 @@ false
 {{- with $client.clientCredentials.assertionAudience }}{{- $_ := set $ccc "assertion_audience" . }}{{- end }}
 {{- with $client.clientCredentials.scopes }}{{- $_ := set $ccc "scopes" . }}{{- end }}
 {{- if hasKey $client.clientCredentials "resource" }}{{- $_ := set $ccc "resource" $client.clientCredentials.resource }}{{- end }}
+{{- with $client.clientCredentials.audience }}{{- $_ := set $ccc "audience" . }}{{- end }}
 {{- $_ := set $cc "client_credentials" $ccc }}
 {{- end }}
 {{- /* AWS SigV4 signing for auth_type "aws_sigv4": Bifrost signs with its own AWS identity, optionally assuming roleArn. */ -}}

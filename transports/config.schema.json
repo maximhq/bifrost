@@ -10889,6 +10889,10 @@
             "resource": {
               "type": "string",
               "description": "Resource indicator (RFC 8707) sent on the token request. Omitted: the MCP server URL. Empty string: not sent, for authorization servers that reject it."
+            },
+            "audience": {
+              "type": "string",
+              "description": "audience parameter sent on the token request, for authorization servers that choose the API from it rather than from resource, such as Auth0 (the API Identifier). Empty (default): not sent."
             }
           },
           "required": [

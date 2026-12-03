@@ -1145,6 +1145,8 @@ func TestValidateConfigSchema_MCPClientConfig_ClientCredentialsBlock(t *testing.
 		{"secret with key_id", `"client_id": "svc", "client_secret": "s", "key_id": "k1"`, false},
 		{"secret with assertion_audience", `"client_id": "svc", "client_secret": "s", "assertion_audience": "https://as.example.com"`, false},
 		{"key with auth_method", `"client_id": "svc", "private_key": "pem", "auth_method": "client_secret_post"`, false},
+		{"secret with audience", `"client_id": "svc", "client_secret": "s", "audience": "https://api.example.com"`, true},
+		{"key with audience", `"client_id": "svc", "private_key": "pem", "audience": "https://api.example.com"`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := `{"mcp": {"client_configs": [{"name": "cc", "connection_type": "http", "connection_string": "https://mcp.example.com/mcp", ` +

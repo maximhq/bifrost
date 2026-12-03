@@ -12295,6 +12295,49 @@ const AUTH66 = folder("AUTH-66 OAuth client credentials", `Setup: ${ALLOWLIST_TE
   restoreConfig("AUTH-66"),
 ]);
 
+// ================================================================ AUTH-68 client credentials against Auth0 and Entra
+
+// AUTH-68: client_credentials against stand-ins for Auth0's and Entra ID's token endpoints (wellknown-as-fixture.mjs),
+// which refuse a request the way the real ones do. The MCP server is a plain fleet server that ignores the token.
+const WKAS = "{{wellknown_as_url}}";
+const AUTH0_TOKEN = `${WKAS}/auth0/oauth/token`;
+const ENTRA_TOKEN = `${WKAS}/entra/tenant/oauth2/v2.0/token`;
+const AUTH0_API = "https://api.example.com/mcp";
+const ENTRA_SCOPE = "api://mcp-server/.default";
+const wkasReset = (id) => request(id, "setup: clear the stand-ins' token log", "POST", "/__reset", { base: WKAS, noAuth: true, body: {}, asserts: [A.status(200)] });
+// wkasLast checks the last token request the stand-in as received: each field in want, null meaning not sent.
+const wkasLast = (id, title, as, want) => request(id, title, "GET", "/__hits", { base: WKAS, noAuth: true, asserts: [A.status(200), A.custom(`the last ${as} token request is ${lit(want)}`, [
+  `var h = pm.response.json().filter(function (e) { return e.as === ${lit(as)}; });`,
+  "pm.expect(h.length, 'hits: ' + pm.response.text()).to.be.at.least(1);",
+  "var last = h[h.length - 1];",
+  `var want = ${lit(want)};`,
+  "Object.keys(want).forEach(function (k) { pm.expect(last[k], k + ' in ' + JSON.stringify(last)).to.eql(want[k]); });",
+])] });
+const AUTH68 = folder("AUTH-68 OAuth client credentials against Auth0 and Entra token endpoints", `Setup: ${ALLOWLIST_TEXT}; fleet server auth68 (echo_tool, add_tool) with no auth. Stand-ins for Auth0's and Entra ID's token endpoints know C1 (secret S1): Auth0, without its Resource Parameter Compatibility Profile, takes the API from audience (${AUTH0_API}) and ignores resource; Entra refuses resource and needs one /.default scope. Clients set token_url to the stand-in.`, [
+  ...allowlistOn("AUTH-68"),
+  ...freshServer("AUTH-68", "auth68", ["echo_tool", "add_tool"]),
+  wkasReset("AUTH-68"),
+  createExpect("AUTH-68", "Auth0: create with audience set to the API Identifier", ccBody("auth68-a", "auth68a", "auth68", { token_url: AUTH0_TOKEN, client_id: "C1", client_secret: "S1", audience: AUTH0_API }), [A.status(200)]),
+  wkasLast("AUTH-68", "Auth0 got the audience, and issued the token", "auth0", { status: 200, client_auth: "client_secret_basic", audience: AUTH0_API }),
+  getClient("AUTH-68", "auth68-a", "the audience is stored and returned", [A.custom("client_credentials.audience is the API Identifier", [
+    `pm.expect(pm.response.json().clients[0].config.client_credentials.audience, 'body: ' + pm.response.text()).to.equal(${lit(AUTH0_API)});`,
+  ])]),
+  execTool("AUTH-68", "execute auth68a-echo_tool", "auth68a-echo_tool", [A.status(200)]),
+  request("AUTH-68", "Auth0: create without audience fails with Auth0's reason", "POST", "/api/mcp/client", { body: ccBody("auth68-n", "auth68n", "auth68", { token_url: AUTH0_TOKEN, client_id: "C1", client_secret: "S1" }), asserts: [A.status(400), A.msgContains("access_denied: No audience parameter was provided, and no default audience has been configured")] }),
+  wkasLast("AUTH-68", "no audience was sent, and Auth0 refused", "auth0", { status: 403, audience: null }),
+  clientPut("AUTH-68", "Auth0: an update to an unknown audience is refused", "auth68-a", { client_credentials: { token_url: AUTH0_TOKEN, client_id: "C1", client_secret: "<redacted>", auth_method: "client_secret_basic", audience: "https://unknown.example.com" } }, [A.status(400), A.msgContains("Service not found: https://unknown.example.com")]),
+  getClient("AUTH-68", "auth68-a", "the refused audience is not stored", [A.custom("client_credentials.audience is still the API Identifier", [
+    `pm.expect(pm.response.json().clients[0].config.client_credentials.audience, 'body: ' + pm.response.text()).to.equal(${lit(AUTH0_API)});`,
+  ])]),
+  createExpect("AUTH-68", "Entra: create with a /.default scope and no resource", ccBody("auth68-e", "auth68e", "auth68", { token_url: ENTRA_TOKEN, client_id: "C1", client_secret: "S1", auth_method: "client_secret_post", scopes: [ENTRA_SCOPE], resource: "" }), [A.status(200)]),
+  wkasLast("AUTH-68", "Entra got the scope in the body, and no resource", "entra", { status: 200, client_auth: "client_secret_post", scope: ENTRA_SCOPE, resource: null, audience: null }),
+  execTool("AUTH-68", "execute auth68e-echo_tool", "auth68e-echo_tool", [A.status(200)]),
+  request("AUTH-68", "Entra: create that sends the default resource fails with AADSTS901002", "POST", "/api/mcp/client", { body: ccBody("auth68-r", "auth68r", "auth68", { token_url: ENTRA_TOKEN, client_id: "C1", client_secret: "S1", scopes: [ENTRA_SCOPE] }), asserts: [A.status(400), A.msgContains("AADSTS901002")] }),
+  request("AUTH-68", "Entra: create with a plain scope fails with AADSTS1002012", "POST", "/api/mcp/client", { body: ccBody("auth68-s", "auth68s", "auth68", { token_url: ENTRA_TOKEN, client_id: "C1", client_secret: "S1", scopes: ["mcp:read"], resource: "" }), asserts: [A.status(400), A.msgContains("AADSTS1002012")] }),
+  deleteClient("AUTH-68", "auth68-a"), deleteClient("AUTH-68", "auth68-e"),
+  restoreConfig("AUTH-68"),
+]);
+
 // ================================================================ AUTH-67 AWS SigV4 (IAM)
 
 // AUTH-67: aws_sigv4 signs every request with Bifrost's own AWS identity. The runner points Bifrost's default AWS
@@ -14016,7 +14059,7 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),
