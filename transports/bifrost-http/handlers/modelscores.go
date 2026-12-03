@@ -293,9 +293,11 @@ func (idx *modelScoreIndex) ensureFresh() {
 
 // refresh fetches the score catalog and writes it to the table. A short
 // payload is a stub, a truncated mirror or an intercepted transport: it is
-// discarded and the rows already stored stay in place. A walk that lost a
-// later page publishes what it read but does not count as fresh, so the next
-// list-models request after aaScoresRetryWait tries again.
+// discarded and the rows already stored stay in place. A partial walk (a
+// later page failed, or the page bound cut it short) publishes what it read
+// but does not count as fresh, so the next list-models request after
+// aaScoresRetryWait tries again. ensureFresh starts at most one refresh per
+// aaScoresRetryWait, which also bounds the warnings below and in fetch.
 func (idx *modelScoreIndex) refresh() {
 	rows, complete, err := idx.fetch()
 	switch {
@@ -306,9 +308,6 @@ func (idx *modelScoreIndex) refresh() {
 	default:
 		for key, score := range rows {
 			idx.scores.Put(key, score)
-		}
-		if !complete {
-			logger.Warn("model capability scores: a later page failed, published %d scored models and will retry", len(rows))
 		}
 	}
 	idx.mu.Lock()
@@ -389,6 +388,7 @@ func (idx *modelScoreIndex) fetch() (rows map[string]modelScore, complete bool, 
 		if err != nil {
 			// Keep the pages already collected: a partial catalog still beats
 			// none, and the row floor rejects a truncated first page.
+			logger.Warn("model capability scores: page %d failed (%v), the walk is partial with %d scored models and will be retried", page, err, len(rows))
 			return rows, false, nil
 		}
 		for key, score := range scoreRowsFromPayload(next) {
@@ -399,7 +399,11 @@ func (idx *modelScoreIndex) fetch() (rows map[string]modelScore, complete bool, 
 		payload = next
 	}
 	// A walk stopped by the page bound while more pages remain is partial.
-	return rows, !morePages(payload, page), nil
+	if morePages(payload, page) {
+		logger.Warn("model capability scores: stopped at the %d-page bound with more pages listed, the walk is partial with %d scored models and will be retried", aaScoresMaxPages, len(rows))
+		return rows, false, nil
+	}
+	return rows, true, nil
 }
 
 func morePages(payload *aaModelsResponse, next int) bool {

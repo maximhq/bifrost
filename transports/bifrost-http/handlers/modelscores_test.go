@@ -441,3 +441,52 @@ func TestModelScoreIndexFetch_RejectsOversizedPage(t *testing.T) {
 		t.Fatalf("a page over %d bytes must be rejected", aaScoresMaxPageBytes)
 	}
 }
+
+// warnCaptureLogger records Warn lines so a test can read what an operator sees.
+type warnCaptureLogger struct {
+	mockLogger
+	warns []string
+}
+
+func (l *warnCaptureLogger) Warn(format string, args ...any) {
+	l.warns = append(l.warns, fmt.Sprintf(format, args...))
+}
+
+// TestModelScoreIndexRefresh_LogsWhyAWalkIsPartial pins the warning a partial
+// walk leaves: the page bound and a failed later page are told apart, the
+// failed page's status is reported, and the API key never appears.
+func TestModelScoreIndexRefresh_LogsWhyAWalkIsPartial(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		totalPages int
+		failPage   int
+		want       string
+	}{
+		{name: "page bound", totalPages: aaScoresMaxPages + 1, want: fmt.Sprintf("stopped at the %d-page bound with more pages listed", aaScoresMaxPages)},
+		{name: "later page failed", totalPages: 3, failPage: 2, want: "page 2 failed (" + (&scoreFetchError{status: http.StatusTooManyRequests}).Error() + ")"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := newTestScoreIndex(t, nil)
+			capture := &warnCaptureLogger{}
+			SetLogger(capture)
+			t.Cleanup(func() { SetLogger(&mockLogger{}) })
+			serveScores(t, idx, func(w http.ResponseWriter, r *http.Request) {
+				page := 1
+				fmt.Sscanf(r.URL.Query().Get("page"), "%d", &page)
+				if page == tc.failPage {
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				fmt.Fprint(w, scorePage((page-1)*aaScoresMinRows, aaScoresMinRows, page, tc.totalPages))
+			})
+			idx.refresh()
+			warns := strings.Join(capture.warns, "\n")
+			if !strings.Contains(warns, tc.want) {
+				t.Fatalf("warnings %q do not report %q", warns, tc.want)
+			}
+			if strings.Contains(warns, "test-key") {
+				t.Fatalf("a warning carries the API key: %q", warns)
+			}
+		})
+	}
+}
