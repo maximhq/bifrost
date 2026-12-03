@@ -319,7 +319,7 @@ func (provider *XAIProvider) Speech(ctx *schemas.BifrostContext, key schemas.Key
 		ctx,
 		request,
 		func() (*XAISpeechRequest, error) {
-			return ToXAISpeechRequest(request), nil
+			return ToXAISpeechRequest(request)
 		})
 	if bifrostErr != nil {
 		return nil, bifrostErr

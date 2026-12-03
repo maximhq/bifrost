@@ -253,7 +253,11 @@ func BenchmarkToXAISpeechRequest(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := providerUtils.MarshalSorted(ToXAISpeechRequest(req)); err != nil {
+		xaiReq, err := ToXAISpeechRequest(req)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := providerUtils.MarshalSorted(xaiReq); err != nil {
 			b.Fatal(err)
 		}
 	}

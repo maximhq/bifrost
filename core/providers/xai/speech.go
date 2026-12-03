@@ -1,6 +1,7 @@
 package xai
 
 import (
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -37,10 +38,12 @@ func (r *XAISpeechRequest) GetExtraParams() map[string]interface{} {
 
 // ToXAISpeechRequest maps a Bifrost speech request onto xAI's /v1/tts body.
 // response_format becomes output_format.codec; an ExtraParams "sample_rate" sets
-// output_format.sample_rate. xAI's TTS endpoint takes no model field.
-func ToXAISpeechRequest(bifrostReq *schemas.BifrostSpeechRequest) *XAISpeechRequest {
+// output_format.sample_rate. xAI's TTS endpoint takes no model field. /v1/tts speaks
+// with one voice, so a multi-speaker voice config is refused as an invalid request rather
+// than silently read with the default voice.
+func ToXAISpeechRequest(bifrostReq *schemas.BifrostSpeechRequest) (*XAISpeechRequest, error) {
 	if bifrostReq == nil || bifrostReq.Input == nil {
-		return nil
+		return nil, nil
 	}
 
 	xaiReq := &XAISpeechRequest{
@@ -51,7 +54,10 @@ func ToXAISpeechRequest(bifrostReq *schemas.BifrostSpeechRequest) *XAISpeechRequ
 
 	params := bifrostReq.Params
 	if params == nil {
-		return xaiReq
+		return xaiReq, nil
+	}
+	if params.VoiceConfig != nil && len(params.VoiceConfig.MultiVoiceConfig) > 0 {
+		return nil, providerUtils.InvalidRequestErrorf("xai speech does not support multi-speaker voices")
 	}
 
 	if params.LanguageCode != nil && *params.LanguageCode != "" {
@@ -80,5 +86,5 @@ func ToXAISpeechRequest(bifrostReq *schemas.BifrostSpeechRequest) *XAISpeechRequ
 		}
 	}
 
-	return xaiReq
+	return xaiReq, nil
 }

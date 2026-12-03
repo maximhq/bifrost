@@ -135,10 +135,11 @@ func TestToXAISpeechRequest(t *testing.T) {
 	t.Parallel()
 
 	t.Run("defaults", func(t *testing.T) {
-		got := xai.ToXAISpeechRequest(&schemas.BifrostSpeechRequest{
+		got, err := xai.ToXAISpeechRequest(&schemas.BifrostSpeechRequest{
 			Model: "grok-tts",
 			Input: &schemas.SpeechInput{Input: "Hello."},
 		})
+		require.NoError(t, err)
 		body, err := providerUtils.MarshalSorted(got)
 		require.NoError(t, err)
 		assert.JSONEq(t, `{"text":"Hello.","language":"auto","voice_id":"eve"}`, string(body))
@@ -146,7 +147,7 @@ func TestToXAISpeechRequest(t *testing.T) {
 
 	t.Run("params", func(t *testing.T) {
 		extra := map[string]interface{}{"sample_rate": 16000}
-		got := xai.ToXAISpeechRequest(&schemas.BifrostSpeechRequest{
+		got, err := xai.ToXAISpeechRequest(&schemas.BifrostSpeechRequest{
 			Model: "grok-tts",
 			Input: &schemas.SpeechInput{Input: "Hej."},
 			Params: &schemas.SpeechParameters{
@@ -157,12 +158,59 @@ func TestToXAISpeechRequest(t *testing.T) {
 				ExtraParams:    extra,
 			},
 		})
+		require.NoError(t, err)
 		body, err := providerUtils.MarshalSorted(got)
 		require.NoError(t, err)
 		assert.JSONEq(t, `{"text":"Hej.","language":"sv","voice_id":"ara","speed":1.2,"output_format":{"codec":"wav","sample_rate":16000}}`, string(body))
 		assert.Empty(t, got.ExtraParams, "sample_rate is consumed")
 		assert.Contains(t, extra, "sample_rate", "caller's map is not mutated")
 	})
+
+	t.Run("multi-speaker voice config is refused", func(t *testing.T) {
+		got, err := xai.ToXAISpeechRequest(&schemas.BifrostSpeechRequest{
+			Model: "grok-tts",
+			Input: &schemas.SpeechInput{Input: "Two voices."},
+			Params: &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{MultiVoiceConfig: []schemas.VoiceConfig{
+				{Speaker: "A", Voice: "ara"},
+				{Speaker: "B", Voice: "rex"},
+			}}},
+		})
+		require.Error(t, err)
+		assert.True(t, providerUtils.IsInvalidRequestError(err), "refused as an invalid request: %v", err)
+		assert.Nil(t, got)
+	})
+}
+
+// /v1/tts speaks with one voice: a multi-speaker request fails with a 400 before
+// anything is sent, instead of being read with the default voice.
+func TestXAISpeechRefusesMultiSpeakerVoices(t *testing.T) {
+	t.Parallel()
+
+	var hits int
+	var mu sync.Mutex
+	provider := newXAITestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("ID3"))
+	})
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	_, bifrostErr := provider.Speech(ctx, schemas.Key{Value: *schemas.NewSecretVar("xai-test")}, &schemas.BifrostSpeechRequest{
+		Model: "grok-tts",
+		Input: &schemas.SpeechInput{Input: "Two voices."},
+		Params: &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{MultiVoiceConfig: []schemas.VoiceConfig{
+			{Speaker: "A", Voice: "ara"},
+			{Speaker: "B", Voice: "rex"},
+		}}},
+	})
+	require.NotNil(t, bifrostErr)
+	require.NotNil(t, bifrostErr.StatusCode)
+	assert.Equal(t, http.StatusBadRequest, *bifrostErr.StatusCode)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Zero(t, hits, "no request reaches /v1/tts")
 }
 
 func TestXAISpeechReturnsRawAudio(t *testing.T) {
