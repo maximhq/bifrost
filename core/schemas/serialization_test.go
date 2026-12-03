@@ -2453,8 +2453,7 @@ func TestSonic_ChatContentBlock_VideoURLRoundTrip(t *testing.T) {
 
 	output, err := Marshal(block)
 	require.NoError(t, err)
-	assert.Contains(t, string(output), `"video_url"`)
-	assert.Contains(t, string(output), `data:video/mp4;base64,AAAA`)
+	assert.JSONEq(t, input, string(output))
 }
 
 func TestDeepCopyChatMessagePreservesVideoURL(t *testing.T) {
