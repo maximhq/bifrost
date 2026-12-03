@@ -746,6 +746,22 @@ function folderH() {
     write("H12 the header key writes", "chat", body("H12"), [H.key("h12")], { save: "h12" }),
     hit("H12 the header key hits", "chat", body("H12"), [H.key("h12")], { same: "h12" }),
     miss("H12 the default bucket is untouched", "chat", body("H12"), [], { distinct: ["h12"] }),
+    write("H13 write without prewarm", "chat", body("H13"), [H.key("h13")], { save: "h13" }),
+    hit("H13 normal read hits", "chat", body("H13"), [H.key("h13")], { same: "h13" }),
+    infer("H13 prewarm request bypasses the cache (outcome none)", "chat", chat("H13: prewarm bypass", { prompt_cache_options: { prewarm: true } }), [H.key("h13")], { outcome: "none" }),
+    infer("H13 prewarm on a stream bypasses the cache (outcome none)", "chat", chatStream("H13: prewarm bypass", { prompt_cache_options: { prewarm: true } }), [H.key("h13")], { outcome: "none" }),
+    write("H13 responses write without prewarm", "responses", responses("H13: responses write"), [H.key("h13r")], { save: "h13r" }),
+    hit("H13 responses normal read hits", "responses", responses("H13: responses write"), [H.key("h13r")], { same: "h13r" }),
+    infer("H13 prewarm on responses bypasses the cache (outcome none)", "responses", responses("H13: responses write", { prompt_cache_options: { prewarm: true } }), [H.key("h13r")], { outcome: "none" }),
+    write("H14 write without comparison_response_id", "chat", body("H14"), [H.key("h14")], { save: "h14" }),
+    hit("H14 same request hits", "chat", body("H14"), [H.key("h14")], { same: "h14" }),
+    write("H14 comparison_response_id changes the hash: different entry", "chat", chat("H14: comparison_response_id", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14")], { save: "h14r", distinct: ["h14"] }),
+    hit("H14 comparison_response_id entry hits with the same id", "chat", chat("H14: comparison_response_id", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14")], { same: "h14r" }),
+    miss("H14 different comparison_response_id misses", "chat", chat("H14: comparison_response_id", { prompt_cache_options: { comparison_response_id: "resp_ref_2" } }), [H.key("h14")], { distinct: ["h14", "h14r"] }),
+    write("H14 responses write without comparison_response_id", "responses", responses("H14: responses comparison"), [H.key("h14resp")], { save: "h14resp" }),
+    write("H14 responses comparison_response_id changes the hash: different entry", "responses", responses("H14: responses comparison", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14resp")], { save: "h14respr", distinct: ["h14resp"] }),
+    hit("H14 responses comparison_response_id entry hits with the same id", "responses", responses("H14: responses comparison", { prompt_cache_options: { comparison_response_id: "resp_ref_1" } }), [H.key("h14resp")], { same: "h14respr" }),
+    miss("H14 responses different comparison_response_id misses", "responses", responses("H14: responses comparison", { prompt_cache_options: { comparison_response_id: "resp_ref_2" } }), [H.key("h14resp")], { distinct: ["h14resp", "h14respr"] }),
     putPlugin("H cleanup: direct baseline", DIRECT())
   );
   return folder("H: per-request headers", items);

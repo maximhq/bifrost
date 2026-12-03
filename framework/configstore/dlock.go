@@ -223,6 +223,13 @@ func (m *DistributedLockManager) acquire(ctx context.Context, key string, take f
 	return held, release, nil
 }
 
+// MaxWait returns the maximum total time Acquire will wait before returning
+// ErrLockNotAcquired when the lock is held by another caller.
+// This is used by callers to verify the wait window covers their operation budget.
+func (m *DistributedLockManager) MaxWait() time.Duration {
+	return m.retryInterval * time.Duration(m.maxRetries)
+}
+
 // CleanupExpiredLocks removes all expired locks from the store.
 // This can be called periodically to clean up stale locks.
 func (m *DistributedLockManager) CleanupExpiredLocks(ctx context.Context) (int64, error) {
