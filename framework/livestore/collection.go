@@ -326,12 +326,13 @@ func (c *Collection[T]) Range(fn func(*T) bool) {
 }
 
 // Load is Get that reads the database on a miss and publishes what it finds, with its ChildOf
-// children, as Refresh does. It covers a row written to the database before a refresh brought it in. A miss is never answered by a
-// read that started before the call: calls made while a read of the ID runs wait for it and share
-// one follow-up read, so a burst costs at most two reads, and a row written while the first read
-// ran is found. Reads of one ID run under its record lock, so an older read never publishes over
-// a newer one. With WithNegativeTTL, an ID with no row is remembered for the TTL, so it is read at
-// most once per TTL.
+// children, as Refresh does. It covers a row written to the database before a refresh brought it
+// in. A miss is never answered by a read that started before the call: calls made while a read of
+// the ID runs wait for it and share one follow-up read, so a burst costs at most two refreshes of
+// the ID, and a row written while the first read ran is found. A call whose ctx ends while it
+// waits returns the context's error. Reads of one ID run under its record lock, so an older read
+// never publishes over a newer one. With WithNegativeTTL, an ID with no row is remembered for the
+// TTL, so it is read at most once per TTL.
 func (c *Collection[T]) Load(ctx context.Context, id string) (*T, bool, error) {
 	if err := inSubscriber(ctx); err != nil {
 		return nil, false, err
@@ -432,7 +433,7 @@ func (c *Collection[T]) childHandle(pl parentLink[T]) childHandle {
 			}
 			return c.byID(recs), nil
 		},
-		hasParent: func(rec any) bool { return pl.parentID(rec.(*T)) != "" },
+		parentOf: func(rec any) string { return pl.parentID(rec.(*T)) },
 		namesAParent: func(rec any) bool {
 			for _, other := range c.parents {
 				if other.parentID(rec.(*T)) != "" {
@@ -546,6 +547,15 @@ func (c *Collection[T]) shareIDs(recs []*T) {
 	for _, r := range recs {
 		c.share(r, c.store.sharedID)
 	}
+}
+
+// heldRecord returns the record held under id.
+func (c *Collection[T]) heldRecord(id string) (any, bool) {
+	rec, ok := c.records.get(id)
+	if !ok {
+		return nil, false
+	}
+	return rec, true
 }
 
 // heldID returns the primary key of the record held under id, as the record itself holds it.
@@ -970,10 +980,10 @@ func (sm *shardedMap[V]) each(fn func(string, V) bool) {
 // readGroup coalesces concurrent database reads of one key without ever handing a caller the
 // result of a read that started before its call. A shared read (singleflight) would: a caller
 // whose own write committed after the read began would get the pre-write row and memory would
-// keep it. Do returns only after a run of fn that started after the call. Callers that arrive
-// while a run is in flight wait for it, then share one follow-up run that covers every caller
-// registered before it started, so a burst costs at most two runs unless callers keep arriving
-// during the follow-up.
+// keep it. Do returns only after a run of fn that started after the call, or with the caller's
+// context error when that context ends while it waits. Callers that arrive while a run is in
+// flight wait for it, then share one follow-up run that covers every caller registered before it
+// started, so a burst costs at most two runs unless callers keep arriving during the follow-up.
 type readGroup struct {
 	mu    sync.Mutex
 	state map[string]*readState
@@ -990,8 +1000,8 @@ type readState struct {
 	// requested is the sequence number handed to the latest caller.
 	requested atomic.Uint64
 	// run holds one token while a caller checks or runs for the key: it serialises runs and guards
-	// covered, lastVal, lastErr and lastRunCanceled. A channel rather than a mutex, so a caller that
-	// may give up waits in a select on its context.
+	// covered, lastVal, lastErr and lastRunCanceled. A channel rather than a mutex, so a waiting
+	// caller selects on its context and gives up when it ends.
 	run chan struct{}
 	// covered is the highest request sequence a finished run started after.
 	covered uint64
@@ -1007,21 +1017,16 @@ type readState struct {
 }
 
 // Do runs fn for key, or waits for and shares a run that started after this call. It returns the
-// error of the run that served this caller. ctx is the caller's context; fn uses it for its work.
+// error of the run that served this caller. A caller that finds another caller's run in progress
+// and whose ctx ends while it waits returns ctx.Err() without waiting further; a caller that finds
+// the key idle runs whatever its ctx says. ctx is the caller's context; fn uses it for its work.
 func (g *readGroup) Do(ctx context.Context, key string, fn func() error) error {
-	_, err := g.do(ctx, key, false, func() (any, error) { return nil, fn() })
+	_, err := g.DoValue(ctx, key, func() (any, error) { return nil, fn() })
 	return err
 }
 
-// DoValue is Do for a run that produces a value: every caller the run serves receives it. A
-// caller that finds another caller's run in progress and whose ctx ends while it waits returns
-// ctx.Err() without waiting further; a caller that finds the key idle runs whatever its ctx says.
+// DoValue is Do for a run that produces a value: every caller the run serves receives it.
 func (g *readGroup) DoValue(ctx context.Context, key string, fn func() (any, error)) (any, error) {
-	return g.do(ctx, key, true, fn)
-}
-
-// do is Do and DoValue: giveUp lets a waiting caller return when its ctx ends.
-func (g *readGroup) do(ctx context.Context, key string, giveUp bool, fn func() (any, error)) (any, error) {
 	st := g.acquire(key)
 	defer g.release(key, st)
 
@@ -1029,10 +1034,6 @@ func (g *readGroup) do(ctx context.Context, key string, giveUp bool, fn func() (
 	select {
 	case st.run <- struct{}{}:
 	default:
-		if !giveUp {
-			st.run <- struct{}{}
-			break
-		}
 		select {
 		case st.run <- struct{}{}:
 		case <-ctx.Done():
