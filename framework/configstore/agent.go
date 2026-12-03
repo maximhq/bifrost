@@ -111,7 +111,8 @@ func validateAgentVirtualKeyIDs(ctx context.Context, tx *gorm.DB, virtualKeyIDs 
 // in one transaction, so a caller never observes an agent without its intended
 // grants or grants without their agent. Referenced virtual keys are validated first.
 func (s *RDBConfigStore) CreateAgentRegistration(ctx context.Context, registration *schemas.AgentRegistration) error {
-	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	var cleared []tables.TableOauthConfig
+	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := validateAgentVirtualKeyIDs(ctx, tx, registration.VirtualKeyIDs); err != nil {
 			return err
 		}
@@ -126,7 +127,8 @@ func (s *RDBConfigStore) CreateAgentRegistration(ctx context.Context, registrati
 		}
 		// An agent of the same name deleted earlier may have left state a
 		// sign-in wrote after the delete.
-		if err := deleteAgentOauthState(tx, registration.Name, false); err != nil {
+		var err error
+		if cleared, err = deleteAgentOauthState(tx, registration.Name, false); err != nil {
 			return err
 		}
 		row := registrationToTable(registration)
@@ -140,6 +142,10 @@ func (s *RDBConfigStore) CreateAgentRegistration(ctx context.Context, registrati
 		}
 		return nil
 	})
+	if err == nil {
+		s.removeAgentClientSecrets(ctx, cleared)
+	}
+	return err
 }
 
 // UpdateAgentRegistration replaces a registration and its grants transactionally.
@@ -151,7 +157,8 @@ func (s *RDBConfigStore) CreateAgentRegistration(ctx context.Context, registrati
 // moving off per_user_oauth or to another card URL deletes them too (see
 // deleteAgentOauthState).
 func (s *RDBConfigStore) UpdateAgentRegistration(ctx context.Context, registration *schemas.AgentRegistration) error {
-	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	var cleared []tables.TableOauthConfig
+	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var existing tables.TableAgentRegistration
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&existing, "name = ?", registration.Name).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -164,7 +171,8 @@ func (s *RDBConfigStore) UpdateAgentRegistration(ctx context.Context, registrati
 			// so they are not sent to another one.
 			keeps := usesPerUserOAuth(registration.RuntimeAuth) && existing.AgentCardURL == registration.AgentCardURL
 			if !keeps || existing.RuntimeAuth.PerUserOAuth.DiffersFrom(registration.RuntimeAuth.PerUserOAuth) {
-				if err := deleteAgentOauthState(tx, registration.Name, keeps); err != nil {
+				var err error
+				if cleared, err = deleteAgentOauthState(tx, registration.Name, keeps); err != nil {
 					return err
 				}
 			}
@@ -196,6 +204,10 @@ func (s *RDBConfigStore) UpdateAgentRegistration(ctx context.Context, registrati
 		}
 		return nil
 	})
+	if err == nil {
+		s.removeAgentClientSecrets(ctx, cleared)
+	}
+	return err
 }
 
 // ListAgentRegistrations loads every registration plus all grants in two ordered
@@ -304,11 +316,13 @@ func (s *RDBConfigStore) ReplaceVirtualKeyAgentGrants(ctx context.Context, virtu
 // transaction, so no grant row can outlive the agent it references. A missing
 // registration is reported as ErrNotFound rather than silently succeeding.
 func (s *RDBConfigStore) DeleteAgentRegistration(ctx context.Context, name string) error {
-	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	var cleared []tables.TableOauthConfig
+	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("agent_name = ?", name).Delete(&tables.TableVirtualKeyAgentGrant{}).Error; err != nil {
 			return err
 		}
-		if err := deleteAgentOauthState(tx, name, false); err != nil {
+		var err error
+		if cleared, err = deleteAgentOauthState(tx, name, false); err != nil {
 			return err
 		}
 		result := tx.Delete(&tables.TableAgentRegistration{}, "name = ?", name)
@@ -320,6 +334,10 @@ func (s *RDBConfigStore) DeleteAgentRegistration(ctx context.Context, name strin
 		}
 		return nil
 	})
+	if err == nil {
+		s.removeAgentClientSecrets(ctx, cleared)
+	}
+	return err
 }
 
 // CreateAgentOauthClient stores client as the named agent's prepared OAuth
@@ -352,11 +370,13 @@ func usesPerUserOAuth(auth *schemas.UpstreamAuth) bool {
 // behind: its pending sign-ins and its prepared OAuth client, and its callers'
 // credentials. keepTokens keeps the credentials, marked needs_reauth so each
 // caller signs in again with the new client, for an agent that keeps
-// per_user_oauth; otherwise they are deleted.
-func deleteAgentOauthState(tx *gorm.DB, name string, keepTokens bool) error {
+// per_user_oauth; otherwise they are deleted. It returns the deleted client,
+// whose vault secrets the caller removes once the transaction commits
+// (removeAgentClientSecrets), so a rolled-back write keeps them.
+func deleteAgentOauthState(tx *gorm.DB, name string, keepTokens bool) ([]tables.TableOauthConfig, error) {
 	upstream := schemas.AgentRef(name)
 	if err := whereUpstream(tx, upstream).Delete(&tables.TableMCPOauthFlow{}).Error; err != nil {
-		return fmt.Errorf("failed to delete the OAuth sign-ins of agent %s: %w", name, err)
+		return nil, fmt.Errorf("failed to delete the OAuth sign-ins of agent %s: %w", name, err)
 	}
 	tokens := whereUpstream(tx.Model(&tables.TableMCPOauthToken{}), upstream)
 	var err error
@@ -366,17 +386,32 @@ func deleteAgentOauthState(tx *gorm.DB, name string, keepTokens bool) error {
 		err = tokens.Delete(&tables.TableMCPOauthToken{}).Error
 	}
 	if err != nil {
-		return fmt.Errorf("failed to clear the OAuth connections of agent %s: %w", name, err)
+		return nil, fmt.Errorf("failed to clear the OAuth connections of agent %s: %w", name, err)
 	}
-	// Deleting the loaded rows lets the vault callback remove the client's secret.
 	var clients []tables.TableOauthConfig
 	if err := tx.Where("id = ?", tables.AgentOAuthConfigID(name)).Find(&clients).Error; err != nil {
-		return fmt.Errorf("failed to load the OAuth client of agent %s: %w", name, err)
+		return nil, fmt.Errorf("failed to load the OAuth client of agent %s: %w", name, err)
 	}
-	if len(clients) > 0 {
-		if err := tx.Delete(&clients).Error; err != nil {
-			return fmt.Errorf("failed to delete the OAuth client of agent %s: %w", name, err)
+	// Deleted by ID, not as the loaded rows, so the vault callback leaves the
+	// secrets until the transaction commits.
+	if err := tx.Delete(&tables.TableOauthConfig{}, "id = ?", tables.AgentOAuthConfigID(name)).Error; err != nil {
+		return nil, fmt.Errorf("failed to delete the OAuth client of agent %s: %w", name, err)
+	}
+	return clients, nil
+}
+
+// removeAgentClientSecrets removes the vault secrets of agent OAuth clients a
+// committed transaction deleted.
+func (s *RDBConfigStore) removeAgentClientSecrets(ctx context.Context, clients []tables.TableOauthConfig) {
+	if !schemas.VaultStoreWriteEnabled() {
+		return
+	}
+	for i := range clients {
+		base := schemas.VaultBasePath(clients[i].TableName(), clients[i].VaultPathKey())
+		for _, err := range schemas.RemoveOwnedVaultSecretVars(ctx, base, &clients[i]) {
+			if s.logger != nil {
+				s.logger.Warn("failed to remove the vault secret of agent OAuth client %s: %v", clients[i].ID, err)
+			}
 		}
 	}
-	return nil
 }
