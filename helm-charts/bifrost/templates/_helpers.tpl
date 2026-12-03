@@ -1803,10 +1803,19 @@ false
 {{- end }}
 {{- if hasKey .Values.bifrost.mcp.toolManagerConfig "codeModeDiscoveryRanker" }}
 {{- with .Values.bifrost.mcp.toolManagerConfig.codeModeDiscoveryRanker }}
+{{- if or .url .decisionModel }}
+{{- $ranker := dict }}
 {{- if .url }}
-{{- $ranker := dict "url" .url }}
+{{- $_ := set $ranker "url" .url }}
+{{- end }}
 {{- if .tokenFile }}
 {{- $_ := set $ranker "token_file" .tokenFile }}
+{{- end }}
+{{- if .decisionModel }}
+{{- $_ := set $ranker "decision_model" .decisionModel }}
+{{- end }}
+{{- if .fallbacks }}
+{{- $_ := set $ranker "fallbacks" .fallbacks }}
 {{- end }}
 {{- if .timeoutSeconds }}
 {{- $_ := set $ranker "timeout_seconds" .timeoutSeconds }}
