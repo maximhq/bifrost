@@ -231,6 +231,10 @@ type TableMCPOauthToken struct {
 	CreatedAt        time.Time  `gorm:"index;not null" json:"created_at"`
 	UpdatedAt        time.Time  `gorm:"index;not null" json:"updated_at"`
 
+	// What the credential is for: an MCP client (MCPClientID) or an agent (AgentName, with MCPClientID "").
+	UpstreamKind schemas.UpstreamKind `gorm:"type:varchar(32);not null;default:'mcp_client'" json:"upstream_kind"`
+	AgentName    string               `gorm:"type:varchar(255);not null;default:'';index" json:"agent_name,omitempty"`
+
 	// Display-only relations (no DB-level FK constraint — "-:migration" skips
 	// both constraint creation and ordinary column migration for these two
 	// fields; the actual FK values live in MCPClientID/VirtualKeyID above,
@@ -261,6 +265,9 @@ func (TableMCPOauthToken) TableName() string {
 
 // BeforeSave hook
 func (t *TableMCPOauthToken) BeforeSave(tx *gorm.DB) error {
+	if err := normalizeUpstream(&t.UpstreamKind, t.MCPClientID, t.AgentName); err != nil {
+		return fmt.Errorf("invalid oauth token row: %w", err)
+	}
 	// Ensure token type is set
 	if t.TokenType == "" {
 		t.TokenType = "Bearer"
@@ -286,6 +293,48 @@ func (t *TableMCPOauthToken) AfterFind(tx *gorm.DB) error {
 		if err := decryptString(&t.RefreshToken); err != nil {
 			return fmt.Errorf("failed to decrypt oauth refresh token: %w", err)
 		}
+	}
+	return nil
+}
+
+// Upstream returns the upstream this credential is for.
+func (t *TableMCPOauthToken) Upstream() schemas.UpstreamRef {
+	return upstreamRef(t.UpstreamKind, t.MCPClientID, t.AgentName)
+}
+
+// Upstream returns the upstream this sign-in is for.
+func (s *TableMCPOauthFlow) Upstream() schemas.UpstreamRef {
+	return upstreamRef(s.UpstreamKind, s.MCPClientID, s.AgentName)
+}
+
+// upstreamRef builds the reference a row's kind columns name. An empty kind is
+// an MCP client, as normalizeUpstream stores it.
+func upstreamRef(kind schemas.UpstreamKind, mcpClientID, agentName string) schemas.UpstreamRef {
+	if kind == schemas.UpstreamKindAgent {
+		return schemas.AgentRef(agentName)
+	}
+	return schemas.MCPClientRef(mcpClientID)
+}
+
+// normalizeUpstream defaults an empty kind to an MCP client, since MCP code
+// builds token and flow rows without one and CreateOauthToken saves the whole
+// struct, and refuses a row whose columns do not match its kind: an agent row
+// names its agent and no MCP client, and an MCP row names no agent.
+func normalizeUpstream(kind *schemas.UpstreamKind, mcpClientID, agentName string) error {
+	if *kind == "" {
+		*kind = schemas.UpstreamKindMCPClient
+	}
+	switch *kind {
+	case schemas.UpstreamKindMCPClient:
+		if agentName != "" {
+			return fmt.Errorf("an MCP client row cannot name agent %q", agentName)
+		}
+	case schemas.UpstreamKindAgent:
+		if agentName == "" || mcpClientID != "" {
+			return fmt.Errorf("an agent row needs an agent name and no MCP client")
+		}
+	default:
+		return fmt.Errorf("unknown upstream kind %q", *kind)
 	}
 	return nil
 }
@@ -345,6 +394,10 @@ type TableMCPOauthFlow struct {
 	// value comes back with it. Only the hash is stored; "" means no browser has started the flow.
 	BrowserBindingHash string `gorm:"type:varchar(64)" json:"-"`
 
+	// What the sign-in is for: an MCP client (MCPClientID) or an agent (AgentName, with MCPClientID "").
+	UpstreamKind schemas.UpstreamKind `gorm:"type:varchar(32);not null;default:'mcp_client'" json:"upstream_kind"`
+	AgentName    string               `gorm:"type:varchar(255);not null;default:'';index" json:"agent_name,omitempty"`
+
 	// Display-only relations (no DB-level FK constraint; preloaded for
 	// sessions/admin UI). "-:migration" is load-bearing, not decorative — see
 	// the matching comment on TableMCPOauthToken.MCPClient/VirtualKey above
@@ -366,6 +419,9 @@ func (TableMCPOauthFlow) TableName() string {
 }
 
 func (s *TableMCPOauthFlow) BeforeSave(tx *gorm.DB) error {
+	if err := normalizeUpstream(&s.UpstreamKind, s.MCPClientID, s.AgentName); err != nil {
+		return fmt.Errorf("invalid oauth flow row: %w", err)
+	}
 	if s.Status == "" {
 		s.Status = "pending"
 	}
