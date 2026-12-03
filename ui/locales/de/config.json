@@ -302,7 +302,46 @@
 		"hiddenRequestTypesLoadError": "Ausgeblendete Anfragetypen konnten nicht geladen werden.",
 		"loadingConfiguration": "Konfiguration wird geladen…",
 		"allRequestTypesVisible": "Alle Anfragetypen sind sichtbar",
-		"noRequestTypes": "Keine Anfragetypen gefunden."
+		"noRequestTypes": "Keine Anfragetypen gefunden.",
+		"objectTags": {
+			"title": "Objektspeicher-Tags",
+			"help": "Tags, die an jedes Log-Objekt im Objektspeicher geschrieben werden. S3 speichert sie als Objekt-Tags, Azure und GCS als Metadaten. Eine bearbeitete Tabelle ersetzt ihre Standard-Tags.",
+			"tables": {
+				"logs": "LLM-Logs",
+				"mcp_logs": "MCP-Logs",
+				"agent_logs": "Agent-Logs",
+				"relay_logs": "Relay-Logs"
+			},
+			"custom": "Benutzerdefiniert",
+			"tableHasErrors": "Diese Tabelle enthält Fehler",
+			"usingDefaults": "Standard-Tags werden verwendet",
+			"count": "{{count}} / {{max}} Tags",
+			"reset": "Auf Standard zurücksetzen",
+			"key": "Schlüssel",
+			"source": "Quelle",
+			"value": "Wert",
+			"remove": "Tag entfernen",
+			"empty": "Keine Tags. Objekte für diese Tabelle werden ohne Tags geschrieben.",
+			"keyPlaceholder": "team",
+			"staticValue": "Statischer Wert",
+			"fromLog": "Aus jedem Log übernommen",
+			"valuePlaceholder": "plattform oder env.MY_VAR",
+			"add": "Tag hinzufügen",
+			"limitReached": "Limit von {{max}} Tags erreicht",
+			"fixErrors": "Behebe die Fehler bei den Objektspeicher-Tags vor dem Speichern.",
+			"errors": {
+				"keyRequired": "Gib einen Schlüssel ein.",
+				"keyTooLong": "Schlüssel dürfen höchstens 128 Zeichen lang sein.",
+				"keyInvalid": "Verwende nur Buchstaben, Ziffern, Leerzeichen und + - = . _ : / @",
+				"keyReserved": "Schlüssel, die mit aws: beginnen, sind von AWS reserviert.",
+				"keyDuplicate": "Dieser Schlüssel wird in dieser Tabelle bereits verwendet.",
+				"keyCollides": "Ein anderer Schlüssel in dieser Tabelle ergibt denselben Azure-Metadatennamen, der Groß- und Kleinschreibung ignoriert und andere Zeichen als Buchstaben, Ziffern und _ ersetzt.",
+				"valueRequired": "Gib einen Wert oder eine env.VAR-Referenz ein.",
+				"valueTooLong": "Werte dürfen höchstens 256 Zeichen lang sein.",
+				"valueInvalid": "Verwende nur Buchstaben, Ziffern, Leerzeichen und + - = . _ : / @",
+				"valueVault": "Vault-Referenzen werden hier nicht unterstützt. Verwende einen Wert oder env.VAR."
+			}
+		}
 	},
 	"observability": {
 		"prometheusLabels": "Prometheus-Labels",

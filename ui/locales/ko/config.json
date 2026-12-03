@@ -302,7 +302,46 @@
 		"hiddenRequestTypesLoadError": "숨겨진 요청 유형을 로드할 수 없어요.",
 		"loadingConfiguration": "구성 로드 중…",
 		"allRequestTypesVisible": "모든 요청 유형이 표시돼요.",
-		"noRequestTypes": "요청 유형을 찾을 수 없어요."
+		"noRequestTypes": "요청 유형을 찾을 수 없어요.",
+		"objectTags": {
+			"title": "객체 스토리지 태그",
+			"help": "객체 스토리지의 모든 로그 객체에 기록되는 태그예요. S3는 객체 태그로, Azure와 GCS는 메타데이터로 저장해요. 테이블을 편집하면 기본 태그가 대체돼요.",
+			"tables": {
+				"logs": "LLM 로그",
+				"mcp_logs": "MCP 로그",
+				"agent_logs": "에이전트 로그",
+				"relay_logs": "릴레이 로그"
+			},
+			"custom": "사용자 지정",
+			"tableHasErrors": "이 테이블에 오류가 있습니다",
+			"usingDefaults": "기본 태그 사용 중",
+			"count": "태그 {{count}} / {{max}}개",
+			"reset": "기본값으로 재설정",
+			"key": "키",
+			"source": "소스",
+			"value": "값",
+			"remove": "태그 제거",
+			"empty": "태그가 없어요. 이 테이블의 객체는 태그 없이 기록돼요.",
+			"keyPlaceholder": "team",
+			"staticValue": "고정 값",
+			"fromLog": "각 로그에서 가져옴",
+			"valuePlaceholder": "platform 또는 env.MY_VAR",
+			"add": "태그 추가",
+			"limitReached": "태그 한도 {{max}}개에 도달했어요",
+			"fixErrors": "저장하기 전에 객체 스토리지 태그 오류를 수정해 주세요.",
+			"errors": {
+				"keyRequired": "키를 입력해 주세요.",
+				"keyTooLong": "키는 최대 128자까지 가능해요.",
+				"keyInvalid": "문자, 숫자, 공백, + - = . _ : / @ 만 사용할 수 있어요",
+				"keyReserved": "aws:로 시작하는 키는 AWS에서 예약되어 있어요.",
+				"keyDuplicate": "이 키는 이 테이블에서 이미 사용 중이에요.",
+				"keyCollides": "이 테이블의 다른 키가 같은 Azure 메타데이터 이름이 돼요. Azure 메타데이터 이름은 대소문자를 구분하지 않고 문자, 숫자, _ 이외의 문자를 바꿔요.",
+				"valueRequired": "값 또는 env.VAR 참조를 입력해 주세요.",
+				"valueTooLong": "값은 최대 256자까지 가능해요.",
+				"valueInvalid": "문자, 숫자, 공백, + - = . _ : / @ 만 사용할 수 있어요",
+				"valueVault": "여기서는 Vault 참조를 지원하지 않아요. 값 또는 env.VAR를 사용해 주세요."
+			}
+		}
 	},
 	"observability": {
 		"prometheusLabels": "Prometheus 라벨",

@@ -302,7 +302,46 @@
 		"hiddenRequestTypesLoadError": "非表示リクエストタイプを読み込めません。",
 		"loadingConfiguration": "構成を読み込み中…",
 		"allRequestTypesVisible": "すべてのリクエストタイプが表示されます",
-		"noRequestTypes": "リクエストタイプが見つかりません。"
+		"noRequestTypes": "リクエストタイプが見つかりません。",
+		"objectTags": {
+			"title": "オブジェクトストレージのタグ",
+			"help": "オブジェクトストレージ内のすべてのログオブジェクトに付与されるタグです。S3 ではオブジェクトタグ、Azure と GCS ではメタデータとして保存されます。編集したテーブルでは、デフォルトのタグが置き換えられます。",
+			"tables": {
+				"logs": "LLM ログ",
+				"mcp_logs": "MCP ログ",
+				"agent_logs": "エージェントログ",
+				"relay_logs": "リレーログ"
+			},
+			"custom": "カスタム",
+			"tableHasErrors": "このテーブルにはエラーがあります",
+			"usingDefaults": "デフォルトのタグを使用中",
+			"count": "{{count}} / {{max}} 個のタグ",
+			"reset": "デフォルトに戻す",
+			"key": "キー",
+			"source": "ソース",
+			"value": "値",
+			"remove": "タグを削除",
+			"empty": "タグがありません。このテーブルのオブジェクトはタグなしで書き込まれます。",
+			"keyPlaceholder": "team",
+			"staticValue": "固定値",
+			"fromLog": "各ログから取得",
+			"valuePlaceholder": "platform または env.MY_VAR",
+			"add": "タグを追加",
+			"limitReached": "タグの上限 {{max}} 個に達しました",
+			"fixErrors": "保存する前に、オブジェクトストレージのタグのエラーを修正してください。",
+			"errors": {
+				"keyRequired": "キーを入力してください。",
+				"keyTooLong": "キーは最大 128 文字です。",
+				"keyInvalid": "使用できるのは、英数字、スペース、+ - = . _ : / @ のみです",
+				"keyReserved": "aws: で始まるキーは AWS により予約されています。",
+				"keyDuplicate": "このキーはこのテーブルですでに使用されています。",
+				"keyCollides": "このテーブルの別のキーが同じ Azure メタデータ名になります。Azure のメタデータ名は大文字と小文字を区別せず、英字・数字・_ 以外の文字を置き換えます。",
+				"valueRequired": "値または env.VAR 参照を入力してください。",
+				"valueTooLong": "値は最大 256 文字です。",
+				"valueInvalid": "使用できるのは、英数字、スペース、+ - = . _ : / @ のみです",
+				"valueVault": "ここでは Vault 参照はサポートされていません。値または env.VAR を使用してください。"
+			}
+		}
 	},
 	"observability": {
 		"prometheusLabels": "Prometheus ラベル",
