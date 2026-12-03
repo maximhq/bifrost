@@ -321,7 +321,7 @@ func structuredMediaPlaceholders(result *mcp.CallToolResult, valueLimit int) ([]
 	var names []string
 	size := 0
 	for _, block := range result.Content {
-		_, kind, data := mediaBlock(block)
+		kind, data := mediaKind(block)
 		if data == "" {
 			continue
 		}
@@ -382,7 +382,7 @@ func extractTextFromMCPResponse(toolResponse *mcp.CallToolResult, toolName strin
 		case mcp.TextContent:
 			parts = []string{content.Text}
 		case mcp.ImageContent, mcp.AudioContent:
-			_, kind, data := mediaBlock(contentBlock)
+			kind, data := mediaKind(contentBlock)
 			if len(kind) > valueLimit-size {
 				return "", fmt.Errorf("code mode tool result exceeds size limit")
 			}

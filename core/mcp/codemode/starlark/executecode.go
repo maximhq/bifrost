@@ -48,15 +48,23 @@ type mediaCollector struct {
 	pendingWithheld int
 }
 
-// mediaBlock normalizes image/audio blocks and returns their kind and encoded data.
-func mediaBlock(block mcp.Content) (mcp.Content, string, string) {
-	switch content := codemcp.ContentValue(block).(type) {
+// mediaKind returns an image/audio block's kind and encoded data without boxing the block.
+func mediaKind(block mcp.Content) (kind, data string) {
+	switch content := block.(type) {
 	case mcp.ImageContent:
-		return content, orKind(content.MIMEType, "image"), content.Data
+		return orKind(content.MIMEType, "image"), content.Data
+	case *mcp.ImageContent:
+		if content != nil {
+			return orKind(content.MIMEType, "image"), content.Data
+		}
 	case mcp.AudioContent:
-		return content, orKind(content.MIMEType, "audio"), content.Data
+		return orKind(content.MIMEType, "audio"), content.Data
+	case *mcp.AudioContent:
+		if content != nil {
+			return orKind(content.MIMEType, "audio"), content.Data
+		}
 	}
-	return nil, "", ""
+	return "", ""
 }
 
 // add retains image/audio blocks within this run's count and encoded-byte bounds.
@@ -65,7 +73,7 @@ func (c *mediaCollector) add(blocks []mcp.Content) {
 		return
 	}
 	for _, block := range blocks {
-		_, _, data := mediaBlock(block)
+		_, data := mediaKind(block)
 		if len(c.blocks) >= maxForwardedMediaBlocks || len(data) > maxForwardedMediaBytes-c.bytes {
 			c.dropped++
 			continue
@@ -82,8 +90,8 @@ func namedMedia(result *mcp.CallToolResult) []mcp.Content {
 	}
 	var named []mcp.Content
 	for _, block := range result.Content {
-		if media, _, data := mediaBlock(block); data != "" {
-			named = append(named, media)
+		if _, data := mediaKind(block); data != "" {
+			named = append(named, codemcp.ContentValue(block))
 		}
 	}
 	return named
@@ -135,8 +143,8 @@ func (c *mediaCollector) collect(msg *schemas.ChatMessage) {
 		return
 	}
 	for i, block := range current {
-		_, kind, data := mediaBlock(block)
-		_, namedKind, namedData := mediaBlock(named[i])
+		kind, data := mediaKind(block)
+		namedKind, namedData := mediaKind(named[i])
 		if kind != namedKind || data != namedData {
 			return
 		}
@@ -160,7 +168,7 @@ func attachMedia(message *schemas.ChatMessage, media []mcp.Content) {
 func attachedMediaLine(media []mcp.Content) string {
 	names := make([]string, 0, len(media))
 	for _, block := range media {
-		_, kind, data := mediaBlock(block)
+		kind, data := mediaKind(block)
 		names = append(names, schemas.MediaPlaceholder(kind, len(data)))
 	}
 	return "\nAttached media: " + strings.Join(names, " ")

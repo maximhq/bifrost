@@ -1579,6 +1579,7 @@ func BenchmarkCodeModeInProcess(b *testing.B) {
 		encodedBytes int
 	}{
 		{name: "nongateway-text"},
+		{name: "nongateway-image-1KiB", encodedBytes: 1 << 10},
 		{name: "gateway-text", gateway: true},
 		{name: "gateway-image-1KiB", gateway: true, encodedBytes: 1 << 10},
 		{name: "gateway-image-1MiB", gateway: true, encodedBytes: 1 << 20},
