@@ -907,6 +907,17 @@ func anthropicNativeRequestSurfaceFrom(ctx *schemas.BifrostContext) (anthropicNa
 	return surface, ok
 }
 
+// NativeThinkingBlockBinding returns a copy of the caller's thinking.block_binding when the
+// request arrived as a native Anthropic Messages body, or nil. Hosts that rebuild the thinking
+// object in their own request shape (Bedrock Converse) reattach it from here.
+func NativeThinkingBlockBinding(ctx *schemas.BifrostContext) *AnthropicThinkingBlockBinding {
+	surface, ok := anthropicNativeRequestSurfaceFrom(ctx)
+	if !ok {
+		return nil
+	}
+	return copyThinkingBlockBinding(surface.BlockBinding)
+}
+
 // compatDroppedParams reports which parameters the built-in compat plugin
 // removed because the model catalog did not allowlist them.
 //
@@ -1421,6 +1432,10 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 				// Forward cache diagnostics from message_start (cache-diagnosis-2026-04-07).
 				if chunk.Message.Diagnostics != nil {
 					response.Diagnostics = chunk.Message.Diagnostics
+				}
+				// input_transformations rides message_start (thinking-binding-controls-2026-08-01).
+				if chunk.Message.InputTransformations != nil {
+					response.InputTransformations = chunk.Message.InputTransformations
 				}
 				// Forward safeguard_results nested in message_start.message (Claude
 				// Code auto-mode classifier) so the egress can rebuild it.
@@ -3637,6 +3652,9 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 			// Cache diagnostics arrives on message_start (cache-diagnosis-2026-04-07).
 			if bifrostResp.Response != nil && bifrostResp.Response.Diagnostics != nil {
 				streamMessage.Diagnostics = bifrostResp.Response.Diagnostics
+			}
+			if bifrostResp.Response != nil && bifrostResp.Response.InputTransformations != nil {
+				streamMessage.InputTransformations = bifrostResp.Response.InputTransformations
 			}
 			// safeguard_results nested in message_start.message (Claude Code
 			// auto-mode classifier) — restore from the created chunk's carry.
@@ -5858,6 +5876,9 @@ func (response *AnthropicMessageResponse) ToBifrostResponsesResponse(ctx *schema
 	if response.Diagnostics != nil {
 		bifrostResp.Diagnostics = response.Diagnostics
 	}
+	if response.InputTransformations != nil {
+		bifrostResp.InputTransformations = response.InputTransformations
+	}
 
 	// Forward safeguard_results (Claude Code auto-mode classifier) opaquely so the
 	// Anthropic egress can restore it byte-for-byte.
@@ -5969,6 +5990,9 @@ func ToAnthropicResponsesResponse(ctx *schemas.BifrostContext, bifrostResp *sche
 
 	if bifrostResp.Diagnostics != nil {
 		anthropicResp.Diagnostics = bifrostResp.Diagnostics
+	}
+	if bifrostResp.InputTransformations != nil {
+		anthropicResp.InputTransformations = bifrostResp.InputTransformations
 	}
 
 	// Restore safeguard_results (Claude Code auto-mode classifier) forwarded
