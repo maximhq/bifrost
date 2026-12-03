@@ -344,6 +344,19 @@ func (h *AgentConnectionsHandler) startSignIn(ctx *fasthttp.RequestCtx, agentNam
 		}
 		return
 	}
+	// The sign-in is stored once started, so it is recorded before building
+	// the link, which can still fail.
+	mode, userID, virtualKeyID := string(schemas.MCPAuthModeUser), &identity, (*string)(nil)
+	if key != schemas.BifrostContextKeyUserID {
+		mode, userID, virtualKeyID = string(schemas.MCPAuthModeVK), nil, &identity
+	}
+	snapshot := auditAgentConnection("sign_in", agentName, mode, userID, virtualKeyID)
+	snapshot["flow_id"] = flowID
+	targetID := connectionID
+	if targetID == "" {
+		targetID = flowID
+	}
+	lib.RecordAuditChange(ctx, auditEvent, "agent_connection", targetID, agentName, nil, snapshot)
 	authorizeURL, err := provider.BuildUpstreamAuthorizeURL(ctx, flowID)
 	if err != nil {
 		switch {
@@ -357,17 +370,6 @@ func (h *AgentConnectionsHandler) startSignIn(ctx *fasthttp.RequestCtx, agentNam
 		SendError(ctx, fasthttp.StatusInternalServerError, "Failed to build upstream authorize URL")
 		return
 	}
-	mode, userID, virtualKeyID := string(schemas.MCPAuthModeUser), &identity, (*string)(nil)
-	if key != schemas.BifrostContextKeyUserID {
-		mode, userID, virtualKeyID = string(schemas.MCPAuthModeVK), nil, &identity
-	}
-	snapshot := auditAgentConnection("sign_in", agentName, mode, userID, virtualKeyID)
-	snapshot["flow_id"] = flowID
-	targetID := connectionID
-	if targetID == "" {
-		targetID = flowID
-	}
-	lib.RecordAuditChange(ctx, auditEvent, "agent_connection", targetID, agentName, nil, snapshot)
 	if err := bindOAuthFlowToBrowser(ctx, h.config.ConfigStore, flowID, authorizeURL); err != nil {
 		if errors.Is(err, schemas.ErrOAuth2FlowNotPending) {
 			SendError(ctx, fasthttp.StatusConflict, "Signing in was started again elsewhere; try again")
