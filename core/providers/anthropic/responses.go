@@ -1275,6 +1275,70 @@ func (state *AnthropicResponsesStreamState) closeDeferredWebSearch(sequenceNumbe
 	return done
 }
 
+// startLateCodeExecResult opens a result-only code_interpreter_call for a *_tool_result
+// whose server_tool_use was in the previous assistant message. CodeExecToolName stays
+// nil, which tells the block-stop path to build the item from the result alone.
+func (state *AnthropicResponsesStreamState) startLateCodeExecResult(chunk *AnthropicStreamEvent, outputIndex int, sequenceNumber int) []*schemas.BifrostResponsesStreamResponse {
+	state.CodeExecToolID = chunk.ContentBlock.ToolUseID
+	state.CodeExecToolName = nil
+	state.CodeExecOutputIndex = schemas.Ptr(outputIndex)
+	state.CodeExecResult = chunk.ContentBlock
+	state.CodeExecInput = ""
+	state.ItemIDs[outputIndex] = *chunk.ContentBlock.ToolUseID
+
+	item := newCodeExecResultOnlyCall(*chunk.ContentBlock.ToolUseID, *chunk.ContentBlock)
+	return []*schemas.BifrostResponsesStreamResponse{{
+		Type:           schemas.ResponsesStreamResponseTypeOutputItemAdded,
+		SequenceNumber: sequenceNumber,
+		OutputIndex:    schemas.Ptr(outputIndex),
+		ContentIndex:   chunk.Index,
+		Item:           &item,
+	}}
+}
+
+// closeDeferredCodeExec is closeDeferredWebSearch for a code-execution call: it emits an
+// in_progress output_item.done when the message ends before the result arrives.
+func (state *AnthropicResponsesStreamState) closeDeferredCodeExec(sequenceNumber int) *schemas.BifrostResponsesStreamResponse {
+	if state.CodeExecToolID == nil || state.CodeExecResult != nil {
+		return nil
+	}
+	serverBlock := AnthropicContentBlock{
+		Type: AnthropicContentBlockTypeServerToolUse,
+		ID:   state.CodeExecToolID,
+		Name: state.CodeExecToolName,
+	}
+	if state.CodeExecInput != "" {
+		serverBlock.Input = json.RawMessage(state.CodeExecInput)
+	}
+	item := buildBifrostCodeExecutionCall(serverBlock)
+	done := &schemas.BifrostResponsesStreamResponse{
+		Type:           schemas.ResponsesStreamResponseTypeOutputItemDone,
+		SequenceNumber: sequenceNumber,
+		OutputIndex:    state.CodeExecOutputIndex,
+		Item:           &item,
+	}
+	state.storeCodeExecOutputItem(state.CodeExecOutputIndex, &item)
+	state.CodeExecToolID = nil
+	state.CodeExecToolName = nil
+	state.CodeExecOutputIndex = nil
+	state.CodeExecInput = ""
+	return done
+}
+
+// storeCodeExecOutputItem keeps a closed code_interpreter_call for response.completed.
+// The item is cloned because the emitted one is handed to the consumer.
+func (state *AnthropicResponsesStreamState) storeCodeExecOutputItem(outputIdx *int, item *schemas.ResponsesMessage) {
+	if outputIdx == nil || state.OutputItems == nil {
+		return
+	}
+	cloned := *item
+	if item.ResponsesToolMessage != nil {
+		clonedToolMsg := *item.ResponsesToolMessage
+		cloned.ResponsesToolMessage = &clonedToolMsg
+	}
+	state.OutputItems[*outputIdx] = &cloned
+}
+
 // storeWebSearchOutputItem keeps a closed web_search_call for the response.completed output
 // built at message_stop, as the advisor and web_fetch paths do for their items. The item is
 // cloned because the emitted one is handed to the consumer.
@@ -1902,6 +1966,9 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 				}
 				if state.CodeExecToolID != nil && *state.CodeExecToolID == *chunk.ContentBlock.ToolUseID {
 					state.CodeExecResult = chunk.ContentBlock
+				} else if state.CodeExecToolID == nil {
+					// The result of a call Anthropic deferred in the previous message.
+					return state.startLateCodeExecResult(chunk, outputIndex, sequenceNumber), nil, false
 				}
 				return nil, nil, false
 			}
@@ -2855,22 +2922,21 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 				if state.CodeExecInput != "" {
 					serverBlock.Input = json.RawMessage(state.CodeExecInput)
 				}
-				msgs := []schemas.ResponsesMessage{buildBifrostCodeExecutionCall(serverBlock)}
-				attachAnthropicCodeExecutionResult(msgs, *state.CodeExecToolID, *state.CodeExecResult)
+				var msgs []schemas.ResponsesMessage
+				if state.CodeExecToolName == nil {
+					// A late result (startLateCodeExecResult): no call in this message.
+					msgs = []schemas.ResponsesMessage{newCodeExecResultOnlyCall(*state.CodeExecToolID, *state.CodeExecResult)}
+				} else {
+					msgs = []schemas.ResponsesMessage{buildBifrostCodeExecutionCall(serverBlock)}
+					attachAnthropicCodeExecutionResult(msgs, *state.CodeExecToolID, *state.CodeExecResult)
+				}
 				item := &msgs[0]
 
 				outputIdx := state.CodeExecOutputIndex
 				itemID := state.CodeExecToolID
 				// Persist into OutputItems so response.completed includes the call;
 				// the sandbox container is folded in at message_stop.
-				if outputIdx != nil {
-					cloned := *item
-					if item.ResponsesToolMessage != nil {
-						clonedTM := *item.ResponsesToolMessage
-						cloned.ResponsesToolMessage = &clonedTM
-					}
-					state.OutputItems[*outputIdx] = &cloned
-				}
+				state.storeCodeExecOutputItem(outputIdx, item)
 
 				state.CodeExecToolID = nil
 				state.CodeExecToolName = nil
@@ -3279,6 +3345,10 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 		}
 
 	case AnthropicStreamEventTypeMessageDelta:
+		if done := state.closeDeferredCodeExec(sequenceNumber); done != nil {
+			rest, bErr, end := chunk.ToBifrostResponsesStream(ctx, sequenceNumber+1, state)
+			return append([]*schemas.BifrostResponsesStreamResponse{done}, rest...), bErr, end
+		}
 		// A search still open here was deferred: close it before the message-level events.
 		if done := state.closeDeferredWebSearch(sequenceNumber); done != nil {
 			rest, bErr, end := chunk.ToBifrostResponsesStream(ctx, sequenceNumber+1, state)
@@ -3375,6 +3445,10 @@ func (chunk *AnthropicStreamEvent) ToBifrostResponsesStream(ctx context.Context,
 		return nil, nil, false
 
 	case AnthropicStreamEventTypeMessageStop:
+		if done := state.closeDeferredCodeExec(sequenceNumber); done != nil {
+			rest, bErr, end := chunk.ToBifrostResponsesStream(ctx, sequenceNumber+1, state)
+			return append([]*schemas.BifrostResponsesStreamResponse{done}, rest...), bErr, end
+		}
 		// A stream with no message_delta still closes a deferred search before completing.
 		if done := state.closeDeferredWebSearch(sequenceNumber); done != nil {
 			rest, bErr, end := chunk.ToBifrostResponsesStream(ctx, sequenceNumber+1, state)
@@ -3737,6 +3811,11 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 		} else if bifrostResp.Item != nil &&
 			bifrostResp.Item.Type != nil &&
 			*bifrostResp.Item.Type == schemas.ResponsesMessageTypeCodeInterpreterCall {
+
+			// A result-only call opens no server_tool_use; see output_item.done.
+			if isCodeExecResultOnlyCall(bifrostResp.Item) {
+				return nil
+			}
 
 			// Code interpreter call - emit content_block_start with server_tool_use.
 			// Input is empty here; the verbatim input is streamed at output_item.done.
@@ -4271,6 +4350,16 @@ func toAnthropicResponsesStreamEvents(ctx *schemas.BifrostContext, bifrostResp *
 			var events []*AnthropicStreamEvent
 			blocks := convertBifrostCodeExecCallToAnthropicBlocks(bifrostResp.Item)
 			state := getOrCreateAnthropicToResponsesStreamState(ctx)
+
+			// The result of a call from the previous message: only its *_tool_result,
+			// at the index reserved on output_item.added.
+			if isCodeExecResultOnlyCall(bifrostResp.Item) && len(blocks) == 1 {
+				idx := state.blockIndexFor(reverseStreamItemKey(bifrostResp))
+				return []*AnthropicStreamEvent{
+					{Type: AnthropicStreamEventTypeContentBlockStart, Index: idx, ContentBlock: &blocks[0]},
+					{Type: AnthropicStreamEventTypeContentBlockStop, Index: idx},
+				}
+			}
 
 			// For python/bash the server_tool_use block was already closed early on
 			// code.done. text_editor (and any item not closed there) is still open —
@@ -8438,9 +8527,11 @@ func convertAnthropicContentBlocksToResponsesMessagesOrdered(ctx *schemas.Bifros
 		case AnthropicContentBlockTypeCodeExecutionToolResult,
 			AnthropicContentBlockTypeBashCodeExecutionToolResult,
 			AnthropicContentBlockTypeTextEditorCodeExecutionToolResult:
-			// Fold the code-execution result onto the matching code_interpreter_call.
-			if block.ToolUseID != nil {
-				attachAnthropicCodeExecutionResult(bifrostMessages, *block.ToolUseID, block)
+			// Fold the code-execution result onto the matching code_interpreter_call. The
+			// result of a deferred call has none in this message and is kept result-only.
+			if block.ToolUseID != nil &&
+				!attachAnthropicCodeExecutionResult(bifrostMessages, *block.ToolUseID, block) && isOutputMessage {
+				bifrostMessages = append(bifrostMessages, newCodeExecResultOnlyCall(*block.ToolUseID, block))
 			}
 
 		case AnthropicContentBlockTypeAdvisorToolResult:
@@ -9856,9 +9947,10 @@ func buildBifrostCodeExecutionCall(block AnthropicContentBlock) schemas.Response
 	}
 
 	return schemas.ResponsesMessage{
-		Type:   schemas.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
-		ID:     block.ID,
-		Status: schemas.Ptr("completed"),
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
+		ID:   block.ID,
+		// in_progress until attachAnthropicCodeExecutionResult finds its result.
+		Status: schemas.Ptr("in_progress"),
 		ResponsesToolMessage: &schemas.ResponsesToolMessage{
 			CallID:                           block.ID,
 			ResponsesCodeInterpreterToolCall: ci,
@@ -9867,10 +9959,65 @@ func buildBifrostCodeExecutionCall(block AnthropicContentBlock) schemas.Response
 	}
 }
 
+// newCodeExecResultOnlyCall builds the code_interpreter_call for a *_tool_result whose
+// server_tool_use was sent in an earlier assistant message (a call Anthropic deferred).
+func newCodeExecResultOnlyCall(toolUseID string, block AnthropicContentBlock) schemas.ResponsesMessage {
+	toolName := AnthropicToolNameCodeExecution
+	switch block.Type {
+	case AnthropicContentBlockTypeBashCodeExecutionToolResult:
+		toolName = AnthropicToolNameBashCodeExecution
+	case AnthropicContentBlockTypeTextEditorCodeExecutionToolResult:
+		toolName = AnthropicToolNameTextEditorCodeExecution
+	}
+	msgs := []schemas.ResponsesMessage{{
+		Type: schemas.Ptr(schemas.ResponsesMessageTypeCodeInterpreterCall),
+		ID:   schemas.Ptr(toolUseID),
+		ResponsesToolMessage: &schemas.ResponsesToolMessage{
+			CallID:                     schemas.Ptr(toolUseID),
+			ResponsesCodeExecutionCall: &schemas.ResponsesCodeExecutionCall{ToolName: string(toolName), ResultOnly: true},
+		},
+	}}
+	attachAnthropicCodeExecutionResult(msgs, toolUseID, block)
+	return msgs[0]
+}
+
+// isCodeExecResultOnlyCall reports whether msg is the late result of a deferred call.
+func isCodeExecResultOnlyCall(msg *schemas.ResponsesMessage) bool {
+	if msg == nil || msg.ResponsesToolMessage == nil {
+		return false
+	}
+	tm := msg.ResponsesToolMessage
+	return tm.ResponsesCodeExecutionCall != nil && tm.ResultOnly
+}
+
+// isCodeExecPendingCall reports whether msg is an Anthropic code-execution call with no
+// result yet (Anthropic deferred it), which replays as a bare server_tool_use. Calls of
+// other providers keep the synthesized result. The carry is absent on items replayed
+// through an OpenAI-format surface, so only the status, outputs and id are required.
+func isCodeExecPendingCall(msg *schemas.ResponsesMessage) bool {
+	if msg == nil || msg.Status == nil || *msg.Status != "in_progress" || msg.ResponsesToolMessage == nil {
+		return false
+	}
+	tm := msg.ResponsesToolMessage
+	if ci := tm.ResponsesCodeInterpreterToolCall; ci != nil && len(ci.Outputs) > 0 {
+		return false
+	}
+	if cec := tm.ResponsesCodeExecutionCall; cec != nil &&
+		(cec.ResultType != "" || cec.Stdout != nil || cec.Stderr != nil || cec.ReturnCode != nil || cec.ErrorCode != nil) {
+		return false
+	}
+	id := msg.ID
+	if tm.CallID != nil {
+		id = tm.CallID
+	}
+	return id != nil && strings.HasPrefix(*id, "srvtoolu_")
+}
+
 // attachAnthropicCodeExecutionResult finds the most recent code_interpreter_call
 // matching toolUseID and folds the *_tool_result block onto it — both the
-// Anthropic fidelity carry and the neutral code_interpreter outputs.
-func attachAnthropicCodeExecutionResult(msgs []schemas.ResponsesMessage, toolUseID string, block AnthropicContentBlock) {
+// Anthropic fidelity carry and the neutral code_interpreter outputs. It reports
+// whether a matching call was found.
+func attachAnthropicCodeExecutionResult(msgs []schemas.ResponsesMessage, toolUseID string, block AnthropicContentBlock) bool {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		msg := &msgs[i]
 		if msg.Type == nil || *msg.Type != schemas.ResponsesMessageTypeCodeInterpreterCall {
@@ -9950,17 +10097,20 @@ func attachAnthropicCodeExecutionResult(msgs []schemas.ResponsesMessage, toolUse
 			}
 		}
 
+		msg.Status = schemas.Ptr("completed")
 		if carry.ErrorCode != nil {
 			msg.Status = schemas.Ptr("failed")
 		}
-		return
+		return true
 	}
+	return false
 }
 
 // convertBifrostCodeExecCallToAnthropicBlocks rebuilds the Anthropic
 // server_tool_use + *_code_execution_tool_result block pair from a neutral
-// code_interpreter_call carrying ResponsesCodeExecutionCall. Anthropic requires
-// both blocks to appear together in the assistant message.
+// code_interpreter_call carrying ResponsesCodeExecutionCall. A deferred call
+// (isCodeExecPendingCall) yields the bare server_tool_use and its late result
+// (isCodeExecResultOnlyCall) only the *_tool_result, so each turn is rebuilt as sent.
 func convertBifrostCodeExecCallToAnthropicBlocks(msg *schemas.ResponsesMessage) []AnthropicContentBlock {
 	tm := msg.ResponsesToolMessage
 	if tm == nil {
@@ -10013,6 +10163,10 @@ func convertBifrostCodeExecCallToAnthropicBlocks(msg *schemas.ResponsesMessage) 
 			Type:   AnthropicToolCallerType(cec.Caller.Type),
 			ToolID: providerUtils.SanitizeAnthropicToolUseIDPtr(cec.Caller.ToolID),
 		}
+	}
+
+	if isCodeExecPendingCall(msg) {
+		return []AnthropicContentBlock{serverToolUse}
 	}
 
 	// 2. inner result-content object.
@@ -10100,6 +10254,9 @@ func convertBifrostCodeExecCallToAnthropicBlocks(msg *schemas.ResponsesMessage) 
 		}
 	}
 
+	if cec.ResultOnly {
+		return []AnthropicContentBlock{resultBlock}
+	}
 	return []AnthropicContentBlock{serverToolUse, resultBlock}
 }
 

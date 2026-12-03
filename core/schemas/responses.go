@@ -2652,6 +2652,8 @@ type ResponsesCodeExecutionCall struct {
 	// neutral ResponsesCodeInterpreterToolCall.ContainerID.
 	ContainerExpiresAt *string `json:"code_execution_container_expires_at,omitempty"`
 
+	ResultOnly bool `json:"code_execution_result_only,omitempty"` // Late result of a deferred call: no server_tool_use on replay.
+
 	// Caller links this call to the agentic caller that produced it (programmatic
 	// tool calling). Nil for direct top-level calls.
 	Caller *ResponsesToolCaller `json:"code_execution_caller,omitempty"`
