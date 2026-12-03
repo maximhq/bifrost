@@ -366,6 +366,41 @@ func TestAgentSignIn_KeepsTheAgentsClient(t *testing.T) {
 	assert.Error(t, err, "an agent connection belongs to a user or a virtual key")
 }
 
+// TestAgentSignIn_LaterCallsKeepThePendingAttempt pins that a call made while
+// the caller is signing in to an agent hands back the same attempt, state and
+// PKCE verifier included, so the callback of the sign-in in progress still
+// completes; an attempt that has expired is replaced.
+func TestAgentSignIn_LaterCallsKeepThePendingAttempt(t *testing.T) {
+	as := newAgentAuthServer(t)
+	store := newAgentOAuthStore(t)
+	p := newCachingProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyUserID, "alice")
+	spec := AgentOAuthClientSpec{MetadataURL: as.URL + "/custom/metadata", RedirectURI: agentTestRedirect}
+
+	first, flowID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "")
+	require.NoError(t, err)
+	started, err := store.GetOauthUserSessionByID(ctx, flowID)
+	require.NoError(t, err)
+
+	again, againID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "")
+	require.NoError(t, err)
+	assert.Equal(t, flowID, againID)
+	assert.Equal(t, first.State, again.State)
+	kept, err := store.GetOauthUserSessionByID(ctx, flowID)
+	require.NoError(t, err)
+	assert.Equal(t, started.State, kept.State, "the attempt in progress keeps its state")
+	assert.Equal(t, started.CodeVerifier, kept.CodeVerifier, "the attempt in progress keeps its verifier")
+
+	kept.ExpiresAt = time.Now().Add(-time.Minute)
+	require.NoError(t, store.UpdateOauthUserSession(ctx, kept))
+	renewed, renewedID, err := p.InitiateAgentUserOAuthFlow(ctx, "github", spec, schemas.MCPAuthModeUser, "")
+	require.NoError(t, err)
+	assert.Equal(t, flowID, renewedID)
+	assert.NotEqual(t, first.State, renewed.State, "an expired attempt is replaced")
+	assert.True(t, renewed.ExpiresAt.After(time.Now()))
+}
+
 // TestRequirePublicTargetFor_Agent pins that an agent's OAuth requests follow
 // its registration's network policy, and that an unknown agent's stay public.
 func TestRequirePublicTargetFor_Agent(t *testing.T) {

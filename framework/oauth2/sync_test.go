@@ -1433,14 +1433,14 @@ func TestInitiateUserOAuthFlow_KeepsUpstreamsApart(t *testing.T) {
 
 	_, mcpFlow, err := provider.InitiateUserOAuthFlow(ctx, oauthConfigID, "shared-id", redirect, schemas.MCPAuthModeUser, "")
 	require.NoError(t, err)
-	_, agentFlow, err := provider.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.AgentRef("shared-id"), redirect, schemas.MCPAuthModeUser, "")
+	_, agentFlow, err := provider.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.AgentRef("shared-id"), redirect, schemas.MCPAuthModeUser, "", true)
 	require.NoError(t, err)
 	require.NotEqual(t, mcpFlow, agentFlow)
 	assert.Equal(t, schemas.MCPClientRef("shared-id"), store.oauthFlows[mcpFlow].Upstream())
 	assert.Equal(t, schemas.AgentRef("shared-id"), store.oauthFlows[agentFlow].Upstream())
 	assert.Empty(t, store.oauthFlows[agentFlow].MCPClientID)
 
-	_, again, err := provider.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.AgentRef("shared-id"), redirect, schemas.MCPAuthModeUser, "")
+	_, again, err := provider.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.AgentRef("shared-id"), redirect, schemas.MCPAuthModeUser, "", true)
 	require.NoError(t, err)
 	assert.Equal(t, agentFlow, again, "the agent's pending sign-in is reused")
 	assert.Len(t, store.oauthFlows, 2)

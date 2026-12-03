@@ -1804,12 +1804,15 @@ func generateSecureRandomString(length int) (string, error) {
 // The function errors out cleanly on any misconfig (missing identity, unknown
 // mode, missing template config) — no fallbacks, no generated identities.
 func (p *OAuth2Provider) InitiateUserOAuthFlow(ctx context.Context, oauthConfigID string, mcpClientID string, redirectURI string, flowMode schemas.MCPAuthMode, origin string) (*schemas.OAuth2FlowInitiation, string, error) {
-	return p.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.MCPClientRef(mcpClientID), redirectURI, flowMode, origin)
+	return p.initiateUserOAuthFlow(ctx, oauthConfigID, schemas.MCPClientRef(mcpClientID), redirectURI, flowMode, origin, false)
 }
 
 // initiateUserOAuthFlow is InitiateUserOAuthFlow for any upstream: it starts,
-// or restarts in place, the caller's pending sign-in for upstream.
-func (p *OAuth2Provider) initiateUserOAuthFlow(ctx context.Context, oauthConfigID string, upstream schemas.UpstreamRef, redirectURI string, flowMode schemas.MCPAuthMode, origin string) (*schemas.OAuth2FlowInitiation, string, error) {
+// or restarts in place, the caller's pending sign-in for upstream. With
+// keepPendingAttempt, a pending attempt that has not expired, for the same
+// client and redirect, keeps its state, PKCE verifier and expiry, so a
+// callback for the sign-in already under way still completes.
+func (p *OAuth2Provider) initiateUserOAuthFlow(ctx context.Context, oauthConfigID string, upstream schemas.UpstreamRef, redirectURI string, flowMode schemas.MCPAuthMode, origin string, keepPendingAttempt bool) (*schemas.OAuth2FlowInitiation, string, error) {
 	// 1. Load template OAuth config.
 	templateConfig, err := p.configStore.GetOauthConfigByID(ctx, oauthConfigID)
 	if err != nil {
@@ -1888,6 +1891,9 @@ func (p *OAuth2Provider) initiateUserOAuthFlow(ctx context.Context, oauthConfigI
 	if existing != nil {
 		// Reauth path: update the same row in place. Identity columns already
 		// match (we looked them up); only rotate the OAuth-dance fields.
+		if keepPendingAttempt && existing.OauthConfigID == oauthConfigID && existing.RedirectURI == redirectURI && existing.ExpiresAt.After(time.Now()) {
+			state, codeVerifier, expiresAt = existing.State, existing.CodeVerifier, existing.ExpiresAt
+		}
 		existing.OauthConfigID = oauthConfigID
 		existing.State = state
 		existing.RedirectURI = redirectURI
