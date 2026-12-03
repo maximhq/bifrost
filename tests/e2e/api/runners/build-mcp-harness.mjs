@@ -5926,7 +5926,8 @@ const LOG10 = folder("LOG-10 Code mode inside agent mode", `Setup: ${AGENT_TEXT(
 
 // INF-85: a code-mode script's nested image/audio results. On /mcp, a successful run attaches every successful nested
 // call's media after the reply text; a nested error or a failed run attaches none. Outside the gateway nothing is
-// attached, and a structured result names its media under _media for the script and the Return value.
+// attached, and a structured result names its media under _media for the script and the Return value. capture_plain is
+// the plain case: text plus image/audio blocks and no structuredContent, so the script sees the placeholders in its string.
 const INF85_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 const INF85_WAV = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA==";
 const INF85_IMAGE = "[image/png, 69 bytes returned by the tool, not shown]";
@@ -5934,17 +5935,32 @@ const INF85_AUDIO = "[audio/wav, 48 bytes returned by the tool, not shown]";
 const INF85_MEDIA = [{ type: "image", data: INF85_PNG, mimeType: "image/png" }, { type: "audio", data: INF85_WAV, mimeType: "audio/wav" }];
 const INF85_READ = "r = cm.capture()\nresult = [r[\"title\"], r[\"_media\"][0], r[\"_media\"][1]]";
 const INF85_RETURN = `Return value: ${JSON.stringify(["Fixture capture", INF85_IMAGE, INF85_AUDIO], null, 2)}`;
+const INF85_PLAIN_READ = "r = cm.capture_plain()\nresult = r.split(\"\\n\")";
+const INF85_PLAIN_RETURN = `Return value: ${JSON.stringify(["plain capture", INF85_IMAGE, INF85_AUDIO], null, 2)}`;
+// inf85PlainReply checks a gateway reply to INF85_PLAIN_READ: the text, then the PNG and the WAV.
+const inf85PlainReply = [A.status(200), A.custom("content is the text, then the PNG and the WAV; the script saw the placeholders", [
+  "var r = pm.response.json().result;",
+  "pm.expect(r && r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
+  "pm.expect(r.content.map(function (c) { return c.type; })).to.eql(['text', 'image', 'audio']);",
+  `pm.expect(r.content.slice(1)).to.eql(${lit(INF85_MEDIA)});`,
+  "var text = r.content[0].text;",
+  `pm.expect(text).to.include(${lit(INF85_PLAIN_RETURN)});`,
+  `pm.expect(text).to.include(${lit(`Attached media: ${INF85_IMAGE} ${INF85_AUDIO}`)});`,
+  `pm.expect(text).to.not.include(${lit(INF85_PNG)});`,
+  `pm.expect(text).to.not.include(${lit(INF85_WAV)});`,
+])];
 // noMediaBytes checks a text holds neither the base64 nor an attachment line.
 const inf85NoMedia = (expr) => [
   `pm.expect(${expr}, 'body: ' + pm.response.text()).to.not.include(${lit(INF85_PNG)});`,
   `pm.expect(${expr}).to.not.include(${lit(INF85_WAV)});`,
   `pm.expect(${expr}).to.not.include('Attached media:');`,
 ];
-const INF85 = folder("INF-85 Code mode nested media", `Setup: cm serves capture (text "capture complete", a 69-byte PNG, a 48-byte WAV, structuredContent {"title": "Fixture capture"}) and capture_fail (the same blocks with isError true and text "capture failed"); cm registered as a code-mode client, auth none, per call, tools_to_execute ["*"], tools_to_auto_execute ["*"]; ${LLM_TEXT}. Gateway replies are read on /mcp and on cm's own slug /mcp/cm; the agent loop runs on /v1/chat/completions and /v1/responses.`, [
+const INF85 = folder("INF-85 Code mode nested media", `Setup: cm serves capture (text "capture complete", a 69-byte PNG, a 48-byte WAV, structuredContent {"title": "Fixture capture"}), capture_fail (the same blocks with isError true and text "capture failed") and capture_plain (text "plain capture", the same PNG and WAV, no structuredContent); cm registered as a code-mode client, auth none, per call, tools_to_execute ["*"], tools_to_auto_execute ["*"]; ${LLM_TEXT}. Gateway replies are read on /mcp and on cm's own slug /mcp/cm; the agent loop runs on /v1/chat/completions and /v1/responses.`, [
   ...serveTools("INF-85", "cm", [
     { name: "capture", reply: { content: [{ type: "text", text: "capture complete" }, ...INF85_MEDIA], structuredContent: { title: "Fixture capture" } } },
     { name: "capture_fail", reply: { content: [{ type: "text", text: "capture failed" }, ...INF85_MEDIA], structuredContent: { title: "Fixture capture" }, isError: true } },
-  ], "capture and capture_fail"),
+    { name: "capture_plain", reply: { content: [{ type: "text", text: "plain capture" }, ...INF85_MEDIA] } },
+  ], "capture, capture_fail and capture_plain"),
   createClient("INF-85", httpClient("inf-85-cm", "cm", "cm", { tools_to_execute: ["*"], tools_to_auto_execute: ["*"], is_code_mode_client: true }), "setup: register cm as a code-mode client"),
   rpc("INF-85", "/mcp: a script reads the title and _media; the reply attaches the PNG and the WAV after its text", call("executeToolCode", { code: INF85_READ }), { asserts: [A.status(200), A.custom("content is the text, then the PNG and the WAV", [
     "var r = pm.response.json().result;",
@@ -5965,6 +5981,8 @@ const INF85 = folder("INF-85 Code mode nested media", `Setup: cm serves capture 
     `pm.expect(r.content[0].text).to.include(${lit(INF85_RETURN)});`,
     `pm.expect(r.content[0].text).to.include(${lit(`Attached media: ${INF85_IMAGE} ${INF85_AUDIO}`)});`,
   ])] }),
+  rpc("INF-85", "/mcp: a script splits a plain capture (no structuredContent) and sees the placeholders; the reply attaches the PNG and the WAV after its text", call("executeToolCode", { code: INF85_PLAIN_READ }), { asserts: inf85PlainReply }),
+  rpc("INF-85", "/mcp/cm: the same plain capture on cm's own slug", call("executeToolCode", { code: INF85_PLAIN_READ }), { path: "/mcp/cm", asserts: inf85PlainReply }),
   rpc("INF-85", "/mcp: a nested call that answers isError attaches nothing", call("executeToolCode", { code: "r = cm.capture_fail()\nresult = r.error" }), { asserts: [A.status(200), A.custom("one text block naming the failure, no media", [
     "var r = pm.response.json().result;",
     "pm.expect(r && r.isError, 'body: ' + pm.response.text()).to.not.equal(true);",
@@ -5981,6 +5999,7 @@ const INF85 = folder("INF-85 Code mode nested media", `Setup: cm serves capture 
     ...inf85NoMedia("r.content[0].text"),
   ])] }),
   mockCalls("INF-85", "cm", "capture", 3),
+  mockCalls("INF-85", "cm", "capture_plain", 2),
   execBody("INF-85", "/v1/mcp/tool/execute: the Return value names the media under _media and nothing is attached", toolCall("executeToolCode", { code: INF85_READ }), [A.status(200), noIsError(), contentHas(INF85_RETURN), A.custom("no media bytes and no attachment line", [
     "var text = pm.response.json().content;",
     ...inf85NoMedia("text"),
