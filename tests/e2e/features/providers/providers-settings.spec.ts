@@ -1,5 +1,5 @@
 import { expect, test } from "../../core/fixtures/base.fixture";
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { createHTTPClientData } from "../mcp-registry/mcp-registry.data";
 
 // All describes below mutate config fields on the same shared singleton
@@ -246,6 +246,121 @@ test.describe("Provider Settings", () => {
       await expect(providerSettingsPage.page.getByLabel("Proxy URL")).toBeVisible();
       await expect(providerSettingsPage.page.getByLabel("Username")).toBeVisible();
       await expect(providerSettingsPage.page.getByLabel("Password")).toBeVisible();
+    });
+  });
+
+  // A pool's strategy and exits are edited through config.json or the API. The proxy tab
+  // saves a pool by type alone and the gateway keeps the stored exits, so a save from the
+  // form must never change or roll back what the API stored.
+  test.describe("Pool Proxy Configuration", () => {
+    const providerName = "openai";
+    const poolA = {
+      type: "pool",
+      strategy: "session_sticky",
+      exits: [
+        { type: "http", url: "http://127.0.0.1:18901" },
+        { type: "http", url: "http://127.0.0.1:18902" },
+      ],
+    };
+    const poolB = {
+      type: "pool",
+      strategy: "round_robin",
+      exits: [
+        { type: "http", url: "http://127.0.0.1:18911" },
+        { type: "socks5", url: "socks5://127.0.0.1:18912" },
+        { type: "none" },
+      ],
+    };
+    let originalProxy: unknown;
+
+    const getProxy = async (page: Page) => {
+      const res = await page.request.get(`/api/providers/${providerName}`);
+      expect(res.ok()).toBe(true);
+      const body = await res.json();
+      return body.proxy_config ?? null;
+    };
+
+    const putProxy = async (page: Page, proxyConfig: unknown) => {
+      const current = await (await page.request.get(`/api/providers/${providerName}`)).json();
+      const res = await page.request.put(`/api/providers/${providerName}`, {
+        data: {
+          network_config: current.network_config,
+          concurrency_and_buffer_size: current.concurrency_and_buffer_size,
+          proxy_config: proxyConfig,
+        },
+      });
+      expect(res.ok(), await res.text()).toBe(true);
+    };
+
+    // Leaves the form dirty with type "pool" again: a round trip with no edit would leave
+    // the form clean and the save button disabled.
+    const switchToHttpAndBackToPool = async (page: Page, proxySelect: Locator) => {
+      await proxySelect.click();
+      await page.getByRole("option", { name: "HTTP", exact: true }).click();
+      await page.getByLabel("Proxy URL").fill("http://127.0.0.1:18999");
+      await proxySelect.click();
+      await page.getByRole("option", { name: "Pool", exact: true }).click();
+      await expect(proxySelect).toHaveText("Pool");
+      await expect(page.getByLabel("Proxy URL")).toBeHidden();
+    };
+
+    test.beforeEach(async ({ page }) => {
+      originalProxy = await getProxy(page);
+    });
+
+    // "No proxy" is restored as type none, which is what the proxy tab's remove button sends.
+    test.afterEach(async ({ page }) => {
+      await putProxy(page, originalProxy ?? { type: "none" });
+    });
+
+    test("should keep the stored strategy and exits when saving a pool", async ({
+      page,
+      providersPage,
+      providerSettingsPage,
+    }) => {
+      await putProxy(page, poolA);
+      const stored = await getProxy(page);
+      expect(stored.strategy).toBe("session_sticky");
+      expect(stored.exits).toHaveLength(2);
+
+      await providersPage.goto();
+      await providersPage.selectProvider(providerName);
+      await providerSettingsPage.selectConfigTab("proxy");
+      const proxySelect = providerSettingsPage.getProxyTypeSelect();
+      await expect(proxySelect).toHaveText("Pool");
+
+      await switchToHttpAndBackToPool(page, proxySelect);
+      const saveBtn = providerSettingsPage.getConfigSaveBtn("proxy");
+      await expect(saveBtn).toBeEnabled();
+      await saveBtn.click();
+      await providerSettingsPage.waitForSuccessToast();
+
+      expect(await getProxy(page)).toEqual(stored);
+    });
+
+    test("should not overwrite exits changed through the API while the form was open", async ({
+      page,
+      providersPage,
+      providerSettingsPage,
+    }) => {
+      await putProxy(page, poolA);
+      await providersPage.goto();
+      await providersPage.selectProvider(providerName);
+      await providerSettingsPage.selectConfigTab("proxy");
+      const proxySelect = providerSettingsPage.getProxyTypeSelect();
+      await expect(proxySelect).toHaveText("Pool");
+
+      // Another client replaces the pool while this form still shows the old one.
+      await putProxy(page, poolB);
+      const changed = await getProxy(page);
+      expect(changed.strategy).toBe("round_robin");
+      expect(changed.exits).toHaveLength(3);
+
+      await switchToHttpAndBackToPool(page, proxySelect);
+      await providerSettingsPage.getConfigSaveBtn("proxy").click();
+      await providerSettingsPage.waitForSuccessToast();
+
+      expect(await getProxy(page)).toEqual(changed);
     });
   });
 
