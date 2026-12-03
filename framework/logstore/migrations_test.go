@@ -1666,3 +1666,68 @@ func TestMigrationRelayLogJobColumns_Postgres(t *testing.T) {
 	db.Exec(`DELETE FROM migrations WHERE id = 'relay_logs_add_job_debug_widen_job_status'`)
 	require.NoError(t, migrationRelayLogJobColumns(context.Background(), db, testLogger{}), "running it again is a no-op")
 }
+
+// TestObjectStoreIDColumnMigration pins logs_add_object_store_id_column: every offloading table gains object_store_id,
+// a rerun is a no-op, and rollback drops it.
+func TestObjectStoreIDColumnMigration(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "object-store-id.db")}, testLogger{})
+	require.NoError(t, err)
+	db := store.db
+	for _, model := range objectStoreIDColumnModels {
+		require.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is created", model)
+		require.NoError(t, db.Migrator().DropColumn(model, "object_store_id"))
+	}
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_object_store_id_column").Error)
+	require.NoError(t, migrationAddObjectStoreIDColumn(ctx, db, testLogger{}))
+	for _, model := range objectStoreIDColumnModels {
+		assert.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is added to an existing table", model)
+	}
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_object_store_id_column").Error)
+	require.NoError(t, migrationAddObjectStoreIDColumn(ctx, db, testLogger{}), "a rerun over an existing column succeeds")
+
+	require.NoError(t, objectStoreIDColumnMigration(ctx, testLogger{}).Rollback(db))
+	for _, model := range objectStoreIDColumnModels {
+		assert.False(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is dropped on rollback", model)
+	}
+}
+
+// TestObjectStoreIDColumnMigration_NonRollbackable pins that the rollback is refused while any row names a store:
+// dropping the column would send that row's reads and deletes to the local bucket.
+func TestObjectStoreIDColumnMigration_NonRollbackable(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "object-store-id.db")}, testLogger{})
+	require.NoError(t, err)
+	db := store.db
+	now := time.Now().UTC()
+	require.NoError(t, db.Create(&RelayLog{ID: "relay-1", RequestID: "relay-1", RelayName: "r", Status: RelayLogStatusSuccess, Timestamp: now, CreatedAt: now}).Error)
+	require.NoError(t, db.Model(&RelayLog{}).Where("id = ?", "relay-1").Update("object_store_id", "eu").Error)
+
+	err = objectStoreIDColumnMigration(ctx, testLogger{}).Rollback(db)
+	require.Error(t, err, "rollback must refuse while object_store_id holds a value")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	for _, model := range objectStoreIDColumnModels {
+		assert.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id survives a refused rollback", model)
+	}
+}
+
+// TestObjectStoreIDColumnMigration_Postgres runs the migration on Postgres tables that predate it.
+func TestObjectStoreIDColumnMigration_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("Postgres not available")
+	}
+	ctx := context.Background()
+	for _, model := range objectStoreIDColumnModels {
+		require.NoError(t, db.Migrator().AutoMigrate(model))
+		if db.Migrator().HasColumn(model, "object_store_id") {
+			require.NoError(t, db.Migrator().DropColumn(model, "object_store_id"))
+		}
+	}
+	require.NoError(t, db.Exec("CREATE TABLE IF NOT EXISTS migrations (id VARCHAR(255) PRIMARY KEY)").Error)
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "logs_add_object_store_id_column").Error)
+	require.NoError(t, migrationAddObjectStoreIDColumn(ctx, db, testLogger{}))
+	for _, model := range objectStoreIDColumnModels {
+		assert.True(t, db.Migrator().HasColumn(model, "object_store_id"), "%T.object_store_id is added on Postgres", model)
+	}
+}

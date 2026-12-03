@@ -660,7 +660,7 @@ func MarshalMCPToolLogPayload(l *MCPToolLog) ([]byte, error) {
 // MergeMCPToolLogPayloadFromJSON replaces an MCP tool log with the full object
 // storage copy while preserving DB-local hydration state.
 func MergeMCPToolLogPayloadFromJSON(l *MCPToolLog, data []byte) error {
-	hasObject := l.HasObject
+	hasObject, objectStoreID := l.HasObject, l.ObjectStoreID
 	virtualKey := l.VirtualKey
 	redactionMapping := l.RedactionMapping
 
@@ -672,7 +672,7 @@ func MergeMCPToolLogPayloadFromJSON(l *MCPToolLog, data []byte) error {
 		return err
 	}
 	*l = payload
-	l.HasObject = hasObject
+	l.HasObject, l.ObjectStoreID = hasObject, objectStoreID
 	l.VirtualKey = virtualKey
 	l.RedactionMapping = redactionMapping
 	return nil
@@ -1193,12 +1193,12 @@ func fieldsNeedHydration(fields []string) bool {
 	return false
 }
 
-// ensureHydrationFields appends id, timestamp, has_object, and content_hidden
-// to the projection if not already present, so hydrateLog can function
+// ensureHydrationFields appends id, timestamp, has_object, content_hidden and
+// object_store_id to the projection if not already present, so hydrateLog can function
 // correctly. content_hidden must always be selected: a projection that omits
 // it would zero-value the flag and hydrate a hidden log.
 func ensureHydrationFields(fields []string) []string {
-	required := [4]string{"id", "timestamp", "has_object", "content_hidden"}
+	required := [5]string{"id", "timestamp", "has_object", "content_hidden", "object_store_id"}
 	have := make(map[string]struct{}, len(fields))
 	for _, f := range fields {
 		have[f] = struct{}{}

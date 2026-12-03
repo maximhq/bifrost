@@ -488,6 +488,7 @@ type Log struct {
 	IsLargePayloadRequest   bool                 `gorm:"default:false" json:"is_large_payload_request"`
 	IsLargePayloadResponse  bool                 `gorm:"default:false" json:"is_large_payload_response"`
 	HasObject               bool                 `gorm:"default:false" json:"-"`              // True when payload is stored in object storage
+	ObjectStoreID           *string              `gorm:"type:varchar(64)" json:"-"`           // Which configured object store holds the payload; nil means the local one
 	ContentHidden           bool                 `gorm:"default:false" json:"content_hidden"` // True when content logging was disabled for the request, so the payload must never be served back through the API/UI (whether it was retained in object storage or dropped entirely)
 
 	// Aggregates over this log's child rows (rows whose parent_request_id equals
@@ -1777,6 +1778,7 @@ type AgentLogDetail struct {
 	hasObject        bool
 	contentHidden    bool
 	payloadReference *string
+	objectStoreID    *string
 }
 
 // AgentLogOperation is one request row with the event rows produced by that request.
@@ -1807,6 +1809,7 @@ func NewAgentLogDetail(entry *AgentLog) AgentLogDetail {
 		RequestBody: entry.RequestBody, ResponseBody: entry.ResponseBody, EventBody: entry.EventBody,
 		PluginLogs: entry.PluginLogs, ErrorDetails: entry.ErrorDetailsParsed,
 		hasObject: entry.HasObject, contentHidden: entry.ContentHidden, payloadReference: entry.PayloadReference,
+		objectStoreID: entry.ObjectStoreID,
 	}
 }
 
@@ -1895,6 +1898,7 @@ type AgentLog struct {
 
 	PayloadReference *string `gorm:"type:varchar(1024)" json:"payload_reference,omitempty"`
 	HasObject        bool    `gorm:"default:false" json:"has_object"`
+	ObjectStoreID    *string `gorm:"type:varchar(64)" json:"-"` // Which configured object store holds the payload; nil means the local one
 	ContentHidden    bool    `gorm:"default:false" json:"-"`
 
 	ErrorDetailsParsed      *schemas.BifrostError `gorm:"-" json:"error_details,omitempty"`
@@ -2052,6 +2056,7 @@ type MCPToolLog struct {
 	Metadata           string    `gorm:"type:text" json:"-"`                                                          // JSON serialized map[string]interface{}
 	PluginLogs         string    `gorm:"type:text" json:"plugin_logs,omitempty"`                                      // JSON serialized plugin logs grouped by plugin name
 	HasObject          bool      `gorm:"default:false" json:"-"`                                                      // True when payload is stored in object storage
+	ObjectStoreID      *string   `gorm:"type:varchar(64)" json:"-"`                                                   // Which configured object store holds the payload; nil means the local one
 	CreatedAt          time.Time `gorm:"index;not null" json:"created_at"`
 
 	RedactionData          *schemas.RedactionData        `gorm:"-" json:"-"`                           // Transient guardrail redaction data consumed by enterprise logstore wrappers

@@ -95,6 +95,7 @@ type RelayLog struct {
 	ContentHidden           bool                  `gorm:"default:false" json:"content_hidden"`
 	PayloadReference        *string               `gorm:"type:varchar(1024)" json:"-"` // object key of the full bodies in hybrid mode
 	HasObject               bool                  `gorm:"default:false" json:"-"`
+	ObjectStoreID           *string               `gorm:"type:varchar(64)" json:"-"` // Which configured object store holds the payload; nil means the local one
 	PluginLogs              string                `gorm:"type:text" json:"plugin_logs,omitempty"`
 	BudgetIDsParsed         []string              `gorm:"-" json:"budget_ids,omitempty"`
 	RateLimitIDsParsed      []string              `gorm:"-" json:"rate_limit_ids,omitempty"`
