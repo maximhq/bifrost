@@ -186,10 +186,16 @@ func (a *AzureObjectStore) Close() error {
 	return nil
 }
 
+// azureMetadataLimit is the most bytes of metadata names and values Azure accepts on one blob (8 KiB).
+const azureMetadataLimit = 8 * 1024
+
 // azureMetadata turns tags into blob metadata. Metadata avoids index-tag permissions and character
 // restrictions; values are query-escaped because HTTP header values must be ASCII. Azure compares names
 // case-insensitively and rejects duplicates, so when two keys map to the same name the key sorting first is
-// kept and the others are dropped.
+// kept and the others are dropped. Azure also caps the metadata of one blob at azureMetadataLimit, which
+// escaped non-ASCII values can reach well within the per-tag limits, so a tag that does not fit the remaining
+// budget is dropped and the walk goes on in key order, rather than failing the upload and leaving the row
+// without its payload. The same tags are dropped on every object with the same tag set.
 func azureMetadata(tags map[string]string) map[string]*string {
 	if len(tags) == 0 {
 		return nil
@@ -201,6 +207,7 @@ func azureMetadata(tags map[string]string) map[string]*string {
 	sort.Strings(keys)
 	metadata := make(map[string]*string, len(tags))
 	used := make(map[string]struct{}, len(tags))
+	size := 0
 	for _, k := range keys {
 		name := azureMetadataName(k)
 		folded := strings.ToLower(name)
@@ -209,9 +216,18 @@ func azureMetadata(tags map[string]string) map[string]*string {
 		}
 		used[folded] = struct{}{}
 		encoded := url.QueryEscape(tags[k])
+		if size+len(name)+len(encoded) > azureMetadataLimit {
+			continue
+		}
+		size += len(name) + len(encoded)
 		metadata[name] = &encoded
 	}
 	return metadata
+}
+
+// AzureMetadataName is the metadata name an Azure store writes a tag key under. Azure compares names case-insensitively.
+func AzureMetadataName(key string) string {
+	return azureMetadataName(key)
 }
 
 // azureMetadataName turns a tag key into a valid Azure metadata name (a C# identifier).

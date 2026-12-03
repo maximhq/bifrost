@@ -1016,114 +1016,24 @@ func findLastUserResponsesMessageIndex(msgs []schemas.ResponsesMessage) int {
 	return -1
 }
 
-// BuildTags creates the S3 object tag map from a Log's index fields.
-// S3 allows max 10 tags per object; chosen for lifecycle rules and
-// S3 Metadata Tables queryability.
+// BuildTags returns the object tags for a log row, as configured for the logs table.
 func BuildTags(l *Log) map[string]string {
-	tags := make(map[string]string, 10)
-	if l.Provider != "" {
-		tags["provider"] = l.Provider
-	}
-	if l.Model != "" {
-		tags["model"] = truncateTag(l.Model, 256)
-	}
-	if l.Status != "" {
-		tags["status"] = l.Status
-	}
-	if l.Object != "" {
-		tags["object_type"] = l.Object
-	}
-	if l.VirtualKeyID != nil && *l.VirtualKeyID != "" {
-		tags["virtual_key_id"] = truncateTag(*l.VirtualKeyID, 256)
-	}
-	if l.SelectedKeyID != "" {
-		tags["selected_key_id"] = truncateTag(l.SelectedKeyID, 256)
-	}
-	if l.RoutingRuleID != nil && *l.RoutingRuleID != "" {
-		tags["routing_rule_id"] = truncateTag(*l.RoutingRuleID, 256)
-	}
-	if l.Stream {
-		tags["stream"] = "true"
-	} else {
-		tags["stream"] = "false"
-	}
-	tags["has_error"] = "false"
-	if l.Status == "error" {
-		tags["has_error"] = "true"
-	}
-	tags["date"] = l.Timestamp.UTC().Format("2006-01-02")
-	return tags
+	return applyObjectTags(currentObjectTags().logs, l)
 }
 
-// BuildMCPToolTags creates the object tag map from an MCP tool log's index
-// fields. S3 allows max 10 tags per object.
+// BuildMCPToolTags returns the object tags for an MCP tool log row.
 func BuildMCPToolTags(l *MCPToolLog) map[string]string {
-	tags := make(map[string]string, 6)
-	if l.ToolName != "" {
-		tags["tool_name"] = truncateTag(l.ToolName, 256)
-	}
-	if l.ServerLabel != "" {
-		tags["server_label"] = truncateTag(l.ServerLabel, 256)
-	}
-	if l.Status != "" {
-		tags["status"] = l.Status
-	}
-	if l.VirtualKeyID != nil && *l.VirtualKeyID != "" {
-		tags["virtual_key_id"] = truncateTag(*l.VirtualKeyID, 256)
-	}
-	tags["has_error"] = "false"
-	if l.Status == "error" {
-		tags["has_error"] = "true"
-	}
-	tags["date"] = l.Timestamp.UTC().Format("2006-01-02")
-	return tags
+	return applyObjectTags(currentObjectTags().mcp, l)
 }
 
+// BuildAgentLogTags returns the object tags for an agent log row.
 func BuildAgentLogTags(l *AgentLog) map[string]string {
-	tags := make(map[string]string, 7)
-	if l.AgentName != "" {
-		tags["agent_name"] = truncateTag(l.AgentName, 256)
-	}
-	if l.Operation != "" {
-		tags["operation"] = truncateTag(l.Operation, 256)
-	}
-	if l.RecordKind != "" {
-		tags["record_kind"] = truncateTag(l.RecordKind, 256)
-	}
-	if l.Status != "" {
-		tags["status"] = truncateTag(l.Status, 256)
-	}
-	if l.VirtualKeyID != nil && *l.VirtualKeyID != "" {
-		tags["virtual_key_id"] = truncateTag(*l.VirtualKeyID, 256)
-	}
-	tags["has_error"] = "false"
-	if l.Status == "error" {
-		tags["has_error"] = "true"
-	}
-	tags["date"] = l.Timestamp.UTC().Format("2006-01-02")
-	return tags
+	return applyObjectTags(currentObjectTags().agent, l)
 }
 
+// BuildRelayLogTags returns the object tags for a relay log row.
 func BuildRelayLogTags(l *RelayLog) map[string]string {
-	tags := make(map[string]string, 6)
-	if l.RelayName != "" {
-		tags["relay_name"] = truncateTag(l.RelayName, 256)
-	}
-	if l.Kind != "" {
-		tags["kind"] = truncateTag(l.Kind, 256)
-	}
-	if l.Status != "" {
-		tags["status"] = truncateTag(l.Status, 256)
-	}
-	if l.VirtualKeyID != nil && *l.VirtualKeyID != "" {
-		tags["virtual_key_id"] = truncateTag(*l.VirtualKeyID, 256)
-	}
-	tags["has_error"] = "false"
-	if l.Status == "error" {
-		tags["has_error"] = "true"
-	}
-	tags["date"] = l.Timestamp.UTC().Format("2006-01-02")
-	return tags
+	return applyObjectTags(currentObjectTags().relay, l)
 }
 
 // Object key suffixes. The suffix records how the object is encoded, so a

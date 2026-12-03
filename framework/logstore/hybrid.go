@@ -2239,9 +2239,60 @@ func applyMCPToolLogUpdateMap(target *MCPToolLog, updates map[string]interface{}
 			if v, ok := value.(string); ok {
 				target.Status = v
 			}
+		case "app", "team_id", "team_name", "customer_id", "customer_name", "user_id", "user_name",
+			"business_unit_id", "business_unit_name", "project_id", "project_name":
+			if v, ok := stringUpdate(value); ok {
+				*mcpToolLogAttributionColumn(target, key) = v
+			}
 		}
 	}
 	return target.DeserializeFields()
+}
+
+// mcpToolLogAttributionColumn returns the nullable attribution column an update names; the caller has
+// matched the name already.
+func mcpToolLogAttributionColumn(target *MCPToolLog, column string) **string {
+	switch column {
+	case "app":
+		return &target.App
+	case "team_id":
+		return &target.TeamID
+	case "team_name":
+		return &target.TeamName
+	case "customer_id":
+		return &target.CustomerID
+	case "customer_name":
+		return &target.CustomerName
+	case "user_id":
+		return &target.UserID
+	case "user_name":
+		return &target.UserName
+	case "business_unit_id":
+		return &target.BusinessUnitID
+	case "business_unit_name":
+		return &target.BusinessUnitName
+	case "project_id":
+		return &target.ProjectID
+	default:
+		return &target.ProjectName
+	}
+}
+
+// mcpToolLogAttributionUpdates lists the attribution columns a struct update sets, with their values.
+func mcpToolLogAttributionUpdates(update *MCPToolLog) map[string]*string {
+	out := map[string]*string{}
+	for column, v := range map[string]*string{
+		"app": update.App, "team_id": update.TeamID, "team_name": update.TeamName,
+		"customer_id": update.CustomerID, "customer_name": update.CustomerName,
+		"user_id": update.UserID, "user_name": update.UserName,
+		"business_unit_id": update.BusinessUnitID, "business_unit_name": update.BusinessUnitName,
+		"project_id": update.ProjectID, "project_name": update.ProjectName,
+	} {
+		if v != nil {
+			out[column] = v
+		}
+	}
+	return out
 }
 
 // applyMCPToolLogUpdateStruct applies the updates from a MCPToolLog struct to the target MCPToolLog entry.
@@ -2266,6 +2317,9 @@ func applyMCPToolLogUpdateStruct(target *MCPToolLog, update *MCPToolLog) error {
 	}
 	if update.VirtualKeyName != nil {
 		target.VirtualKeyName = update.VirtualKeyName
+	}
+	for column, v := range mcpToolLogAttributionUpdates(update) {
+		*mcpToolLogAttributionColumn(target, column) = v
 	}
 	if update.Arguments != "" {
 		target.Arguments = update.Arguments
@@ -2360,6 +2414,9 @@ func prepareMCPToolLogDBUpdatesFromStruct(update MCPToolLog) (map[string]any, er
 	}
 	if update.VirtualKeyName != nil {
 		out["virtual_key_name"] = *update.VirtualKeyName
+	}
+	for column, v := range mcpToolLogAttributionUpdates(&update) {
+		out[column] = *v
 	}
 	if update.Arguments != "" {
 		out["arguments"] = update.Arguments
@@ -2780,6 +2837,7 @@ func (h *HybridLogStore) UpdateAgentLog(ctx context.Context, id string, entry an
 			dbUpdates[field] = value
 		}
 	}
+	applyAgentTagUpdates(current, dbUpdates)
 	previousStore := h.rowStore(current.HasObject, current.ObjectStoreID)
 	key := h.agentLogRevisionKey(current.Timestamp, current.ID)
 	payload, err := MarshalAgentLogPayload(current)
@@ -3169,6 +3227,135 @@ func (h *HybridLogStore) prepareRelayDBEntry(dbEntry, full *RelayLog, key string
 	}
 }
 
+// applyRelayTagUpdates lays an update's tag-readable columns over row, so the object's tags describe the row
+// as the update leaves it. A string column changes only to a non-empty value; a nullable one takes what the
+// update writes, nil included.
+func applyRelayTagUpdates(row *RelayLog, updates map[string]any) {
+	for column, v := range updates {
+		var nullable **string
+		var required *string
+		switch column {
+		case "status":
+			required = &row.Status
+		case "model":
+			required = &row.Model
+		case "kind":
+			required = &row.Kind
+		case "method":
+			required = &row.Method
+		case "relay_name":
+			required = &row.RelayName
+		case "app":
+			nullable = &row.App
+		case "virtual_key_id":
+			nullable = &row.VirtualKeyID
+		case "virtual_key_name":
+			nullable = &row.VirtualKeyName
+		case "team_id":
+			nullable = &row.TeamID
+		case "team_name":
+			nullable = &row.TeamName
+		case "customer_id":
+			nullable = &row.CustomerID
+		case "customer_name":
+			nullable = &row.CustomerName
+		case "user_id":
+			nullable = &row.UserID
+		case "user_name":
+			nullable = &row.UserName
+		case "business_unit_id":
+			nullable = &row.BusinessUnitID
+		case "business_unit_name":
+			nullable = &row.BusinessUnitName
+		case "project_id":
+			nullable = &row.ProjectID
+		case "project_name":
+			nullable = &row.ProjectName
+		default:
+			continue
+		}
+		str, ok := stringUpdate(v)
+		switch {
+		case !ok:
+		case nullable != nil:
+			*nullable = str
+		case str == nil:
+			*required = "" // ClickHouse stores a nil required column as "", so the tag row must match it
+		default:
+			*required = *str // the database write stores "" too, so the tag row must match it
+		}
+	}
+}
+
+// applyAgentTagUpdates copies the tag-readable columns an update writes onto row, so the tags built from it
+// match the saved row: a nullable column takes the value as given, a required one takes any non-nil string.
+func applyAgentTagUpdates(row *AgentLog, updates map[string]any) {
+	for column, v := range updates {
+		var nullable **string
+		var required *string
+		switch column {
+		case "status":
+			required = &row.Status
+		case "agent_name":
+			required = &row.AgentName
+		case "operation":
+			required = &row.Operation
+		case "record_kind":
+			required = &row.RecordKind
+		case "virtual_key_id":
+			nullable = &row.VirtualKeyID
+		case "virtual_key_name":
+			nullable = &row.VirtualKeyName
+		case "team_id":
+			nullable = &row.TeamID
+		case "team_name":
+			nullable = &row.TeamName
+		case "customer_id":
+			nullable = &row.CustomerID
+		case "customer_name":
+			nullable = &row.CustomerName
+		case "user_id":
+			nullable = &row.UserID
+		case "user_name":
+			nullable = &row.UserName
+		case "business_unit_id":
+			nullable = &row.BusinessUnitID
+		case "business_unit_name":
+			nullable = &row.BusinessUnitName
+		case "project_id":
+			nullable = &row.ProjectID
+		case "project_name":
+			nullable = &row.ProjectName
+		default:
+			continue
+		}
+		str, ok := stringUpdate(v)
+		switch {
+		case !ok:
+		case nullable != nil:
+			*nullable = str
+		case str == nil:
+			*required = "" // ClickHouse stores a nil required column as ""; RDB rejects the write before any upload
+		default:
+			*required = *str
+		}
+	}
+}
+
+// stringUpdate reads a string column's value from an update map, which carries it as string, *string or nil.
+func stringUpdate(v any) (*string, bool) {
+	switch t := v.(type) {
+	case nil:
+		return nil, true
+	case string:
+		return &t, true
+	case *string:
+		return t, true
+	default:
+		return nil, false
+	}
+}
+
 // BatchCreateRelayLogsIfNotExists inserts the rows with their bodies cut to a preview and
 // uploads the full bodies of the rows it inserted, so a duplicate never overwrites an object.
 func (h *HybridLogStore) BatchCreateRelayLogsIfNotExists(ctx context.Context, entries []*RelayLog) ([]string, error) {
@@ -3353,9 +3540,7 @@ func (h *HybridLogStore) UpdateRelayLog(ctx context.Context, id string, updates 
 	}
 	tagRow := *row
 	tagRow.ContentHidden = hidden
-	if status, ok := updates["status"].(string); ok && status != "" {
-		tagRow.Status = status
-	}
+	applyRelayTagUpdates(&tagRow, updates)
 	if source == nil {
 		// Merging without the stored object would replace the full request body with the update's bodies alone.
 		h.logger.Warn("%v; the update's bodies are not uploaded", unknownStoreError(row.ObjectStoreID, row.ID))

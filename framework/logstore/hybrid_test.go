@@ -12,6 +12,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/objectstore"
 	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/stretchr/testify/assert"
@@ -2602,6 +2603,110 @@ func TestHybrid_RelayLogBodiesOffloadAndHydrate(t *testing.T) {
 	assert.Equal(t, maxRelayBodyPreviewRunes, len(*page.Logs[0].RequestBody), "lists read the preview only")
 }
 
+func TestHybrid_RelayLogUpdateRefreshesObjectTags(t *testing.T) {
+	resetObjectTags(t)
+	require.NoError(t, ApplyObjectStorageTags(tables.ObjectStorageTags{tables.ObjectTagTableRelayLogs: {
+		{Key: "team", Field: "team_id"}, {Key: "customer", Field: "customer_name"}, {Key: "project", Field: "project_id"},
+		{Key: "vk", Field: "virtual_key_id"}, {Key: "status", Field: "status"},
+	}}, nil))
+	hybrid, inner, objStore := newTestHybrid(t)
+	defer hybrid.Close(context.Background())
+	ctx := context.Background()
+	ts := time.Date(2026, 10, 29, 9, 30, 0, 0, time.UTC)
+	requestBody := `{"query":"` + strings.Repeat("q", 10_000) + `"}`
+	entry := relayLogWithBodies("relay-tags", ts, requestBody, "")
+	entry.Status = RelayLogStatusProcessing
+	_, err := hybrid.BatchCreateRelayLogsIfNotExists(ctx, []*RelayLog{entry})
+	require.NoError(t, err)
+	waitForRelayOffload(t, inner, entry.ID)
+	key := RelayLogObjectKey("test", ts, entry.ID)
+	require.Equal(t, map[string]string{"status": RelayLogStatusProcessing}, objStore.GetTags(key))
+
+	team, customer, project, vk := "team-1", "Acme", "proj-1", "vk-1"
+	responseBody := `{"results":"done"}`
+	require.NoError(t, hybrid.UpdateRelayLog(ctx, entry.ID, map[string]any{
+		"status": RelayLogStatusSuccess, "team_id": &team, "customer_name": &customer, "project_id": &project,
+		"virtual_key_id": &vk, "response_body": &responseBody,
+	}))
+	waitForUploads(t, func() bool { return objStore.GetTags(key)["status"] == RelayLogStatusSuccess })
+
+	assert.Equal(t, map[string]string{"status": RelayLogStatusSuccess, "team": team, "customer": customer, "project": project, "vk": vk},
+		objStore.GetTags(key), "the object's tags match the columns the update wrote")
+}
+
+// An update that changes a tag-readable column refreshes the object's tags along with the row, for MCP
+// and Agent logs as for relay logs, so a filter on the tag finds the updated log.
+func TestHybrid_MCPToolLogUpdateRefreshesObjectTags(t *testing.T) {
+	resetObjectTags(t)
+	require.NoError(t, ApplyObjectStorageTags(tables.ObjectStorageTags{tables.ObjectTagTableMCPLogs: {
+		{Key: "team", Field: "team_id"}, {Key: "app", Field: "app"}, {Key: "status", Field: "status"},
+	}}, nil))
+	hybrid, inner, objStore := newTestHybrid(t)
+	defer hybrid.Close(context.Background())
+	ctx := context.Background()
+	ts := time.Date(2026, 10, 29, 9, 30, 0, 0, time.UTC)
+	entry := &MCPToolLog{ID: "mcp-tags", RequestID: "req-tags", Timestamp: ts, ToolName: "search", ServerLabel: "docs", Status: "processing", ArgumentsParsed: map[string]any{"query": "find this"}}
+	require.NoError(t, hybrid.CreateMCPToolLog(ctx, entry))
+	waitForMCPOffload(t, inner, entry.ID)
+	key := MCPToolObjectKey("test", ts, entry.ID)
+	require.Equal(t, map[string]string{"status": "processing"}, objStore.GetTags(key))
+
+	team := "team-1"
+	require.NoError(t, hybrid.UpdateMCPToolLog(ctx, entry.ID, map[string]any{"status": "success", "team_id": &team, "app": "console", "result": `{"answer":"done"}`}))
+	waitForUploads(t, func() bool { return objStore.GetTags(key)["status"] == "success" })
+	assert.Equal(t, map[string]string{"status": "success", "team": team, "app": "console"}, objStore.GetTags(key), "a map update's columns reach the tags")
+
+	other := "team-2"
+	require.NoError(t, hybrid.UpdateMCPToolLog(ctx, entry.ID, MCPToolLog{TeamID: &other, ResultParsed: map[string]any{"answer": "again"}}))
+	waitForUploads(t, func() bool { return objStore.GetTags(key)["team"] == other })
+	assert.Equal(t, map[string]string{"status": "success", "team": other, "app": "console"}, objStore.GetTags(key), "a struct update's columns reach the tags")
+}
+
+func TestHybrid_AgentLogUpdateRefreshesObjectTags(t *testing.T) {
+	resetObjectTags(t)
+	require.NoError(t, ApplyObjectStorageTags(tables.ObjectStorageTags{tables.ObjectTagTableAgentLogs: {
+		{Key: "team", Field: "team_id"}, {Key: "status", Field: "status"},
+	}}, nil))
+	hybrid, inner, objStore := newTestHybrid(t)
+	defer hybrid.Close(context.Background())
+	ctx := context.Background()
+	ts := time.Date(2026, 10, 29, 9, 30, 0, 0, time.UTC)
+	requestBody := `{"request":"original"}`
+	entry := &AgentLog{ID: "agent-tags", Timestamp: ts, RecordKind: "request", Operation: "SendMessage", Status: "processing", AgentName: "fixture", RequestID: "req-agent-tags", RequestBody: &requestBody}
+	require.NoError(t, agentLogsCreateError(hybrid.BatchCreateAgentLogsIfNotExists(ctx, []*AgentLog{entry})))
+	waitForUploads(t, func() bool {
+		row, err := inner.FindAgentLog(ctx, entry.ID)
+		return err == nil && row.HasObject
+	})
+
+	team := "team-1"
+	require.NoError(t, hybrid.UpdateAgentLog(ctx, entry.ID, map[string]interface{}{"status": "success", "team_id": &team, "response_body": `{"response":"done"}`}))
+	var key string
+	waitForUploads(t, func() bool {
+		row, err := inner.FindAgentLog(ctx, entry.ID)
+		if err != nil || !row.HasObject || row.PayloadReference == nil {
+			return false
+		}
+		key = *row.PayloadReference
+		return true
+	})
+	assert.Equal(t, map[string]string{"status": "success", "team": team}, objStore.GetTags(key), "the new revision's tags match the columns the update wrote")
+}
+
+func TestApplyAgentTagUpdatesMirrorsSavedRow(t *testing.T) {
+	vk := "vk-1"
+	row := &AgentLog{Status: "processing", AgentName: "fixture", RecordKind: "request", VirtualKeyID: &vk}
+	empty := ""
+	applyAgentTagUpdates(row, map[string]any{"status": "success", "agent_name": "", "operation": &empty, "virtual_key_id": nil, "team_id": "team-1", "record_kind": nil})
+	assert.Equal(t, "success", row.Status)
+	assert.Equal(t, "", row.AgentName, "an empty string clears a required column, as the saved row has it")
+	assert.Equal(t, "", row.Operation)
+	assert.Nil(t, row.VirtualKeyID, "nil clears a nullable column")
+	require.NotNil(t, row.TeamID)
+	assert.Equal(t, "team-1", *row.TeamID)
+	assert.Equal(t, "", row.RecordKind, "a nil required column reads as \"\", which is what ClickHouse stores for it")
+}
+
 // TestHybrid_RelayLogWithoutBodiesStaysInDatabaseOnly pins that a row with no body uploads nothing.
 func TestHybrid_RelayLogWithoutBodiesStaysInDatabaseOnly(t *testing.T) {
 	hybrid, inner, objStore := newTestHybrid(t)
@@ -4013,4 +4118,25 @@ func TestHybridMultiStore_CloseClosesPeerStores(t *testing.T) {
 	h.peers = map[string]*objectTarget{"eu": {id: "eu", objects: peer, prefix: "eu-logs", objectExt: jsonObjectExt}}
 	require.NoError(t, h.Close(context.Background()))
 	assert.Equal(t, 1, peer.closed)
+}
+
+// TestApplyRelayTagUpdatesMirrorsSavedRow pins that the tag row tracks the saved row for every string shape an
+// update carries: an empty string clears a required column the same way the database write does, nil clears a
+// nullable one, and a nil for a required column reads as "", which is what ClickHouse stores for it.
+func TestApplyRelayTagUpdatesMirrorsSavedRow(t *testing.T) {
+	app := "console"
+	row := &RelayLog{Status: "processing", Model: "gpt-4o", Method: "POST", Kind: "proxy", App: &app}
+	empty := ""
+	applyRelayTagUpdates(row, map[string]any{
+		"status": "success",
+		"model":  "",
+		"method": &empty,
+		"app":    nil,
+		"kind":   nil,
+	})
+	assert.Equal(t, "success", row.Status)
+	assert.Equal(t, "", row.Model, "an empty string clears a required column, as the saved row has it")
+	assert.Equal(t, "", row.Method)
+	assert.Nil(t, row.App, "nil clears a nullable column")
+	assert.Equal(t, "", row.Kind, "a nil required column is cleared, as the ClickHouse write stores it")
 }
