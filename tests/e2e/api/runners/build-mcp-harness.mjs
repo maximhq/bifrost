@@ -14326,7 +14326,7 @@ const OAS60 = folder("OAS-60 Header reauth requires a trusted public callback UR
   request("OAS-60", "header reauth refuses missing public URL configuration with guidance", "POST", "/api/mcp/sessions/{{oas60_credential}}/reauth", {
     asserts: [A.status(400), A.msgEquals("Cannot determine a trusted public base URL; configure client.mcp_external_client_url or client.trusted_forwarded_hosts")],
   }),
-  request("OAS-60", "the refusal created no pending header flow", "GET", "/api/mcp/sessions?kind=header_flow&mcp_client_id=oas60h-c", {
+  request("OAS-60", "the refusal created no pending header flow", "GET", "/api/mcp/sessions?kind=header&status=pending&mcp_client_id=oas60h-c", {
     asserts: [A.status(200), A.jsonEquals("total_count", 0)],
   }),
   putConfig("OAS-60", "trust the public callback authority", ["cc.trusted_forwarded_hosts = ['public.example.test:8443'];"], [A.status(200)]),
@@ -14337,6 +14337,9 @@ const OAS60 = folder("OAS-60 Header reauth requires a trusted public callback UR
       "pm.expect(b.session_id, 'body: ' + pm.response.text()).to.be.a('string').and.not.empty;",
       "pm.expect(b.authorize_url, 'body: ' + pm.response.text()).to.equal('https://public.example.test:8443/workspace/mcp-sessions/auth?flow=' + b.session_id + '&kind=headers');",
     ])],
+  }),
+  request("OAS-60", "the successful reauth created one pending header flow", "GET", "/api/mcp/sessions?kind=header&status=pending&mcp_client_id=oas60h-c", {
+    asserts: [A.status(200), A.jsonEquals("total_count", 1)],
   }),
   deleteClient("OAS-60", "oas60h-c"),
   tfhRestore("OAS-60"),

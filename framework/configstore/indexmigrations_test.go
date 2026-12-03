@@ -532,10 +532,10 @@ func TestMigrationAddTrustedForwardedHostsJSONColumn(t *testing.T) {
 		t.Run(ndb.name, func(t *testing.T) {
 			db := ndb.db
 			require.NoError(t, db.Exec("CREATE TABLE config_client (id INTEGER PRIMARY KEY)").Error)
-			for range 2 {
-				require.NoError(t, migrationAddTrustedForwardedHostsJSONColumn(context.Background(), db, testMigrationLogger))
-				require.True(t, db.Migrator().HasColumn("config_client", "trusted_forwarded_hosts_json"))
-			}
+			require.NoError(t, migrationAddTrustedForwardedHostsJSONColumn(context.Background(), db, testMigrationLogger))
+			require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_trusted_forwarded_hosts_json_column").Error)
+			require.NoError(t, migrationAddTrustedForwardedHostsJSONColumn(context.Background(), db, testMigrationLogger))
+			require.True(t, db.Migrator().HasColumn("config_client", "trusted_forwarded_hosts_json"))
 		})
 	}
 }

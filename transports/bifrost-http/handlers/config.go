@@ -1113,6 +1113,7 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to save configuration: %v", err))
 		return
 	}
+	rec := lib.RecordAuditChange(ctx, "config.updated", "config", "client_config", "client_config", before, updatedConfig.Redacted())
 
 	if shouldReloadCompat {
 		compatCfg := &compat.Config{
@@ -1127,19 +1128,16 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 		if err := h.configManager.ReloadPlugin(ctx, compat.PluginName, nil, compatCfg, nil, nil); err != nil {
 			logger.Warn("failed to load compat plugin: %v", err)
 			if rollbackErr := h.store.ConfigStore.UpdateClientConfig(ctx, currentConfig); rollbackErr != nil {
-				lib.RecordAuditChange(ctx, "config.updated", "config", "client_config", "client_config", before, updatedConfig.Redacted())
 				logger.Error("failed to restore configuration after compat plugin reload failure, stored config now differs from the running gateway: %v", rollbackErr)
 				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to load compat plugin (%v) and the previous configuration could not be restored (%v); stored settings now differ from the running gateway, retry the save or restart", err, rollbackErr))
 				return
 			}
+			rec.Discard()
 			SendError(ctx, 400, "Failed to load compat plugin")
 			return
 		}
 	}
 
-	// Recorded at the commit point: the reload, framework and auth steps below
-	// can fail without undoing this write.
-	lib.RecordAuditChange(ctx, "config.updated", "config", "client_config", "client_config", before, updatedConfig.Redacted())
 	// Publish a saved allowlist change here rather than relying on the reload
 	// below: if its store read fails, a removed host would stay reachable.
 	if allowlistChanged {
@@ -1147,20 +1145,16 @@ func (h *ConfigHandler) updateConfig(ctx *fasthttp.RequestCtx) {
 			logger.Warn("failed to apply mcp_oauth_private_allowlist: %v", err)
 		}
 	}
-	persistedConfig, err := h.store.ReadClientConfig(ctx)
-	if err != nil {
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("client configuration saved but not loaded: %v", err))
-		return
-	}
 	if err := h.configManager.ReloadClientConfigFromConfigStore(ctx); err != nil {
 		logger.Warn("failed to reload client config from config store: %v", err)
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("client configuration saved but not loaded: %v", err))
 		return
 	}
-	h.store.Mu.Lock()
-	*h.store.ClientConfig = *persistedConfig
-	h.store.Mu.Unlock()
-	updatedConfig = persistedConfig
+	h.store.Mu.RLock()
+	appliedConfig := *h.store.ClientConfig
+	h.store.Mu.RUnlock()
+	updatedConfig = &appliedConfig
+	rec.SetAfter(updatedConfig.Redacted())
 	// MCP settings reach the runtime only once the save has persisted, so a
 	// rejected or failed save never leaves them ahead of the database.
 	// Reload MCP tool manager config with all current values in one call

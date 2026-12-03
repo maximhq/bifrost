@@ -12,19 +12,33 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configtables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
 
-// stubConfigManager is a no-op ConfigManager for exercising updateConfig's
-// persistence path without a live runtime behind it.
-type stubConfigManager struct{}
+// stubConfigManager reloads client settings without starting a gateway.
+type stubConfigManager struct {
+	config *lib.Config
+}
 
 func (stubConfigManager) UpdateAuthConfig(context.Context, *configstore.AuthConfig) error { return nil }
 func (stubConfigManager) ValidateSetupToken(string) bool                                  { return true }
 func (stubConfigManager) ValidateConfiguredSetupToken(string) bool                        { return false }
-func (stubConfigManager) ReloadClientConfigFromConfigStore(context.Context) error         { return nil }
-func (stubConfigManager) UpdateSyncConfig(context.Context) error                          { return nil }
-func (stubConfigManager) ForceReloadPricing(context.Context) error                        { return nil }
-func (stubConfigManager) UpdateDropExcessRequests(context.Context, bool)                  {}
+func (m stubConfigManager) ReloadClientConfigFromConfigStore(ctx context.Context) error {
+	if m.config == nil {
+		return nil
+	}
+	config, err := m.config.ReadClientConfig(ctx)
+	if err != nil {
+		return err
+	}
+	m.config.Mu.Lock()
+	*m.config.ClientConfig = *config
+	m.config.Mu.Unlock()
+	return nil
+}
+func (stubConfigManager) UpdateSyncConfig(context.Context) error         { return nil }
+func (stubConfigManager) ForceReloadPricing(context.Context) error       { return nil }
+func (stubConfigManager) UpdateDropExcessRequests(context.Context, bool) {}
 func (stubConfigManager) UpdateMCPToolManagerConfig(context.Context, int, int, string, bool, int, int, *schemas.MCPCodeModeLimits) error {
 	return nil
 }
@@ -47,7 +61,7 @@ func TestUpdateConfig_PersistsVKRotationCooldown(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{config: cfg}}
 
 	save := func(t *testing.T, cooldownJSON string) {
 		t.Helper()
@@ -94,7 +108,7 @@ func TestUpdateConfig_MCPMaxProtocolVersion(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{}}
+	h := &ConfigHandler{store: cfg, configManager: stubConfigManager{config: cfg}}
 	save := func(t *testing.T, body string) int {
 		t.Helper()
 		ctx := putConfigCtx(`{"client_config":{` + body + `"log_retention_days":7}}`)
@@ -137,7 +151,7 @@ func TestUpdateConfig_MCPMaxProtocolVersion(t *testing.T) {
 	assert.Equal(t, "auto", storedServer(t))
 
 	// A refused cap changes nothing live: drop_excess_requests in the same request is not applied.
-	recorder := &dropExcessRecorder{}
+	recorder := &dropExcessRecorder{stubConfigManager: stubConfigManager{config: cfg}}
 	h.configManager = recorder
 	require.Equal(t, fasthttp.StatusBadRequest, save(t, `"drop_excess_requests":true,"mcp_server_max_protocol_version":"latest",`))
 	assert.Empty(t, recorder.applied, "drop_excess_requests was applied before the cap was refused")
@@ -164,7 +178,10 @@ type tokenizerRecorder struct {
 	applied [][]string
 }
 
-func (r *tokenizerRecorder) ReloadClientConfigFromConfigStore(context.Context) error {
+func (r *tokenizerRecorder) ReloadClientConfigFromConfigStore(ctx context.Context) error {
+	if err := r.stubConfigManager.ReloadClientConfigFromConfigStore(ctx); err != nil {
+		return err
+	}
 	r.applied = append(r.applied, r.stored())
 	return nil
 }
@@ -176,7 +193,7 @@ func TestUpdateConfig_UsageEstimationTokenizers(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newRealOAuth2Store(t)
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeHeaders, false)
-	recorder := &tokenizerRecorder{}
+	recorder := &tokenizerRecorder{stubConfigManager: stubConfigManager{config: cfg}}
 	h := &ConfigHandler{store: cfg, configManager: recorder}
 	recorder.stored = func() []string {
 		persisted, err := store.GetClientConfig(bgCtx())
