@@ -4135,3 +4135,57 @@ func TestOpenRouterReasoningDetails_HoistedToolImages(t *testing.T) {
 		require.True(t, assistantFound, "expected at least one assistant message in the output")
 	})
 }
+
+// A video_url chat content part must reach the upstream body intact on both the
+// unary and streaming paths. OpenRouter and other OpenAI-compatible hosts share
+// this handler, so before ChatContentBlock had a video_url field they received
+// {"type":"video_url"} with no payload.
+func TestChatCompletionForwardsVideoURLContentPart(t *testing.T) {
+	const videoURL = "data:video/mp4;base64,AAAA"
+	for _, streaming := range []bool{false, true} {
+		name := "unary"
+		if streaming {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			var upstreamBody []byte
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamBody, _ = io.ReadAll(r.Body)
+				if streaming {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, chatChunk("ok", nil)+chatChunk("", schemas.Ptr("stop"))+"data: [DONE]\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"chatcmpl-video","object":"chat.completion","created":1,"model":"repro-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+			}))
+			defer server.Close()
+			provider := NewOpenAIProvider(&schemas.ProviderConfig{
+				NetworkConfig: schemas.NetworkConfig{BaseURL: server.URL, AllowPrivateNetwork: true},
+			}, testNoopLogger{})
+			ctx, cancel := schemas.NewBifrostContextWithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			// Build the message from client JSON so ingress unmarshal is covered too.
+			var message schemas.ChatMessage
+			require.NoError(t, sonic.Unmarshal([]byte(`{"role":"user","content":[{"type":"text","text":"Describe the clip."},{"type":"video_url","video_url":{"url":"`+videoURL+`"}}]}`), &message))
+			req := basicChatRequest()
+			req.Input = []schemas.ChatMessage{message}
+
+			if streaming {
+				stream, bifrostErr := provider.ChatCompletionStream(ctx, passthroughPostHook, nil, testKey(), req)
+				require.Nil(t, bifrostErr)
+				for _, chunk := range collectChunks(t, stream) {
+					require.Nil(t, chunk.BifrostError)
+				}
+			} else {
+				_, bifrostErr := provider.ChatCompletion(ctx, testKey(), req)
+				require.Nil(t, bifrostErr)
+			}
+
+			part := gjson.GetBytes(upstreamBody, "messages.0.content.1")
+			require.Equal(t, "video_url", part.Get("type").String(), "upstream body: %s", upstreamBody)
+			require.Equal(t, videoURL, part.Get("video_url.url").String(), "upstream body: %s", upstreamBody)
+		})
+	}
+}
