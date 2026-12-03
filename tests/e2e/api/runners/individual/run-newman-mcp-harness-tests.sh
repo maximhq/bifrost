@@ -35,6 +35,12 @@
 # only come from config.json. Each belongs to one test, which its id names, and
 # points at a fleet server of the same name that the test sets up.
 #
+# mcp.tool_manager_config.code_mode_discovery_ranker can only be set at boot, so
+# config.json points it at POST /rank on fleet server inf85's REST surface, with a
+# token file holding inf85-ranker-token. INF-85 adds inf85 and scripts what the
+# ranker answers; while inf85 does not exist every ranker call fails and
+# listToolFiles(query=...) uses its lexical ranking.
+#
 # Bifrost is built with the harness tag and started with BIFROST_HARNESS_CLIENT_METADATA_PRIVATE_ALLOWLIST
 # 127.0.0.1, so its OAuth server fetches Client ID Metadata Documents from the fleet over http: real
 # clients' documents, served from fleet routes, then sign in as those clients. Any other private host
@@ -296,6 +302,7 @@ start_example_server() {
 
 write_config() {
     local dir="$1"
+    printf 'inf85-ranker-token' > "$dir/inf85-ranker-token"
     cat > "$dir/config.json" <<EOF
 {
   "\$schema": "https://www.getbifrost.ai/schema",
@@ -329,7 +336,8 @@ write_config() {
     { "client_id": "pud11-p", "name": "pud11_p", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud11p/mcp", "auth_type": "per_user_headers", "per_user_header_keys": ["x-api-key"], "per_user_discovery": true, "tools_to_execute": ["*"] },
     { "client_id": "set35-c", "name": "set35_c", "endpoint_slug": "set35", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/set35/mcp", "auth_type": "none", "tool_sync_interval": "5s", "tools_to_execute": ["*"], "is_code_mode_client": true, "server_type_on_slug": "disabled" },
     { "client_id": "pud68-o", "name": "pud68_o", "connection_type": "http", "connection_string": "http://127.0.0.1:$CHAOS_PORT/s/pud68/mcp", "auth_type": "per_user_oauth", "per_user_discovery": true, "tools_to_execute": ["*"] }
-  ] },
+  ],
+  "tool_manager_config": { "code_mode_discovery_ranker": { "url": "http://127.0.0.1:$CHAOS_PORT/s/inf85/rest/rank", "token_file": "$dir/inf85-ranker-token", "timeout_seconds": 5 } } },
   "providers": {
     "openai": { "keys": [{ "name": "openai-mock", "value": "sk-mock", "models": ["*"], "weight": 1 }],
       "network_config": { "base_url": "http://127.0.0.1:$CHAOS_PORT/s/llm/llm/openai", "max_retries": 0, "default_request_timeout_in_seconds": 30 } },
