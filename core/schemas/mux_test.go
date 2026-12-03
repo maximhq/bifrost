@@ -162,6 +162,71 @@ func TestToChatMessages_KeepsReasoningThatClosesTheTurn(t *testing.T) {
 	}
 }
 
+func TestToChatMessages_KeepsClosingReasoningBeforeNextUserTurn(t *testing.T) {
+	reasoning := func(text, signature string) ResponsesMessage {
+		return ResponsesMessage{
+			Type: Ptr(ResponsesMessageTypeReasoning),
+			Role: Ptr(ResponsesInputMessageRoleAssistant),
+			Content: &ResponsesMessageContent{
+				ContentBlocks: []ResponsesMessageContentBlock{
+					{Type: ResponsesOutputMessageContentTypeReasoning, Text: &text, Signature: &signature},
+				},
+			},
+		}
+	}
+	user := func(text string) ResponsesMessage {
+		return ResponsesMessage{Role: Ptr(ResponsesInputMessageRoleUser), Content: &ResponsesMessageContent{ContentStr: Ptr(text)}}
+	}
+
+	t.Run("after assistant text", func(t *testing.T) {
+		var sources []int
+		chatMessages := ToChatMessages([]ResponsesMessage{
+			user("hi"),
+			{Role: Ptr(ResponsesInputMessageRoleAssistant), Content: &ResponsesMessageContent{ContentStr: Ptr("Hello!")}},
+			reasoning("closing", "sig_a"),
+			user("next"),
+		}, &sources)
+
+		if len(chatMessages) != 3 {
+			t.Fatalf("expected user + assistant + user, got %d messages: %#v", len(chatMessages), chatMessages)
+		}
+		if chatMessages[1].Role != ChatMessageRoleAssistant || chatMessages[2].Role != ChatMessageRoleUser {
+			t.Fatalf("closing reasoning moved past the next user turn: roles %s, %s", chatMessages[1].Role, chatMessages[2].Role)
+		}
+		assistant := chatMessages[1].ChatAssistantMessage
+		if assistant == nil || assistant.Reasoning == nil || *assistant.Reasoning != "closing" {
+			t.Fatalf("closing reasoning not on the assistant turn it closes: %#v", assistant)
+		}
+		if len(sources) != len(chatMessages) {
+			t.Fatalf("sources %v not aligned with %d messages", sources, len(chatMessages))
+		}
+	})
+
+	t.Run("reasoning-only turn", func(t *testing.T) {
+		var sources []int
+		chatMessages := ToChatMessages([]ResponsesMessage{
+			user("hi"),
+			reasoning("only thought", "sig_b"),
+			user("next"),
+		}, &sources)
+
+		if len(chatMessages) != 3 {
+			t.Fatalf("expected user + assistant + user, got %d messages: %#v", len(chatMessages), chatMessages)
+		}
+		roles := []ChatMessageRole{chatMessages[0].Role, chatMessages[1].Role, chatMessages[2].Role}
+		if roles[0] != ChatMessageRoleUser || roles[1] != ChatMessageRoleAssistant || roles[2] != ChatMessageRoleUser {
+			t.Fatalf("expected user, assistant, user; got %v", roles)
+		}
+		details := chatMessages[1].ChatAssistantMessage.ReasoningDetails
+		if len(details) != 1 || details[0].Signature == nil || *details[0].Signature != "sig_b" {
+			t.Fatalf("reasoning-only turn lost its signature: %#v", details)
+		}
+		if want := []int{0, -1, 2}; len(sources) != 3 || sources[0] != want[0] || sources[1] != want[1] || sources[2] != want[2] {
+			t.Fatalf("sources = %v, want %v", sources, want)
+		}
+	})
+}
+
 func TestToChatMessages_MergesClosingReasoningIntoExistingReasoning(t *testing.T) {
 	reasoning := func(text, signature string) ResponsesMessage {
 		return ResponsesMessage{

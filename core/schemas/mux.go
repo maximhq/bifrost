@@ -894,6 +894,33 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 		pendingReasoningDetails = nil
 	}
 
+	// closeReasoningTurn puts reasoning that no assistant message followed on the
+	// assistant turn it closes. Chat represents reasoning on the assistant message,
+	// including a turn that contains reasoning only, so it is merged into the last
+	// message when that is an assistant one and gets its own assistant message
+	// otherwise. Called before a non-assistant message and at the end of the input,
+	// so the reasoning keeps its place instead of moving past a later user turn.
+	closeReasoningTurn := func() {
+		if pendingReasoning.Len() == 0 && len(pendingReasoningDetails) == 0 {
+			return
+		}
+		if len(chatMessages) == 0 || chatMessages[len(chatMessages)-1].Role != ChatMessageRoleAssistant {
+			chatMessages = append(chatMessages, ChatMessage{Role: ChatMessageRoleAssistant})
+			if sources != nil {
+				*sources = append(*sources, -1)
+			}
+		}
+		last := &chatMessages[len(chatMessages)-1]
+		if last.ChatAssistantMessage == nil {
+			last.ChatAssistantMessage = &ChatAssistantMessage{}
+		}
+		if last.ChatAssistantMessage.Reasoning != nil && pendingReasoning.Len() > 0 {
+			merged := *last.ChatAssistantMessage.Reasoning + "\n" + pendingReasoning.String()
+			last.ChatAssistantMessage.Reasoning = &merged
+		}
+		attachPendingReasoning(last.ChatAssistantMessage)
+	}
+
 	// textTurn is the index of an assistant text turn that the calls right after it belong to, or -1.
 	textTurn := -1
 	flushToolCalls := func() {
@@ -1192,6 +1219,8 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 				cm.ChatAssistantMessage = &ChatAssistantMessage{}
 			}
 			attachPendingReasoning(cm.ChatAssistantMessage)
+		} else if cm.Role != ChatMessageRoleAssistant {
+			closeReasoningTurn()
 		}
 
 		// A role:"tool" message carries a tool's result, so unlike an assistant
@@ -1227,25 +1256,7 @@ func ToChatMessages(rms []ResponsesMessage, sources *[]int) []ChatMessage {
 	// Handle any remaining tool calls at the end
 	flushToolCalls()
 
-	// Chat represents reasoning on the assistant message, including a turn
-	// that contains reasoning only.
-	if pendingReasoning.Len() > 0 || len(pendingReasoningDetails) > 0 {
-		if len(chatMessages) == 0 || chatMessages[len(chatMessages)-1].Role != ChatMessageRoleAssistant {
-			chatMessages = append(chatMessages, ChatMessage{Role: ChatMessageRoleAssistant})
-			if sources != nil {
-				*sources = append(*sources, -1)
-			}
-		}
-		last := &chatMessages[len(chatMessages)-1]
-		if last.ChatAssistantMessage == nil {
-			last.ChatAssistantMessage = &ChatAssistantMessage{}
-		}
-		if last.ChatAssistantMessage.Reasoning != nil && pendingReasoning.Len() > 0 {
-			merged := *last.ChatAssistantMessage.Reasoning + "\n" + pendingReasoning.String()
-			last.ChatAssistantMessage.Reasoning = &merged
-		}
-		attachPendingReasoning(last.ChatAssistantMessage)
-	}
+	closeReasoningTurn()
 
 	return chatMessages
 }
