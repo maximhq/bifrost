@@ -2617,33 +2617,39 @@ func (h *CompletionHandler) handleStreamingResponse(ctx *fasthttp.RequestCtx, bi
 			}
 		}
 
+		// Read the deadline now that the chunk loop has ended, before the post-hook runs:
+		// a deadline that passed mid-stream closes the channel without the provider's
+		// timeout chunk reaching it, while one that passes during the post-hook (which
+		// can wait up to 100ms for its completer) comes after a stream that completed.
+		var deadlineErr *schemas.BifrostError
+		if !sawErrorChunk {
+			deadlineErr = lib.StreamDeadlineError(bifrostCtx, requestType)
+		}
+
 		// Run the transport post-hook completer BEFORE the terminal [DONE] marker so
 		// that any plugin error can still be delivered to the client as an SSE event.
 		// Post-hooks emitted after [DONE] reach the wire but most clients stop reading
 		// once they see [DONE], so they'd be silently dropped.
 		runCompleter(true)
 
-		// A deadline that passed mid-stream closes the channel without the provider's
-		// timeout chunk reaching it; say so instead of ending the stream as complete.
-		if !sawErrorChunk {
-			if deadlineErr := lib.StreamDeadlineError(bifrostCtx, requestType); deadlineErr != nil {
-				sawErrorChunk = true
-				if errorJSON, err := sonic.Marshal(&schemas.BifrostStreamChunk{BifrostError: deadlineErr}); err == nil {
-					if stripExtraFields {
-						errorJSON = lib.StripExtraFields(errorJSON)
-					}
-					// Typed by request type as well: a stream cut before its first chunk never set includeEventType.
-					eventType := ""
-					switch {
-					case includeEventType,
-						requestType == schemas.ResponsesStreamRequest,
-						requestType == schemas.ResponsesRetrieveStreamRequest,
-						requestType == schemas.ImageGenerationStreamRequest,
-						requestType == schemas.ImageEditStreamRequest:
-						eventType = string(schemas.ResponsesStreamResponseTypeError)
-					}
-					reader.SendEvent(eventType, errorJSON)
+		// A stream the deadline cut short says so instead of ending as complete.
+		if deadlineErr != nil {
+			sawErrorChunk = true
+			if errorJSON, err := sonic.Marshal(&schemas.BifrostStreamChunk{BifrostError: deadlineErr}); err == nil {
+				if stripExtraFields {
+					errorJSON = lib.StripExtraFields(errorJSON)
 				}
+				// Typed by request type as well: a stream cut before its first chunk never set includeEventType.
+				eventType := ""
+				switch {
+				case includeEventType,
+					requestType == schemas.ResponsesStreamRequest,
+					requestType == schemas.ResponsesRetrieveStreamRequest,
+					requestType == schemas.ImageGenerationStreamRequest,
+					requestType == schemas.ImageEditStreamRequest:
+					eventType = string(schemas.ResponsesStreamResponseTypeError)
+				}
+				reader.SendEvent(eventType, errorJSON)
 			}
 		}
 
