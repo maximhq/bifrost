@@ -451,7 +451,7 @@ export function ModelSelector(props: ModelSelectorProps) {
 					aria-invalid={ariaInvalid}
 					data-testid={props["data-testid"] ?? "model-selector-trigger"}
 					className={cn(
-						"h-auto min-h-9 w-full justify-between !bg-transparent py-1.5 font-normal active:scale-none",
+						"flex h-auto min-h-9 w-full min-w-0 max-w-full justify-between overflow-hidden !bg-transparent py-1.5 font-normal active:scale-none",
 						shown.length === 0 && "text-muted-foreground",
 						className,
 					)}

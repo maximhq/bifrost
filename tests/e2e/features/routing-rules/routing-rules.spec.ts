@@ -762,6 +762,86 @@ test.describe("Routing Rules", () => {
       const exists = await routingRulesPage.ruleExists(ruleName);
       expect(exists).toBe(true);
     });
+
+    test("model selector multi-select chips in rule builder show tooltips only when truncated and stay clickable and removable", async ({
+      page,
+      routingRulesPage,
+    }) => {
+      const shortModel = "gpt-4o";
+      const longModel = "accounts/fireworks/models/deepseek-v4-pro-0813";
+
+      await page.route("**/api/models?*", async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            models: [
+              { name: shortModel, provider: "openai" },
+              { name: longModel, provider: "openai" },
+            ],
+            total: 2,
+          }),
+        });
+      });
+
+      await routingRulesPage.createBtn.click();
+      await expect(routingRulesPage.sheet).toBeVisible();
+      await routingRulesPage.waitForSheetAnimation();
+      await routingRulesPage.waitForRuleBuilder();
+
+      await routingRulesPage.clickAddRule();
+      const ruleBuilder = routingRulesPage.sheet.locator(".query-builder-wrapper");
+      await ruleBuilder.getByRole("combobox").nth(1).click();
+      await page.getByRole("option", { name: "in", exact: true }).click();
+      await expect(page.getByRole("listbox")).toHaveCount(0);
+
+      const modelTrigger = ruleBuilder.getByTestId("model-selector-trigger");
+      await modelTrigger.click();
+
+      const popover = page.locator('[data-slot="popover-content"]');
+      await expect(popover).toBeVisible();
+      await popover.getByText(shortModel, { exact: true }).click();
+      await popover.getByText(longModel, { exact: true }).click();
+
+      await page.keyboard.press("Escape");
+      await expect(popover).toHaveCount(0);
+
+      const shortChipLabel = modelTrigger.getByText(shortModel, { exact: true });
+      await expect(shortChipLabel).toBeVisible();
+      await shortChipLabel.hover();
+      await expect(page.getByRole("tooltip")).toHaveCount(0);
+      await expect(shortChipLabel).not.toHaveAttribute("data-state", /.+/);
+
+      const longChipLabel = modelTrigger.getByText(longModel, { exact: true });
+      await expect(longChipLabel).toBeVisible();
+      await longChipLabel.hover();
+      await expect(page.getByRole("tooltip")).toBeVisible();
+      await expect(page.getByRole("tooltip")).toHaveText(longModel);
+
+      // Clicking the hovered chip opens the selector dropdown instead of being blocked by the tooltip.
+      const chipBox = (await longChipLabel.boundingBox())!
+      await page.mouse.click(
+        chipBox.x + chipBox.width / 2,
+        chipBox.y + chipBox.height / 2,
+      );
+      await expect(popover).toBeVisible();
+
+      await page.keyboard.press("Escape");
+      await expect(popover).toHaveCount(0);
+      await shortChipLabel.hover();
+      await expect(page.getByRole("tooltip")).toHaveCount(0);
+
+      await longChipLabel.hover();
+      await expect(page.getByRole("tooltip")).toHaveText(longModel);
+      await modelTrigger
+        .getByRole("button", { name: `Remove ${longModel}`, exact: true })
+        .click();
+
+      await expect(
+        modelTrigger.getByText(longModel, { exact: true }),
+      ).toHaveCount(0);
+      await expect(shortChipLabel).toBeVisible();
+    });
   });
 
   test.describe("Routing Tree Visualization", () => {

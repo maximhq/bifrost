@@ -32,7 +32,7 @@ export function ModelAccessChipLabel({ entry, className }: ModelAccessChipLabelP
 					disableHoverableContent
 					tooltip={
 						<div className="flex flex-col gap-0.5">
-							<span className="font-mono">{pattern}</span>
+							<span>{pattern}</span>
 							<span className="text-muted-foreground text-[11px]">{t("modelAccess.regexTitle")}</span>
 						</div>
 					}
