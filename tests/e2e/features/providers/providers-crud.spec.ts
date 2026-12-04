@@ -791,6 +791,49 @@ test.describe("Providers", () => {
       expect(saved, "saved key must be listed").toBeTruthy();
       expect(saved?.models).toEqual(["*"]);
     });
+
+    test("should add AssetFeed from the provider list and save a key", async ({
+      providersPage,
+      page,
+    }) => {
+      // OpenAI is always listed, so once it shows the provider list has rendered.
+      await expect(providersPage.getProviderItem("openai")).toBeVisible({
+        timeout: 15000,
+      });
+      if (!(await providersPage.providerExists("assetfeed"))) {
+        // Registered before the click so cleanup runs even if the add times out.
+        createdProviders.push("assetfeed");
+        await providersPage.addKnownProviderFromDropdown("assetfeed");
+      }
+      await expect(providersPage.getProviderItem("assetfeed")).toBeVisible({
+        timeout: 15000,
+      });
+      await providersPage.selectProvider("assetfeed");
+
+      const keyData = createProviderKeyData({
+        name: `AssetFeed-Key-${Date.now()}`,
+        value: "af_e2e-assetfeed-key",
+        weight: 0.4,
+      });
+      createdKeys.push({ provider: "assetfeed", keyName: keyData.name });
+
+      await providersPage.addKey(keyData);
+      expect(await providersPage.keyExists(keyData.name)).toBe(true);
+
+      const keysResponse = await page.request.get("/api/providers/assetfeed/keys");
+      expect(keysResponse.ok()).toBe(true);
+      const provider = (await keysResponse.json()) as {
+        keys: { name: string; weight?: number }[];
+      };
+      const saved = provider.keys.find((k) => k.name === keyData.name);
+      expect(saved, "saved key must be listed").toBeTruthy();
+      expect(saved?.weight).toBe(0.4);
+
+      await page.reload();
+      await expect(providersPage.getProviderItem("assetfeed")).toBeVisible({
+        timeout: 15000,
+      });
+    });
   });
 
   test.describe("Custom Providers", () => {

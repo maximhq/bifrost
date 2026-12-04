@@ -1,0 +1,199 @@
+---
+title: "AssetFeed"
+description: "AssetFeed provider guide - embeddings, rerank, and OCR through chat completions"
+icon: "a"
+---
+
+## Overview
+
+[AssetFeed](https://assetfeed.com) serves three models from one API: an embedding model, a reranker and an OCR model. The request formats follow OpenAI (embeddings, chat completions) and Cohere (rerank), so Bifrost reuses the OpenAI converters and only sets the paths and the model id. You can try the models in the browser at [assetfeed.com/models](https://assetfeed.com/models).
+
+| Model | Use | Page |
+|-------|-----|------|
+| `assetfeed/assetfeed-embed-v1` | Embeddings with 1024, 512 or 256 dimensions | [Embeddings](https://assetfeed.com/models/embeddings) |
+| `assetfeed/assetfeed-rerank-v1` | Rerank, up to 100 documents per request | [Reranker](https://assetfeed.com/models/reranker) |
+| `assetfeed/assetfeed-ocr-v1` | Text from images, through chat completions | [OCR](https://assetfeed.com/models/ocr) |
+
+### Supported Operations
+
+| Operation | Non-Streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Embeddings | ✅ | - | `/embeddings` |
+| Rerank | ✅ | - | `/rerank` |
+| Chat Completions (OCR) | ✅ | ❌ | `/chat/completions` |
+| List Models | ✅ | - | `/models` |
+| Responses API | ❌ | ❌ | - |
+| Text Completions | ❌ | ❌ | - |
+| Image Generation | ❌ | ❌ | - |
+| Speech (TTS) | ❌ | ❌ | - |
+| Transcriptions (STT) | ❌ | ❌ | - |
+| Files | ❌ | ❌ | - |
+| Batch | ❌ | ❌ | - |
+
+<Note>
+**Unsupported Operations** (❌) return `UnsupportedOperationError`. The OCR model does not stream, and it is served on chat completions, so Bifrost's OCR request type is not used.
+</Note>
+
+## Setup & Configuration
+
+Bifrost calls `https://api.assetfeed.com/api/v1/models` by default and sends the AssetFeed API key as a bearer token. Create a key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys). Plans and credits are listed at [assetfeed.com/pricing](https://assetfeed.com/pricing). Free accounts get 100 credits a month; requests paid for with free-plan credits may be stored for up to 24 months and used to train AssetFeed models ([inference data policy](https://assetfeed.com/inference-data-policy)).
+
+AssetFeed model ids are `assetfeed/<name>`. Bifrost reads the first `assetfeed/` as the provider name, so you address a model as `assetfeed/assetfeed-embed-v1`. The provider adds the prefix back before it calls the API, so `assetfeed/assetfeed/assetfeed-embed-v1` also works.
+
+<Tabs>
+<Tab title="Web UI">
+
+1. Navigate to **Models** > **Model Providers**. Look for **AssetFeed** under **Configured Providers**. If it is missing, click on **Add New Provider** and select **AssetFeed**.
+2. Click **Add Key** or edit an existing key.
+3. Set a name for your key.
+4. Paste your API key directly or use an environment variable (for example, `env.ASSETFEED_API_KEY`).
+5. Set **Allowed Models** to **All Models** (default) or the specific model allowlist you want this key to serve.
+6. Save the provider configuration.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "assetfeed": {
+      "keys": [
+        {
+          "name": "assetfeed-key-1",
+          "value": "env.ASSETFEED_API_KEY",
+          "models": [
+            "*"
+          ],
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="API">
+Refer to the API documentation for [Provider Keys Management](https://docs.getbifrost.ai/api-reference/providers/create-a-key-for-a-provider).
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.AssetFeed:
+    return []schemas.Key{{
+        Name:   "assetfeed-key-1",
+        Value:  *schemas.NewSecretVar("env.ASSETFEED_API_KEY"),
+        Models: []string{"*"},
+        Weight: 1.0,
+    }}, nil
+```
+
+</Tab>
+</Tabs>
+
+---
+
+# 1. Embeddings
+
+`assetfeed-embed-v1` takes up to 64 inputs per request. Queries are truncated at 512 tokens and documents at 1024 tokens. `dimensions` can be 1024, 512 or 256, and `encoding_format` is passed through. See [OpenAI Embeddings](/providers/supported-providers/openai#4-embeddings) for the shared parameters.
+
+`input_type` (`query` or `document`) is an AssetFeed field. Send it at the top level of the body with the `x-bf-passthrough-extra-params: true` header, or as `extra_params` in the Go SDK.
+
+```bash
+curl -X POST http://localhost:8080/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -H "x-bf-passthrough-extra-params: true" \
+  -d '{
+    "model": "assetfeed/assetfeed-embed-v1",
+    "input": ["What did the central bank decide?"],
+    "dimensions": 512,
+    "input_type": "query"
+  }'
+```
+
+In the Go SDK, set `Params.ExtraParams` and the context flag together. Without the flag the field is dropped.
+
+```go
+ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+req.Params = &schemas.EmbeddingParameters{
+    ExtraParams: map[string]interface{}{"input_type": "query"},
+}
+```
+
+Model page: [assetfeed.com/models/embeddings](https://assetfeed.com/models/embeddings). API reference: [assetfeed.com/models/embeddings/api](https://assetfeed.com/models/embeddings/api).
+
+---
+
+# 2. Rerank
+
+`assetfeed-rerank-v1` takes a query and up to 100 documents. Each document is truncated at 4096 tokens. `top_n` limits the number of results. The response has `index` and `relevance_score` for each result, and Bifrost sorts the results by score.
+
+```bash
+curl -X POST http://localhost:8080/v1/rerank \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "assetfeed/assetfeed-rerank-v1",
+    "query": "central bank rate decision",
+    "documents": [
+      "Rain is expected on Friday.",
+      "The central bank raised its policy rate by 25 basis points."
+    ],
+    "top_n": 1
+  }'
+```
+
+Model page: [assetfeed.com/models/reranker](https://assetfeed.com/models/reranker). API reference: [assetfeed.com/models/reranker/api](https://assetfeed.com/models/reranker/api).
+
+---
+
+# 3. OCR (Chat Completions)
+
+`assetfeed-ocr-v1` returns the text in the images of a chat message. Send the images as `image_url` parts, either as `http(s)` URLs or as base64 data URLs. A request can hold up to 8 images of up to 15 MB each, in png, jpeg, webp or gif format. Streaming is not supported.
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "assetfeed/assetfeed-ocr-v1",
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "image_url", "image_url": {"url": "https://example.com/receipt.png"}}
+      ]
+    }]
+  }'
+```
+
+Model page: [assetfeed.com/models/ocr](https://assetfeed.com/models/ocr). API reference: [assetfeed.com/models/ocr/api](https://assetfeed.com/models/ocr/api).
+
+---
+
+# 4. List Models
+
+Lists the models from `GET /models`, prefixed with `assetfeed/`. The endpoint is public.
+
+---
+
+## Unsupported Features
+
+| Feature | Reason |
+|---------|--------|
+| Responses API | Not offered by the AssetFeed API |
+| Chat streaming | The OCR model does not stream |
+| Text Completions | Not offered by the AssetFeed API |
+| Image Generation | Not offered by the AssetFeed API |
+| Speech/TTS | Not offered by the AssetFeed API |
+| Transcription/STT | Not offered by the AssetFeed API |
+| Batch Operations | Not supported by the AssetFeed provider |
+| File Management | Not supported by the AssetFeed provider |
+
+---
+
+## Caveats
+
+<Accordion title="Pricing">
+**Severity**: Low
+**Behavior**: Costs are computed from Bifrost's model catalog
+**Impact**: An AssetFeed model without a catalog price is not costed
+**Fix**: Add the model's price as a [pricing override](/providers/custom-pricing). Current prices are on [assetfeed.com/pricing](https://assetfeed.com/pricing)
+</Accordion>
