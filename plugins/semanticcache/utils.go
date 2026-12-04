@@ -115,6 +115,29 @@ func hashSortedSet[T any](items []T, key func(T) string) (string, error) {
 	return fmt.Sprintf("%x", xxhash.Sum64(itemsJSON)), nil
 }
 
+// exactNumberJSON sorts map keys and decodes numbers as json.Number, so a
+// round-trip keeps every number exactly as it was written.
+var exactNumberJSON = sonic.Config{SortMapKeys: true, UseNumber: true}.Froze()
+
+// hashExactSorted returns a deterministic xxhash hex digest of v with every
+// map key sorted. Unlike MarshalDeeplySorted it keeps numbers exact, so two
+// integers above 2^53 that float64 would round to one value hash apart.
+func hashExactSorted(v any) (string, error) {
+	data, err := sonic.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	var normalized any
+	if err := exactNumberJSON.Unmarshal(data, &normalized); err != nil {
+		return "", err
+	}
+	sorted, err := exactNumberJSON.Marshal(normalized)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", xxhash.Sum64(sorted)), nil
+}
+
 // hashMap returns a deterministic xxhash hex digest of the map. Uses
 // MarshalDeeplySorted because plain json.Marshal doesn't guarantee key
 // ordering on Go maps.
@@ -1205,10 +1228,10 @@ func (plugin *Plugin) extractResponsesParametersToMetadata(params *schemas.Respo
 			// instead of being walked again by both the params and request hashes.
 			// On a marshal error the raw format goes in instead, so hashMap fails the
 			// same way and the request skips the cache rather than sharing an entry.
-			if data, err := schemas.MarshalDeeplySorted(params.Text.Format); err != nil {
+			if formatHash, err := hashExactSorted(params.Text.Format); err != nil {
 				metadata["text_format"] = params.Text.Format
 			} else {
-				metadata["text_format_hash"] = fmt.Sprintf("%x", xxhash.Sum64(data))
+				metadata["text_format_hash"] = formatHash
 			}
 		}
 	}

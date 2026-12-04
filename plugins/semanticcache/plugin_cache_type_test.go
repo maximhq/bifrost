@@ -1186,7 +1186,8 @@ func TestChatParamsHashIncludesOutputShapingParams(t *testing.T) {
 		a, b *schemas.ChatParameters
 	}{
 		{"n", &schemas.ChatParameters{N: schemas.Ptr(1)}, &schemas.ChatParameters{N: schemas.Ptr(3)}},
-		{"audio", audio("alloy", "wav"), audio("verse", "mp3")},
+		{"audio.voice", audio("alloy", "wav"), audio("verse", "wav")},
+		{"audio.format", audio("alloy", "wav"), audio("alloy", "mp3")},
 		{"top_k", &schemas.ChatParameters{TopK: schemas.Ptr(1)}, &schemas.ChatParameters{TopK: schemas.Ptr(200)}},
 		{"reasoning.max_tokens", reasoning(schemas.ChatReasoning{MaxTokens: schemas.Ptr(1024)}), reasoning(schemas.ChatReasoning{MaxTokens: schemas.Ptr(16000)})},
 		{"reasoning.summary", reasoning(schemas.ChatReasoning{Summary: schemas.Ptr("concise")}), reasoning(schemas.ChatReasoning{Summary: schemas.Ptr("detailed")})},
@@ -1221,6 +1222,22 @@ func TestResponsesParamsHashIncludesOutputShapingParams(t *testing.T) {
 			JSONSchema: &schemas.ResponsesTextConfigFormatJSONSchema{Type: schemas.Ptr("object"), Required: required},
 		}}}
 	}
+	schemaWith := func(jsonSchema *schemas.ResponsesTextConfigFormatJSONSchema) *schemas.ResponsesParameters {
+		return &schemas.ResponsesParameters{Text: &schemas.ResponsesTextConfig{Format: &schemas.ResponsesTextConfigFormat{
+			Type:       "json_schema",
+			Name:       schemas.Ptr("invoice"),
+			JSONSchema: jsonSchema,
+		}}}
+	}
+	// Integers above 2^53 must keep their exact value, so they cannot pass through float64.
+	enumSchema := func(value int64) *schemas.ResponsesParameters {
+		properties := schemas.NewOrderedMap()
+		properties.Set("invoice_id", map[string]any{"type": "integer", "enum": []any{value}})
+		return schemaWith(&schemas.ResponsesTextConfigFormatJSONSchema{Type: schemas.Ptr("object"), Properties: properties})
+	}
+	minItemsSchema := func(value int64) *schemas.ResponsesParameters {
+		return schemaWith(&schemas.ResponsesTextConfigFormatJSONSchema{Type: schemas.Ptr("array"), MinItems: schemas.Ptr(value)})
+	}
 	reasoning := func(r schemas.ResponsesParametersReasoning) *schemas.ResponsesParameters {
 		return &schemas.ResponsesParameters{Reasoning: &r}
 	}
@@ -1231,12 +1248,27 @@ func TestResponsesParamsHashIncludesOutputShapingParams(t *testing.T) {
 		{"text.format schema", jsonSchema("invoice", true, "vendor", "total"), jsonSchema("invoice", true, "invoice_number", "due_date")},
 		{"text.format name", jsonSchema("invoice", true, "vendor", "total"), jsonSchema("due_date", true, "vendor", "total")},
 		{"text.format strict", jsonSchema("invoice", true, "vendor", "total"), jsonSchema("invoice", false, "vendor", "total")},
+		{"text.format integer enum above 2^53", enumSchema(9007199254740992), enumSchema(9007199254740993)},
+		{"text.format integer field above 2^53", minItemsSchema(9007199254740992), minItemsSchema(9007199254740993)},
 		{"reasoning.mode", reasoning(schemas.ResponsesParametersReasoning{Mode: schemas.Ptr("standard")}), reasoning(schemas.ResponsesParametersReasoning{Mode: schemas.Ptr("pro")})},
 		{"reasoning.context", reasoning(schemas.ResponsesParametersReasoning{Context: schemas.Ptr("current_turn")}), reasoning(schemas.ResponsesParametersReasoning{Context: schemas.Ptr("all_turns")})},
 		{"reasoning.type", reasoning(schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high")}), reasoning(schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high"), Type: schemas.Ptr("between_tools")})},
 	}
 	for _, tt := range tests {
 		assertCacheIdentityDiffers(t, plugin, tt.name, responsesIdentityRequest(tt.a), responsesIdentityRequest(tt.b))
+	}
+
+	// Schema property order is not part of the cache identity.
+	ordered := func(keys ...string) *schemas.ResponsesParameters {
+		properties := schemas.NewOrderedMap()
+		for _, key := range keys {
+			properties.Set(key, map[string]any{"type": "string"})
+		}
+		return schemaWith(&schemas.ResponsesTextConfigFormatJSONSchema{Type: schemas.Ptr("object"), Properties: properties})
+	}
+	inOrder := cacheIdentityForTest(t, plugin, responsesIdentityRequest(ordered("vendor", "total")))
+	if reordered := cacheIdentityForTest(t, plugin, responsesIdentityRequest(ordered("total", "vendor"))); inOrder != reordered {
+		t.Error("reordering text.format schema properties must keep the same cache identity")
 	}
 }
 
