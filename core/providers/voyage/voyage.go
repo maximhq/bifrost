@@ -195,6 +195,11 @@ func (provider *VoyageProvider) contextualizedEmbedding(ctx *schemas.BifrostCont
 	if opts.inputType != nil {
 		inputType = *opts.inputType
 	}
+	if inputType == inputTypeDocument {
+		if route, _ := ctx.Value(schemas.BifrostContextKeyIntegrationType).(string); flatVectorRoutes[route] {
+			return nil, badRequest(providerUtils.InvalidRequestErrorf("%s returns one vector per chunk for documents, which the %s embedding response cannot carry: use the OpenAI-shaped /v1/embeddings route, or send input_type %q", name, route, inputTypeQuery))
+		}
+	}
 	return doVoyage(provider, ctx, key, jsonBody, request.Model, contextualizedPath, schemas.EmbeddingRequest,
 		func(response *VoyageContextualizedResponse) (*schemas.BifrostEmbeddingResponse, error) {
 			return response.ToBifrostEmbeddingResponse(request, inputType)
