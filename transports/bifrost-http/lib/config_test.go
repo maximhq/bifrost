@@ -2013,10 +2013,6 @@ func (m *MockConfigStore) DeleteMCPPerUserDiscovery(ctx context.Context, mode sc
 	return nil
 }
 
-func (m *MockConfigStore) DeleteMCPPerUserDiscoveriesByClient(ctx context.Context, mcpClientID string) error {
-	return nil
-}
-
 func (m *MockConfigStore) CreateMCPPerUserHeaderFlow(ctx context.Context, flow *tables.TableMCPPerUserHeaderFlow) error {
 	return nil
 }

@@ -365,13 +365,13 @@ func (s *BifrostHTTPServer) UpdateMCPClientCredentials(ctx context.Context, id s
 // RemoveMCPClient makes memory and the runtime follow an MCP client delete the caller committed: the
 // runtime stops serving it and its record is dropped, and the records that named it follow their
 // links (see lib.Config.RemoveMCPClient). The hosted MCP server is synced whatever that returned, so
-// it lists what the runtime serves even when a re-read failed. The OAuth tokens, header credentials
-// and per-user discoveries bound to the client are evicted on every exit.
+// it lists what the runtime serves even when a re-read failed. The OAuth tokens and header
+// credentials bound to the client are evicted on every exit; its callers' per-user discoveries go
+// with its record.
 func (s *BifrostHTTPServer) RemoveMCPClient(ctx context.Context, id string) error {
 	defer func() {
 		s.Config.OAuthProvider.EvictUserTokensByMCPClient(id)
 		s.Config.MCPHeadersProvider.EvictCredentialsByMCPClient(id)
-		s.Config.MCPPerUserDiscoveryStore.EvictDiscoveriesByMCPClient(id)
 	}()
 	err := s.Config.RemoveMCPClient(ctx, id)
 	if syncErr := s.MCPServerHandler.SyncMCPServer(ctx); syncErr != nil {

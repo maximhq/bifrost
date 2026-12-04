@@ -6916,23 +6916,6 @@ func TestPerUserDiscovery_KeepsToolDetailsResourcesAndPrompts(t *testing.T) {
 	assert.Nil(t, got.Tools["search"].Annotations)
 }
 
-func TestPerUserDiscovery_DeleteByClient(t *testing.T) {
-	store := setupRDBTestStore(t)
-	ctx := context.Background()
-
-	require.NoError(t, store.UpsertMCPPerUserDiscovery(ctx, samplePerUserDiscovery(schemas.MCPAuthModeUser, "alice", "notes", "a")))
-	require.NoError(t, store.UpsertMCPPerUserDiscovery(ctx, samplePerUserDiscovery(schemas.MCPAuthModeVK, "vk-1", "notes", "b")))
-	require.NoError(t, store.UpsertMCPPerUserDiscovery(ctx, samplePerUserDiscovery(schemas.MCPAuthModeUser, "alice", "wiki", "a")))
-
-	require.NoError(t, store.DeleteMCPPerUserDiscoveriesByClient(ctx, "notes"))
-	var count int64
-	require.NoError(t, store.DB().Model(&tables.TableMCPPerUserDiscovery{}).Count(&count).Error)
-	assert.EqualValues(t, 1, count)
-	got, err := store.GetMCPPerUserDiscoveryByMode(ctx, schemas.MCPAuthModeUser, "alice", "wiki")
-	require.NoError(t, err)
-	require.NotNil(t, got)
-}
-
 func TestPerUserDiscovery_CascadesWithClientAndVirtualKey(t *testing.T) {
 	store := setupMCPSessionsTestStore(t)
 	require.NoError(t, store.DB().AutoMigrate(&tables.TableMCPPerUserDiscovery{}))

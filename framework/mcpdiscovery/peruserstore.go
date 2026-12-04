@@ -260,8 +260,9 @@ func (s *PerUserStore) EvictDiscovery(mode schemas.MCPAuthMode, identity, mcpCli
 }
 
 // EvictDiscoveriesByMCPClient reads one client's bindings again: its own
-// refresh re-reads them. Used when the client is removed, or every discovery
-// of it is.
+// refresh re-reads them. Used after a write that deleted the client's
+// bindings and kept the client; a removed client's bindings go with its
+// removal from the live store.
 func (s *PerUserStore) EvictDiscoveriesByMCPClient(mcpClientID string) {
 	if s == nil || s.configStore == nil || mcpClientID == "" {
 		return
