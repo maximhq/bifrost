@@ -18,6 +18,7 @@
 - fix: a zero provider usage.cost returns as total_cost 0 instead of an empty cost object (#9000) [@kunalgoesbyken](https://github.com/kunalgoesbyken)
 [fix]: preserve cache-write TTL usage on Bedrock Invoke responses [@gauravch-code](https://github.com/gauravch-code)
 - [fix]: anthropic - preserve optional upstream error codes in shared HTTP error parsing [@lmvdz](https://github.com/lmvdz)
+- fix: tool schemas keep an explicit `required: []` instead of dropping it on re-encode or deep copy, so strict zero-argument function tools are no longer rejected by OpenAI-compatible strict validators (OpenAI, Bedrock Mantle); the array also reaches Anthropic and Bedrock Converse unchanged, while Gemini's schema conversion still omits an empty list (#6404) (thanks [@tinco](https://github.com/tinco) and [@krazyito65](https://github.com/krazyito65)!)
 - feat: baseten - new provider for Model APIs and dedicated deployments: chat, Responses, embeddings, transcription, decisions through System One, image generation on dedicated deployments (including `/predict` URLs) and rerank on BEI deployments
 - feat: kimchi - new provider for chat, Responses, embeddings and list models (thanks [@arnasnn](https://github.com/arnasnn)!)
 - feat: machgen - new provider for image generation, image edit and async video generation (submit, retrieve, download), with model listing (thanks [@nishkarsh-machgen](https://github.com/nishkarsh-machgen)!)
