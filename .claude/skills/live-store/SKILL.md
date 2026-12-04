@@ -76,9 +76,13 @@ Write, then re-read the written rows with `lib.AdminRetry()` (bounded by the req
 - Example: `Config.AddProviderKey` / `UpdateProviderKey`, and the `updateProviderKey` handler.
 
 ### Never write configuration from memory
-- A partial update merges onto a **database read**, not the live record (`updateProviderKey`, `updateProvider`).
+- A partial update merges onto a **database read**, not the live record (`updateProviderKey`, `updateProvider`, `updateMCPClient`, `updateConfig`). A merge the store method does itself reads the row inside its own transaction: `UpdateWebhookEndpoint` keeps masked header values and the config hash from the row it locks, `ModelCatalog.SaveDatasheetOverride` takes the stored spelling and config hash in its upsert's transaction.
+- Every value the write takes from the row comes from that read: an omitted field, a masked or redacted value sent back, a carried field (a config hash), a rollback's previous state. A missing row merges onto the defaults (`lib.DefaultClientConfig`), not memory.
+- The live record may gate a request or be compared with the running client (`updateMCPClient`'s per-call, per-user discovery and redial checks: whether an edit changes the headers, TLS settings or credentials the client dials with is decided against the running client, since a row another process wrote may be ahead of it); it never feeds the write. `TestUpdateMCPClient_ConnectionEditIsAppliedWhenTheRunningClientDiffers` pins the redial check, `TestAConfigSaveReloadsTheCompatPluginWhenItRunsOtherSettings` the same choice for the compat plugin.
+- Nothing changes memory or announces a change to other processes before the database write commits; a refused or failed write leaves both as they were. Example: a feature flag toggle runs `featureflags.Store.Validate`, then `UpsertFeatureFlag`, then `Set`, which puts the value in memory and hands it to the sync delegate.
 - A settings save never rewrites child rows (`RDBConfigStore.UpdateProvider` writes settings columns only).
 - State the process owns (usage, last reset, reset epochs, discovery status) is exempt.
+- Test: `TestEveryPartialUpdateMergesOntoTheDatabase` (`handlers/mergebasecontract_test.go`) changes a row behind memory's back and checks a partial update keeps it; add a row for a new partial update. `TestFeatureFlagToggleWritesTheDatabaseBeforeMemoryAndPeers` pins the write-then-announce order.
 
 ### Also
 - **Only an explicit delete removes a record without reading it.** A reload or reconcile that lists rows itself and finds a held record missing from that list re-reads it with a plain ref; the list may be older than the record. `RefreshKind` does the listing under every record lock, so its removals stand: use it for a small kind whose change message names no row, and `Refresh` with plain refs when you know which records changed.

@@ -1594,6 +1594,8 @@ func MCPClientConfigFromTable(dbClient *tables.TableMCPClient) schemas.MCPClient
 		DiscoveredInstructions: dbClient.DiscoveredInstructions,
 		PerUserHeaderKeys:      dbClient.PerUserHeaderKeys,
 		TokenExchange:          dbClient.TokenExchange,
+		ClientCredentials:      dbClient.ClientCredentials,
+		AWSSigV4:               dbClient.AWSSigV4,
 		PendingOAuthConfig:     dbClient.PendingOAuthConfig,
 		OpenAPIConfig:          dbClient.OpenAPIConfig,
 		// ConfigHash must round-trip so config-file reconciliation can
@@ -3279,6 +3281,27 @@ func (s *RDBConfigStore) GetDatasheetOverrides(ctx context.Context) ([]tables.Ta
 func (s *RDBConfigStore) GetDatasheetOverrideByID(ctx context.Context, id string) (*tables.TableDatasheetOverride, error) {
 	var row tables.TableDatasheetOverride
 	if err := s.DB().WithContext(ctx).First(&row, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &row, nil
+}
+
+// GetDatasheetOverrideByTarget returns the stored override whose provider, model and mode match
+// the given ones ignoring case, the oldest when case variants of one target are stored (the one
+// the model catalog applies), or ErrNotFound. It reads through tx when one is given, so a save
+// can take the stored row's spelling and config hash inside its own transaction.
+func (s *RDBConfigStore) GetDatasheetOverrideByTarget(ctx context.Context, provider, model, mode string, tx ...*gorm.DB) (*tables.TableDatasheetOverride, error) {
+	db := s.DB()
+	if len(tx) > 0 {
+		db = tx[0]
+	}
+	var row tables.TableDatasheetOverride
+	if err := db.WithContext(ctx).
+		Where("LOWER(provider) = ? AND LOWER(model) = ? AND LOWER(mode) = ?", strings.ToLower(provider), strings.ToLower(model), strings.ToLower(mode)).
+		Order("created_at ASC, id ASC").Take(&row).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNotFound
 		}
@@ -10900,6 +10923,11 @@ func (s *RDBConfigStore) CreateWebhookEndpoint(ctx context.Context, endpoint *ta
 // hash excludes it, so a changed config.json secret is intentionally inert).
 // Changing the URL resets the consecutive-failure counter; re-enabling a
 // disabled endpoint does not — only a successful delivery clears the streak.
+// A header whose value is a masked placeholder (what a read returns) keeps the
+// value the row stores under that name, read in this transaction, so a caller
+// that sends a read back never writes the placeholder over the stored value.
+// An empty ConfigHash keeps the stored one, so an edit made here is not
+// overwritten at the next boot by the unchanged config.json endpoint.
 func (s *RDBConfigStore) UpdateWebhookEndpoint(ctx context.Context, endpoint *tables.TableWebhookEndpoint) error {
 	if endpoint == nil {
 		return fmt.Errorf("webhook endpoint cannot be nil")
@@ -10918,7 +10946,7 @@ func (s *RDBConfigStore) UpdateWebhookEndpoint(ctx context.Context, endpoint *ta
 		existing.Name = endpoint.Name
 		existing.URL = endpoint.URL
 		existing.Events = endpoint.Events
-		existing.Headers = endpoint.Headers
+		existing.Headers = restoreMaskedWebhookHeaders(endpoint.Headers, existing.Headers)
 		existing.IncludeResponse = endpoint.IncludeResponse
 		existing.AllowPrivateNetwork = endpoint.AllowPrivateNetwork
 		existing.Disabled = endpoint.Disabled
@@ -10928,9 +10956,30 @@ func (s *RDBConfigStore) UpdateWebhookEndpoint(ctx context.Context, endpoint *ta
 		existing.AttemptTimeoutSeconds = endpoint.AttemptTimeoutSeconds
 		existing.MaxResponsePayloadKBs = endpoint.MaxResponsePayloadKBs
 		existing.MaxConcurrentDeliveries = endpoint.MaxConcurrentDeliveries
-		existing.ConfigHash = endpoint.ConfigHash
+		if endpoint.ConfigHash != "" {
+			existing.ConfigHash = endpoint.ConfigHash
+		}
 		return s.parseGormError(tx.WithContext(ctx).Save(&existing).Error)
 	})
+}
+
+// restoreMaskedWebhookHeaders returns sent with every masked placeholder replaced by the value
+// stored holds under the same name; a placeholder with no stored value is kept as sent. sent is
+// left as it is.
+func restoreMaskedWebhookHeaders(sent, stored map[string]schemas.SecretVar) map[string]schemas.SecretVar {
+	if len(sent) == 0 {
+		return sent
+	}
+	out := make(map[string]schemas.SecretVar, len(sent))
+	for name, value := range sent {
+		if value.IsMaskedPlaceholder() {
+			if kept, found := stored[name]; found {
+				value = kept
+			}
+		}
+		out[name] = value
+	}
+	return out
 }
 
 // DeleteWebhookEndpoint removes a webhook endpoint by ID.

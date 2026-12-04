@@ -316,7 +316,7 @@ func TestAuditChange_MCPClientUpdateRecordedWhenVKAssignmentFails(t *testing.T) 
 		ClientConfig: &configstore.ClientConfig{},
 	}
 	libtest.MCPClients(t, store, existing)
-	cfgStore := &auditVKUpdateStore{}
+	cfgStore := &auditVKUpdateStore{mockUpdateConfigStore{stored: mcpClientRow(existing)}}
 	store.ConfigStore = cfgStore
 	h := &MCPHandler{store: store, manager: &fakeMCPManagerVerifyOnly{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
@@ -1249,7 +1249,7 @@ func TestCommitPoint_MCPClientUpdateRuntimeFailure(t *testing.T) {
 				MCPConfig:    &schemas.MCPConfig{},
 				ClientConfig: &configstore.ClientConfig{},
 			}, existing)
-			cfgStore := &rollbackStore{failRollback: tc.failRollback}
+			cfgStore := &rollbackStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}, failRollback: tc.failRollback}
 			store.ConfigStore = cfgStore
 			h := &MCPHandler{store: store, manager: &failingRuntimeUpdateMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
@@ -1294,7 +1294,7 @@ func TestCommitPoint_MCPClientUpdateKeepsTheEditWhenOnlyTheReloadFails(t *testin
 		MCPConfig:    &schemas.MCPConfig{},
 		ClientConfig: &configstore.ClientConfig{},
 	}, existing)
-	cfgStore := &rollbackStore{}
+	cfgStore := &rollbackStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}}
 	store.ConfigStore = cfgStore
 	h := &MCPHandler{store: store, manager: &notLoadedUpdateMCPManager{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
@@ -1320,20 +1320,40 @@ type storedDiscoveryRollbackStore struct {
 	rollbackStore
 }
 
-func (s *storedDiscoveryRollbackStore) GetMCPClientByID(_ context.Context, id string) (*configstoreTables.TableMCPClient, error) {
+// GetMCPClientByID returns the stored row with per_user_discovery on.
+func (s *storedDiscoveryRollbackStore) GetMCPClientByID(ctx context.Context, id string) (*configstoreTables.TableMCPClient, error) {
+	row, err := s.rollbackStore.GetMCPClientByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
 	on := true
-	return &configstoreTables.TableMCPClient{ClientID: id, PerUserDiscovery: &on}, nil
+	row.PerUserDiscovery = &on
+	return row, nil
 }
 
+// GetMCPClientConfigByID reads the client back from the stored row.
+func (s *storedDiscoveryRollbackStore) GetMCPClientConfigByID(ctx context.Context, id string) (*schemas.MCPClientConfig, error) {
+	row, err := s.GetMCPClientByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	config := configstore.MCPClientConfigFromTable(row)
+	return &config, nil
+}
+
+// TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsStoredDiscovery: the stored row has
+// per_user_discovery on while the running client has it off. An update that omits the flag merges
+// onto the stored row, so it brings the runtime up to the stored value; when the runtime update
+// fails, the write stands, the change is recorded with the stored value, and memory keeps its own.
 func TestCommitPoint_MCPClientUpdateRuntimeFailureKeepsStoredDiscovery(t *testing.T) {
 	SetLogger(&mockLogger{})
 	off := false
-	existing := &schemas.MCPClientConfig{ID: "client-pud", Name: "pud_mcp", EndpointSlug: "pud-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypeNone, PerUserDiscovery: &off}
+	existing := &schemas.MCPClientConfig{ID: "client-pud", Name: "pud_mcp", EndpointSlug: "pud-slug", ConnectionType: schemas.MCPConnectionTypeHTTP, AuthType: schemas.MCPAuthTypePerUserHeaders, PerUserHeaderKeys: []string{"X-Api-Key"}, PerUserDiscovery: &off}
 	store := libtest.MCPClients(t, &lib.Config{
 		MCPConfig:    &schemas.MCPConfig{},
 		ClientConfig: &configstore.ClientConfig{},
 	}, existing)
-	store.ConfigStore = &storedDiscoveryRollbackStore{rollbackStore{failRollback: true}}
+	store.ConfigStore = &storedDiscoveryRollbackStore{rollbackStore{mockUpdateConfigStore: mockUpdateConfigStore{stored: mcpClientRow(existing)}, failRollback: true}}
 	h := &MCPHandler{store: store, manager: withEvictions(&failingRuntimeUpdateMCPManager{}, &evictionLog{}), governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	disabled := true

@@ -7,6 +7,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/featureflags"
 	"github.com/maximhq/bifrost/framework/livestore"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -99,8 +100,8 @@ func TestConfigJSONContentPerMode(t *testing.T) {
 		}
 		require.Equal(t, want, relays, "%s: relays load only with a config store", tc.mode)
 
-		require.NotNil(t, tc.config.ModelCatalog.FindDatasheetOverride("openai", "gpt-4o", "chat"),
-			"%s: datasheet overrides load in both modes", tc.mode)
+		_, overridden := tc.config.ModelCatalog.ListDatasheetEntries(modelcatalog.DatasheetEntryQuery{Search: "gpt-4o", OverriddenOnly: true})
+		require.NotZero(t, overridden, "%s: datasheet overrides load in both modes", tc.mode)
 		flag, err := tc.config.FeatureFlags.Status("config-content-flag")
 		require.NoError(t, err, "%s: feature flags load in both modes", tc.mode)
 		require.True(t, flag.Enabled, tc.mode)

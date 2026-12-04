@@ -174,7 +174,8 @@ func TestSaveDatasheetOverride_PricingClaimHeldAcrossInstances(t *testing.T) {
 	stored, err := cs.GetDatasheetOverrides(ctx)
 	require.NoError(t, err)
 	assert.Len(t, stored, 1, "the rejected override is not stored")
-	assert.Nil(t, peer.FindDatasheetOverride("bedrock_mantle", "m", "chat"), "nor applied in memory")
+	_, applied := peer.ListDatasheetEntries(DatasheetEntryQuery{OverriddenOnly: true})
+	assert.Zero(t, applied, "nor applied in memory")
 }
 
 // A stored row whose provider is spelled with capitals (written before
