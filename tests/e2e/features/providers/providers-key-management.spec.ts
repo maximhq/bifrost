@@ -1,4 +1,6 @@
+import type { Page } from "@playwright/test";
 import { expect, test } from "../../core/fixtures/base.fixture";
+import type { ProvidersPage } from "./pages/providers.page";
 import { createProviderKeyData } from "./providers.data";
 
 test.describe("Provider Key Management", () => {
@@ -215,6 +217,19 @@ test.describe("Provider Key Management", () => {
   });
 
   test.describe("Dagon keys", () => {
+    // A step that fails while the key editor is open leaves the modal sheet over the providers
+    // table, and cleanup's row-menu click would wait behind it until it times out. Close an open
+    // option list and the editor first.
+    const closeKeyEditor = async (page: Page, providersPage: ProvidersPage) => {
+      if (await page.getByRole("listbox").isVisible()) {
+        await page.keyboard.press("Escape");
+      }
+      if (await providersPage.keyForm.isVisible()) {
+        await providersPage.keyCancelBtn.click();
+        await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      }
+    };
+
     // The Dagon key form offers the Anthropic-endpoints switch; the choice must be saved on the
     // key and shown again when the editor is reopened after a reload, in both directions.
     test("should save and reload the key's use_anthropic_endpoints setting", async ({ providersPage, page, request }) => {
@@ -270,6 +285,7 @@ test.describe("Provider Key Management", () => {
         await providersPage.keyCancelBtn.click();
         await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
       } finally {
+        await closeKeyEditor(page, providersPage);
         if (await providersPage.keyExists(keyName, 2000)) {
           await providersPage.deleteKey(keyName);
         }
@@ -360,6 +376,7 @@ test.describe("Provider Key Management", () => {
         await providersPage.keyCancelBtn.click();
         await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
       } finally {
+        await closeKeyEditor(page, providersPage);
         if (await providersPage.keyExists(keyName, 2000)) {
           await providersPage.deleteKey(keyName);
         }
