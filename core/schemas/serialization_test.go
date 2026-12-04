@@ -370,6 +370,54 @@ func TestNormalized_CachingDeterminism_DifferentStructuralOrder(t *testing.T) {
 	assert.Equal(t, []string{"reasoning", "answer"}, normB.Properties.Keys())
 }
 
+// A materialized raw schema keeps root members that have no typed field. Normalized
+// sorts them like the typed fields, nested schemas included, so two schemas that
+// differ only in member order give the same bytes. The caller's value keeps its order.
+func TestNormalized_CachingDeterminism_UnmodeledRootMembers(t *testing.T) {
+	materialize := func(t *testing.T, schema string) *ToolFunctionParameters {
+		t.Helper()
+		raw, err := NewRawToolFunctionParameters([]byte(schema))
+		require.NoError(t, err)
+		typed, err := raw.Materialize()
+		require.NoError(t, err)
+		return typed
+	}
+	const properties = `"properties":{"reasoning":{"type":"string"},"answer":{"type":"string"}}`
+	schemaA := materialize(t, `{"type":"object",`+properties+`,"minProperties":1,"maxProperties":3,`+
+		`"not":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"string"}}},`+
+		`"patternProperties":{"^x-":{"type":"string","description":"extension"}},"x-vendor":{"b":2,"a":[{"d":1,"c":2}]}}`)
+	schemaB := materialize(t, `{"x-vendor":{"a":[{"c":2,"d":1}],"b":2},"patternProperties":{"^x-":{"description":"extension","type":"string"}},`+
+		`"not":{"properties":{"zeta":{"type":"string"},"alpha":{"type":"string"}},"type":"object"},`+
+		`"maxProperties":3,"minProperties":1,`+properties+`,"type":"object"}`)
+	originalB, err := Marshal(schemaB)
+	require.NoError(t, err)
+
+	jsonA, err := Marshal(schemaA.Normalized())
+	require.NoError(t, err)
+	jsonB, err := Marshal(schemaB.Normalized())
+	require.NoError(t, err)
+
+	assert.Equal(t, string(jsonA), string(jsonB), "member order must not change the normalized bytes")
+	assert.Equal(t, `{"type":"object",`+properties+`,"maxProperties":3,"minProperties":1,`+
+		`"not":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"string"}}},`+
+		`"patternProperties":{"^x-":{"type":"string","description":"extension"}},"x-vendor":{"a":[{"c":2,"d":1}],"b":2}}`, string(jsonA))
+	afterB, err := Marshal(schemaB)
+	require.NoError(t, err)
+	assert.Equal(t, string(originalB), string(afterB), "Normalized must not reorder the caller's members")
+}
+
+// sortedObjectMembers sorts without decoding, so it must give the order that
+// SortedCopyPreservingProperties gives the typed fields.
+func TestSortedObjectMembers_MatchesSortedCopyPreservingProperties(t *testing.T) {
+	const members = `"z":1,"properties":{"b":{"type":"string","description":"x"},"a":{"enum":[{"y":1,"x":2}]}},"type":"object",` +
+		`"items":[{"required":["a"],"description":"d"}],"$defs":{"B":{"properties":{"q":{},"p":{}},"type":"object"},"A":{}},"required":["b"]`
+	var decoded OrderedMap
+	require.NoError(t, decoded.UnmarshalJSON([]byte("{"+members+"}")))
+	want, err := decoded.SortedCopyPreservingProperties().MarshalJSON()
+	require.NoError(t, err)
+	assert.Equal(t, string(want), "{"+string(sortedObjectMembers([]byte(members)))+"}")
+}
+
 func TestNormalized_WithDefs_PropertiesPreserved(t *testing.T) {
 	params := &ToolFunctionParameters{
 		Type: "object",

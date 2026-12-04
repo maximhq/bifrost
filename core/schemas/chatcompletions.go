@@ -1005,7 +1005,77 @@ func (t *ToolFunctionParameters) Normalized() *ToolFunctionParameters {
 	case []interface{}:
 		out.Default = sortedCopySlice(v)
 	}
+	if len(t.unmodeledMembers) > 0 {
+		out.unmodeledMembers = sortedObjectMembers(t.unmodeledMembers)
+	}
 	return &out
+}
+
+// sortedObjectMembers returns a new member list in the key order Normalized gives
+// the typed fields. Root members of a materialized raw schema need it, or the
+// normalized bytes would follow the order the client sent them in.
+func sortedObjectMembers(members []byte) []byte {
+	object := gjson.Parse("{" + string(members) + "}")
+	sorted := appendSortedJSON(make([]byte, 0, len(members)+2), object, false)
+	return sorted[1 : len(sorted)-1]
+}
+
+// appendSortedJSON appends value with the key order SortedCopyPreservingProperties
+// gives: object keys by schema priority, then alphabetically, except the property
+// names of a "properties" object, which keep their order (keepKeyOrder). Scalars
+// are copied as written, so nothing is decoded.
+func appendSortedJSON(dst []byte, value gjson.Result, keepKeyOrder bool) []byte {
+	switch {
+	case value.IsArray():
+		dst = append(dst, '[')
+		first := true
+		value.ForEach(func(_, element gjson.Result) bool {
+			if !first {
+				dst = append(dst, ',')
+			}
+			first = false
+			dst = appendSortedJSON(dst, element, false)
+			return true
+		})
+		return append(dst, ']')
+	case value.IsObject():
+		type member struct{ key, value gjson.Result }
+		var members []member
+		value.ForEach(func(key, nested gjson.Result) bool {
+			members = append(members, member{key, nested})
+			return true
+		})
+		if !keepKeyOrder {
+			slices.SortStableFunc(members, func(a, b member) int { return compareSchemaKeys(a.key.Str, b.key.Str) })
+		}
+		dst = append(dst, '{')
+		for i, m := range members {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = append(dst, m.key.Raw...)
+			dst = append(dst, ':')
+			dst = appendSortedJSON(dst, m.value, !keepKeyOrder && m.key.Str == "properties")
+		}
+		return append(dst, '}')
+	}
+	return append(dst, value.Raw...)
+}
+
+// compareSchemaKeys orders JSON Schema keys as SortKeys does: jsonSchemaPriority
+// keys first, in that order, then the rest alphabetically.
+func compareSchemaKeys(a, b string) int {
+	pa, okA := jsonSchemaPriority[a]
+	pb, okB := jsonSchemaPriority[b]
+	switch {
+	case okA && okB:
+		return pa - pb
+	case okA:
+		return -1
+	case okB:
+		return 1
+	}
+	return strings.Compare(a, b)
 }
 
 // hasDefinedSchemaFields reports whether the schema contains any real JSON Schema
