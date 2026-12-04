@@ -19,6 +19,7 @@ package schemas
 //	go test ./core/schemas/ -bench 'Chat|Tool' -benchmem
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -238,6 +239,29 @@ func BenchmarkToolSchemaNormalized(b *testing.B) {
 	var params ToolFunctionParameters
 	if err := Unmarshal([]byte(benchToolSchemaJSON), &params); err != nil {
 		b.Fatalf("unmarshal tool schema: %v", err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if got := params.Normalized(); got == nil {
+			b.Fatal("nil normalized params")
+		}
+	}
+}
+
+// BenchmarkToolSchemaNormalizedUnmodeledMembers measures Normalized on a raw schema
+// that a provider materialized, with root members that have no typed field. Only
+// such schemas carry those members, so typed and passthrough raw schemas do not
+// pay for sorting them.
+func BenchmarkToolSchemaNormalizedUnmodeledMembers(b *testing.B) {
+	schema := strings.TrimSpace(benchToolSchemaJSON)
+	schema = schema[:len(schema)-1] + `,"$schema":"https://json-schema.org/draft/2020-12/schema","minProperties":1,"x-vendor":{"enabled":true}}`
+	raw, err := NewRawToolFunctionParameters([]byte(schema))
+	if err != nil {
+		b.Fatalf("raw tool schema: %v", err)
+	}
+	params, err := raw.Materialize()
+	if err != nil {
+		b.Fatalf("materialize tool schema: %v", err)
 	}
 	b.ReportAllocs()
 	for b.Loop() {
