@@ -927,8 +927,9 @@ type ModelResponse struct {
 
 // ListModelsResponse represents the response for listing models
 type ListModelsResponse struct {
-	Models []ModelResponse `json:"models"`
-	Total  int             `json:"total"`
+	ClassifierScoreSupported *bool           `json:"classifier_score_supported,omitempty"`
+	Models                   []ModelResponse `json:"models"`
+	Total                    int             `json:"total"`
 }
 
 // ModelDetailsResponse represents a model with capability metadata.
@@ -1011,8 +1012,9 @@ type modelListQuery struct {
 	IncludeDeprecated bool
 	// Decisions keeps only models that serve decisions natively, by the same
 	// capability rule the provider applies at request time.
-	Decisions      bool
-	ClassifierText bool
+	Decisions       bool
+	ClassifierText  bool
+	ClassifierScore bool
 	// VK-based filtering: populated when a virtual key is found in request headers.
 	// HasVKFilter=true restricts providers/models to those allowed by the VK.
 	HasVKFilter bool
@@ -1080,6 +1082,12 @@ func (h *ProviderHandler) listModels(ctx *fasthttp.RequestCtx) {
 	response := ListModelsResponse{
 		Models: responseModels,
 		Total:  total,
+	}
+
+	// A typed deployment need not appear in the provider listing. Check the exact
+	// name with the same capability rule used when the gateway selects a classifier.
+	if query.ClassifierScore && query.Provider != "" && query.Query != "" && !query.HasVKFilter {
+		response.ClassifierScoreSupported = schemas.Ptr(h.inMemoryStore.SupportsClassifierScore(query.Provider, query.Query))
 	}
 
 	SendJSON(ctx, response)
@@ -1269,6 +1277,7 @@ func (h *ProviderHandler) parseModelListQuery(ctx *fasthttp.RequestCtx, bifrostC
 		Unfiltered: string(queryArgs.Peek("unfiltered")) == "true",
 	}
 	query.IncludeDeprecated = string(queryArgs.Peek("include_deprecated")) == "true"
+	query.ClassifierScore = string(queryArgs.Peek("classifier_score")) == "true"
 	query.ClassifierText = string(queryArgs.Peek("classifier_text")) == "true"
 	query.Decisions = string(queryArgs.Peek("decisions")) == "true"
 
@@ -1351,7 +1360,9 @@ func (h *ProviderHandler) listManagementModels(query modelListQuery) ([]listedMo
 		models = append(models, h.listManagementModelsForProvider(provider, query)...)
 	}
 
-	if query.ClassifierText {
+	if query.ClassifierScore {
+		models = slices.DeleteFunc(models, func(m listedModel) bool { return !h.inMemoryStore.SupportsClassifierScore(m.Provider, m.Name) })
+	} else if query.ClassifierText {
 		models = slices.DeleteFunc(models, func(m listedModel) bool { return !h.inMemoryStore.SupportsClassifierText(m.Provider, m.Name) })
 	} else if query.Decisions {
 		models = slices.DeleteFunc(models, func(m listedModel) bool { return !h.supportsDecisions(m.Provider, m.Name) })

@@ -1,5 +1,6 @@
 {
 	"providers": {
+		"safeguardsClassifier": "Classificador do modo automático",
 		"title": "Fornecedores",
 		"configuredProviders": "Fornecedores configurados",
 		"selectProvider": "Selecionar um fornecedor",
