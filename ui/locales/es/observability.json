@@ -1198,6 +1198,8 @@
 			"scrapeHelp": "Configure su servidor Prometheus para raspar este punto final. Servido sólo mientras el raspado basado en Pull está habilitado.",
 			"userLabels": "Etiquetas de usuario",
 			"userLabelsHelp": "Añadir etiquetas de datos de usuario a métricas",
+			"virtualKeyLabels": "Etiquetas de clave virtual",
+			"virtualKeyLabelsHelp": "Etiquetar las métricas con el ID y el nombre de la clave virtual. Añade series por cada clave virtual, lo que aumenta el uso de memoria y el tamaño del scrape.",
 			"pushBasedGateway": "Basado en empuje (Push Gateway)",
 			"pushHelp": "Envía métricas a un Push Gateway de Prometheus para agregarlas bien en despliegues en clúster",
 			"clusterAlert": "Si tú está ejecutando múltiples nodos Bifrost, usa la puerta de entrada para métricas precisas. El raspado /métrico basado en tiradas puede perder nodos detrás de un balanceador de carga.",

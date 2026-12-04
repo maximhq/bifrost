@@ -3634,11 +3634,43 @@ const LOG43_POLL = [
   "}",
   "poll();",
 ];
-const LOG43 = folder("LOG-43 Prometheus metric on success", `Setup: ${ALPHA_TOOLS_TEXT}; telemetry on (the default); a VK granting alpha; one call with the VK, then GET /metrics.`, [
+// vkLabels sets the telemetry plugin's virtual_key_labels_enabled. The update reloads the plugin, which starts its series over.
+const vkLabels = (id, title, on) => request(id, title, "PUT", "/api/plugins/telemetry", { body: { enabled: true, config: { virtual_key_labels_enabled: on } }, asserts: [A.status(200), A.custom(`virtual_key_labels_enabled is stored as ${on}`, [
+  `pm.expect(pm.response.json().plugin.config.virtual_key_labels_enabled, 'body: ' + pm.response.text()).to.equal(${on});`,
+])] });
+const LOG43 = folder("LOG-43 Prometheus metric on success", `Setup: ${ALPHA_TOOLS_TEXT}; telemetry on (the default) with virtual_key_labels_enabled true; a VK granting alpha; one call with the VK, then GET /metrics.`, [
   ...setClient("LOG-43", {}), logVK("LOG-43", "log43_vk"),
+  vkLabels("LOG-43", "setup: virtual_key_labels_enabled true", true),
   execR("LOG-43", "execute with the VK", "log43-r", "alpha-echo_tool", {}, [A.status(200)], { headers: [vkH("log43_vk")] }),
   request("LOG-43", "GET /metrics", "GET", "/metrics", { pre: LOG43_POLL, asserts: [A.status(200), A.custom("bifrost_mcp_client_operation_duration_seconds_count for the VK: mcp_client alpha, mcp_tool_name echo_tool, mcp_method tools/call, error_type \"\", value 1", LOG43_SERIES)] }),
+  vkLabels("LOG-43", "teardown: virtual_key_labels_enabled false", false),
   vkDelete("LOG-43", "teardown: delete the VK", "log43_vk"), deleteClient("LOG-43", "log-43-a"),
+]);
+
+// LOG50_SERIES reads every duration-count series and checks the one call is there and none names a virtual key.
+const LOG50_SERIES = String.raw`var lines = pm.response.text().split('\n').filter(function (l) { return l.indexOf('bifrost_mcp_client_operation_duration_seconds_count{') === 0; });
+pm.expect(lines.length, 'series: ' + lines.join(' | ')).to.equal(1);
+pm.expect(lines[0]).to.include('mcp_client="alpha"');
+pm.expect(lines[0]).to.include('mcp_tool_name="echo_tool"');
+pm.expect(lines[0], 'the series names a virtual key').to.not.include('virtual_key_id=');
+pm.expect(lines[0], 'the series names a virtual key').to.not.include('virtual_key_name=');
+pm.expect(Number(lines[0].trim().split(' ').pop()), lines[0]).to.equal(1);`.split("\n");
+const LOG50_POLL = [
+  "var left = 20;",
+  "function poll() {",
+  "  pm.sendRequest({ url: pm.variables.get('base_url') + '/metrics', method: 'GET', header: { Authorization: pm.variables.get('admin_auth_header') } }, function (err, res) {",
+  "    if ((!err && res.code === 200 && res.text().indexOf('bifrost_mcp_client_operation_duration_seconds_count{') >= 0) || --left <= 0) { return; }",
+  "    setTimeout(poll, 250);",
+  "  });",
+  "}",
+  "poll();",
+];
+const LOG50 = folder("LOG-50 Prometheus metric names no virtual key unless enabled", `Setup: ${ALPHA_TOOLS_TEXT}; telemetry on with virtual_key_labels_enabled false (the default), set here so the series start over; a VK granting alpha; one call with the VK, then GET /metrics.`, [
+  ...setClient("LOG-50", {}), logVK("LOG-50", "log50_vk"),
+  vkLabels("LOG-50", "setup: virtual_key_labels_enabled false", false),
+  execR("LOG-50", "execute with the VK", "log50-r", "alpha-echo_tool", {}, [A.status(200)], { headers: [vkH("log50_vk")] }),
+  request("LOG-50", "GET /metrics", "GET", "/metrics", { pre: LOG50_POLL, asserts: [A.status(200), A.custom("one bifrost_mcp_client_operation_duration_seconds_count series, for alpha's echo_tool, value 1, with no virtual_key_id or virtual_key_name", LOG50_SERIES)] }),
+  vkDelete("LOG-50", "teardown: delete the VK", "log50_vk"), deleteClient("LOG-50", "log-50-a"),
 ]);
 
 // ================================================================ tests on the mock's instructions, annotations, replies and scoped faults
@@ -14024,7 +14056,7 @@ const collection = {
     section("GOV Governance", "Virtual MCP and virtual key governance tests.", [GOV01, GOV02, GOV03, GOV04, GOV05, GOV06, GOV07, GOV08, GOV09, GOV10, GOV11, GOV12, GOV14, GOV15, GOV16, GOV17, GOV18, GOV19, GOV20, GOV21, GOV22, GOV23, GOV24, GOV25, GOV26, GOV28, GOV29, GOV30, GOV31, GOV32, GOV33, GOV34, GOV35, GOV36, GOV37, GOV38, GOV39]),
     section("INF Inference", "Inference tests.", [INF01, INF02, INF03, INF04, INF06, INF07, INF08, INF09, INF10, INF11, INF12, INF14, INF15, INF16, INF17, INF18, INF19, INF20, INF21, INF22, INF23, INF24, INF25, INF26, INF27, INF28, INF29, INF30, INF31, INF32, INF33, INF34, INF35, INF36, INF37, INF38, INF39, INF40, INF41, INF42, INF43, INF44, INF45, INF46, INF47, INF48, INF49, INF50, INF51, INF52, INF53, INF54, INF55, INF56, INF57, INF58, INF59, INF60, INF61, INF62, INF63, INF64, INF65, INF66, INF76, INF77, INF67, INF78, INF79, INF80, INF81, INF82]),
     section("LIB MCP library", "MCP library tests.", [LIB01, LIB02, LIB03, LIB05, LIB06, LIB07, LIB08, LIB09, LIB10, LIB11, LIB12, LIB13, LIB14, LIB15, LIB16, LIB17, LIB18, LIB19, LIB20, LIB21, LIB22, LIB23, LIB24, LIB25, LIB26, LIB27, LIB32, LIB33, LIB34, LIB36, LIB37]),
-    section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49]),
+    section("LOG Logs and telemetry", "Logs and telemetry tests.", [LOG01, LOG02, LOG03, LOG04, LOG05, LOG06, LOG07, LOG08, LOG09, LOG10, LOG11, LOG12, LOG13, LOG14, LOG16, LOG17, LOG18, LOG19, LOG20, LOG21, LOG22, LOG23, LOG26, LOG27, LOG28, LOG29, LOG30, LOG31, LOG32, LOG33, LOG34, LOG35, LOG37, LOG38, LOG39, LOG40, LOG41, LOG43, LOG49, LOG50]),
     section("FAIL Failure handling", "Failure handling tests.", [FAIL01, FAIL02, FAIL04, FAIL05, FAIL06, FAIL07, FAIL09, FAIL10, FAIL12, FAIL14, FAIL16, FAIL18, FAIL19, FAIL23, FAIL24, FAIL25, FAIL27, FAIL28]),
     section("PUD Per-user discovery", "Per-user discovery tests.", [PUD01, PUD02, PUD03, PUD04, PUD05, PUD06, PUD07, PUD08, PUD09, PUD10, PUD11, PUD12, PUD13, PUD14, PUD15, PUD16, PUD17, PUD18, PUD19, PUD20, PUD21, PUD22, PUD23, PUD24, PUD25, PUD26, PUD27, PUD28, PUD29, PUD30, PUD31, PUD32, PUD33, PUD34, PUD35, PUD36, PUD37, PUD38, PUD39, PUD40, PUD41, PUD42, PUD43, PUD44, PUD45, PUD46, PUD47, PUD48, PUD49, PUD50, PUD51, PUD52, PUD53, PUD54, PUD55, PUD56, PUD57, PUD58, PUD59, PUD60, PUD61, PUD62, PUD63, PUD64, PUD65, PUD66, PUD67, PUD68, PUD69, PUD70, PUD71, PUD72, PUD73, PUD74, PUD75, PUD76, PUD77, PUD78, PUD79, PUD80, PUD81, PUD82, PUD83, PUD84, PUD85, PUD86, PUD87, PUD88, PUD89, PUD90, PUD91, GO37]),
     section("SYNC Tool sync", "Upstream tool changes reaching every client type: the sync interval, a tools/list_changed push and refresh-tools.", SYNC),

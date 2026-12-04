@@ -1,12 +1,70 @@
 package server
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/logstore"
+	"github.com/maximhq/bifrost/plugins/telemetry"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
+
+// TestTelemetryPluginTakesVirtualKeyLabelsFromStoredConfig pins that the stored
+// virtual_key_labels_enabled reaches the plugin, and that without it the labels stay off.
+func TestTelemetryPluginTakesVirtualKeyLabelsFromStoredConfig(t *testing.T) {
+	if logger == nil {
+		SetLogger(bifrost.NewNoOpLogger())
+	}
+	for _, tc := range []struct {
+		stored map[string]any
+		want   bool
+	}{
+		{map[string]any{}, false},
+		{map[string]any{"virtual_key_labels_enabled": false}, false},
+		{map[string]any{"virtual_key_labels_enabled": true}, true},
+	} {
+		loaded, err := loadBuiltinPlugin(context.Background(), telemetry.PluginName, tc.stored, &lib.Config{ClientConfig: &configstore.ClientConfig{}})
+		if err != nil {
+			t.Fatalf("loadBuiltinPlugin(%v): %v", tc.stored, err)
+		}
+		p := loaded.(*telemetry.PrometheusPlugin)
+		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, "vk-1")
+		resp := &schemas.BifrostMCPResponse{ExtraFields: schemas.BifrostMCPResponseExtraFields{
+			MCPRequestType: schemas.MCPRequestTypeChatToolCall, ClientName: "ctx7", ToolName: "query-docs", Latency: 250,
+		}}
+		if _, _, err := p.PostMCPHook(ctx, resp, nil); err != nil {
+			t.Fatalf("PostMCPHook: %v", err)
+		}
+		mfs, err := p.GetRegistry().Gather()
+		if err != nil {
+			t.Fatalf("Gather: %v", err)
+		}
+		got, found, series := "", false, 0
+		for _, mf := range mfs {
+			if mf.GetName() != "bifrost_mcp_client_operation_duration_seconds" {
+				continue
+			}
+			series = len(mf.GetMetric())
+			for _, l := range mf.GetMetric()[0].GetLabel() {
+				if l.GetName() == "virtual_key_id" {
+					got, found = l.GetValue(), true
+				}
+			}
+		}
+		if series != 1 {
+			t.Fatalf("stored %v: the tool call left %d duration series, want 1", tc.stored, series)
+		}
+		if found != tc.want || (tc.want && got != "vk-1") {
+			t.Errorf("stored %v: virtual_key_id label present=%t value=%q, want present=%t", tc.stored, found, got, tc.want)
+		}
+		_ = p.Cleanup()
+	}
+}
 
 // TestLoggingPluginConfigTakesCaptureClientIPFromLogsStore pins that every load of the logging plugin, a reload from the
 // stored plugin config included, follows logs_store.capture_client_ip rather than whatever the plugin config carries.

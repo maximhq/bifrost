@@ -9,6 +9,16 @@ var a2aMetricLabelNames = []string{
 	"project_id", "project_name",
 }
 
+// identityLabelAttrs maps the governance identity labels of the A2A and relay metrics to the
+// span attributes that carry their values.
+var identityLabelAttrs = map[string]string{
+	"virtual_key_id": schemas.AttrBifrostVirtualKeyID, "virtual_key_name": schemas.AttrBifrostVirtualKeyName,
+	"team_id": schemas.AttrBifrostTeamID, "team_name": schemas.AttrBifrostTeamName,
+	"customer_id": schemas.AttrBifrostCustomerID, "customer_name": schemas.AttrBifrostCustomerName,
+	"business_unit_id": schemas.AttrBifrostBusinessUnitID, "business_unit_name": schemas.AttrBifrostBusinessUnitName,
+	"project_id": schemas.AttrBifrostProjectID, "project_name": schemas.AttrBifrostProjectName,
+}
+
 // recordA2AMetrics observes completed operation spans once, matching OTel's wire
 // latency preference and keeping task, message and session IDs out of labels.
 func (p *PrometheusPlugin) recordA2AMetrics(trace *schemas.Trace) {
@@ -20,24 +30,20 @@ func (p *PrometheusPlugin) recordA2AMetrics(trace *schemas.Trace) {
 		if operation == "" {
 			continue
 		}
-		values := make([]string, len(a2aMetricLabelNames))
-		values[0] = operation
-		values[1] = schemas.GetStringAttr(span.Attributes, schemas.AttrA2AMethodName)
-		values[2] = schemas.GetStringAttr(span.Attributes, schemas.AttrBifrostA2AUpstreamTransport)
-		if span.Status == schemas.SpanStatusError {
-			values[3] = schemas.GetStringAttr(span.Attributes, schemas.AttrErrorTypeSpec)
-			if values[3] == "" {
-				values[3] = "_OTHER"
+		values := make([]string, len(p.a2aLabels))
+		for i, name := range p.a2aLabels {
+			switch name {
+			case "operation":
+				values[i] = operation
+			case "method":
+				values[i] = schemas.GetStringAttr(span.Attributes, schemas.AttrA2AMethodName)
+			case "upstream_transport":
+				values[i] = schemas.GetStringAttr(span.Attributes, schemas.AttrBifrostA2AUpstreamTransport)
+			case "error_type":
+				values[i] = spanErrorType(span)
+			default:
+				values[i] = schemas.GetStringAttr(span.Attributes, identityLabelAttrs[name])
 			}
-		}
-		for i, key := range []string{
-			schemas.AttrBifrostVirtualKeyID, schemas.AttrBifrostVirtualKeyName,
-			schemas.AttrBifrostTeamID, schemas.AttrBifrostTeamName,
-			schemas.AttrBifrostCustomerID, schemas.AttrBifrostCustomerName,
-			schemas.AttrBifrostBusinessUnitID, schemas.AttrBifrostBusinessUnitName,
-			schemas.AttrBifrostProjectID, schemas.AttrBifrostProjectName,
-		} {
-			values[i+4] = schemas.GetStringAttr(span.Attributes, key)
 		}
 		var seconds float64
 		if ms := schemas.GetIntAttr(span.Attributes, schemas.AttrBifrostA2AOperationDurationMs); ms > 0 {
@@ -47,4 +53,16 @@ func (p *PrometheusPlugin) recordA2AMetrics(trace *schemas.Trace) {
 		}
 		p.A2AOperationDuration.WithLabelValues(values...).Observe(seconds)
 	}
+}
+
+// spanErrorType is the error_type label of a span: empty unless it failed, "_OTHER" when the
+// failure carries no type.
+func spanErrorType(span *schemas.Span) string {
+	if span.Status != schemas.SpanStatusError {
+		return ""
+	}
+	if errorType := schemas.GetStringAttr(span.Attributes, schemas.AttrErrorTypeSpec); errorType != "" {
+		return errorType
+	}
+	return "_OTHER"
 }

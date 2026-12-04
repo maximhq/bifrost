@@ -6478,3 +6478,73 @@ func TestMigrationWidenProviderJobColumns(t *testing.T) {
 	require.NoError(t, db.Exec(insert, long, long).Error)
 	require.NoError(t, migrationWidenProviderJobColumns(context.Background(), db, testMigrationLogger), "running it again is a no-op")
 }
+
+// The telemetry plugin keeps its virtual key labels only in a database that already holds
+// virtual keys, and only where the setting was never stored.
+func TestKeepVirtualKeyMetricLabelsMigration(t *testing.T) {
+	ctx := context.Background()
+	stored := func(t *testing.T, db *gorm.DB) (map[string]any, *tables.TablePlugin) {
+		t.Helper()
+		var plugins []tables.TablePlugin
+		require.NoError(t, db.Where("name = ?", "telemetry").Find(&plugins).Error)
+		if len(plugins) == 0 {
+			return nil, nil
+		}
+		require.Len(t, plugins, 1)
+		config, _ := plugins[0].Config.(map[string]any)
+		return config, &plugins[0]
+	}
+	for _, tc := range []struct {
+		name    string
+		keys    bool
+		config  map[string]any // the stored telemetry config; nil for no plugin row
+		want    map[string]any // nil for no plugin row afterwards
+		created bool
+	}{
+		{name: "no virtual keys, no row", want: nil},
+		{name: "no virtual keys, a row", config: map[string]any{"custom_labels": []any{"env"}}, want: map[string]any{"custom_labels": []any{"env"}}},
+		{name: "virtual keys, no row", keys: true, want: map[string]any{"virtual_key_labels_enabled": true}, created: true},
+		{
+			name: "virtual keys, a row without the setting", keys: true,
+			config: map[string]any{"custom_labels": []any{"env"}, "user_labels_enabled": true},
+			want:   map[string]any{"custom_labels": []any{"env"}, "user_labels_enabled": true, "virtual_key_labels_enabled": true},
+		},
+		{name: "virtual keys, an empty config", keys: true, config: map[string]any{}, want: map[string]any{"virtual_key_labels_enabled": true}},
+		{
+			name: "virtual keys, the setting stored as off", keys: true,
+			config: map[string]any{"virtual_key_labels_enabled": false},
+			want:   map[string]any{"virtual_key_labels_enabled": false},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTestDB(t)
+			require.NoError(t, db.AutoMigrate(&tables.TableVirtualKey{}, &tables.TablePlugin{}))
+			if tc.keys {
+				require.NoError(t, db.Table("governance_virtual_keys").Create(map[string]any{
+					"id": "vk-1", "name": "vk-1", "value": "sk-bf-1", "is_active": true, "created_at": time.Now(), "updated_at": time.Now(),
+				}).Error)
+			}
+			if tc.config != nil {
+				require.NoError(t, db.Create(&tables.TablePlugin{Name: "telemetry", Enabled: false, Config: tc.config, ConfigHash: "file-hash"}).Error)
+			}
+			// Twice: the second run must change nothing.
+			for range 2 {
+				require.NoError(t, migrationKeepVirtualKeyMetricLabels(ctx, db, testMigrationLogger))
+			}
+			config, plugin := stored(t, db)
+			if tc.want == nil {
+				require.Nil(t, plugin, "no plugin row is created without virtual keys")
+				return
+			}
+			require.NotNil(t, plugin)
+			require.Equal(t, tc.want, config)
+			if tc.created {
+				require.True(t, plugin.Enabled, "a created row leaves the plugin on, as a missing row does")
+				require.Equal(t, virtualKeyLabelsMigrationHash, plugin.ConfigHash)
+			} else {
+				require.False(t, plugin.Enabled, "the stored enabled flag is kept")
+				require.Equal(t, "file-hash", plugin.ConfigHash, "the config.json baseline is kept")
+			}
+		})
+	}
+}

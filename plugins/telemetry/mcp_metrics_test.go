@@ -66,7 +66,7 @@ func mcpHookContext() *schemas.BifrostContext {
 // TestPostMCPHookRecordsToolDuration verifies a successful execute-tool call records one
 // histogram sample using the wire latency (ms→s) with the semconv + governance labels.
 func TestPostMCPHookRecordsToolDuration(t *testing.T) {
-	p := newTestPlugin(t)
+	p := newKeyLabelPlugin(t)
 	ctx := mcpHookContext()
 
 	req := &schemas.BifrostMCPRequest{RequestType: schemas.MCPRequestTypeChatToolCall}

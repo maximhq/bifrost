@@ -1198,6 +1198,8 @@
 			"scrapeHelp": "Configura il tuo server Prometheus per eseguire lo scraping di questo endpoint. Disponibile solo quando lo scraping basato su pull è abilitato.",
 			"userLabels": "Etichette utente",
 			"userLabelsHelp": "Aggiungi etichette con dati utente alle metriche",
+			"virtualKeyLabels": "Etichette della chiave virtuale",
+			"virtualKeyLabelsHelp": "Etichetta le metriche con l'ID e il nome della chiave virtuale. Aggiunge serie per ogni chiave virtuale, aumentando l'uso di memoria e la dimensione dello scrape.",
 			"pushBasedGateway": "Basato su push (Push Gateway)",
 			"pushHelp": "Invia le metriche a un Prometheus Push Gateway per una corretta aggregazione nelle distribuzioni in cluster",
 			"clusterAlert": "Se esegui più nodi Bifrost, usa un push gateway per metriche accurate. Lo scraping basato su pull di /metrics potrebbe non rilevare i nodi dietro un bilanciatore di carico.",

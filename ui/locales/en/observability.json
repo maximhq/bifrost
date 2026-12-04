@@ -1198,6 +1198,8 @@
 			"scrapeHelp": "Configure your Prometheus server to scrape this endpoint. Served only while Pull-based scraping is enabled.",
 			"userLabels": "User labels",
 			"userLabelsHelp": "Add user data labels to metrics",
+			"virtualKeyLabels": "Virtual key labels",
+			"virtualKeyLabelsHelp": "Label metrics with the virtual key ID and name. Adds series for every virtual key, which raises memory use and scrape size.",
 			"pushBasedGateway": "Push-based (Push Gateway)",
 			"pushHelp": "Push metrics to a Prometheus Push Gateway for proper aggregation in cluster deployments",
 			"clusterAlert": "If you are running multiple Bifrost nodes, use push gateway for accurate metrics. Pull-based /metrics scraping may miss nodes behind a load balancer.",
