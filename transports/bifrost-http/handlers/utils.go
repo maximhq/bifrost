@@ -16,6 +16,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -563,19 +564,57 @@ func RequestWorkContext(ctx context.Context, timeout time.Duration) (context.Con
 	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
 }
 
-// ErrSavedButNotReloaded marks an error a manager returns when its write is saved but a follow-up
-// that brings memory up to it failed: the handler answers it as a saved write whose in-memory state
-// is stale (a 500 that says so), not as a failed write.
-var ErrSavedButNotReloaded = errors.New("saved but not reloaded into memory")
+// SavedNotAppliedCode is the error code SendReloadFailure's answer carries, so a client can tell a
+// change that is saved but not yet applied from a write that failed.
+const SavedNotAppliedCode = "saved_not_applied"
 
-// reloadGrantingVirtualKeys refreshes, in one batched reload, the virtual keys holding a grant that a
-// change to what they grant (an MCP client, an agent, a relay, a Virtual MCP) just touched. Each id
-// is reloaded once and empty ids are skipped. The change itself is already saved, so the reload's
-// error is returned for the caller to answer: the keys keep their previous records until it succeeds.
-func reloadGrantingVirtualKeys(ctx context.Context, governanceManager GovernanceManager, idSets ...[]string) error {
-	if governanceManager == nil {
-		return nil
+// SendReloadFailure answers a write whose rows are saved but whose in-memory reload failed with the
+// 500 every such write answers: "<saved> in database but failed to reload in-memory state", where
+// saved names the change ("Team updated"), with the code SavedNotAppliedCode. The answer carries no
+// error text or ID; the failure itself is logged where it happened.
+func SendReloadFailure(ctx *fasthttp.RequestCtx, saved string) {
+	code := SavedNotAppliedCode
+	statusCode := fasthttp.StatusInternalServerError
+	SendBifrostError(ctx, &schemas.BifrostError{
+		StatusCode: &statusCode,
+		Error: &schemas.ErrorField{
+			Code:    &code,
+			Message: saved + " in database but failed to reload in-memory state",
+		},
+	})
+}
+
+// sendReadBackFailure answers a write whose rows are saved but whose read-back of them, made with
+// lib.ReadDBRowWithRetries to answer the request, failed. A row no longer found
+// (configstore.ErrNotFound) or stored in a form this version cannot read
+// (configstore.ErrConfigUnreadable) gets sendLoadError, the answer the route gives that read, since
+// the read says what the row is now; any other failure gets SendReloadFailure for saved.
+func sendReadBackFailure(ctx *fasthttp.RequestCtx, err error, saved string, sendLoadError func(error)) {
+	if errors.Is(err, configstore.ErrNotFound) || errors.Is(err, configstore.ErrConfigUnreadable) {
+		sendLoadError(err)
+		return
 	}
+	SendReloadFailure(ctx, saved)
+}
+
+// ErrMissingDependency is wrapped by every error a handler constructor returns for a required
+// dependency passed as nil, so a caller can tell a wiring fault from any other construction failure
+// with errors.Is.
+var ErrMissingDependency = errors.New("missing required dependency")
+
+// MissingDependency is the error a handler constructor returns for a required dependency passed as
+// nil. It wraps ErrMissingDependency and names the handler and the parameter, so the boot log says
+// which wiring is missing.
+func MissingDependency(handler, param string) error {
+	return fmt.Errorf("%s handler: %w: %s", handler, ErrMissingDependency, param)
+}
+
+// reloadGrantingVirtualKeys refreshes, in one batched reload through governanceManager, which is
+// never nil, the virtual keys holding a grant that a change to what they grant (an MCP client, an
+// agent, a relay, a Virtual MCP) just touched. Each id is reloaded once and empty ids are skipped.
+// The change itself is already saved, so the reload's error is returned for the caller to answer:
+// the keys keep their previous records until it succeeds.
+func reloadGrantingVirtualKeys(ctx context.Context, governanceManager GovernanceManager, idSets ...[]string) error {
 	seen := make(map[string]struct{})
 	var ids []string
 	for _, set := range idSets {

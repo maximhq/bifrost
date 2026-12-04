@@ -49,7 +49,8 @@ func TestSkillsServingGenericFileDownloadDecodesEncodedPathParams(t *testing.T) 
 		t.Fatalf("create skill: %v", err)
 	}
 
-	handler := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	handler, err := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	require.NoError(t, err)
 	r := router.New()
 	handler.RegisterRoutes(r)
 
@@ -102,7 +103,8 @@ func TestClaudeMarketplaceGitRepoContainsMarketplaceAndCloneablePlugin(t *testin
 		t.Fatalf("create skill: %v", err)
 	}
 
-	handler := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	handler, err := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	require.NoError(t, err)
 	r := router.New()
 	handler.RegisterRoutes(r)
 
@@ -249,7 +251,8 @@ func TestSkillsServingAllSkillsGitRepoReusedUntilCorpusChanges(t *testing.T) {
 	}
 
 	exports := countingBareRepoExport(t)
-	handler := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	handler, err := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	require.NoError(t, err)
 	t.Cleanup(handler.Close)
 	r := router.New()
 	handler.RegisterRoutes(r)
@@ -305,7 +308,8 @@ func TestSkillsServingPluginGitRepoUnknownSkillIsNotFound(t *testing.T) {
 	}
 	store := newTestConfigStore(t)
 	exports := countingBareRepoExport(t)
-	handler := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	handler, err := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	require.NoError(t, err)
 	t.Cleanup(handler.Close)
 	r := router.New()
 	handler.RegisterRoutes(r)
@@ -323,7 +327,8 @@ func TestSkillsServingPluginGitRepoUnknownSkillIsNotFound(t *testing.T) {
 func TestSkillsServingCorpusGateRejectsWhenSaturated(t *testing.T) {
 	SetLogger(&mockLogger{})
 	store := newTestConfigStore(t)
-	handler := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	handler, err := NewSkillsServingHandler(store, nil, &lib.Config{ClientConfig: &configstore.ClientConfig{SkillsExternalClientURL: schemas.NewSecretVar("http://bifrost")}})
+	require.NoError(t, err)
 	t.Cleanup(handler.Close)
 	r := router.New()
 	handler.RegisterRoutes(r)
@@ -585,7 +590,8 @@ func TestSkillsMarketplaceRequiresExternalURL(t *testing.T) {
 	store := newTestConfigStore(t)
 	require.NoError(t, store.CreateSkill(context.Background(), &tables.TableSkill{Name: "url-skill", Description: "fixture", SkillMDBody: "body"}, "1.0.0", nil))
 	config := &lib.Config{ClientConfig: &configstore.ClientConfig{}}
-	h := NewSkillsServingHandler(store, nil, config)
+	h, err := NewSkillsServingHandler(store, nil, config)
+	require.NoError(t, err)
 	h.gitAvailable = true
 	t.Cleanup(h.Close)
 	r := router.New()

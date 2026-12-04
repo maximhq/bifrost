@@ -31,11 +31,6 @@ const (
 	readRetries   = 5
 	readRetryWait = 2 * time.Second
 
-	// writeRetryBudget bounds how long a binding this store wrote is re-read
-	// after a failed read before the write reports that memory could not
-	// follow, as the HTTP layer's admin retry does.
-	writeRetryBudget = 5 * time.Second
-
 	// prefixedTTL is how long a discovery prefixed with a client's name is
 	// kept after it was built, so copies no caller is served any more age out.
 	prefixedTTL = 10 * time.Minute
@@ -179,7 +174,7 @@ func (s *PerUserStore) SetDiscovery(ctx context.Context, client *schemas.MCPClie
 	if err := s.configStore.UpsertMCPPerUserDiscovery(ctx, row); err != nil {
 		return fmt.Errorf("failed to store the per-user discovery of MCP client %s: %w", client.Name, err)
 	}
-	if err := s.live.Refresh(ctx, []livestore.Ref{s.ref(mode, identity, client.ID, false)}, livestore.RetryErrorsWithin(writeRetryBudget, readRetryWait)); err != nil {
+	if err := s.live.Refresh(ctx, []livestore.Ref{s.ref(mode, identity, client.ID, false)}, livestore.RetryErrorsWithin(livestore.DefaultWriteRetryBudget, livestore.DefaultWriteRetryWait)); err != nil {
 		return fmt.Errorf("the per-user discovery of MCP client %s was saved but not reloaded: %w", client.Name, err)
 	}
 	s.written(ctx, mode, identity, client.ID)
