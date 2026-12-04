@@ -1237,7 +1237,7 @@ func toPricingOverrideSummary(o modelcatalog.PricingOverride) ModelPricingOverri
 // provider's name-based fallback (the gpt-6-luna family on OpenAI, a TypeSafe
 // System One model on OpenRouter, a Clef model on Cloudflare, a decider model on
 // Perplexity, a System One model on Ollama, a decision-models/ slug on Baseten,
-// a Gemini Decision model on Gemini, a Microsoft decision model or the
+// a Gemini Decision model on Gemini, Rune on Fireworks, a Microsoft decision model or the
 // gpt-6-luna family on Azure, which serves it on /openai/v1/decisions). vLLM
 // and SGLang serve decisions for every model they load, so every listed model qualifies.
 // Any other provider hosting gpt-6-luna serves it as a chat model (OpenRouter
@@ -1278,6 +1278,8 @@ func (h *ProviderHandler) supportsDecisions(provider schemas.ModelProvider, mode
 		fallback = schemas.IsBasetenDecisionModel(model)
 	case provider == schemas.Gemini:
 		fallback = schemas.IsGeminiDecisionModel(model)
+	case provider == schemas.Fireworks:
+		fallback = schemas.IsFireworksDecisionModel(model)
 	}
 	return schemas.ResolveModelCaps(provider, model).SupportsDecisions(fallback)
 }

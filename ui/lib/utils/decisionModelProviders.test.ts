@@ -63,6 +63,7 @@ describe("decision model provider helpers", () => {
 	const cloudflare = provider({ name: "cloudflare" } as Partial<ModelProvider>);
 	const perplexity = provider({ name: "perplexity" } as Partial<ModelProvider>);
 	const ollama = provider({ name: "ollama" } as Partial<ModelProvider>);
+	const fireworks = provider({ name: "fireworks" } as Partial<ModelProvider>);
 	const azure = provider({ name: "azure" } as Partial<ModelProvider>);
 	const databricks = provider({ name: "databricks" } as Partial<ModelProvider>);
 	const vllm = provider({ name: "vllm" } as Partial<ModelProvider>);
@@ -81,6 +82,7 @@ describe("decision model provider helpers", () => {
 			cloudflare,
 			perplexity,
 			ollama,
+			fireworks,
 			azure,
 			databricks,
 			vllm,
@@ -143,6 +145,7 @@ describe("decision model provider helpers", () => {
 		expect(defaultDecisionModel(gemini)).toBe("gemini-decision-1");
 		expect(defaultDecisionModel(cloudflare)).toBe("@cf/cloudflare/clef-flash");
 		expect(defaultDecisionModel(perplexity)).toBe("pplx-decider-latest");
+		expect(defaultDecisionModel(fireworks)).toBe("accounts/fireworks/models/rune");
 		// Only Ollama's listing says which System One models are pulled locally.
 		expect(defaultDecisionModel(ollama)).toBe("");
 		// Only a vLLM or SGLang server's listing says what it loaded.
@@ -159,7 +162,7 @@ describe("decision model provider helpers", () => {
 	});
 
 	test("lists only decision models for providers whose catalog mixes in chat models", () => {
-		for (const candidate of [openai, gemini, openrouter, cloudflare, perplexity, ollama, azure, databricks, vllm, sgl])
+		for (const candidate of [openai, gemini, openrouter, cloudflare, perplexity, ollama, fireworks, azure, databricks, vllm, sgl])
 			expect(listsDecisionModels(candidate, candidate.name)).toBe(true);
 		expect(
 			listsDecisionModels(

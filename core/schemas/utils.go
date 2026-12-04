@@ -2490,6 +2490,17 @@ func IsPerplexityDeciderModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(model), "pplx-decider")
 }
 
+// IsFireworksDecisionModel checks if the model is one of Fireworks' decision models
+// ("accounts/fireworks/models/rune"), served on its systemone endpoint rather than
+// chat. Fireworks also accepts the short forms "rune" and "fireworks/rune". Later
+// variants share the name ("rune-...").
+func IsFireworksDecisionModel(model string) bool {
+	model = strings.ToLower(model)
+	model = strings.TrimPrefix(model, "accounts/fireworks/models/")
+	model = strings.TrimPrefix(model, "fireworks/")
+	return model == "rune" || strings.HasPrefix(model, "rune-")
+}
+
 // IsBasetenDecisionModel checks if the model is one of Baseten's decision models
 // ("decision-models/baseten-joey-2b-latest"), served on Model APIs' /v1/systemone
 // rather than chat. Baseten namespaces all of them under decision-models/.

@@ -371920,6 +371920,398 @@
           }
         }
       ]
+    },
+    {
+      "name": "434. Fireworks Rune decisions (fireworks-decisions)",
+      "description": "The fireworks provider serves its decision model Rune natively on POST {base}/v1/systemone, in Typesafe's System One shape, from all three decision routes: /v1/decisions, /openai/v1/decisions and /typesafe/v1/systemone. A conversation is sent as the state, so Rune reads assistant turns and tool outputs as evidence. Fireworks reports the input tokens it served from its prompt cache as cached_input_tokens, which Bifrost carries as cached-read tokens on usage. With convert_decision_to_responses on, Rune is still served natively rather than emulated: it is not a chat model, and a Responses call for it fails upstream.\n\nRune reads text only, and Fireworks answers a request that carries an image inside the state without reading it, so an input_image part is refused by Bifrost with a 400. What Fireworks rejects itself, such as a box question, comes back as Fireworks' own error.",
+      "item": [
+        {
+          "name": "/v1/decisions - mixed kinds return typed answers - fireworks/accounts/fireworks/models/rune",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Rune answers every kind natively', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  var a = body.answers;",
+                  "  pm.expect(a, 'answers: ' + pm.response.text()).to.be.an('array').with.lengthOf(3);",
+                  "  pm.expect(a.map(function (x) { return x.type; })).to.eql(['predicate', 'choice', 'score']);",
+                  "  pm.expect(a.map(function (x) { return x.name; })).to.eql(['is_frustrated', 'category', 'urgency']);",
+                  "  pm.expect(a[0].probability).to.be.within(0, 1);",
+                  "  pm.expect(['billing', 'bug', 'other']).to.include(a[1].choice);",
+                  "  pm.expect(a[1].probabilities, 'choice probabilities: ' + pm.response.text()).to.be.an('array').with.lengthOf(3);",
+                  "  pm.expect(a[1].confidence).to.be.within(0, 1);",
+                  "  pm.expect(a[2].score).to.be.a('number');",
+                  "  pm.expect(a[2].legend, 'legend: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(body.usage.prompt_tokens, 'usage: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"fireworks/accounts/fireworks/models/rune\",\n  \"input\": \"Customer: I was double charged last month and nobody answered my two emails. Refund me today or I cancel.\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"is_frustrated\",\n      \"instructions\": \"Is the customer frustrated?\"\n    },\n    {\n      \"type\": \"choice\",\n      \"name\": \"category\",\n      \"instructions\": \"Pick the ticket category\",\n      \"choices\": [\n        {\n          \"value\": \"billing\",\n          \"description\": \"charges, refunds, invoices\"\n        },\n        {\n          \"value\": \"bug\",\n          \"description\": \"product defects\"\n        },\n        {\n          \"value\": \"other\",\n          \"description\": \"anything else\"\n        }\n      ]\n    },\n    {\n      \"type\": \"score\",\n      \"name\": \"urgency\",\n      \"instructions\": \"Rate how urgently this ticket needs a human reply\",\n      \"levels\": [\n        {\n          \"label\": \"0\",\n          \"description\": \"can wait a week\"\n        },\n        {\n          \"label\": \"1\",\n          \"description\": \"should be answered this week\"\n        },\n        {\n          \"label\": \"2\",\n          \"description\": \"needs a reply today\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/decisions - assistant turn and tool output are read as evidence - fireworks/accounts/fireworks/models/rune",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the assistant turn and the tool output reach Rune as part of the state', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var a = pm.response.json().answers;",
+                  "  pm.expect(a, 'answers: ' + pm.response.text()).to.be.an('array').with.lengthOf(2);",
+                  "  pm.expect(a[0].name).to.eql('refund_confirmed');",
+                  "  pm.expect(a[0].probability, 'only the assistant turn says so: ' + pm.response.text()).to.be.above(0.5);",
+                  "  pm.expect(a[1].name).to.eql('charged_twice');",
+                  "  pm.expect(a[1].probability, 'only the tool output says so: ' + pm.response.text()).to.be.above(0.5);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"fireworks/accounts/fireworks/models/rune\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Where is my refund for order A1?\"\n    },\n    {\n      \"type\": \"function_call\",\n      \"call_id\": \"call_1\",\n      \"name\": \"lookup_order\",\n      \"arguments\": \"{\\\"order_id\\\":\\\"A1\\\"}\"\n    },\n    {\n      \"type\": \"function_call_output\",\n      \"call_id\": \"call_1\",\n      \"output\": \"{\\\"charges\\\":2,\\\"note\\\":\\\"charged twice\\\"}\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": \"I have issued a full refund to your card.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Thanks.\"\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"refund_confirmed\",\n      \"instructions\": \"Did the assistant confirm that a refund was issued?\"\n    },\n    {\n      \"type\": \"predicate\",\n      \"name\": \"charged_twice\",\n      \"instructions\": \"Does the order lookup show the customer was charged twice?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/openai/v1/decisions - OpenAI shape in and out - fireworks/accounts/fireworks/models/rune",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Rune answers an OpenAI Decisions request in the OpenAI shape', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  var a = body.answers;",
+                  "  pm.expect(a, 'answers: ' + pm.response.text()).to.be.an('array').with.lengthOf(2);",
+                  "  pm.expect(a[0].type).to.eql('predicate');",
+                  "  pm.expect(a[0].name, 'an unnamed question answers with name null: ' + pm.response.text()).to.eql(null);",
+                  "  pm.expect(a[0].probability).to.be.within(0, 1);",
+                  "  pm.expect(a[1].name).to.eql('wants_refund');",
+                  "  pm.expect(a[1].choice, 'a boolean choice is answered with its boolean: ' + pm.response.text()).to.be.a('boolean');",
+                  "  pm.expect(body.usage.input_tokens, 'usage: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"fireworks/accounts/fireworks/models/rune\",\n  \"input\": \"Customer: I was double charged last month and nobody answered my two emails. Refund me today or I cancel.\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"instructions\": \"Is the customer frustrated?\"\n    },\n    {\n      \"type\": \"choice\",\n      \"name\": \"wants_refund\",\n      \"instructions\": \"Does the customer want a refund?\",\n      \"choices\": [\n        {\n          \"value\": true,\n          \"description\": \"asks for money back\"\n        },\n        {\n          \"value\": false,\n          \"description\": \"does not\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/typesafe/v1/systemone - System One shape in and out - fireworks/accounts/fireworks/models/rune",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Rune answers a systemone request in the System One shape', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var body = pm.response.json();",
+                  "  var a = body.answers;",
+                  "  pm.expect(a, 'answers keyed by question name: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(Object.keys(a).sort()).to.eql(['category', 'is_frustrated', 'urgency']);",
+                  "  pm.expect(a.is_frustrated.type).to.eql('noul');",
+                  "  pm.expect(a.is_frustrated.noul).to.be.within(0, 1);",
+                  "  pm.expect(['billing', 'bug', 'other']).to.include(a.category.choice);",
+                  "  pm.expect(a.urgency.score).to.be.a('number');",
+                  "  pm.expect(body.usage.input_tokens, 'usage: ' + pm.response.text()).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"fireworks/accounts/fireworks/models/rune\",\n  \"state\": {\n    \"ticket\": \"A-4021\",\n    \"message\": \"Customer: I was double charged last month and nobody answered my two emails. Refund me today or I cancel.\"\n  },\n  \"questions\": {\n    \"is_frustrated\": {\n      \"type\": \"noul\",\n      \"instructions\": \"Is the customer frustrated?\",\n      \"criteria\": {\n        \"true\": \"angry or impatient\",\n        \"false\": \"calm\"\n      }\n    },\n    \"category\": {\n      \"type\": \"choice\",\n      \"instructions\": \"Pick the ticket category\",\n      \"criteria\": {\n        \"billing\": \"charges, refunds, invoices\",\n        \"bug\": \"product defects\",\n        \"other\": \"anything else\"\n      }\n    },\n    \"urgency\": {\n      \"type\": \"score\",\n      \"instructions\": \"Rate how urgently this ticket needs a human reply\",\n      \"criteria\": [\n        \"can wait a week\",\n        \"should be answered this week\",\n        \"needs a reply today\"\n      ]\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/typesafe/v1/systemone",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "typesafe",
+                "v1",
+                "systemone"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/decisions - Rune stays native with decision emulation on - fireworks/accounts/fireworks/models/rune",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Rune on Fireworks is not emulated through Responses', function () {",
+                  "  pm.expect(pm.response.code, 'Rune serves only /v1/systemone, so an emulated call fails: ' + pm.response.text()).to.eql(200);",
+                  "  var a = pm.response.json().answers;",
+                  "  pm.expect(a, 'answers: ' + pm.response.text()).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(a[0].probability).to.be.within(0, 1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-compat",
+                "value": "[\"convert_decision_to_responses\"]"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"fireworks/accounts/fireworks/models/rune\",\n  \"input\": \"Customer: I was double charged last month and nobody answered my two emails. Refund me today or I cancel.\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"is_frustrated\",\n      \"instructions\": \"Is the customer frustrated?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/decisions - a repeated request reports cached input tokens - fireworks/accounts/fireworks/models/rune",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Fireworks caches a state with its question, so the same request is sent once first,",
+                  "// with this request's own headers so it is authorized the same way.",
+                  "pm.sendRequest({",
+                  "  url: pm.variables.replaceIn('{{baseUrl}}') + '/v1/decisions',",
+                  "  method: 'POST',",
+                  "  header: pm.request.headers.toObject(true),",
+                  "  body: { mode: 'raw', raw: pm.request.body.raw }",
+                  "}, function (err, res) {",
+                  "  pm.test('the warm-up request succeeds', function () {",
+                  "    pm.expect(err, 'warm-up request error').to.equal(null);",
+                  "    pm.expect(res.code, 'warm-up failed: ' + res.text()).to.eql(200);",
+                  "  });",
+                  "  setTimeout(function () {}, 1000);",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the tokens Fireworks served from its cache are reported as cached-read tokens', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var usage = pm.response.json().usage;",
+                  "  pm.expect(usage.prompt_tokens, 'usage: ' + pm.response.text()).to.be.above(0);",
+                  "  pm.expect(usage.prompt_tokens_details, 'cached tokens missing: ' + pm.response.text()).to.be.an('object');",
+                  "  pm.expect(usage.prompt_tokens_details.cached_read_tokens, 'usage: ' + pm.response.text()).to.be.above(0);",
+                  "  pm.expect(usage.prompt_tokens_details.cached_read_tokens).to.be.at.most(usage.prompt_tokens);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"fireworks/accounts/fireworks/models/rune\",\n  \"input\": \"Entry 0: the customer reported a duplicate charge on invoice 1000 and asked for a refund. Entry 1: the customer reported a duplicate charge on invoice 1001 and asked for a refund. Entry 2: the customer reported a duplicate charge on invoice 1002 and asked for a refund. Entry 3: the customer reported a duplicate charge on invoice 1003 and asked for a refund. Entry 4: the customer reported a duplicate charge on invoice 1004 and asked for a refund. Entry 5: the customer reported a duplicate charge on invoice 1005 and asked for a refund. Entry 6: the customer reported a duplicate charge on invoice 1006 and asked for a refund. Entry 7: the customer reported a duplicate charge on invoice 1007 and asked for a refund. Entry 8: the customer reported a duplicate charge on invoice 1008 and asked for a refund. Entry 9: the customer reported a duplicate charge on invoice 1009 and asked for a refund. Entry 10: the customer reported a duplicate charge on invoice 1010 and asked for a refund. Entry 11: the customer reported a duplicate charge on invoice 1011 and asked for a refund. Entry 12: the customer reported a duplicate charge on invoice 1012 and asked for a refund. Entry 13: the customer reported a duplicate charge on invoice 1013 and asked for a refund. Entry 14: the customer reported a duplicate charge on invoice 1014 and asked for a refund. Entry 15: the customer reported a duplicate charge on invoice 1015 and asked for a refund. Entry 16: the customer reported a duplicate charge on invoice 1016 and asked for a refund. Entry 17: the customer reported a duplicate charge on invoice 1017 and asked for a refund. Entry 18: the customer reported a duplicate charge on invoice 1018 and asked for a refund. Entry 19: the customer reported a duplicate charge on invoice 1019 and asked for a refund. Entry 20: the customer reported a duplicate charge on invoice 1020 and asked for a refund. Entry 21: the customer reported a duplicate charge on invoice 1021 and asked for a refund. Entry 22: the customer reported a duplicate charge on invoice 1022 and asked for a refund. Entry 23: the customer reported a duplicate charge on invoice 1023 and asked for a refund. Entry 24: the customer reported a duplicate charge on invoice 1024 and asked for a refund. Entry 25: the customer reported a duplicate charge on invoice 1025 and asked for a refund. Entry 26: the customer reported a duplicate charge on invoice 1026 and asked for a refund. Entry 27: the customer reported a duplicate charge on invoice 1027 and asked for a refund. Entry 28: the customer reported a duplicate charge on invoice 1028 and asked for a refund. Entry 29: the customer reported a duplicate charge on invoice 1029 and asked for a refund. Entry 30: the customer reported a duplicate charge on invoice 1030 and asked for a refund. Entry 31: the customer reported a duplicate charge on invoice 1031 and asked for a refund. Entry 32: the customer reported a duplicate charge on invoice 1032 and asked for a refund. Entry 33: the customer reported a duplicate charge on invoice 1033 and asked for a refund. Entry 34: the customer reported a duplicate charge on invoice 1034 and asked for a refund. Entry 35: the customer reported a duplicate charge on invoice 1035 and asked for a refund. Entry 36: the customer reported a duplicate charge on invoice 1036 and asked for a refund. Entry 37: the customer reported a duplicate charge on invoice 1037 and asked for a refund. Entry 38: the customer reported a duplicate charge on invoice 1038 and asked for a refund. Entry 39: the customer reported a duplicate charge on invoice 1039 and asked for a refund. Entry 40: the customer reported a duplicate charge on invoice 1040 and asked for a refund. Entry 41: the customer reported a duplicate charge on invoice 1041 and asked for a refund. Entry 42: the customer reported a duplicate charge on invoice 1042 and asked for a refund. Entry 43: the customer reported a duplicate charge on invoice 1043 and asked for a refund. Entry 44: the customer reported a duplicate charge on invoice 1044 and asked for a refund. Entry 45: the customer reported a duplicate charge on invoice 1045 and asked for a refund. Entry 46: the customer reported a duplicate charge on invoice 1046 and asked for a refund. Entry 47: the customer reported a duplicate charge on invoice 1047 and asked for a refund. Entry 48: the customer reported a duplicate charge on invoice 1048 and asked for a refund. Entry 49: the customer reported a duplicate charge on invoice 1049 and asked for a refund. Entry 50: the customer reported a duplicate charge on invoice 1050 and asked for a refund. Entry 51: the customer reported a duplicate charge on invoice 1051 and asked for a refund. Entry 52: the customer reported a duplicate charge on invoice 1052 and asked for a refund. Entry 53: the customer reported a duplicate charge on invoice 1053 and asked for a refund. Entry 54: the customer reported a duplicate charge on invoice 1054 and asked for a refund. Entry 55: the customer reported a duplicate charge on invoice 1055 and asked for a refund. Entry 56: the customer reported a duplicate charge on invoice 1056 and asked for a refund. Entry 57: the customer reported a duplicate charge on invoice 1057 and asked for a refund. Entry 58: the customer reported a duplicate charge on invoice 1058 and asked for a refund. Entry 59: the customer reported a duplicate charge on invoice 1059 and asked for a refund.\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"is_frustrated\",\n      \"instructions\": \"Is the customer frustrated?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-400] /v1/decisions - input_image refused before Rune answers without it - fireworks/accounts/fireworks/models/rune",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('an image Rune would not read is a 400 from Bifrost, not an answer', function () {",
+                  "  pm.expect(pm.response.code, 'expected 400, got: ' + pm.response.text()).to.eql(400);",
+                  "  pm.expect(pm.response.text()).to.include('input_image');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"fireworks/accounts/fireworks/models/rune\",\n  \"input\": [\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"input_text\",\n          \"text\": \"Here is a photo of my receipt.\"\n        },\n        {\n          \"type\": \"input_image\",\n          \"image_url\": \"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"\n        }\n      ]\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"has_receipt\",\n      \"instructions\": \"Does the image show a receipt?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "[EXPECT-422] /v1/decisions - box question comes back as the Fireworks 422 - fireworks/accounts/fireworks/models/rune",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a question type Rune does not answer comes back as the Fireworks error', function () {",
+                  "  pm.expect(pm.response.code, 'expected 422, got: ' + pm.response.text()).to.eql(422);",
+                  "  pm.expect(pm.response.text()).to.include('unknown question type');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"fireworks/accounts/fireworks/models/rune\",\n  \"input\": \"Customer: I was double charged last month and nobody answered my two emails. Refund me today or I cancel.\",\n  \"questions\": [\n    {\n      \"type\": \"box\",\n      \"name\": \"where\",\n      \"instructions\": \"Where is the logo?\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/decisions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "decisions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
