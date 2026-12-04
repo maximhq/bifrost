@@ -1807,6 +1807,19 @@
                 ]
               },
               {
+                "group": "User Provisioning",
+                "expanded": false,
+                "pages": [
+                  "GET /api/scim/providers",
+                  "GET /api/scim/providers/{name}",
+                  "PUT /api/scim/providers/{name}",
+                  "POST /api/scim/provision/reconcile/preview",
+                  "POST /api/scim/provision/reconcile/preview/user",
+                  "POST /api/scim/provision/reconcile",
+                  "GET /api/scim/provision/jobs/{operation_id}"
+                ]
+              },
+              {
                 "group": "Audit Logs",
                 "expanded": false,
                 "pages": [

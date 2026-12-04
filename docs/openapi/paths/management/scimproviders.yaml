@@ -1,0 +1,436 @@
+scim-providers:
+  get:
+    operationId: listIdentityProviders
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `UserProvisioning:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: List identity providers
+    description: |
+      Returns every stored SSO / SCIM identity provider with its full
+      configuration, including its mapping rules. Secrets are never returned:
+      a literal secret comes back as `"[REDACTED]"`, and an env or vault
+      reference as `{"value": "[REDACTED]", "ref": "env.VAR", "type": "env"}`.
+      Role, access profile and project rules carry both the stored id and the
+      entity's current name.
+    tags:
+      - User Provisioning
+    security:
+      - ManagementBearerAuth: []
+    responses:
+      '200':
+        description: The stored providers
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/scimproviders.yaml#/IdentityProviderListResponse'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+scim-provider-by-name:
+  get:
+    operationId: getIdentityProvider
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `UserProvisioning:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get identity provider
+    description: |
+      Returns one identity provider with its full configuration, masked the
+      same way as [List identity providers](/api-reference/user-provisioning/list-identity-providers).
+      Returns `null` with status `200` when the provider has not been configured.
+    tags:
+      - User Provisioning
+    parameters:
+      - $ref: '#/_provider-parameters/name'
+    security:
+      - ManagementBearerAuth: []
+    responses:
+      '200':
+        description: The provider, or `null` when it has not been configured
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/scimproviders.yaml#/IdentityProvider'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+  put:
+    operationId: updateIdentityProvider
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `UserProvisioning:Update` | RBAC role or API key scope |
+        | `UserProvisioning:Create` | Also needed when the body asks for a `reconcile` |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Update identity provider
+    description: |
+      Replaces an existing identity provider's configuration. Fields left out
+      of `config` are removed, so read the provider first, change what you
+      need, and send the whole configuration back.
+
+      - **`enabled`**: send `true` to keep the provider active. A missing value
+        counts as `false` and disables it.
+      - **Secrets**: a masked value sent back as GET returned it keeps the
+        stored secret. An env or vault reference is saved as the reference and
+        read from the environment when the configuration loads; its `value` is
+        ignored.
+      - **`provisioningToken`**: when left out, or sent back masked, the stored
+        token is kept.
+      - **`claimScimAttributes`**: a save with this map empty or missing turns
+        SCIM provisioning off and deletes the stored provisioning token, so send
+        it back unchanged.
+      - **Mapping rules**: role and access profile rules may name their target
+        by id, by name, or both; the id wins. A rule naming a role, access
+        profile or project that does not exist is not saved, and the response
+        lists it under `skipped_mappings`. Team and business unit rules name
+        their target by name.
+
+      The change applies to running nodes without a restart unless
+      `restart_required` is `true`, for example when the provider is enabled or
+      disabled. When `config.json` is the configuration source of truth and
+      declares `scim_config`, a later change to that section replaces the
+      stored provider at the next start; see
+      [User provisioning](/enterprise/user-provisioning#managing-the-provider-through-the-api).
+    tags:
+      - User Provisioning
+    parameters:
+      - $ref: '#/_provider-parameters/name'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/scimproviders.yaml#/UpdateIdentityProviderRequest'
+          example:
+            enabled: true
+            config:
+              tenantId: 00000000-0000-0000-0000-000000000000
+              clientId: 11111111-1111-1111-1111-111111111111
+              clientSecret:
+                value: '[REDACTED]'
+                ref: env.ENTRA_CLIENT_SECRET
+                type: env
+              claimScimAttributes:
+                groups:
+                  attributeType: group
+              attributeRoleMappings:
+                - attribute: groups
+                  value: platform-admins
+                  roleId: 2
+                  role: Admin
+              attributeTeamMappings:
+                - attribute: groups
+                  value: team-${*}
+                  team: ${*}
+              attributeAccessProfileMappings:
+                - attribute: groups
+                  value: ml-engineers
+                  accessProfile: ML Engineering
+    security:
+      - ManagementBearerAuth: []
+    responses:
+      '200':
+        description: Provider saved
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/scimproviders.yaml#/UpdateIdentityProviderResponse'
+      '400':
+        description: |
+          The body is invalid, the provider name is unknown or differs from the
+          path, or the rules conflict (for example a SCIM rule whose claim is
+          not declared in `claimScimAttributes`).
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '404':
+        description: The provider has not been configured. Create it from the dashboard first.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+_provider-parameters:
+  name:
+    name: name
+    in: path
+    required: true
+    description: >-
+      Identity provider key, for example `okta`, `entra`, `keycloak`, `google`,
+      `auth0`, `zitadel`, `sailpoint` or `generic`. Matched case-insensitively.
+    schema:
+      type: string
+
+scim-reconcile-preview:
+  post:
+    operationId: previewIdentityReconcile
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `UserProvisioning:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Preview identity reconcile
+    description: |
+      Shows what a reconcile would change for existing users under the enabled
+      provider's rules, without writing anything: role, teams, business units,
+      access profiles and projects. Send a `config` to preview unsaved rules.
+
+      The preview scans a bounded sample so it answers quickly on a large
+      directory; `scan_complete` says whether it saw every user. Pass its
+      `rules_fingerprint` to [Start identity reconcile](/api-reference/user-provisioning/start-identity-reconcile)
+      so the job is refused if the rules change in between.
+    tags:
+      - User Provisioning
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/scimproviders.yaml#/ReconcilePreviewRequest'
+          example:
+            missing_data: keep
+    security:
+      - ManagementBearerAuth: []
+    responses:
+      '200':
+        description: The preview
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/scimproviders.yaml#/ReconcilePreviewResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '404':
+        description: No identity provider is enabled.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+scim-reconcile-preview-user:
+  post:
+    operationId: previewIdentityReconcileUser
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `UserProvisioning:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Preview identity reconcile for a user
+    description: |
+      Shows exactly what a reconcile would change for one user, under the
+      saved rules or the unsaved `config` in the body. Writes nothing.
+    tags:
+      - User Provisioning
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/scimproviders.yaml#/ReconcileUserPreviewRequest'
+    security:
+      - ManagementBearerAuth: []
+    responses:
+      '200':
+        description: The user's plan
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/scimproviders.yaml#/ReconcileUserPreviewResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '404':
+        description: No identity provider is enabled, or no user has that id.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+scim-reconcile:
+  post:
+    operationId: startIdentityReconcile
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `UserProvisioning:Create` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Start identity reconcile
+    description: |
+      Starts a background job that applies the enabled provider's current
+      rules to existing users, so a rule edit reaches people who are not
+      signing in or being pushed by SCIM. Answers at once with an
+      `operation_id`; follow the job with
+      [Get provisioning job status](/api-reference/user-provisioning/get-provisioning-job-status).
+
+      Leave out `user_ids` to reconcile the whole directory. `missing_data`
+      defaults to `remove`: a user with no value for an attribute a rule reads
+      loses what the rules granted. Send `keep` to leave it in place.
+    tags:
+      - User Provisioning
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: '../../schemas/management/scimproviders.yaml#/ReconcileRequest'
+          example:
+            rules_fingerprint: 9f2c4e1a
+            missing_data: keep
+    security:
+      - ManagementBearerAuth: []
+    responses:
+      '200':
+        description: Job started
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/scimproviders.yaml#/ReconcileStartedResponse'
+      '400':
+        $ref: '../../openapi.yaml#/components/responses/BadRequest'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '404':
+        description: No identity provider is enabled.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '409':
+        description: The rules changed since the preview named by `rules_fingerprint`. Run a new preview.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'
+
+scim-provision-job:
+  get:
+    operationId: getProvisioningJobStatus
+    x-mint:
+      metadata:
+        tag: Enterprise
+      content: |
+        <Note>
+          This endpoint is available in [Bifrost Enterprise](https://www.getmaxim.ai/bifrost/enterprise) only.
+        </Note>
+
+        **Required Permissions**
+
+        | Permission | Granted via |
+        | --- | --- |
+        | `UserProvisioning:View` | RBAC role or API key scope |
+
+        [How permissions work](/api/procuring-api-keys#required-permissions)
+    summary: Get provisioning job status
+    description: |
+      Returns the status and progress of a provisioning job: a reconcile, a
+      directory sync or a user import. Poll it until `status` is `completed`,
+      `failed` or `cancelled`.
+    tags:
+      - User Provisioning
+    parameters:
+      - name: operation_id
+        in: path
+        required: true
+        description: The `operation_id` returned when the job started.
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+    responses:
+      '200':
+        description: The job's status
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/management/scimproviders.yaml#/ProvisioningJobStatusResponse'
+      '403':
+        $ref: '../../openapi.yaml#/components/responses/Forbidden'
+      '404':
+        description: No provisioning job has that id.
+        content:
+          application/json:
+            schema:
+              $ref: '../../schemas/inference/common.yaml#/BifrostError'
+      '500':
+        $ref: '../../openapi.yaml#/components/responses/InternalError'

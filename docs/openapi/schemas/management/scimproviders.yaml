@@ -1,0 +1,485 @@
+# Schemas for SCIM identity provider configuration and identity reconcile (Enterprise).
+
+IdentityProviderSecret:
+  description: |
+    A secret in the provider config. Send a literal string, an env or vault
+    reference (`"env.VAR"`, or `{"type": "env", "ref": "env.VAR"}`), or the
+    masked value a GET returned to keep the stored secret. Responses never
+    return the secret: a literal comes back as `"[REDACTED]"` and a reference
+    as `{"value": "[REDACTED]", "ref": "env.VAR", "type": "env"}`.
+  oneOf:
+    - type: string
+    - type: object
+      properties:
+        value:
+          type: string
+          description: The literal value, or `[REDACTED]` in a response. Ignored for env and vault references.
+        ref:
+          type: string
+          description: The reference, for example `env.ENTRA_CLIENT_SECRET` or `vault.path/to/secret`.
+        type:
+          type: string
+          enum:
+            - env
+            - vault
+            - plain_text
+
+IdentityProviderRoleRule:
+  type: object
+  description: |
+    Maps a claim value to a role. Name the role by `roleId`, by `role` (matched
+    case-insensitively), or both. When `roleId` is set it wins and `role` is
+    replaced with the role's current name.
+  required:
+    - attribute
+    - value
+  properties:
+    attribute:
+      type: string
+      description: The claim or SCIM attribute to read, for example `groups`.
+    value:
+      type: string
+      description: The value to match. `${*}` matches any text.
+    roleId:
+      type: integer
+      description: The role's id. A rule whose id does not exist is not saved, even when `role` names a role that does.
+    role:
+      type: string
+      description: The role's name.
+
+IdentityProviderTeamRule:
+  type: object
+  description: Maps a claim value to a team, by team name. All matching rules apply.
+  required:
+    - attribute
+    - value
+    - team
+  properties:
+    attribute:
+      type: string
+    value:
+      type: string
+    team:
+      type: string
+
+IdentityProviderBusinessUnitRule:
+  type: object
+  description: Maps a claim value to a business unit, by name. All matching rules apply.
+  required:
+    - attribute
+    - value
+    - business_unit
+  properties:
+    attribute:
+      type: string
+    value:
+      type: string
+    business_unit:
+      type: string
+
+IdentityProviderAccessProfileRule:
+  type: object
+  description: |
+    Maps a claim value to an access profile. Name the profile by
+    `accessProfileId`, by `accessProfile` (matched case-insensitively), or
+    both; when the id is set it wins.
+  required:
+    - attribute
+    - value
+  properties:
+    attribute:
+      type: string
+    value:
+      type: string
+    accessProfileId:
+      type: integer
+      description: The access profile's id. A rule whose id does not exist is not saved.
+    accessProfile:
+      type: string
+
+IdentityProviderConfig:
+  type: object
+  description: |
+    The provider's configuration. Provider-specific connection fields (tenant
+    ID, client ID, issuer URL and so on) are listed in each identity provider's
+    setup guide; the fields below are the ones shared by every provider. Fields
+    this schema does not list are kept as sent.
+  additionalProperties: true
+  properties:
+    clientSecret:
+      $ref: '#/IdentityProviderSecret'
+    provisioningToken:
+      $ref: '#/IdentityProviderSecret'
+    claimScimAttributes:
+      type: object
+      additionalProperties: true
+      description: |
+        Claim name -> `{attributeType, attributeValue}`. A non-empty map turns
+        SCIM provisioning on. Saving the provider with this map empty or
+        missing turns SCIM provisioning off and deletes the stored
+        provisioning token.
+    attributeRoleMappings:
+      type: array
+      items:
+        $ref: '#/IdentityProviderRoleRule'
+    attributeTeamMappings:
+      type: array
+      items:
+        $ref: '#/IdentityProviderTeamRule'
+    attributeBusinessUnitMappings:
+      type: array
+      items:
+        $ref: '#/IdentityProviderBusinessUnitRule'
+    attributeAccessProfileMappings:
+      type: array
+      items:
+        $ref: '#/IdentityProviderAccessProfileRule'
+    attributeProjectMappings:
+      type: array
+      description: Project rules. See [Replace identity provider project rules](/api-reference/projects/replace-identity-provider-project-rules).
+      items:
+        $ref: './projects.yaml#/IdentityProviderProjectRule'
+
+IdentityProvider:
+  type: object
+  properties:
+    id:
+      type: integer
+    name:
+      type: string
+      description: The provider key, for example `entra`.
+    enabled:
+      type: boolean
+      description: Whether this is the active sign-in provider. At most one provider is enabled.
+    config:
+      $ref: '#/IdentityProviderConfig'
+    created_at:
+      type: string
+      format: date-time
+    updated_at:
+      type: string
+      format: date-time
+
+IdentityProviderListResponse:
+  type: object
+  required:
+    - providers
+  properties:
+    providers:
+      type: array
+      items:
+        $ref: '#/IdentityProvider'
+
+UpdateIdentityProviderRequest:
+  type: object
+  required:
+    - enabled
+    - config
+  properties:
+    name:
+      type: string
+      description: Optional. When sent it must match the provider in the path.
+    enabled:
+      type: boolean
+      description: |
+        Send `true` to keep the provider active. A missing value counts as
+        `false` and disables the provider.
+    config:
+      $ref: '#/IdentityProviderConfig'
+    reconcile:
+      type: object
+      description: |
+        Optional. Starts a reconcile once the saved rules are live. Needs
+        `UserProvisioning:Create` as well. Only starts when the provider was
+        already enabled and the save needs no restart; otherwise the response's
+        `reconcile.error` says why it did not start.
+      properties:
+        action:
+          type: string
+          enum:
+            - skip
+            - reconcile
+        missing_data:
+          $ref: '#/ReconcileMissingData'
+        rules_fingerprint:
+          type: string
+          description: |
+            The `rules_fingerprint` of a preview of these rules. When set, a
+            save whose rules differ from the previewed ones is refused before
+            anything is written.
+
+IdentityProviderSkippedRule:
+  type: object
+  description: A rule that was not saved because the role, access profile or project it names does not exist.
+  properties:
+    list:
+      type: string
+      description: The rule list, for example `attributeRoleMappings`.
+    attribute:
+      type: string
+    value:
+      type: string
+    target:
+      type: string
+      description: The id or name the rule named, empty when it named none.
+    reason:
+      type: string
+
+UpdateIdentityProviderResponse:
+  type: object
+  properties:
+    message:
+      type: string
+      example: Provider updated
+    provider:
+      $ref: '#/IdentityProvider'
+    restart_required:
+      type: boolean
+      description: True when the change applies only after a restart, for example when the provider was enabled or disabled.
+    skipped_mappings:
+      type: array
+      description: Rules that were not saved. Present only when at least one was dropped.
+      items:
+        $ref: '#/IdentityProviderSkippedRule'
+    reconcile:
+      type: object
+      description: Present when the request asked for a reconcile.
+      properties:
+        operation_id:
+          type: string
+        mode:
+          $ref: '#/ReconcileMode'
+        missing_data:
+          $ref: '#/ReconcileMissingData'
+        error:
+          type: string
+          description: Why no reconcile started. The save itself still stands.
+
+ReconcileMissingData:
+  type: string
+  description: |
+    What happens to a user who has no value for an attribute a rule reads.
+    `remove` (the default) removes the memberships and access that rules
+    granted them; `keep` leaves them in place.
+  enum:
+    - remove
+    - keep
+  default: remove
+
+ReconcileMode:
+  type: string
+  description: |
+    What the reconcile replays: `scim` replays stored SCIM profiles when SCIM
+    provisioning is on, `claims` replays the claims stored at each user's last
+    sign-in.
+  enum:
+    - scim
+    - claims
+
+ReconcileEntityRef:
+  type: object
+  properties:
+    id:
+      type: string
+    name:
+      type: string
+    new:
+      type: boolean
+      description: True for a team or business unit the reconcile would create.
+
+ReconcileMembershipChange:
+  type: object
+  properties:
+    added:
+      type: array
+      items:
+        $ref: '#/ReconcileEntityRef'
+    removed:
+      type: array
+      items:
+        $ref: '#/ReconcileEntityRef'
+    adopted:
+      type: array
+      description: Memberships the user keeps, which move under the rules so a later rule change can remove them.
+      items:
+        $ref: '#/ReconcileEntityRef'
+
+ReconcileUserPlan:
+  type: object
+  description: What a reconcile would change for one user.
+  properties:
+    user_id:
+      type: string
+    email:
+      type: string
+    name:
+      type: string
+    outcome:
+      type: string
+      description: '`reconciled`, or why the user is skipped (for example `skipped_no_claims`).'
+    changed:
+      type: boolean
+    role:
+      type: object
+      properties:
+        from:
+          $ref: '#/ReconcileEntityRef'
+        to:
+          $ref: '#/ReconcileEntityRef'
+    teams:
+      $ref: '#/ReconcileMembershipChange'
+    business_units:
+      $ref: '#/ReconcileMembershipChange'
+    access_profiles:
+      type: object
+      properties:
+        added:
+          type: array
+          items:
+            $ref: '#/ReconcileEntityRef'
+        removed:
+          type: array
+          items:
+            $ref: '#/ReconcileEntityRef'
+    projects:
+      $ref: '#/ReconcileMembershipChange'
+    notes:
+      type: array
+      items:
+        type: string
+    reason:
+      type: string
+      description: Why the user is skipped or kept.
+    keys_removed:
+      type: boolean
+      description: True when the user loses every access profile, and with it their managed virtual keys.
+
+ReconcilePreviewRequest:
+  type: object
+  properties:
+    missing_data:
+      $ref: '#/ReconcileMissingData'
+    config:
+      type: object
+      additionalProperties: true
+      description: |
+        Optional unsaved provider config. When sent, the preview evaluates
+        these rules instead of the saved ones, so you can preview an edit
+        before saving it.
+
+ReconcilePreviewResponse:
+  type: object
+  properties:
+    mode:
+      $ref: '#/ReconcileMode'
+    missing_data:
+      $ref: '#/ReconcileMissingData'
+    rules_fingerprint:
+      type: string
+      description: Identifies the rules this preview evaluated. Pass it to the reconcile so it is refused if the rules change in between.
+    scan_complete:
+      type: boolean
+      description: |
+        False when the preview stopped after a sample. The counts then cover
+        only the users scanned; the reconcile itself evaluates every user.
+    scanned:
+      type: integer
+    changed:
+      type: integer
+    skipped:
+      type: integer
+    kept:
+      type: integer
+    users:
+      type: array
+      description: Users the reconcile would change, up to a cap.
+      items:
+        $ref: '#/ReconcileUserPlan'
+    truncated:
+      type: boolean
+      description: True when `users` stops short of every changed user.
+    changed_user_ids:
+      type: array
+      description: Every changed user found by the scan.
+      items:
+        type: string
+    sync_available:
+      type: boolean
+      description: True when a directory sync can run for this provider.
+    sync_recommended:
+      type: boolean
+      description: True when a directory sync should run first, because it re-reads users from the identity provider.
+
+ReconcileUserPreviewRequest:
+  type: object
+  required:
+    - user_id
+  properties:
+    user_id:
+      type: string
+    missing_data:
+      $ref: '#/ReconcileMissingData'
+    config:
+      type: object
+      additionalProperties: true
+      description: Optional unsaved provider config to evaluate instead of the saved one.
+
+ReconcileUserPreviewResponse:
+  type: object
+  properties:
+    mode:
+      $ref: '#/ReconcileMode'
+    plan:
+      $ref: '#/ReconcileUserPlan'
+
+ReconcileRequest:
+  type: object
+  properties:
+    user_ids:
+      type: array
+      maxItems: 10000
+      description: |
+        Limits the job to these users, typically a preview's
+        `changed_user_ids`. Leave it out to reconcile the whole directory. An
+        empty list or `null` is refused rather than widened to everyone.
+      items:
+        type: string
+    rules_fingerprint:
+      type: string
+      description: A preview's `rules_fingerprint`. When set, the job is refused with `409` if the rules changed since that preview.
+    missing_data:
+      $ref: '#/ReconcileMissingData'
+
+ReconcileStartedResponse:
+  type: object
+  properties:
+    operation_id:
+      type: string
+      description: Pass it to `GET /api/scim/provision/jobs/{operation_id}` to follow the job.
+    status:
+      type: string
+      example: started
+    mode:
+      $ref: '#/ReconcileMode'
+    missing_data:
+      $ref: '#/ReconcileMissingData'
+    user_count:
+      type: integer
+      description: Present when `user_ids` was sent.
+
+ProvisioningJobStatusResponse:
+  type: object
+  properties:
+    operation_id:
+      type: string
+    kind:
+      type: string
+      description: The job type, for example the reconcile, a directory sync or a user import.
+    status:
+      $ref: './sidekiq.yaml#/SidekiqJobStatus'
+    last_error:
+      type: string
+    metadata:
+      type: object
+      additionalProperties: true
+      description: Progress and results. Its fields depend on the job type.

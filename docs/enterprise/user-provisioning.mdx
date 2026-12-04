@@ -173,6 +173,26 @@ Project rules (`attributeProjectMappings`) can also be read and replaced on thei
 
 Rules are stored the same way a provider config save stores them: a rule naming a project that does not exist is not saved, and the response lists it under `skipped_mappings`. With SCIM Provisioning on, each rule's `attribute` must already be declared in [`claimScimAttributes`](#claimscimattributes-field), which says whether the claim arrives as a user attribute or a group; otherwise the request is refused with `400` and nothing is saved. Memberships change at each SCIM push, when you run a reconcile, and at each user's next sign-in unless `claimsSyncMode` is `scim`, which ignores sign-in claims.
 
+### Managing the provider through the API
+
+To manage every mapping list from a pipeline, read the provider, change it, and write the whole configuration back:
+
+1. [`GET /api/scim/providers/{name}`](/api-reference/user-provisioning/get-identity-provider) returns the provider with its full `config` (`UserProvisioning:View`). Secrets come back masked.
+2. [`PUT /api/scim/providers/{name}`](/api-reference/user-provisioning/update-identity-provider) with `{ "enabled": true, "config": { ... } }` replaces the configuration (`UserProvisioning:Update`). Fields left out of `config` are removed. A missing `enabled` counts as `false` and disables the provider.
+3. Check `skipped_mappings` in the response. It lists every rule that was not saved because its role, access profile or project does not exist.
+
+Keep these in the body you send back:
+
+- **Secrets as GET returned them.** A masked value keeps the stored secret. An env or vault reference stays a reference.
+- **`claimScimAttributes` unchanged.** Saving it empty turns SCIM Provisioning off and deletes the provisioning token. A `provisioningToken` left out of the body is kept.
+- **Role and access profile rules by id where you can.** `roleId` and `accessProfileId` win over the name, so the rule survives a rename. Team and business unit rules use names.
+
+To apply edited rules to existing users, preview with [`POST /api/scim/provision/reconcile/preview`](/api-reference/user-provisioning/preview-identity-reconcile), then start the job with [`POST /api/scim/provision/reconcile`](/api-reference/user-provisioning/start-identity-reconcile), passing the preview's `rules_fingerprint`. Both need `UserProvisioning:Create`. `missing_data` defaults to `remove`, which takes away what the rules granted from users who lack a mapped attribute; send `keep` to leave it.
+
+<Warning>
+  With `config.json` as the configuration source of truth, keep `scim_config` out of `config.json` entirely when you manage the provider through the API. If `scim_config` is present and differs from the version last applied, including when it is first added, the next start replaces the stored provider with it, including rules saved through the API. An unchanged `scim_config` leaves the stored provider as it is. `"scim_config": null` and `"scim_config": {}` count as present and delete the stored provider at the next start.
+</Warning>
+
 ---
 
 ## Environment variable support
