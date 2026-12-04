@@ -1181,6 +1181,8 @@
 			"enableOverheadBreakdown": "Activer la décomposition de la surcharge",
 			"metricsEndpoint": "Point de terminaison des métriques",
 			"metricsHeadersHelp": "Envoyé uniquement au point de terminaison des métriques, en plus des en-têtes communs (par ex. un nom de table Databricks).",
+			"customLabels": "Libellés personnalisés",
+			"customLabelsHelp": "Liste de noms de libellés, séparés par des virgules, à ajouter à chaque métrique. Chaque libellé prend sa valeur dans l'en-tête de requête x-bf-dim-* correspondant ou dans une valeur qu'un plugin définit sur la requête.",
 			"pushInterval": "Intervalle d’envoi (secondes)",
 			"pushIntervalHelp": "Fréquence d’envoi des métriques (1-300 secondes)",
 			"exportRawPayloads": "Exporter les charges utiles brutes",

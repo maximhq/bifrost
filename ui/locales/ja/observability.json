@@ -1174,6 +1174,8 @@
 			"enableOverheadBreakdown": "オーバーヘッドの内訳を有効にする",
 			"metricsEndpoint": "メトリクス エンドポイント",
 			"metricsHeadersHelp": "共通のヘッダー（例：Databricksテーブル名）に加えて、メトリクスエンドポイントのみに送信されます。",
+			"customLabels": "カスタムラベル",
+			"customLabelsHelp": "すべてのメトリクスに追加するラベル名のカンマ区切りリスト。各ラベルの値は、対応する x-bf-dim-* リクエストヘッダー、またはプラグインがリクエストに設定した値から取得されます。",
 			"pushInterval": "プッシュ間隔（秒）",
 			"pushIntervalHelp": "メトリクスをプッシュする頻度（1～300秒）",
 			"exportRawPayloads": "生のペイロードをエクスポート",

@@ -1181,6 +1181,8 @@
 			"enableOverheadBreakdown": "Activar a desagregação das despesas gerais",
 			"metricsEndpoint": "Ponto Final Métrico",
 			"metricsHeadersHelp": "Enviado apenas para o endpoint das métricas, além dos cabeçalhos comuns (p. ex., um nome de tabela de .",
+			"customLabels": "Rótulos personalizados",
+			"customLabelsHelp": "Lista separada por vírgulas de nomes de rótulos a adicionar a cada métrica. Cada rótulo obtém seu valor do cabeçalho de requisição x-bf-dim-* correspondente ou de um valor que um plugin define na requisição.",
 			"pushInterval": "Intervalo de empurrar (segundos)",
 			"pushIntervalHelp": "Com que frequência empurrar métricas (1-300 segundos)",
 			"exportRawPayloads": "Exportar payloads em bruto",
