@@ -96,6 +96,9 @@ const PROVIDERS = {
       bedrock_key_config: { access_key: "env.AWS_ACCESS_KEY_ID", secret_key: "env.AWS_SECRET_ACCESS_KEY", region: "env.AWS_REGION" },
     },
   },
+  // Dagon: standard-only (not a custom provider base type); key value via env.
+  // altModel is a namespaced id, so "dagon/<org>/<model>" splits only on the provider.
+  dagon: { base: "dagon", standardOnly: true, env: "DAGON_API_KEY", model: "abliterated-model", altModel: "arcium-blackthorn/qwen3.8-27b-bllm" },
 };
 const DEFAULT_PROVIDER = "openai";
 
@@ -975,6 +978,52 @@ const SCENARIOS = [
     steps: [
       { type: "addProvider", providerKind: "standard", providerType: "gemini", keys: [key({ id: "kg", models: ["*"] })] },
       { type: "route", model: PROVIDERS.gemini.model, useVk: false, expectStatus: 200, expectKeyId: "kg", label: "gemini provider routes gemini model (200)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "route-dagon-key-selection",
+    title: "Dagon routes plain and namespaced models through the key gate",
+    description:
+      "A standard dagon provider with two keys, k1 allowing only the namespaced model and k2 only the plain one. " +
+      "Each model routes to the key that allows it, the namespaced id keeps its own slash after the provider prefix, " +
+      "and a model blacklisted on the only wildcard key is refused at key selection. Serial-only (global standard provider).",
+    steps: [
+      { type: "addProvider", providerType: "dagon", keys: [key({ id: "kd1", models: [PROVIDERS.dagon.altModel] }), key({ id: "kd2", models: [PROVIDERS.dagon.model] })] },
+      { type: "route", model: PROVIDERS.dagon.model, useVk: false, expectStatus: 200, expectKeyId: "kd2", expectHeaderProviderRef: "self", label: "plain dagon model routes via the key that allows it (200)" },
+      { type: "route", model: PROVIDERS.dagon.altModel, useVk: false, expectStatus: 200, expectKeyId: "kd1", label: "namespaced dagon model routes via the key that allows it (200)" },
+      { type: "updateKey", key: key({ id: "kd2", models: ["*"], blacklisted: [PROVIDERS.dagon.model] }), label: "kd2 allows all but blacklists the plain model" },
+      { type: "route", model: PROVIDERS.dagon.model, useVk: false, expectStatus: 400, expectErrorSubstr: "no keys found that support model", label: "blacklisted dagon model refused by key gate (400)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "route-dagon-messages-alias",
+    title: "Dagon alias with use_anthropic_endpoints resolves and routes; the Anthropic route serves Dagon",
+    description:
+      "A standard dagon key aliases a run-scoped name to abliterated-model with use_anthropic_endpoints on, so the request goes " +
+      "through Dagon's Messages surface. /v1 resolves the alias (routing_info.resolved_key_alias) to the same key, and the " +
+      "Anthropic SDK route answers a dagon/ model in the Messages shape with the dagon routing header. Serial-only (global standard provider).",
+    steps: [
+      {
+        type: "addProvider",
+        providerType: "dagon",
+        keys: [key({ id: "kdm", models: ["*"], aliases: { "catwiring-dagon-msg-{{run_id}}": { model_id: PROVIDERS.dagon.model, use_anthropic_endpoints: true } } })],
+      },
+      { type: "route", model: "catwiring-dagon-msg-{{run_id}}", useVk: false, expectStatus: 200, expectKeyId: "kdm", expectResolvedModelId: PROVIDERS.dagon.model, label: "Messages alias resolves to abliterated-model (200)" },
+      { type: "route", model: PROVIDERS.dagon.model, endpoint: "anthropic", useVk: false, expectStatus: 200, expectHeaderProviderRef: "self", label: "/anthropic route serves a dagon model (200)" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "route-dagon-vk-allow-list",
+    title: "VK allow-list on Dagon serves the listed model and refuses the other",
+    description: "A VK over the standard dagon provider allows only abliterated-model: it routes through the VK and the namespaced model is refused by governance with 403 model_blocked. Serial-only (global standard provider).",
+    steps: [
+      { type: "addProvider", providerType: "dagon", keys: [key({ id: "kdv", models: ["*"] })] },
+      { type: "createVK", providerConfigs: [vkProvider({ allowedModels: [PROVIDERS.dagon.model] })] },
+      { type: "route", model: PROVIDERS.dagon.model, expectStatus: 200, expectKeyId: "kdv", label: "allow-listed dagon model routes through the VK (200)" },
+      { type: "route", model: PROVIDERS.dagon.altModel, expectStatus: 403, expectErrorType: "model_blocked", expectErrorSubstr: "is not allowed", label: "unlisted dagon model refused (403 model_blocked)" },
       { type: "cleanup" },
     ],
   },

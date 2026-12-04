@@ -903,7 +903,9 @@ hook → read endpoint**: the wiring that keeps the model catalog (`/api/models`
 management API. Each scenario stands up an isolated custom provider backed by a
 real upstream, drives a sequence of mutations, and asserts the catalog reflects each one.
 
-What it covers, one scenario per contract, each run once for OpenAI, Anthropic and Gemini:
+What it covers, one scenario per contract, each run once for OpenAI, Anthropic, Gemini and Dagon
+(Dagon is a standard-only provider, so its scenarios use the global `dagon` provider one after
+another, and it skips the base models contract because its models have no datasheet rows):
 
 - **Add provider + key**: a gated key surfaces its allowed model.
 - **Update key model set**: changing a key's allow-list re-gates the catalog.
@@ -936,9 +938,11 @@ Requirements:
 - With `--binary`, a built `bifrost-http`. Without it, Bifrost running at
   `$BIFROST_BASE_URL`, else `{{base_url}}` (default `http://localhost:8080`), ideally
   against a clean config store so no pre-existing `catwiring-*` providers linger.
-- The server's environment needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and
-  `GEMINI_API_KEY`: the collection's keys use `env.<NAME>` values, which Bifrost
+- The server's environment needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+  `GEMINI_API_KEY` and `DAGON_API_KEY`: the collection's keys use `env.<NAME>` values, which Bifrost
   resolves from its own process environment, so the runner forwards no credentials.
+  The Dagon scenarios create the global `dagon` provider, so run against a server
+  that has none configured (`--binary` boots one).
 
 Notes:
 
@@ -977,7 +981,7 @@ asserts nothing about routing; each routing request after it is sent once and
 judged once, so a route that only shows up on a retry fails.
 
 Some scenarios create the global standard providers (openai, anthropic, gemini,
-azure, bedrock, vertex), so run it against a server nothing else has configured. `--binary` boots
+azure, bedrock, vertex, dagon), so run it against a server nothing else has configured. `--binary` boots
 one (no providers, sqlite stores in a throwaway app dir) and stops it afterwards;
 CI runs it this way from `.github/workflows/scripts/test-api-integrations.sh`.
 
@@ -989,7 +993,7 @@ node runners/build-routing-wiring.mjs                                           
 It calls real providers through `env.<NAME>` keys, so the server's environment
 needs `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `AZURE_API_KEY` and
 `AZURE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`,
-and `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`. Both wiring collections send the
+`VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS`, and `DAGON_API_KEY`. Both wiring collections send the
 setup token on `/api` calls (`BIFROST_SETUP_TOKEN`, default
 `bifrost-e2e-setup-token`), which a server with a setup token and no admin requires.
 

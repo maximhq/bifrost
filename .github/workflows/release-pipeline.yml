@@ -2228,6 +2228,7 @@ jobs:
             ark.ap-southeast.bytepluses.com:443
             inference.baseten.co:443
             llm.kimchi.dev:443
+            inference.dagon.so:443
             api.cohere.ai:443
             api.deepseek.com:443
             api.elevenlabs.io:443
@@ -2382,6 +2383,7 @@ jobs:
           NEBIUS_API_KEY: ${{ secrets.NEBIUS_API_KEY }}
           RUNWAY_API_KEY: ${{ secrets.RUNWAY_API_KEY }}
           MACHGEN_API_KEY: ${{ secrets.MACHGEN_API_KEY }}
+          DAGON_API_KEY: ${{ secrets.DAGON_API_KEY }}
         run: |
           chmod +x ./.github/workflows/scripts/test-api-integrations.sh
           ./.github/workflows/scripts/test-api-integrations.sh
