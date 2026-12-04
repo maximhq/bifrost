@@ -668,6 +668,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "네트워크 오류: 서버에 연결할 수 없어요",
+		"savedNotApplied": "변경 사항이 저장되었지만 이 서버에 아직 로드되지 않았어요. 서버가 로드하거나 서버가 재시작되면 적용돼요.",
 		"unexpected": "예기치 않은 오류가 발생했어요",
 		"requestTimeout": "요청 시간이 초과됐어요",
 		"network": "네트워크 오류"

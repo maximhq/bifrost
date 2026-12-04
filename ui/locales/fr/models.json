@@ -1335,8 +1335,8 @@
 		"rotateGraceNote": "Les anciennes clés restent valides jusqu’au {{date}}.",
 		"rotatedBulkPartial": "{{count}} clés virtuelles renouvelées. {{failed}} échec(s).{{graceNote}}",
 		"rotatedBulk": "{{count}} clés virtuelles renouvelées.{{graceNote}}",
-		"rotatedBulkNotLoaded": "Clés enregistrées mais peut-être non chargées : {{notLoaded}}. Les anciennes valeurs peuvent encore fonctionner jusqu’à ce que vous enregistriez à nouveau chaque clé ou redémarriez Bifrost.",
-		"rotatedNotLoaded": "Clé virtuelle renouvelée, mais la nouvelle valeur n’est peut-être pas chargée. L’ancienne valeur peut encore fonctionner jusqu’à ce que vous enregistriez à nouveau la clé ou redémarriez Bifrost.",
+		"rotatedBulkNotLoaded": "Clés enregistrées mais peut-être non chargées : {{notLoaded}}. Les anciennes valeurs peuvent encore fonctionner jusqu’à ce que chaque clé soit enregistrée avec une modification ou que Bifrost redémarre.",
+		"rotatedNotLoaded": "Clé virtuelle renouvelée, mais la nouvelle valeur n’est peut-être pas chargée. L’ancienne valeur peut encore fonctionner jusqu’à ce que la clé soit enregistrée avec une modification ou que Bifrost redémarre.",
 		"filtersApplied": "Filtres appliqués :",
 		"filterSearch": "recherche « {{query}} »",
 		"filterCustomer": "filtre client",
@@ -1381,7 +1381,22 @@
 		"relayAccess": "Accès aux relais",
 		"noRelaysGranted": "Aucun relais autorisé",
 		"managedByProfileToggleHint": "Cette clé virtuelle est gérée par un profil d'accès. Activez-la ou désactivez-la depuis le profil.",
-		"noUpdatePermission": "Vous n'avez pas l'autorisation de modifier les clés virtuelles."
+		"noUpdatePermission": "Vous n'avez pas l'autorisation de modifier les clés virtuelles.",
+		"copyNameAria": "Copier le nom de {{name}}",
+		"nameCopied": "Nom de la clé copié",
+		"secretKey": {
+			"title": "Ceci est une clé secrète",
+			"warning": "Toute personne disposant de cette clé peut envoyer des requêtes imputées à son budget.",
+			"shareName": "Pour désigner cette clé, partagez son nom :",
+			"confirmCopy": "Copier la clé",
+			"confirmReveal": "Afficher la clé",
+			"cancel": "Annuler",
+			"copyAria": "Copier la clé secrète",
+			"revealAria": "Afficher la clé secrète",
+			"hideAria": "Masquer la clé secrète",
+			"auditFailedReveal": "Impossible d'afficher la clé. Réessayez.",
+			"auditFailedCopy": "Impossible de copier la clé. Réessayez."
+		}
 	},
 	"modelLimits": {
 		"title": "Budgets et limites",

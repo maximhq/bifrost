@@ -49,7 +49,7 @@ func TestClientMetadataDocument(t *testing.T) {
 			if tc.wantClientID == "" {
 				tc.wantClientID = tc.wantBase + oauthClientMetadataPath
 			}
-			h := NewOAuthHandler(newTestOAuthProvider(t, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), nil, &lib.Config{ClientConfig: clientConfig}, nil)
+			h := newMCPOAuthHandler(t, newTestOAuthProvider(t, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), &lib.Config{ClientConfig: clientConfig})
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.Header.SetHost(tc.host)
 			if tc.proto != "" {
@@ -83,7 +83,7 @@ func BenchmarkClientMetadataDocument(b *testing.B) {
 			if externalURL != "" {
 				clientConfig.MCPExternalClientURL = schemas.NewSecretVar(externalURL)
 			}
-			h := NewOAuthHandler(newTestOAuthProvider(b, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), nil, &lib.Config{ClientConfig: clientConfig}, nil)
+			h := newMCPOAuthHandler(b, newTestOAuthProvider(b, nil, bifrost.NewDefaultLogger(schemas.LogLevelError)), &lib.Config{ClientConfig: clientConfig})
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Request.Header.SetHost("gateway.example.com")
 			ctx.Request.SetRequestURI(oauthClientMetadataPath)
@@ -120,7 +120,7 @@ func TestHandleOAuthCallback_ChecksIssuer(t *testing.T) {
 			SetLogger(&mockLogger{})
 			store := newRealOAuth2Store(t)
 			provider := newTestOAuthProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
-			h := NewOAuthHandler(provider, nil, &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, OAuthProvider: provider}, nil)
+			h := newMCPOAuthHandler(t, provider, &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, OAuthProvider: provider})
 			ctx := bgCtx()
 			require.NoError(t, store.CreateOauthConfig(ctx, &tables.TableOauthConfig{
 				ID: "cfg-1", ClientID: schemas.NewSecretVar("client"), AuthorizeURL: issuer + "/authorize", TokenURL: "http://127.0.0.1:1/token",
@@ -194,7 +194,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		cfg, store, _ := newOAuthSignIn(t, false)
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code, signInDashboardSession(t, store))
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), code, signInDashboardSession(t, store))
 
 		assert.Equal(t, home+"&sign_in=connected&mcp_client_id=client-notes", location)
 	})
@@ -203,7 +203,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		cfg, store, _ := newOAuthSignIn(t, false)
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code, "")
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), code, "")
 
 		assert.Equal(t, home+"&sign_in=connected&mcp_client_id=client-notes", location)
 	})
@@ -212,7 +212,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		cfg, store, _ := newOAuthSignIn(t, false)
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state=state-1&error=access_denied", "")
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), "state=state-1&error=access_denied", "")
 
 		assert.Equal(t, home+"&sign_in=failed&mcp_client_id=client-notes&error="+url.QueryEscape("Authentication was denied or failed. Please try again."), location)
 	})
@@ -223,7 +223,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		cfg, store, _ := newOAuthSignIn(t, false)
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code, signInDashboardSession(t, store))
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), code, signInDashboardSession(t, store))
 
 		assert.Equal(t, "/bifrost"+home+"&sign_in=connected&mcp_client_id=client-notes", location)
 	})
@@ -233,7 +233,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 		manager := &signInMCPManager{verifyErr: errors.New("upstream unavailable")}
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, manager), code, signInDashboardSession(t, store))
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, manager), code, signInDashboardSession(t, store))
 
 		assert.Equal(t, home+"&sign_in=connected&mcp_client_id=client-notes&tools=pending&client=notes", location)
 	})
@@ -242,7 +242,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		cfg, store, _ := newOAuthSignIn(t, false)
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state=state-1&error=access_denied", signInDashboardSession(t, store))
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), "state=state-1&error=access_denied", signInDashboardSession(t, store))
 
 		assert.Equal(t, home+"&sign_in=failed&mcp_client_id=client-notes&error="+url.QueryEscape("Authentication was denied or failed. Please try again."), location)
 	})
@@ -262,7 +262,7 @@ func TestOAuthCallback_ReturnsToThePageTheSignInStartedFrom(t *testing.T) {
 		createUserOAuthFlow(t, store, "client-notes", "alice", "state-1")
 		setFlowOrigin(t, store, "state-1", tables.MCPOauthFlowOriginHome)
 
-		location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), code, signInDashboardSession(t, store))
+		location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), code, signInDashboardSession(t, store))
 
 		assert.Equal(t, home+"&sign_in=failed&mcp_client_id=client-notes&error="+url.QueryEscape("OAuth authentication failed. Please try again."), location)
 	})
@@ -292,7 +292,7 @@ func TestOAuthCallback_KeepsTheDefaultPageForAnUnknownOrigin(t *testing.T) {
 				cookie = signInDashboardSession(t, store)
 			}
 
-			location := callOAuthCallbackAs(t, NewOAuthHandler(cfg.OAuthProvider, nil, cfg, &signInMCPManager{}), "state=state-1&code=code-1", cookie)
+			location := callOAuthCallbackAs(t, newSignInOAuthHandler(t, cfg, &signInMCPManager{}), "state=state-1&code=code-1", cookie)
 
 			assert.Equal(t, tc.want, location)
 		})
