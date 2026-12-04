@@ -977,22 +977,32 @@ func TestClassifyURLSource(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name      string
-		url       string
-		anthropic bool
-		want      urlSourceDisposition
+		name string
+		url  string
+		// anthropic is the isAnthropicFamily argument; geminiFile adds
+		// allowYouTubeForward=true, i.e. a file block on a model that routes the
+		// Gemini request builder. Rows without either flag are the image-branch /
+		// MaaS-model view of the same classifier.
+		anthropic  bool
+		geminiFile bool
+		want       urlSourceDisposition
 	}{
-		{name: "https to gemini is fetched", url: "https://example.com/a.pdf", want: urlSourceFetchHTTP},
-		{name: "youtube watch video to gemini is forwarded", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", want: urlSourceForward},
-		{name: "short youtube video link to gemini is forwarded", url: "https://youtu.be/dQw4w9WgXcQ", want: urlSourceForward},
-		{name: "youtube non-video path to gemini is fetched", url: "https://www.youtube.com/robots.txt", want: urlSourceFetchHTTP},
-		{name: "youtube watch without video id to gemini is fetched", url: "https://www.youtube.com/watch", want: urlSourceFetchHTTP},
-		{name: "youtube lookalike to gemini is fetched", url: "https://youtube.com.evil.example/watch?v=dQw4w9WgXcQ", want: urlSourceFetchHTTP},
-		{name: "unsupported youtube video path to gemini is fetched", url: "https://www.youtube.com/shorts/dQw4w9WgXcQ", want: urlSourceFetchHTTP},
-		{name: "http youtube to gemini is fetched", url: "http://www.youtube.com/watch?v=dQw4w9WgXcQ", want: urlSourceFetchHTTP},
-		{name: "http to gemini is fetched", url: "http://example.com/a.pdf", want: urlSourceFetchHTTP},
-		{name: "gcs to gemini is forwarded", url: "gs://bucket/clip.mp4", want: urlSourceForward},
-		{name: "data uri to gemini is forwarded", url: "data:image/png;base64,iVBORw0KGgo=", want: urlSourceForward},
+		{name: "https to gemini is fetched", url: "https://example.com/a.pdf", geminiFile: true, want: urlSourceFetchHTTP},
+		{name: "youtube watch video to gemini is forwarded", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", geminiFile: true, want: urlSourceForwardYouTube},
+		{name: "short youtube video link to gemini is forwarded", url: "https://youtu.be/dQw4w9WgXcQ", geminiFile: true, want: urlSourceForwardYouTube},
+		{name: "youtube non-video path to gemini is fetched", url: "https://www.youtube.com/robots.txt", geminiFile: true, want: urlSourceFetchHTTP},
+		{name: "youtube watch without video id to gemini is fetched", url: "https://www.youtube.com/watch", geminiFile: true, want: urlSourceFetchHTTP},
+		{name: "youtube lookalike to gemini is fetched", url: "https://youtube.com.evil.example/watch?v=dQw4w9WgXcQ", geminiFile: true, want: urlSourceFetchHTTP},
+		{name: "unsupported youtube video path to gemini is fetched", url: "https://www.youtube.com/shorts/dQw4w9WgXcQ", geminiFile: true, want: urlSourceFetchHTTP},
+		{name: "http youtube to gemini is fetched", url: "http://www.youtube.com/watch?v=dQw4w9WgXcQ", geminiFile: true, want: urlSourceFetchHTTP},
+		// The YouTube exception is file-block-only and gated on the Gemini request
+		// builder: an image block or a MaaS model (Llama, Mistral, ...) keeps the
+		// fetch path. See classifyURLSource.
+		{name: "youtube watch to gemini image block is fetched", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", want: urlSourceFetchHTTP},
+		{name: "youtube watch to a MaaS model is fetched", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", want: urlSourceFetchHTTP},
+		{name: "http to gemini is fetched", url: "http://example.com/a.pdf", geminiFile: true, want: urlSourceFetchHTTP},
+		{name: "gcs to gemini is forwarded", url: "gs://bucket/clip.mp4", geminiFile: true, want: urlSourceForward},
+		{name: "data uri to gemini is forwarded", url: "data:image/png;base64,iVBORw0KGgo=", geminiFile: true, want: urlSourceForward},
 
 		{name: "https to claude is fetched", url: "https://example.com/a.pdf", anthropic: true, want: urlSourceFetchHTTP},
 		{name: "youtube to claude is fetched", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", anthropic: true, want: urlSourceFetchHTTP},
@@ -1013,8 +1023,8 @@ func TestClassifyURLSource(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := classifyURLSource(tt.url, tt.anthropic); got != tt.want {
-				t.Fatalf("classifyURLSource(%q, anthropic=%v) = %v, want %v", tt.url, tt.anthropic, got, tt.want)
+			if got := classifyURLSource(tt.url, tt.anthropic, tt.geminiFile); got != tt.want {
+				t.Fatalf("classifyURLSource(%q, anthropic=%v, allowYouTubeForward=%v) = %v, want %v", tt.url, tt.anthropic, tt.geminiFile, got, tt.want)
 			}
 		})
 	}
@@ -1301,6 +1311,35 @@ func TestInlineDocumentURLsResponsesForwardsYouTubeVideo(t *testing.T) {
 	}
 	if file.FileType == nil || *file.FileType != "video/mp4" {
 		t.Errorf("file type = %v, want video/mp4", file.FileType)
+	}
+}
+
+// BenchmarkInlineRemoteURLSourcesForwardPath measures the per-request cost of the
+// URL-source walk on its common forward shape: 100 untyped gs:// file blocks, which
+// must classify and pass through with no fetch and no second URL parse. This is the
+// path the YouTube disposition refactor touched -- before it, every untyped forward
+// re-parsed its URL inside the MIME-defaulting helper.
+func BenchmarkInlineRemoteURLSourcesForwardPath(b *testing.B) {
+	provider := &VertexProvider{}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	request := &schemas.BifrostChatRequest{
+		Model: "gemini-2.5-flash",
+		Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{
+			ContentBlocks: make([]schemas.ChatContentBlock, 100),
+		}}},
+	}
+	for i := range request.Input[0].Content.ContentBlocks {
+		request.Input[0].Content.ContentBlocks[i] = schemas.ChatContentBlock{
+			Type: schemas.ChatContentBlockTypeFile,
+			File: &schemas.ChatInputFile{FileURL: new("gs://bucket/clip.mp4")},
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := provider.inlineRemoteURLSources(ctx, schemas.Key{}, request); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
