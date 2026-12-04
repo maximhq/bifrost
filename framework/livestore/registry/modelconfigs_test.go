@@ -19,8 +19,8 @@ func modelConfigIDsOf(rows []*ModelConfig) []string {
 
 // TestModelConfigsPageAndScope checks that pages walk every model config in ID order, that a
 // record carries its model, provider, scope, rate limit ID, budget IDs and calendar flag, that an
-// ID with no row is left out, that ModelConfigsByKeys finds only key-scoped configs, and the scope
-// index key and key ID each scope gives.
+// ID with no row is left out, that ModelConfigsByScope finds only configs of the scope it names, and
+// the scope index key each scope gives.
 func TestModelConfigsPageAndScope(t *testing.T) {
 	ctx := context.Background()
 	db := newProviderDB(t, nil).DB()
@@ -52,20 +52,18 @@ func TestModelConfigsPageAndScope(t *testing.T) {
 		BudgetIDs: []string{"mcb-1"}, CalendarAligned: true, BudgetID: "legacy-b",
 	}, global, "the record carries the legacy budget_id column as read")
 	require.Equal(t, ModelConfigScopeKey(tables.ModelConfigScopeGlobal, ""), ModelConfigScope(global))
-	require.Empty(t, ModelConfigKeyID(global), "a global config belongs to no key")
 	require.Equal(t, ptr("openai"), keyScoped.Provider)
 	require.Equal(t, "vk-1", keyScoped.ScopeID)
 	require.Equal(t, tables.ModelConfigScopeVirtualKey+"\x00vk-1", ModelConfigScope(keyScoped))
-	require.Equal(t, "vk-1", ModelConfigKeyID(keyScoped))
 	require.Equal(t, ptr("anthropic"), anthropic.Provider)
 
 	rows, err := ModelConfigsByID(ctx, db, []string{"mc-c", "missing"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"mc-c"}, modelConfigIDsOf(rows))
-	rows, err = ModelConfigsByKeys(ctx, db, []string{"vk-1", "vk-2"})
+	rows, err = ModelConfigsByScope(ctx, db, tables.ModelConfigScopeVirtualKey, []string{"vk-1", "vk-2"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"mc-b"}, modelConfigIDsOf(rows), "only configs scoped to the keys")
-	rows, err = ModelConfigsByKeys(ctx, db, []string{"mc-a"})
+	rows, err = ModelConfigsByScope(ctx, db, tables.ModelConfigScopeVirtualKey, []string{"mc-a"})
 	require.NoError(t, err)
 	require.Empty(t, rows, "a global config is no key's, whatever its ID")
 }
@@ -81,5 +79,5 @@ func TestModelConfigFromTableDefaultsToGlobal(t *testing.T) {
 
 	rec = ModelConfigFromTable(&tables.TableModelConfig{ID: "mc-2", ModelName: "gpt-4o", Scope: tables.ModelConfigScopeVirtualKey, ScopeID: ptr("vk-9")}, nil)
 	require.Equal(t, tables.ModelConfigScopeVirtualKey, rec.Scope)
-	require.Equal(t, "vk-9", ModelConfigKeyID(rec))
+	require.Equal(t, "vk-9", rec.ScopeID)
 }

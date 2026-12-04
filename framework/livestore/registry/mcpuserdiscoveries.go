@@ -101,6 +101,12 @@ func parseMCPUserDiscoveryKey(key string) (mode, identity, mcpClientID string, o
 // MCPUserDiscoveryCaller is a caller's key in MCPUserDiscoveryByCaller.
 func MCPUserDiscoveryCaller(mode, identity string) string { return mode + ":" + identity }
 
+// MCPUserDiscoveryVirtualKeyCaller is a virtual key's key in MCPUserDiscoveryByCaller: the caller its
+// vk-mode bindings are kept under, so the key's removal finds them in the index.
+func MCPUserDiscoveryVirtualKeyCaller(virtualKeyID string) string {
+	return MCPUserDiscoveryCaller(string(schemas.MCPAuthModeVK), virtualKeyID)
+}
+
 // MCPUserDiscoveryCallers is a binding's key in MCPUserDiscoveryByCaller.
 func MCPUserDiscoveryCallers(d *MCPUserDiscovery) []string {
 	return []string{MCPUserDiscoveryCaller(d.Mode, d.Identity)}

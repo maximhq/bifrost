@@ -478,6 +478,21 @@ func TestRemovingAClientRemovesItsBindings(t *testing.T) {
 	assert.NotNil(t, store.GetDiscovery(userContext("alice"), docsClient()), "another client's bindings stay")
 }
 
+// A virtual key's removal removes its vk-mode bindings with it, without reading them, and leaves
+// another key's bindings and every user-mode binding.
+func TestRemovingAVirtualKeyRemovesItsBindings(t *testing.T) {
+	db := newTestDB(t)
+	store := db.process(t)
+	require.NoError(t, store.SetDiscovery(modeContext(schemas.MCPAuthModeVK, "vk-1"), notesClient(), notesDiscovery("search")))
+	require.NoError(t, store.SetDiscovery(modeContext(schemas.MCPAuthModeVK, "vk-2"), notesClient(), notesDiscovery("search")))
+	require.NoError(t, store.SetDiscovery(userContext("vk-1"), notesClient(), notesDiscovery("search")))
+
+	require.NoError(t, store.live.Refresh(context.Background(), []livestore.Ref{{Kind: livestore.KindVirtualKey, ID: "vk-1", Remove: true}}))
+	assert.Nil(t, store.GetDiscovery(modeContext(schemas.MCPAuthModeVK, "vk-1"), notesClient()))
+	assert.NotNil(t, store.GetDiscovery(modeContext(schemas.MCPAuthModeVK, "vk-2"), notesClient()), "another key's bindings stay")
+	assert.NotNil(t, store.GetDiscovery(userContext("vk-1"), notesClient()), "a user binding is no key's")
+}
+
 func TestSetOnDiscoveryWritten_FiresForWritesAndDeletesOnly(t *testing.T) {
 	store := newTestDB(t).process(t)
 	var mu sync.Mutex

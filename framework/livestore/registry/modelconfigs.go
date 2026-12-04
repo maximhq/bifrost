@@ -35,12 +35,13 @@ func ModelConfigID(m *ModelConfig) string { return m.ID }
 // ModelConfigScope is a model config's key in the scope index.
 func ModelConfigScope(m *ModelConfig) string { return ModelConfigScopeKey(m.Scope, m.ScopeID) }
 
-// ModelConfigKeyID is the virtual key a key-scoped model config belongs to, "" for another scope.
-func ModelConfigKeyID(m *ModelConfig) string {
-	if m.Scope != tables.ModelConfigScopeVirtualKey {
-		return ""
+// ModelConfigProviders lists the provider a model config names, none when it covers every
+// provider. Deleting a provider deletes the model configs that name it.
+func ModelConfigProviders(m *ModelConfig) []string {
+	if m.Provider == nil {
+		return nil
 	}
-	return m.ScopeID
+	return []string{*m.Provider}
 }
 
 // ModelConfigsPage reads up to limit model configs with IDs after the cursor, in ID order, and
@@ -60,11 +61,11 @@ func ModelConfigsByID(ctx context.Context, db *gorm.DB, ids []string) ([]*ModelC
 	return readModelConfigs(ctx, db, func(q *gorm.DB) *gorm.DB { return q.Where(queryscope.InStrings(q, "id", ids)) })
 }
 
-// ModelConfigsByKeys reads the model configs scoped to these virtual keys.
-func ModelConfigsByKeys(ctx context.Context, db *gorm.DB, keyIDs []string) ([]*ModelConfig, error) {
+// ModelConfigsByScope reads the model configs of scope whose scope IDs are scopeIDs.
+func ModelConfigsByScope(ctx context.Context, db *gorm.DB, scope string, scopeIDs []string) ([]*ModelConfig, error) {
 	return readModelConfigs(ctx, db, func(q *gorm.DB) *gorm.DB {
-		cond, arg := queryscope.InStrings(q, "scope_id", keyIDs)
-		return q.Where("scope = ? AND "+cond, tables.ModelConfigScopeVirtualKey, arg)
+		cond, arg := queryscope.InStrings(q, "scope_id", scopeIDs)
+		return q.Where("scope = ? AND "+cond, scope, arg)
 	})
 }
 
