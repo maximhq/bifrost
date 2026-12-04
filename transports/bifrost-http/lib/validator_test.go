@@ -3220,6 +3220,32 @@ func TestSchemaModelRouterRefusesRetiredClassifierFields(t *testing.T) {
 	}
 }
 
+// A conditional router classifies nothing, and the loader drops any classifier settings it writes
+// (fileModelRouter), so the rules that tie classifier settings together apply to classifier
+// routers only. Each setting below is taken on a conditional router and refused on a classifier
+// router with the same settings.
+func TestSchemaClassifierRulesApplyToClassifierRoutersOnly(t *testing.T) {
+	compiled := compileSchema(t)
+	const semantic = `"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small"}`
+	settings := map[string]string{
+		"the llm classifier without an llm block":    `"classifier":"llm"`,
+		"session retention without a semantic block": `"session":{"enabled":true}`,
+		"the llm fallback without an llm block":      `"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small","fallback":"llm"}`,
+		"suggestions without a semantic block":       `"suggestions":{"enabled":true,"provider":"openai","model":"gpt-5"}`,
+		"suggestions with no model and no llm block": semantic + `,"suggestions":{"enabled":true}`,
+	}
+	for name, setting := range settings {
+		conditional := `{"model_routers":[{"id":"router","name":"Router","mode":"conditional","targets":[{"provider":"openai","weight":1}],` + setting + `}]}`
+		if err := validateConfig(t, compiled, conditional); err != nil {
+			t.Errorf("a conditional router must be taken with %s, which the loader drops: %v", name, err)
+		}
+		classifier := `{"model_routers":[{"id":"router","name":"Router","keywords":{"simple_keywords":["hi"],"medium_keywords":["build"],"complex_keywords":["design a system"]},` + setting + `}]}`
+		if err := validateConfig(t, compiled, classifier); err == nil {
+			t.Errorf("a classifier router must be refused with %s", name)
+		}
+	}
+}
+
 // The schema declares neither governance.routing_rules nor governance.complexity_analyzer_config:
 // model routers carry routing and classifier settings, and the loader refuses a file that sets
 // either key, so an editor validating against the schema flags it as well.
