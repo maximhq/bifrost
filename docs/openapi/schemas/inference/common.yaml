@@ -115,7 +115,7 @@ RoutingInfo:
       description: The primary attempt's model. Set only when a fallback ran.
     requested_provider:
       $ref: '#/ModelProvider'
-      description: Provider the caller asked for, before routing rules, load balancing or session affinity changed it. Omitted when the caller sent a bare model.
+      description: Provider the caller asked for, before model routers, load balancing or session affinity changed it. Omitted when the caller sent a bare model.
     requested_model:
       type: string
       description: Model the caller asked for, before anything changed it

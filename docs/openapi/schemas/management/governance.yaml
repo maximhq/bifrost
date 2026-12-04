@@ -1833,10 +1833,10 @@ TableKey:
         - $ref: '../../schemas/management/common.yaml#/EnvVar'
         - type: 'null'
 
-# Routing Rules schemas
+# Model router fallback schema
 
 RoutingFallback:
-  description: A fallback in a routing rule's chain. Either the "provider/model" string ("provider/" keeps the incoming model), or an object that additionally pins a provider key.
+  description: A fallback in a model router's chain. Either the "provider/model" string ("provider/" keeps the model the request reached the routers with), or an object that additionally pins a provider key. The provider must be a known one.
   oneOf:
     - type: string
       minLength: 1
@@ -1850,256 +1850,11 @@ RoutingFallback:
           description: Fallback provider
         model:
           type: [string, 'null']
-          description: Fallback model (omit or empty to use the incoming request model)
+          description: Fallback model (omit or empty to keep the model the request reached the routers with)
         key_id:
           type: [string, 'null']
           description: UUID of the API key to pin for this fallback (omit for load-balanced key selection). A fallback whose pinned key is missing from the provider's pool is skipped.
       additionalProperties: false
-
-RoutingTarget:
-  type: object
-  description: A single weighted routing target within a routing rule
-  required:
-    - weight
-  dependentRequired:
-    key_id:
-      - provider
-  properties:
-    provider:
-      type: [string, 'null']
-      description: Target provider (omit or empty to use the incoming request provider)
-    model:
-      type: [string, 'null']
-      description: Target model (omit or empty to use the incoming request model)
-    key_id:
-      type: [string, 'null']
-      description: UUID of the API key to pin for this target (omit for load-balanced key selection)
-    weight:
-      type: number
-      format: double
-      exclusiveMinimum: 0
-      description: Probability weight for this target (must be > 0; all target weights in a rule must sum to 1, e.g. 0.7 + 0.3 = 1.0)
-      example: 0.5
-    ttft_timeout_ms:
-      type: [integer, 'null']
-      minimum: 0
-      maximum: 300000
-      description: Time-to-first-token (TTFT) deadline in milliseconds for streaming requests routed to this target. An attempt with no first token in time is cut off and the next fallback runs; the last attempt is never cut off. 0 or omitted disables it.
-
-RoutingRule:
-  type: object
-  description: CEL-based routing rule for intelligent request routing
-  properties:
-    id:
-      type: string
-      description: Unique identifier for the routing rule
-    config_hash:
-      type: string
-      description: Hash of the config.json entry the rule was last synced from. Empty for rules created through the API.
-    name:
-      type: string
-      description: Name of the routing rule
-    description:
-      type: string
-      description: Description of what the rule does
-    enabled:
-      type: boolean
-      description: Whether the rule is enabled and active
-    chain_rule:
-      type: boolean
-      description: "When true, a match does not end evaluation: the rule's resolved provider and model become the new context and every rule is evaluated again from the top. Each rule fires at most once per request, up to the chain's maximum depth (default 10)."
-    cel_expression:
-      type: string
-      description: CEL (Common Expression Language) expression for matching
-    targets:
-      type: array
-      description: Weighted routing targets; weights must sum to 1; target is selected probabilistically at request time
-      items:
-        $ref: '#/RoutingTarget'
-    fallbacks:
-      type: array
-      items:
-        $ref: '#/RoutingFallback'
-      description: Ordered fallback chain, tried after the selected target fails
-    scope:
-      type: string
-      enum: [global, team, customer, virtual_key, user]
-      description: Scope level for the rule. Scopes are evaluated in the order virtual_key, user, team, customer, global. The user scope can be set through the API and UI only; config.json does not support it.
-    scope_id:
-      type: [string, 'null']
-      description: ID of the team, customer, virtual key or user the rule is scoped to; null for global scope
-    priority:
-      type: integer
-      description: Priority for rule evaluation (lower number = higher priority). Unique within a scope and scope_id.
-    query:
-      type: [object, 'null']
-      description: Visual rule tree structure from query builder
-    created_at:
-      type: string
-      format: date-time
-    updated_at:
-      type: string
-      format: date-time
-  oneOf:
-    - type: object
-      properties:
-        scope:
-          type: string
-          enum: [global]
-      required:
-        - scope
-      description: Global scope routing rule
-    - type: object
-      properties:
-        scope:
-          type: string
-          enum: [team, customer, virtual_key, user]
-        scope_id:
-          type: string
-      required:
-        - scope
-        - scope_id
-      description: Scoped routing rule (requires scope_id)
-
-CreateRoutingRuleRequest:
-  type: object
-  description: Request to create a routing rule
-  required:
-    - name
-    - targets
-  properties:
-    name:
-      type: string
-      description: Name of the routing rule
-    description:
-      type: string
-      description: Optional description
-    enabled:
-      type: boolean
-      default: true
-      description: Whether the rule is enabled
-    chain_rule:
-      type: boolean
-      default: false
-      description: "When true, a match does not end evaluation: the rule's resolved provider and model become the new context and every rule is evaluated again from the top. Each rule fires at most once per request, up to the chain's maximum depth (default 10)."
-    cel_expression:
-      type: string
-      description: CEL expression for matching. Empty or omitted matches every request.
-    targets:
-      type: array
-      minItems: 1
-      description: Weighted routing targets; weights must sum to 1; target is selected probabilistically at request time
-      items:
-        $ref: '#/RoutingTarget'
-    fallbacks:
-      type: array
-      items:
-        $ref: '#/RoutingFallback'
-      description: Ordered fallback chain, tried after the selected target fails
-    scope:
-      type: string
-      enum: [global, team, customer, virtual_key, user]
-      default: global
-      description: Scope level for the rule. The team, customer or virtual key named by scope_id must exist (400 otherwise); a user scope_id is not checked.
-    scope_id:
-      type: [string, 'null']
-      description: ID for the scope. Required when scope is not global; stored as null for global.
-    priority:
-      type: integer
-      default: 0
-      description: Priority for rule evaluation (lower number = higher priority). Must be unique within the same scope and scope_id; a duplicate returns 409.
-    query:
-      type: [object, 'null']
-      description: Visual rule tree structure
-  oneOf:
-    - type: object
-      properties:
-        scope:
-          type: string
-          enum: [global]
-      description: Global scope routing rule (scope omitted or global)
-    - type: object
-      properties:
-        scope:
-          type: string
-          enum: [team, customer, virtual_key, user]
-        scope_id:
-          type: string
-          minLength: 1
-      required:
-        - scope
-        - scope_id
-      description: Scoped routing rule (requires scope_id)
-
-UpdateRoutingRuleRequest:
-  type: object
-  description: Request to update a routing rule (all fields optional; providing `targets` replaces all existing targets)
-  properties:
-    name:
-      type: string
-      description: New name. An empty string is ignored.
-    description:
-      type: string
-    enabled:
-      type: boolean
-    chain_rule:
-      type: boolean
-      description: "When true, a match does not end evaluation: the rule's resolved provider and model become the new context and every rule is evaluated again from the top. Each rule fires at most once per request, up to the chain's maximum depth (default 10)."
-    cel_expression:
-      type: string
-    targets:
-      type: array
-      minItems: 1
-      description: Replaces all existing targets when provided; weights must sum to 1
-      items:
-        $ref: '#/RoutingTarget'
-    fallbacks:
-      type: array
-      items:
-        $ref: '#/RoutingFallback'
-      description: Replaces the fallback chain when provided; send an empty array to clear it.
-    priority:
-      type: integer
-      description: Must stay unique within the rule's scope and scope_id; a conflict returns 409.
-    scope:
-      type: string
-      enum: [global, team, customer, virtual_key, user]
-      description: Moves the rule to another scope. An empty string is ignored. A scope other than global needs a scope_id, sent here or already stored; global clears scope_id.
-    scope_id:
-      type: [string, 'null']
-      description: New scope ID, checked against the scope when scope or scope_id is sent.
-    query:
-      type: [object, 'null']
-
-RoutingRuleResponse:
-  type: object
-  description: Response containing created/updated routing rule
-  properties:
-    message:
-      type: string
-    rule:
-      $ref: '#/RoutingRule'
-
-ListRoutingRulesResponse:
-  type: object
-  description: Response containing list of routing rules
-  properties:
-    rules:
-      type: array
-      items:
-        $ref: '#/RoutingRule'
-    count:
-      type: integer
-      description: Number of routing rules returned
-    total_count:
-      type: integer
-      description: Number of rules matching the filter before limit and offset
-    limit:
-      type: integer
-      description: Page size applied (default 25, maximum 100). Without limit, offset or search, the number of rules returned.
-    offset:
-      type: integer
-      description: Offset applied; 0 without limit, offset or search
 
 # Model Configs
 
@@ -3179,8 +2934,8 @@ ComplexitySemanticConfig:
   type: object
   description: |
     Embedding configuration for semantic complexity classification. When absent,
-    no complexity tier is published and rules referencing complexity_tier fall
-    through. The provider must have an enabled key.
+    a router whose classifier is semantic produces no tier. The provider must
+    have an enabled key.
   additionalProperties: false
   required:
     - provider
@@ -3339,7 +3094,7 @@ ComplexityLLMConfig:
 
 ComplexitySemanticStatus:
   type: object
-  description: Runtime status of the semantic complexity classifier and, when configured, the LLM classifier. Never contains phrases, embeddings, or provider secrets.
+  description: Runtime status of a model router's semantic classifier and, when configured, its LLM classifier. Never contains phrases, embeddings, or provider secrets.
   properties:
     state:
       type: string
@@ -3436,7 +3191,7 @@ ComplexitySemanticStatus:
 
 ComplexityGenerations:
   type: object
-  description: The exemplar generations the vector store currently holds for semantic complexity routing.
+  description: The exemplar generations the model routers' semantic classifiers and the configured vector store currently hold.
   properties:
     generations:
       type: array
@@ -3450,11 +3205,11 @@ ComplexityGenerations:
             example: BifrostComplexityRouter_943f4d9a1b0502568b4dc4911c81cfa8c8b3fb3eb71311e732c95b18003cfdb5
           active:
             type: boolean
-            description: Whether classification currently queries this generation. Exactly one is active while the classifier is ready; every other entry is retired and unreachable by any request.
+            description: Whether a model router's classifier currently queries this generation. An entry that is not active is retired and unreachable by any request.
 
 ComplexityAnalyzerConfig:
   type: object
-  description: Full runtime configuration for complexity routing analysis.
+  description: A classifier router's classifier settings - its reference phrases, primary classifier, and semantic, decision, llm and session blocks - as a model router carries them at the top level.
   additionalProperties: false
   required:
     - keywords
@@ -4031,138 +3786,182 @@ ComplexitySuggestionRunEstimate:
 
 ModelRouter:
   type: object
-  description: A model router - an id, a name and a description beside the same settings as ComplexityAnalyzerConfig, sent and returned at the top level; its phrase suggestions, which only model routers make; the model each tier gets; and the routing that decides which requests it takes. Routers are separate from the complexity analyzer config, which routing rules read complexity_tier from. The cross-field rules of ComplexityAnalyzerConfig apply, and the suggestion rules below.
+  description: |
+    A model router takes the requests its routing matches and sends each one to one of its targets. Its mode decides how it picks the target, and is fixed when the router is created.
+
+    - **classifier** (the default) routes by how complex the prompt is. It classifies each request it takes as SIMPLE, MEDIUM or COMPLEX with its classifier settings (keywords, classifier, semantic, decision, llm, session, suggestions) and applies a target for that tier. Each target names its tier and carries its own fallbacks; routing.empty_target decides what happens to a request it has no target for.
+    - **conditional** routes by its routing alone: the scope, priority and CEL condition that match the request's model, provider, headers and the rest. It classifies nothing and applies one of its targets, which name no tier, to every request it takes, with the router's own fallbacks. With no target, it passes the request to the next router. It has no classifier settings: a create or update drops any it sends.
+
+    The classifier settings are sent and returned at the top level, laid out as in ComplexityAnalyzerConfig. For a classifier router the cross-field rules of ComplexityAnalyzerConfig apply, and the suggestion rules below.
   additionalProperties: false
-  allOf:
-    - if:
-        not:
-          required: [classifier]
-          properties:
-            classifier:
-              enum: [decision, llm]
-        properties:
-          session:
-            properties:
-              enabled:
-                const: true
-            required:
-              - enabled
-        required:
-          - session
-      then:
-        required:
-          - semantic
-    - if:
-        properties:
-          semantic:
-            properties:
-              fallback:
-                const: llm
-            required:
-              - fallback
-        required:
-          - semantic
-      then:
-        required:
-          - llm
-    # Enabled suggestions capture the semantic classifier's vectors, so they
-    # need it as the primary classifier.
-    - if:
-        properties:
-          suggestions:
-            properties:
-              enabled:
-                const: true
-            required:
-              - enabled
-        required:
-          - suggestions
-      then:
-        required:
-          - semantic
-        not:
-          required: [classifier]
-          properties:
-            classifier:
-              enum: [decision, llm]
-    # Enabled suggestions need a model: their own provider and model, or the
-    # llm block's.
-    - if:
-        properties:
-          suggestions:
-            properties:
-              enabled:
-                const: true
-            required:
-              - enabled
-            not:
-              required: [provider, model]
-        required:
-          - suggestions
-      then:
-        required:
-          - llm
-    # The llm classifier answers with the llm block's model.
-    - if:
-        properties:
-          classifier:
-            const: llm
-        required:
-          - classifier
-      then:
-        required:
-          - llm
   required:
     - name
-    - keywords
+  allOf:
+    # A conditional router's classifier settings are dropped, so the classifier
+    # rules bind only a classifier router.
+    - if:
+        required: [mode]
+        properties:
+          mode:
+            const: conditional
+      else:
+        required:
+          - keywords
+        allOf:
+        - if:
+            not:
+              required: [classifier]
+              properties:
+                classifier:
+                  enum: [decision, llm]
+            properties:
+              session:
+                properties:
+                  enabled:
+                    const: true
+                required:
+                  - enabled
+            required:
+              - session
+          then:
+            required:
+              - semantic
+        - if:
+            properties:
+              semantic:
+                properties:
+                  fallback:
+                    const: llm
+                required:
+                  - fallback
+            required:
+              - semantic
+          then:
+            required:
+              - llm
+        # Enabled suggestions capture the semantic classifier's vectors, so they
+        # need it as the primary classifier.
+        - if:
+            properties:
+              suggestions:
+                properties:
+                  enabled:
+                    const: true
+                required:
+                  - enabled
+            required:
+              - suggestions
+          then:
+            required:
+              - semantic
+            not:
+              required: [classifier]
+              properties:
+                classifier:
+                  enum: [decision, llm]
+        # Enabled suggestions need a model: their own provider and model, or the
+        # llm block's.
+        - if:
+            properties:
+              suggestions:
+                properties:
+                  enabled:
+                    const: true
+                required:
+                  - enabled
+                not:
+                  required: [provider, model]
+            required:
+              - suggestions
+          then:
+            required:
+              - llm
+        # The llm classifier answers with the llm block's model.
+        - if:
+            properties:
+              classifier:
+                const: llm
+            required:
+              - classifier
+          then:
+            required:
+              - llm
   properties:
     id:
       type: string
-      maxLength: 64
-      pattern: '^[A-Za-z0-9_-]+$'
+      maxLength: 255
       not:
         const: defaults
-      description: Stable router id; generated when omitted on create. `defaults` is reserved, since it names the endpoint that serves a new router's defaults.
+      description: Stable router id, trimmed, of at most 255 characters; any text, so a client percent-encodes it in a path. Generated (a UUID) when omitted on create. Another router's id is 409. `defaults` is reserved, since it names the endpoint that serves a new router's defaults.
     name:
       type: string
       minLength: 1
       maxLength: 255
-      description: Display name, unique across routers.
+      description: Display name, trimmed. Unique among the routers in the same scope; a create, a rename or a move to another scope that takes a name another router there has is 409.
     description:
       type: string
+      description: Omitted when empty.
+    mode:
+      type: string
+      enum: [classifier, conditional]
+      default: classifier
+      description: classifier routes by prompt complexity - it classifies each request into a tier and applies that tier's target. conditional routes by its routing's condition alone and applies one of its targets, which name no tier, to every request it takes. Set when the router is created and kept by every later save; another mode needs a new router.
+    migrated_from_routing_rules:
+      type: boolean
+      readOnly: true
+      description: True for a router the upgrade from routing rules made. Set on every read and never stored, so a body that sends it changes nothing. Omitted when false.
     tier_boundaries:
-      $ref: '#/ComplexityTierBoundaries'
+      allOf:
+        - $ref: '#/ComplexityTierBoundaries'
+      deprecated: true
+      description: Classifier routers only. Deprecated - stored and returned, but no classifier reads it.
     keywords:
-      $ref: '#/ComplexityKeywordConfig'
+      allOf:
+        - $ref: '#/ComplexityKeywordConfig'
+      description: Classifier routers only, where it is required - each tier's reference phrases. A conditional router drops it.
     classifier:
       type: string
       enum: [semantic, decision, llm]
       default: semantic
-      description: Primary complexity classifier. llm classifies with the model in the llm block.
+      description: Classifier routers only - the primary complexity classifier; llm classifies with the model in the llm block. A conditional router drops it.
     semantic:
-      $ref: '#/ComplexitySemanticConfig'
+      allOf:
+        - $ref: '#/ComplexitySemanticConfig'
+      description: Classifier routers only - the semantic classifier's settings. A conditional router drops it.
     decision:
-      $ref: '#/ComplexityDecisionConfig'
+      allOf:
+        - $ref: '#/ComplexityDecisionConfig'
+      description: Classifier routers only - the decision classifier's settings. A conditional router drops it.
     llm:
-      $ref: '#/ComplexityLLMConfig'
+      allOf:
+        - $ref: '#/ComplexityLLMConfig'
+      description: Classifier routers only - the llm classifier's settings, and the model a semantic fallback to llm uses. A conditional router drops it.
     session:
-      $ref: '#/ComplexitySessionConfig'
+      allOf:
+        - $ref: '#/ComplexitySessionConfig'
+      description: Classifier routers only - keeps a session on the highest tier its turns have reached. A conditional router drops it.
     suggestions:
-      $ref: '#/ComplexitySuggestionsConfig'
+      allOf:
+        - $ref: '#/ComplexitySuggestionsConfig'
+      description: Classifier routers only - phrase suggestions drawn from the router's traffic. A conditional router drops it.
     targets:
       type: array
-      readOnly: true
-      description: The model each tier gets. Returned with the router; set with PUT /api/routing/model-routers/{router_id}/targets. Ignored in a create or update body.
+      description: The router's targets - a classifier router's model per tier, or a conditional router's targets. Saved by a create, checked as PUT /api/routing/model-routers/{router_id}/targets checks them, and replaced with that endpoint; ignored in an update body. Omitted when there are none.
       items:
         $ref: '#/ModelRouterTarget'
+    fallbacks:
+      type: array
+      description: A conditional router's fallback chain, applied with whichever of its targets is chosen; it replaces the request's chain, and none keeps the request's own. A classifier router takes none here (400); each of its targets carries its own. Saved by a create and replaced with PUT /api/routing/model-routers/{router_id}/targets; ignored in an update body. Omitted when there is none.
+      items:
+        $ref: '#/RoutingFallback'
     routing:
       allOf:
         - $ref: '#/ModelRouterRouting'
-      description: Which requests the router takes. Always returned. Optional on create, where omitting it starts the router off, global, with the priority after the last global router. Ignored in an update body; set it with PUT /api/routing/model-routers/{router_id}/routing.
+      description: Which requests the router takes. Always returned. Optional on create, where omitting it makes the router global, with the priority after the last global router, on when it is conditional and off when it is a classifier. Ignored in an update body; set it with PUT /api/routing/model-routers/{router_id}/routing.
 
 ModelRouterUpdate:
   type: object
-  description: A change to a model router. Only what the body sends changes - an omitted name or description keeps the stored one, and a body without any classifier setting keeps the stored config; a body with classifier settings replaces the whole config, under the same cross-field rules as ModelRouter. Targets and routing are ignored; each is set on its own endpoint.
+  description: A change to a model router. Only what the body sends changes - an omitted name or description keeps the stored one, and a body without any classifier setting keeps the stored config; a body with classifier settings replaces the whole config, under the same cross-field rules as ModelRouter. A conditional router has no classifier config, so classifier settings sent for it are dropped. The id, mode, targets, fallbacks and routing in the body are ignored. Unknown fields are refused with 400.
   additionalProperties: false
   allOf:
     - if:
@@ -4256,8 +4055,7 @@ ModelRouterUpdate:
   properties:
     id:
       type: string
-      maxLength: 64
-      pattern: '^[A-Za-z0-9_-]+$'
+      maxLength: 255
       not:
         const: defaults
       description: Ignored; the id in the path names the router.
@@ -4265,67 +4063,163 @@ ModelRouterUpdate:
       type: string
       minLength: 1
       maxLength: 255
-      description: Display name, unique across routers.
+      description: Display name, trimmed. A new name another router in the same scope has is 409.
     description:
       type: string
+    mode:
+      type: string
+      enum: [classifier, conditional]
+      description: Ignored; a router keeps the mode it was created with.
+    migrated_from_routing_rules:
+      type: boolean
+      readOnly: true
+      description: True for a router the upgrade from routing rules made. Set on every read and never stored, so a body that sends it changes nothing. Omitted when false.
     tier_boundaries:
-      $ref: '#/ComplexityTierBoundaries'
+      allOf:
+        - $ref: '#/ComplexityTierBoundaries'
+      deprecated: true
+      description: Classifier routers only. Deprecated - stored and returned, but no classifier reads it.
     keywords:
-      $ref: '#/ComplexityKeywordConfig'
+      allOf:
+        - $ref: '#/ComplexityKeywordConfig'
+      description: Classifier routers only, where it is required - each tier's reference phrases. Sent for a conditional router, it is dropped.
     classifier:
       type: string
       enum: [semantic, decision, llm]
       default: semantic
-      description: Primary complexity classifier. llm classifies with the model in the llm block.
+      description: Classifier routers only - the primary complexity classifier; llm classifies with the model in the llm block. Sent for a conditional router, it is dropped.
     semantic:
-      $ref: '#/ComplexitySemanticConfig'
+      allOf:
+        - $ref: '#/ComplexitySemanticConfig'
+      description: Classifier routers only - the semantic classifier's settings. Sent for a conditional router, it is dropped.
     decision:
-      $ref: '#/ComplexityDecisionConfig'
+      allOf:
+        - $ref: '#/ComplexityDecisionConfig'
+      description: Classifier routers only - the decision classifier's settings. Sent for a conditional router, it is dropped.
     llm:
-      $ref: '#/ComplexityLLMConfig'
+      allOf:
+        - $ref: '#/ComplexityLLMConfig'
+      description: Classifier routers only - the llm classifier's settings, and the model a semantic fallback to llm uses. Sent for a conditional router, it is dropped.
     session:
-      $ref: '#/ComplexitySessionConfig'
+      allOf:
+        - $ref: '#/ComplexitySessionConfig'
+      description: Classifier routers only - keeps a session on the highest tier its turns have reached. Sent for a conditional router, it is dropped.
     suggestions:
-      $ref: '#/ComplexitySuggestionsConfig'
+      allOf:
+        - $ref: '#/ComplexitySuggestionsConfig'
+      description: Classifier routers only - phrase suggestions drawn from the router's traffic. Sent for a conditional router, it is dropped.
     targets:
       type: array
-      readOnly: true
-      description: The model each tier gets. Returned with the router; set with PUT /api/routing/model-routers/{router_id}/targets. Ignored in a create or update body.
+      description: Ignored; set with PUT /api/routing/model-routers/{router_id}/targets.
       items:
         $ref: '#/ModelRouterTarget'
+    fallbacks:
+      type: array
+      description: Ignored; set with PUT /api/routing/model-routers/{router_id}/targets.
+      items:
+        $ref: '#/RoutingFallback'
     routing:
       allOf:
         - $ref: '#/ModelRouterRouting'
-      description: Which requests the router takes. Always returned. Optional on create, where omitting it starts the router off, global, with the priority after the last global router. Ignored in an update body; set it with PUT /api/routing/model-routers/{router_id}/routing.
+      description: Ignored; set with PUT /api/routing/model-routers/{router_id}/routing.
+
+ModelRouterRead:
+  type: object
+  description: A model router as Bifrost returns it, with ModelRouter's fields read back as stored. A conditional router has no classifier settings, so its keywords lists are null and its tier_boundaries are 0; in a list read with include_keywords=false every router's keywords lists are null. ModelRouter's cross-field rules bind what a request sends, not this.
+  required:
+    - id
+    - name
+  properties:
+    id:
+      $ref: '#/ModelRouter/properties/id'
+    name:
+      $ref: '#/ModelRouter/properties/name'
+    description:
+      $ref: '#/ModelRouter/properties/description'
+    mode:
+      $ref: '#/ModelRouter/properties/mode'
+    migrated_from_routing_rules:
+      $ref: '#/ModelRouter/properties/migrated_from_routing_rules'
+    tier_boundaries:
+      type: object
+      deprecated: true
+      description: Classifier routers only. Deprecated - stored and returned, but no classifier reads it. A conditional router returns 0 for both.
+      properties:
+        simple_medium:
+          type: number
+        medium_complex:
+          type: number
+    keywords:
+      type: object
+      description: A classifier router's reference phrases per tier (see ComplexityKeywordConfig). Each list is null for a conditional router, and for every router in a list read with include_keywords=false; GET /api/routing/model-routers/{router_id} returns a classifier router's phrases.
+      properties:
+        simple_keywords:
+          type: [array, 'null']
+          items:
+            type: string
+        medium_keywords:
+          type: [array, 'null']
+          items:
+            type: string
+        complex_keywords:
+          type: [array, 'null']
+          items:
+            type: string
+    classifier:
+      $ref: '#/ModelRouter/properties/classifier'
+    semantic:
+      $ref: '#/ModelRouter/properties/semantic'
+    decision:
+      $ref: '#/ModelRouter/properties/decision'
+    llm:
+      $ref: '#/ModelRouter/properties/llm'
+    session:
+      $ref: '#/ModelRouter/properties/session'
+    suggestions:
+      $ref: '#/ModelRouter/properties/suggestions'
+    targets:
+      type: array
+      description: The router's targets - a classifier router's model per tier, or a conditional router's targets. Omitted when there are none.
+      items:
+        $ref: '#/ModelRouterTarget'
+    fallbacks:
+      type: array
+      description: A conditional router's fallback chain, applied with whichever of its targets is chosen. Omitted when there is none.
+      items:
+        $ref: '#/RoutingFallback'
+    routing:
+      $ref: '#/ModelRouterRouting'
 
 ModelRouterList:
   type: object
+  description: The model routers. total_count, limit and offset are sent only for a paged list, one asked for with limit, offset, search or enabled.
+  required:
+    - routers
+    - count
   properties:
     routers:
       type: array
       items:
-        $ref: '#/ModelRouter'
+        $ref: '#/ModelRouterRead'
     count:
       type: integer
+      description: Routers in this response.
+    total_count:
+      type: integer
+      description: Routers matching search and enabled, across every page. Paged lists only.
+    limit:
+      type: integer
+      description: Page size applied (default 25, at most 100). Paged lists only.
+    offset:
+      type: integer
+      description: Offset applied. Paged lists only.
 
 ModelRouterTarget:
   type: object
-  description: One model for one tier of a model router. Omitting provider or model keeps the request's value, but a target sets at least one.
+  description: One target of a model router - one model for one tier of a classifier router, or one of a conditional router's targets, which carry no tier. Several targets in a tier, or in a conditional router, split its requests by weight, and their weights sum to 1. A target that names neither a provider nor a model keeps the request's own, and still applies its key, fallbacks and first-token deadline. Two targets in a tier may not name the same provider, model and key.
   additionalProperties: false
   required:
-    - tier
     - weight
-  anyOf:
-    - required: [provider]
-      properties:
-        provider:
-          type: string
-          minLength: 1
-    - required: [model]
-      properties:
-        model:
-          type: string
-          minLength: 1
   dependentRequired:
     key_id:
       - provider
@@ -4333,41 +4227,54 @@ ModelRouterTarget:
     tier:
       type: string
       enum: [SIMPLE, MEDIUM, COMPLEX]
+      description: The tier the target serves, read in any letter case. Required on a classifier router's targets; a conditional router's targets take none (400). Omitted when empty.
     provider:
       type: [string, 'null']
-      description: Target provider (omit to keep the request's provider). Moving to another provider clears a key the routing rules pinned.
+      description: Target provider (omit to keep the request's provider). Moving the request to another provider clears a key it was pinned to, unless this target pins its own.
     model:
       type: [string, 'null']
       description: Target model (omit to keep the request's model)
     key_id:
       type: [string, 'null']
-      description: UUID of the API key to pin for this target
+      description: ID of the provider key to pin for this target. Requires provider.
     weight:
       type: number
       format: double
       exclusiveMinimum: 0
-      description: Probability weight within the tier; the weights of a tier sum to 1.
+      description: Share of the tier's requests (a conditional router's, of all its requests) this target gets; the weights of a tier sum to 1.
+      example: 0.5
+    ttft_timeout_ms:
+      type: [integer, 'null']
+      minimum: 0
+      maximum: 300000
+      description: Time-to-first-token (TTFT) deadline in milliseconds for streaming requests sent to this target. An attempt with no first token in time is cut off and the next fallback runs; the last attempt is never cut off. 0 or omitted disables it, and 0 is returned as omitted.
     fallbacks:
       type: array
-      description: Fallback chain used when this target is chosen. A non-empty list replaces the request's chain; omit it or send [] to keep the chain the routing rules set.
+      description: A classifier router's targets only - the fallback chain used when this target is chosen. A non-empty list replaces the request's chain; omit it or send [] to keep the request's own. A conditional router takes its chain on the router and refuses one here (400).
       items:
         $ref: '#/RoutingFallback'
 
 ModelRouterTargetsRequest:
   type: object
-  description: The targets that replace a model router's. Weights within a tier sum to 1; an empty list clears them.
+  description: The targets that replace a model router's and, for a conditional router, its fallback chain, saved together or not at all. Unknown fields are refused with 400.
   additionalProperties: false
   required:
     - targets
   properties:
     targets:
       type: array
+      description: The new targets, checked against the router's mode; [] clears them.
       items:
         $ref: '#/ModelRouterTarget'
+    fallbacks:
+      type: array
+      description: A conditional router's chain, applied with whichever of its targets is chosen. Left out keeps the stored chain; [] clears it. A classifier router refuses a non-empty chain here (400); its targets carry their own.
+      items:
+        $ref: '#/RoutingFallback'
 
 ModelRouterRouting:
   type: object
-  description: Which requests a model router takes. Routers are tried after the routing rules, on the request as the routing rules left it - narrowest scope first (virtual key, user, team, customer, global), by priority within a scope - and the first enabled router whose condition holds classifies the request. No other router is tried.
+  description: Which requests a model router takes, and what the walk does once it has. Routers are walked narrowest scope first (virtual key, user, team, customer, global), by priority within a scope, and the first enabled router whose condition holds takes the request. A router that applies a target ends the walk unless it is chained.
   additionalProperties: false
   allOf:
     - if:
@@ -4385,8 +4292,7 @@ ModelRouterRouting:
   properties:
     enabled:
       type: boolean
-      default: false
-      description: Whether the router takes requests.
+      description: Whether the router takes requests. On create, routing that leaves it out turns a conditional router on and leaves a classifier router off.
     scope:
       type: string
       enum: [global, team, customer, virtual_key, user]
@@ -4397,19 +4303,27 @@ ModelRouterRouting:
       description: ID of the scope's entity. Required when scope is not global; dropped for global.
     cel_expression:
       type: string
-      description: Optional CEL condition over the request as the routing rules left it. Empty takes every request in the scope. A condition of model == "<name>" lets apps ask for the router by that model name. Cannot use complexity_tier, which the router decides once it takes the request.
+      description: Optional CEL condition over the request as it reaches this router (model, provider, headers and so on), after any chained router before it. Empty takes every request in the scope. A condition of model == "<name>" lets apps ask for the router by that model name. Cannot use complexity_tier, which the router decides once it takes the request.
     query:
       type: [object, 'null']
       description: Visual condition builder state (react-querybuilder combinator and rules). Not evaluated; cel_expression is.
     priority:
       type: integer
       minimum: 0
-      default: 0
-      description: Order within the scope; lower is tried first. Unique within the same scope and scope_id among model routers, separate from routing rule priorities; a duplicate returns 409.
+      description: Order within the scope; lower is tried first. Unique within the same scope and scope_id among model routers; a duplicate returns 409. On create, routing that leaves it out puts the router after every router in its scope.
+    chain:
+      type: boolean
+      default: false
+      description: Walk the routers again, from the top, on the provider and model this router chose. A chained router fires once in a request, the routers are walked at most routing_chain_max_depth times in all (the client config setting, default 10), the first walk included, and only the last router's key, fallbacks and first-token deadline are applied. Omitted when false.
+    empty_target:
+      type: string
+      enum: [next_router, original_model]
+      default: original_model
+      description: Classifier routers only - what happens to a request the router has no target for, because it produced no tier or the tier has no target. next_router passes the request to the next router. original_model, the default, keeps the request's provider and model and ends the walk; it is returned as omitted. Read in any letter case. A conditional router with no target always passes the request on.
 
 ModelRouterRoutingUpdate:
   type: object
-  description: A change to a model router's routing. Each field sent replaces the stored value; an omitted field keeps it. A non-global scope needs a scope_id, sent or already stored.
+  description: A change to a model router's routing. Each field sent replaces the stored value; an omitted field keeps it. A non-global scope needs a scope_id, sent or already stored. Unknown fields are refused with 400.
   additionalProperties: false
   properties:
     enabled:
@@ -4418,13 +4332,13 @@ ModelRouterRoutingUpdate:
     scope:
       type: string
       enum: [global, team, customer, virtual_key, user]
-      description: Scope level. Changing to global drops scope_id.
+      description: Scope level. Changing to global drops scope_id. A scope where another router has this router's name is 409.
     scope_id:
       type: [string, 'null']
-      description: ID of the scope's entity. The team, customer or virtual key must exist (400 otherwise); a user scope_id is not checked.
+      description: ID of the scope's entity. When scope or scope_id is sent, the team, customer or virtual key must exist (400 otherwise); a user scope_id is not checked.
     cel_expression:
       type: string
-      description: CEL condition over the request as the routing rules left it; empty takes every request in the scope. Cannot use complexity_tier. Sent without query, it clears the stored builder state.
+      description: CEL condition over the request as it reaches this router; empty takes every request in the scope. Cannot use complexity_tier. Sent without query, it clears the stored builder state.
     query:
       type: [object, 'null']
       description: Visual condition builder state for cel_expression. Not evaluated.
@@ -4432,6 +4346,13 @@ ModelRouterRoutingUpdate:
       type: integer
       minimum: 0
       description: Order within the scope; lower is tried first. A priority another router in the same scope holds returns 409.
+    chain:
+      type: boolean
+      description: Walk the routers again, from the top, on the provider and model this router chose. See ModelRouterRouting.chain.
+    empty_target:
+      type: string
+      enum: [next_router, original_model]
+      description: Classifier routers only - what happens to a request the router has no target for. See ModelRouterRouting.empty_target.
 
 ModelRouterDefaults:
   type: object
@@ -4690,7 +4611,7 @@ AddModelRouterPhrasesResponse:
     - type: object
       properties:
         router:
-          $ref: '#/ModelRouter'
+          $ref: '#/ModelRouterRead'
         accepted:
           type: array
           description: Only the suggestions actually marked accepted. One a run superseded while the phrases were saved, or whose status could not be written, is left out; the phrases stay saved either way.
