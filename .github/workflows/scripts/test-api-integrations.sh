@@ -239,7 +239,8 @@ fi
 
 # The wiring collections each boot a clean server (no providers, sqlite stores):
 # routing-wiring creates the global standard providers (openai, azure, bedrock,
-# vertex), which the server above already configures from tests/config.json.
+# vertex), which the server above already configures from tests/config.json, and
+# dagon; model-catalog-wiring creates the global dagon provider.
 # Both call real providers through the job's keys, and send BIFROST_SETUP_TOKEN
 # on /api calls, since their servers inherit it and have no admin.
 echo ""

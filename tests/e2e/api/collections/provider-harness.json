@@ -341,7 +341,7 @@
           "  // JSON or multipart body, or from the path on the Gemini-shaped routes, up to the last colon since",
           "  // a Bedrock id can contain one. Only standard provider names count as a prefix: a namespaced",
           "  // model such as meta-llama/Llama-3.1-8B names no provider, and a custom provider is not known here.",
-          "  var __standard = ['openai', 'azure', 'anthropic', 'bedrock', 'bedrock_mantle', 'cohere', 'vertex', 'mistral', 'ollama', 'opencode-go', 'opencode-zen', 'groq', 'sgl', 'parasail', 'perplexity', 'cerebras', 'deepseek', 'gemini', 'openrouter', 'elevenlabs', 'huggingface', 'nebius', 'xai', 'replicate', 'vllm', 'runway', 'runware', 'fireworks', 'sarvam', 'wafer', 'github-copilot', 'databricks', 'cloudflare', 'typesafe', 'minimax', 'byteplus', 'baseten', 'machgen'];",
+          "  var __standard = ['openai', 'azure', 'anthropic', 'bedrock', 'bedrock_mantle', 'cohere', 'vertex', 'mistral', 'ollama', 'opencode-go', 'opencode-zen', 'groq', 'sgl', 'parasail', 'perplexity', 'cerebras', 'deepseek', 'gemini', 'openrouter', 'elevenlabs', 'huggingface', 'nebius', 'xai', 'replicate', 'vllm', 'runway', 'runware', 'fireworks', 'sarvam', 'wafer', 'github-copilot', 'databricks', 'cloudflare', 'typesafe', 'minimax', 'byteplus', 'baseten', 'machgen', 'dagon'];",
           "  var __model = null;",
           "  try {",
           "    var __raw = pm.request && pm.request.body && pm.request.body.mode === 'raw' ? pm.request.body.raw : '';",
@@ -373284,6 +373284,473 @@
             }
           },
           "response": []
+        }
+      ]
+    },
+    {
+      "name": "393. Dagon provider (dagon provider)",
+      "description": "Dagon is reached through its OpenAI-compatible API for chat completions and its native /v1/responses endpoint; Dagon does not serve text completions or embeddings, so there is no case for them. Model ids can be namespaced (arcium-blackthorn/qwen3.8-27b-bllm), so the dagon/ prefix is stripped once and the rest is sent as-is. Model listing goes to Dagon's /v1/models and token counting to its Anthropic-compatible /v1/messages/count_tokens endpoint. These cases pin that a plain chat call, a chat stream and a Responses call come back in OpenAI shape from the dagon provider, that /v1/models lists Dagon's catalog with each id prefixed by dagon/ exactly once, and that /v1/responses/input_tokens returns a positive input token count from the dagon provider. Two /anthropic/v1/messages cases use the dagon key alias abliterated-model-anthropic, which sets use_anthropic_endpoints, so Bifrost calls Dagon's Anthropic-compatible /v1/messages; they read the outbound body from extra_fields.raw_request. With web_search and a lookup function, web_search is dropped and the function, tool_choice any and the rest of the request reach Dagon unchanged. With only web_search, the request goes out with neither tools nor tool_choice, since the upstream rejects a tool_choice without tools.",
+      "item": [
+        {
+          "name": "/v1/chat/completions - answer through the Dagon chat API - dagon/abliterated-model",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('answer served by dagon with usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices[0].message.content, 'empty content: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('dagon');",
+                  "  pm.expect(j.usage.total_tokens, 'usage missing').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"dagon/abliterated-model\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 * 23? Answer with just the number.\"\n    }\n  ],\n  \"max_tokens\": 512\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions stream - SSE chunks end with a finish_reason - dagon/abliterated-model",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('stream completes', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(text, 'no SSE data lines').to.include('data:');",
+                  "  pm.expect(text, 'no finish_reason in stream').to.match(/\"finish_reason\":\"(stop|length)\"/);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"dagon/abliterated-model\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one short sentence.\"\n    }\n  ],\n  \"max_tokens\": 32,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses - answer through the native Dagon Responses API - dagon/arcium-blackthorn/qwen3.8-27b-bllm",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('response served by dagon', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.output, 'no output: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('dagon');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"dagon/arcium-blackthorn/qwen3.8-27b-bllm\",\n  \"input\": \"Say hello in one short sentence.\",\n  \"max_output_tokens\": 64\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/models?provider=dagon - list the Dagon catalog with each id prefixed once - dagon",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('dagon catalog listed with dagon/ ids', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var data = pm.response.json().data;",
+                  "  pm.expect(data, 'no models: ' + pm.response.text()).to.be.an('array').that.is.not.empty;",
+                  "  var ids = data.map(function (m) { return m.id; });",
+                  "  ids.forEach(function (id) {",
+                  "    pm.expect(id.indexOf('dagon/'), id + ' lacks the dagon/ prefix').to.eql(0);",
+                  "    pm.expect(id.indexOf('dagon/dagon/'), id + ' is prefixed twice').to.eql(-1);",
+                  "  });",
+                  "  pm.expect(ids, 'dagon/abliterated-model missing').to.include('dagon/abliterated-model');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/models?provider=dagon",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "models"
+              ],
+              "query": [
+                {
+                  "key": "provider",
+                  "value": "dagon"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses/input_tokens - count tokens through Dagon's count_tokens API - dagon/abliterated-model",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('input tokens counted by dagon', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.input_tokens, 'no input_tokens: ' + pm.response.text()).to.be.a('number').and.above(0);",
+                  "  pm.expect(j.extra_fields.provider).to.eql('dagon');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"dagon/abliterated-model\",\n  \"input\": \"Count the tokens in this short sentence.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses/input_tokens",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses",
+                "input_tokens"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/anthropic/v1/messages - use_anthropic_endpoints alias drops web_search and keeps the lookup function and tool_choice - dagon/abliterated-model-anthropic",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var PROMPT = \"What is the weather in Paris? Use the lookup tool.\";",
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "// The alias abliterated-model-anthropic carries use_anthropic_endpoints, so Dagon is called on its",
+                  "// Anthropic-compatible /v1/messages endpoint. raw_request is the body Bifrost sent upstream: an",
+                  "// Anthropic Messages body (max_tokens, input_schema tools, tool_choice object) proves that wire,",
+                  "// since the OpenAI-compatible wire would carry tools[].function and a string tool_choice.",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "var textOf = function (content) {",
+                  "  if (typeof content === 'string') { return content; }",
+                  "  return (content || []).filter(function (b) { return b && b.type === 'text'; }).map(function (b) { return b.text; }).join('');",
+                  "};",
+                  "pm.test('answer served by dagon as an Anthropic message', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt).to.eql(200);",
+                  "  pm.expect(body.type, 'not an Anthropic message: ' + txt.slice(0, 400)).to.eql('message');",
+                  "  pm.expect(body.content, 'empty content: ' + txt.slice(0, 400)).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect((body.extra_fields || {}).provider, txt.slice(0, 400)).to.eql('dagon');",
+                  "});",
+                  "pm.test('the rest of the request reaches Dagon unchanged', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(rr.model, 'the alias must resolve to its model id: ' + wire.slice(0, 400)).to.eql('abliterated-model');",
+                  "  pm.expect(rr.max_tokens, wire.slice(0, 400)).to.eql(256);",
+                  "  pm.expect(rr.messages, wire.slice(0, 600)).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(rr.messages[0].role, wire.slice(0, 600)).to.eql('user');",
+                  "  pm.expect(textOf(rr.messages[0].content), wire.slice(0, 600)).to.eql(PROMPT);",
+                  "});",
+                  "pm.test('web_search is dropped and the lookup function is sent as it was given', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  var tools = rr.tools || [];",
+                  "  tools.forEach(function (t) {",
+                  "    pm.expect(String((t && t.type) || ''), 'a built-in web_search tool reached Dagon: ' + wire.slice(0, 600)).to.not.match(/^web_search/);",
+                  "  });",
+                  "  pm.expect(tools.length, 'want only the lookup function on the wire: ' + wire.slice(0, 600)).to.eql(1);",
+                  "  pm.expect(tools[0].name, wire.slice(0, 600)).to.eql('lookup');",
+                  "  pm.expect(tools[0].description, wire.slice(0, 600)).to.eql('Look up the current weather for a city');",
+                  "  pm.expect(tools[0].function, 'OpenAI-shaped tool: the call did not use /v1/messages: ' + wire.slice(0, 600)).to.be.undefined;",
+                  "  pm.expect(tools[0].input_schema, wire.slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(tools[0].input_schema.type, wire.slice(0, 600)).to.eql('object');",
+                  "  pm.expect(tools[0].input_schema.properties.city.type, wire.slice(0, 600)).to.eql('string');",
+                  "  pm.expect(tools[0].input_schema.required, wire.slice(0, 600)).to.eql(['city']);",
+                  "});",
+                  "pm.test('tool_choice any is kept while a tool remains', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(rr.tool_choice, 'tool_choice was dropped although lookup remains: ' + wire.slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(rr.tool_choice.type, wire.slice(0, 600)).to.eql('any');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"dagon/abliterated-model-anthropic\",\n  \"max_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"web_search_20250305\",\n      \"name\": \"web_search\",\n      \"max_uses\": 1\n    },\n    {\n      \"name\": \"lookup\",\n      \"description\": \"Look up the current weather for a city\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"city\": {\n            \"type\": \"string\"\n          }\n        },\n        \"required\": [\n          \"city\"\n        ]\n      }\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"any\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is the weather in Paris? Use the lookup tool.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/anthropic/v1/messages - use_anthropic_endpoints alias with only web_search sends no tools and no tool_choice - dagon/abliterated-model-anthropic",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var PROMPT = \"Say hello in one short sentence.\";",
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "// The alias abliterated-model-anthropic carries use_anthropic_endpoints, so Dagon is called on its",
+                  "// Anthropic-compatible /v1/messages endpoint. raw_request is the body Bifrost sent upstream: an",
+                  "// Anthropic Messages body (max_tokens, input_schema tools, tool_choice object) proves that wire,",
+                  "// since the OpenAI-compatible wire would carry tools[].function and a string tool_choice.",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "var textOf = function (content) {",
+                  "  if (typeof content === 'string') { return content; }",
+                  "  return (content || []).filter(function (b) { return b && b.type === 'text'; }).map(function (b) { return b.text; }).join('');",
+                  "};",
+                  "pm.test('answer served by dagon as an Anthropic message', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt).to.eql(200);",
+                  "  pm.expect(body.type, 'not an Anthropic message: ' + txt.slice(0, 400)).to.eql('message');",
+                  "  pm.expect(body.content, 'empty content: ' + txt.slice(0, 400)).to.be.an('array').that.is.not.empty;",
+                  "  pm.expect((body.extra_fields || {}).provider, txt.slice(0, 400)).to.eql('dagon');",
+                  "});",
+                  "pm.test('the rest of the request reaches Dagon unchanged', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(rr.model, 'the alias must resolve to its model id: ' + wire.slice(0, 400)).to.eql('abliterated-model');",
+                  "  pm.expect(rr.max_tokens, wire.slice(0, 400)).to.eql(256);",
+                  "  pm.expect(rr.messages, wire.slice(0, 600)).to.be.an('array').with.lengthOf(1);",
+                  "  pm.expect(rr.messages[0].role, wire.slice(0, 600)).to.eql('user');",
+                  "  pm.expect(textOf(rr.messages[0].content), wire.slice(0, 600)).to.eql(PROMPT);",
+                  "});",
+                  "pm.test('with every tool filtered out, neither tools nor tool_choice is sent', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  // A tool_choice of any with no tools is rejected by the upstream, so both must go.",
+                  "  pm.expect(rr, 'tools reached Dagon: ' + wire.slice(0, 600)).to.not.have.property('tools');",
+                  "  pm.expect(rr, 'tool_choice reached Dagon without tools: ' + wire.slice(0, 600)).to.not.have.property('tool_choice');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"dagon/abliterated-model-anthropic\",\n  \"max_tokens\": 256,\n  \"tools\": [\n    {\n      \"type\": \"web_search_20250305\",\n      \"name\": \"web_search\",\n      \"max_uses\": 1\n    }\n  ],\n  \"tool_choice\": {\n    \"type\": \"any\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one short sentence.\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/anthropic/v1/messages - use_anthropic_endpoints alias replays an unsigned thinking block to Dagon - dagon/abliterated-model-anthropic",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var THINKING = \"I privately choose the code word PAMPLEMOUSSE-47.\";",
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "// Dagon never signs thinking, so a client replays its thinking with an empty signature. Dagon is",
+                  "// one of the hosts whose Anthropic builder keeps such a block (KeepUnsignedThinking); native",
+                  "// Anthropic would have it stripped. raw_request is the body Bifrost sent to Dagon's /v1/messages.",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "var wire = JSON.stringify(rr || null);",
+                  "pm.test('answer served by dagon as an Anthropic message', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt).to.eql(200);",
+                  "  pm.expect(body.type, 'not an Anthropic message: ' + txt.slice(0, 400)).to.eql('message');",
+                  "  pm.expect((body.extra_fields || {}).provider, txt.slice(0, 400)).to.eql('dagon');",
+                  "});",
+                  "pm.test('the unsigned thinking block reaches Dagon in place', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable: ' + txt.slice(0, 400)).to.be.an('object');",
+                  "  pm.expect(rr.model, wire.slice(0, 400)).to.eql('abliterated-model');",
+                  "  var assistant = (rr.messages || [])[1] || {};",
+                  "  pm.expect(assistant.role, wire.slice(0, 800)).to.eql('assistant');",
+                  "  var blocks = Array.isArray(assistant.content) ? assistant.content : [];",
+                  "  var thinking = blocks.filter(function (b) { return b && b.type === 'thinking'; });",
+                  "  pm.expect(thinking.length, 'the unsigned thinking block was stripped: ' + wire.slice(0, 800)).to.eql(1);",
+                  "  pm.expect(thinking[0].thinking, wire.slice(0, 800)).to.eql(THINKING);",
+                  "  pm.expect(blocks[0] && blocks[0].type, 'thinking must stay ahead of the tool_use: ' + wire.slice(0, 800)).to.eql('thinking');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "anthropic-version",
+                "value": "2023-06-01"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"dagon/abliterated-model-anthropic\",\n  \"max_tokens\": 3000,\n  \"thinking\": {\n    \"type\": \"enabled\",\n    \"budget_tokens\": 2000\n  },\n  \"tools\": [\n    {\n      \"name\": \"ping\",\n      \"description\": \"ping\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"properties\": {}\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Pick a code word, then call ping.\"\n    },\n    {\n      \"role\": \"assistant\",\n      \"content\": [\n        {\n          \"type\": \"thinking\",\n          \"thinking\": \"I privately choose the code word PAMPLEMOUSSE-47.\",\n          \"signature\": \"\"\n        },\n        {\n          \"type\": \"tool_use\",\n          \"id\": \"t1\",\n          \"name\": \"ping\",\n          \"input\": {}\n        }\n      ]\n    },\n    {\n      \"role\": \"user\",\n      \"content\": [\n        {\n          \"type\": \"tool_result\",\n          \"tool_use_id\": \"t1\",\n          \"content\": \"pong\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
         }
       ]
     }

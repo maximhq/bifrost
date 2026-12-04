@@ -1,4 +1,6 @@
+import type { Page } from "@playwright/test";
 import { expect, test } from "../../core/fixtures/base.fixture";
+import type { ProvidersPage } from "./pages/providers.page";
 import { createProviderKeyData } from "./providers.data";
 
 test.describe("Provider Key Management", () => {
@@ -209,6 +211,178 @@ test.describe("Provider Key Management", () => {
         if (createdProvider && (await providersPage.providerExists("sagemaker"))) {
           await providersPage.deleteProvider("sagemaker", { skipToastWait: true });
           await expect(providersPage.getProviderItem("sagemaker")).toHaveCount(0, { timeout: 5000 });
+        }
+      }
+    });
+  });
+
+  test.describe("Dagon keys", () => {
+    // A step that fails while the key editor is open leaves the modal sheet over the providers
+    // table, and cleanup's row-menu click would wait behind it until it times out. Close an open
+    // option list and the editor first.
+    const closeKeyEditor = async (page: Page, providersPage: ProvidersPage) => {
+      if (await page.getByRole("listbox").isVisible()) {
+        await page.keyboard.press("Escape");
+      }
+      if (await providersPage.keyForm.isVisible()) {
+        await providersPage.keyCancelBtn.click();
+        await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      }
+    };
+
+    // The Dagon key form offers the Anthropic-endpoints switch; the choice must be saved on the
+    // key and shown again when the editor is reopened after a reload, in both directions.
+    test("should save and reload the key's use_anthropic_endpoints setting", async ({ providersPage, page, request }) => {
+      const keyName = `Dagon-Key-${Date.now()}`;
+      const createdProvider = !(await providersPage.providerExists("dagon"));
+      const savedSetting = async () => {
+        const response = await request.get("/api/providers/dagon/keys");
+        expect(response.ok(), await response.text()).toBeTruthy();
+        const body = await response.json();
+        const saved = (body.keys as Array<{ name: string; use_anthropic_endpoints?: boolean }>).find((k) => k.name === keyName);
+        expect(saved, `key ${keyName} was not saved`).toBeTruthy();
+        return saved?.use_anthropic_endpoints ?? false;
+      };
+      const reopenAfterReload = async () => {
+        await page.reload();
+        await providersPage.selectProvider("dagon");
+        await providersPage.openKeyEditor(keyName);
+      };
+      const anthropicSwitch = page.getByTestId("key-switch-use-anthropic-endpoints");
+
+      try {
+        if (createdProvider) {
+          await providersPage.addKnownProviderFromDropdown("dagon");
+        }
+        await providersPage.selectProvider("dagon");
+
+        await providersPage.dismissToasts();
+        await providersPage.addKeyBtn.click();
+        await expect(providersPage.keyForm).toBeVisible();
+        await page.getByLabel("Name", { exact: true }).fill(keyName);
+        await page.getByLabel("API Key").fill("dagon-e2e-test-key");
+        await expect(anthropicSwitch).toHaveAttribute("data-state", "unchecked");
+        await anthropicSwitch.click();
+        await expect(anthropicSwitch).toHaveAttribute("data-state", "checked");
+        await providersPage.keySaveBtn.click();
+        await providersPage.waitForSuccessToast();
+        await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+        expect(await savedSetting()).toBe(true);
+
+        await reopenAfterReload();
+        await expect(anthropicSwitch).toHaveAttribute("data-state", "checked");
+
+        // Turning it off must persist too, not fall back to the stored "on".
+        await anthropicSwitch.click();
+        await expect(anthropicSwitch).toHaveAttribute("data-state", "unchecked");
+        await providersPage.keySaveBtn.click();
+        await providersPage.waitForSuccessToast();
+        await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+        expect(await savedSetting()).toBe(false);
+
+        await reopenAfterReload();
+        await expect(anthropicSwitch).toHaveAttribute("data-state", "unchecked");
+        await providersPage.keyCancelBtn.click();
+        await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      } finally {
+        await closeKeyEditor(page, providersPage);
+        if (await providersPage.keyExists(keyName, 2000)) {
+          await providersPage.deleteKey(keyName);
+        }
+        if (createdProvider && (await providersPage.providerExists("dagon"))) {
+          await providersPage.deleteProvider("dagon", { skipToastWait: true });
+          await expect(providersPage.getProviderItem("dagon")).toHaveCount(0, { timeout: 5000 });
+        }
+      }
+    });
+
+    // A Dagon deployment can override the key's Anthropic-endpoints choice. Each override state
+    // (on, off, back to the key setting) must be saved on the alias and shown again after a reload.
+    test("should save and reload a deployment's use_anthropic_endpoints override", async ({ providersPage, page, request }) => {
+      const keyName = `Dagon-Deployment-${Date.now()}`;
+      const alias = "dagon-e2e-deployment";
+      const createdProvider = !(await providersPage.providerExists("dagon"));
+      const override = page.getByTestId("deployment-use-anthropic-endpoints");
+      const savedKey = async () => {
+        const response = await request.get("/api/providers/dagon/keys");
+        expect(response.ok(), await response.text()).toBeTruthy();
+        const body = await response.json();
+        const saved = (
+          body.keys as Array<{ name: string; use_anthropic_endpoints?: boolean; aliases?: Record<string, { use_anthropic_endpoints?: boolean }> }>
+        ).find((k) => k.name === keyName);
+        expect(saved, `key ${keyName} was not saved`).toBeTruthy();
+        return saved!;
+      };
+      const editAfterReload = async () => {
+        await page.reload();
+        await providersPage.selectProvider("dagon");
+        await providersPage.dismissToasts();
+        await providersPage.openKeyEditor(keyName);
+        await page.getByTestId(`deployment-expand-${alias}`).click();
+      };
+      const selectOverride = async (label: string) => {
+        await override.click();
+        await page.getByRole("option", { name: label, exact: true }).click();
+      };
+      const save = async () => {
+        await providersPage.keySaveBtn.click();
+        await providersPage.waitForSuccessToast();
+        await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      };
+
+      try {
+        if (createdProvider) {
+          // The key is posted through the API next, so create the provider the same way: the
+          // dropdown's create request can still be in flight when that key request is sent.
+          const added = await request.post("/api/providers", { data: { provider: "dagon" } });
+          expect(added.ok(), await added.text()).toBeTruthy();
+        }
+        const created = await request.post("/api/providers/dagon/keys", {
+          data: {
+            name: keyName,
+            value: "dagon-e2e-test-key",
+            models: ["*"],
+            weight: 1,
+            aliases: { [alias]: { model_id: "abliterated-model" } },
+          },
+        });
+        expect(created.ok(), await created.text()).toBeTruthy();
+
+        await editAfterReload();
+        await expect(override).toContainText("Use key setting");
+        await selectOverride("On");
+        await save();
+        let key = await savedKey();
+        expect(key.aliases?.[alias]?.use_anthropic_endpoints).toBe(true);
+        expect(key.use_anthropic_endpoints ?? false).toBe(false);
+
+        await editAfterReload();
+        await expect(override).toContainText("On");
+        await selectOverride("Off");
+        await save();
+        key = await savedKey();
+        expect(key.aliases?.[alias]?.use_anthropic_endpoints).toBe(false);
+
+        await editAfterReload();
+        await expect(override).toContainText("Off");
+        await selectOverride("Use key setting");
+        await save();
+        key = await savedKey();
+        expect(key.aliases?.[alias]).toBeTruthy();
+        expect(key.aliases?.[alias]?.use_anthropic_endpoints).toBeUndefined();
+
+        await editAfterReload();
+        await expect(override).toContainText("Use key setting");
+        await providersPage.keyCancelBtn.click();
+        await expect(providersPage.keyForm).not.toBeVisible({ timeout: 5000 });
+      } finally {
+        await closeKeyEditor(page, providersPage);
+        if (await providersPage.keyExists(keyName, 2000)) {
+          await providersPage.deleteKey(keyName);
+        }
+        if (createdProvider && (await providersPage.providerExists("dagon"))) {
+          await providersPage.deleteProvider("dagon", { skipToastWait: true });
+          await expect(providersPage.getProviderItem("dagon")).toHaveCount(0, { timeout: 5000 });
         }
       }
     });
