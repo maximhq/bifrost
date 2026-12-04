@@ -1,0 +1,189 @@
+---
+title: "SCX.ai"
+description: "SCX.ai API conversion guide - OpenAI-compatible format, streaming, tool calling and reasoning"
+icon: "s"
+---
+
+## Overview
+
+[SCX.ai](https://scx.ai) is an Australian sovereign AI platform that serves open and frontier models, such as GLM, Kimi, Qwen and DeepSeek, through an **OpenAI-compatible API**. Bifrost delegates to the OpenAI implementation with standard parameter handling. Key characteristics:
+- **OpenAI API compatibility** - Same request and response format as OpenAI
+- **Full streaming support** - Server-Sent Events with usage tracking
+- **Tool calling** - Function definitions and tool choice in the OpenAI schema
+- **Reasoning** - Reasoning models return `reasoning_content`, which Bifrost maps to the message's `reasoning`
+- **Responses API** - Converted to Chat Completions
+
+### Supported Operations
+
+| Operation | Non-Streaming | Streaming | Endpoint |
+|-----------|---------------|-----------|----------|
+| Chat Completions | ✅ | ✅ | `/v1/chat/completions` |
+| Responses API | ✅ | ✅ | `/v1/chat/completions` |
+| List Models | ✅ | - | `/v1/models` |
+| Text Completions | ❌ | ❌ | - |
+| Embeddings | ❌ | - | - |
+| Image Generation | ❌ | ❌ | - |
+| Speech (TTS) | ❌ | ❌ | - |
+| Transcriptions (STT) | ❌ | ❌ | - |
+| Files | ❌ | ❌ | - |
+| Batch | ❌ | ❌ | - |
+
+<Note>
+**Unsupported Operations** (❌): Text Completions, Embeddings, Image Generation, Speech, Transcriptions, Files, and Batch return `UnsupportedOperationError`. SCX.ai serves its models through chat completions.
+</Note>
+
+### Models
+
+Some of the models SCX.ai serves. List Models returns the models your key can use, prefixed with `scx-ai/`.
+
+| Model | Context window | Max output | Input |
+|-------|----------------|------------|-------|
+| `GLM-5.4` | 1,000,000 | 131,072 | Text, image, video, PDF |
+| `GLM-5.3` | 1,000,000 | 131,072 | Text |
+| `GLM-5.3-Flash` | 1,000,000 | 131,072 | Text, image, video, PDF |
+| `Kimi-K3` | 1,048,576 | 1,048,576 | Text, image, video |
+| `Kimi-K3.1-Pro` | 1,048,576 | 1,048,576 | Text, image, video |
+| `Kimi-K2.7-Code` | 262,144 | 262,144 | Text, image, video |
+| `Qwen4-Max` | 1,000,000 | 262,144 | Text, image, video |
+| `Qwen3.8-Max` | 1,000,000 | 131,072 | Text, image, video |
+| `DeepSeek-V4.1-flash-1017` | 1,000,000 | 384,000 | Text, image |
+| `DeepSeek-V4.1-flash` | 1,000,000 | 384,000 | Text, image |
+| `DeepSeek-V4-pro` | 1,000,000 | 384,000 | Text |
+| `DeepSeek-V4-flash` | 1,000,000 | 384,000 | Text |
+
+`Qwen3.8-Max` takes up to 983,616 input tokens.
+
+## Setup & Configuration
+
+Bifrost calls `https://api.scx.ai` by default and sends the SCX.ai API key as a bearer token. Bifrost appends the `/v1/...` paths itself. To create an API key, see the [SCX.ai documentation](https://platform.scx.ai/docs).
+
+<Tabs>
+<Tab title="Web UI">
+
+1. Navigate to **Models** > **Model Providers**. Look for **SCX.ai** under **Configured Providers**. If it is missing, click on **Add New Provider** and select **SCX.ai**.
+2. Click **Add Key** or edit an existing key.
+3. Set a name for your key.
+4. Paste your API key directly or use an environment variable (for example, `env.SCX_API_KEY`).
+5. Set **Allowed Models** to **All Models** (default) or the specific model allowlist you want this key to serve.
+6. Save the provider configuration.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "providers": {
+    "scx-ai": {
+      "keys": [
+        {
+          "name": "scx-ai-key-1",
+          "value": "env.SCX_API_KEY",
+          "models": [
+            "*"
+          ],
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+}
+```
+
+</Tab>
+<Tab title="API">
+Refer to the API documentation for [Provider Keys Management](https://docs.getbifrost.ai/api-reference/providers/create-a-key-for-a-provider).
+</Tab>
+<Tab title="Go SDK">
+
+```go
+case schemas.SCXAI:
+    return []schemas.Key{{
+        Name:   "scx-ai-key-1",
+        Value:  *schemas.NewSecretVar("env.SCX_API_KEY"),
+        Models: []string{"*"},
+        Weight: 1.0,
+    }}, nil
+```
+
+</Tab>
+</Tabs>
+
+---
+
+# 1. Chat Completions
+
+## Request Parameters
+
+SCX.ai supports the standard OpenAI chat completion parameters. For the full parameter reference and behavior, see [OpenAI Chat Completions](/providers/supported-providers/openai#1-chat-completions).
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "scx-ai/GLM-5.3",
+    "messages": [{"role": "user", "content": "Hello!"}]
+  }'
+```
+
+### Filtered Parameters
+
+Removed before the request is sent, as for other OpenAI-compatible providers:
+- `prediction`
+- `prompt_cache_key`, `prompt_cache_retention`, `prompt_cache_options`
+- `verbosity`
+- `store`
+- `web_search_options`
+
+### Reasoning
+
+Reasoning models such as `GLM-5.3` and `DeepSeek-V4.1-flash-1017` return their thinking in `reasoning_content`, both in full responses and in stream deltas. Bifrost maps it to the message's `reasoning` field and returns it under both `reasoning` and `reasoning_content`. Reasoning tokens are reported in `usage.completion_tokens_details.reasoning_tokens`.
+
+---
+
+# 2. Responses API
+
+Converted internally to Chat Completions:
+
+```
+ResponsesRequest → ChatRequest → ChatCompletion → ResponsesResponse
+```
+
+Same parameter support as Chat Completions. `previous_response_id` and `conversation` are not carried over to the chat request, so send the full conversation history in `input`. Reasoning from chat responses becomes a `reasoning` output item.
+
+---
+
+# 3. List Models
+
+Lists the models your key can use from SCX.ai's `/v1/models`, prefixed with `scx-ai/`. Context length and token limits come from Bifrost's model catalog when it has an entry for the model.
+
+---
+
+## Unsupported Features
+
+| Feature | Reason |
+|---------|--------|
+| Text Completions | Not offered by SCX.ai API |
+| Embeddings | Not offered by SCX.ai API |
+| Image Generation | Not offered by SCX.ai API |
+| Speech/TTS | Not offered by SCX.ai API |
+| Transcription/STT | Not offered by SCX.ai API |
+| Batch Operations | Not supported by the SCX.ai provider |
+| File Management | Not supported by the SCX.ai provider |
+
+---
+
+## Caveats
+
+<Accordion title="Pricing">
+**Severity**: Low
+**Behavior**: Costs are computed from Bifrost's model catalog
+**Impact**: An SCX.ai model without a catalog price is not costed
+**Fix**: Add the model's price as a [pricing override](/providers/custom-pricing)
+</Accordion>
+
+<Accordion title="Parameter Filtering">
+**Severity**: Low
+**Behavior**: OpenAI-specific parameters filtered out
+**Impact**: prompt_cache_key, verbosity, store and the other fields listed above are removed
+**Code**: filterOpenAISpecificParameters
+</Accordion>

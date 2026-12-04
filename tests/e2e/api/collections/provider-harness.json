@@ -321135,6 +321135,143 @@
       ]
     },
     {
+      "name": "418. SCX.ai provider (scx-ai provider)",
+      "description": "SCX.ai is reached through its OpenAI-compatible API at https://api.scx.ai for chat completions. Responses requests are served through chat completions, and SCX.ai serves neither text completions nor embeddings, so there are no cases for them. Reasoning models return thinking in reasoning_content, which Bifrost maps to reasoning. These cases pin that a plain chat call, a chat stream and a Responses call come back in OpenAI shape from the scx-ai provider.",
+      "item": [
+        {
+          "name": "/v1/chat/completions - answer through the SCX.ai chat API - scx-ai/GLM-5.3",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('answer served by scx-ai with usage', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.choices[0].message.content, 'empty content: ' + pm.response.text()).to.be.a('string').and.not.empty;",
+                  "  pm.expect(j.extra_fields.provider).to.eql('scx-ai');",
+                  "  pm.expect(j.usage.total_tokens, 'usage missing').to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"scx-ai/GLM-5.3\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"What is 17 * 23? Answer with just the number.\"\n    }\n  ],\n  \"max_tokens\": 512\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/chat/completions stream - SSE chunks end with a finish_reason - scx-ai/GLM-5.3",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('stream completes', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(text, 'no SSE data lines').to.include('data:');",
+                  "  pm.expect(text, 'no finish_reason in stream').to.match(/\"finish_reason\":\"(stop|length)\"/);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"scx-ai/GLM-5.3\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Say hello in one short sentence.\"\n    }\n  ],\n  \"max_tokens\": 512,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "/v1/responses - Responses shape via chat - scx-ai/GLM-5.3",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('responses output carries a message', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.eql(200);",
+                  "  var j = pm.response.json();",
+                  "  pm.expect(j.output, 'output not an array').to.be.an('array');",
+                  "  var msg = j.output.filter(function (o) { return o.type === 'message'; })[0];",
+                  "  pm.expect(msg, 'no message item: ' + pm.response.text().slice(0, 500)).to.exist;",
+                  "  pm.expect(msg.content[0].text).to.be.a('string').and.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"scx-ai/GLM-5.3\",\n  \"input\": \"Name one primary color.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "345. Model routers: a router's routing takes requests by model name, and the llm classifier picks the tier's model (model router routing)",
       "description": "A model router owns the model each tier gets and its own routing: which requests it takes, after the routing rules. An app that wants a router asks for it by a model name the router's routing matches with `model == \"<name>\"`, and the router's model for the tier the classifier picks replaces that name.\n\nThe prerequest creates a temporary router whose classifier is the llm classifier on openai/gpt-4o-mini (a new router starts off, global, after the other global routers), gives each tier its own openai model (SIMPLE gpt-4o-mini, MEDIUM gpt-4.1-mini, COMPLEX gpt-4o) through PUT /api/routing/model-routers/{id}/targets, and turns its routing on for a unique model name through PUT /api/routing/model-routers/{id}/routing. The request asks for that name on /v1/chat/completions. The test pins that one of the router's tier models served it and, from the request's log, that it was the model of the tier the classifier picked and that the log records the router, the tier and the model-router engine; that saving the router's config through PUT /api/routing/model-routers/{id} leaves its routing and targets as stored; that a new router's defaults are served by GET /api/routing/model-routers/defaults; that /api/logs/rankings/by-dimension accepts dimension=model_router, and dimension=complexity_tier filtered to the router by model_router_ids; that the router list carries the router with its routing; the refusals for bad targets, for bad routing (an unknown scope, a missing or unknown scope_id, a condition that uses complexity_tier or does not compile, a negative priority, an unknown router, a global priority another router has) and for the llm classifier without an llm block; and that the deleted router is gone. The router's id is chosen before the create and registered for cleanup, so it is deleted on every path, including a create that stored it without answering 200. It makes one paid openai/gpt-4o-mini classification call and one paid completion capped at 32 tokens.",
       "item": [
