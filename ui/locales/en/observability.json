@@ -1181,6 +1181,8 @@
 			"enableOverheadBreakdown": "Enable overhead breakdown",
 			"metricsEndpoint": "Metrics Endpoint",
 			"metricsHeadersHelp": "Sent only to the metrics endpoint, in addition to the common headers (e.g. a Databricks table name).",
+			"customLabels": "Custom Labels",
+			"customLabelsHelp": "Comma-separated list of label names to add to every metric. Each label takes its value from the matching x-bf-dim-* request header, or from a value a plugin sets on the request.",
 			"pushInterval": "Push Interval (seconds)",
 			"pushIntervalHelp": "How often to push metrics (1-300 seconds)",
 			"exportRawPayloads": "Export Raw Payloads",

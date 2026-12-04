@@ -1181,6 +1181,8 @@
 			"enableOverheadBreakdown": "Abilita suddivisione dell'overhead",
 			"metricsEndpoint": "Endpoint delle metriche",
 			"metricsHeadersHelp": "Inviato solo all'endpoint delle metriche, oltre agli header comuni (ad es. il nome di una tabella Databricks).",
+			"customLabels": "Etichette personalizzate",
+			"customLabelsHelp": "Elenco separato da virgole di nomi di etichette da aggiungere a ogni metrica. Ogni etichetta prende il valore dall'header di richiesta x-bf-dim-* corrispondente o da un valore impostato da un plugin sulla richiesta.",
 			"pushInterval": "Intervallo di push (secondi)",
 			"pushIntervalHelp": "Frequenza di push delle metriche (1-300 secondi)",
 			"exportRawPayloads": "Esporta payload grezzi",

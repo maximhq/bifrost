@@ -1181,6 +1181,8 @@
 			"enableOverheadBreakdown": "Desglose de los gastos generales",
 			"metricsEndpoint": "Endpoint de Metrics",
 			"metricsHeadersHelp": "Se envía sólo al punto final de métrica, además de los encabezados comunes (por ejemplo, un nombre de tabla Databricks).",
+			"customLabels": "Etiquetas personalizadas",
+			"customLabelsHelp": "Lista separada por comas de nombres de etiquetas que se añaden a cada métrica. Cada etiqueta toma su valor del encabezado de solicitud x-bf-dim-* correspondiente o de un valor que un plugin establece en la solicitud.",
 			"pushInterval": "Interval de empuje (segundos)",
 			"pushIntervalHelp": "Cuán a menudo empujar métricas (1-300 segundos)",
 			"exportRawPayloads": "Exportar payloads sin procesar",

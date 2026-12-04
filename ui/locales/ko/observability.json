@@ -1175,6 +1175,8 @@
 			"enableOverheadBreakdown": "오버헤드 분석 활성화",
 			"metricsEndpoint": "측정항목 끝점",
 			"metricsHeadersHelp": "공통 헤더(예: Databricks 테이블 이름) 외에 측정 항목 끝점에만 전송돼요.",
+			"customLabels": "사용자 지정 레이블",
+			"customLabelsHelp": "모든 메트릭에 추가할 레이블 이름을 쉼표로 구분한 목록입니다. 각 레이블의 값은 해당하는 x-bf-dim-* 요청 헤더 또는 플러그인이 요청에 설정한 값에서 가져옵니다.",
 			"pushInterval": "푸시 간격(초)",
 			"pushIntervalHelp": "지표를 푸시하는 빈도(1~300초)",
 			"exportRawPayloads": "원시 페이로드 내보내기",

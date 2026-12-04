@@ -1181,6 +1181,8 @@
 			"enableOverheadBreakdown": "Overhead-Aufschlüsselung aktivieren",
 			"metricsEndpoint": "Metrik-Endpunkt",
 			"metricsHeadersHelp": "Wird zusätzlich zu den allgemeinen Headern nur an den Metrik-Endpunkt gesendet (z. B. ein Databricks-Tabellenname).",
+			"customLabels": "Benutzerdefinierte Labels",
+			"customLabelsHelp": "Kommagetrennte Liste von Label-Namen, die jeder Metrik hinzugefügt werden. Jedes Label erhält seinen Wert aus dem passenden x-bf-dim-*-Request-Header oder aus einem Wert, den ein Plugin für die Anfrage setzt.",
 			"pushInterval": "Push-Intervall (Sekunden)",
 			"pushIntervalHelp": "Wie oft Metriken gesendet werden sollen (1–300 Sekunden)",
 			"exportRawPayloads": "Rohe Payloads exportieren",

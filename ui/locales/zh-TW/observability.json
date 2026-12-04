@@ -1175,6 +1175,8 @@
 			"enableOverheadBreakdown": "啟用開銷分解",
 			"metricsEndpoint": "Metrics 端點",
 			"metricsHeadersHelp": "僅傳送到 metrics 端點，併疊加通用 Headers（例如 Databricks 表名）。",
+			"customLabels": "自訂標籤",
+			"customLabelsHelp": "要加入每個指標的標籤名稱清單，以逗號分隔。每個標籤的值取自對應的 x-bf-dim-* 請求標頭，或外掛為請求設定的值。",
 			"pushInterval": "推送間隔（秒）",
 			"pushIntervalHelp": "推送指標的頻率（1-300 秒）",
 			"exportRawPayloads": "匯出原始載荷",

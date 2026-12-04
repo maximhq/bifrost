@@ -1937,6 +1937,8 @@ export const otelConfigSchema = z
 		overhead_breakdown_enabled: z.boolean().default(false),
 		metrics_endpoint: secretVarSchema.optional(),
 		metrics_push_interval: z.number().int().min(1).max(300).default(15),
+		// Extra metric labels, resolved per request from x-bf-dim-* or a plugin-set value.
+		custom_labels: z.array(z.string()).default([]),
 		request_headers: z.array(z.string()).default([]),
 		disable_content_logging: z.boolean().default(false),
 		apply_trace_dimensions_to_child_spans: z.boolean().default(false),
