@@ -75,5 +75,6 @@
   <Warning>
   Behaviour change for Go SDK users passing a `nil` `*schemas.BifrostContext`: nil-context requests no longer inherit values from `bifrost.ctx` or the `Init` parent context (`BifrostContextKeyVirtualKey`, `BifrostContextKeyAPIKeyName`, `BifrostContextKeyAPIKeyID`, `BifrostContextKeyAvailableProviders`, or custom plugin keys). Pass an explicit `*schemas.BifrostContext` when sharing key selection, governance, or custom values across calls.
   </Warning>
+- fix: mcp - code mode forwards nested image/audio results to MCP gateway callers (thanks [@Xytronix](https://github.com/Xytronix)!)
 - chore: brotli 1.2.8 and dependency updates
 - chore: upgraded Go to 1.27.4
