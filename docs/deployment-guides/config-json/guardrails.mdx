@@ -546,6 +546,33 @@ Calls Noma Security AI-DR. The Runtime Protection profile assigned to the Noma a
 `base_url` is optional and defaults to `https://api.noma.security`. Use your Noma regional endpoint or broker URL when needed. See [Noma Security](/integrations/guardrails/noma-security) for setup, streaming behavior, and supported content.
 
 </Tab>
+<Tab title="NVIDIA Content Safety">
+
+Calls an NVIDIA content safety model through its OpenAI-compatible `/chat/completions` endpoint, on NVIDIA's hosted API or a self-hosted NIM or vLLM server. An unsafe verdict blocks the request or response.
+
+```json
+{
+  "guardrails_config": {
+    "guardrail_providers": [
+      {
+        "id": 12,
+        "provider_name": "nvidia-content-safety",
+        "policy_name": "nemotron-content-safety",
+        "enabled": true,
+        "timeout": 30,
+        "config": {
+          "api_key": "env.NVIDIA_API_KEY",
+          "model": "nvidia/nemotron-3.5-content-safety"
+        }
+      }
+    ]
+  }
+}
+```
+
+`base_url` is optional and defaults to `https://integrate.api.nvidia.com/v1`; set it to a self-hosted server's `/v1` URL instead. See [NVIDIA Content Safety](/integrations/guardrails/nvidia-content-safety) for supported models, model families, and category filtering.
+
+</Tab>
 <Tab title="A10 Guardrails">
 
 Calls an A10 Guardrails firewall at `<base_url>/v1/validateParsedText`. A10 blocks content or returns rewritten text, which Bifrost applies in place.
@@ -580,7 +607,7 @@ Calls an A10 Guardrails firewall at `<base_url>/v1/validateParsedText`. A10 bloc
 | Field | Required | Description |
 |-------|----------|-------------|
 | `id` | Yes | Unique integer ID - referenced by rules via `provider_config_ids` |
-| `provider_name` | Yes | Backend: `"regex"`, `"secrets"`, `"prompt-guardrail"`, `"presidio"`, `"azure-pii"`, `"bedrock"`, `"azure"`, `"model-armor"`, `"crowdstrike-aidr"`, `"patronus-ai"`, `"grayswan"`, `"lakera"`, `"repelloai-argus"`, `"singulr-ai"`, `"noma-security"`, `"a10"` |
+| `provider_name` | Yes | Backend: `"regex"`, `"secrets"`, `"prompt-guardrail"`, `"presidio"`, `"azure-pii"`, `"bedrock"`, `"azure"`, `"model-armor"`, `"crowdstrike-aidr"`, `"patronus-ai"`, `"grayswan"`, `"lakera"`, `"repelloai-argus"`, `"singulr-ai"`, `"noma-security"`, `"nvidia-content-safety"`, `"a10"` |
 | `policy_name` | Yes | Human-readable policy label |
 | `enabled` | Yes | `true` to activate |
 | `timeout` | No | Execution timeout in seconds |

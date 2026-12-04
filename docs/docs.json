@@ -421,6 +421,7 @@
                       "integrations/guardrails/repello-argus",
                       "integrations/guardrails/singulr-ai",
                       "integrations/guardrails/noma-security",
+                      "integrations/guardrails/nvidia-content-safety",
                       "integrations/guardrails/a10"
                     ]
                   }
@@ -704,6 +705,7 @@
               "integrations/guardrails/repello-argus",
               "integrations/guardrails/singulr-ai",
               "integrations/guardrails/noma-security",
+              "integrations/guardrails/nvidia-content-safety",
               "integrations/guardrails/a10"
             ]
           },
