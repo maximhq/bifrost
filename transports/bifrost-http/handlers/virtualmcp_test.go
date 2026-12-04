@@ -12,6 +12,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,7 +40,8 @@ func TestValidateToolSpecs_NamesAClientByID(t *testing.T) {
 	manager := mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, mcpClientsAccount{clients: []*schemas.MCPClientConfig{alpha}}, nil, &mockLogger{}, nil)
 	require.NoError(t, manager.AddClient(context.Background(), alpha.ID))
 	client.SetMCPManager(manager)
-	h := &VirtualMCPHandler{client: client, logger: &mockLogger{}}
+	h, err := NewVirtualMCPHandler(&lib.Config{}, client, pricingOverrideTestGovernanceManager{}, &mockLogger{})
+	require.NoError(t, err)
 
 	assert.Equal(t, "", h.validateToolSpecs([]configstoreTables.MCPToolSpec{{MCPClientID: "client-alpha", ToolNames: []string{"echo"}}}))
 	assert.Equal(t, "invalid MCP client IDs: alpha", h.validateToolSpecs([]configstoreTables.MCPToolSpec{{MCPClientID: "alpha", ToolNames: []string{"echo"}}}))
@@ -77,7 +79,8 @@ func TestListVirtualMCPs_FiltersByMCPClientID(t *testing.T) {
 			Name: name, Enabled: true, ParsedTools: []configstoreTables.MCPToolSpec{{MCPClientID: "other", ToolNames: []string{"*"}}},
 		}))
 	}
-	h := &VirtualMCPHandler{store: &lib.Config{ConfigStore: store}, logger: &mockLogger{}}
+	h, err := NewVirtualMCPHandler(&lib.Config{ConfigStore: store}, &bifrost.Bifrost{}, pricingOverrideTestGovernanceManager{}, &mockLogger{})
+	require.NoError(t, err)
 
 	list := func(query string) map[string]any {
 		t.Helper()
@@ -113,7 +116,7 @@ type failingAssignmentGovernanceManager struct {
 }
 
 // ReloadVirtualMCPAssignment records the reload and fails it.
-func (m *failingAssignmentGovernanceManager) ReloadVirtualMCPAssignment(_ context.Context, _ string, _ uint, attached bool) error {
+func (m *failingAssignmentGovernanceManager) ReloadVirtualMCPAssignment(_ context.Context, _ string, _ uint, attached bool, opts ...livestore.RefreshOption) error {
 	m.reloads = append(m.reloads, attached)
 	return errors.New("reload failed")
 }

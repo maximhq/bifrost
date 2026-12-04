@@ -285,7 +285,8 @@ data: [DONE]
 	})
 	require.NoError(t, err)
 	t.Cleanup(client.Shutdown)
-	h := NewInferenceHandler(nil, client, &lib.Config{ClientConfig: &configstore.ClientConfig{}})
+	h, err := NewInferenceHandler(nil, client, &lib.Config{ClientConfig: &configstore.ClientConfig{}})
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		name, options string
 		split         bool
