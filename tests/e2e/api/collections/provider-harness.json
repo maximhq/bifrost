@@ -373288,11 +373288,11 @@
       ]
     },
     {
-      "name": "393. Stream idle timeout excludes consumer processing (#10165 / PR #10172)",
-      "description": "Loopback fixture for a slow consumer and a stalled terminal-error drain. TestStreamIdleHarnessFixture runs these collection assertions against a test gateway backed by a controlled upstream. The real provider post-hook pauses between reads and records how long it waited on the first chat chunk. The Responses retrieval case receives the original terminal error while the upstream body stays open. Both cases are [PREVIEW] when selected in the general provider harness. See HARNESS_COVERAGE_BACKLOG.md for the local run command.",
+      "name": "428. Stream idle timeout excludes consumer processing (#10165 / PR #10172)",
+      "description": "Loopback fixture for a slow consumer and a stalled terminal-error drain. TestStreamIdleHarnessFixture runs these collection assertions against a test gateway backed by a controlled upstream. The real provider post-hook pauses between reads and records how long it waited on the first chat chunk. The Responses retrieval case receives the original terminal error while the upstream body stays open. The Go test passes its temporary gateway URL directly to the Node runner. To use these [PREVIEW] cases with Newman, point baseUrl at an equivalent fixture and have its launcher set streamIdlePauseFixtureReady=v1 once the fixture is ready. See HARNESS_COVERAGE_BACKLOG.md for the local run command.",
       "item": [
         {
-          "name": "393.1 [PREVIEW] openai gpt-4o-mini streaming survives a controlled consumer pause - #10165",
+          "name": "428.1 [PREVIEW] openai gpt-4o-mini streaming survives a controlled consumer pause - #10165",
           "request": {
             "method": "POST",
             "header": [
@@ -373325,7 +373325,7 @@
                   "var enabled = (pm.environment.get('include_preview') || pm.variables.get('include_preview') || '') === '1';",
                   "if (enabled && pm.variables.get('streamIdlePauseFixtureReady') !== 'v1') {",
                   "  pm.test('controlled consumer-pause fixture is configured', function () {",
-                  "    pm.expect.fail('Run the loopback fixture with TestStreamIdleHarnessFixture. See HARNESS_COVERAGE_BACKLOG.md.');",
+                  "    pm.expect.fail('Run TestStreamIdleHarnessFixture, or have your Newman launcher set streamIdlePauseFixtureReady=v1 once the controlled fixture is ready. See HARNESS_COVERAGE_BACKLOG.md.');",
                   "  });",
                   "  pm.execution.skipRequest();",
                   "}"
@@ -373389,7 +373389,7 @@
           ]
         },
         {
-          "name": "393.2 [PREVIEW] openai gpt-4o-mini Responses retrieval error closes after a controlled consumer pause - #10165",
+          "name": "428.2 [PREVIEW] openai gpt-4o-mini Responses retrieval error closes after a controlled consumer pause - #10165",
           "request": {
             "method": "GET",
             "header": [
@@ -373409,7 +373409,7 @@
                   "var enabled = (pm.environment.get('include_preview') || pm.variables.get('include_preview') || '') === '1';",
                   "if (enabled && pm.variables.get('streamIdlePauseFixtureReady') !== 'v1') {",
                   "  pm.test('controlled consumer-pause fixture is configured', function () {",
-                  "    pm.expect.fail('Run the loopback fixture with TestStreamIdleHarnessFixture. See HARNESS_COVERAGE_BACKLOG.md.');",
+                  "    pm.expect.fail('Run TestStreamIdleHarnessFixture, or have your Newman launcher set streamIdlePauseFixtureReady=v1 once the controlled fixture is ready. See HARNESS_COVERAGE_BACKLOG.md.');",
                   "  });",
                   "  pm.execution.skipRequest();",
                   "}"
