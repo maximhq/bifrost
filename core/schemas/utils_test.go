@@ -381,3 +381,27 @@ func TestModelSupportsRootSchemaComposition(t *testing.T) {
 		assert.False(t, ModelSupportsRootSchemaComposition(model), model)
 	}
 }
+
+func TestDefaultSupportsForcedToolChoice(t *testing.T) {
+	for _, model := range []string{
+		"claude-sonnet-5-5",
+		"claude-sonnet-5-5-20260929",
+		"ca.anthropic.claude-sonnet-5-5",
+		"us.anthropic.claude-sonnet-5-5",
+		"bedrock/ca.anthropic.claude-sonnet-5-5",
+		"claude-sonnet-5.5",
+		"claude-opus-5-5",
+		"claude-fable-5-1",
+	} {
+		assert.False(t, DefaultSupportsForcedToolChoice(model), model)
+	}
+	for _, model := range []string{
+		"claude-sonnet-5",
+		"claude-sonnet-4-5",
+		"claude-sonnet-4-6",
+		"us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+		"gpt-5",
+	} {
+		assert.True(t, DefaultSupportsForcedToolChoice(model), model)
+	}
+}
