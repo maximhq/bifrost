@@ -528,6 +528,9 @@ reviews:
       instructions: |
         Helm and deployment examples set only values the chart renders; flag one that sets a value values.schema.json
         marks deprecated instead of the setting its description names.
+        A page or OpenAPI schema that documents a list of key IDs says that ["*"] covers every key and an empty list
+        covers none; flag one that says an empty list means every key, except where it documents config.json's
+        "version": 1, under which an empty or omitted virtual key key_ids list allows every key and which such a page states.
         Check docs for parity with code, config.schema.json, and provider behavior.
         Verify new or renamed Mintlify pages are reflected in docs/docs.json where appropriate.
         In docs/openapi, a write route documents every answer its handler can send: its 500 through

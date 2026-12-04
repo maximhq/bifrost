@@ -970,6 +970,7 @@ Systematically address unresolved PR review comments. Uses GraphQL to get unreso
 ### Keep the reference docs in step with the code
 - The Go SDK guide (`docs/quickstart/go-sdk/setting-up.mdx`) implements every `schemas.Account` method and states how many there are; a method added to or removed from the interface changes both, and the other Go SDK pages that implement the account follow
 - Helm and deployment examples set only values the chart renders: never a value `values.schema.json` marks `deprecated`, but the setting its description names (`enforceAuthOnInference`, not the governance plugin's `is_vk_mandatory`)
+- A page that documents a list of key IDs says what `["*"]` and an empty list cover, as `config.schema.json` does (rule 16), in its prose, its examples and the OpenAPI schema of the route that takes it; a page that documents config.json's `"version": 1` says that under it an empty or omitted virtual key `key_ids` list allows every key
 
 ---
 
