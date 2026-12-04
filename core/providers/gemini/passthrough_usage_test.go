@@ -305,6 +305,44 @@ func TestInteractionsPassthroughPathKinds(t *testing.T) {
 	}
 }
 
+// TestFilesPassthroughPathKinds pins which Files API calls run no model. Uploads live
+// under the /upload host and are POST (single request or resumable start) or PUT
+// (resumable bytes); list/get are GETs and delete is a DELETE of one file.
+func TestFilesPassthroughPathKinds(t *testing.T) {
+	tests := []struct {
+		method, path string
+		want         bool
+	}{
+		{"GET", "/files", true},
+		{"GET", "/files/file_123", true},
+		{"DELETE", "/files/file_123", true},
+		{"DELETE", "/files", false},
+		{"POST", "/files", false},
+		{"GET", "/v1beta/files", true},
+		{"GET", "/v1beta/files/file_123", true},
+		{"DELETE", "/v1beta/files/file_123", true},
+		{"GET", "/v1beta/files/file_123/content", false},
+		{"DELETE", "/v1beta/files/file_123/content", false},
+		{"GET", "/files/", false},
+		{"DELETE", "/files/", false},
+		{"POST", "/upload/v1beta/files", true},
+		{"PUT", "/upload/v1beta/files", true},
+		{"GET", "/upload/v1beta/files", false},
+		{"POST", "/upload/v1beta/files/file_123", false},
+		{"POST", "/upload/v2/files", false},
+		{"GET", "/v2/files", false},
+		{"GET", "/models/files", false},
+		{"GET", "/v1beta/models", false},
+		{"POST", "/models/gemini-2.5-flash:generateContent", false},
+		{"POST", "/interactions", false},
+	}
+	for _, tt := range tests {
+		if got := gemini.IsFilesAPIPath(tt.method, tt.path); got != tt.want {
+			t.Errorf("IsFilesAPIPath(%s %s) = %v, want %v", tt.method, tt.path, got, tt.want)
+		}
+	}
+}
+
 // TestInteractionsPassthroughResultReportsRun pins the Deep Research polling flow. Every read names
 // the agent and reports the stored run it reads, and no read carries usage billable on the request:
 // a finished run repeats its full usage on every read, so that usage rides on the job, to be settled

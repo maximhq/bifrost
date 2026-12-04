@@ -2908,6 +2908,13 @@ func TestGenAIPassthroughInteractionsAgentIsTheModel(t *testing.T) {
 		{name: "vertex poll on a project named models runs no model", method: "GET", uri: "/genai_passthrough/v1beta1/projects/models/locations/global/interactions/int_123", wantStatus: 403, wantModelFree: true, wantProvider: schemas.Vertex},
 		{name: "a project whose name only contains interactions keeps its path model", method: "POST", uri: "/genai_passthrough/v1beta1/projects/interactions-lab/locations/global/publishers/google/models/gemini-2.5-flash:generateContent", body: `{"contents":[]}`, wantStatus: 403, wantModel: "gemini-2.5-flash", wantProvider: schemas.Vertex},
 		{name: "vertex cancel on a project named deployments runs no model", method: "POST", uri: "/genai_passthrough/v1beta1/projects/deployments/locations/global/interactions/int_123:cancel", wantStatus: 403, wantModelFree: true, wantProvider: schemas.Vertex},
+		// The Files API runs no model: an upload stores bytes and a get/list/delete addresses a
+		// stored file by name, so a restricted model allowlist has nothing to check.
+		{name: "files upload runs no model", method: "POST", uri: "/genai_passthrough/upload/v1beta/files", wantStatus: 403, wantModelFree: true},
+		{name: "files list runs no model", method: "GET", uri: "/genai_passthrough/v1beta/files", wantStatus: 403, wantModelFree: true},
+		{name: "files get runs no model", method: "GET", uri: "/genai_passthrough/v1beta/files/file_123", wantStatus: 403, wantModelFree: true},
+		{name: "files delete runs no model", method: "DELETE", uri: "/genai_passthrough/v1beta/files/file_123", wantStatus: 403, wantModelFree: true},
+		{name: "a path below a file keeps the model check", method: "GET", uri: "/genai_passthrough/v1beta/files/file_123/content", wantStatus: 403},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2969,6 +2976,29 @@ func BenchmarkGenAIPassthroughBodyModelKey(b *testing.B) {
 			}
 		}
 	})
+}
+
+// BenchmarkGenAIPassthroughModelFreeDecision measures the predicate every GenAI
+// passthrough request runs. The generation case is the hot path; the Files cases take
+// the collection lookup and should stay allocation-free.
+func BenchmarkGenAIPassthroughModelFreeDecision(b *testing.B) {
+	cfg := NewGenAIPassthroughRouter(nil, nil, nil, &testLogger{}).passthroughCfg
+	cases := []struct {
+		name, method, path string
+	}{
+		{"generateContent", "POST", "/models/gemini-2.5-flash:generateContent"},
+		{"interactions poll", "GET", "/interactions/int_123"},
+		{"files upload", "POST", "/upload/v1beta/files"},
+		{"files get", "GET", "/files/file_123"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = cfg.ModelFreePath(tc.method, tc.path)
+			}
+		})
+	}
 }
 
 // BenchmarkChatGPTPassthroughStreamDecision measures the route predicate without touching provider execution.
