@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -97,6 +98,24 @@ func (m *objectMirror) matching(l *Log) []*mirrorRoute {
 		}
 	}
 	return matched
+}
+
+// mayMatchType reports whether some route could match a log of this request
+// type, whatever its other fields hold. A log's type does not change, so a
+// false answer holds for the log's life. A route that names a passthrough
+// type counts for every log: which passthrough type a log is depends on
+// flags an update can still set.
+func (m *objectMirror) mayMatchType(objectType string) bool {
+	if m == nil {
+		return false
+	}
+	for _, route := range m.routes {
+		types := route.match.RequestTypes
+		if len(types) == 0 || slices.Contains(types, objectType) || slices.ContainsFunc(types, IsPassthroughObjectType) {
+			return true
+		}
+	}
+	return false
 }
 
 // putRowFields adds to a route copy the columns of l that only the database
