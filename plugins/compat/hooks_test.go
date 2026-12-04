@@ -511,3 +511,34 @@ func BenchmarkPreLLMHookDropParams(b *testing.B) {
 		})
 	}
 }
+
+// TestPreRequestHookExposesDecisionEmulation pins that a configured convert_decision_to_responses
+// sets the decision-emulation context flag in PreRequestHook, before the model-catalog resolver's
+// PreRequestHook reads it, and only for decision requests.
+func TestPreRequestHookExposesDecisionEmulation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		enabled  bool
+		reqType  schemas.RequestType
+		wantFlag bool
+	}{
+		{name: "enabled decision sets the flag", enabled: true, reqType: schemas.DecisionRequest, wantFlag: true},
+		{name: "disabled decision leaves it unset", reqType: schemas.DecisionRequest},
+		{name: "enabled chat leaves it unset", enabled: true, reqType: schemas.ChatCompletionRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := Init(Config{ConvertDecisionToResponses: tc.enabled}, bifrost.NewNoOpLogger(), nil)
+			if err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			ctx := newTestContext()
+			if err := p.PreRequestHook(ctx, &schemas.BifrostRequest{RequestType: tc.reqType}); err != nil {
+				t.Fatalf("PreRequestHook: %v", err)
+			}
+			got, _ := ctx.Value(schemas.BifrostContextKeyCompatConvertDecisionToResponses).(bool)
+			if got != tc.wantFlag {
+				t.Fatalf("decision emulation flag = %v, want %v", got, tc.wantFlag)
+			}
+		})
+	}
+}

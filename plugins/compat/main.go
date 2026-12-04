@@ -116,8 +116,14 @@ func (p *CompatPlugin) HTTPTransportStreamChunkHook(ctx *schemas.BifrostContext,
 	return chunk, nil
 }
 
-// PreRequestHook implements schemas.LLMPlugin (no-op — required for plugin indexing).
-func (p *CompatPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+// PreRequestHook makes a configured convert_decision_to_responses visible before PreLLMHook:
+// it sets the same context flag the per-request override sets, so the model-catalog resolver,
+// whose PreRequestHook runs later, counts a custom provider that allows only responses as one
+// that can serve an emulated decision.
+func (p *CompatPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	if p.config.ConvertDecisionToResponses && req != nil && req.RequestType == schemas.DecisionRequest {
+		ctx.SetValue(schemas.BifrostContextKeyCompatConvertDecisionToResponses, true)
+	}
 	return nil
 }
 
