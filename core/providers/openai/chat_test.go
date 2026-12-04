@@ -2237,6 +2237,41 @@ func TestToOpenAIChatRequest_ToolCallCacheControl_OpenRouterOnly(t *testing.T) {
 	}
 }
 
+func TestToOpenAIChatRequest_ToolCallThoughtSignature_DatabricksOnly(t *testing.T) {
+	// thoughtSignature is Databricks' field for a Gemini signature on a tool call: forwarded to
+	// Databricks, which rejects a replayed Gemini call without it, and stripped for every other
+	// OpenAI-shaped target.
+	makeReq := func(t *testing.T, provider schemas.ModelProvider) *schemas.BifrostChatRequest {
+		var openaiReq OpenAIChatRequest
+		body := `{"model":"m","messages":[{"role":"user","content":"weather in paris?"},` +
+			`{"role":"assistant","tool_calls":[{"id":"get_weather","type":"function","thoughtSignature":"c2ln","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},` +
+			`{"role":"tool","tool_call_id":"get_weather","content":"18C"}]}`
+		require.NoError(t, json.Unmarshal([]byte(body), &openaiReq))
+		return &schemas.BifrostChatRequest{Provider: provider, Model: "gemini-3-8-flash", Input: ConvertOpenAIMessagesToBifrostMessages(openaiReq.Messages)}
+	}
+	for _, tt := range []struct {
+		provider schemas.ModelProvider
+		wantKept bool
+	}{{schemas.Databricks, true}, {schemas.OpenAI, false}, {schemas.OpenRouter, false}, {schemas.Groq, false}} {
+		t.Run(string(tt.provider), func(t *testing.T) {
+			ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+			defer cancel()
+			req := makeReq(t, tt.provider)
+			wire, err := json.Marshal(ToOpenAIChatRequest(ctx, req))
+			require.NoError(t, err)
+			if tt.wantKept {
+				require.Equal(t, "c2ln", gjson.GetBytes(wire, "messages.1.tool_calls.0.thoughtSignature").String(), "Databricks must receive thoughtSignature: %s", wire)
+			} else {
+				require.NotContains(t, string(wire), "thoughtSignature", "%s must not receive thoughtSignature: %s", tt.provider, wire)
+			}
+			require.Contains(t, string(wire), `"get_weather"`)
+			replayed, err := json.Marshal(req.Input[1].ChatAssistantMessage.ToolCalls[0])
+			require.NoError(t, err)
+			require.Contains(t, string(replayed), "thoughtSignature", "strip must copy, not mutate the caller's request")
+		})
+	}
+}
+
 func TestToOpenAIChatRequest_OpenRouterClampsCacheControlToFour(t *testing.T) {
 	cc := func() *schemas.CacheControl { return &schemas.CacheControl{Type: schemas.CacheControlTypeEphemeral} }
 	// Five markers in render order: tool definition, system block, user block, tool call, tool result.
