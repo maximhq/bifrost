@@ -44,11 +44,14 @@ const rowNames = (collection) => {
 const scratch = mkdtempSync(join(tmpdir(), "filter-collection-"));
 const partitions = {};
 let machgenRows;
+let dagonRows;
 try {
   const augmented = join(scratch, "augmented.json");
   execFileSync("node", [AUGMENT, "--source", SOURCE, "--out", augmented], { stdio: "pipe" });
-  machgenRows = rowNames(JSON.parse(readFileSync(augmented, "utf8"))).filter((n) => n.includes("MachGen Provider Coverage"));
-  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai"]) {
+  const allRows = rowNames(JSON.parse(readFileSync(augmented, "utf8")));
+  machgenRows = allRows.filter((n) => n.includes("MachGen Provider Coverage"));
+  dagonRows = allRows.filter((n) => n.includes("Dagon provider (dagon provider)"));
+  for (const provider of ["machgen", "minimax", "replicate", "runware", "gemini", "openai", "dagon", "anthropic"]) {
     const out = join(scratch, `${provider}.json`);
     execFileSync("node", [FILTER, "--source", augmented, "--out", out, "--provider", provider], { stdio: "pipe" });
     partitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8")));
@@ -76,6 +79,16 @@ test("MachGen rows stay out of the partitions their model ids name", () => {
   for (const provider of ["minimax", "replicate", "runware"]) {
     const leaked = machgenRows.filter((n) => partitions[provider].includes(n));
     assert.deepEqual(leaked, [], `MachGen rows claimed by the ${provider} partition`);
+  }
+});
+
+// Dagon's Messages cases run on /anthropic/v1/messages, so "anthropic" is in their route and
+// name, but they call Dagon with a Dagon key. An anthropic run must not send them.
+test("the dagon partition selects every Dagon row and no other partition claims one", () => {
+  assert.ok(dagonRows.some((n) => n.includes("/anthropic/v1/messages")), "no Dagon Messages rows found");
+  assert.deepEqual(dagonRows.filter((n) => !partitions.dagon.includes(n)), [], "Dagon rows dropped from the dagon partition");
+  for (const provider of ["anthropic", "openai"]) {
+    assert.deepEqual(dagonRows.filter((n) => partitions[provider].includes(n)), [], `Dagon rows claimed by the ${provider} partition`);
   }
 });
 
@@ -185,6 +198,47 @@ test("Gemini-first refusals with an openai fallback stay in the gemini partition
     assert.ok(interactions.gemini.includes(id), `${id} missing from gemini`);
     assert.ok(!interactions.openai.includes(id), `${id} leaked into openai`);
   }
+});
+
+// A Dagon row's prompt can name another provider. The dagon/ model prefix is identity and the prompt
+// is not, so the row stays in the dagon partition and the named provider's partition leaves it.
+const dagonProseFixture = {
+  info: { name: "dagon prose fixture", schema: "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+  item: [
+    {
+      name: "chat completions",
+      item: [
+        {
+          name: "chat that mentions another provider in its prompt",
+          request: {
+            method: "POST",
+            url: { raw: "{{baseUrl}}/v1/chat/completions" },
+            body: { mode: "raw", raw: JSON.stringify({ model: "dagon/abliterated-model", messages: [{ role: "user", content: "Compare OpenRouter and GitHub Copilot." }] }) },
+          },
+        },
+      ],
+    },
+  ],
+};
+
+const proseScratch = mkdtempSync(join(tmpdir(), "filter-collection-dagon-prose-"));
+const prosePartitions = {};
+try {
+  const source = join(proseScratch, "fixture.json");
+  writeFileSync(source, JSON.stringify(dagonProseFixture));
+  for (const provider of ["dagon", "openrouter", "github-copilot"]) {
+    const out = join(proseScratch, `${provider}.json`);
+    execFileSync("node", [FILTER, "--source", source, "--out", out, "--provider", provider], { stdio: "pipe" });
+    prosePartitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8"))).map((n) => n.split(" / ")[1]);
+  }
+} finally {
+  rmSync(proseScratch, { recursive: true, force: true });
+}
+
+test("a dagon/ model prefix wins over provider names in the prompt", () => {
+  assert.deepEqual(prosePartitions.dagon, ["chat that mentions another provider in its prompt"], "the dagon partition must hold the row");
+  assert.deepEqual(prosePartitions.openrouter, [], "the openrouter partition must not claim a Dagon row");
+  assert.deepEqual(prosePartitions["github-copilot"], [], "the github-copilot partition must not claim a Dagon row");
 });
 
 console.log(`${passed} passed`);

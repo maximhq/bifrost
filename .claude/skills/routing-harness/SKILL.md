@@ -155,7 +155,7 @@ node tests/e2e/api/collections/collection-scripts.test.mjs
 
 No Makefile recipe runs these packages' tests by name (`make test-governance` runs the separate `tests/governance` module, not `plugins/governance`), so run them with `go test` as written; the Makefile-only rule in `resolve-pr-comments` is about provider tests. Report a `--- SKIP` as skipped, never as passed: the governance package's Postgres tests skip themselves without a local Postgres.
 
-The live runs are the user's to trigger: end the report with the ones the change reaches, every placeholder filled in. Each runner needs Bash 4 or later (on macOS, Homebrew's bash), a free port, and these keys in the shell it starts from, since the server it boots inherits them: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `GEMINI_API_KEY` for both, plus `AZURE_API_KEY`, `AZURE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS` for the routing wiring.
+The live runs are the user's to trigger: end the report with the ones the change reaches, every placeholder filled in. Each runner needs Bash 4 or later (on macOS, Homebrew's bash), a free port, and these keys in the shell it starts from, since the server it boots inherits them: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and `DAGON_API_KEY` for both, plus `AZURE_API_KEY`, `AZURE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `VERTEX_PROJECT_ID`, `VERTEX_PROJECT_NUMBER` and `VERTEX_CREDENTIALS` for the routing wiring.
 
 ```bash
 # build from the local modules: a plain `make build` sets GOWORK=off and uses the published core, framework and plugins
