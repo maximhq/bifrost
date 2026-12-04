@@ -8642,6 +8642,10 @@ const INF82 = folder("INF-82 A root-level union reaches /mcp clients and models 
 // declaration, not a second copy. cm is a code-mode client, so Bifrost injects the four meta tools unless the caller
 // already declared one of them. The model's calls are scripted, so none of this depends on a model choosing a tool.
 const CM_DECLARED_TEXT = `${CM_TEXT}; ${LLM_TEXT}`;
+// The four code-mode meta tools. A caller can declare any of them; none of the calls below is ever executed,
+// so the arguments only need to look plausible.
+const CODE_MODE_META_TOOLS = ["listToolFiles", "readToolFile", "getToolDocs", "executeToolCode"];
+const codeModeMetaArgs = (name) => ({ listToolFiles: {}, readToolFile: { fileName: "servers/cm.pyi" }, getToolDocs: { server: "cm", tool: "echo" }, executeToolCode: { code: "return 1" } })[name];
 const callerMeta = (name) => ({ type: "function", function: { name, description: "CALLER", parameters: { type: "object", properties: {} } } });
 const callerMetaResponses = (name) => ({ type: "function", name, description: "CALLER", parameters: { type: "object", properties: {} } });
 // offeredOnce asserts that logged request i declared the tool once, as the caller's.
@@ -8661,21 +8665,28 @@ const streamedChatCalls = (names) => A.custom(`the stream carries ${lit(names)} 
   "pm.expect(finish).to.eql(['tool_calls']);",
 ]);
 
-const INF83 = folder("INF-83 A caller-declared code-mode tool is returned, an injected one runs, chat", `Setup: ${CM_DECLARED_TEXT}; turn 1 calls a meta tool with id t1. Injected listToolFiles: turn 2 answers "done". Caller-declared listToolFiles and executeToolCode: the call comes back.`, [
+// streamedResponsesCalls reads the function calls and completion out of a streamed Responses answer.
+const streamedResponsesCalls = (names) => A.custom(`the stream completes with the ${lit(names)} function call`, [
+  "var calls = [], completed = false;",
+  "pm.response.text().split('\\n').forEach(function (l) { if (l.indexOf('data: {') !== 0) { return; } var d = JSON.parse(l.slice(6)); if (d.type === 'response.output_item.done' && d.item.type === 'function_call') { calls.push(d.item.name); } if (d.type === 'response.completed') { completed = true; } });",
+  `pm.expect(calls, pm.response.text()).to.eql(${lit(names)});`,
+  "pm.expect(completed).to.equal(true);",
+]);
+
+const INF83 = folder("INF-83 A caller-declared code-mode tool is returned, an injected one runs, chat", `Setup: ${CM_DECLARED_TEXT}; turn 1 calls a meta tool with id t1. Injected listToolFiles: turn 2 answers "done". Each of the four meta tools declared by the caller: the call comes back.`, [
   ...cmSetup("INF-83"),
   llmScript("INF-83", "inf83-inj", { turns: [{ tool_calls: [llmCall("t1", "listToolFiles", {})] }, { text: "done" }] }),
   infPost("INF-83", "injected listToolFiles runs in the loop", "/v1/chat/completions", chatBody("inf83-inj"), [A.status(200), finishIs("stop"), chatContent("done"), toolCallNames([])]),
   llmCaptured("INF-83", "two model requests; turn 2 carries listToolFiles's result for t1", "inf83-inj", [reqCount(2), A.custom("a non-empty tool message for t1", [REQS, TOOL_MSGS(1), "pm.expect(tm.t1, JSON.stringify(reqs[1].json.messages)).to.be.a('string').and.not.empty;"])]),
-  llmScript("INF-83", "inf83-list", { then: { tool_calls: [llmCall("t2", "listToolFiles", {})] } }),
-  infPost("INF-83", "caller-declared listToolFiles is returned", "/v1/chat/completions", chatBody("inf83-list", { tools: [callerMeta("listToolFiles")] }), [A.status(200), finishIs("tool_calls"), toolCallNames(["listToolFiles"])]),
-  llmCaptured("INF-83", "one model request, listToolFiles declared once by the caller", "inf83-list", [reqCount(1), offeredOnce(0, "listToolFiles")]),
-  llmScript("INF-83", "inf83-exec", { then: { tool_calls: [llmCall("t3", "executeToolCode", { code: "return 1" })] } }),
-  infPost("INF-83", "caller-declared executeToolCode is returned", "/v1/chat/completions", chatBody("inf83-exec", { tools: [callerMeta("executeToolCode")] }), [A.status(200), finishIs("tool_calls"), toolCallNames(["executeToolCode"])]),
-  llmCaptured("INF-83", "one model request, executeToolCode declared once by the caller", "inf83-exec", [reqCount(1), offeredOnce(0, "executeToolCode")]),
+  ...CODE_MODE_META_TOOLS.flatMap((name, i) => [
+    llmScript("INF-83", `inf83-d${i}`, { then: { tool_calls: [llmCall(`d${i}`, name, codeModeMetaArgs(name))] } }),
+    infPost("INF-83", `caller-declared ${name} is returned`, "/v1/chat/completions", chatBody(`inf83-d${i}`, { tools: [callerMeta(name)] }), [A.status(200), finishIs("tool_calls"), toolCallNames([name])]),
+    llmCaptured("INF-83", `one model request, ${name} declared once by the caller`, `inf83-d${i}`, [reqCount(1), offeredOnce(0, name)]),
+  ]),
   cmTeardown("INF-83"),
 ]);
 
-const INF84 = folder("INF-84 A caller-declared code-mode tool is returned, an injected one runs, Responses", `Setup: ${CM_DECLARED_TEXT}; on /v1/responses, turn 1 calls a meta tool with id t1. Injected listToolFiles: turn 2 answers "done". Caller-declared listToolFiles and executeToolCode: the call comes back.`, [
+const INF84 = folder("INF-84 A caller-declared code-mode tool is returned, an injected one runs, Responses", `Setup: ${CM_DECLARED_TEXT}; on /v1/responses, turn 1 calls a meta tool with id t1. Injected listToolFiles: turn 2 answers "done". Each of the four meta tools declared by the caller: the call comes back.`, [
   ...cmSetup("INF-84"),
   llmScript("INF-84", "inf84-inj", { turns: [{ tool_calls: [llmCall("t1", "listToolFiles", {})] }, { text: "done" }] }),
   infResponses("INF-84", "injected listToolFiles runs in the loop", "inf84-inj", [A.status(200), A.custom("the output is the final message and no function_call", [
@@ -8687,8 +8698,8 @@ const INF84 = folder("INF-84 A caller-declared code-mode tool is returned, an in
     "var outs = (reqs[1].json.input || []).filter(function (i) { return i.type === 'function_call_output'; });",
     "pm.expect(outs.map(function (o) { return o.call_id; }), JSON.stringify(reqs[1].json.input)).to.eql(['t1']);",
   ])]),
-  ...["listToolFiles", "executeToolCode"].flatMap((name, i) => [
-    llmScript("INF-84", `inf84-${i}`, { then: { tool_calls: [llmCall(`d${i}`, name, name === "executeToolCode" ? { code: "return 1" } : {})] } }),
+  ...CODE_MODE_META_TOOLS.flatMap((name, i) => [
+    llmScript("INF-84", `inf84-${i}`, { then: { tool_calls: [llmCall(`d${i}`, name, codeModeMetaArgs(name))] } }),
     infResponses("INF-84", `caller-declared ${name} is returned`, `inf84-${i}`, [A.status(200), A.custom(`the output is the ${name} function_call`, [
       "var out = pm.response.json().output || [];",
       "pm.expect(out.map(function (o) { return o.type === 'function_call' ? o.name : o.type; }), 'body: ' + pm.response.text()).to.eql([" + lit(name) + "]);",
@@ -8698,7 +8709,7 @@ const INF84 = folder("INF-84 A caller-declared code-mode tool is returned, an in
   cmTeardown("INF-84"),
 ]);
 
-const INF85 = folder("INF-85 Code-mode tools on a stream come back, caller-declared or injected", `Setup: ${CM_DECLARED_TEXT}; streamed chat; the model calls listToolFiles. A stream never runs the agent loop (INF-42), so the call comes back whether the caller declared the tool or Bifrost injected it.`, [
+const INF85 = folder("INF-85 Code-mode tools on a stream come back, caller-declared or injected", `Setup: ${CM_DECLARED_TEXT}; streamed chat and streamed Responses; the model calls listToolFiles. A stream never runs the agent loop (INF-42), so the call comes back whether the caller declared the tool or Bifrost injected it.`, [
   ...cmSetup("INF-85"),
   llmScript("INF-85", "inf85-inj", { then: { tool_calls: [llmCall("s1", "listToolFiles", {})] } }),
   infPost("INF-85", "streamed chat, listToolFiles injected", "/v1/chat/completions", chatBody("inf85-inj", { stream: true }), [A.status(200), streamedChatCalls(["listToolFiles"])]),
@@ -8706,6 +8717,12 @@ const INF85 = folder("INF-85 Code-mode tools on a stream come back, caller-decla
   llmScript("INF-85", "inf85-decl", { then: { tool_calls: [llmCall("s2", "listToolFiles", {})] } }),
   infPost("INF-85", "streamed chat, listToolFiles declared by the caller", "/v1/chat/completions", chatBody("inf85-decl", { stream: true, tools: [callerMeta("listToolFiles")] }), [A.status(200), streamedChatCalls(["listToolFiles"])]),
   llmCaptured("INF-85", "one model request, listToolFiles declared once by the caller", "inf85-decl", [reqCount(1), offeredOnce(0, "listToolFiles")]),
+  llmScript("INF-85", "inf85-rinj", { then: { tool_calls: [llmCall("s3", "listToolFiles", {})] } }),
+  infPost("INF-85", "streamed Responses, listToolFiles injected", "/v1/responses", { model: MODEL, stream: true, input: `${marker("inf85-rinj")} hi` }, [A.status(200), streamedResponsesCalls(["listToolFiles"])]),
+  llmCaptured("INF-85", "one model request for the injected Responses stream", "inf85-rinj", [reqCount(1)]),
+  llmScript("INF-85", "inf85-rdecl", { then: { tool_calls: [llmCall("s4", "listToolFiles", {})] } }),
+  infPost("INF-85", "streamed Responses, listToolFiles declared by the caller", "/v1/responses", { model: MODEL, stream: true, input: `${marker("inf85-rdecl")} hi`, tools: [callerMetaResponses("listToolFiles")] }, [A.status(200), streamedResponsesCalls(["listToolFiles"])]),
+  llmCaptured("INF-85", "one model request, listToolFiles declared once by the caller", "inf85-rdecl", [reqCount(1), offeredOnce(0, "listToolFiles", "responses")]),
   cmTeardown("INF-85"),
 ]);
 
