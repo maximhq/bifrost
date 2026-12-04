@@ -2481,6 +2481,25 @@
         "developer-tools"
       ],
       "icon_url": "https://spala.ai/brand/spala-logo-512.png"
+    },
+    {
+      "name": "MimikFlow",
+      "description": "Connect AI tools to MimikFlow, an AI SDR, to work hot leads: buying signals, post engagers and profile visitors, multichannel follow-up on LinkedIn, email and WhatsApp, who to call first, replies to approve and booked meetings. Hosted remotely by MimikFlow; requires a MimikFlow account.",
+      "category": "Sales",
+      "connection_type": "http",
+      "connection_url": "https://mimikflow.com/api/mcp",
+      "auth_type": "oauth",
+      "docs_url": "https://mimikflow.com/features/mcp",
+      "publisher": "MimikFlow",
+      "tags": [
+        "mimikflow",
+        "sales",
+        "lead-generation",
+        "prospecting",
+        "outreach",
+        "hosted"
+      ],
+      "icon_url": "https://raw.githubusercontent.com/mohamedalani/mimikflow-mcp/f660de6/logo-400.png"
     }
   ]
 }
