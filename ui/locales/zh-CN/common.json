@@ -668,6 +668,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "网络错误：无法连接到服务器",
+		"savedNotApplied": "您的更改已保存，但此服务器尚未加载。服务器加载后或服务器重启后即会生效。",
 		"unexpected": "发生意外错误",
 		"requestTimeout": "请求超时",
 		"network": "网络错误"

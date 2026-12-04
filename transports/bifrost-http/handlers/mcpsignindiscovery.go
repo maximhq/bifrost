@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 )
 
 // signInDiscoveryTimeout bounds the discovery a sign-in callback runs before it
@@ -29,7 +28,7 @@ func storeSignInDiscovery(ctx context.Context,
 	identity string,
 	discovery *schemas.MCPDiscovery,
 ) error {
-	if store == nil || !keepsSignInDiscovery(config, mode, identity) {
+	if !keepsSignInDiscovery(config, mode, identity) {
 		return nil
 	}
 	return store.SetDiscovery(signInCallerContext(ctx, mode, identity), config, discovery)
@@ -46,7 +45,7 @@ func dropSignInDiscovery(ctx context.Context,
 	mode schemas.MCPAuthMode,
 	identity string,
 ) {
-	if store == nil || !keepsSignInDiscovery(config, mode, identity) {
+	if !keepsSignInDiscovery(config, mode, identity) {
 		return
 	}
 	if err := store.DeleteDiscovery(signInCallerContext(ctx, mode, identity), config); err != nil {
@@ -82,13 +81,4 @@ func signInCallerContext(parent context.Context, mode schemas.MCPAuthMode, ident
 		ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, identity)
 	}
 	return ctx
-}
-
-// perUserDiscoveryStore returns cfg's per-user discovery store, or nil when
-// there is none (an interface holding a nil store would not read as unset).
-func perUserDiscoveryStore(cfg *lib.Config) schemas.MCPDiscoveryStore {
-	if cfg == nil || cfg.MCPPerUserDiscoveryStore == nil {
-		return nil
-	}
-	return cfg.MCPPerUserDiscoveryStore
 }

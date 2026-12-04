@@ -64,7 +64,9 @@ func newConsentHandler(t testing.TB, store *mockOAuth2Store, resolver OAuth2Iden
 	t.Helper()
 	SetLogger(&mockLogger{})
 	cfg := newTestOAuth2Config(t, store, configtables.MCPServerAuthModeBoth, enforceAuth)
-	return NewOAuth2ConsentHandler(cfg, nil, resolver)
+	h, err := NewOAuth2ConsentHandler(cfg, nil, resolver)
+	require.NoError(t, err)
+	return h
 }
 
 func consentCtx(flowID, body string) *fasthttp.RequestCtx {

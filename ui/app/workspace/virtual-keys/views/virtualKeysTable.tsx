@@ -647,7 +647,7 @@ export default function VirtualKeysTable({
 			const graceNote = graceUntil
 				? ` ${t("virtualKeys.rotateGraceNote", { date: new Date(graceUntil).toLocaleString(getLocale()) })}`
 				: "";
-			const notLoadedCount = result.warnings ? Object.keys(result.warnings).length : 0;
+			const notLoadedCount = Object.values(result.loaded ?? {}).filter((loaded) => loaded === false).length;
 			const notLoaded =
 				notLoadedCount > 0 ? { description: t("virtualKeys.rotatedBulkNotLoaded", { notLoaded: notLoadedCount }) } : undefined;
 			if (failureCount > 0) {
