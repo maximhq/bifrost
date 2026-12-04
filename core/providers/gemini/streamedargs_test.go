@@ -605,7 +605,7 @@ func TestApplyStreamFunctionCallArguments(t *testing.T) {
 		{"gemini-3.1-flash-lite", &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}}}, schemas.ResolveModelCaps(schemas.Vertex, "gemini-3.1-flash-lite"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ApplyStreamFunctionCallArguments(nil, tc.req, tc.caps)
+			ApplyStreamFunctionCallArguments(nil, tc.req, tc.caps, false)
 			var got *bool
 			if tc.req.ToolConfig != nil && tc.req.ToolConfig.FunctionCallingConfig != nil {
 				got = tc.req.ToolConfig.FunctionCallingConfig.StreamFunctionCallArguments
@@ -634,19 +634,24 @@ func TestApplyStreamFunctionCallArguments(t *testing.T) {
 		})
 		t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
 		off := &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}}}
-		ApplyStreamFunctionCallArguments(nil, off, schemas.ResolveModelCaps(schemas.Vertex, "gemini-3.8-flash"))
+		ApplyStreamFunctionCallArguments(nil, off, schemas.ResolveModelCaps(schemas.Vertex, "gemini-3.8-flash"), false)
 		assert.Nil(t, off.ToolConfig)
 		on := &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}}}
-		ApplyStreamFunctionCallArguments(nil, on, schemas.ResolveModelCaps(schemas.Vertex, "gemini-3.1-flash-lite"))
+		ApplyStreamFunctionCallArguments(nil, on, schemas.ResolveModelCaps(schemas.Vertex, "gemini-3.1-flash-lite"), false)
 		require.NotNil(t, on.ToolConfig)
 		assert.True(t, *on.ToolConfig.FunctionCallingConfig.StreamFunctionCallArguments)
+	})
+	t.Run("eager_input_streaming false on every function tool turns it off", func(t *testing.T) {
+		req := &GeminiGenerationRequest{Tools: []Tool{{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}}}
+		ApplyStreamFunctionCallArguments(nil, req, caps, true)
+		assert.Nil(t, req.ToolConfig)
 	})
 	t.Run("a /genai client's choice decides", func(t *testing.T) {
 		choose := func(toolConfig *ToolConfig, tools ...Tool) *GeminiGenerationRequest {
 			ctx := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
 			RecordStreamFunctionCallArguments(ctx, &GeminiGenerationRequest{ToolConfig: toolConfig})
 			req := &GeminiGenerationRequest{Tools: tools}
-			ApplyStreamFunctionCallArguments(ctx, req, caps)
+			ApplyStreamFunctionCallArguments(ctx, req, caps, false)
 			return req
 		}
 		functions := Tool{FunctionDeclarations: []*FunctionDeclaration{fn(params)}}
@@ -695,7 +700,7 @@ func BenchmarkApplyStreamFunctionCallArguments(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		req := GeminiGenerationRequest{Tools: tools}
-		ApplyStreamFunctionCallArguments(nil, &req, caps)
+		ApplyStreamFunctionCallArguments(nil, &req, caps, false)
 	}
 }
 

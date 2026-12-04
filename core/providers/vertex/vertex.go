@@ -1152,8 +1152,20 @@ func (provider *VertexProvider) ChatCompletionStream(ctx *schemas.BifrostContext
 					applyVertexSessionRouting(ctx, key, request.Model, request.Params.PromptCacheKey, reqBody)
 				}
 				if len(reqBody.Tools) > 0 {
+					// Off when every function tool sets eager_input_streaming false.
+					eagerOff := false
+					if request.Params != nil {
+						for _, tool := range request.Params.Tools {
+							if tool.Function == nil {
+								continue
+							}
+							if eagerOff = tool.EagerInputStreaming != nil && !*tool.EagerInputStreaming; !eagerOff {
+								break
+							}
+						}
+					}
 					capModel := gemini.NormalizeModelName(schemas.ResolveCanonicalModel(ctx, request.Model))
-					gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel))
+					gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel), eagerOff)
 				}
 				return reqBody, nil
 			},
@@ -1712,8 +1724,21 @@ func (provider *VertexProvider) ResponsesStream(ctx *schemas.BifrostContext, pos
 					applyVertexSessionRouting(ctx, key, request.Model, request.Params.PromptCacheKey, reqBody)
 				}
 				if len(reqBody.Tools) > 0 {
+					// Off when every function tool sets eager_input_streaming false.
+					eagerOff := false
+					if request.Params != nil {
+						for _, tool := range request.Params.Tools {
+							// The tools Gemini declares: a function tool with no schema is still declared.
+							if tool.Type != schemas.ResponsesToolTypeFunction || tool.Name == nil {
+								continue
+							}
+							if eagerOff = tool.EagerInputStreaming != nil && !*tool.EagerInputStreaming; !eagerOff {
+								break
+							}
+						}
+					}
 					capModel := gemini.NormalizeModelName(schemas.ResolveCanonicalModel(ctx, request.Model))
-					gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel))
+					gemini.ApplyStreamFunctionCallArguments(ctx, reqBody, schemas.ResolveModelCaps(schemas.Vertex, capModel), eagerOff)
 				}
 				return reqBody, nil
 			},

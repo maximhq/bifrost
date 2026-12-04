@@ -371583,6 +371583,343 @@
           }
         }
       ]
+    },
+    {
+      "name": "433. Turning off streamed tool call arguments with eager_input_streaming (eager input streaming off)",
+      "description": "Vertex Gemini 3 and newer stream a function call's arguments in pieces by default on /v1 streams (folder 429, Streamed tool call arguments). A client turns that off by setting eager_input_streaming false on every function tool, the per-tool flag Anthropic and Bedrock already honour: the Vertex chat and Responses stream builders (core/providers/vertex/vertex.go) pass that to gemini.ApplyStreamFunctionCallArguments, which then leaves streamFunctionCallArguments out, so Vertex sends each call whole and the client gets its arguments in one delta. Vertex's flag covers the whole request, so Bedrock's rule for its request-wide fine-grained-tool-streaming beta applies: a tool left unset or set true keeps streaming on. The first three cases set the flag false on /v1/chat/completions, /v1/responses and /anthropic/v1/messages and want one delta; the fourth sets it false on an unused tool only and still wants several deltas for the forced one; the fifth sends /anthropic a tool with no input_schema left unset next to the forced tool set false, and still wants several deltas, because Gemini declares a schema-free tool too, so it counts.",
+      "item": [
+        {
+          "name": "vertex/gemini-3.7-flash /v1/chat/completions stream with eager_input_streaming false: the tool call arguments arrive in one delta - eager input streaming off",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('with streamed arguments off the call arrives whole in one delta', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error' || e.type === 'response.failed' || (e.response && e.response.error); });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var calls = {};",
+                  "  var finish = null;",
+                  "  events.forEach(function (e) {",
+                  "    (e.choices || []).forEach(function (choice) {",
+                  "      if (choice.finish_reason) { finish = choice.finish_reason; }",
+                  "      ((choice.delta && choice.delta.tool_calls) || []).forEach(function (tc) {",
+                  "        var call = calls[tc.index] || (calls[tc.index] = { deltas: 0, args: '' });",
+                  "        var name = tc['function'] && tc['function'].name;",
+                  "        if (name) { call.name = name; }",
+                  "        var a = tc['function'] && tc['function'].arguments;",
+                  "        if (a) { call.deltas++; call.args += a; }",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "  var indexes = Object.keys(calls);",
+                  "  pm.expect(indexes, 'want exactly one tool call; got ' + JSON.stringify(calls).slice(0, 500)).to.have.lengthOf(1);",
+                  "  var call = calls[indexes[0]];",
+                  "  pm.expect(call.name, 'tool name').to.equal('write_file');",
+                  "  pm.expect(call.deltas, 'eager_input_streaming false turns streamed arguments off; want one delta, got ' + call.deltas).to.equal(1);",
+                  "  var args;",
+                  "  pm.expect(function () { args = JSON.parse(call.args); }, 'joined arguments are not JSON: ' + call.args.slice(0, 500)).to.not.throw();",
+                  "  pm.expect(args.content.length, 'content argument too short to tell one delta from several').to.be.at.least(200);",
+                  "  pm.expect(finish, 'finish_reason').to.equal('tool_calls');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-3.7-flash\",\"stream\":true,\"max_tokens\":4096,\"reasoning_effort\":\"low\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}},\"eager_input_streaming\":false}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"write_file\"}},\"messages\":[{\"role\":\"user\",\"content\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /v1/responses stream with eager_input_streaming false: one function_call_arguments delta carries the done arguments - eager input streaming off",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('with streamed arguments off one delta carries the whole arguments', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error' || e.type === 'response.failed' || (e.response && e.response.error); });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var added = events.filter(function (e) { return e.type === 'response.output_item.added' && e.item && e.item.type === 'function_call'; });",
+                  "  pm.expect(added, 'want exactly one function_call item; got ' + added.length).to.have.lengthOf(1);",
+                  "  var outputIndex = added[0].output_index;",
+                  "  pm.expect(added[0].item.name, 'tool name').to.equal('write_file');",
+                  "  var deltas = events.filter(function (e) { return e.type === 'response.function_call_arguments.delta' && e.output_index === outputIndex; });",
+                  "  pm.expect(deltas.length, 'eager_input_streaming false turns streamed arguments off; want one delta, got ' + deltas.length).to.equal(1);",
+                  "  var done = events.filter(function (e) { return e.type === 'response.function_call_arguments.done' && e.output_index === outputIndex; });",
+                  "  pm.expect(done, 'want one function_call_arguments.done').to.have.lengthOf(1);",
+                  "  pm.expect(deltas[0].delta, 'the delta must carry the done arguments').to.equal(done[0].arguments);",
+                  "  var args = JSON.parse(done[0].arguments);",
+                  "  pm.expect(args.content.length, 'content argument too short to tell one delta from several').to.be.at.least(200);",
+                  "  pm.expect(events.filter(function (e) { return e.type === 'response.completed'; }), 'want response.completed').to.have.lengthOf(1);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-3.7-flash\",\"store\":false,\"stream\":true,\"max_output_tokens\":4096,\"reasoning\":{\"effort\":\"low\"},\"tools\":[{\"type\":\"function\",\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]},\"eager_input_streaming\":false}],\"tool_choice\":{\"type\":\"function\",\"name\":\"write_file\"},\"input\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /anthropic/v1/messages stream with eager_input_streaming false: the tool input arrives in one input_json_delta - eager input streaming off",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('with streamed arguments off an Anthropic client gets the tool input in one input_json_delta', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error' || e.type === 'response.failed' || (e.response && e.response.error); });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var starts = events.filter(function (e) { return e.type === 'content_block_start' && e.content_block && e.content_block.type === 'tool_use'; });",
+                  "  pm.expect(starts, 'want one tool_use block: ' + body.slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(starts[0].content_block.name, 'tool name').to.equal('write_file');",
+                  "  var pieces = events.filter(function (e) { return e.type === 'content_block_delta' && e.index === starts[0].index && e.delta && e.delta.type === 'input_json_delta'; });",
+                  "  pm.expect(pieces.length, 'eager_input_streaming false turns streamed arguments off; want one input_json_delta, got ' + pieces.length).to.equal(1);",
+                  "  var input;",
+                  "  pm.expect(function () { input = JSON.parse(pieces[0].delta.partial_json); }, 'input is not JSON: ' + pieces[0].delta.partial_json.slice(0, 500)).to.not.throw();",
+                  "  pm.expect(input.content.length, 'content argument too short to tell one delta from several').to.be.at.least(200);",
+                  "  var stop = events.filter(function (e) { return e.type === 'message_delta'; }).map(function (e) { return e.delta && e.delta.stop_reason; });",
+                  "  pm.expect(stop, 'stop_reason').to.include('tool_use');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-3.7-flash\",\"max_tokens\":4096,\"stream\":true,\"tools\":[{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]},\"eager_input_streaming\":false}],\"tool_choice\":{\"type\":\"tool\",\"name\":\"write_file\"},\"messages\":[{\"role\":\"user\",\"content\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /v1/chat/completions stream with eager_input_streaming false on one tool only: the arguments still arrive in several deltas - eager input streaming off",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('one tool left unset keeps streamed arguments on for the request', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error' || e.type === 'response.failed' || (e.response && e.response.error); });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var calls = {};",
+                  "  var finish = null;",
+                  "  events.forEach(function (e) {",
+                  "    (e.choices || []).forEach(function (choice) {",
+                  "      if (choice.finish_reason) { finish = choice.finish_reason; }",
+                  "      ((choice.delta && choice.delta.tool_calls) || []).forEach(function (tc) {",
+                  "        var call = calls[tc.index] || (calls[tc.index] = { deltas: 0, args: '' });",
+                  "        var name = tc['function'] && tc['function'].name;",
+                  "        if (name) { call.name = name; }",
+                  "        var a = tc['function'] && tc['function'].arguments;",
+                  "        if (a) { call.deltas++; call.args += a; }",
+                  "      });",
+                  "    });",
+                  "  });",
+                  "  var indexes = Object.keys(calls);",
+                  "  pm.expect(indexes, 'want exactly one tool call; got ' + JSON.stringify(calls).slice(0, 500)).to.have.lengthOf(1);",
+                  "  var call = calls[indexes[0]];",
+                  "  pm.expect(call.name, 'tool name').to.equal('write_file');",
+                  "  pm.expect(call.deltas, 'write_file leaves eager_input_streaming unset, so streaming stays on; want several deltas, got ' + call.deltas).to.be.at.least(2);",
+                  "  var args;",
+                  "  pm.expect(function () { args = JSON.parse(call.args); }, 'joined arguments are not JSON: ' + call.args.slice(0, 500)).to.not.throw();",
+                  "  pm.expect(args.content.length, 'content argument too short to tell one delta from several').to.be.at.least(200);",
+                  "  pm.expect(finish, 'finish_reason').to.equal('tool_calls');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-3.7-flash\",\"stream\":true,\"max_tokens\":4096,\"reasoning_effort\":\"low\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}},\"eager_input_streaming\":false}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"write_file\"}},\"messages\":[{\"role\":\"user\",\"content\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "vertex/gemini-3.7-flash /anthropic/v1/messages stream with eager_input_streaming false on the forced tool and a schema-free tool left unset: the input still arrives in several input_json_delta - eager input streaming off",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('a schema-free tool left unset keeps streamed arguments on for the request', function () {",
+                  "  var body = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'stream failed: ' + body.slice(0, 2000)).to.equal(200);",
+                  "  var events = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('data:') === 0; }).map(function (line) {",
+                  "    return line.slice(5).trim();",
+                  "  }).filter(function (data) { return data && data !== '[DONE]'; }).map(function (data) { return JSON.parse(data); });",
+                  "  var errors = events.filter(function (e) { return e.error || e.type === 'error' || e.type === 'response.failed' || (e.response && e.response.error); });",
+                  "  pm.expect(errors, 'SSE errors: ' + JSON.stringify(errors).slice(0, 2000)).to.be.empty;",
+                  "  var starts = events.filter(function (e) { return e.type === 'content_block_start' && e.content_block && e.content_block.type === 'tool_use'; });",
+                  "  pm.expect(starts, 'want one tool_use block: ' + body.slice(0, 1500)).to.have.lengthOf(1);",
+                  "  pm.expect(starts[0].content_block.name, 'tool name').to.equal('write_file');",
+                  "  var pieces = events.filter(function (e) { return e.type === 'content_block_delta' && e.index === starts[0].index && e.delta && e.delta.type === 'input_json_delta'; });",
+                  "  pm.expect(pieces.length, 'list_files has no input_schema and leaves eager_input_streaming unset, so streaming stays on; want several input_json_delta, got ' + pieces.length).to.be.at.least(2);",
+                  "  var joined = pieces.map(function (e) { return e.delta.partial_json; }).join('');",
+                  "  var input;",
+                  "  pm.expect(function () { input = JSON.parse(joined); }, 'joined input is not JSON: ' + joined.slice(0, 500)).to.not.throw();",
+                  "  pm.expect(input.content.length, 'content argument too short to tell one delta from several').to.be.at.least(200);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"model\":\"vertex/gemini-3.7-flash\",\"max_tokens\":4096,\"stream\":true,\"tools\":[{\"name\":\"write_file\",\"description\":\"Write text to a file\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]},\"eager_input_streaming\":false},{\"name\":\"list_files\",\"description\":\"List the files in the working directory\"}],\"tool_choice\":{\"type\":\"tool\",\"name\":\"write_file\"},\"messages\":[{\"role\":\"user\",\"content\":\"Call write_file with path notes.md and content set to a markdown note of at least 120 words about how HTTP caching works.\"}]}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/anthropic/v1/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "anthropic",
+                "v1",
+                "messages"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
