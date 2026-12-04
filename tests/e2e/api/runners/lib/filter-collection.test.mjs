@@ -200,4 +200,45 @@ test("Gemini-first refusals with an openai fallback stay in the gemini partition
   }
 });
 
+// A Dagon row's prompt can name another provider. The dagon/ model prefix is identity and the prompt
+// is not, so the row stays in the dagon partition and the named provider's partition leaves it.
+const dagonProseFixture = {
+  info: { name: "dagon prose fixture", schema: "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+  item: [
+    {
+      name: "chat completions",
+      item: [
+        {
+          name: "chat that mentions another provider in its prompt",
+          request: {
+            method: "POST",
+            url: { raw: "{{baseUrl}}/v1/chat/completions" },
+            body: { mode: "raw", raw: JSON.stringify({ model: "dagon/abliterated-model", messages: [{ role: "user", content: "Compare OpenRouter and GitHub Copilot." }] }) },
+          },
+        },
+      ],
+    },
+  ],
+};
+
+const proseScratch = mkdtempSync(join(tmpdir(), "filter-collection-dagon-prose-"));
+const prosePartitions = {};
+try {
+  const source = join(proseScratch, "fixture.json");
+  writeFileSync(source, JSON.stringify(dagonProseFixture));
+  for (const provider of ["dagon", "openrouter", "github-copilot"]) {
+    const out = join(proseScratch, `${provider}.json`);
+    execFileSync("node", [FILTER, "--source", source, "--out", out, "--provider", provider], { stdio: "pipe" });
+    prosePartitions[provider] = rowNames(JSON.parse(readFileSync(out, "utf8"))).map((n) => n.split(" / ")[1]);
+  }
+} finally {
+  rmSync(proseScratch, { recursive: true, force: true });
+}
+
+test("a dagon/ model prefix wins over provider names in the prompt", () => {
+  assert.deepEqual(prosePartitions.dagon, ["chat that mentions another provider in its prompt"], "the dagon partition must hold the row");
+  assert.deepEqual(prosePartitions.openrouter, [], "the openrouter partition must not claim a Dagon row");
+  assert.deepEqual(prosePartitions["github-copilot"], [], "the github-copilot partition must not claim a Dagon row");
+});
+
 console.log(`${passed} passed`);
