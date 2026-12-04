@@ -87,9 +87,10 @@
 		"agentSettings": "Agent Settings",
 		"orgChart": "Org Chart",
 		"incidents": "Incidents",
-		"cluster": "Cluster",
+		"systemHealth": "System Health",
 		"clusterNodes": "Nodes",
 		"clusterStorage": "Storage",
+		"inMemoryData": "In-Memory Data",
 		"skills": "Skills",
 		"skillsSettings": "Skills Settings"
 	},
@@ -172,11 +173,12 @@
 		"agentSettings": "Agent Gateway configuration",
 		"orgChart": "Budgets and usage across business units, teams and users",
 		"guardrailIncidents": "Requests blocked or flagged by guardrails",
-		"cluster": "Monitor the Bifrost cluster",
+		"systemHealth": "Monitor nodes, storage and in-memory data",
 		"clusterNodes": "Node health, CPU, memory and request rate",
 		"clusterStorage": "Config and logs store databases, pools and slow queries",
+		"inMemoryData": "Entries and estimated size of what each node keeps in memory",
 		"clusterIncidents": "Memory, message delivery and database incidents",
-		"clusterSettings": "Monitoring, sample retention and memory threshold",
+		"clusterSettings": "Snapshots, monitoring, sample retention and memory threshold",
 		"adaptiveRoutingIncidents": "Adaptive routing incidents",
 		"skills": "Manage skills and marketplace settings",
 		"skillsSettings": "Skills marketplace configuration"
@@ -331,6 +333,7 @@
 		"promptRepository": "Prompt Repository",
 		"modelProviders": "Model Providers",
 		"routingTree": "Routing Tree",
+		"systemHealthSettings": "System Health Settings",
 		"userProvisioning": "User Provisioning"
 	},
 	"error": {

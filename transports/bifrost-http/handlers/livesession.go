@@ -181,7 +181,7 @@ func liveSessionVirtualKeyID(ctx *schemas.BifrostContext) string {
 // them (client.enforce_vk_object_ownership, on by default). It reads the live client config, so a
 // saved change applies to the next route.
 func (g *liveGateway) ownershipEnforced() bool {
-	return g.config == nil || g.config.ShouldEnforceVKObjectOwnership()
+	return g.config.ShouldEnforceVKObjectOwnership()
 }
 
 // bindLiveSession records vkID, the virtual key that opened the provider session, if any, trying
@@ -193,7 +193,7 @@ func (g *liveGateway) bindLiveSession(ctx *schemas.BifrostContext, vkID string, 
 	if vkID == "" {
 		return nil
 	}
-	if g.config == nil || g.config.ConfigStore == nil {
+	if g.config.ConfigStore == nil {
 		return errLiveSessionNoConfigStore
 	}
 	object := &tables.TableProviderObject{
@@ -233,7 +233,7 @@ func (g *liveGateway) checkLiveSessionOwner(ctx *schemas.BifrostContext, provide
 	if !g.ownershipEnforced() {
 		return nil
 	}
-	if g.config == nil || g.config.ConfigStore == nil {
+	if g.config.ConfigStore == nil {
 		return newRealtimeWireBifrostError(403, "invalid_request_error", "live session access cannot be verified for virtual keys without a config store")
 	}
 	objects, err := g.config.ConfigStore.GetProviderObjectsByObjectID(ctx, tables.ProviderObjectKindLiveSession, sessionID)
@@ -294,7 +294,7 @@ func (g *liveGateway) admit(setupHeaders *sessionHeaders, preReqCtx *schemas.Bif
 	// owner check on a later route reads; the session context rebuilds the identity from the
 	// presented credential and does not carry that resolution.
 	opener := liveSessionVirtualKeyID(preReqCtx)
-	if opener != "" && (g.config == nil || g.config.ConfigStore == nil) {
+	if opener != "" && g.config.ConfigStore == nil {
 		return nil, liveSessionBindError(errLiveSessionNoConfigStore)
 	}
 	ctx, cancel := g.sessionContext(setupHeaders, preReqCtx, middlewareValues, path)
