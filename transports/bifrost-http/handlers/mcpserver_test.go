@@ -29,6 +29,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/livestore/livestoretest"
 	"github.com/maximhq/bifrost/framework/livestore/registry"
+	"github.com/maximhq/bifrost/framework/openapimcp"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib/libtest"
 	"github.com/stretchr/testify/assert"
@@ -2920,5 +2921,267 @@ func TestSyncMCPServerOnANilHandlerDoesNothing(t *testing.T) {
 	var h *MCPServerHandler
 	if err := h.SyncMCPServer(context.Background()); err != nil {
 		t.Fatalf("SyncMCPServer on a nil handler = %v, want nil", err)
+	}
+}
+
+// TestMCPGateway_OpenAPIAndInProcessClients verifies that /mcp and /mcp/<slug> can call tools,
+// prompts and resources backed by synthesized OpenAPI servers and in-process MCP servers across
+// protocol revisions without the outer HTTP headers (Mcp-Name, Mcp-Method, MCP-Protocol-Version)
+// leaking into the inner in-process server validation (issue #9659), while still preserving
+// BifrostContext values such as allowlisted extra headers.
+func TestMCPGateway_OpenAPIAndInProcessClients(t *testing.T) {
+	ctx := context.Background()
+
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/v2/items/") {
+			http.NotFound(w, r)
+			return
+		}
+		itemID := strings.TrimPrefix(r.URL.Path, "/v2/items/")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"id":     itemID,
+			"tenant": r.Header.Get("X-Tenant"),
+		})
+	}))
+	t.Cleanup(apiServer.Close)
+
+	spec := fmt.Sprintf(`{
+		"openapi": "3.0.3",
+		"info": {"title": "Items API", "version": "1.0.0"},
+		"servers": [{"url": %q}],
+		"paths": {
+			"/v2/items/{itemId}": {
+				"get": {
+					"operationId": "api_v2_items_itemId_GET",
+					"summary": "Fetch an item by ID",
+					"parameters": [
+						{"name": "itemId", "in": "path", "required": true, "schema": {"type": "string"}}
+					],
+					"responses": {"200": {"description": "ok"}}
+				}
+			}
+		}
+	}`, apiServer.URL)
+
+	inProcServer := server.NewMCPServer(
+		"mem-upstream",
+		"1.0.0",
+		server.WithToolCapabilities(true),
+		server.WithPromptCapabilities(true),
+		server.WithResourceCapabilities(false, false),
+	)
+	inProcServer.AddTool(mcp.NewTool("echo"), func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		msg, _ := req.GetArguments()["msg"].(string)
+		return mcp.NewToolResultText("echo:" + msg), nil
+	})
+	inProcServer.AddPrompt(mcp.NewPrompt("greet"), func(_ context.Context, _ mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		return mcp.NewGetPromptResult("greeting", []mcp.PromptMessage{
+			mcp.NewPromptMessage(mcp.RoleAssistant, mcp.NewTextContent("hello from in-process")),
+		}), nil
+	})
+	inProcServer.AddResource(mcp.NewResource("mem://doc", "doc"), func(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+		return []mcp.ResourceContents{
+			mcp.TextResourceContents{URI: req.Params.URI, MIMEType: "text/plain", Text: "in-process-resource"},
+		}, nil
+	})
+
+	openAPICfg := &schemas.MCPClientConfig{
+		ID:                  "iapi-id",
+		Name:                "iapi",
+		EndpointSlug:        "iapi",
+		ConnectionType:      schemas.MCPConnectionTypeOpenAPI,
+		AuthType:            schemas.MCPAuthTypeNone,
+		ToolsToExecute:      schemas.WhiteList{"*"},
+		AllowedExtraHeaders: schemas.WhiteList{"x-tenant"},
+		OpenAPIConfig: &schemas.MCPOpenAPIConfig{
+			Spec: spec,
+		},
+	}
+	inProcCfg := &schemas.MCPClientConfig{
+		ID:              "mem-id",
+		Name:            "mem",
+		EndpointSlug:    "mem",
+		ConnectionType:  schemas.MCPConnectionTypeInProcess,
+		InProcessServer: inProcServer,
+		ToolsToExecute:  schemas.WhiteList{"*"},
+	}
+
+	cfg := libtest.MCPClients(t, &lib.Config{
+		LiveStore:    liveStoreForTest(t),
+		ClientConfig: &configstore.ClientConfig{},
+		MCPConfig:    &schemas.MCPConfig{},
+	}, openAPICfg, inProcCfg)
+	m := coremcp.NewMCPManager(
+		ctx,
+		schemas.MCPConfig{InProcessServerFactory: openapimcp.Factory()},
+		lib.NewBaseAccount(cfg),
+		nil,
+		bifrost.NewDefaultLogger(schemas.LogLevelError),
+		nil,
+	)
+	t.Cleanup(func() { _ = m.Cleanup() })
+	require.NoError(t, m.AddClient(ctx, openAPICfg.ID))
+	require.NoError(t, m.AddClient(ctx, inProcCfg.ID))
+
+	h, err := NewMCPServerHandler(ctx, cfg, coreGatewayManager{m}, nil, nil)
+	require.NoError(t, err)
+	baseURL := startGateway(t, h)
+
+	connect := func(t *testing.T, path, version string, headers map[string]string) *client.Client {
+		t.Helper()
+		var opts []transport.StreamableHTTPCOption
+		if len(headers) > 0 {
+			opts = append(opts, transport.WithHTTPHeaders(headers))
+		}
+		tr, err := transport.NewStreamableHTTP(baseURL+path, opts...)
+		require.NoError(t, err)
+		c := client.NewClient(tr, client.WithProtocolVersion(version))
+		require.NoError(t, c.Start(ctx))
+		t.Cleanup(func() { _ = c.Close() })
+		initReq := mcp.InitializeRequest{}
+		initReq.Params.ProtocolVersion = version
+		initReq.Params.ClientInfo = mcp.Implementation{Name: "test-client", Version: "1.0.0"}
+		_, err = c.Initialize(ctx, initReq)
+		require.NoError(t, err)
+		return c
+	}
+
+	for _, version := range []string{mcp.ProtocolVersion20260728, mcp.ProtocolVersion20251125, mcp.ProtocolVersion20250618} {
+		t.Run(version, func(t *testing.T) {
+			c := connect(t, "/mcp", version, map[string]string{"X-Tenant": "acme"})
+
+			var openAPICall mcp.CallToolRequest
+			openAPICall.Params.Name = "iapi-api_v2_items_itemId_GET"
+			openAPICall.Params.Arguments = map[string]any{"itemId": "42"}
+			res, err := c.CallTool(ctx, openAPICall)
+			require.NoError(t, err)
+			require.False(t, res.IsError, "unexpected OpenAPI tool error: %s", resultText(res))
+			assert.Contains(t, resultText(res), `"id":"42"`)
+			assert.Contains(t, resultText(res), `"tenant":"acme"`)
+
+			// Slug endpoint (/mcp/iapi) must also work without header mismatch.
+			slugClient := connect(t, "/mcp/iapi", version, map[string]string{"X-Tenant": "slug-tenant"})
+			slugRes, err := slugClient.CallTool(ctx, openAPICall)
+			require.NoError(t, err)
+			require.False(t, slugRes.IsError, "unexpected OpenAPI slug tool error: %s", resultText(slugRes))
+			assert.Contains(t, resultText(slugRes), `"tenant":"slug-tenant"`)
+
+			// In-process MCP client: tools/call, prompts/get, resources/read.
+			var inProcCall mcp.CallToolRequest
+			inProcCall.Params.Name = "mem-echo"
+			inProcCall.Params.Arguments = map[string]any{"msg": "ok"}
+			inProcRes, err := c.CallTool(ctx, inProcCall)
+			require.NoError(t, err)
+			require.False(t, inProcRes.IsError, "unexpected in-process tool error: %s", resultText(inProcRes))
+			assert.Equal(t, "echo:ok", resultText(inProcRes))
+
+			var promptReq mcp.GetPromptRequest
+			promptReq.Params.Name = "mem-greet"
+			promptRes, err := c.GetPrompt(ctx, promptReq)
+			require.NoError(t, err)
+			require.Len(t, promptRes.Messages, 1)
+
+			var readReq mcp.ReadResourceRequest
+			readReq.Params.URI = "mem://doc"
+			readRes, err := c.ReadResource(ctx, readReq)
+			require.NoError(t, err)
+			require.Len(t, readRes.Contents, 1)
+		})
+	}
+
+	// Capping the gateway server version to 2025-11-25 while the inner in-process OpenAPI client
+	// speaks 2026-07-28 must still succeed (issue #9659 comment reproduction).
+	t.Run("server_capped_2025-11-25", func(t *testing.T) {
+		h.UpdateServerMaxProtocolVersion(schemas.MCPProtocolVersion20251125)
+		c := connect(t, "/mcp", mcp.ProtocolVersion20251125, nil)
+
+		var call mcp.CallToolRequest
+		call.Params.Name = "iapi-api_v2_items_itemId_GET"
+		call.Params.Arguments = map[string]any{"itemId": "99"}
+		res, err := c.CallTool(ctx, call)
+		require.NoError(t, err)
+		require.False(t, res.IsError, "unexpected error with capped server version: %s", resultText(res))
+		assert.Contains(t, resultText(res), `"id":"99"`)
+	})
+}
+
+func BenchmarkMCPGateway_OpenAPIToolCall(b *testing.B) {
+	ctx := context.Background()
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"42"}`))
+	}))
+	b.Cleanup(apiServer.Close)
+
+	spec := fmt.Sprintf(`{
+		"openapi": "3.0.3",
+		"info": {"title": "Items API", "version": "1.0.0"},
+		"servers": [{"url": %q}],
+		"paths": {
+			"/v2/items/{itemId}": {
+				"get": {
+					"operationId": "api_v2_items_itemId_GET",
+					"parameters": [
+						{"name": "itemId", "in": "path", "required": true, "schema": {"type": "string"}}
+					],
+					"responses": {"200": {"description": "ok"}}
+				}
+			}
+		}
+	}`, apiServer.URL)
+
+	openAPICfg := &schemas.MCPClientConfig{
+		ID:             "iapi-id",
+		Name:           "iapi",
+		EndpointSlug:   "iapi",
+		ConnectionType: schemas.MCPConnectionTypeOpenAPI,
+		AuthType:       schemas.MCPAuthTypeNone,
+		ToolsToExecute: schemas.WhiteList{"*"},
+		OpenAPIConfig:  &schemas.MCPOpenAPIConfig{Spec: spec},
+	}
+
+	cfg := libtest.MCPClients(b, &lib.Config{
+		LiveStore:    liveStoreForTest(b),
+		ClientConfig: &configstore.ClientConfig{},
+		MCPConfig:    &schemas.MCPConfig{},
+	}, openAPICfg)
+	m := coremcp.NewMCPManager(
+		ctx,
+		schemas.MCPConfig{InProcessServerFactory: openapimcp.Factory()},
+		lib.NewBaseAccount(cfg),
+		nil,
+		bifrost.NewDefaultLogger(schemas.LogLevelError),
+		nil,
+	)
+	b.Cleanup(func() { _ = m.Cleanup() })
+	require.NoError(b, m.AddClient(ctx, openAPICfg.ID))
+
+	h, err := NewMCPServerHandler(ctx, cfg, coreGatewayManager{m}, nil, nil)
+	require.NoError(b, err)
+	baseURL := startGateway(b, h)
+
+	tr, err := transport.NewStreamableHTTP(baseURL + "/mcp")
+	require.NoError(b, err)
+	c := client.NewClient(tr, client.WithProtocolVersion(mcp.ProtocolVersion20260728))
+	require.NoError(b, c.Start(ctx))
+	b.Cleanup(func() { _ = c.Close() })
+	initReq := mcp.InitializeRequest{}
+	initReq.Params.ProtocolVersion = mcp.ProtocolVersion20260728
+	initReq.Params.ClientInfo = mcp.Implementation{Name: "bench-client", Version: "1.0.0"}
+	_, err = c.Initialize(ctx, initReq)
+	require.NoError(b, err)
+
+	var call mcp.CallToolRequest
+	call.Params.Name = "iapi-api_v2_items_itemId_GET"
+	call.Params.Arguments = map[string]any{"itemId": "42"}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		res, err := c.CallTool(ctx, call)
+		if err != nil || res.IsError {
+			b.Fatalf("call failed: err=%v res=%+v", err, res)
+		}
 	}
 }
