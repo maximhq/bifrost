@@ -100,6 +100,10 @@ func (bifrost *Bifrost) emulateDecisionViaResponses(
 		return nil, respErr
 	}
 
+	if req.SafeguardStage != 0 && resp != nil && (resp.IncompleteDetails != nil || resp.Status != nil && *resp.Status != "completed") {
+		return nil, providerUtils.NewBifrostOperationError("incomplete safeguard decision response", nil)
+	}
+
 	argsJSON, extractErr := extractDecisionToolArguments(resp)
 	if extractErr != nil {
 		return nil, providerUtils.NewBifrostOperationError(extractErr.Error(), nil)
