@@ -221,6 +221,29 @@ Start the fixture and the isolated gateway as in
 make run-provider-harness-test PROVIDER=openai FEATURE="extra content deltas" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
 ```
 
+## Streams the provider fails bill nothing
+
+Folder 430 pins that the turn a provider fails mid-stream is not billed for the usage it
+reported before failing. Three things on such an error are still accounted: the finished
+earlier turns of an injected-tool loop, usage the error itself already carries, and a stored
+run a background create started, which job accounting settles once. The fixture model
+`upstream-usage-truncated` is priced in the fixture's datasheet; streamed, it sends `hello` and a
+usage frame, then ends with no `finish_reason` and no `[DONE]`, which the gateway reports as a
+truncated upstream stream. On the native and OpenAI SDK chat routes the log row must be an error
+with no cost. The control case requests the same model without streaming and must be logged with
+cost 0.012, which proves the price loaded. Only a turn Bifrost ended (client cancellation, the
+request deadline, an idle timeout, a line over the reader's size limit) bills the usage reported so far; `run-stream-cancellation.mjs`
+covers cancellation. These cases make no live provider calls and are skipped unless `providerErrorFixture=1`.
+
+The cases read `/api/logs`, so the gateway needs the setup token the augmented collection sends.
+Start the fixture as in [Fixed-length response truncation](#fixed-length-response-truncation),
+start the gateway with `BIFROST_SETUP_TOKEN=bifrost-e2e-setup-token` in front of its `make dev`
+line, then run:
+
+```bash
+make run-provider-harness-test PROVIDER=openai FEATURE="stream failure billing" BASE_URL=http://localhost:8790 ENV_FILE=tmp/content-length-truncation.env.json COMPAT=off DB_VERIFY=0 SKIP_STREAM_CANCEL=1
+```
+
 ## Provider 5xx failover and 429 retry-hint propagation
 
 These deterministic cases use a local HTTP fixture and an isolated gateway. They make no live

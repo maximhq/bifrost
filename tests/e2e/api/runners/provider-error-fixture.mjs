@@ -33,6 +33,11 @@ const behaviours = {
 };
 // upstream-slow answers as upstream-ok does, after SLOW_MS.
 behaviours["upstream-slow"] = () => ({ ...behaviours["upstream-ok"](), delayMs: SLOW_MS });
+// upstream-usage-truncated answers a non-streamed request as upstream-ok does. A streamed one gets the role,
+// the content and a usage frame, then the body ends with no finish_reason and no [DONE]: a provider that
+// reported usage and then failed the turn. The datasheet below prices this model, so the cost the gateway
+// records (or does not record) for it is visible.
+behaviours["upstream-usage-truncated"] = () => ({ ...behaviours["upstream-ok"](), truncateAfterUsage: true });
 // upstream-cut starts answering as upstream-ok does and drops the connection partway: a stream gets its first
 // content chunk and then a closed socket, a non-streamed request a closed socket.
 behaviours["upstream-cut"] = () => ({ ...behaviours["upstream-ok"](), cut: true });
@@ -119,7 +124,9 @@ const server = http.createServer((req, res) => {
 	// catalog decides which request types a model supports (gpt-5-pro is Responses-only, so a chat request to it is
 	// converted). Serving both from here keeps the run offline and the result independent of a remote file.
 	if (req.method === "GET" && path === "/pricing.json") {
-		return send(200, {}, JSON.stringify({}));
+		return send(200, {}, JSON.stringify({
+			"upstream-usage-truncated": { provider: "openai", mode: "chat", input_cost_per_token: 0.001, output_cost_per_token: 0.002 },
+		}));
 	}
 	if (req.method === "GET" && path === "/model-parameters.json") {
 		// supported_endpoints/mode feed the catalog's per-model request types: gpt-5-pro answers on /v1/responses only.
@@ -271,6 +278,17 @@ const server = http.createServer((req, res) => {
 				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
 				res.write(first);
 				return setTimeout(() => req.socket.destroy(), 100);
+			}
+			if (r.truncateAfterUsage && parsed.stream === true) {
+				const completion = JSON.parse(r.body);
+				const base = { id: completion.id, object: "chat.completion.chunk", created: completion.created, model: completion.model };
+				const frames = [
+					{ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] },
+					{ ...base, choices: [{ index: 0, delta: { content: completion.choices[0].message.content }, finish_reason: null }] },
+					{ ...base, choices: [], usage: completion.usage },
+				];
+				res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+				return res.end(frames.map((c) => `data: ${JSON.stringify(c)}\n\n`).join(""));
 			}
 			if (parsed.stream === true && r.status === 200 && path !== "/v1/responses") {
 				const completion = JSON.parse(r.body);

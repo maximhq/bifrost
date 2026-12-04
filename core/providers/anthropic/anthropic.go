@@ -1471,9 +1471,8 @@ func HandleAnthropicChatCompletionStreaming(
 		// event the synthesized final chunk below would present a truncated stream
 		// to the client as a clean stop.
 		if !sawTerminalEvent {
-			// Fold cached tokens in before billing: SendStreamTruncatedError snapshots
-			// the accumulated usage handle, so a fold after the send never reaches the
-			// billed copy. Guarded, so the healthy path below stays unaffected.
+			// Fold cached tokens into the usage handle before the stream ends, as
+			// every other exit does. Guarded, so the healthy path below stays unaffected.
 			normalizeUsage()
 			providerUtils.SendStreamTruncatedError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody)
 			return
@@ -2117,9 +2116,8 @@ func HandleAnthropicResponsesStream(
 		// distinguish that from a healthy close, so surface it rather than closing
 		// the channel silently.
 		//
-		// Fold cached tokens in first: SendStreamTruncatedError snapshots the
-		// accumulated usage handle, so a fold after the send never reaches the billed
-		// copy. Guarded, so the ctx.Err() defer above stays a no-op after this.
+		// Fold cached tokens into the usage handle before the stream ends, as every
+		// other exit does. Guarded, so the ctx.Err() defer above stays a no-op after this.
 		normalizeBilledUsage()
 		providerUtils.SendStreamTruncatedError(ctx, postHookRunner, responseChan, logger, postHookSpanFinalizer, jsonBody)
 	}()
