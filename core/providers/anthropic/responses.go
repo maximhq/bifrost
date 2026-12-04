@@ -6832,6 +6832,18 @@ func convertBifrostMessagesToAnthropicMessages(ctx *schemas.BifrostContext, bifr
 	// Flush any remaining pending tool calls (with tracking)
 	flushPendingToolCallsWithTracking()
 
+	// A response can end in thinking (a max_tokens stop after the model thought), and that
+	// reasoning has no later item to join. It goes out last, after every committed block, so
+	// the response keeps what the model produced in order. A request leaves it out: a
+	// replayed turn may not end in thinking.
+	if !isRequestMessage && len(pendingReasoningContentBlocks) > 0 {
+		anthropicMessages = append(anthropicMessages, AnthropicMessage{
+			Role:    AnthropicMessageRoleAssistant,
+			Content: AnthropicContent{ContentBlocks: pendingReasoningContentBlocks},
+		})
+		pendingReasoningContentBlocks = nil
+	}
+
 	if midConvSystemSupported {
 		anthropicMessages = enforceMidConversationSystemPlacement(anthropicMessages, trimInlineJoin)
 	}

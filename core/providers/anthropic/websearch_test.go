@@ -586,21 +586,35 @@ func TestWebSearch_InterleavedReasoningKeepsOrderForEveryServerToolCall(t *testi
 			if err != nil {
 				t.Fatalf("ToAnthropicResponsesRequest: %v", err)
 			}
-			// Collapse the turn to thinking markers and tool blocks: A, B and C must each be
-			// separated by the blocks of one call, and the client tool_use must close the turn.
+			// Collapse the turn to thinking markers and call ids: a call's blocks (its use and
+			// its result) share one id, so A, B and C must each sit between the calls they were
+			// produced around, the two calls must keep their order, and the client tool_use
+			// must close the turn.
+			blocks := webSearchAssistantBlocks(out.Messages)
 			var shape []string
-			for _, b := range webSearchAssistantBlocks(out.Messages) {
+			for _, b := range blocks {
+				marker := ""
 				switch {
 				case b.Thinking != nil:
-					shape = append(shape, *b.Thinking)
-				case len(shape) > 0 && shape[len(shape)-1] == "call":
+					marker = *b.Thinking
+				case b.ID != nil:
+					marker = *b.ID
+				case b.ToolUseID != nil:
+					marker = *b.ToolUseID
 				default:
-					shape = append(shape, "call")
+					marker = string(b.Type)
+				}
+				if len(shape) == 0 || shape[len(shape)-1] != marker {
+					shape = append(shape, marker)
 				}
 			}
-			if got, want := strings.Join(shape, ","), "A,call,B,call,C,call"; got != want {
+			want := "A,srvtoolu_01,B,srvtoolu_02,C,toolu_01Qn"
+			if got := strings.Join(shape, ","); got != want {
 				t.Fatalf("assistant turn reordered on egress\n got: %s\nwant: %s\nblocks: %v", got, want,
-					thinkingAwareBlockTypes(webSearchAssistantBlocks(out.Messages)))
+					thinkingAwareBlockTypes(blocks))
+			}
+			if last := blocks[len(blocks)-1]; last.Type != AnthropicContentBlockTypeToolUse {
+				t.Fatalf("turn closes with %s, want the client tool_use", last.Type)
 			}
 		})
 	}
@@ -655,6 +669,52 @@ func TestWebSearch_InterleavedThinkingKeepsOrderOnResponse(t *testing.T) {
 	}
 	if got := strings.Join(thinkingAwareBlockTypes(webSearchAssistantBlocks(replay.Messages)), ","); got != want {
 		t.Fatalf("replayed /v1/responses output reordered on egress\n got: %s\nwant: %s", got, want)
+	}
+}
+
+// A response that ends in thinking (a max_tokens stop right after the model thought) keeps
+// that thinking on /anthropic/v1/messages: the last reasoning item has nothing after it to
+// join, and it is still part of what the model produced.
+func TestWebSearch_TrailingThinkingKeptOnResponse(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			name: "after a search",
+			content: `[{"type":"thinking","thinking":"th0 search first","signature":"sig0"},
+{"type":"server_tool_use","id":"srvtoolu_01","name":"web_search","input":{"query":"VMSA-2025-0013"}},
+{"type":"web_search_tool_result","tool_use_id":"srvtoolu_01","content":[{"type":"web_search_result","url":"https://example.com/a","title":"A","encrypted_content":"enc"}]},
+{"type":"thinking","thinking":"th3 weigh the results","signature":"sig3"}]`,
+			want: "thinking:th0 search first,server_tool_use,web_search_tool_result,thinking:th3 weigh the results",
+		},
+		{
+			name:    "thinking only",
+			content: `[{"type":"thinking","thinking":"th0 plan the answer","signature":"sig0"}]`,
+			want:    "thinking:th0 plan the answer",
+		},
+		{
+			name: "after text",
+			content: `[{"type":"thinking","thinking":"th0 plan","signature":"sig0"},{"type":"text","text":"Part one."},
+{"type":"thinking","thinking":"th2 plan part two","signature":"sig2"}]`,
+			want: "thinking:th0 plan,text,thinking:th2 plan part two",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp AnthropicMessageResponse
+			if err := json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-6",
+"stop_reason":"max_tokens","usage":{"input_tokens":10,"output_tokens":10},"content":`+tc.content+`}`), &resp); err != nil {
+				t.Fatalf("unmarshal response: %v", err)
+			}
+			ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+			defer cancel()
+			back := ToAnthropicResponsesResponse(ctx, resp.ToBifrostResponsesResponse(ctx))
+			if got := strings.Join(thinkingAwareBlockTypes(back.Content), ","); got != tc.want {
+				t.Fatalf("/anthropic/v1/messages response content\n got: %s\nwant: %s", got, tc.want)
+			}
+		})
 	}
 }
 
