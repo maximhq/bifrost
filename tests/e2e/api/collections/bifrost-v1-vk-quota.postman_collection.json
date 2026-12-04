@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "Bifrost V1 - Virtual Key Quota",
-    "description": "Wire-contract tests for the self-service quota endpoint GET /api/governance/virtual-keys/quota. The VK value in the header is the credential (no admin auth): x-bf-vk accepts any value, Authorization Bearer requires the sk-bf- prefix. Covers the response shape (budgets, rate_limit, provider_configs, model_configs), 401 on a missing header, 401 (not 404) on an unknown key, and usage visibility after an inference call. The quota endpoint reads the database, which trails the in-memory counters by up to the 10s dump ticker, so the usage check polls with a 30s ceiling. An expired key is rejected with 403 while an inactive one still reads its quota with is_active false. The rotation grace-window quota cases live in bifrost-v1-vk-rotation-cooldown (they need rotation state).",
+    "description": "Wire-contract tests for the self-service quota endpoint GET /api/governance/virtual-keys/quota. The VK value in the header is the credential (no admin auth): x-bf-vk accepts any value, Authorization Bearer requires the sk-bf- prefix. Covers the response shape (budgets, rate_limit, provider_configs, model_configs), 401 on a missing header, 401 (not 404) on an unknown key, and usage visibility after an inference call. Each budget carries effective_max_limit, the limit the gateway enforces (max_limit plus an active override): checked with no override, a forever override, a cycles override with cycles left, and a one-cycle override on a 10s budget window after its cycle has run out (polled with a 60s ceiling). The quota endpoint reads the database, which trails the in-memory counters by up to the 10s dump ticker, so the usage check polls with a 30s ceiling. An expired key is rejected with 403 while an inactive one still reads its quota with is_active false. The rotation grace-window quota cases live in bifrost-v1-vk-rotation-cooldown (they need rotation state).",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -62,6 +62,36 @@
     },
     {
       "key": "exp_expiry_epoch",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "q_budget_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "sp_vk_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "sp_vk_value",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "sp_vk_name",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "sp_budget_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "sp_poll_retry",
       "value": "",
       "type": "string"
     }
@@ -170,6 +200,14 @@
               "  pm.expect(quota.budgets[0].reset_duration).to.equal('1d');",
               "  pm.expect(Number(quota.budgets[0].current_usage) || 0).to.be.at.least(0);",
               "});",
+              "// effective_max_limit is max_limit plus an active override; with no override the two are equal.",
+              "pm.test('Budget reports effective_max_limit equal to max_limit with no override', function() {",
+              "  var b = quota.budgets[0];",
+              "  pm.expect(b.id, 'budget: ' + JSON.stringify(b)).to.be.a('string').and.not.be.empty;",
+              "  pm.expect(b.override_mode || '', 'budget: ' + JSON.stringify(b)).to.equal('');",
+              "  pm.expect(b.effective_max_limit, 'budget: ' + JSON.stringify(b)).to.equal(100);",
+              "});",
+              "if (quota.budgets && quota.budgets[0] && quota.budgets[0].id) { pm.collectionVariables.set('q_budget_id', String(quota.budgets[0].id)); }",
               "pm.test('Rate limit carries the request window', function() {",
               "  pm.expect(quota.rate_limit).to.be.an('object');",
               "  pm.expect(quota.rate_limit.request_max_limit).to.equal(100);",
@@ -445,6 +483,495 @@
           {
             "key": "x-bf-vk",
             "value": "{{q_vk_value}}"
+          }
+        ],
+        "url": {
+          "raw": "{{base_url}}/api/governance/virtual-keys/quota",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "governance",
+            "virtual-keys",
+            "quota"
+          ]
+        }
+      }
+    },
+    {
+      "name": "Forever override raises effective_max_limit",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "// Mutates the quota VK's own budget, so it never falls back to placeholder ids.",
+              "var missing = [\"q_vk_id\", \"q_budget_id\"].filter(function (k) { return !pm.collectionVariables.get(k); });",
+              "if (missing.length && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) { pm.execution.skipRequest(); }",
+              "pm.request.body.raw = JSON.stringify({amount: 50, mode: 'forever'});"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var code = pm.response.code;",
+              "pm.test('Forever override returns 2xx', function() { pm.expect(code, 'body: ' + pm.response.text()).to.be.within(200, 299); });",
+              "if (code < 200 || code > 299) { return; }",
+              "var body = pm.response.json();",
+              "pm.test('Override response adds the amount to max_limit', function() {",
+              "  pm.expect(body.budget.override_mode, 'body: ' + pm.response.text()).to.equal('forever');",
+              "  pm.expect(body.effective_max_limit, 'body: ' + pm.response.text()).to.equal(150);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "PUT",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{base_url}}/api/governance/virtual-keys/{{q_vk_id}}/budgets/{{q_budget_id}}/override",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "governance",
+            "virtual-keys",
+            "{{q_vk_id}}",
+            "budgets",
+            "{{q_budget_id}}",
+            "override"
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{}"
+        }
+      }
+    },
+    {
+      "name": "Quota reports a forever override in effective_max_limit",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var missing = [\"q_vk_value\", \"q_budget_id\"].filter(function (k) { return !pm.collectionVariables.get(k); });",
+              "if (missing.length && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) { pm.execution.skipRequest(); }"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var code = pm.response.code;",
+              "pm.test('Quota returns 200', function() { pm.expect(code, 'body: ' + pm.response.text()).to.equal(200); });",
+              "if (code !== 200) { return; }",
+              "var id = pm.collectionVariables.get('q_budget_id');",
+              "var b = (pm.response.json().budgets || []).filter(function (x) { return String(x.id) === id; })[0];",
+              "pm.test('Budget keeps max_limit and reports max_limit plus the forever override', function() {",
+              "  pm.expect(b, 'budget ' + id + ' in: ' + pm.response.text()).to.be.an('object');",
+              "  pm.expect(b.max_limit).to.equal(100);",
+              "  pm.expect(b.override_mode).to.equal('forever');",
+              "  pm.expect(b.override_amount).to.equal(50);",
+              "  pm.expect(b.effective_max_limit, 'budget: ' + JSON.stringify(b)).to.equal(150);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "x-bf-vk",
+            "value": "{{q_vk_value}}"
+          }
+        ],
+        "url": {
+          "raw": "{{base_url}}/api/governance/virtual-keys/quota",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "governance",
+            "virtual-keys",
+            "quota"
+          ]
+        }
+      }
+    },
+    {
+      "name": "Cycles override with cycles left raises effective_max_limit",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var missing = [\"q_vk_id\", \"q_budget_id\"].filter(function (k) { return !pm.collectionVariables.get(k); });",
+              "if (missing.length && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) { pm.execution.skipRequest(); }",
+              "// Replaces the forever override. A 1d window will not close during the run, so both cycles stay left.",
+              "pm.request.body.raw = JSON.stringify({amount: 30, mode: 'cycles', cycles: 2});"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var code = pm.response.code;",
+              "pm.test('Cycles override returns 2xx', function() { pm.expect(code, 'body: ' + pm.response.text()).to.be.within(200, 299); });",
+              "if (code < 200 || code > 299) { return; }",
+              "var body = pm.response.json();",
+              "pm.test('Override response counts the cycles and adds the amount', function() {",
+              "  pm.expect(body.budget.override_mode, 'body: ' + pm.response.text()).to.equal('cycles');",
+              "  pm.expect(body.budget.override_cycles_remaining).to.equal(2);",
+              "  pm.expect(body.effective_max_limit).to.equal(130);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "PUT",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{base_url}}/api/governance/virtual-keys/{{q_vk_id}}/budgets/{{q_budget_id}}/override",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "governance",
+            "virtual-keys",
+            "{{q_vk_id}}",
+            "budgets",
+            "{{q_budget_id}}",
+            "override"
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{}"
+        }
+      }
+    },
+    {
+      "name": "Quota reports a cycles override with cycles left in effective_max_limit",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var missing = [\"q_vk_value\", \"q_budget_id\"].filter(function (k) { return !pm.collectionVariables.get(k); });",
+              "if (missing.length && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) { pm.execution.skipRequest(); }"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var code = pm.response.code;",
+              "pm.test('Quota returns 200', function() { pm.expect(code, 'body: ' + pm.response.text()).to.equal(200); });",
+              "if (code !== 200) { return; }",
+              "var id = pm.collectionVariables.get('q_budget_id');",
+              "var b = (pm.response.json().budgets || []).filter(function (x) { return String(x.id) === id; })[0];",
+              "pm.test('Budget reports max_limit plus the cycles override while cycles are left', function() {",
+              "  pm.expect(b, 'budget ' + id + ' in: ' + pm.response.text()).to.be.an('object');",
+              "  pm.expect(b.max_limit).to.equal(100);",
+              "  pm.expect(b.override_mode).to.equal('cycles');",
+              "  pm.expect(b.override_cycles_remaining).to.equal(2);",
+              "  pm.expect(b.effective_max_limit, 'budget: ' + JSON.stringify(b)).to.equal(130);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "x-bf-vk",
+            "value": "{{q_vk_value}}"
+          }
+        ],
+        "url": {
+          "raw": "{{base_url}}/api/governance/virtual-keys/quota",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "governance",
+            "virtual-keys",
+            "quota"
+          ]
+        }
+      }
+    },
+    {
+      "name": "Clearing the override brings effective_max_limit back to max_limit",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var missing = [\"q_vk_id\", \"q_budget_id\"].filter(function (k) { return !pm.collectionVariables.get(k); });",
+              "if (missing.length && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) { pm.execution.skipRequest(); }"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var code = pm.response.code;",
+              "pm.test('Clear override returns 2xx', function() { pm.expect(code, 'body: ' + pm.response.text()).to.be.within(200, 299); });",
+              "if (code < 200 || code > 299) { return; }",
+              "var body = pm.response.json();",
+              "pm.test('Effective limit is max_limit again', function() {",
+              "  pm.expect(body.budget.override_mode || '', 'body: ' + pm.response.text()).to.equal('');",
+              "  pm.expect(body.effective_max_limit).to.equal(100);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "header": [],
+        "url": {
+          "raw": "{{base_url}}/api/governance/virtual-keys/{{q_vk_id}}/budgets/{{q_budget_id}}/override",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "governance",
+            "virtual-keys",
+            "{{q_vk_id}}",
+            "budgets",
+            "{{q_budget_id}}",
+            "override"
+          ]
+        }
+      }
+    },
+    {
+      "name": "Setup - Create VK with a 10s budget window",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var ts = Date.now();",
+              "var uniqueName = 'Quota Spent Cycles VK ' + ts;",
+              "var provider = pm.variables.get('provider') || 'openai';",
+              "pm.collectionVariables.set('sp_vk_name', uniqueName);",
+              "pm.collectionVariables.set('sp_poll_retry', '0');",
+              "// A 10s window lets a one-cycle override run out during the suite.",
+              "var body = {",
+              "  name: uniqueName,",
+              "  budgets: [{max_limit: 100, reset_duration: '10s'}],",
+              "  provider_configs: [{provider: provider, weight: 1.0, allowed_models: ['*'], key_ids: ['*']}]",
+              "};",
+              "pm.request.body.raw = JSON.stringify(body);"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var code = pm.response.code;",
+              "pm.test('Create spent-cycles VK returns 2xx', function() { pm.expect(code, 'body: ' + pm.response.text()).to.be.within(200, 299); });",
+              "if (code < 200 || code > 299) { return; }",
+              "var vk = pm.response.json().virtual_key || {};",
+              "var budget = (vk.budgets || [])[0] || {};",
+              "// Save the id first, so the teardown deletes a created key even when its value or budget id is missing.",
+              "if (vk.id) { pm.collectionVariables.set('sp_vk_id', vk.id); }",
+              "// Same contract as the other setup items: missing ids would skip the case below instead of running it.",
+              "pm.test('Created spent-cycles VK exposes its credentials and budget', function() {",
+              "  pm.expect(vk.id, 'id in: ' + pm.response.text()).to.be.a('string').and.not.be.empty;",
+              "  pm.expect(vk.value, 'value in: ' + pm.response.text()).to.be.a('string').and.not.be.empty;",
+              "  pm.expect(budget.id, 'budget in: ' + pm.response.text()).to.be.a('string').and.not.be.empty;",
+              "});",
+              "if (!vk.id || !vk.value || !budget.id) { return; }",
+              "pm.collectionVariables.set('sp_vk_value', vk.value);",
+              "pm.collectionVariables.set('sp_budget_id', String(budget.id));"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{base_url}}/api/governance/virtual-keys",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "governance",
+            "virtual-keys"
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{}"
+        }
+      }
+    },
+    {
+      "name": "Cycles override for one window",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var missing = [\"sp_vk_id\", \"sp_budget_id\"].filter(function (k) { return !pm.collectionVariables.get(k); });",
+              "if (missing.length && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) { pm.execution.skipRequest(); }",
+              "pm.request.body.raw = JSON.stringify({amount: 30, mode: 'cycles', cycles: 1});"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var code = pm.response.code;",
+              "pm.test('One-cycle override returns 2xx', function() { pm.expect(code, 'body: ' + pm.response.text()).to.be.within(200, 299); });",
+              "if (code < 200 || code > 299) { return; }",
+              "var body = pm.response.json();",
+              "pm.test('Override starts with its one cycle left', function() {",
+              "  pm.expect(body.budget.override_mode, 'body: ' + pm.response.text()).to.equal('cycles');",
+              "  pm.expect(body.budget.override_cycles_remaining).to.equal(1);",
+              "  pm.expect(body.effective_max_limit).to.equal(130);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "PUT",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{base_url}}/api/governance/virtual-keys/{{sp_vk_id}}/budgets/{{sp_budget_id}}/override",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "governance",
+            "virtual-keys",
+            "{{sp_vk_id}}",
+            "budgets",
+            "{{sp_budget_id}}",
+            "override"
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{}"
+        }
+      }
+    },
+    {
+      "name": "Quota reports max_limit once the override has no cycles left",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var missing = [\"sp_vk_value\", \"sp_budget_id\"].filter(function (k) { return !pm.collectionVariables.get(k); });",
+              "if (missing.length && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) { pm.execution.skipRequest(); }",
+              "var retry = Number(pm.collectionVariables.get('sp_poll_retry') || 0);",
+              "if (retry > 0) {",
+              "  // The 10s window has to close and the 10s reset worker has to write the spent override back before the",
+              "  // database-backed quota endpoint shows it; poll every 2s up to 60s. Newman drains pending timers before sending.",
+              "  var until = Date.now() + 2000;",
+              "  (function waitBeforeRetry() { if (Date.now() < until) { setTimeout(waitBeforeRetry, 100); } })();",
+              "}"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var code = pm.response.code;",
+              "pm.test('Quota returns 200', function() { pm.expect(code, 'body: ' + pm.response.text()).to.equal(200); });",
+              "if (code !== 200) { return; }",
+              "var id = pm.collectionVariables.get('sp_budget_id');",
+              "var b = (pm.response.json().budgets || []).filter(function (x) { return String(x.id) === id; })[0];",
+              "var retry = Number(pm.collectionVariables.get('sp_poll_retry') || 0);",
+              "if (b && Number(b.override_cycles_remaining || 0) > 0 && retry < 30) {",
+              "  pm.collectionVariables.set('sp_poll_retry', String(retry + 1));",
+              "  if (typeof pm.execution !== 'undefined' && pm.execution.setNextRequest) { pm.execution.setNextRequest(pm.info.requestName); } else { postman.setNextRequest(pm.info.requestName); }",
+              "  return;",
+              "}",
+              "// Once its cycles are used up the override no longer counts, whether the row still says 'cycles' or the reset",
+              "// worker has already cleared it.",
+              "pm.test('A cycles override with no cycles left leaves effective_max_limit at max_limit', function() {",
+              "  pm.expect(b, 'budget ' + id + ' in: ' + pm.response.text()).to.be.an('object');",
+              "  pm.expect(Number(b.override_cycles_remaining || 0), 'cycles still left after ' + retry + ' polls: ' + JSON.stringify(b)).to.equal(0);",
+              "  pm.expect(b.max_limit).to.equal(100);",
+              "  pm.expect(b.effective_max_limit, 'budget: ' + JSON.stringify(b)).to.equal(100);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "x-bf-vk",
+            "value": "{{sp_vk_value}}"
           }
         ],
         "url": {
@@ -876,6 +1403,48 @@
             "governance",
             "virtual-keys",
             "quota"
+          ]
+        }
+      }
+    },
+    {
+      "name": "Teardown - Delete spent-cycles VK",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var missing = [\"sp_vk_id\"].filter(function (k) { return !pm.collectionVariables.get(k); });",
+              "if (missing.length && typeof pm.execution !== 'undefined' && pm.execution.skipRequest) { pm.execution.skipRequest(); }"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "var vkId = pm.collectionVariables.get('sp_vk_id');",
+              "if (!vkId) { pm.test('Teardown skipped - no spent-cycles VK to delete', function() { pm.expect(true).to.be.true; }); return; }",
+              "pm.test('Delete spent-cycles VK returns 2xx', function() { pm.expect(pm.response.code).to.be.within(200, 299); });"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "header": [],
+        "url": {
+          "raw": "{{base_url}}/api/governance/virtual-keys/{{sp_vk_id}}",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "governance",
+            "virtual-keys",
+            "{{sp_vk_id}}"
           ]
         }
       }
