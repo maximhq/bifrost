@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -360,6 +361,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_tune_retention_autovacuum"}, run: migrationTuneRetentionAutovacuum},
 	{IDs: []string{"relay_logs_add_job_debug_widen_job_status"}, run: migrationRelayLogJobColumns},
 	{IDs: []string{"logs_widen_model_router_id_columns"}, run: migrationWidenModelRouterIDColumns},
+	{IDs: []string{"logs_add_model_router_timestamp_index"}, run: migrationAddModelRouterTimestampIndex},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -3014,11 +3016,6 @@ var performanceIndexes = []performanceIndexDef{
 	},
 	{
 		table: "logs",
-		name:  "idx_logs_model_router_id",
-		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_model_router_id ON logs(model_router_id) WHERE model_router_id IS NOT NULL",
-	},
-	{
-		table: "logs",
 		name:  "idx_logs_session_id",
 		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_session_id ON logs(session_id) WHERE session_id IS NOT NULL",
 	},
@@ -3213,11 +3210,17 @@ type ownerTimestampIndexDef struct {
 	name     string
 	column   string
 	replaces string
+	// where, when set, makes the composite partial, as its struct tag does.
+	where string
 }
 
 // createSQL returns the CONCURRENTLY build statement for the composite.
 func (d ownerTimestampIndexDef) createSQL() string {
-	return fmt.Sprintf("CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s(%s, timestamp)", d.name, d.table, d.column)
+	stmt := fmt.Sprintf("CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s(%s, timestamp)", d.name, d.table, d.column)
+	if d.where != "" {
+		stmt += " WHERE " + d.where
+	}
+	return stmt
 }
 
 // ownerTimestampIndexes back the logs and MCP lists filtered by virtual key,
@@ -3245,6 +3248,15 @@ var rankingNameTimestampIndexes = []ownerTimestampIndexDef{
 	{table: "logs", name: "idx_logs_customer_ts", column: "customer_id", replaces: "idx_logs_customer_id"},
 	{table: "logs", name: "idx_logs_business_unit_ts", column: "business_unit_id", replaces: "idx_logs_business_unit_id"},
 	{table: "logs", name: "idx_logs_project_ts", column: "project_id", replaces: "idx_logs_project_id"},
+}
+
+// modelRouterTimestampIndexes back the logs filtered and ranked by model router: a
+// (model_router_id, timestamp) composite over the rows a router took, partial like the
+// single-column index it replaces, since most requests are taken by no router. It came
+// after logs_add_ranking_name_timestamp_indexes, which a database from before that step
+// runs before model_router_id exists, so it is built by a step of its own.
+var modelRouterTimestampIndexes = []ownerTimestampIndexDef{
+	{table: "logs", name: "idx_logs_model_router_ts", column: "model_router_id", replaces: "idx_logs_model_router_id", where: "model_router_id IS NOT NULL"},
 }
 
 // pgIndexValid reports whether the named index on table exists and is valid in
@@ -3365,7 +3377,7 @@ func ensureOwnerTimestampIndexes(ctx context.Context, conn *sql.Conn, logger sch
 	_, _ = conn.ExecContext(ctx, "SET maintenance_work_mem = '512MB'")
 	_, _ = conn.ExecContext(ctx, "SET max_parallel_maintenance_workers = 4")
 
-	for _, idx := range append(append([]ownerTimestampIndexDef{}, ownerTimestampIndexes...), rankingNameTimestampIndexes...) {
+	for _, idx := range slices.Concat(ownerTimestampIndexes, rankingNameTimestampIndexes, modelRouterTimestampIndexes) {
 		valid, err := pgIndexValid(ctx, conn, idx.table, idx.name)
 		if err != nil {
 			return err
@@ -4673,6 +4685,14 @@ func migrationWidenModelRouterIDColumns(ctx context.Context, db *gorm.DB, logger
 		return fmt.Errorf("error while widening model router id columns: %w", err)
 	}
 	return nil
+}
+
+// migrationAddModelRouterTimestampIndex builds modelRouterTimestampIndexes on SQLite and
+// other non-Postgres databases, after logs_add_model_routing_columns has added
+// model_router_id; Postgres builds them in the background with the other composites
+// (ensureOwnerTimestampIndexes), once every migration has run.
+func migrationAddModelRouterTimestampIndex(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	return runTimestampIndexMigration(ctx, db, logger, "logs_add_model_router_timestamp_index", modelRouterTimestampIndexes)
 }
 
 // migrationAddSessionIDColumn adds the generic session identity resolved at

@@ -260,7 +260,7 @@ func registerCollections(s *Store, o *storeOptions) (*Collections, error) {
 		ID:   registry.ModelRouterID,
 		Page: registry.ModelRoutersPage,
 		ByID: registry.ModelRoutersByID,
-	}); err != nil {
+	}, MultiIndex(registry.ModelRouterByRoutingRule, registry.ModelRouterRoutingRules)); err != nil {
 		return nil, err
 	}
 	if c.PricingOverrides, err = s.Register(KindPricingOverride, nil, Loader[registry.PricingOverride]{

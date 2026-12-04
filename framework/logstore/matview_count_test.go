@@ -129,6 +129,49 @@ func TestSearchLogsMatViewCountCanonicalModelFilter(t *testing.T) {
 	assert.Len(t, result.Logs, 3, "row list and total_count must agree on the same population")
 }
 
+// TestSearchLogsMatViewCountModelRouterFilter verifies that a model router filter keeps the
+// matview count path and counts what the raw row list pages to: the rows the router took and,
+// from before model routers, the rows with no router whose routing rule the caller names for it.
+// A row with a rule and a router stays with its router.
+func TestSearchLogsMatViewCountModelRouterFilter(t *testing.T) {
+	store, db := setupPerfTestDB(t)
+	ctx := context.Background()
+
+	day := time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC)
+	start := day.Add(10*time.Hour + 30*time.Minute)
+	end := day.Add(35*time.Hour + 45*time.Minute) // 25h15m window, matview-eligible
+	interior := day.Add(18 * time.Hour)
+	insert := func(ts time.Time, ruleID, routerID any) {
+		require.NoError(t, db.Exec(`
+			INSERT INTO logs (id, timestamp, object_type, provider, model, status, routing_rule_id, model_router_id,
+				created_at, latency, cost, prompt_tokens, completion_tokens, total_tokens)
+			VALUES (?, ?, 'chat_completion', 'openai', 'gpt-4', 'success', ?, ?, ?, 100, 0.01, 10, 5, 15)
+		`, uuid.New().String(), ts, ruleID, routerID, ts).Error)
+	}
+	insert(interior, "eu-azure", nil)                          // before routers: the rule only -> counted
+	insert(interior.Add(time.Minute), "tier-medium", "")       // before routers, empty router -> counted
+	insert(interior.Add(2*time.Minute), "eu-azure", "support") // a rule and a router: stays with support
+	insert(interior.Add(3*time.Minute), nil, "eu-azure")       // since routers -> counted
+	insert(interior.Add(4*time.Minute), nil, "tier-complex")   // another router -> excluded
+	insert(start.Add(5*time.Minute), "eu-azure", nil)          // head boundary sliver -> counted
+	insert(day.Add(9*time.Hour), nil, "eu-azure")              // before start -> excluded
+
+	refreshTestMatViews(t, db)
+	store.matViewsReady.Store(true)
+
+	filters := SearchFilters{StartTime: &start, EndTime: &end, ModelRouterIDs: []string{"eu-azure"}, RoutingRuleIDs: []string{"eu-azure", "tier-medium"}}
+	require.True(t, store.canUseMatViewForFreshAggregate(filters), "a router filter must stay matview-eligible")
+
+	result, err := store.SearchLogs(ctx, filters, PaginationOptions{Limit: 50})
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), result.Pagination.TotalCount, "the router's rows and its rules' rows with no router")
+	assert.Len(t, result.Logs, 4, "row list and total_count must agree on the same population")
+
+	stats, err := store.GetStats(ctx, filters)
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), stats.TotalRequests, "stats read the same population")
+}
+
 // TestSearchLogsParentRequestIDForcesRawPath verifies the matview count path is
 // never taken for a fallback-chain search: mv_logs_hourly has no
 // parent_request_id dimension, so a matview interior sum would count every

@@ -42,6 +42,11 @@ SELECT
     selected_key_id,
     COALESCE(virtual_key_id, '') AS virtual_key_id,
     COALESCE(routing_rule_id, '') AS routing_rule_id,
+    COALESCE(model_router_id, '') AS model_router_id,
+    -- The tier a classifier router gave the request, so a router's split by
+    -- tier reads the view rather than logs. It splits only the hours of rows a
+    -- classifier routed, into at most three.
+    COALESCE(complexity_tier, '') AS complexity_tier,
     COALESCE(user_id, '') AS user_id,
     COALESCE(team_id, '') AS team_id,
     COALESCE(customer_id, '') AS customer_id,
@@ -94,7 +99,7 @@ SELECT
     COUNT(*) FILTER (WHERE ` + cacheDebugJSONGuard + `) AS cache_debug_count
 FROM logs
 WHERE status IN ('success', 'error', 'cancelled')
-GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
 `
 
 // cacheDebugJSONGuard matches rows whose cache_debug column holds a loose
@@ -112,7 +117,7 @@ const cacheDebugHitTypeExpr = `substring(cache_debug from '"hit_type"[[:space:]]
 // during startup ensure / repair paths.
 const mvLogsHourlyUniqueIdx = `
 CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS mv_logs_hourly_uniq
-ON mv_logs_hourly (hour, provider, model, status, object_type, selected_key_id, virtual_key_id, routing_rule_id, user_id, team_id, customer_id, business_unit_id, project_id, alias, canonical_model_name, user_agent, app)
+ON mv_logs_hourly (hour, provider, model, status, object_type, selected_key_id, virtual_key_id, routing_rule_id, model_router_id, complexity_tier, user_id, team_id, customer_id, business_unit_id, project_id, alias, canonical_model_name, user_agent, app)
 `
 
 // mvLogsHourlyRequiredColumns is the canonical column set used by
@@ -127,6 +132,8 @@ var mvLogsHourlyRequiredColumns = []string{
 	"selected_key_id",
 	"virtual_key_id",
 	"routing_rule_id",
+	"model_router_id",
+	"complexity_tier",
 	"user_id",
 	"team_id",
 	"customer_id",
@@ -322,9 +329,11 @@ var filterMatViews = []filterMatViewDef{
 		requiredColumns: append([]string{"id", "name"}, scopeRequiredColumns...),
 	},
 	{
-		name:            "mv_filter_routing_rules",
-		selectExpr:      "routing_rule_id AS id, routing_rule_name AS name, " + scopeProjection,
-		whereExpr:       "routing_rule_id IS NOT NULL AND routing_rule_id != '' AND routing_rule_name IS NOT NULL AND routing_rule_name != ''",
+		// Each log's router, else its routing rule (ModelRouterOrRuleID), so a row from before
+		// routers replaced rules is listed with the rows its router took since.
+		name:            "mv_filter_model_routers",
+		selectExpr:      ModelRouterOrRuleID + " AS id, " + ModelRouterOrRuleName + " AS name, " + scopeProjection,
+		whereExpr:       modelRouterOrRuleNamed,
 		uniqueIdx:       "id, name, " + scopeIdxColumns,
 		requiredColumns: append([]string{"id", "name"}, scopeRequiredColumns...),
 	},
@@ -392,14 +401,14 @@ var filterMatViews = []filterMatViewDef{
 // filterMatViewKeyPairColumns maps the (idCol, nameCol) pair callers pass into
 // GetDistinctKeyPairs to the per-dimension matview that pre-aggregates it.
 var filterMatViewKeyPairColumns = map[[2]string]string{
-	{"selected_key_id", "selected_key_name"}:   "mv_filter_selected_keys",
-	{"virtual_key_id", "virtual_key_name"}:     "mv_filter_virtual_keys",
-	{"routing_rule_id", "routing_rule_name"}:   "mv_filter_routing_rules",
-	{"team_id", "team_name"}:                   "mv_filter_teams",
-	{"customer_id", "customer_name"}:           "mv_filter_customers",
-	{"user_id", "user_name"}:                   "mv_filter_users",
-	{"business_unit_id", "business_unit_name"}: "mv_filter_business_units",
-	{"project_id", "project_name"}:             "mv_filter_projects",
+	{"selected_key_id", "selected_key_name"}:     "mv_filter_selected_keys",
+	{"virtual_key_id", "virtual_key_name"}:       "mv_filter_virtual_keys",
+	{ModelRouterOrRuleID, ModelRouterOrRuleName}: "mv_filter_model_routers",
+	{"team_id", "team_name"}:                     "mv_filter_teams",
+	{"customer_id", "customer_name"}:             "mv_filter_customers",
+	{"user_id", "user_name"}:                     "mv_filter_users",
+	{"business_unit_id", "business_unit_name"}:   "mv_filter_business_units",
+	{"project_id", "project_name"}:               "mv_filter_projects",
 }
 
 // filterMatViewDDL returns the CREATE MATERIALIZED VIEW statement for one filter view.
@@ -1275,7 +1284,6 @@ func canUseMatViewFilters(f SearchFilters) bool {
 		len(f.StopReasons) == 0 &&
 		len(f.ComplexityTiers) == 0 &&
 		len(f.ComplexityMechanisms) == 0 &&
-		len(f.ModelRouterIDs) == 0 &&
 		f.MinLatency == nil && f.MaxLatency == nil &&
 		f.MinTokens == nil && f.MaxTokens == nil &&
 		f.MinCost == nil && f.MaxCost == nil &&
@@ -1406,9 +1414,7 @@ func applyMatViewFiltersOnly(q *gorm.DB, f SearchFilters) *gorm.DB {
 	if len(f.VirtualKeyIDs) > 0 {
 		q = q.Where("virtual_key_id IN ?", f.VirtualKeyIDs)
 	}
-	if len(f.RoutingRuleIDs) > 0 {
-		q = q.Where("routing_rule_id IN ?", f.RoutingRuleIDs)
-	}
+	q = applyModelRouterFilter(q, f)
 	if len(f.TeamIDs) > 0 {
 		q = q.Where("team_id IN ?", f.TeamIDs)
 	}
@@ -2959,6 +2965,11 @@ func (s *RDBLogStore) getDimensionRankingsFromMatView(ctx context.Context, filte
 //     view for the dimension) fall back to the latest name in logs across all
 //     history, as dev resolved it: one newest-first walk per id of the
 //     (id, timestamp) composite, stopping at the first named row.
+//   - The model router ranking has no such walk. Its id is an expression
+//     (ModelRouterOrRuleID) that no index serves, so the walk would read logs
+//     newest-first until each id's newest row. The handler names every router
+//     that still exists from its config, so the view's names are only for
+//     routers since deleted.
 //
 // Lookup errors leave names empty, as before; the rankings themselves stand.
 // The HTTP handler then replaces the name of every entity that still exists
@@ -3004,7 +3015,7 @@ func (s *RDBLogStore) resolveRankingNames(ctx context.Context, idCol, nameCol st
 			}
 		}
 	}
-	if len(remaining) == 0 {
+	if len(remaining) == 0 || idCol == ModelRouterOrRuleID {
 		return nameMap
 	}
 

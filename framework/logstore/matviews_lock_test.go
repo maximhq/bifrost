@@ -309,12 +309,13 @@ func TestMatViewRefreshTickSkippedWhileMigrating(t *testing.T) {
 	assert.False(t, ready.Load(), "a skipped tick must not mark the matviews ready")
 }
 
-// refreshBackendCount counts sessions running a REFRESH MATERIALIZED VIEW.
+// refreshBackendCount counts sessions running a REFRESH MATERIALIZED VIEW in
+// this database.
 func refreshBackendCount(t *testing.T, db *gorm.DB) int {
 	t.Helper()
 	var n int
 	require.NoError(t, db.Raw(`SELECT count(*) FROM pg_stat_activity
-		WHERE state = 'active' AND ltrim(query) ILIKE 'REFRESH MATERIALIZED VIEW%'`).Scan(&n).Error)
+		WHERE datname = current_database() AND state = 'active' AND ltrim(query) ILIKE 'REFRESH MATERIALIZED VIEW%'`).Scan(&n).Error)
 	return n
 }
 
@@ -491,7 +492,10 @@ func TestCloseCancelsRunningMatViewRefresh(t *testing.T) {
 	err := <-passErr
 	require.Error(t, err)
 	require.True(t, errors.Is(err, context.Canceled) || errors.Is(store.maintenanceCtx.Err(), context.Canceled))
-	require.Zero(t, refreshBackendCount(t, observer), "no REFRESH may keep running after Close")
+	// The server ends a cancelled REFRESH a moment after the cancel is sent; one left running
+	// would hold its session until the statement timeout.
+	require.Eventually(t, func() bool { return refreshBackendCount(t, observer) == 0 },
+		2*time.Second, 10*time.Millisecond, "no REFRESH may keep running after Close")
 	other := awaitTestAdvisoryLock(t, db, matviewRefreshAdvisoryLockKey, 5*time.Second)
 	releaseTestAdvisoryLock(t, other, matviewRefreshAdvisoryLockKey)
 

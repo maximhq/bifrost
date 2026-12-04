@@ -40,12 +40,15 @@ type ModelRouterMatcher struct {
 const modelRouterRoutesTable = "routing_model_router_routes"
 
 // modelRouterRoute is one enabled router's routing and its compiled
-// condition, nil when it has none.
+// condition, nil when it has none. The condition's text is kept for the
+// request's routing trail.
 type modelRouterRoute struct {
 	routerID string
 	name     string
 	priority int
 	program  cel.Program
+	expr     string
+	mapKeys  celMapKeys // the headers and params keys expr reads, for its "no match" line
 	// chain and nextRouter are the rest of the routing the condition was saved
 	// with, so a walk reads all of a router's routing from one save.
 	chain      bool
@@ -62,6 +65,11 @@ type MatchedRouter struct {
 	// (ModelRouterRouting.EmptyTarget "next_router") instead of keeping it.
 	NextRouter bool
 }
+
+// modelRouterTrailLimit is how many "no match" lines one walk writes to a
+// request's routing trail. A gateway can hold thousands of routers, and the
+// trail is stored with the request's log.
+const modelRouterTrailLimit = 25
 
 // NewModelRouterMatcher builds an empty matcher over a table in live; the plugin fills it as it
 // serves each router. Close drops the table.
@@ -162,6 +170,8 @@ func (m *ModelRouterMatcher) Set(routerID, name string, routing configstore.Mode
 		name:       name,
 		priority:   routing.Priority,
 		program:    program,
+		expr:       routing.CelExpression,
+		mapKeys:    celMapKeysOf(routing.CelExpression),
 		chain:      routing.Chain,
 		nextRouter: routing.EmptyTarget == configstoreTables.ModelRouterEmptyTargetNextRouter,
 	})
@@ -235,7 +245,15 @@ func (m *ModelRouterMatcher) Match(ctx *schemas.BifrostContext, evaluation *Eval
 // nil, names routers the walk passes over without evaluating their
 // condition, which is how a chained router that already fired stays out of a
 // later pass. A condition that fails to evaluate is logged on the request and
-// its router skipped.
+// its router skipped. As the routing rule engine did, the variables a condition
+// reads are built only once a scope in the request's chain holds a router, so
+// a request no router's scope holds is not evaluated at all.
+//
+// The walk writes the request's routing trail as the routing rules' did: what
+// is being routed and the scopes in their order, how many routers each scope
+// holds, and each router passed over with the values its condition read. It
+// writes at most modelRouterTrailLimit of those "no match" lines and counts
+// the rest in one.
 //
 // Conditions are evaluated only as far as the walk gets, so a request the
 // first router takes costs one evaluation, as it did when only the first
@@ -244,14 +262,39 @@ func (m *ModelRouterMatcher) Walk(ctx *schemas.BifrostContext, evaluation *Evalu
 	if m == nil || evaluation == nil || visit == nil {
 		return nil
 	}
-	variables, err := extractRoutingVariables(evaluation)
-	if err != nil {
-		return fmt.Errorf("failed to extract routing variables: %w", err)
-	}
-	for _, level := range buildScopeChain(evaluation.Scope) {
+	chain := buildScopeChain(evaluation.Scope)
+	var variables map[string]interface{} // built at the first scope that holds a router
+	opened := false                      // the lines that open the trail are written
+	unmatched := 0                       // routers whose condition did not hold
+	trailValues := ""                    // the request's part of a "no match" line, built for the first
+walk:
+	for _, level := range chain {
 		group, _ := m.routes.Get(scopeKey(level.ScopeName, level.ScopeID))
+		if len(group) == 0 {
+			continue
+		}
+		if variables == nil {
+			var err error
+			if variables, err = extractRoutingVariables(evaluation); err != nil {
+				return fmt.Errorf("failed to extract routing variables: %w", err)
+			}
+		}
+		if ctx != nil {
+			if !opened {
+				opened = true
+				ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
+					fmt.Sprintf("Evaluating model routers for model=%s, provider=%s, requestType=%s", evaluation.Model, evaluation.Provider, evaluation.RequestType))
+				ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo, fmt.Sprintf("Scope chain: %v", scopeChainToStrings(chain)))
+			}
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
+				fmt.Sprintf("Evaluating scope %s: %d routers", level.ScopeName, len(group)))
+		}
 		for _, route := range group {
 			if skip != nil && skip(route.routerID) {
+				if ctx != nil {
+					ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
+						fmt.Sprintf("Model router '%s' skipped: already fired in this chain", route.name))
+				}
 				continue
 			}
 			if route.program != nil {
@@ -264,13 +307,25 @@ func (m *ModelRouterMatcher) Walk(ctx *schemas.BifrostContext, evaluation *Evalu
 					continue
 				}
 				if !matched {
+					unmatched++
+					if ctx != nil && unmatched <= modelRouterTrailLimit {
+						if trailValues == "" {
+							trailValues = noMatchValues(variables)
+						}
+						ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
+							fmt.Sprintf("Model router '%s' [%s] → no match (%s%s)", route.name, route.expr, trailValues, noMatchKeys(route.mapKeys, variables)))
+					}
 					continue
 				}
 			}
 			if visit(MatchedRouter{ID: route.routerID, Chain: route.chain, NextRouter: route.nextRouter}) {
-				return nil
+				break walk
 			}
 		}
+	}
+	if ctx != nil && unmatched > modelRouterTrailLimit {
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo,
+			fmt.Sprintf("%d more model routers did not match", unmatched-modelRouterTrailLimit))
 	}
 	return nil
 }
@@ -295,4 +350,50 @@ func valueOrEmpty(s *string) string {
 		return ""
 	}
 	return *s
+}
+
+// noMatchValues is the part of a "no match" trail line that is the same for every router a
+// request is checked against: its model, provider and request type, and how much of its budget,
+// tokens and requests it has used. The router walk builds it once per request.
+func noMatchValues(variables map[string]any) string {
+	return fmt.Sprintf("model=%q, provider=%q, request_type=%q, budget_used=%.1f%%, tokens_used=%.1f%%, request=%.1f%%",
+		variables["model"], variables["provider"], variables["request_type"], variables["budget_used"], variables["tokens_used"], variables["request"])
+}
+
+// celMapKeys are the headers and params keys a CEL expression reads. They are found when the
+// expression is loaded, not on every request it is checked against.
+type celMapKeys struct{ headers, params []string }
+
+// celMapKeysOf finds the headers and params keys expr reads.
+func celMapKeysOf(expr string) celMapKeys {
+	return celMapKeys{headers: extractMapKeysFromCEL(expr, "headers"), params: extractMapKeysFromCEL(expr, "params")}
+}
+
+// noMatchKeys is the part of a "no match" trail line that depends on the condition: for each
+// headers or params key it reads, whether the request has it. Values are never written, only
+// presence, since a header can carry a secret.
+func noMatchKeys(keys celMapKeys, variables map[string]any) string {
+	var b strings.Builder
+	for _, m := range [...]struct {
+		name string
+		keys []string
+	}{{"headers", keys.headers}, {"params", keys.params}} {
+		values, ok := variables[m.name].(map[string]string)
+		if len(m.keys) == 0 || !ok {
+			continue
+		}
+		b.WriteString(", " + m.name + "(")
+		for i, k := range m.keys {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			if _, exists := values[k]; exists {
+				b.WriteString(k + "=<present>")
+			} else {
+				b.WriteString(k + "=<missing>")
+			}
+		}
+		b.WriteByte(')')
+	}
+	return b.String()
 }
