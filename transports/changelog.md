@@ -1,3 +1,4 @@
+[feat]: SCX.ai provider (`scx-ai`) accepted in config.json [@bhuvan2134686](https://github.com/bhuvan2134686)
 [fix]: preserve repeated passthrough request headers [@Zzzisey](https://github.com/Zzzisey)
 
 ## 🔒 Security
