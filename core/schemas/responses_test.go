@@ -954,6 +954,40 @@ func TestResponsesMessageSurfacesToolSearchIdentity(t *testing.T) {
 	assert.False(t, hosted.IsClientToolSearchItem())
 }
 
+// A Gemini tool search item carries the signature Google issued as encrypted_content. A client
+// replaying it sends the item back verbatim, so the verbatim decode must surface the signature
+// for the Gemini converter to send back, and the bytes must still round-trip unchanged. An item
+// Bifrost builds with only a signature must not gain a null reasoning summary.
+func TestResponsesMessageSurfacesToolSearchSignature(t *testing.T) {
+	for _, raw := range []string{
+		`{"type":"tool_search_call","id":"ts_1","call_id":"ts_1","execution":"server","status":"completed","arguments":{"function_names":["f"]},"encrypted_content":"sig_call"}`,
+		`{"type":"tool_search_output","call_id":"ts_1","execution":"server","status":"completed","tools":[{"type":"function","name":"f"}],"encrypted_content":"sig_result"}`,
+	} {
+		var msg ResponsesMessage
+		require.NoError(t, Unmarshal([]byte(raw), &msg))
+		require.NotNil(t, msg.ResponsesReasoning, raw)
+		assert.Equal(t, gjson.Get(raw, "encrypted_content").String(), *msg.ResponsesReasoning.EncryptedContent)
+		encoded, err := MarshalSorted(msg)
+		require.NoError(t, err)
+		assert.Equal(t, raw, string(encoded))
+	}
+
+	var plain ResponsesMessage
+	require.NoError(t, Unmarshal([]byte(`{"type":"tool_search_call","id":"tsc_1","execution":"server","arguments":{}}`), &plain))
+	assert.Nil(t, plain.ResponsesReasoning, "an item without a signature gains no reasoning")
+
+	built := ResponsesMessage{
+		Type:                  Ptr(ResponsesMessageTypeToolSearchOutput),
+		ToolSearchOutputTools: json.RawMessage(`[{"type":"function","name":"f"}]`),
+		ResponsesToolMessage:  &ResponsesToolMessage{CallID: Ptr("ts_1"), Execution: Ptr("server")},
+		ResponsesReasoning:    &ResponsesReasoning{EncryptedContent: Ptr("sig")},
+	}
+	encoded, err := MarshalSorted(built)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(encoded, "summary").Exists(), string(encoded))
+	assert.Equal(t, "sig", gjson.GetBytes(encoded, "encrypted_content").String())
+}
+
 // An Anthropic tool_search_call replayed through /v1/responses (Bifrost's own output
 // echoed back) surfaces its name and tool_references, so the Anthropic rebuild keeps
 // the search variant and the discovered tools; the bytes still round-trip unchanged.
@@ -997,6 +1031,17 @@ func TestClientToolSearchFunctionName(t *testing.T) {
 		}
 		return tool
 	}
+	withDeferLoading := func(tool ResponsesTool, deferred bool) ResponsesTool {
+		tool.DeferLoading = Ptr(deferred)
+		return tool
+	}
+	namespace := func(deferLoading *bool, members ...ResponsesTool) ResponsesTool {
+		return ResponsesTool{Type: ResponsesToolTypeNamespace, Name: Ptr("mcp__demo"), DeferLoading: deferLoading,
+			ResponsesToolNamespace: &ResponsesToolNamespace{Tools: members}}
+	}
+	defaultNamespace := func(deferLoading *bool, members ...ResponsesTool) ResponsesTool {
+		return ResponsesTool{Type: ResponsesToolTypeNamespace, Name: Ptr("functions"), DeferLoading: deferLoading, ResponsesToolNamespace: &ResponsesToolNamespace{Tools: members}}
+	}
 	referenceHistory := []ResponsesMessage{
 		{Type: Ptr(ResponsesMessageTypeFunctionCall), ResponsesToolMessage: &ResponsesToolMessage{CallID: Ptr("c1"), Name: Ptr("find_tools")}},
 		{Type: Ptr(ResponsesMessageTypeFunctionCallOutput), ResponsesToolMessage: &ResponsesToolMessage{CallID: Ptr("c1"), Output: &ResponsesToolMessageOutputStruct{
@@ -1015,6 +1060,18 @@ func TestClientToolSearchFunctionName(t *testing.T) {
 		{"nothing deferred", []ResponsesTool{function("tool_search", false), function("get_weather", false)}, nil, ""},
 		{"deferred search name is not the search", []ResponsesTool{function("tool_search", true)}, nil, ""},
 		{"no search function", []ResponsesTool{function("lookup", false), function("get_weather", true)}, nil, ""},
+		// Deferral inside a namespace counts the same way: the member's own defer_loading
+		// when set, otherwise the namespace's.
+		{"deferred namespace", []ResponsesTool{function("ToolSearch", false), namespace(Ptr(true), function("get_weather", false))}, nil, "ToolSearch"},
+		{"deferred member of an eager namespace", []ResponsesTool{function("ToolSearch", false), namespace(nil, function("get_weather", true))}, nil, "ToolSearch"},
+		// The default namespace is the top level under another spelling (Codex and
+		// UnwrapDefaultNamespaceTools treat functions.ToolSearch and ToolSearch alike).
+		{"search in the default namespace", []ResponsesTool{defaultNamespace(nil, function("ToolSearch", false)), namespace(Ptr(true), function("get_weather", false))}, nil, "ToolSearch"},
+		{"deferred search in the default namespace is not the search", []ResponsesTool{defaultNamespace(nil, function("ToolSearch", true)), namespace(Ptr(true), function("get_weather", false))}, nil, ""},
+		{"eager member of a deferred namespace", []ResponsesTool{function("ToolSearch", false), namespace(Ptr(true), withDeferLoading(function("get_weather", false), false))}, nil, ""},
+		// A default-namespace member inherits the namespace's defer_loading like any other.
+		{"search inheriting deferral from the default namespace is not the search", []ResponsesTool{defaultNamespace(Ptr(true), function("ToolSearch", false)), namespace(Ptr(true), function("get_weather", false))}, nil, ""},
+		{"eager search in a deferred default namespace", []ResponsesTool{defaultNamespace(Ptr(true), withDeferLoading(function("ToolSearch", false), false)), namespace(Ptr(true), function("get_weather", false))}, nil, "ToolSearch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, ClientToolSearchFunctionName(tc.tools, tc.input))
@@ -2823,6 +2880,73 @@ func TestResponsesMessageMarshalSummaryOnlyOnReasoningItems(t *testing.T) {
 				return
 			}
 			require.JSONEq(t, tt.wantSummary, string(fields["summary"]), "%s", out)
+		})
+	}
+}
+
+// TestBifrostResponsesResponse_AccessProgramsRoundTrip pins OpenAI's
+// access_programs echo (Daybreak): it must survive decode, WithDefaults (the
+// /openai integration's shaping) and encode, so a client can see which cyber
+// program served the request. A response without it must not grow the key.
+func TestBifrostResponsesResponse_AccessProgramsRoundTrip(t *testing.T) {
+	raw := []byte(`{"id":"resp_1","object":"response","created_at":1,"model":"gpt-6.1-sol","status":"completed","output":[],"access_programs":{"cyber":"daybreak_blue"}}`)
+
+	var resp BifrostResponsesResponse
+	if err := Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	for name, r := range map[string]*BifrostResponsesResponse{"decoded": &resp, "WithDefaults": resp.WithDefaults()} {
+		encoded, err := MarshalSorted(r)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", name, err)
+		}
+		if !strings.Contains(string(encoded), `"access_programs":{"cyber":"daybreak_blue"}`) {
+			t.Errorf("%s: access_programs lost: %s", name, encoded)
+		}
+	}
+
+	var plain BifrostResponsesResponse
+	if err := Unmarshal([]byte(`{"id":"resp_2","object":"response","created_at":1,"model":"gpt-6.1-sol","output":[],"access_programs":null}`), &plain); err != nil {
+		t.Fatalf("unmarshal plain: %v", err)
+	}
+	encoded, err := MarshalSorted(plain.WithDefaults())
+	if err != nil {
+		t.Fatalf("marshal plain: %v", err)
+	}
+	if strings.Contains(string(encoded), `access_programs`) {
+		t.Errorf("implicit standard (null) must not emit access_programs: %s", encoded)
+	}
+}
+
+// TestAccessPrograms_PreservesUnknownMembers pins that access_programs members
+// Bifrost does not model reach OpenAI as sent. Dropping them turned a typo such
+// as {"cyebr":"daybreak_red"} into {}, which OpenAI serves under the model's
+// default program with no error; forwarded, OpenAI rejects it with a 400. A
+// non-string cyber (null) is forwarded verbatim for the same reason.
+func TestAccessPrograms_PreservesUnknownMembers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"typo member", `{"access_programs":{"cyebr":"daybreak_red"}}`, `{"access_programs":{"cyebr":"daybreak_red"}}`},
+		{"known plus future member", `{"access_programs":{"cyber":"daybreak_blue","bio":"standard"}}`, `{"access_programs":{"bio":"standard","cyber":"daybreak_blue"}}`},
+		{"null cyber", `{"access_programs":{"cyber":null}}`, `{"access_programs":{"cyber":null}}`},
+		{"known only", `{"access_programs":{"cyber":"standard"}}`, `{"access_programs":{"cyber":"standard"}}`},
+		{"empty object", `{"access_programs":{}}`, `{"access_programs":{}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var params ResponsesParameters
+			if err := Unmarshal([]byte(tc.in), &params); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			out, err := MarshalSorted(params)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if string(out) != tc.want {
+				t.Errorf("access_programs = %s, want %s", out, tc.want)
+			}
 		})
 	}
 }

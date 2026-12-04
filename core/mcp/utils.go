@@ -135,30 +135,24 @@ func (m *MCPManager) GetClientForTool(ctx context.Context, toolName string) (*sc
 	if firstHyphen <= 0 {
 		return nil, nil
 	}
-	m.mu.RLock()
-	var match *schemas.MCPClientState
-	for _, client := range m.clientMap {
-		if client.ExecutionConfig == nil {
-			continue
-		}
-		name := client.ExecutionConfig.Name
-		if len(name) == firstHyphen && toolName[:firstHyphen] == name {
-			match = client
-			break
-		}
-		if len(name) > firstHyphen && len(toolName) > len(name) && toolName[len(name)] == '-' && strings.HasPrefix(toolName, name) &&
-			(match == nil || len(name) > len(match.ExecutionConfig.Name)) {
-			match = client
-		}
+	// The client is the one named by the text before the first hyphen; a name that skipped
+	// validation and holds a hyphen falls back to the longest name that, followed by the
+	// separator, starts the tool name. Each is one lookup by name, not a scan of every client.
+	config := m.configByName(toolName[:firstHyphen])
+	for i := strings.LastIndexByte(toolName, '-'); config == nil && i > firstHyphen; i = strings.LastIndexByte(toolName[:i], '-') {
+		config = m.configByName(toolName[:i])
 	}
+	if config == nil {
+		return nil, nil
+	}
+	m.mu.RLock()
 	var clientCopy *schemas.MCPClientState
-	if match != nil {
-		// Return a copy to prevent TOCTOU race conditions
-		snapshot := *match
-		clientCopy = &snapshot
+	if entry, ok := m.clientMap[config.ID]; ok {
+		// A copy, to prevent TOCTOU race conditions
+		clientCopy = m.snapshot(config.ID, entry)
 	}
 	m.mu.RUnlock()
-	if clientCopy == nil {
+	if clientCopy == nil || clientCopy.ExecutionConfig == nil {
 		return nil, nil
 	}
 	// Read outside m.mu: a per-user store may read through to a database.
@@ -207,13 +201,20 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 	m.logger.Debug("%s GetToolPerClient: Total clients in manager: %d, Filter: %v", MCPLogPrefix, len(m.clientMap), includeClients)
 
 	// Collect and sort client names for deterministic tool ordering
+	// A client the Account no longer serves is left out. Whether each client is withheld from
+	// callers is read here too, since it depends on the entry.
 	clientNames := make([]string, 0, len(m.clientMap))
 	clientsByName := make(map[string]*schemas.MCPClientState, len(m.clientMap))
-	for _, client := range m.clientMap {
-		name := client.ExecutionConfig.Name
+	withheldByName := make(map[string]bool, len(m.clientMap))
+	for id, entry := range m.clientMap {
+		snapshot := m.snapshot(id, entry)
+		if snapshot.ExecutionConfig == nil {
+			continue
+		}
+		name := snapshot.ExecutionConfig.Name
 		clientNames = append(clientNames, name)
-		snapshot := *client
-		clientsByName[name] = &snapshot
+		clientsByName[name] = snapshot
+		withheldByName[name] = withheldFromCallers(entry.State, m.awaitingVerification(id, entry), snapshot.ExecutionConfig)
 	}
 	m.mu.RUnlock()
 	slices.Sort(clientNames)
@@ -229,7 +230,7 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 		m.logger.Debug("%s Evaluating client %s (ID: %s) for tools", MCPLogPrefix, clientName, clientID)
 
 		// Skip intentionally disabled clients, and per-caller clients awaiting admin verification
-		if withheldFromCallers(client.State, client.ExecutionConfig) {
+		if withheldByName[clientName] {
 			m.logger.Debug("%s Skipping MCP client %s: disabled or awaiting admin verification", MCPLogPrefix, clientName)
 			continue
 		}
@@ -306,7 +307,7 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 			}
 		}
 
-		if offerConnect && discovery == nil && perUserDiscoveryOn(client.ExecutionConfig) && connectAccessible(ctx, client, m.logger) {
+		if offerConnect && discovery == nil && perUserDiscoveryOn(client.ExecutionConfig) && connectAccessible(ctx, client, withheldByName[clientName], m.logger) {
 			result.ConnectTools = append(result.ConnectTools, connectTool(client.ExecutionConfig))
 		}
 	}
@@ -321,23 +322,35 @@ func (m *MCPManager) resolveCallerDiscovery(ctx context.Context, withConnect, wi
 //   - clientName: Name of the client to get
 //
 // Returns:
-//   - *schemas.MCPClientState: Client state if found, nil otherwise
+//   - *schemas.MCPClientState: Client state if found, nil otherwise. A client the Account
+//     stops serving between the lookup by name and the snapshot is not found, as in
+//     GetClientForTool, so a returned state always has its ExecutionConfig.
 func (m *MCPManager) GetClientByName(clientName string) *schemas.MCPClientState {
+	config := m.configByName(clientName)
+	if config == nil {
+		return nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	m.logger.Debug("%s GetClientByName: Looking for client '%s' among %d clients", MCPLogPrefix, clientName, len(m.clientMap))
-	for _, client := range m.clientMap {
-		m.logger.Debug("%s Checking client with Name: %s, ID: %s", MCPLogPrefix, client.ExecutionConfig.Name, client.ExecutionConfig.ID)
-		if client.ExecutionConfig.Name == clientName {
-			// Return a copy to prevent TOCTOU race conditions
-			// The caller receives a snapshot of the client state at this point in time
-			m.logger.Debug("%s Found client '%s' with IsCodeModeClient=%v", MCPLogPrefix, clientName, client.ExecutionConfig.IsCodeModeClient)
-			clientCopy := *client
-			return &clientCopy
-		}
+	entry, ok := m.clientMap[config.ID]
+	if !ok {
+		return nil
 	}
-	m.logger.Debug("%s Client '%s' not found", MCPLogPrefix, clientName)
-	return nil
+	// A copy, to prevent TOCTOU race conditions: the caller receives a snapshot of the client
+	// state at this point in time.
+	state := m.snapshot(config.ID, entry)
+	if state.ExecutionConfig == nil {
+		return nil
+	}
+	return state
+}
+
+// configID is config's ID, or "" for a nil config.
+func configID(config *schemas.MCPClientConfig) string {
+	if config == nil {
+		return ""
+	}
+	return config.ID
 }
 
 // GetInjectedTool resolves a provider-injected tool by client name and unprefixed tool
@@ -351,16 +364,13 @@ func (m *MCPManager) GetClientByName(clientName string) *schemas.MCPClientState 
 func (m *MCPManager) GetInjectedTool(ctx context.Context, clientName, toolName string) (schemas.ChatTool, error) {
 	// Find the client under the lock, then read its tools outside it: a ctx-aware
 	// discovery store may read through to slower backing, which must not run under m.mu.
-	var config *schemas.MCPClientConfig
+	config := m.configByName(clientName)
 	var disabled bool
 	m.mu.RLock()
-	for _, client := range m.clientMap {
-		if client.ExecutionConfig == nil || client.ExecutionConfig.Name != clientName {
-			continue
-		}
-		config = client.ExecutionConfig
+	if client, ok := m.clientMap[configID(config)]; ok {
 		disabled = client.State == schemas.MCPConnectionStateDisabled
-		break
+	} else {
+		config = nil
 	}
 	m.mu.RUnlock()
 	if config == nil {
@@ -969,6 +979,28 @@ var bifrostClientCapabilities = mcp.ClientCapabilities{
 	Extensions: map[string]any{schemas.MCPAppsExtension: map[string]any{"mimeTypes": []string{schemas.MCPAppsMimeType}}},
 }
 
+// clientCredentialsCapabilities is bifrostClientCapabilities plus the OAuth Client
+// Credentials extension, for clients that authenticate with it.
+var clientCredentialsCapabilities = withExtension(bifrostClientCapabilities, schemas.MCPOAuthClientCredentialsExtension)
+
+// withExtension returns a copy of base that also declares the extension name, with no settings.
+func withExtension(base mcp.ClientCapabilities, name string) mcp.ClientCapabilities {
+	base.Extensions = maps.Clone(base.Extensions)
+	if base.Extensions == nil {
+		base.Extensions = map[string]any{}
+	}
+	base.Extensions[name] = struct{}{}
+	return base
+}
+
+// clientCapabilitiesFor returns the capabilities Bifrost declares when connecting with config.
+func clientCapabilitiesFor(config *schemas.MCPClientConfig) mcp.ClientCapabilities {
+	if config != nil && config.AuthType == schemas.MCPAuthTypeClientCredentials {
+		return clientCredentialsCapabilities
+	}
+	return bifrostClientCapabilities
+}
+
 // manualInputRoundTrips leaves an upstream's input_required to CallUpstreamTool instead of mcp-go's loop.
 var manualInputRoundTrips = client.WithManualInputRoundTrips()
 
@@ -999,6 +1031,9 @@ func CallUpstreamTool(ctx context.Context, conn *client.Client, call mcp.CallToo
 	var relayed mcp.ClientCapabilities
 	if relay {
 		relayed = relayedClientCapabilities
+		var stopProgress func()
+		call, stopProgress = withProgressToken(ctx, call)
+		defer stopProgress()
 	}
 	ctx, answerable, hasCaller := upstreamContext(ctx, conn, relayed)
 	relay = relay && hasCaller
@@ -1622,20 +1657,80 @@ func convertMCPToolToBifrostSchema(mcpTool *mcp.Tool, logger schemas.Logger) sch
 		}
 	}
 
+	var description *string
+	if mcpTool.Description != "" {
+		description = schemas.Ptr(mcpTool.Description)
+	}
+
 	return schemas.ChatTool{
 		Type: schemas.ChatToolTypeFunction,
 		Function: &schemas.ChatToolFunction{
 			Name:        mcpTool.Name,
-			Description: schemas.Ptr(mcpTool.Description),
+			Description: description,
 			Parameters: &schemas.ToolFunctionParameters{
 				Type:       mcpTool.InputSchema.Type,
 				Properties: properties,
 				Required:   mcpTool.InputSchema.Required,
 				Defs:       defs,
+				OneOf:      rootComposition(mcpTool.InputSchema, "oneOf", logger),
+				AnyOf:      rootComposition(mcpTool.InputSchema, "anyOf", logger),
+				AllOf:      rootComposition(mcpTool.InputSchema, "allOf", logger),
 			},
 		},
 		Annotations: annotations,
 		MCP:         toolMetadata(mcpTool),
+	}
+}
+
+// rootComposition returns the root-level oneOf, anyOf or allOf of an MCP input schema, which mcp-go
+// keeps in AdditionalFields. A tagged union declares its arguments this way, so dropping it would
+// leave the tool with no parameters. Boolean members become their object forms (true as {}, false
+// as {"not": {}}), since the branches are objects; a value that is not a list of schemas is skipped.
+func rootComposition(schema mcp.ToolInputSchema, keyword string, logger schemas.Logger) []schemas.OrderedMap {
+	value, ok := schema.AdditionalFields[keyword]
+	if !ok {
+		return nil
+	}
+	items, ok := value.([]any)
+	if !ok {
+		logger.Debug("%s Ignoring root %s that is not an array", MCPLogPrefix, keyword)
+		return nil
+	}
+	branches := make([]schemas.OrderedMap, 0, len(items))
+	for _, item := range items {
+		var branch map[string]any
+		switch member := item.(type) {
+		case bool:
+			branch = map[string]any{}
+			if !member {
+				branch["not"] = map[string]any{}
+			}
+		case map[string]any:
+			branch = member
+			fixBranchArraySchemas(branch, logger)
+		default:
+			logger.Debug("%s Ignoring root %s with a member that is not a schema", MCPLogPrefix, keyword)
+			return nil
+		}
+		// Keys sorted for the same reason as properties: a stable tool JSON and tools hash.
+		branches = append(branches, *schemas.OrderedMapFromMap(branch))
+	}
+	return branches
+}
+
+// fixBranchArraySchemas repairs array schemas in a composition branch's properties and in the
+// branches of its own oneOf, anyOf and allOf, which the flattener can merge into the root.
+func fixBranchArraySchemas(branch map[string]any, logger schemas.Logger) {
+	if properties, ok := branch["properties"].(map[string]any); ok {
+		FixArraySchemas(properties, logger)
+	}
+	for _, keyword := range []string{"oneOf", "anyOf", "allOf"} {
+		members, _ := branch[keyword].([]any)
+		for _, member := range members {
+			if nested, ok := member.(map[string]any); ok {
+				fixBranchArraySchemas(nested, logger)
+			}
+		}
 	}
 }
 
@@ -1778,6 +1873,23 @@ func validateMCPClientConfig(config *schemas.MCPClientConfig) error {
 	if err := ValidatePerUserDiscovery(config); err != nil {
 		return err
 	}
+	if config.AuthType == schemas.MCPAuthTypeClientCredentials {
+		// The token goes on an HTTP request, which a STDIO subprocess never receives.
+		if config.ConnectionType == schemas.MCPConnectionTypeSTDIO {
+			return fmt.Errorf("client_credentials auth type is not supported for STDIO connection type in client '%s' (use http or sse)", config.Name)
+		}
+		if err := config.ClientCredentials.Validate(); err != nil {
+			return fmt.Errorf("%w in client '%s'", err, config.Name)
+		}
+		if config.OauthConfigID != nil && *config.OauthConfigID != "" {
+			return fmt.Errorf("oauth_config_id must not be set for client_credentials auth type in client '%s'", config.Name)
+		}
+	}
+	if config.AuthType == schemas.MCPAuthTypeAWSSigV4 {
+		if err := validateAWSSigV4ClientConfig(config); err != nil {
+			return err
+		}
+	}
 	if config.AuthType == schemas.MCPAuthTypeTokenExchange {
 		if config.TokenExchange == nil || strings.TrimSpace(config.TokenExchange.Audience) == "" {
 			return fmt.Errorf("token_exchange.audience is required (non-empty) for token_exchange auth type in client '%s'", config.Name)
@@ -1791,6 +1903,26 @@ func validateMCPClientConfig(config *schemas.MCPClientConfig) error {
 		if err := config.TokenExchange.ValidateProfile(); err != nil {
 			return fmt.Errorf("%w in client '%s'", err, config.Name)
 		}
+	}
+	return nil
+}
+
+// validateAWSSigV4ClientConfig checks an aws_sigv4 client: an HTTP-reachable server,
+// a valid aws_sigv4 block, and no configured or forwardable header the signer owns.
+func validateAWSSigV4ClientConfig(config *schemas.MCPClientConfig) error {
+	switch config.ConnectionType {
+	case schemas.MCPConnectionTypeHTTP, schemas.MCPConnectionTypeSSE, schemas.MCPConnectionTypeOpenAPI:
+	default:
+		return fmt.Errorf("aws_sigv4 auth type needs connection_type http, sse or openapi in client '%s'", config.Name)
+	}
+	if err := config.AWSSigV4.Validate(); err != nil {
+		return fmt.Errorf("%w in client '%s'", err, config.Name)
+	}
+	if config.OauthConfigID != nil && *config.OauthConfigID != "" {
+		return fmt.Errorf("oauth_config_id must not be set for aws_sigv4 auth type in client '%s'", config.Name)
+	}
+	if err := schemas.CheckAWSSigV4Headers(config.Headers, config.AllowedExtraHeaders); err != nil {
+		return fmt.Errorf("%w in client '%s'", err, config.Name)
 	}
 	return nil
 }
@@ -1821,9 +1953,9 @@ func validateOpenAPIClientConfig(config *schemas.MCPClientConfig) error {
 		return fmt.Errorf("openapi_config.max_response_bytes must not be negative in client '%s'", config.Name)
 	}
 	switch config.AuthType {
-	case "", schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypePerUserHeaders:
+	case "", schemas.MCPAuthTypeNone, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeAWSSigV4:
 	default:
-		return fmt.Errorf("auth_type %q is not supported for openapi connection type in client '%s' (use none, headers or per_user_headers)", config.AuthType, config.Name)
+		return fmt.Errorf("auth_type %q is not supported for openapi connection type in client '%s' (use none, headers, per_user_headers or aws_sigv4)", config.AuthType, config.Name)
 	}
 	return nil
 }

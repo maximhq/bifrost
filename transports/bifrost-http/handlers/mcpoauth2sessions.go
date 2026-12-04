@@ -20,9 +20,12 @@ type OAuth2SessionsHandler struct {
 	store *lib.Config
 }
 
-// NewOAuth2SessionsHandler creates a new sessions handler.
-func NewOAuth2SessionsHandler(store *lib.Config) *OAuth2SessionsHandler {
-	return &OAuth2SessionsHandler{store: store}
+// NewOAuth2SessionsHandler creates a new sessions handler. store is required.
+func NewOAuth2SessionsHandler(store *lib.Config) (*OAuth2SessionsHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("oauth2 sessions", "store")
+	}
+	return &OAuth2SessionsHandler{store: store}, nil
 }
 
 // RegisterRoutes wires the Connected Clients endpoints.
@@ -120,10 +123,6 @@ func parseOAuth2SessionsListQuery(ctx *fasthttp.RequestCtx) (oauth2SessionsListQ
 // MCP auth-sessions handler — there is nothing to slice here. The store also
 // returns the total count matching the filters, used for the page indicator.
 func (h *OAuth2SessionsHandler) listSessions(ctx *fasthttp.RequestCtx) {
-	if h.store.ConfigStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store unavailable")
-		return
-	}
 	q, ok := parseOAuth2SessionsListQuery(ctx)
 	if !ok {
 		return
@@ -163,10 +162,6 @@ func accessTokenTTLSeconds(store *lib.Config) int {
 
 // DELETE /api/oauth2/sessions/{id} — revoke a specific downstream grant.
 func (h *OAuth2SessionsHandler) revokeSession(ctx *fasthttp.RequestCtx) {
-	if h.store.ConfigStore == nil {
-		SendError(ctx, fasthttp.StatusServiceUnavailable, "config store unavailable")
-		return
-	}
 	id, ok := ctx.UserValue("id").(string)
 	if !ok || id == "" {
 		SendError(ctx, fasthttp.StatusBadRequest, "invalid session id")
