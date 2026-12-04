@@ -479,6 +479,11 @@ reviews:
     - path: "transports/**"
       instructions: |
         Treat transports/config.schema.json as the source of truth for config fields.
+        A list of key IDs reads as a virtual key provider config's key_ids does: ["*"] covers every key and an empty or
+        missing list covers none (a circuit breaker policy's primary_key_ids too). Flag a schema description that says
+        an empty list means every key, except one that states what config.json's "version": 1 does (the version's own
+        description, or a virtual key key_ids description that gives each version's meaning): under version 1 an
+        empty or omitted virtual key key_ids list allows every key.
         Apply HTTP/API security review: authentication and authorization checks, fail-closed behavior, input size limits, request validation, SSRF/path traversal/header injection defenses, CORS/cookie safety, and secret redaction in logs/errors.
         Preserve transport patterns: handlers are dependency-injected structs with RegisterRoutes, route middleware is applied through lib.ChainMiddlewares, SDK integration compatibility must remain drop-in, and config changes must update transports/config.schema.json first.
         Verify HTTP handlers preserve SDK compatibility, middleware ordering, context conversion, and route-level middleware behavior.
@@ -516,6 +521,9 @@ reviews:
         accepted in values.schema.json, marked deprecated with a description naming its replacement, is no longer
         rendered by templates/_helpers.tpl, and .github/workflows/scripts/validate-helm-config-fields.sh asserts it is
         absent from the rendered config.
+        A list of key IDs (a circuit breaker policy's primary_key_ids, a virtual key provider config's key_ids) reads
+        the same as in transports/config.schema.json: ["*"] covers every key and an empty or missing list covers none.
+        Flag a values.schema.json description or values.yaml comment that says an empty list means every key.
     - path: "docs/**"
       instructions: |
         Helm and deployment examples set only values the chart renders; flag one that sets a value values.schema.json

@@ -13,6 +13,7 @@ Official Helm charts for deploying [Bifrost](https://github.com/maximhq/bifrost)
 - Added `rbac.licenseCheck.create` (default `true`): a ClusterRole and ClusterRoleBinding (`<release>-license-check-<hash>`, unique per namespace and release) that let the pod `get` the `kube-system` namespace and the OpenShift `ClusterVersion` `version`. Bifrost Enterprise licenses bound to a Kubernetes or OpenShift cluster need them. **Upgrade note:** these are the chart's first cluster-scoped objects, so `helm upgrade` now needs rights to create ClusterRoles. If the deploying account cannot, set `rbac.licenseCheck.create=false`; a cluster-bound license then needs the same rule applied by hand, or it reports a mismatch.
 - Added `bifrost.client.disableBifrostUserAgent` (`client.disable_bifrost_user_agent`) to stop sending the `bifrost/<version>` User-Agent on provider API calls and relay requests. Takes effect on restart.
 - Deprecated `bifrost.plugins.governance.config.is_vk_mandatory`: the chart no longer renders it, since the governance plugin never read it. To require a virtual key or another credential on inference requests, use `bifrost.client.enforceAuthOnInference`.
+- **Breaking:** `bifrost.circuitBreakerConfig.policies[].primary_key_ids` covers no key when it is empty or missing, so the policy never opens. Set `["*"]` for every key, which is what an empty list meant before.
 
 ### 2.1.53
 
