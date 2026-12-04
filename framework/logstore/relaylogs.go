@@ -52,7 +52,7 @@ type RelayLog struct {
 	OutputTokens   int      `json:"output_tokens,omitempty"`
 	TotalTokens    int      `json:"total_tokens,omitempty"`
 
-	JobID       *string `gorm:"type:varchar(255);index:idx_relay_logs_job_id" json:"job_id,omitempty"`
+	JobID       *string `gorm:"type:text;index:idx_relay_logs_job_id" json:"job_id,omitempty"`                       // an upstream job id, of any length
 	JobStatus   *string `gorm:"type:text" json:"job_status,omitempty"`                                               // an upstream's own status string, of any length
 	ParentLogID *string `gorm:"type:varchar(255);index:idx_relay_logs_parent_log_id" json:"parent_log_id,omitempty"` // a job row's start call
 	JobDebug    string  `gorm:"type:text" json:"-"`                                                                  // JSON serialized *RelayJobDebug, on job rows

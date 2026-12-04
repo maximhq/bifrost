@@ -132,8 +132,9 @@ func compileHeaders(headers map[string]string) []headerMatch {
 	return out
 }
 
-// maxGapSegments is the most segments a middle ** takes: as many as the longest job id can hold.
-const maxGapSegments = (maxRelayJobIDLength + 1) / 2
+// maxGapSegments is the most segments a middle ** takes, which bounds the matching work. 80 fits any
+// real job id with slashes (an ARN has a handful); testdata/routeorder.json pins the value.
+const maxGapSegments = 80
 
 // routeGlob is a rooted segment pattern. prefix is set for a trailing /**; tail counts the segments
 // after a middle **, which is not kept in segments.

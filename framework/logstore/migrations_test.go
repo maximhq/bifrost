@@ -1646,6 +1646,30 @@ func TestMigrationTuneRetentionAutovacuum_SQLite(t *testing.T) {
 	require.NoError(t, migrationTuneRetentionAutovacuum(context.Background(), db, testLogger{}))
 }
 
+// relay_logs.job_id becomes text, so a job id of any length fits the start and job rows; run again it
+// changes nothing.
+func TestMigrationRelayLogWidenJobID_Postgres(t *testing.T) {
+	db := trySetupPostgresDB(t)
+	if db == nil {
+		t.Skip("postgres not available")
+	}
+	db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE")
+	t.Cleanup(func() { db.Exec("DROP TABLE IF EXISTS relay_logs CASCADE") })
+	require.NoError(t, db.Exec(`CREATE TABLE relay_logs (id VARCHAR(255) PRIMARY KEY, job_id VARCHAR(255))`).Error)
+	require.NoError(t, db.Exec(`CREATE INDEX idx_relay_logs_job_id ON relay_logs (job_id)`).Error)
+	db.Exec(`DELETE FROM migrations WHERE id = 'relay_logs_widen_job_id'`)
+	long := strings.Repeat("j", 600)
+	insert := `INSERT INTO relay_logs (id, job_id) VALUES (?, ?)`
+	require.Error(t, db.Exec(insert, "a", long).Error, "varchar(255) refuses it before the migration")
+	require.NoError(t, migrationRelayLogWidenJobID(context.Background(), db, testLogger{}))
+	require.NoError(t, db.Exec(insert, "a", long).Error)
+	var found int64
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM relay_logs WHERE job_id = ?`, long).Scan(&found).Error)
+	assert.Equal(t, int64(1), found, "the row is found by its full job id")
+	db.Exec(`DELETE FROM migrations WHERE id = 'relay_logs_widen_job_id'`)
+	require.NoError(t, migrationRelayLogWidenJobID(context.Background(), db, testLogger{}), "running it again is a no-op")
+}
+
 // One migration adds job_debug and makes job_status text, so a status past 64 characters fits; run
 // again it changes nothing.
 func TestMigrationRelayLogJobColumns_Postgres(t *testing.T) {

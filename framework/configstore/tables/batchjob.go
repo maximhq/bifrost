@@ -44,7 +44,7 @@ const (
 // can be re-claimed by another runner, and every advance/complete is fenced on
 // RunnerID so a former owner cannot stomp a re-claimed job.
 type TableProviderJob struct {
-	ID string `gorm:"primaryKey;type:varchar(512)" json:"id"`
+	ID string `gorm:"primaryKey;type:text" json:"id"` // holds the provider job id, which has no length cap
 	// Kind discriminates the job family. Rows written before the column existed
 	// default to batch, which is what every one of them was.
 	Kind     string `gorm:"type:varchar(50);not null;default:'batch';uniqueIndex:idx_batch_jobs_identity_v2,priority:2;index:idx_batch_jobs_sweeper_v2,priority:1;index:idx_batch_jobs_due,priority:1,where:next_check_at IS NOT NULL" json:"kind"`
@@ -52,7 +52,7 @@ type TableProviderJob struct {
 	// JobID is the provider-side identifier: a batch id, a video id. The column is
 	// still named batch_id — renaming it would break old pods mid-rolling-deploy
 	// for no gain.
-	JobID    string `gorm:"column:batch_id;type:varchar(255);uniqueIndex:idx_batch_jobs_identity_v2,priority:3;not null" json:"batch_id"`
+	JobID    string `gorm:"column:batch_id;type:text;uniqueIndex:idx_batch_jobs_identity_v2,priority:3;not null" json:"batch_id"`
 	Model    string `gorm:"type:varchar(255)" json:"model,omitempty"`
 	Endpoint string `gorm:"type:text" json:"endpoint,omitempty"` // a relay job's route glob, which has no length cap
 
