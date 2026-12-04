@@ -365,6 +365,25 @@ func convertBifrostMessagesToOpenAIMessages(messages []schemas.ChatMessage, hois
 		// Keep portable images for the selected destination; other media becomes a placeholder.
 		if message.Role == schemas.ChatMessageRoleTool {
 			openaiMessages[i].Content = schemas.FlattenToolResultMedia(message.Content, keepToolImage)
+			if supportsStructuredToolOutputs && openaiMessages[i].Content != nil {
+				content := openaiMessages[i].Content
+				cloned := false
+				for j, block := range content.ContentBlocks {
+					if block.Type != schemas.ChatContentBlockTypeImage || (block.CachePoint == nil && block.GuardContent == nil) {
+						continue
+					}
+					if !cloned {
+						copyContent := *content
+						copyContent.ContentBlocks = slices.Clone(content.ContentBlocks)
+						content = &copyContent
+						openaiMessages[i].Content = content
+						cloned = true
+					}
+					block.CachePoint = nil
+					block.GuardContent = nil
+					content.ContentBlocks[j] = block
+				}
+			}
 		}
 		// Strip provider reasoning signatures (e.g. Gemini thoughtSignatures embedded in
 		// call_id as "<baseID>_ts_<sig>") from the tool result's tool_call_id, but only when it

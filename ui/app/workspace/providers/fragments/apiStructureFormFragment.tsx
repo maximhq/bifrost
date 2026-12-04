@@ -248,6 +248,7 @@ export function ApiStructureFormFragment({ provider }: Props) {
 										</div>
 										<Switch
 											id="supports-structured-tool-outputs"
+											data-testid="provider-structured-tool-outputs-switch"
 											size="md"
 											checked={field.value}
 											onCheckedChange={field.onChange}

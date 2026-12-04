@@ -462,16 +462,20 @@ func TestToolResultImagesHoistedOnOpenAIWire(t *testing.T) {
 	}
 }
 
-func TestHoistedToolImagesStripProviderMetadata(t *testing.T) {
+func TestToolImagesStripProviderMetadata(t *testing.T) {
 	const imageURL = "data:image/png;base64,iVBORw0KGgo="
 	for _, tt := range []struct {
-		name  string
-		guard bool
-		cache bool
+		name       string
+		guard      bool
+		cache      bool
+		structured bool
 	}{
-		{"guard content", true, false},
-		{"cache point", false, true},
-		{"both", true, true},
+		{"hoisted guard content", true, false, false},
+		{"hoisted cache point", false, true, false},
+		{"hoisted both", true, true, false},
+		{"structured guard content", true, false, true},
+		{"structured cache point", false, true, true},
+		{"structured both", true, true, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			image := schemas.ChatContentBlock{
@@ -495,6 +499,9 @@ func TestHoistedToolImagesStripProviderMetadata(t *testing.T) {
 			before, err := schemas.MarshalSorted(req)
 			require.NoError(t, err)
 			ctx := schemas.NewBifrostContext(nil, schemas.NoDeadline)
+			if tt.structured {
+				ctx.SetValue(schemas.BifrostContextKeySupportsStructuredToolOutputs, true)
+			}
 			wire, err := ToOpenAIChatRequest(ctx, req).MarshalJSON()
 			require.NoError(t, err)
 			require.Contains(t, string(wire), imageURL)

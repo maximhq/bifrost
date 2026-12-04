@@ -824,6 +824,46 @@ test.describe("Providers", () => {
       await expect(providerItem).toBeVisible({ timeout: 15000 });
     });
 
+    test("should keep structured tool images enabled after saving another API setting", async ({
+      providersPage,
+      providerSettingsPage,
+      page,
+    }) => {
+      const providerData = createCustomProviderData({
+        name: `test-structured-tool-${Date.now()}`,
+        baseProviderType: "openai",
+        baseUrl: "https://api.openai.com/v1",
+      });
+      createdProviders.push(providerData.name);
+      await providersPage.createProvider(providerData);
+      await expect(providersPage.getProviderItem(providerData.name)).toBeVisible({ timeout: 15000 });
+      await providersPage.selectProvider(providerData.name);
+      await providerSettingsPage.selectConfigTab("api-structure");
+
+      const structured = page.getByTestId("provider-structured-tool-outputs-switch");
+      const save = page.getByRole("button", { name: "Save API Structure Configuration" });
+      await expect(structured).toHaveAttribute("data-state", "unchecked");
+      await structured.click();
+      await save.click();
+      await expect.poll(async () => {
+        const response = await page.request.get(`/api/providers/${providerData.name}`);
+        const saved = await response.json();
+        return saved.custom_provider_config?.supports_structured_tool_outputs;
+      }).toBe(true);
+
+      await page.getByTestId("allowed-request-switch-list_models").click();
+      await save.click();
+      await expect.poll(async () => {
+        const response = await page.request.get(`/api/providers/${providerData.name}`);
+        const saved = await response.json();
+        return saved.custom_provider_config?.allowed_requests?.list_models;
+      }).toBe(false);
+      await providersPage.goto();
+      await providersPage.selectProvider(providerData.name);
+      await providerSettingsPage.selectConfigTab("api-structure");
+      await expect(page.getByTestId("provider-structured-tool-outputs-switch")).toHaveAttribute("data-state", "checked");
+    });
+
     test("should create a custom Anthropic-compatible provider", async ({
       providersPage,
     }) => {
