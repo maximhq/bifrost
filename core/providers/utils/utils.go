@@ -3100,7 +3100,7 @@ func EnrichError(
 		SetErrorLatency(bifrostErr, latency[0])
 	}
 
-	if ShouldSendBackRawRequest(ctx, sendBackRawRequest) && len(requestBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, sendBackRawRequest) && len(requestBody) > 0 {
 		// Store as json.RawMessage to preserve exact JSON bytes (including key ordering).
 		// Compact to remove insignificant whitespace that would break SSE framing.
 		bifrostErr.ExtraFields.RawRequest = compactRawJSON(requestBody)
@@ -3108,7 +3108,7 @@ func EnrichError(
 		bifrostErr.ExtraFields.RawRequest = nil
 	}
 
-	if ShouldSendBackRawResponse(ctx, sendBackRawResponse) {
+	if ShouldCaptureRawResponseOnError(ctx, sendBackRawResponse) {
 		if len(responseBody) > 0 {
 			bifrostErr.ExtraFields.RawResponse = compactRawJSON(responseBody)
 		}
@@ -3675,8 +3675,12 @@ func NewProviderAPIError(message string, err error, statusCode int, errorType *s
 // bifrost.go always writes BifrostContextKeyCaptureRawRequest before provider dispatch,
 // combining provider config, per-request overrides, and store_raw_request_response.
 // The default parameter is a fallback for callers outside the normal bifrost dispatch path.
+// Under raw_request_response_mode errors_only it captures only a side the request asked for.
 func ShouldSendBackRawRequest(ctx context.Context, defaultSendBackRawRequest bool) bool {
 	if capture, ok := ctx.Value(schemas.BifrostContextKeyCaptureRawRequest).(bool); ok {
+		if capture && rawErrorsOnly(ctx) {
+			return rawSideRequested(ctx, false)
+		}
 		return capture
 	}
 	return defaultSendBackRawRequest
@@ -3686,11 +3690,58 @@ func ShouldSendBackRawRequest(ctx context.Context, defaultSendBackRawRequest boo
 // bifrost.go always writes BifrostContextKeyCaptureRawResponse before provider dispatch,
 // combining provider config, per-request overrides, and store_raw_request_response.
 // The default parameter is a fallback for callers outside the normal bifrost dispatch path.
+// Under raw_request_response_mode errors_only it captures only a side the request asked for.
 func ShouldSendBackRawResponse(ctx context.Context, defaultSendBackRawResponse bool) bool {
+	if capture, ok := ctx.Value(schemas.BifrostContextKeyCaptureRawResponse).(bool); ok {
+		if capture && rawErrorsOnly(ctx) {
+			return rawSideRequested(ctx, true)
+		}
+		return capture
+	}
+	return defaultSendBackRawResponse
+}
+
+// ShouldCaptureRawRequestOnError is ShouldSendBackRawRequest for error paths: it ignores
+// raw_request_response_mode, so errors_only still captures on a failed attempt.
+func ShouldCaptureRawRequestOnError(ctx context.Context, defaultSendBackRawRequest bool) bool {
+	if capture, ok := ctx.Value(schemas.BifrostContextKeyCaptureRawRequest).(bool); ok {
+		return capture
+	}
+	return defaultSendBackRawRequest
+}
+
+// ShouldCaptureRawResponseOnError is ShouldSendBackRawResponse for error paths: it ignores
+// raw_request_response_mode, so errors_only still captures on a failed attempt.
+func ShouldCaptureRawResponseOnError(ctx context.Context, defaultSendBackRawResponse bool) bool {
 	if capture, ok := ctx.Value(schemas.BifrostContextKeyCaptureRawResponse).(bool); ok {
 		return capture
 	}
 	return defaultSendBackRawResponse
+}
+
+// rawErrorsOnly reports whether the serving provider's raw_request_response_mode is errors_only.
+func rawErrorsOnly(ctx context.Context) bool {
+	errorsOnly, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawErrorsOnly).(bool)
+	return errorsOnly
+}
+
+// rawSideRequested reports whether the request itself asked for a raw side, through a
+// per-request header or a passthrough route. Mirrors the override check in applyRawCaptureSignals.
+func rawSideRequested(ctx context.Context, response bool) bool {
+	allowed, _ := ctx.Value(schemas.BifrostContextKeyAllowPerRequestRawOverride).(bool)
+	if !allowed {
+		allowed, _ = ctx.Value(schemas.BifrostContextKeyPassthroughOverridesPresent).(bool)
+	}
+	if !allowed {
+		return false
+	}
+	// Constant keys: a key passed as a parameter allocates on every lookup.
+	if response {
+		requested, _ := ctx.Value(schemas.BifrostContextKeySendBackRawResponse).(bool)
+		return requested
+	}
+	requested, _ := ctx.Value(schemas.BifrostContextKeySendBackRawRequest).(bool)
+	return requested
 }
 
 // ResponsesStreamRawIndex picks the one response of a provider event's Responses expansion that carries the event's
@@ -4470,7 +4521,7 @@ func HandleStreamCancellation(
 		},
 	}
 
-	if ShouldSendBackRawRequest(ctx, false) && len(jsonBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		cancelErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 
@@ -4592,7 +4643,7 @@ func HandleStreamTimeout(
 		},
 	}
 
-	if ShouldSendBackRawRequest(ctx, false) && len(jsonBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		timeoutErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 
@@ -4629,7 +4680,7 @@ func ProcessAndSendNonSSEStreamError(
 			Error:   err,
 		},
 	}
-	if len(info.Sample) > 0 && ShouldSendBackRawResponse(ctx, false) {
+	if len(info.Sample) > 0 && ShouldCaptureRawResponseOnError(ctx, false) {
 		bifrostError.ExtraFields.RawResponse = string(info.Sample)
 	}
 	// A body that never became SSE is the provider failing the turn and bills
@@ -4726,7 +4777,7 @@ func SendStreamTruncatedError(
 
 	truncatedErr := NewBifrostUpstreamConnectionError(schemas.ErrProviderStreamTruncated, io.ErrUnexpectedEOF)
 
-	if ShouldSendBackRawRequest(ctx, false) && len(jsonBody) > 0 {
+	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		truncatedErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)
 	}
 

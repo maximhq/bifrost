@@ -357,6 +357,65 @@ func TestUpdateProvider_RejectsBaseURLComponents(t *testing.T) {
 	}
 }
 
+// raw_request_response_mode is validated on update: an unknown value is rejected and leaves
+// the stored provider alone, a known one is saved.
+func TestUpdateProvider_RawRequestResponseMode(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	for _, tt := range []struct {
+		mode       schemas.RawRequestResponseMode
+		wantStatus int
+		wantStored schemas.RawRequestResponseMode
+	}{
+		{"failures", fasthttp.StatusBadRequest, ""},
+		{schemas.RawRequestResponseModeErrorsOnly, fasthttp.StatusOK, schemas.RawRequestResponseModeErrorsOnly},
+	} {
+		t.Run(string(tt.mode), func(t *testing.T) {
+			customConfig := &schemas.CustomProviderConfig{BaseProviderType: schemas.OpenAI, IsKeyLess: true}
+			networkConfig := schemas.NetworkConfig{BaseURL: "https://1.1.1.1/v1"}
+			h := &ProviderHandler{
+				inMemoryStore: &lib.Config{
+					ClientConfig: &configstore.ClientConfig{},
+					Providers: map[schemas.ModelProvider]configstore.ProviderConfig{
+						"mock-openai": {
+							NetworkConfig:            &networkConfig,
+							ConcurrencyAndBufferSize: &schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
+							CustomProviderConfig:     customConfig,
+						},
+					},
+				},
+				modelsManager: &mockModelsManager{},
+			}
+			attachBifrostClient(t, h.inMemoryStore)
+
+			mode := tt.mode
+			body, err := schemas.MarshalSorted(providerUpdatePayload{
+				NetworkConfig:            networkConfig,
+				ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
+				CustomProviderConfig:     customConfig,
+				RawRequestResponseMode:   &mode,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fasthttp.MethodPut)
+			ctx.Request.SetRequestURI("/api/providers/mock-openai")
+			ctx.Request.SetBody(body)
+			ctx.SetUserValue("provider", "mock-openai")
+
+			h.updateProvider(ctx)
+
+			if ctx.Response.StatusCode() != tt.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", ctx.Response.StatusCode(), tt.wantStatus, ctx.Response.Body())
+			}
+			if got := h.inMemoryStore.Providers["mock-openai"].RawRequestResponseMode; got != tt.wantStored {
+				t.Fatalf("stored raw_request_response_mode = %q, want %q", got, tt.wantStored)
+			}
+		})
+	}
+}
+
 // An injected_tools list the typed payload cannot hold must be rejected, not decoded
 // into an empty or zeroed config: the old object shape, a null entry or a typo'd field
 // would otherwise return 200 with no tool configured. Repeated names are rejected too.

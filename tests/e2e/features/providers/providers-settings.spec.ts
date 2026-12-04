@@ -489,6 +489,102 @@ test.describe("Provider Settings", () => {
       );
       await expect(debuggingContent).toBeVisible();
     });
+
+    test("should save the raw mode and hide it when every raw toggle is off", async ({
+      providersPage,
+      providerSettingsPage,
+    }) => {
+      const openTab = async () => {
+        await providersPage.goto();
+        await providersPage.selectProvider("openai");
+        await providerSettingsPage.selectConfigTab("debugging");
+      };
+      await providerSettingsPage.selectConfigTab("debugging");
+      const page = providerSettingsPage.page;
+      const rawRequestSwitch = providerSettingsPage.getRawRequestSwitch();
+      const rawResponseSwitch = providerSettingsPage.getRawResponseSwitch();
+      const storeRawSwitch = page.getByTestId(
+        "provider-debugging-store-raw-request-response-switch",
+      );
+      const rawModeSelect = providerSettingsPage.getRawModeSelect();
+      const switches = [rawRequestSwitch, rawResponseSwitch, storeRawSwitch];
+      const original: boolean[] = [];
+      for (const switchEl of switches) {
+        original.push((await switchEl.getAttribute("data-state")) === "checked");
+      }
+      // Unset until the test has changed nothing worth restoring.
+      let originalMode: "all" | "errors_only" | undefined;
+
+      try {
+        // With every toggle off there is nothing for the mode to apply to.
+        for (const switchEl of switches) {
+          if ((await switchEl.getAttribute("data-state")) === "checked") {
+            await switchEl.click();
+          }
+        }
+        await expect(rawModeSelect).toBeHidden();
+
+        await storeRawSwitch.click();
+        await expect(rawModeSelect).toBeVisible();
+        // The form still holds the saved mode, even when the selector started hidden.
+        originalMode = ((await rawModeSelect.textContent()) ?? "").includes("Failed requests only")
+          ? "errors_only"
+          : "all";
+        await rawModeSelect.click();
+        await page.getByTestId("provider-debugging-raw-mode-option-errors_only").click();
+        // Leave the raw request toggle opposite to its saved value, so the form always differs
+        // from the saved config and Save is enabled whatever the provider started with.
+        if (!original[0]) {
+          await rawRequestSwitch.click();
+        }
+        await providerSettingsPage.saveDebuggingConfig();
+
+        // The saved mode comes back from the server after a reload.
+        await page.reload();
+        await openTab();
+        await expect(rawRequestSwitch).toHaveAttribute(
+          "data-state",
+          original[0] ? "unchecked" : "checked",
+        );
+        await expect(storeRawSwitch).toHaveAttribute("data-state", "checked");
+        await expect(rawModeSelect).toContainText("Failed requests only");
+      } finally {
+        // Restore the provider, also when an assertion above failed.
+        await openTab();
+        // What the server has now. Save only when restoring changes it: Save is disabled on an
+        // unchanged form, and waiting on it here would hide the failure that led to this cleanup.
+        const loaded: boolean[] = [];
+        for (const switchEl of switches) {
+          loaded.push((await switchEl.getAttribute("data-state")) === "checked");
+        }
+        let dirty = loaded.some((checked, index) => checked !== original[index]);
+        // The mode first: restoring the toggles can hide the selector.
+        if (originalMode) {
+          if (!(await rawModeSelect.isVisible())) {
+            await storeRawSwitch.click();
+          }
+          const current = ((await rawModeSelect.textContent()) ?? "").includes(
+            "Failed requests only",
+          )
+            ? "errors_only"
+            : "all";
+          if (current !== originalMode) {
+            await rawModeSelect.click();
+            await page.getByTestId(`provider-debugging-raw-mode-option-${originalMode}`).click();
+            dirty = true;
+          }
+        }
+        for (const [index, switchEl] of switches.entries()) {
+          const checked = (await switchEl.getAttribute("data-state")) === "checked";
+          if (checked !== original[index]) {
+            await switchEl.click();
+          }
+        }
+        if (dirty) {
+          await providerSettingsPage.saveDebuggingConfig();
+        }
+      }
+    });
   });
 
   test.describe("Tools Tab", () => {

@@ -371275,6 +371275,314 @@
           }
         }
       ]
+    },
+    {
+      "name": "432. Raw request and response only on failed provider requests (raw-errors-only)",
+      "description": "A provider's raw_request_response_mode decides which requests its send_back_raw_request, send_back_raw_response and store_raw_request_response toggles apply to. 'all' (default) is every request; 'errors_only' is only a request that reached the provider and failed.\n\nThe custom provider openai_raw_errors in tests/integrations/python/config.json has all three toggles on with raw_request_response_mode errors_only, and is inert unless a case names it. No case sends an x-bf-send-back-raw-* header: the per-request override would replace the provider's toggles and hide what the mode does.\n\n  432.1-432.3 a successful chat completion, Responses call and chat stream carry no raw_request or raw_response, although the provider's toggles are on.\n  432.4 the same provider, on a request OpenAI rejects, returns both raw bodies on the error. This is the control that makes the absence in 432.1-432.3 meaningful.",
+      "item": [
+        {
+          "name": "openai_raw_errors gpt-4o-mini chat completions: success carries no raw payloads (raw-errors-only)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('432.1: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var ef = body.extra_fields || {};",
+                  "pm.test('432.1 the request was served by the errors_only provider', function () {",
+                  "  pm.expect(JSON.stringify(ef), 'extra_fields: ' + JSON.stringify(ef).slice(0, 600)).to.include('openai_raw_errors');",
+                  "});",
+                  "pm.test('432.1 a successful request carries no raw_request', function () {",
+                  "  pm.expect(ef, 'extra_fields: ' + JSON.stringify(ef).slice(0, 600)).to.not.have.property('raw_request');",
+                  "});",
+                  "pm.test('432.1 a successful request carries no raw_response', function () {",
+                  "  pm.expect(ef, 'extra_fields: ' + JSON.stringify(ef).slice(0, 600)).to.not.have.property('raw_response');",
+                  "});",
+                  "pm.test('432.1 the response carries generated content', function () {",
+                  "  var msg = body.choices && body.choices[0] && body.choices[0].message;",
+                  "  pm.expect(msg && msg.content, 'body: ' + pm.response.text().slice(0, 600)).to.be.a('string').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_raw_errors/gpt-4o-mini\",\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai_raw_errors gpt-4o-mini responses: success carries no raw payloads (raw-errors-only)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('432.2: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var ef = body.extra_fields || {};",
+                  "pm.test('432.2 the request was served by the errors_only provider', function () {",
+                  "  pm.expect(JSON.stringify(ef), 'extra_fields: ' + JSON.stringify(ef).slice(0, 600)).to.include('openai_raw_errors');",
+                  "});",
+                  "pm.test('432.2 a successful request carries no raw_request', function () {",
+                  "  pm.expect(ef, 'extra_fields: ' + JSON.stringify(ef).slice(0, 600)).to.not.have.property('raw_request');",
+                  "});",
+                  "pm.test('432.2 a successful request carries no raw_response', function () {",
+                  "  pm.expect(ef, 'extra_fields: ' + JSON.stringify(ef).slice(0, 600)).to.not.have.property('raw_response');",
+                  "});",
+                  "pm.test('432.2 the response carries generated content', function () {",
+                  "  var text = '';",
+                  "  (body.output || []).forEach(function (item) {",
+                  "    if (item.type !== 'message') { return; }",
+                  "    (item.content || []).forEach(function (part) {",
+                  "      if (part.type === 'output_text' && typeof part.text === 'string') { text += part.text; }",
+                  "    });",
+                  "  });",
+                  "  pm.expect(text.length, 'body: ' + pm.response.text().slice(0, 600)).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_raw_errors/gpt-4o-mini\",\n  \"max_output_tokens\": 16,\n  \"input\": \"Reply with the single word: ok\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai_raw_errors gpt-4o-mini chat completions stream: no chunk carries raw payloads (raw-errors-only)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('432.3: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var txt = pm.response.text();",
+                  "var events = [], sawDone = false, content = '', errorEvent = null;",
+                  "txt.split('\\n').forEach(function (line) {",
+                  "  if (line.indexOf('data:') !== 0) { return; }",
+                  "  var data = line.slice(5).trim();",
+                  "  if (data === '[DONE]') { sawDone = true; return; }",
+                  "  var ev; try { ev = JSON.parse(data); } catch (e) { return; }",
+                  "  events.push(ev);",
+                  "  if (ev.error) { errorEvent = ev; }",
+                  "  var delta = ev.choices && ev.choices[0] && ev.choices[0].delta;",
+                  "  if (delta && typeof delta.content === 'string') { content += delta.content; }",
+                  "});",
+                  "pm.test('432.3 the stream carries no error event', function () {",
+                  "  pm.expect(errorEvent, 'error event: ' + JSON.stringify(errorEvent).slice(0, 600)).to.equal(null);",
+                  "});",
+                  "pm.test('432.3 the stream delivered generated content and finished', function () {",
+                  "  pm.expect(content.length, 'stream: ' + txt.slice(0, 600)).to.be.above(0);",
+                  "  pm.expect(sawDone, 'no [DONE] frame: ' + txt.slice(-300)).to.equal(true);",
+                  "});",
+                  "pm.test('432.3 no chunk carries raw_request', function () {",
+                  "  pm.expect(txt, 'stream: ' + txt.slice(0, 600)).to.not.include('\"raw_request\"');",
+                  "});",
+                  "pm.test('432.3 no chunk carries raw_response', function () {",
+                  "  pm.expect(txt, 'stream: ' + txt.slice(0, 600)).to.not.include('\"raw_response\"');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_raw_errors/gpt-4o-mini\",\n  \"max_tokens\": 16,\n  \"stream\": true,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai_raw_errors gpt-4o-mini chat completions: provider rejection returns both raw payloads [EXPECT-400] (raw-errors-only)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('432.4: 400', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + pm.response.text()).to.equal(400);",
+                  "});",
+                  "if (pm.response.code !== 400) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var ef = body.extra_fields || {};",
+                  "var rr = ef.raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "pm.test('432.4 the failed request returns the raw_request sent to the provider', function () {",
+                  "  pm.expect(rr, 'raw_request missing: ' + pm.response.text().slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(rr.temperature, 'raw_request: ' + JSON.stringify(rr).slice(0, 600)).to.equal(9);",
+                  "});",
+                  "pm.test('432.4 the failed request returns the provider raw_response', function () {",
+                  "  pm.expect(ef.raw_response, 'raw_response missing: ' + pm.response.text().slice(0, 600)).to.exist;",
+                  "  pm.expect(JSON.stringify(ef.raw_response), 'raw_response: ' + JSON.stringify(ef.raw_response).slice(0, 600)).to.include('temperature');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_raw_errors/gpt-4o-mini\",\n  \"max_tokens\": 16,\n  \"temperature\": 9,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai_raw_errors gpt-4o-mini chat completions: raw headers return both raw payloads on success (raw-errors-only)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('432.5: 200', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "var body = pm.response.json() || {};",
+                  "var ef = body.extra_fields || {};",
+                  "pm.test('432.5 the request was served by the errors_only provider', function () {",
+                  "  pm.expect(JSON.stringify(ef), 'extra_fields: ' + JSON.stringify(ef).slice(0, 600)).to.include('openai_raw_errors');",
+                  "});",
+                  "pm.test('432.5 x-bf-send-back-raw-request returns raw_request on success', function () {",
+                  "  pm.expect(ef.raw_request, 'extra_fields: ' + JSON.stringify(ef).slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(ef.raw_request.model, 'raw_request: ' + JSON.stringify(ef.raw_request).slice(0, 300)).to.equal('gpt-4o-mini');",
+                  "});",
+                  "pm.test('432.5 x-bf-send-back-raw-response returns raw_response on success', function () {",
+                  "  pm.expect(ef.raw_response, 'extra_fields: ' + JSON.stringify(ef).slice(0, 600)).to.be.an('object');",
+                  "  pm.expect(ef.raw_response.choices, 'raw_response: ' + JSON.stringify(ef.raw_response).slice(0, 300)).to.be.an('array').that.is.not.empty;",
+                  "});",
+                  "pm.test('432.5 the response carries generated content', function () {",
+                  "  var msg = body.choices && body.choices[0] && body.choices[0].message;",
+                  "  pm.expect(msg && msg.content, 'body: ' + pm.response.text().slice(0, 600)).to.be.a('string').that.is.not.empty;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              },
+              {
+                "key": "x-bf-send-back-raw-response",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_raw_errors/gpt-4o-mini\",\n  \"max_tokens\": 16,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Reply with the single word: ok\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

@@ -143,7 +143,11 @@
 			"sendBackRawResponseHint": "Override per-request with header: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Store Raw Request/Response",
 			"storeRawHelp": "Persist raw request and response payloads in log records.",
-			"storeRawHint": "Override per-request with header: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Override per-request with header: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Apply To",
+			"rawModeHelp": "Choose whether the raw request/response settings above apply to every request or only to requests that reached the provider and failed.",
+			"rawModeAll": "All requests",
+			"rawModeErrorsOnly": "Failed requests only"
 		},
 		"openaiConfig": "OpenAI Config",
 		"network": {

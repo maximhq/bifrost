@@ -143,7 +143,11 @@
 			"sendBackRawResponseHint": "ヘッダーでリクエストごとに上書き: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "生のリクエスト/レスポンスを保存",
 			"storeRawHelp": "ログ記録に生のリクエストおよびレスポンスのペイロードを保持する。",
-			"storeRawHint": "ヘッダーでリクエストごとに上書き: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "ヘッダーでリクエストごとに上書き: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "適用対象",
+			"rawModeHelp": "上記の生のリクエスト/レスポンス設定を、すべてのリクエストに適用するか、プロバイダーに到達して失敗したリクエストのみに適用するかを選択します。",
+			"rawModeAll": "すべてのリクエスト",
+			"rawModeErrorsOnly": "失敗したリクエストのみ"
 		},
 		"openaiConfig": "OpenAI 設定",
 		"network": {

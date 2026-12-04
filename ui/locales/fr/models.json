@@ -143,7 +143,11 @@
 			"sendBackRawResponseHint": "Surcharger par requête avec l’en-tête : <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Stocker la requête/réponse brute",
 			"storeRawHelp": "Persister les charges utiles brutes des requêtes et réponses dans les enregistrements de journaux.",
-			"storeRawHint": "Surcharger par requête avec l’en-tête : <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Surcharger par requête avec l’en-tête : <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Appliquer à",
+			"rawModeHelp": "Choisissez si les paramètres de requête/réponse brutes ci-dessus s'appliquent à toutes les requêtes ou uniquement à celles qui ont atteint le fournisseur et ont échoué.",
+			"rawModeAll": "Toutes les requêtes",
+			"rawModeErrorsOnly": "Requêtes en échec uniquement"
 		},
 		"openaiConfig": "Configuration OpenAI",
 		"network": {

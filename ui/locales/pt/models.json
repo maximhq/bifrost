@@ -143,7 +143,11 @@
 			"sendBackRawResponseHint": "Sobrepor por pedido com o cabeçalho: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Armazenar pedido/resposta em bruto",
 			"storeRawHelp": "Persistir payloads de pedido e resposta em bruto nos registos.",
-			"storeRawHint": "Sobrepor por pedido com o cabeçalho: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Sobrepor por pedido com o cabeçalho: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Aplicar a",
+			"rawModeHelp": "Escolha se as configurações de requisição/resposta brutas acima se aplicam a todas as requisições ou apenas às que chegaram ao provedor e falharam.",
+			"rawModeAll": "Todas as requisições",
+			"rawModeErrorsOnly": "Somente requisições com falha"
 		},
 		"openaiConfig": "Configuração OpenAI",
 		"network": {

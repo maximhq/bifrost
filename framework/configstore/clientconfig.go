@@ -848,6 +848,7 @@ type ProviderConfig struct {
 	SendBackRawResponse      bool                              `json:"send_back_raw_response"`                // Include raw response in BifrostResponse
 	StoreRawRequestResponse  bool                              `json:"store_raw_request_response"`            // Capture raw request/response for internal logging only; strip from API responses returned to clients
 	IgnoreProviderCost       bool                              `json:"ignore_provider_cost"`                  // Ignore provider-reported usage.cost and price from Bifrost's catalog
+	RawRequestResponseMode   schemas.RawRequestResponseMode    `json:"raw_request_response_mode,omitempty"`   // Which requests the raw toggles apply to: "all" (default) or "errors_only"
 	CustomProviderConfig     *schemas.CustomProviderConfig     `json:"custom_provider_config,omitempty"`      // Custom provider configuration
 	OpenAIConfig             *schemas.OpenAIConfig             `json:"openai_config,omitempty"`               // OpenAI-specific configuration
 	PromptCache              *schemas.PromptCacheConfig        `json:"prompt_cache,omitempty"`                // Prompt-cache breakpoint injection
@@ -872,6 +873,7 @@ func (p *ProviderConfig) Redacted() *ProviderConfig {
 		SendBackRawResponse:      p.SendBackRawResponse,
 		StoreRawRequestResponse:  p.StoreRawRequestResponse,
 		IgnoreProviderCost:       p.IgnoreProviderCost,
+		RawRequestResponseMode:   p.RawRequestResponseMode,
 		CustomProviderConfig:     p.CustomProviderConfig,
 		OpenAIConfig:             p.OpenAIConfig,
 		PromptCache:              p.PromptCache,
@@ -1331,6 +1333,11 @@ func (p *ProviderConfig) generateConfigHash(providerName string, customProviderC
 	// Hash IgnoreProviderCost
 	if p.IgnoreProviderCost {
 		hash.Write([]byte("ignoreProviderCost"))
+	}
+
+	// Hash RawRequestResponseMode; "all" hashes like unset so existing hashes stay stable
+	if p.RawRequestResponseMode == schemas.RawRequestResponseModeErrorsOnly {
+		hash.Write([]byte("rawRequestResponseMode:errors_only"))
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)), nil

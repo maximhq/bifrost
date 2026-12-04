@@ -143,7 +143,11 @@
 			"sendBackRawResponseHint": "Sustituye en cada solicitud con el encabezado: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Tienda Raw Solicitud/Response",
 			"storeRawHelp": "Persiste las cargas de pago de la solicitud y respuesta en los registros de registro.",
-			"storeRawHint": "Sustituye en cada solicitud con el encabezado: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Sustituye en cada solicitud con el encabezado: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Aplicar a",
+			"rawModeHelp": "Elige si los ajustes de solicitud/respuesta sin procesar anteriores se aplican a todas las solicitudes o solo a las que llegaron al proveedor y fallaron.",
+			"rawModeAll": "Todas las solicitudes",
+			"rawModeErrorsOnly": "Solo solicitudes fallidas"
 		},
 		"openaiConfig": "Configuración OpenAI",
 		"network": {

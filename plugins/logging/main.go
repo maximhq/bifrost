@@ -95,6 +95,14 @@ func applyLargePayloadPreviewsToEntry(ctx *schemas.BifrostContext, entry *logsto
 	updateData := &UpdateLogData{}
 	applyLargePayloadPreviews(ctx, updateData)
 	shouldStoreRaw, _ := ctx.Value(schemas.BifrostContextKeyShouldStoreRawInLogs).(bool)
+	// raw_request_response_mode errors_only: a successful request stores no raw payload,
+	// including one captured because the request asked for it back.
+	if shouldStoreRaw && entry.Status == logStatusSuccess {
+		if errorsOnly, _ := ctx.Value(schemas.BifrostContextKeyCaptureRawErrorsOnly).(bool); errorsOnly {
+			entry.RawRequest, entry.RawResponse = "", ""
+			shouldStoreRaw = false
+		}
+	}
 
 	if updateData.IsLargePayloadRequest {
 		entry.IsLargePayloadRequest = true

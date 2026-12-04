@@ -143,7 +143,11 @@
 			"sendBackRawResponseHint": "Pro Anfrage überschreiben mit Header: <code>x-bf-send-back-raw-response: {{value}}</code>",
 			"storeRaw": "Unverarbeitete Anfrage/Antwort speichern",
 			"storeRawHelp": "Unverarbeitete Anfrage- und Antwort-Nutzdaten in Protokolleinträgen speichern.",
-			"storeRawHint": "Pro Anfrage überschreiben mit Header: <code>x-bf-store-raw-request-response: {{value}}</code>"
+			"storeRawHint": "Pro Anfrage überschreiben mit Header: <code>x-bf-store-raw-request-response: {{value}}</code>",
+			"rawMode": "Anwenden auf",
+			"rawModeHelp": "Legt fest, ob die obigen Einstellungen für unverarbeitete Anfragen/Antworten für jede Anfrage gelten oder nur für Anfragen, die den Anbieter erreicht haben und fehlgeschlagen sind.",
+			"rawModeAll": "Alle Anfragen",
+			"rawModeErrorsOnly": "Nur fehlgeschlagene Anfragen"
 		},
 		"openaiConfig": "OpenAI-Konfiguration",
 		"network": {
