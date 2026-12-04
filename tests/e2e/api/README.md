@@ -911,9 +911,9 @@ another, and it skips the base models contract because its models have no datash
 - **Update key model set**: changing a key's allow-list re-gates the catalog.
 - **Disable / re-enable key**: a disabled key drops its models; re-enabling restores them.
 - **Delete one of two keys**: only the deleted key's models drop; the sibling's survive.
-- **Delete provider**: the provider and its models disappear from the catalog.
-- **Alias resolution**: an inference call via a key alias routes to the underlying model.
-- **Blacklist re-gate**: blacklisting a model removes it from a wildcard key's catalog.
+- **Delete provider**: the provider and its models disappear from `/api/models` and `/api/models/details`.
+- **Alias resolution**: once the catalog lists the alias, an inference call via it routes to the underlying model.
+- **Blacklist re-gate**: blacklisting a model removes it from a wildcard key's catalog, and another live model stays.
 - **Multi-key union**: two keys gating distinct models both contribute to the list.
 - **Model details gating**: `/api/models/details` lists only what the keys allow, like `/api/models`.
 - **Base models stable**: key changes leave the base model list unchanged.

@@ -100,13 +100,16 @@ const jsProviderName = (sid, provider) =>
 // Assertion line builders
 // --------------------------------------------------------------------------- //
 
-function listModelsAssertLines(jsName, { subset = [], superset = [], absent = [], absentVars = [], empty = false, nonEmpty = false }) {
+function listModelsAssertLines(jsName, { subset = [], superset = [], absent = [], absentVars = [], presentVars = [], empty = false, nonEmpty = false }) {
   return [
     `var providerName = ${jsName};`,
-    `var expectSubset = ${JSON.stringify(subset)};`,
-    `var expectSuperset = ${JSON.stringify(superset)};`,
-    `var expectAbsent = ${JSON.stringify(absent)};`,
+    // Run variables such as {{run_id}} are not substituted inside script source, so resolve them here.
+    "var resolve = function (list) { return list.map(function (m) { return pm.variables.replaceIn(m); }); };",
+    `var expectSubset = resolve(${JSON.stringify(subset)});`,
+    `var expectSuperset = resolve(${JSON.stringify(superset)});`,
+    `var expectAbsent = resolve(${JSON.stringify(absent)});`,
     `var expectAbsentVars = ${JSON.stringify(absentVars)};`,
+    `var expectPresentVars = ${JSON.stringify(presentVars)};`,
     `var expectEmpty = ${empty ? "true" : "false"};`,
     `var expectNonEmpty = ${nonEmpty ? "true" : "false"};`,
     "if (pm.response.code !== 200) { throw new Error('list models status ' + pm.response.code); }",
@@ -115,6 +118,11 @@ function listModelsAssertLines(jsName, { subset = [], superset = [], absent = []
     "  .map(function (m) { return m.name; });",
     "if (expectEmpty && names.length !== 0) { throw new Error('expected no models for ' + providerName + ' but got ' + JSON.stringify(names)); }",
     "if (expectNonEmpty && names.length === 0) { throw new Error('expected a non-empty catalog for ' + providerName); }",
+    "expectPresentVars.forEach(function (v) {",
+    "  var captured = pm.variables.get(v);",
+    "  if (!captured) { throw new Error('captured variable ' + v + ' is empty'); }",
+    "  expectSubset = expectSubset.concat([captured]);",
+    "});",
     "expectSubset.concat(expectSuperset).forEach(function (m) {",
     "  if (names.indexOf(m) < 0) { throw new Error('expected model ' + m + ' in ' + JSON.stringify(names)); }",
     "});",
@@ -133,7 +141,9 @@ function listModelsAssertLines(jsName, { subset = [], superset = [], absent = []
 // collection variable, so later steps can mutate and assert against whatever
 // the upstream actually reported (some upstreams only list dated ids, e.g.
 // claude-sonnet-4-5-20250929, so static names can't be relied on here).
-function captureModelAssertLines(jsName, prefix, varName) {
+// otherVarName, when set, also captures a second live model (any other name), so a later read can
+// check that the rest of the list survives a change aimed at the first.
+function captureModelAssertLines(jsName, prefix, varName, otherVarName) {
   return [
     `var providerName = ${jsName};`,
     `var prefix = ${JSON.stringify(prefix)};`,
@@ -147,6 +157,13 @@ function captureModelAssertLines(jsName, prefix, varName) {
     "}",
     "if (!hit) { throw new Error('no live model with prefix ' + prefix + ' in ' + JSON.stringify(names.slice(0, 20))); }",
     `pm.collectionVariables.set(${JSON.stringify(varName)}, hit);`,
+    ...(otherVarName
+      ? [
+          "var other = names.filter(function (n) { return n !== hit; })[0];",
+          "if (!other) { throw new Error('need a second live model besides ' + hit + ' in ' + JSON.stringify(names.slice(0, 20))); }",
+          `pm.collectionVariables.set(${JSON.stringify(otherVarName)}, other);`,
+        ]
+      : []),
   ];
 }
 
@@ -259,7 +276,7 @@ function expandScenario(sc) {
         const name = uniq(step.label);
         const query = [{ key: "provider", value: seg }, { key: "limit", value: "2000" }];
         items.push(item(nextId("capture-model"), name, request("GET", url(["api", "models"], query), null),
-          events(pollPrerequest(step.waitSeconds), pollTest(name, captureModelAssertLines(jsName, step.prefix, step.varName), cleanupName))));
+          events(pollPrerequest(step.waitSeconds), pollTest(name, captureModelAssertLines(jsName, step.prefix, step.varName, step.otherVarName), cleanupName))));
         break;
       }
       case "assertModelDetails": {
@@ -330,6 +347,8 @@ function scenariosFor(provider) {
   // Collection variable holding the live model captured for the blacklist
   // re-gate scenario; unique per provider so suites never cross-read.
   const BL_VAR = `bl_target_${p}`;
+  // A second live model captured alongside it, which must survive the blacklist.
+  const BL_KEEP_VAR = `bl_keep_${p}`;
 
   return [
     {
@@ -384,22 +403,26 @@ function scenariosFor(provider) {
     {
       id: `${p}-delete-provider`,
       title: `Deleting provider removes it from the catalog (${p})`,
-      description: "Removing the provider drops all of its models from the catalog read endpoints.",
+      description: "Removing the provider drops all of its models from the catalog read endpoints, /api/models and /api/models/details.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [MODEL_A] })] },
         { type: "assertModels", subset: [MODEL_A], waitSeconds: 2, label: "model present before delete" },
+        { type: "assertModelDetails", subset: [MODEL_A], waitSeconds: 2, label: "details list the model before delete" },
         { type: "deleteProvider" },
         { type: "assertModels", empty: true, waitSeconds: 1, label: "no models after provider delete" },
+        { type: "assertModelDetails", empty: true, waitSeconds: 1, label: "no model details after provider delete" },
         { type: "cleanup" },
       ],
     },
     {
       id: `${p}-alias-resolution`,
       title: `Alias resolves to underlying model at inference (${p})`,
-      description: "A key alias routes an inference request to the underlying wire model rather than being rejected.",
+      description:
+        "A key alias routes an inference request to the underlying wire model rather than being rejected. The " +
+        "inference request is sent once, after a catalog read lists the alias itself.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: [ALIAS, INFERENCE_MODEL], aliases: { [ALIAS]: INFERENCE_MODEL } })] },
-        { type: "assertModels", subset: [INFERENCE_MODEL], waitSeconds: 2, label: "aliased key model present" },
+        { type: "assertModels", subset: [ALIAS, INFERENCE_MODEL], waitSeconds: 2, label: "alias and aliased key model present" },
         { type: "assertInference", requestModel: ALIAS, expectResolved: INFERENCE_MODEL, label: "alias resolves to underlying model" },
         { type: "cleanup" },
       ],
@@ -409,13 +432,14 @@ function scenariosFor(provider) {
       title: `Blacklisting a model re-gates a wildcard catalog (${p})`,
       description:
         "A wildcard key surfaces the upstream's live model list; adding one of those models to the key's " +
-        "blacklist drops it from the catalog while the rest of the list stays. The target model is captured " +
-        "from the live list at run time because some upstreams only report dated ids.",
+        "blacklist drops it from the catalog while the rest of the list stays. The target model, and a second " +
+        "live model that must survive, are captured from the live list at run time because some upstreams only " +
+        "report dated ids.",
       steps: [
         { type: "addProvider", keys: [key({ id: "k1", models: ["*"] })] },
-        { type: "captureModel", prefix: MODEL_A, varName: BL_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" },
+        { type: "captureModel", prefix: MODEL_A, varName: BL_VAR, otherVarName: BL_KEEP_VAR, waitSeconds: 2, label: "wildcard catalog serves live models" },
         { type: "updateKey", key: key({ id: "k1", models: ["*"], blacklisted: [`{{${BL_VAR}}}`] }) },
-        { type: "assertModels", absentVars: [BL_VAR], nonEmpty: true, waitSeconds: 2, label: "blacklisted model gated out, catalog still populated" },
+        { type: "assertModels", absentVars: [BL_VAR], presentVars: [BL_KEEP_VAR], waitSeconds: 2, label: "blacklisted model gated out, the other captured model stays" },
         { type: "cleanup" },
       ],
     },
