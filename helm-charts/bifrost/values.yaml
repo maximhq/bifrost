@@ -392,6 +392,7 @@ bifrost:
   #   provider: "openai"                  # Required when enabled
   #   model: "gpt-4o-mini"                # Required when enabled
   #   apiKeyId: ""                        # Pin to one of the provider's key IDs; omit to load-balance
+  #   virtualKeyId: ""                    # Virtual key for callers with no user identity (local admin, no IdP); "" clears it
   #   additionalModels:                   # Other models the chat panel can switch to (max 20)
   #     - provider: "anthropic"
   #       model: "claude-3-5-haiku"
@@ -610,6 +611,7 @@ bifrost:
   #     ca_cert_pem: ""               # PEM-encoded CA cert for SSL-intercepting proxies
   #   send_back_raw_response: false      # Include raw response in BifrostResponse
   #   store_raw_request_response: false  # Capture raw payloads for plugins only; not returned to client
+  #   raw_request_response_mode: "all"   # all | errors_only (only requests that reached the provider and failed)
   #   ignore_provider_cost: false        # Ignore provider-reported usage.cost; price from Bifrost's model pricing and overrides
   #
   # anthropic:
@@ -1377,6 +1379,7 @@ bifrost:
       #   rate_limit_id: "rate-limit-1"
       #   send_back_raw_request: false
       #   send_back_raw_response: false
+      #   raw_request_response_mode: "all"  # all | errors_only (only failed provider requests)
     # Projects: what a project allows, what it may spend, and how that is divided between its
     # members. Members themselves are added from the dashboard or the API, not here.
     # Requests select one with the x-bf-project-name header.
@@ -2379,6 +2382,7 @@ storage:
     # while the DB keeps only lightweight index data for fast analytics.
     objectStorage:
       enabled: false
+      # id: "us-east-1"  # Names this store on log rows (object_store_id); required with objectStoragePeers
       # type: s3        # Options: s3, gcs, azure
       # bucket: ""      # Bucket name, or Azure Blob container name
       # prefix: bifrost # Key prefix for stored objects
@@ -2404,6 +2408,16 @@ storage:
       # connectionString: "env.AZURE_STORAGE_CONNECTION_STRING" # Alternative; omit endpoint
       # existingSecret: "bifrost-azure-storage" # Alternative to inline connectionString; omit endpoint
       # connectionStringKey: "connection-string" # Secret key (defaults to connection-string)
+
+    # Other regions' object stores sharing this logs database, in config.json form (snake_case, same
+    # fields as object_storage plus a required id). Read and delete only; this node never writes to
+    # them. Needs objectStorage.enabled with an id. existingSecret is not supported; use env.VAR.
+    # objectStoragePeers:
+    #   - id: "eu-west-1"
+    #     type: s3
+    #     bucket: "bifrost-logs-eu"
+    #     region: eu-west-1
+    #     role_arn: "arn:aws:iam::123456789012:role/bifrost-logs-eu-read-delete"
 
 # PostgreSQL configuration (when any store uses postgres)
 postgresql:

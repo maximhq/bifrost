@@ -388,6 +388,8 @@ false
 {{- if .provider }}{{- $_ := set $warp "provider" .provider }}{{- end }}
 {{- if .model }}{{- $_ := set $warp "model" .model }}{{- end }}
 {{- if .apiKeyId }}{{- $_ := set $warp "api_key_id" .apiKeyId }}{{- end }}
+{{- /* An empty string clears the stored key, so render it whenever set. */ -}}
+{{- if hasKey . "virtualKeyId" }}{{- $_ := set $warp "virtual_key_id" .virtualKeyId }}{{- end }}
 {{- if hasKey . "additionalModels" }}
 {{- $models := list }}
 {{- range .additionalModels }}
@@ -1404,6 +1406,9 @@ false
 {{- if and .Values.storage.logsStore.objectStorage .Values.storage.logsStore.objectStorage.enabled }}
 {{- $os := .Values.storage.logsStore.objectStorage }}
 {{- $osConfig := dict "type" $os.type "bucket" $os.bucket }}
+{{- if $os.id }}
+{{- $_ := set $osConfig "id" $os.id }}
+{{- end }}
 {{- if $os.prefix }}
 {{- $_ := set $osConfig "prefix" $os.prefix }}
 {{- end }}
@@ -1473,6 +1478,14 @@ false
 {{- end }}
 {{- end }}
 {{- $_ := set (index $config "logs_store") "object_storage" $osConfig }}
+{{- if .Values.storage.logsStore.objectStoragePeers }}
+{{- if not $os.id }}
+{{- fail "ERROR: storage.logsStore.objectStorage.id is required when storage.logsStore.objectStoragePeers is set, so log rows can name the store that holds their payload." }}
+{{- end }}
+{{- $_ := set (index $config "logs_store") "object_storage_peers" .Values.storage.logsStore.objectStoragePeers }}
+{{- end }}
+{{- else if .Values.storage.logsStore.objectStoragePeers }}
+{{- fail "ERROR: storage.logsStore.objectStoragePeers requires storage.logsStore.objectStorage.enabled: true with an id." }}
 {{- end }}
 {{- if .Values.storage.logsStore.objectStorageExcludeFields }}
 {{- $_ := set (index $config "logs_store") "object_storage_exclude_fields" .Values.storage.logsStore.objectStorageExcludeFields }}
