@@ -146,6 +146,8 @@ const chatSystem = (system, prompt, extra = {}) => ({
 });
 const chatMessages = (messages, extra = {}) => ({ model: MODEL, messages, max_tokens: 8, temperature: 0, ...extra });
 const chatStream = (prompt, extra = {}) => chat(prompt, { max_tokens: 12, stream: true, ...extra });
+// A chat body for the OpenAI SDK route, which takes the model without its provider prefix.
+const sdkChat = (prompt, extra = {}) => chat(prompt, { model: "gpt-4o-mini", ...(extra.stream ? { max_tokens: 12 } : {}), ...extra });
 const responses = (input, extra = {}) => ({ model: MODEL, input, max_output_tokens: 16, temperature: 0, ...extra });
 const text = (prompt, extra = {}) => ({ model: TEXT_MODEL, prompt, max_tokens: 8, temperature: 0, ...extra });
 const embedding = (input, extra = {}) => ({ model: `openai/${EMBED_MODEL}`, input, ...extra });
@@ -208,11 +210,11 @@ const TIME = fn("get_time", "Get the current local time for a city.", { city: { 
 const FORECAST = fn("get_forecast", "Get the current weather for a city.", { city: { type: "string" } });
 const FORCE_WEATHER = { type: "function", function: { name: "get_weather" } };
 // A chat tool in the shape the Responses API declares it.
-// A Responses text.format that asks for {"word": "..."}; name and strict are part of the cache key.
-const wordFormat = (name, strict = true) => ({
-  format: { type: "json_schema", name, strict, schema: { type: "object", properties: { word: { type: "string" } }, required: ["word"], additionalProperties: false } },
-});
 const responsesTool = (tool) => ({ type: "function", ...tool.function });
+// A Responses text.format that asks for {"<field>": "..."}; name, strict and the schema are part of the cache key.
+const wordFormat = (name, strict = true, field = "word") => ({
+  format: { type: "json_schema", name, strict, schema: { type: "object", properties: { [field]: { type: "string" } }, required: [field], additionalProperties: false } },
+});
 
 // --------------------------------------------------------------------------- //
 // Item builders
@@ -486,6 +488,7 @@ function folderD() {
   const three = four.slice(1);
   const tools = (list, choice = "none") => chat("D19: what is the weather in Paris?", { tools: list, tool_choice: choice });
   const forced = (extra = {}) => chat("What is the weather in Paris right now?", { tools: [WEATHER], tool_choice: FORCE_WEATHER, max_tokens: 20, ...extra });
+  const d26 = (extra = {}) => chat("D26: reply with one word: ready.", { tools: [WEATHER], tool_choice: "none", ...extra });
 
   return folder("D: direct cache on chat completions", [
     putPlugin("D baseline", DIRECT()),
@@ -591,18 +594,24 @@ function folderD() {
     infer("D23 unknown model: B is still an error", "chat", chat("D23: reply.", { model: "openai/gpt-scw-does-not-exist" }), [H.key("d23")], { status: "4xx", outcome: "none" }, { wait: 2 }),
     infer("D24 input_tokens is not cached", "inputTokens", { model: MODEL, input: "D24: hello there" }, [H.key("d24")], { outcome: "none" }),
     // D26: a field Bifrost does not know lands in extra params, which sit under their own key in
-    // the cache identity. It still keeps entries apart, and a field named like a key the plugin
-    // derives (tools_hash) is just another extra param.
-    write("D26 write without extra params", "chat", chat("D26: reply with one word: ready."), [H.key("d26")], { save: "d26" }),
-    hit("D26 the same request hits", "chat", chat("D26: reply with one word: ready."), [H.key("d26")], { same: "d26" }),
-    write("D26 an extra param writes its own entry", "chat", chat("D26: reply with one word: ready.", { scw_extra: "a" }), [H.key("d26")], { save: "d26a", distinct: ["d26"] }),
-    hit("D26 the same extra param hits its entry", "chat", chat("D26: reply with one word: ready.", { scw_extra: "a" }), [H.key("d26")], { same: "d26a" }),
-    miss("D26 another extra param value misses", "chat", chat("D26: reply with one word: ready.", { scw_extra: "b" }), [H.key("d26")], { distinct: ["d26", "d26a"] }),
-    miss("D26 an extra param named tools_hash misses", "chat", chat("D26: reply with one word: ready.", { tools_hash: "0" }), [H.key("d26")], { distinct: ["d26", "d26a"] }),
-    // D27: n on a chat stream keeps entries apart like it does on a plain request (D17).
-    write("D27 chat stream write", "chat", chatStream("D27: reply with one word: ready."), [H.key("d27")], { save: "d27", stream: { finalOnly: true } }),
-    hit("D27 the same stream hits", "chat", chatStream("D27: reply with one word: ready."), [H.key("d27")], { same: "d27", stream: { finalOnly: true } }),
-    miss("D27 the stream with n changed misses", "chat", chatStream("D27: reply with one word: ready.", { n: 2 }), [H.key("d27")], { distinct: ["d27"] }),
+    // the cache identity. It still keeps entries apart. The requests offer a tool, so the plugin
+    // derives a tools_hash, and an extra param named tools_hash next to it must not be overwritten
+    // by the derived value and fold into the entry without it.
+    write("D26 write with a tool and no extra params", "chat", d26(), [H.key("d26")], { save: "d26" }),
+    hit("D26 the same request hits", "chat", d26(), [H.key("d26")], { same: "d26" }),
+    write("D26 an extra param writes its own entry", "chat", d26({ scw_extra: "a" }), [H.key("d26")], { save: "d26a", distinct: ["d26"] }),
+    hit("D26 the same extra param hits its entry", "chat", d26({ scw_extra: "a" }), [H.key("d26")], { same: "d26a" }),
+    miss("D26 another extra param value misses", "chat", d26({ scw_extra: "b" }), [H.key("d26")], { distinct: ["d26", "d26a"] }),
+    miss("D26 an extra param named tools_hash next to the same tool misses", "chat", d26({ tools_hash: "0" }), [H.key("d26")], { distinct: ["d26", "d26a"] }),
+    // D27: n on the OpenAI SDK route, streamed and not. That route decodes n into the typed field
+    // only (its extra params come from extra_params alone), so these rows miss only because the
+    // typed n is part of the key. On /v1, n also lands in extra params (D17).
+    write("D27 OpenAI SDK route write", "openai", sdkChat("D27: reply with one word: ready.", { n: 1 }), [H.key("d27")], { save: "d27" }),
+    hit("D27 the same request hits", "openai", sdkChat("D27: reply with one word: ready.", { n: 1 }), [H.key("d27")], { same: "d27" }),
+    miss("D27 n changed misses", "openai", sdkChat("D27: reply with one word: ready.", { n: 2 }), [H.key("d27")], { distinct: ["d27"] }),
+    write("D27 OpenAI SDK route stream write", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { save: "d27s", stream: { finalOnly: true } }),
+    hit("D27 the same stream hits", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 1 }), [H.key("d27s")], { same: "d27s", stream: { finalOnly: true } }),
+    miss("D27 the stream with n changed misses", "openai", sdkChat("D27 stream: reply with one word: ready.", { stream: true, n: 2 }), [H.key("d27s")], { distinct: ["d27s"] }),
     putPlugin("D cleanup: direct baseline", DIRECT()),
   ]);
 }
@@ -684,6 +693,7 @@ function folderX() {
     hit("X13 the same json_schema format hits", "responses", responses("X13: reply with one word: ready.", { text: wordFormat("scw_word") }), [H.key("x13")], { same: "x13s" }),
     miss("X13 another schema name misses", "responses", responses("X13: reply with one word: ready.", { text: wordFormat("scw_other") }), [H.key("x13")], { distinct: ["x13", "x13s"] }),
     miss("X13 strict false misses", "responses", responses("X13: reply with one word: ready.", { text: wordFormat("scw_word", false) }), [H.key("x13")], { distinct: ["x13", "x13s"] }),
+    miss("X13 another schema body misses", "responses", responses("X13: reply with one word: ready.", { text: wordFormat("scw_word", true, "answer") }), [H.key("x13")], { distinct: ["x13", "x13s"] }),
     write("X13 responses stream write with a json_schema format", "responses", responses("X13 stream: reply with one word: ready.", { stream: true, text: wordFormat("scw_word") }), [H.key("x13t")], {
       save: "x13t",
       stream: { finalOnly: true, save: "x13t" },
@@ -1234,6 +1244,33 @@ function folderS() {
     write("S32 responses write with a json_schema format", "responses", responses(p1.canonical, { text: wordFormat("scw_word") }), [H.key("s32")], { save: "s32", ...embedded }),
     hit("S32 the paraphrase with the same format is a semantic hit", "responses", responses(p1.paraphrase, { text: wordFormat("scw_word") }), [H.key("s32")], semanticHit("s32")),
     miss("S32 the paraphrase with another format misses", "responses", responses(p1.paraphrase, { text: wordFormat("scw_other") }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
+    miss("S32 the paraphrase with another schema body misses", "responses", responses(p1.paraphrase, { text: wordFormat("scw_word", true, "answer") }), [H.key("s32")], { distinct: ["s32"], ...embedded }),
+    // S33: the same on a Responses stream.
+    write("S33 responses stream write with a json_schema format", "responses", responses(p2.canonical, { stream: true, text: wordFormat("scw_word") }), [H.key("s33")], {
+      save: "s33",
+      ...embedded,
+      stream: { finalOnly: true, save: "s33" },
+    }),
+    hit("S33 the paraphrase stream with the same format is a semantic hit", "responses", responses(p2.paraphrase, { stream: true, text: wordFormat("scw_word") }), [H.key("s33")], {
+      ...semanticHit("s33"),
+      stream: { finalOnly: true, sameCount: "s33" },
+    }),
+    miss("S33 the paraphrase stream with another schema body misses", "responses", responses(p2.paraphrase, { stream: true, text: wordFormat("scw_word", true, "answer") }), [H.key("s33")], { distinct: ["s33"], ...embedded }),
+    // S34: n in semantic mode, on the OpenAI SDK route where n is only the typed field (D27),
+    // streamed and not. The paraphrase with the same n is a semantic hit; with n changed it misses.
+    write("S34 OpenAI SDK route write", "openai", sdkChat(p5.canonical, { n: 1 }), [H.key("s34")], { save: "s34", ...embedded }),
+    hit("S34 the paraphrase with the same n is a semantic hit", "openai", sdkChat(p5.paraphrase, { n: 1 }), [H.key("s34")], semanticHit("s34")),
+    miss("S34 the paraphrase with n changed misses", "openai", sdkChat(p5.paraphrase, { n: 2 }), [H.key("s34")], { distinct: ["s34"], ...embedded }),
+    write("S34 OpenAI SDK route stream write", "openai", sdkChat(p5.canonical, { stream: true, n: 1 }), [H.key("s34s")], {
+      save: "s34s",
+      ...embedded,
+      stream: { finalOnly: true, save: "s34s" },
+    }),
+    hit("S34 the paraphrase stream with the same n is a semantic hit", "openai", sdkChat(p5.paraphrase, { stream: true, n: 1 }), [H.key("s34s")], {
+      ...semanticHit("s34s"),
+      stream: { finalOnly: true, sameCount: "s34s" },
+    }),
+    miss("S34 the paraphrase stream with n changed misses", "openai", sdkChat(p5.paraphrase, { stream: true, n: 2 }), [H.key("s34s")], { distinct: ["s34s"], ...embedded }),
     putPlugin("S cleanup: semantic baseline", SEMANTIC()),
   ]);
 }
