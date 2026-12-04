@@ -392397,7 +392397,7 @@
                   "var body;",
                   "try { body = pm.response.json(); } catch (e) { throw new Error('reply is not JSON: ' + pm.response.text()); }",
                   "pm.test('status is 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
-                  "pm.test('one vector of the asked dimension', function () { pm.expect(body.data, pm.response.text()).to.have.lengthOf(1); pm.expect(body.data[0].embedding, pm.response.text()).to.have.lengthOf(256); });",
+                  "pm.test('one vector of the asked dimension', function () { pm.expect(body.data, pm.response.text()).to.have.lengthOf(1); pm.expect(body.data[0].embedding, pm.response.text()).to.have.lengthOf(256); body.data[0].embedding.forEach(function (x) { pm.expect(x, pm.response.text()).to.be.a('number'); }); });",
                   "pm.test('usage reports billed tokens', function () { pm.expect(body.usage, pm.response.text()).to.be.an('object'); pm.expect(body.usage.total_tokens, pm.response.text()).to.be.above(0); });"
                 ]
               }
@@ -392480,7 +392480,7 @@
                   "var body;",
                   "try { body = pm.response.json(); } catch (e) { throw new Error('reply is not JSON: ' + pm.response.text()); }",
                   "pm.test('status is 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
-                  "pm.test('one flat vector of the asked dimension and no chunks', function () { pm.expect(body.data, pm.response.text()).to.have.lengthOf(1); pm.expect(body.data[0].embedding, pm.response.text()).to.have.lengthOf(512); pm.expect(body.data[0].embedding[0], pm.response.text()).to.be.a('number'); pm.expect(body.data[0]).to.not.have.property('chunks'); });",
+                  "pm.test('one flat vector of the asked dimension and no chunks', function () { pm.expect(body.data, pm.response.text()).to.have.lengthOf(1); pm.expect(body.data[0].embedding, pm.response.text()).to.have.lengthOf(512); body.data[0].embedding.forEach(function (x) { pm.expect(x, pm.response.text()).to.be.a('number'); }); pm.expect(body.data[0]).to.not.have.property('chunks'); });",
                   "pm.test('usage reports billed tokens', function () { pm.expect(body.usage, pm.response.text()).to.be.an('object'); pm.expect(body.usage.total_tokens, pm.response.text()).to.be.above(0); });"
                 ]
               }
@@ -392521,7 +392521,7 @@
                   "var body;",
                   "try { body = pm.response.json(); } catch (e) { throw new Error('reply is not JSON: ' + pm.response.text()); }",
                   "pm.test('status is 200', function () { pm.expect(pm.response.code, 'failed: ' + pm.response.text()).to.equal(200); });",
-                  "pm.test('one vector for the interleaved input', function () { pm.expect(body.data, pm.response.text()).to.have.lengthOf(1); pm.expect(body.data[0].embedding, pm.response.text()).to.have.lengthOf(1024); });",
+                  "pm.test('one vector for the interleaved input', function () { pm.expect(body.data, pm.response.text()).to.have.lengthOf(1); pm.expect(body.data[0].embedding, pm.response.text()).to.have.lengthOf(1024); body.data[0].embedding.forEach(function (x) { pm.expect(x, pm.response.text()).to.be.a('number'); }); });",
                   "pm.test('usage reports billed tokens', function () { pm.expect(body.usage, pm.response.text()).to.be.an('object'); pm.expect(body.usage.total_tokens, pm.response.text()).to.be.above(0); });"
                 ]
               }

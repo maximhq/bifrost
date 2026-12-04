@@ -827,7 +827,7 @@ test.describe("Providers", () => {
       };
       const saved = provider.keys.find((k) => k.name === keyName);
       expect(saved, "saved key must be listed").toBeTruthy();
-      expect(saved?.value?.value, "the stored secret must come back masked").not.toBe("e2e-voyage-api-key");
+      expect(saved?.value?.value, "the stored secret must come back masked").not.toContain("e2e-voyage-api-key");
     });
   });
 

@@ -235,6 +235,29 @@ func TestChunkedDocumentsRefusedOnFlatVectorRoutes(t *testing.T) {
 	}
 }
 
+// A streamed large-payload body skips the request converter, so the rerank model check must not
+// live only there: an embedding model sent to /v1/rerank is refused before anything is sent.
+func TestRerankModelIsCheckedUnderLargePayloadPassthrough(t *testing.T) {
+	t.Parallel()
+	s := newStub(t, http.StatusOK, `{}`)
+	c := ctx()
+	c.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
+	c.SetValue(schemas.BifrostContextKeyLargePayloadReader, strings.NewReader(`{"query":"q"}`))
+	_, bifrostErr := s.provider(t).Rerank(c, testKey, &schemas.BifrostRerankRequest{Provider: schemas.Voyage, Model: "voyage-4", Query: "q", Documents: []schemas.RerankDocument{{Text: "a"}}})
+	if bifrostErr == nil {
+		t.Fatal("want a refusal for an embedding model on rerank, got success")
+	}
+	if bifrostErr.StatusCode == nil || *bifrostErr.StatusCode != http.StatusBadRequest {
+		t.Errorf("status = %v, want 400", bifrostErr.StatusCode)
+	}
+	if msg := bifrostErr.Error.Message; !strings.Contains(msg, "not a rerank model") {
+		t.Errorf("message %q does not name the problem", msg)
+	}
+	if n := s.hits.Load(); n != 0 {
+		t.Errorf("%d request(s) reached the API; the refusal must come first", n)
+	}
+}
+
 // Voyage's auto-chunking accepts one string per document and document input_type only; sending a
 // nested list or a query with it is a 400 from the API, so the body shape is part of the contract.
 func TestContextualizedRequestShape(t *testing.T) {

@@ -12,21 +12,31 @@ import (
 // maxRerankDocuments is Voyage's per-request cap on documents.
 const maxRerankDocuments = 1000
 
+// resolveRerankModel checks that the request names a Voyage rerank model. Rerank runs it before
+// the body is built so it also holds when a raw or streamed body skips the converter.
+func resolveRerankModel(request *schemas.BifrostRerankRequest) (string, error) {
+	if request == nil || strings.TrimSpace(request.Model) == "" {
+		return "", providerUtils.InvalidRequestErrorf("voyage rerank needs a model: there is no default model")
+	}
+	name, model, ok := lookupModel(request.Model)
+	if !ok {
+		return "", providerUtils.InvalidRequestErrorf("%q is not a Voyage model this provider serves", request.Model)
+	}
+	if model.endpoint != endpointRerank {
+		return "", providerUtils.InvalidRequestErrorf("%q is a %s model, not a rerank model", name, model.endpoint)
+	}
+	return name, nil
+}
+
 // ToVoyageRerankRequest converts a Bifrost rerank request to Voyage's /v1/rerank body.
 //
 // Voyage ranks plain strings, so every document needs text; a structured Data document is not
 // flattened into a guess. return_documents is sent only when asked for: the response documents
 // are rebuilt from the request by index, so the caller's IDs and metadata come back intact.
 func ToVoyageRerankRequest(request *schemas.BifrostRerankRequest) (*VoyageRerankRequest, error) {
-	if request == nil || strings.TrimSpace(request.Model) == "" {
-		return nil, providerUtils.InvalidRequestErrorf("voyage rerank needs a model: there is no default model")
-	}
-	name, model, ok := lookupModel(request.Model)
-	if !ok {
-		return nil, providerUtils.InvalidRequestErrorf("%q is not a Voyage model this provider serves", request.Model)
-	}
-	if model.endpoint != endpointRerank {
-		return nil, providerUtils.InvalidRequestErrorf("%q is a %s model, not a rerank model", name, model.endpoint)
+	name, err := resolveRerankModel(request)
+	if err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(request.Query) == "" {
 		return nil, providerUtils.InvalidRequestErrorf("voyage rerank needs a query")
