@@ -1,7 +1,7 @@
 /**
- * The condition builder for a model router's routing: the routing rules'
- * builder fields and operators, less complexity_tier, which the router
- * decides only once it has taken the request.
+ * The condition builder for a model router's routing: the routing builder
+ * fields and operators, less complexity_tier, which the router decides only
+ * once it has taken the request.
  */
 
 import { CELBuilderMode, CELRuleBuilder as BaseCELRuleBuilder } from "@/components/ui/custom/celBuilder";

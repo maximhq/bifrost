@@ -19,7 +19,7 @@ import {
 	SELF_HOSTED_DECISION_MODELS,
 	TIER_PHRASE_LIST_DEFINITIONS,
 	type ModelRouterMode,
-} from "@/lib/types/complexityRouter";
+} from "@/lib/types/modelRouters";
 import type { ModelProvider } from "@/lib/types/config";
 import { cn } from "@/lib/utils";
 import { clefModelFromProvider, isDecisionProvider } from "@/lib/utils/decisionModelProviders";
@@ -59,8 +59,8 @@ import {
 } from "./classifierFormSchema";
 import { FieldLabel, InfoTip, SectionHeading } from "./formPrimitives";
 
-// The classifier editor's sections, used by the Complexity Router page and by
-// model routers. Each binds to its page's single form.
+// The classifier editor's sections for a model router. Each binds to its
+// page's single form.
 
 // The three tier lists sit side by side, so each is a fixed-height scroll
 // container rather than a fixed number of phrases: phrases wrap to different
@@ -918,22 +918,11 @@ const CLASSIFIER_ICONS: Record<Classifier, typeof Scale> = { decision: Scale, se
 // ClassifierChoice is the one decision everything else depends on, so each
 // option is an explained card rather than an entry in a dropdown. Anything a
 // choice still needs is reported once, below the cards, after it is picked.
-// The llm classifier is offered only where it can be the primary one: on a
-// model router, not on the Complexity Router page.
-export function ClassifierChoice({
-	value,
-	onChange,
-	includeLlm = false,
-}: {
-	value: Classifier | undefined;
-	onChange: (value: Classifier) => void;
-	includeLlm?: boolean;
-}) {
+export function ClassifierChoice({ value, onChange }: { value: Classifier | undefined; onChange: (value: Classifier) => void }) {
 	const { t: tcpx } = useTranslation("models", { keyPrefix: "routing.complexityUi" });
-	const options = includeLlm ? CLASSIFIER_OPTIONS : CLASSIFIER_OPTIONS.filter((option) => option.value !== "llm");
 	return (
-		<div role="radiogroup" aria-label={tcpx("stepClassifier")} className={cn("grid gap-3 sm:grid-cols-2", includeLlm && "lg:grid-cols-3")}>
-			{options.map((option) => {
+		<div role="radiogroup" aria-label={tcpx("stepClassifier")} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+			{CLASSIFIER_OPTIONS.map((option) => {
 				const selected = option.value === value;
 				const Icon = CLASSIFIER_ICONS[option.value];
 				return (

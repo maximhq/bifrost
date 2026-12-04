@@ -10,40 +10,10 @@ import (
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/livestore"
 	"github.com/maximhq/bifrost/plugins/routing/complexity"
-	"github.com/maximhq/bifrost/plugins/routing/rules"
 )
-
-func testEnabledSessionAnalyzerConfig() *complexity.AnalyzerConfig {
-	cfg := complexity.DefaultAnalyzerConfig()
-	cfg.Semantic = &configstore.ComplexitySemanticConfig{
-		Provider:       schemas.OpenAI,
-		EmbeddingModel: "text-embedding-3-small",
-	}
-	cfg.Session = &configstore.ComplexitySessionConfig{Enabled: true}
-	return &cfg
-}
-
-func TestRoutingPluginRequiresSessionStoreForSessionMode(t *testing.T) {
-	logger := rules.NewMockLogger()
-	ruleStore, err := rules.NewTestRules(context.Background(), t.TempDir(), logger)
-	require.NoError(t, err)
-	t.Cleanup(ruleStore.Close)
-
-	plugin, err := InitFromStore(
-		context.Background(),
-		&Config{ComplexityAnalyzerConfig: testEnabledSessionAnalyzerConfig()},
-		logger,
-		nil,
-		ruleStore.Store,
-		NewMockGovernance(),
-	)
-	require.ErrorContains(t, err, "requires a session store")
-	require.Nil(t, plugin)
-}
 
 // stringTableForTest returns a table of strings that keeps write times, on a new live store.
 func stringTableForTest(t testing.TB) *livestore.Table[string, string] {
@@ -216,23 +186,26 @@ func TestComplexitySessionKeyScopesByIdentityAndHidesIt(t *testing.T) {
 		return ctx
 	}
 
-	base := complexitySessionKey(attributed(sessionID, "vk-1", "user-1"))
+	base := complexitySessionKeyFor(attributed(sessionID, "vk-1", "user-1"), "router-1")
 	require.True(t, strings.HasPrefix(base, "session:v2:complexity:"))
 	require.NotContains(t, base, sessionID)
 	require.NotContains(t, base, "user-1")
 	require.NotContains(t, base, "vk-1")
-	require.Equal(t, base, complexitySessionKey(attributed(sessionID, "vk-1", "user-1")))
+	require.Equal(t, base, complexitySessionKeyFor(attributed(sessionID, "vk-1", "user-1"), "router-1"))
 
-	require.NotEqual(t, base, complexitySessionKey(attributed(sessionID, "vk-2", "user-1")))
-	require.NotEqual(t, base, complexitySessionKey(attributed(sessionID, "vk-1", "user-2")))
-	require.NotEqual(t, base, complexitySessionKey(attributed("another-session", "vk-1", "user-1")))
+	require.NotEqual(t, base, complexitySessionKeyFor(attributed(sessionID, "vk-2", "user-1"), "router-1"))
+	require.NotEqual(t, base, complexitySessionKeyFor(attributed(sessionID, "vk-1", "user-2"), "router-1"))
+	require.NotEqual(t, base, complexitySessionKeyFor(attributed("another-session", "vk-1", "user-1"), "router-1"))
 
 	// A request nothing governs keys under the deployment, apart from any caller's scope.
 	ungoverned := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ungoverned.SetValue(schemas.BifrostContextKeySessionID, sessionID)
-	require.NotEqual(t, base, complexitySessionKey(ungoverned))
+	require.NotEqual(t, base, complexitySessionKeyFor(ungoverned, "router-1"))
 }
 
+// TestComplexityStateKeysScopeSubagents pins that each subagent keeps its own
+// session and continuation state within a router, while the session's main
+// conversation keys under the session alone.
 func TestComplexityStateKeysScopeSubagents(t *testing.T) {
 	withHeaders := func(headers map[string]string) *schemas.BifrostContext {
 		ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
@@ -241,28 +214,32 @@ func TestComplexityStateKeysScopeSubagents(t *testing.T) {
 		return ctx
 	}
 
+	const router = "support"
 	parent := withHeaders(nil)
-	// The main conversation keeps the keys it had before agents were told apart.
-	require.Equal(t, bifrost.SessionStateKey(parent, complexitySessionKind), complexitySessionKey(parent))
-	require.Equal(t, bifrost.SessionStateKey(parent, complexityTurnTierKind), complexityTurnTierKey(parent))
+	// The main conversation adds no agent part to its keys.
+	require.Equal(t, bifrost.SessionStateKey(parent, complexityRouterKind(complexitySessionKind, router)), complexitySessionKeyFor(parent, router))
+	require.Equal(t, bifrost.SessionStateKey(parent, complexityRouterKind(complexityTurnTierKind, router)), complexityTurnTierKeyFor(parent, router))
 	// A Codex root thread names itself but no parent, so it is the main conversation.
-	require.Equal(t, complexitySessionKey(parent), complexitySessionKey(withHeaders(map[string]string{"thread-id": "root"})))
+	require.Equal(t, complexitySessionKeyFor(parent, router), complexitySessionKeyFor(withHeaders(map[string]string{"thread-id": "root"}), router))
 
 	agents := []*schemas.BifrostContext{
 		withHeaders(map[string]string{"x-claude-code-agent-id": "agent-a"}),
 		withHeaders(map[string]string{"x-claude-code-agent-id": "agent-b"}),
 		withHeaders(map[string]string{"x-codex-parent-thread-id": "root", "thread-id": "child"}),
 	}
-	seen := map[string]bool{complexitySessionKey(parent): true, complexityTurnTierKey(parent): true}
+	seen := map[string]bool{complexitySessionKeyFor(parent, router): true, complexityTurnTierKeyFor(parent, router): true}
 	for _, agent := range agents {
-		for _, key := range []string{complexitySessionKey(agent), complexityTurnTierKey(agent)} {
+		for _, key := range []string{complexitySessionKeyFor(agent, router), complexityTurnTierKeyFor(agent, router)} {
 			require.False(t, seen[key], "each agent keeps its own complexity state")
 			seen[key] = true
 		}
 	}
-	require.Equal(t, complexitySessionKey(agents[0]), complexitySessionKey(withHeaders(map[string]string{"x-claude-code-agent-id": "agent-a"})))
+	require.Equal(t, complexitySessionKeyFor(agents[0], router), complexitySessionKeyFor(withHeaders(map[string]string{"x-claude-code-agent-id": "agent-a"}), router))
 }
 
+// TestPublishLocalSessionFallbackPreservesProposalEvidence pins that a router
+// keeping its prior tier after a session store failure logs what its
+// classifier proposed, with the evidence behind it.
 func TestPublishLocalSessionFallbackPreservesProposalEvidence(t *testing.T) {
 	score := 0.826
 	proposal := complexityProposal{
@@ -274,7 +251,7 @@ func TestPublishLocalSessionFallbackPreservesProposalEvidence(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 
 	plugin := &RoutingPlugin{}
-	result := plugin.publishLocalSessionFallback(ctx, plugin.complexityRuntime(), complexity.TierMedium, true, proposal)
+	result := plugin.publishLocalSessionFallback(ctx, &modelRouterRuntime{id: "support"}, complexity.TierMedium, true, proposal)
 
 	require.Equal(t, complexity.TierMedium, result.Tier)
 	require.Equal(t, complexity.MechanismSession, ctx.Value(schemas.BifrostContextKeyGovernanceComplexityMechanism))

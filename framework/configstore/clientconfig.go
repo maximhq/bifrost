@@ -148,7 +148,7 @@ type ClientConfig struct {
 	EntityAccessProfileMode                 tables.EntityAccessProfileMode        `json:"entity_access_profile_mode,omitempty"`          // Enterprise: "union" (default) or "intersect" combination of team, business unit and customer access profiles with a caller's own access
 	HiddenRequestTypes                      []string                              `json:"hidden_request_types,omitempty"`                // Request types excluded from dashboard and log API reads; logs are still written
 	UsageEstimationTokenizers               []string                              `json:"usage_estimation_tokenizers,omitempty"`         // Embedded tokenizer families ("anthropic", "deepseek", "llama2", "llama3", "all") used to estimate a cancelled stream's usage; empty uses only o200k_base/cl100k_base
-	RoutingChainMaxDepth                    int                                   `json:"routing_chain_max_depth"`                       // Maximum depth for routing rule chain evaluation (default: 10)
+	RoutingChainMaxDepth                    int                                   `json:"routing_chain_max_depth"`                       // Maximum depth for chained model router evaluation (default: 10)
 	MCPExternalClientURL                    *schemas.SecretVar                    `json:"mcp_external_client_url,omitempty"`             // Public base URL used as redirect_uri when Bifrost acts as an OAuth client to upstream MCP servers. Supports env var syntax ("env.MY_VAR")
 	MCPClientMetadataURL                    *schemas.SecretVar                    `json:"mcp_client_metadata_url,omitempty"`             // Full URL where Bifrost's Client ID Metadata Document is hosted; empty serves it under mcp_external_client_url
 	SkillsExternalClientURL                 *schemas.SecretVar                    `json:"skills_external_client_url,omitempty"`          // Public base URL for Skills Repository marketplaces; empty disables marketplace serving
@@ -3089,10 +3089,10 @@ type GovernanceConfig struct {
 	RateLimits               []tables.TableRateLimit       `json:"rate_limits"`
 	ModelConfigs             []tables.TableModelConfig     `json:"model_configs"`
 	Providers                []tables.TableProvider        `json:"providers"`
-	RoutingRules             []tables.TableRoutingRule     `json:"routing_rules"`
+	RoutingRules             []tables.TableRoutingRule     `json:"routing_rules,omitempty"` // read from config.json only to refuse a file that declares rules; see the transport's refuseRemovedRoutingConfig
 	PricingOverrides         []tables.TablePricingOverride `json:"pricing_overrides,omitempty"`
 	AuthConfig               *AuthConfig                   `json:"auth_config,omitempty"`
-	ComplexityAnalyzerConfig *ComplexityAnalyzerConfig     `json:"complexity_analyzer_config,omitempty"`
+	ComplexityAnalyzerConfig *ComplexityAnalyzerConfig     `json:"complexity_analyzer_config,omitempty"` // read from config.json only to refuse a file that declares it
 }
 
 // MaxOpenAPIURLLength bounds the framework config's openapi_url, matching config.schema.json.

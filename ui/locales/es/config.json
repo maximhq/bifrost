@@ -480,7 +480,7 @@
 		"modelDiscoveryIntervalHelp": "Cuán a menudo la lista de modelos de cada proveedor es re-fetched en el fondo, por lo que los modelos que un proveedor comienza a servir se ponen a disposición sin reiniciar. Se establece a 0 para apagarlo y refrescarlo sólo desde la página de Proveedores.",
 		"modelDiscoveryOffHelp": "El descubrimiento de fondo está apagado. Las listas de modelos actualizan sólo al inicio, sobre cambios clave, y cuando se actualizan manualmente.",
 		"routingChainMaxDepth": "Cadena de rutina Max Depth",
-		"routingChainMaxDepthHelp": "Número máximo de evaluaciones de reglas de encadenamiento por solicitud. Evita bucles infinitos de definiciones de reglas circulares.",
+		"routingChainMaxDepthHelp": "Número máximo de veces que la elección de un enrutador de modelos encadenado se vuelve a enrutar por solicitud. Evita bucles entre enrutadores que se encadenan entre sí.",
 		"urlScheme": "URL debe comenzar conhttp://,https://,o archivo://",
 		"pricingSyncRequired": "El intervalo de sincronización de precios es necesario",
 		"pricingSyncMin": "El intervalo de sincronización debe ser de al menos 1 hora",
@@ -1061,11 +1061,35 @@
 		"quickStartGuide": "Guía de inicio rápido",
 		"readMore": "Leer más",
 		"items": {
-			"quickStart": ["Configuración del transporte HTTP", "Uso del paquete de Go", "Guía de Docker"],
-			"architecture": ["Visión general del sistema", "Flujo de solicitudes", "Modelo de concurrencia", "Decisiones de diseño"],
-			"usageGuides": ["Configuración de proveedores", "Administración de claves", "Manejo de errores", "Memoria y red"],
-			"contributing": ["Guía de contribución", "Cómo agregar proveedores", "Desarrollo de plugins", "Convenciones de código"],
-			"integrationExamples": ["Integración con OpenAI", "Integración con Anthropic", "Integración con GenAI", "Guías de migración"],
+			"quickStart": [
+				"Configuración del transporte HTTP",
+				"Uso del paquete de Go",
+				"Guía de Docker"
+			],
+			"architecture": [
+				"Visión general del sistema",
+				"Flujo de solicitudes",
+				"Modelo de concurrencia",
+				"Decisiones de diseño"
+			],
+			"usageGuides": [
+				"Configuración de proveedores",
+				"Administración de claves",
+				"Manejo de errores",
+				"Memoria y red"
+			],
+			"contributing": [
+				"Guía de contribución",
+				"Cómo agregar proveedores",
+				"Desarrollo de plugins",
+				"Convenciones de código"
+			],
+			"integrationExamples": [
+				"Integración con OpenAI",
+				"Integración con Anthropic",
+				"Integración con GenAI",
+				"Guías de migración"
+			],
 			"benchmarks": [
 				"Resultados de la prueba de 5K RPS",
 				"Métricas de rendimiento",
@@ -1079,14 +1103,14 @@
 			"title": "Herramientas de configuración",
 			"description": "Warp puede leer cómo está configurado Bifrost. Elige qué tipos de cambio puede hacer además; cada uno sigue esperando a que el usuario lo confirme.",
 			"reads": "Leer la configuración",
-			"readsHelp": "Proveedores, claves virtuales, equipos, presupuestos, reglas de enrutamiento y el resto.",
+			"readsHelp": "Proveedores, claves virtuales, equipos, presupuestos, enrutadores de modelos y el resto.",
 			"alwaysOn": "Siempre activo",
 			"size_one": "{{count}} herramienta · ~{{tokens}} tokens",
 			"size_other": "{{count}} herramientas · ~{{tokens}} tokens",
 			"kinds": {
 				"create": {
 					"label": "Crear",
-					"help": "Añadir claves virtuales, equipos, reglas de enrutamiento y más."
+					"help": "Añadir claves virtuales, equipos, enrutadores de modelos y más."
 				},
 				"update": {
 					"label": "Actualizar",
@@ -1109,7 +1133,7 @@
 		"mcpNotice": {
 			"title": "Warp ahora funciona a través del Bifrost MCP",
 			"intro": "Esto es lo que cambia y los ajustes que lo controlan.",
-			"changeReads": "Lee tu configuración: proveedores, claves virtuales, equipos, presupuestos, reglas de enrutamiento y más.",
+			"changeReads": "Lee tu configuración: proveedores, claves virtuales, equipos, presupuestos, enrutadores de modelos y más.",
 			"changeWrites": "Solo hace los cambios que un administrador permite en los ajustes de Warp, cada uno después de que el usuario lo confirme. De forma predeterminada solo lee.",
 			"changeAccess": "Usa los permisos de cada usuario y envía lo que lee al proveedor de modelos de Warp, sin los valores de las claves virtuales.",
 			"settingsHeading": "Tus ajustes",

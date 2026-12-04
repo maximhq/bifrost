@@ -7,7 +7,7 @@ import {
 	useGetComplexitySuggestionPagesInfiniteQuery,
 	useUpdateComplexitySuggestionStatusMutation,
 } from "@/lib/store/apis/governanceApi";
-import { DecisionTier, EditableKeywordConfig, Suggestion } from "@/lib/types/complexityRouter";
+import { DecisionTier, EditableKeywordConfig, Suggestion } from "@/lib/types/modelRouters";
 import { mergeSuggestionPages } from "@/lib/utils/suggestionPages";
 import { LoaderCircle, Sparkles, TriangleAlert } from "lucide-react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";

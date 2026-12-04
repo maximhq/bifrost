@@ -13,12 +13,12 @@ import {
 	useUpdateModelRouterMutation,
 } from "@/lib/store/apis/governanceApi";
 import { useGetAllKeysQuery, useGetProvidersQuery } from "@/lib/store/apis/providersApi";
-import { isConditionalRouter, MODEL_ROUTER_EMPTY_TARGETS, ModelRouter } from "@/lib/types/complexityRouter";
-import { RoutingRuleScope } from "@/lib/types/routingRules";
+import { isConditionalRouter, MODEL_ROUTER_EMPTY_TARGETS, ModelRouter } from "@/lib/types/modelRouters";
+import { RoutingScope } from "@/lib/types/routing";
 import { modelRouterSheetSchema, type ModelRouterSheetFormSchema } from "@/lib/types/schemas";
-import { validateRateLimitAndBudgetRules, validateRoutingRules } from "@/lib/utils/celConverterRouting";
-import { MAX_TTFT_TIMEOUT_MS, parseTTFTTimeoutInput, summarizeTargetsTTFT } from "@/lib/utils/routingRules";
-import { normalizeRoutingRuleGroupQuery } from "@/lib/utils/routingRuleGroupQuery";
+import { validateRateLimitAndBudgetRules, validateRoutingRegexes } from "@/lib/utils/celConverterRouting";
+import { MAX_TTFT_TIMEOUT_MS, parseTTFTTimeoutInput, summarizeTargetsTTFT } from "@/lib/utils/routing";
+import { normalizeRuleGroupQuery } from "@/lib/utils/ruleGroupQuery";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { LoaderCircle } from "lucide-react";
 import { type ReactNode, useCallback, useMemo, useState } from "react";
@@ -299,7 +299,7 @@ function ClassifierRouterSheet({ router, onClose, canUpdate, onSaved }: RouterSh
 	const [initialCondition] = useState<RouterCondition>(() => ({
 		mode: openedMode,
 		celExpression: opened.routing.cel_expression ?? "",
-		query: normalizeRoutingRuleGroupQuery(opened.routing.query),
+		query: normalizeRuleGroupQuery(opened.routing.query),
 	}));
 	const [baseline, setBaseline] = useState(opened);
 	const [baselineMode, setBaselineMode] = useState(openedMode);
@@ -347,7 +347,7 @@ function ClassifierRouterSheet({ router, onClose, canUpdate, onSaved }: RouterSh
 		// Builder-only checks read the visual query; a typed CEL expression is
 		// checked by the gateway on save.
 		if (condition.mode === "builder") {
-			const regexErrors = validateRoutingRules(condition.query);
+			const regexErrors = validateRoutingRegexes(condition.query);
 			if (regexErrors.length > 0) return void toast.error(t("routing.invalidRegex", { errors: regexErrors.join("\n") }));
 			const ruleErrors = validateRateLimitAndBudgetRules(condition.query);
 			if (ruleErrors.length > 0) return void toast.error(t("routing.invalidRuleConfig", { errors: ruleErrors.join("\n") }));
@@ -471,7 +471,7 @@ function ClassifierRouterSheet({ router, onClose, canUpdate, onSaved }: RouterSh
 					/>
 				</div>
 
-				{values.scope !== RoutingRuleScope.Global && (
+				{values.scope !== RoutingScope.Global && (
 					<FormField
 						control={form.control}
 						name="scope_id"

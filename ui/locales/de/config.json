@@ -480,7 +480,7 @@
 		"modelDiscoveryIntervalHelp": "Wie oft die Modellliste jedes Anbieters im Hintergrund neu abgerufen wird, damit Modelle, die ein Anbieter neu bereitstellt, ohne Neustart verfügbar werden. Auf 0 setzen, um dies zu deaktivieren und nur über die Seite „Anbieter“ zu aktualisieren.",
 		"modelDiscoveryOffHelp": "Hintergrunderkennung ist deaktiviert. Modelllisten werden nur beim Start, bei Schlüsseländerungen und bei manueller Aktualisierung aktualisiert.",
 		"routingChainMaxDepth": "Maximale Tiefe der Routing-Kette",
-		"routingChainMaxDepthHelp": "Maximale Anzahl verketteter Routing-Regel-Auswertungen pro Anfrage. Verhindert Endlosschleifen durch zirkuläre Regeldefinitionen.",
+		"routingChainMaxDepthHelp": "Maximale Anzahl, wie oft die Wahl eines verketteten Modell-Routers pro Anfrage erneut geroutet wird. Verhindert Schleifen zwischen Routern, die ineinander verketten.",
 		"urlScheme": "URL muss mit http://, https://, oder file:// beginnen",
 		"pricingSyncRequired": "Intervall für Preis-Synchronisierung ist erforderlich",
 		"pricingSyncMin": "Synchronisierungsintervall muss mindestens 1 Stunde betragen",
@@ -1103,14 +1103,14 @@
 			"title": "Konfigurationswerkzeuge",
 			"description": "Warp kann lesen, wie Bifrost konfiguriert ist. Wählen Sie, welche Arten von Änderungen es zusätzlich vornehmen darf; jede wartet weiterhin auf die Bestätigung durch den Benutzer.",
 			"reads": "Konfiguration lesen",
-			"readsHelp": "Provider, virtuelle Schlüssel, Teams, Budgets, Routing-Regeln und mehr.",
+			"readsHelp": "Provider, virtuelle Schlüssel, Teams, Budgets, Modell-Router und mehr.",
 			"alwaysOn": "Immer an",
 			"size_one": "{{count}} Werkzeug · ~{{tokens}} Tokens",
 			"size_other": "{{count}} Werkzeuge · ~{{tokens}} Tokens",
 			"kinds": {
 				"create": {
 					"label": "Anlegen",
-					"help": "Virtuelle Schlüssel, Teams, Routing-Regeln und mehr hinzufügen."
+					"help": "Virtuelle Schlüssel, Teams, Modell-Router und mehr hinzufügen."
 				},
 				"update": {
 					"label": "Ändern",
@@ -1133,7 +1133,7 @@
 		"mcpNotice": {
 			"title": "Warp arbeitet jetzt über den Bifrost MCP",
 			"intro": "Das ändert sich, und diese Einstellungen steuern es.",
-			"changeReads": "Liest Ihre Konfiguration: Provider, virtuelle Schlüssel, Teams, Budgets, Routing-Regeln und mehr.",
+			"changeReads": "Liest Ihre Konfiguration: Provider, virtuelle Schlüssel, Teams, Budgets, Modell-Router und mehr.",
 			"changeWrites": "Nimmt nur die Änderungen vor, die ein Administrator in den Warp-Einstellungen erlaubt, jeweils nach Bestätigung durch den Benutzer. Standardmäßig liest es nur.",
 			"changeAccess": "Arbeitet mit den eigenen Berechtigungen jedes Benutzers und sendet, was es liest, ohne die Werte virtueller Schlüssel an den Modellanbieter von Warp.",
 			"settingsHeading": "Ihre Einstellungen",

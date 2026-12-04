@@ -58,44 +58,23 @@ func requireModelRouterAbsent(t *testing.T, store configstore.ConfigStore, id st
 	require.ErrorIs(t, err, configstore.ErrNotFound)
 }
 
-// TestModelRouterConfigLeavesComplexityConfigAlone pins that model routers and
-// governance.complexity_analyzer_config are separate: the governance key keeps
-// configuring the complexity config routing rules read complexity_tier from,
-// creates no router, and is applied the same whether model_routers is present
-// or not.
+// TestModelRouterConfigLeavesComplexityConfigAlone pins that a model router
+// from config.json keeps its phrases on the router and writes no global
+// complexity config.
 func TestModelRouterConfigLeavesComplexityConfigAlone(t *testing.T) {
 	initTestLogger()
 	ctx := context.Background()
-	governance := `"governance":{"complexity_analyzer_config":{"keywords":{
-		"simple_keywords":["governance-simple"],"medium_keywords":["governance-medium"],"complex_keywords":["governance-complex"]}}}`
+	store := createTestSQLiteConfigStore(t, t.TempDir())
+	bootFromJSON(t, store, `{"model_routers":[`+
+		routerJSON("support", "Support", "", "support-simple", "support-medium", "support-complex")+`]}`)
 
-	t.Run("governance key alone", func(t *testing.T) {
-		store := createTestSQLiteConfigStore(t, t.TempDir())
-		bootFromJSON(t, store, `{`+governance+`}`)
-
-		cfg, err := store.GetComplexityAnalyzerConfig(ctx)
-		require.NoError(t, err)
-		require.NotNil(t, cfg)
-		assert.Contains(t, cfg.Keywords.SimpleKeywords, "governance-simple")
-		routers, err := store.GetModelRouters(ctx)
-		require.NoError(t, err)
-		assert.Empty(t, routers, "the complexity config creates no router")
-	})
-
-	t.Run("both keys", func(t *testing.T) {
-		store := createTestSQLiteConfigStore(t, t.TempDir())
-		bootFromJSON(t, store, `{`+governance+`,"model_routers":[`+
-			routerJSON("support", "Support", "", "support-simple", "support-medium", "support-complex")+`]}`)
-
-		cfg, err := store.GetComplexityAnalyzerConfig(ctx)
-		require.NoError(t, err)
-		require.NotNil(t, cfg)
-		assert.Contains(t, cfg.Keywords.SimpleKeywords, "governance-simple")
-		assert.NotContains(t, cfg.Keywords.SimpleKeywords, "support-simple")
-		support, err := store.GetModelRouter(ctx, "support")
-		require.NoError(t, err)
-		assert.Equal(t, []string{"support-simple"}, support.Keywords.SimpleKeywords)
-	})
+	for _, key := range []string{tables.ConfigComplexityAnalyzerConfigKey, tables.ConfigComplexitySemanticConfigKey} {
+		_, err := store.GetConfig(ctx, key)
+		require.ErrorIs(t, err, configstore.ErrNotFound, "a router writes no global complexity config row %s", key)
+	}
+	support, err := store.GetModelRouter(ctx, "support")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"support-simple"}, support.Keywords.SimpleKeywords)
 }
 
 // TestModelRouterConfigDeclaresRouters covers the shape: every entry becomes
@@ -532,16 +511,13 @@ func TestModelRouterConfigWithoutStore(t *testing.T) {
 }
 
 // TestModelRouterConfigSchema pins where model routers live in config.json: a
-// top-level list, accepted beside the governance complexity config, whose ids
-// are ones the store accepts. The schema rejects the list anywhere else. A
-// router carries its own suggestions block, under the same rules as the
-// complexity config's.
+// top-level list whose ids are ones the store accepts. The schema rejects the
+// list anywhere else. A router carries its own suggestions block.
 func TestModelRouterConfigSchema(t *testing.T) {
 	schema := loadLocalSchema(t)
 	semantic := `"semantic":{"provider":"openai","embedding_model":"text-embedding-3-small"}`
 
-	valid := `{"governance":{"complexity_analyzer_config":{"keywords":{"simple_keywords":["a"],"medium_keywords":["b"],"complex_keywords":["c"]}}},` +
-		`"model_routers":[` +
+	valid := `{"model_routers":[` +
 		routerJSON("default", "General", "", "s", "m", "c") + "," +
 		routerJSON("support-desk_2", "Support", `"description":"Support desk traffic",`+semantic+`,"session":{"enabled":true},`+
 			`"targets":[{"tier":"COMPLEX","provider":"anthropic","model":"claude-opus","weight":0.5,"fallbacks":["openai/gpt-4o"]},{"tier":"COMPLEX","provider":"anthropic","model":"claude-sonnet","weight":0.5}],`+

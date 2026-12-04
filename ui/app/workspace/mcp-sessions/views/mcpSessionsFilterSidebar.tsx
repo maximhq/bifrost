@@ -534,7 +534,7 @@ function VirtualKeyFilterSection({ filters, onFiltersChange }: SidebarProps) {
 // anything — an unresolvable search box would be worse than no filter at
 // all. Enterprise builds register a search hook via getUserSearchQuery()
 // (see ui/lib/registries/userPicker.tsx), wrapping the same users API the
-// single-select UserPicker (routing rules' "User" scope, the VK table's
+// single-select UserPicker (model routers' "User" scope, the VK table's
 // user filter) already uses.
 function UsersFilterSection({ filters, onFiltersChange }: SidebarProps) {
 	const { t } = useTranslation("mcp");

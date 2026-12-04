@@ -9,11 +9,11 @@ import {
 	OPENROUTER_DECISION_MODEL,
 	PERPLEXITY_DECISION_MODEL,
 	SELF_HOSTED_DECISION_MODELS,
-} from "@/lib/types/complexityRouter";
+} from "@/lib/types/modelRouters";
 import type { ModelProvider } from "@/lib/types/config";
 
 // Decision-model provider detection, shared by every surface that picks a
-// decision model (the Complexity Router, Prompt Guardrails' decision judge) and
+// decision model (a model router's classifier, Prompt Guardrails' decision judge) and
 // the Providers page that lists decision providers.
 //
 // Laya, Nimble, and Clef are decision models. Operators reach Laya and Nimble by adding a CUSTOM

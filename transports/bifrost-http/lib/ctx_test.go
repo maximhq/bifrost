@@ -1875,7 +1875,7 @@ type gateway struct {
 	config     *Config
 	client     *bifrost.Bifrost
 	governance *governance.GovernancePlugin
-	rules      *rules.TestRules
+	rules      *rules.TestStores
 	routing    *routing.RoutingPlugin
 	kv         *livestore.Table[string, string]
 }
@@ -1952,15 +1952,15 @@ func newGateway(t *testing.T, u *gwUpstream, setup gwSetup) *gateway {
 	if err != nil {
 		t.Fatalf("governance.Init: %v", err)
 	}
-	ruleStore, err := rules.NewTestRules(ctx, t.TempDir(), logger)
+	ruleStore, err := rules.NewTestStores(ctx, t.TempDir(), logger)
 	if err != nil {
-		t.Fatalf("rules.NewTestRules: %v", err)
+		t.Fatalf("rules.NewTestStores: %v", err)
 	}
 	t.Cleanup(ruleStore.Close)
 	kv := config.SharedTables.Sessions
-	routingPlugin, err := routing.InitFromStore(ctx, &routing.Config{Sessions: kv, Warm: config.SharedTables.Warm}, logger, nil, ruleStore.Store, governancePlugin)
+	routingPlugin, err := routing.Init(ctx, &routing.Config{Sessions: kv, Warm: config.SharedTables.Warm}, logger, nil, ruleStore.Live(), governancePlugin)
 	if err != nil {
-		t.Fatalf("routing.InitFromStore: %v", err)
+		t.Fatalf("routing.Init: %v", err)
 	}
 	gwServeRulesAsRouters(t, ruleStore, routingPlugin, setup.rules)
 	client, err := bifrost.Init(ctx, schemas.BifrostConfig{
@@ -2198,7 +2198,7 @@ func requireShare(t *testing.T, counts map[schemas.ModelProvider]int, n int, pro
 // are stored the way the upgrade stores them: a rule's fallbacks are written to its router as the
 // rule held them, without the checks the routers API applies, so a fallback naming a provider that
 // no longer exists reaches the gateway as it would after an upgrade.
-func gwServeRulesAsRouters(t *testing.T, store *rules.TestRules, plugin *routing.RoutingPlugin, routingRules []*configstoreTables.TableRoutingRule) {
+func gwServeRulesAsRouters(t *testing.T, store *rules.TestStores, plugin *routing.RoutingPlugin, routingRules []*configstoreTables.TableRoutingRule) {
 	t.Helper()
 	ctx := context.Background()
 	stored := make([]configstoreTables.TableRoutingRule, 0, len(routingRules))

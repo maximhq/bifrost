@@ -165,7 +165,6 @@ var resourceRegistry = map[string]resourceDescriptor{
 		"update": {Method: http.MethodPut, Path: "/api/governance/pricing-overrides/{id}", Arguments: []string{"id"}, Auth: client.AuthManagement, AcceptsBody: true, NeedsBody: true},
 		"delete": {Method: http.MethodDelete, Path: "/api/governance/pricing-overrides/{id}", Arguments: []string{"id"}, Auth: client.AuthManagement, Destructive: true},
 	}},
-	"routing-rules": {Description: "manage canonical model routing rules", Actions: crudActions("/api/routing/rules", "rule_id", client.AuthManagement)},
 	"governance-providers": {Description: "manage provider-level governance", Actions: map[string]resourceAction{
 		"list":   {Method: http.MethodGet, Path: "/api/governance/providers", Auth: client.AuthManagement},
 		"update": {Method: http.MethodPut, Path: "/api/governance/providers/{provider_name}", Arguments: []string{"provider-name"}, Auth: client.AuthManagement, AcceptsBody: true, NeedsBody: true},
@@ -349,12 +348,7 @@ var resourceRegistry = map[string]resourceDescriptor{
 		"get":    {Method: http.MethodGet, Path: "/api/proxy-config", Auth: client.AuthManagement},
 		"update": {Method: http.MethodPut, Path: "/api/proxy-config", Auth: client.AuthManagement, AcceptsBody: true, NeedsBody: true},
 	}},
-	"complexity-analyzer": {Description: "manage semantic complexity routing", Actions: map[string]resourceAction{
-		"get":               {Method: http.MethodGet, Path: "/api/routing/complexity-analyzer-config", Auth: client.AuthManagement},
-		"update":            {Method: http.MethodPut, Path: "/api/routing/complexity-analyzer-config", Auth: client.AuthManagement, AcceptsBody: true, NeedsBody: true},
-		"reset":             {Method: http.MethodPost, Path: "/api/routing/complexity-analyzer-config/reset", Auth: client.AuthManagement, Destructive: true},
-		"status":            {Method: http.MethodGet, Path: "/api/routing/complexity-analyzer-status", Auth: client.AuthManagement},
-		"retry":             {Method: http.MethodPost, Path: "/api/routing/complexity-analyzer-status/retry", Auth: client.AuthManagement},
+	"complexity-analyzer": {Description: "list or delete the exemplar generations model routers keep in the vector store", Actions: map[string]resourceAction{
 		"generations":       {Method: http.MethodGet, Path: "/api/routing/complexity-analyzer-generations", Auth: client.AuthManagement},
 		"delete-generation": {Method: http.MethodDelete, Path: "/api/routing/complexity-analyzer-generations/{namespace}", Arguments: []string{"namespace"}, Auth: client.AuthManagement, Destructive: true},
 	}},

@@ -1,7 +1,7 @@
 import { badgeVariants } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { SemanticFallback, SemanticStatusInfo } from "@/lib/types/complexityRouter";
+import { SemanticFallback, SemanticStatusInfo } from "@/lib/types/modelRouters";
 import { cn } from "@/lib/utils";
 import { Link } from "@tanstack/react-router";
 import type { VariantProps } from "class-variance-authority";

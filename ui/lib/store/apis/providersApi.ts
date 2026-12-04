@@ -410,7 +410,7 @@ export const providersApi = baseApi.injectEndpoints({
 							const index = draft.findIndex((k) => k.key_id === keyId);
 							if (index !== -1) {
 								// `enabled` has to ride along: callers filter providers on it
-								// (the complexity router only offers providers with a serving
+								// (a router's classifier only offers providers with a serving
 								// key), so dropping it leaves a toggled key looking unchanged
 								// here until the next full refetch.
 								draft[index] = {
@@ -500,7 +500,7 @@ export const providersApi = baseApi.injectEndpoints({
 			// The provider's own key rows come back in the response and are
 			// patched in below. "DBKeys" covers getAllKeys, whose DBKey.models is
 			// the same per-key model list a refresh rewrites; without it the
-			// routing-rule, pricing-override and virtual-key pickers keep showing
+			// model router, pricing-override and virtual-key pickers keep showing
 			// the pre-refresh models, since a query only refetches on a tag it
 			// provides itself.
 			invalidatesTags: ["Models", "DBKeys"],

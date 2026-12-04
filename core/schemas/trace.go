@@ -1337,8 +1337,6 @@ const (
 	AttrBifrostSelectedKeyName     = "bifrost.selected_key.name"
 	AttrBifrostModelRouterID       = "bifrost.model_router.id"
 	AttrBifrostModelRouterName     = "bifrost.model_router.name"
-	AttrBifrostRoutingRuleID       = "bifrost.routing_rule.id"   // Deprecated: no longer sent; spans from before model routers carry it
-	AttrBifrostRoutingRuleName     = "bifrost.routing_rule.name" // Deprecated: no longer sent; spans from before model routers carry it
 	AttrBifrostTeamID              = "bifrost.team.id"
 	AttrBifrostTeamName            = "bifrost.team.name"
 	AttrBifrostCustomerID          = "bifrost.customer.id"

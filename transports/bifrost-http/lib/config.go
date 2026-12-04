@@ -60,7 +60,6 @@ import (
 	"github.com/maximhq/bifrost/plugins/otel"
 	"github.com/maximhq/bifrost/plugins/prompts"
 	"github.com/maximhq/bifrost/plugins/routing"
-	"github.com/maximhq/bifrost/plugins/routing/complexity"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 	"github.com/maximhq/bifrost/plugins/semanticcache"
 	"github.com/maximhq/bifrost/plugins/telemetry"
@@ -605,8 +604,6 @@ func (cd *ConfigData) governanceSectionPresent(name string) bool {
 		return cd.Governance.ModelConfigs != nil
 	case "providers":
 		return cd.Governance.Providers != nil
-	case "routing_rules":
-		return cd.Governance.RoutingRules != nil
 	case "pricing_overrides":
 		return cd.Governance.PricingOverrides != nil
 	default:
@@ -4299,34 +4296,11 @@ func resolveGovernanceKeyReferences(ctx context.Context, config *Config, governa
 	}
 
 	usesNameRefs := false
-	for i := range governanceConfig.RoutingRules {
-		for j := range governanceConfig.RoutingRules[i].Targets {
-			target := &governanceConfig.RoutingRules[i].Targets[j]
-			if target.ProviderKeyName != nil && strings.TrimSpace(*target.ProviderKeyName) != "" {
-				usesNameRefs = true
-				break
-			}
-		}
-		if !usesNameRefs {
-			for j := range governanceConfig.RoutingRules[i].ParsedFallbacks {
-				fallback := &governanceConfig.RoutingRules[i].ParsedFallbacks[j]
-				if fallback.ProviderKeyName != nil && strings.TrimSpace(*fallback.ProviderKeyName) != "" {
-					usesNameRefs = true
-					break
-				}
-			}
-		}
-		if usesNameRefs {
+	for i := range governanceConfig.PricingOverrides {
+		override := &governanceConfig.PricingOverrides[i]
+		if override.ProviderKeyName != nil && strings.TrimSpace(*override.ProviderKeyName) != "" {
+			usesNameRefs = true
 			break
-		}
-	}
-	if !usesNameRefs {
-		for i := range governanceConfig.PricingOverrides {
-			override := &governanceConfig.PricingOverrides[i]
-			if override.ProviderKeyName != nil && strings.TrimSpace(*override.ProviderKeyName) != "" {
-				usesNameRefs = true
-				break
-			}
 		}
 	}
 	if !usesNameRefs {
@@ -4337,22 +4311,6 @@ func resolveGovernanceKeyReferences(ctx context.Context, config *Config, governa
 	}
 
 	return config.ConfigStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {
-		resolveProviderKeyIDByProviderAndName := func(provider string, keyName string) (string, error) {
-			var key configstoreTables.TableKey
-			err := tx.WithContext(ctx).
-				Model(&configstoreTables.TableKey{}).
-				Select("key_id").
-				Where("LOWER(provider) = LOWER(?) AND name = ?", provider, keyName).
-				First(&key).Error
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return "", fmt.Errorf("provider key not found for provider=%q name=%q", provider, keyName)
-			}
-			if err != nil {
-				return "", err
-			}
-			return key.KeyID, nil
-		}
-
 		resolveProviderKeyIDByName := func(keyName string) (string, error) {
 			var key configstoreTables.TableKey
 			err := tx.WithContext(ctx).
@@ -4367,58 +4325,6 @@ func resolveGovernanceKeyReferences(ctx context.Context, config *Config, governa
 				return "", err
 			}
 			return key.KeyID, nil
-		}
-
-		for i := range governanceConfig.RoutingRules {
-			for j := range governanceConfig.RoutingRules[i].Targets {
-				target := &governanceConfig.RoutingRules[i].Targets[j]
-				keyName := ""
-				if target.ProviderKeyName != nil {
-					keyName = strings.TrimSpace(*target.ProviderKeyName)
-				}
-				if keyName == "" {
-					target.ProviderKeyName = nil
-					continue
-				}
-				if target.KeyID != nil && strings.TrimSpace(*target.KeyID) != "" {
-					return fmt.Errorf("routing rule %s target cannot set key_id together with provider_key_name", routingRuleLabel(governanceConfig.RoutingRules[i]))
-				}
-				if target.Provider == nil || strings.TrimSpace(*target.Provider) == "" {
-					return fmt.Errorf("routing rule %s target provider_key_name requires provider to be set", routingRuleLabel(governanceConfig.RoutingRules[i]))
-				}
-
-				keyID, err := resolveProviderKeyIDByProviderAndName(*target.Provider, keyName)
-				if err != nil {
-					return fmt.Errorf("routing rule %s target provider_key_name resolution failed: %w", routingRuleLabel(governanceConfig.RoutingRules[i]), err)
-				}
-				target.KeyID = bifrost.Ptr(keyID)
-				target.ProviderKeyName = nil
-			}
-
-			for j := range governanceConfig.RoutingRules[i].ParsedFallbacks {
-				fallback := &governanceConfig.RoutingRules[i].ParsedFallbacks[j]
-				keyName := ""
-				if fallback.ProviderKeyName != nil {
-					keyName = strings.TrimSpace(*fallback.ProviderKeyName)
-				}
-				if keyName == "" {
-					fallback.ProviderKeyName = nil
-					continue
-				}
-				if strings.TrimSpace(fallback.KeyID) != "" {
-					return fmt.Errorf("routing rule %s fallback cannot set key_id together with provider_key_name", routingRuleLabel(governanceConfig.RoutingRules[i]))
-				}
-				if strings.TrimSpace(string(fallback.Provider)) == "" {
-					return fmt.Errorf("routing rule %s fallback provider_key_name requires provider to be set", routingRuleLabel(governanceConfig.RoutingRules[i]))
-				}
-
-				keyID, err := resolveProviderKeyIDByProviderAndName(string(fallback.Provider), keyName)
-				if err != nil {
-					return fmt.Errorf("routing rule %s fallback provider_key_name resolution failed: %w", routingRuleLabel(governanceConfig.RoutingRules[i]), err)
-				}
-				fallback.KeyID = keyID
-				fallback.ProviderKeyName = nil
-			}
 		}
 
 		for i := range governanceConfig.PricingOverrides {
@@ -4847,155 +4753,6 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			virtualKeysToAdd = append(virtualKeysToAdd, configData.Governance.VirtualKeys[i])
 		}
 	}
-	// Build the set of entity IDs each non-global scope may reference, so a routing
-	// rule whose scope_id doesn't resolve (e.g. a name typed in place of an ID) is
-	// rejected here instead of silently matching zero requests at eval time.
-	//
-	// Under source_of_truth=config.json, entities absent from the file are deleted
-	// by the later prune step, so a currently-persisted entity that isn't in the
-	// file is NOT a valid target — only file-declared IDs survive. Otherwise
-	// (default merge mode, or the section is simply absent from this file) anything
-	// already persisted, or being added by this same file, remains valid.
-	teamScopeIDs := entityIDSet(governanceConfig.Teams, func(t configstoreTables.TableTeam) string { return t.ID }, teamsToAdd)
-	if configData.isConfigJSONSourceOfTruth() && configData.governanceSectionPresent("teams") {
-		teamScopeIDs = entityIDSet(configData.Governance.Teams, func(t configstoreTables.TableTeam) string { return t.ID }, nil)
-	}
-	customerScopeIDs := entityIDSet(governanceConfig.Customers, func(c configstoreTables.TableCustomer) string { return c.ID }, customersToAdd)
-	if configData.isConfigJSONSourceOfTruth() && configData.governanceSectionPresent("customers") {
-		customerScopeIDs = entityIDSet(configData.Governance.Customers, func(c configstoreTables.TableCustomer) string { return c.ID }, nil)
-	}
-	vkScopeIDs := entityIDSet(governanceConfig.VirtualKeys, func(vk configstoreTables.TableVirtualKey) string { return vk.ID }, virtualKeysToAdd)
-	if configData.isConfigJSONSourceOfTruth() && configData.governanceSectionPresent("virtual_keys") {
-		// Exclude brand-new VKs that were skipped from persistence (unresolved
-		// secret ref): their ID is present in the raw file slice but they never
-		// got a DB row, so counting them here would let a routing rule pass
-		// sanitization while pointing at a virtual key that doesn't exist.
-		vkScopeIDs = make(map[string]bool, len(configData.Governance.VirtualKeys))
-		for _, vk := range configData.Governance.VirtualKeys {
-			if skippedNewVirtualKeyIDs[vk.ID] {
-				continue
-			}
-			vkScopeIDs[vk.ID] = true
-		}
-	}
-	validRoutingScopeIDs := map[string]map[string]bool{
-		"team":        teamScopeIDs,
-		"customer":    customerScopeIDs,
-		"virtual_key": vkScopeIDs,
-	}
-
-	// Normalize an omitted/empty scope to the canonical "global" value, matching
-	// the HTTP API's write-time behavior (empty scope defaults to global there).
-	// Without this, a config.json rule persists with Scope="" verbatim: the
-	// routing engine's cache key is built from the literal scope string, and only
-	// the literal "global" is ever looked up, so an unnormalized "" rule would
-	// silently match zero requests — the same failure mode this validation exists
-	// to prevent, via a different field. Also clear any stray scope_id once scope
-	// is (or becomes) global, so it can never carry a dangling reference.
-	for i := range configData.Governance.RoutingRules {
-		if configData.Governance.RoutingRules[i].Scope == "" {
-			configData.Governance.RoutingRules[i].Scope = "global"
-		}
-		if configData.Governance.RoutingRules[i].Scope == "global" {
-			configData.Governance.RoutingRules[i].ScopeID = nil
-		}
-	}
-
-	// Give ID-less file rules the ID of the stored rule with the same (name, scope,
-	// scope_id), or a fresh one. Runs after scope normalization (the match key depends on
-	// it) and before sanitization (its keep-persisted fallback looks rules up by ID).
-	var routingRuleIDOmitted map[string]bool
-	configData.Governance.RoutingRules, routingRuleIDOmitted = resolveRoutingRuleIDs(configData.Governance.RoutingRules, governanceConfig.RoutingRules)
-
-	// Sanitize routing rules with an unresolvable scope_id BEFORE the merge loop
-	// and before pruneGovernanceConfigToFile treats configData.Governance.RoutingRules
-	// as the new authoritative snapshot (it both computes the prune keep-set from it
-	// and assigns it verbatim to config.GovernanceConfig.RoutingRules). A brand-new
-	// invalid rule is removed outright; an invalid edit to an existing rule falls back
-	// to the last persisted version ONLY if that version's own scope target also
-	// survives this sync — otherwise it's removed too, so the in-memory snapshot and
-	// the prune keep-set never reflect a rule that was rejected, or one that would be
-	// left dangling by the very entity deletions this same sync is about to perform.
-	// routingScopeResolves reports whether rule's own scope target will still exist
-	// after this sync (used both to reject an incoming file rule and to make sure
-	// a fallback-to-persisted candidate isn't itself pointing at an about-to-be-pruned
-	// entity — restoring a rule whose own scope_id won't survive just reproduces the
-	// same dangling-rule bug one level down).
-	routingScopeResolves := func(rule configstoreTables.TableRoutingRule) bool {
-		if rule.Scope == "" || rule.Scope == "global" {
-			return true
-		}
-		if rule.ScopeID == nil || *rule.ScopeID == "" {
-			return false
-		}
-		return validRoutingScopeIDs[rule.Scope][*rule.ScopeID]
-	}
-
-	existingRoutingRulesByID := make(map[string]configstoreTables.TableRoutingRule, len(governanceConfig.RoutingRules))
-	for _, r := range governanceConfig.RoutingRules {
-		existingRoutingRulesByID[r.ID] = r
-	}
-	sanitizedRoutingRules := make([]configstoreTables.TableRoutingRule, 0, len(configData.Governance.RoutingRules))
-	for _, rule := range configData.Governance.RoutingRules {
-		if !routingScopeResolves(rule) {
-			scopeID := ""
-			if rule.ScopeID != nil {
-				scopeID = *rule.ScopeID
-			}
-			if existing, ok := existingRoutingRulesByID[rule.ID]; ok && routingScopeResolves(existing) {
-				logger.Warn("routing rule %s: scope_id %q does not resolve to an existing %s (use the entity's id, not its name); keeping last persisted version", routingRuleLabel(rule), scopeID, rule.Scope)
-				sanitizedRoutingRules = append(sanitizedRoutingRules, existing)
-			} else {
-				logger.Warn("routing rule %s: scope_id %q does not resolve to an existing %s (use the entity's id, not its name); removing rule", routingRuleLabel(rule), scopeID, rule.Scope)
-			}
-			continue
-		}
-		sanitizedRoutingRules = append(sanitizedRoutingRules, rule)
-	}
-	configData.Governance.RoutingRules = sanitizedRoutingRules
-
-	// Merge RoutingRules by ID with hash comparison
-	routingRulesToAdd := make([]configstoreTables.TableRoutingRule, 0)
-	routingRulesToUpdate := make([]configstoreTables.TableRoutingRule, 0)
-	for i, newRoutingRule := range configData.Governance.RoutingRules {
-		// A rule declared without an id is hashed as written (ID ""), never with the ID it
-		// adopted, so the stored hash stays the same across restarts.
-		hashInput := newRoutingRule
-		if routingRuleIDOmitted[hashInput.ID] {
-			hashInput.ID = ""
-		}
-		fileRoutingRuleHash, err := configstore.GenerateRoutingRuleHash(hashInput)
-		if err != nil {
-			logger.Warn("failed to generate routing rule hash for %s: %v", newRoutingRule.ID, err)
-			continue
-		}
-		configData.Governance.RoutingRules[i].ConfigHash = fileRoutingRuleHash
-
-		found := false
-		for j, existingRoutingRule := range governanceConfig.RoutingRules {
-			if existingRoutingRule.ID == newRoutingRule.ID {
-				found = true
-				if forceFileSync || existingRoutingRule.ConfigHash != fileRoutingRuleHash {
-					logger.Debug("config hash mismatch for routing rule %s, syncing from config file", newRoutingRule.ID)
-					configData.Governance.RoutingRules[i].ConfigHash = fileRoutingRuleHash
-					routingRulesToUpdate = append(routingRulesToUpdate, configData.Governance.RoutingRules[i])
-					governanceConfig.RoutingRules[j] = configData.Governance.RoutingRules[i]
-				} else {
-					logger.Debug("config hash matches for routing rule %s, keeping DB config", newRoutingRule.ID)
-				}
-				break
-			}
-		}
-		if !found {
-			configData.Governance.RoutingRules[i].ConfigHash = fileRoutingRuleHash
-			routingRulesToAdd = append(routingRulesToAdd, configData.Governance.RoutingRules[i])
-		}
-	}
-
-	routingRulesToDelete := routingRulePruneCandidates(governanceConfig.RoutingRules, configData)
-	routingRulesToAdd, routingRulesToUpdate = dropRoutingRulePriorityConflicts(
-		governanceConfig.RoutingRules, existingRoutingRulesByID, configData.Governance.RoutingRules,
-		routingRulesToAdd, routingRulesToUpdate, routingRulesToDelete)
 	// Merge PricingOverrides by ID with hash comparison
 	pricingOverridesToAdd := make([]configstoreTables.TablePricingOverride, 0)
 	pricingOverridesToUpdate := make([]configstoreTables.TablePricingOverride, 0)
@@ -5117,25 +4874,18 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 	config.GovernanceConfig.Customers = append(governanceConfig.Customers, customersToAdd...)
 	config.GovernanceConfig.Teams = append(governanceConfig.Teams, teamsToAdd...)
 	config.GovernanceConfig.VirtualKeys = append(governanceConfig.VirtualKeys, virtualKeysToAdd...)
-	config.GovernanceConfig.RoutingRules = dropRoutingRulesByID(append(governanceConfig.RoutingRules, routingRulesToAdd...), routingRulesToDelete)
 	config.GovernanceConfig.PricingOverrides = append(governanceConfig.PricingOverrides, pricingOverridesToAdd...)
 	config.GovernanceConfig.ModelConfigs = append(governanceConfig.ModelConfigs, modelConfigsToAdd...)
 	config.GovernanceConfig.Providers = append(governanceConfig.Providers, providersToAdd...)
-	complexityAnalyzerConfigToUpdate := planComplexityAnalyzerConfigUpdate(config, configData)
 	// Update store with merged config items
 	hasChanges := len(budgetsToAdd) > 0 || len(budgetsToUpdate) > 0 ||
 		len(rateLimitsToAdd) > 0 || len(rateLimitsToUpdate) > 0 ||
 		len(customersToAdd) > 0 || len(customersToUpdate) > 0 ||
 		len(teamsToAdd) > 0 || len(teamsToUpdate) > 0 ||
 		len(virtualKeysToAdd) > 0 || len(virtualKeysToUpdate) > 0 ||
-		len(routingRulesToAdd) > 0 || len(routingRulesToUpdate) > 0 || len(routingRulesToDelete) > 0 ||
 		len(pricingOverridesToAdd) > 0 || len(pricingOverridesToUpdate) > 0 ||
 		len(modelConfigsToAdd) > 0 || len(modelConfigsToUpdate) > 0 ||
-		len(providersToAdd) > 0 || len(providersToUpdate) > 0 ||
-		complexityAnalyzerConfigToUpdate != nil
-	if config.ConfigStore == nil && complexityAnalyzerConfigToUpdate != nil {
-		config.GovernanceConfig.ComplexityAnalyzerConfig = complexityAnalyzerConfigToUpdate
-	}
+		len(providersToAdd) > 0 || len(providersToUpdate) > 0
 	if config.ConfigStore != nil && hasChanges {
 		// Taken before the write, which strips the customers' inline budgets in place.
 		fileSync := GovernanceFileSync{
@@ -5148,11 +4898,9 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 			customersToAdd, customersToUpdate,
 			teamsToAdd, teamsToUpdate,
 			virtualKeysToAdd, virtualKeysToUpdate,
-			routingRulesToAdd, routingRulesToUpdate, routingRulesToDelete,
 			pricingOverridesToAdd, pricingOverridesToUpdate,
 			modelConfigsToAdd, modelConfigsToUpdate,
 			providersToAdd, providersToUpdate,
-			complexityAnalyzerConfigToUpdate,
 			forceFileSync,
 			declaredBudgetIDs(configData.Governance.Budgets),
 			configData.Governance)
@@ -5165,85 +4913,6 @@ func mergeGovernanceConfig(ctx context.Context, config *Config, configData *Conf
 	if configData.isConfigJSONSourceOfTruth() {
 		pruneGovernanceConfigToFile(ctx, config, configData)
 	}
-}
-
-// planComplexityAnalyzerConfigUpdate applies config.json complexity analyzer
-// reconciliation rules and returns the next singleton config when it should be
-// persisted. Store writes happen in updateGovernanceConfigInStore with the rest
-// of the planned governance updates.
-//
-// In split mode, unchanged section hashes preserve runtime UI/API edits. When a
-// section changes in config.json, tier boundaries are replaced and keyword lists
-// are merged additively with the stored runtime lists.
-func planComplexityAnalyzerConfigUpdate(config *Config, configData *ConfigData) *configstore.ComplexityAnalyzerConfig {
-	if config == nil || configData == nil || configData.Governance == nil || configData.Governance.ComplexityAnalyzerConfig == nil {
-		return nil
-	}
-	if config.GovernanceConfig == nil {
-		config.GovernanceConfig = &configstore.GovernanceConfig{}
-	}
-
-	fileConfig, fileAsWritten, fileHashes, ok := complexityAnalyzerConfigFromFile("complexity analyzer config", configData.Governance.ComplexityAnalyzerConfig)
-	if !ok {
-		return nil
-	}
-	current := config.GovernanceConfig.ComplexityAnalyzerConfig
-	if configData.isConfigJSONSourceOfTruth() {
-		if current != nil && reflect.DeepEqual(current, fileConfig) {
-			return nil
-		}
-		return fileConfig
-	}
-	if current != nil && current.ConfigHashes.Equal(fileHashes) {
-		logger.Debug("complexity analyzer config section hashes match, keeping DB config")
-		return nil
-	}
-
-	merged, err := mergeComplexityAnalyzerConfigFromFile(current, fileAsWritten)
-	if err != nil {
-		logger.Warn("failed to merge complexity analyzer config from config file: %v", err)
-		return nil
-	}
-	if current != nil && reflect.DeepEqual(current, merged) {
-		return nil
-	}
-	return merged
-}
-
-// complexityAnalyzerConfigFromFile validates a file-backed analyzer config (label
-// names it in logs) and returns the normalized config (what source-of-truth mode persists), the file as
-// written (what the split-mode merge reads), and the canonical section hashes used
-// to detect whether config.json changed. Hashes and the merge take presence from
-// the file as written: GenerateComplexityAnalyzerConfigHashes and
-// MergeComplexityAnalyzerConfigByHashes treat an omitted classifier, decision or
-// semantic section as "no opinion", and normalizing first would hand them a default
-// classifier, hash it, and then apply it over the one chosen in the dashboard.
-func complexityAnalyzerConfigFromFile(label string, raw *configstore.ComplexityAnalyzerConfig) (normalized, asWritten *configstore.ComplexityAnalyzerConfig, hashes configstore.ComplexityAnalyzerConfigHashes, ok bool) {
-	fileConfig, err := complexity.ValidateAndNormalize(raw)
-	if err != nil {
-		logger.Error("invalid %s in config file: %v", label, err)
-		return nil, nil, configstore.ComplexityAnalyzerConfigHashes{}, false
-	}
-	fileHashes, err := configstore.GenerateComplexityAnalyzerConfigHashes(raw)
-	if err != nil {
-		logger.Warn("failed to generate %s hashes: %v", label, err)
-		return nil, nil, configstore.ComplexityAnalyzerConfigHashes{}, false
-	}
-	fileConfig.ConfigHashes = fileHashes
-	fileCopy := *raw
-	fileCopy.ConfigHashes = fileHashes
-	return fileConfig, &fileCopy, fileHashes, true
-}
-
-// mergeComplexityAnalyzerConfigFromFile uses defaults as the first split-mode
-// base so config.json seeds do not erase built-in keyword coverage.
-func mergeComplexityAnalyzerConfigFromFile(current, fileConfig *configstore.ComplexityAnalyzerConfig) (*configstore.ComplexityAnalyzerConfig, error) {
-	base := current
-	if base == nil {
-		defaults := complexity.DefaultAnalyzerConfig()
-		base = &defaults
-	}
-	return configstore.MergeComplexityAnalyzerConfigByHashes(base, fileConfig)
 }
 
 // VirtualKeyPruneGuard reports which of the candidate virtual keys must survive
@@ -5660,310 +5329,6 @@ func markInlineGovernanceLimits(governance *configstore.GovernanceConfig, budget
 	}
 }
 
-// routingRulePruneCandidates returns the IDs of stored routing rules a present config.json
-// section no longer declares. Mirrors virtualKeyPruneCandidates, but carries the
-// source-of-truth check itself because it is called from the merge path rather than from
-// pruneGovernanceConfigToFile, which is already gated.
-//
-// Routing rules are the only governance collection with a cross-row invariant: one rule per
-// (scope, scope_id, priority). Rule IDs usually encode the model, so swapping a model mints a
-// new ID that reuses the priority the old row is vacating. Pruning them in
-// pruneGovernanceConfigToFile would delete in a later transaction, after the inserts have
-// already collided with the rows being removed - so these are deleted in the sync transaction
-// instead. The prune condition is unchanged: split keeps DB-only rows, only ordering differs.
-func routingRulePruneCandidates(existing []configstoreTables.TableRoutingRule, configData *ConfigData) []string {
-	if !configData.isConfigJSONSourceOfTruth() || !configData.governanceSectionPresent("routing_rules") {
-		return nil
-	}
-	keep := make(map[string]bool, len(configData.Governance.RoutingRules))
-	for _, rule := range configData.Governance.RoutingRules {
-		keep[rule.ID] = true
-	}
-	candidates := make([]string, 0, len(existing))
-	for _, rule := range existing {
-		if rule.ID != "" && !keep[rule.ID] {
-			candidates = append(candidates, rule.ID)
-		}
-	}
-	return candidates
-}
-
-// dropRoutingRulesByID returns rules minus the given IDs, keeping the in-memory governance
-// snapshot consistent with the deletes applied to the store in the same sync. The governance
-// store is seeded from this slice, so a rule left here after being deleted from the DB would
-// keep routing traffic until the next restart.
-func dropRoutingRulesByID(rules []configstoreTables.TableRoutingRule, ids []string) []configstoreTables.TableRoutingRule {
-	if len(ids) == 0 {
-		return rules
-	}
-	removed := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		removed[id] = true
-	}
-	kept := make([]configstoreTables.TableRoutingRule, 0, len(rules))
-	for _, rule := range rules {
-		if removed[rule.ID] {
-			continue
-		}
-		kept = append(kept, rule)
-	}
-	return kept
-}
-
-// routingRuleLabel names a routing rule in logs and errors. Rules declared in config.json
-// without an id have none until resolveRoutingRuleIDs runs, so they are named by name and scope.
-func routingRuleLabel(rule configstoreTables.TableRoutingRule) string {
-	if rule.ID != "" {
-		return strconv.Quote(rule.ID)
-	}
-	return fmt.Sprintf("%q (%s, no id)", rule.Name, routingRuleScopeLabel(rule))
-}
-
-// routingRuleScopeLabel renders a rule's scope for log messages, e.g. `scope global` or `scope team "t1"`.
-func routingRuleScopeLabel(rule configstoreTables.TableRoutingRule) string {
-	scope := rule.Scope
-	if scope == "" {
-		scope = "global"
-	}
-	if rule.ScopeID == nil || *rule.ScopeID == "" {
-		return "scope " + scope
-	}
-	return fmt.Sprintf("scope %s %q", scope, *rule.ScopeID)
-}
-
-// routingRuleNameKey is the identity of a config.json routing rule declared without an id:
-// (scope, scope_id, name), the columns of the idx_routing_rule_scope_name unique index.
-func routingRuleNameKey(rule configstoreTables.TableRoutingRule) string {
-	scopeID := ""
-	if rule.ScopeID != nil {
-		scopeID = *rule.ScopeID
-	}
-	return rule.Scope + "\x00" + scopeID + "\x00" + rule.Name
-}
-
-// resolveRoutingRuleIDs assigns IDs to config.json routing rules that omit one. A rule with an
-// id keeps it and is matched by ID as before. A rule without one adopts the ID of the stored
-// rule with the same (scope, scope_id, name), or gets a new UUID when none exists, so editing
-// such a rule updates it in place instead of inserting a second row at the same priority.
-//
-// It returns the rules to merge and the set of IDs that were filled in here. The caller hashes
-// those rules with an empty ID, which keeps their stored config hash stable across restarts
-// and leaves the hash of every rule that declares an id unchanged.
-//
-// A rule without an id is skipped with a warning when its name is ambiguous: another rule in
-// the file has the same (scope, scope_id, name), or more than one stored rule does (possible
-// only for global rules, whose NULL scope_id the unique index does not compare).
-func resolveRoutingRuleIDs(fileRules, existing []configstoreTables.TableRoutingRule) ([]configstoreTables.TableRoutingRule, map[string]bool) {
-	hasIDLess := false
-	for _, rule := range fileRules {
-		if rule.ID == "" {
-			hasIDLess = true
-			break
-		}
-	}
-	if !hasIDLess {
-		return fileRules, nil
-	}
-
-	// Drop file rules that share a name key with an ID-less rule declared before them, and
-	// ID-less rules that share one with any earlier rule. Keys held only by rules with ids
-	// keep today's behavior.
-	seen := make(map[string]configstoreTables.TableRoutingRule, len(fileRules))
-	seenIDLess := make(map[string]bool)
-	kept := make([]configstoreTables.TableRoutingRule, 0, len(fileRules))
-	for _, rule := range fileRules {
-		key := routingRuleNameKey(rule)
-		if first, ok := seen[key]; ok && (rule.ID == "" || seenIDLess[key]) {
-			logger.Warn("routing rule %s: rule %s in config.json already uses name %q in %s; a rule without an id is matched by its name, so names must be unique within a scope. Skipping this rule", routingRuleLabel(rule), routingRuleLabel(first), rule.Name, routingRuleScopeLabel(rule))
-			continue
-		}
-		if _, ok := seen[key]; !ok {
-			seen[key] = rule
-		}
-		if rule.ID == "" {
-			seenIDLess[key] = true
-		}
-		kept = append(kept, rule)
-	}
-
-	// A stored rule claimed by an explicit id in the file is never a name match.
-	claimed := make(map[string]bool, len(kept))
-	for _, rule := range kept {
-		if rule.ID != "" {
-			claimed[rule.ID] = true
-		}
-	}
-	candidates := make(map[string][]string)
-	for _, rule := range existing {
-		if claimed[rule.ID] {
-			continue
-		}
-		key := routingRuleNameKey(rule)
-		candidates[key] = append(candidates[key], rule.ID)
-	}
-
-	resolved := make([]configstoreTables.TableRoutingRule, 0, len(kept))
-	idOmitted := make(map[string]bool)
-	for _, rule := range kept {
-		if rule.ID != "" {
-			resolved = append(resolved, rule)
-			continue
-		}
-		matches := candidates[routingRuleNameKey(rule)]
-		switch len(matches) {
-		case 0:
-			rule.ID = uuid.NewString()
-		case 1:
-			rule.ID = matches[0]
-		default:
-			logger.Warn("routing rule %s: %d stored rules (%s) share this name in %s, so the rule cannot be matched without an id. Add the id of the rule to update to config.json, or delete the duplicates. Skipping this rule", routingRuleLabel(rule), len(matches), strings.Join(matches, ", "), routingRuleScopeLabel(rule))
-			continue
-		}
-		idOmitted[rule.ID] = true
-		resolved = append(resolved, rule)
-	}
-	return resolved, idOmitted
-}
-
-// dropRoutingRulePriorityConflicts removes config.json routing rule adds and updates that would
-// leave two rules at the same (scope, scope_id, priority), which SyncRoutingRules rejects and
-// which would otherwise fail the whole governance sync and stop startup. The usual cause is a
-// rule whose id (or, without an id, whose name) changed: in split mode the old row is not
-// pruned and still holds the priority.
-//
-// The check runs on the state after the sync: stored rules minus deletes, with updates applied,
-// plus adds. Rules the sync leaves as they are win over rules it would write; among rules it
-// would write, the one declared first in config.json wins. A skipped add is not written; a
-// skipped update leaves the stored version in place, restored into stored from storedByID (the
-// pre-merge snapshot). Restoring can move a rule back onto a priority another write now takes,
-// so the check repeats until nothing more is skipped.
-func dropRoutingRulePriorityConflicts(
-	stored []configstoreTables.TableRoutingRule,
-	storedByID map[string]configstoreTables.TableRoutingRule,
-	fileRules []configstoreTables.TableRoutingRule,
-	toAdd, toUpdate []configstoreTables.TableRoutingRule,
-	toDelete []string,
-) ([]configstoreTables.TableRoutingRule, []configstoreTables.TableRoutingRule) {
-	if len(toAdd) == 0 && len(toUpdate) == 0 {
-		return toAdd, toUpdate
-	}
-	fileOrder := make(map[string]int, len(fileRules))
-	for i, rule := range fileRules {
-		fileOrder[rule.ID] = i
-	}
-	deleted := make(map[string]bool, len(toDelete))
-	for _, id := range toDelete {
-		deleted[id] = true
-	}
-	storedIndex := make(map[string]int, len(stored))
-	for j, rule := range stored {
-		storedIndex[rule.ID] = j
-	}
-	pending := make(map[string]bool, len(toAdd)+len(toUpdate))
-	for _, rule := range toAdd {
-		pending[rule.ID] = true
-	}
-	for _, rule := range toUpdate {
-		pending[rule.ID] = true
-	}
-	skipped := make(map[string]bool)
-
-	priorityKey := func(rule configstoreTables.TableRoutingRule) string {
-		scopeID := ""
-		if rule.ScopeID != nil {
-			scopeID = *rule.ScopeID
-		}
-		return rule.Scope + "\x00" + scopeID + "\x00" + strconv.Itoa(rule.Priority)
-	}
-	skip := func(rule configstoreTables.TableRoutingRule, holder configstoreTables.TableRoutingRule) {
-		pending[rule.ID] = false
-		skipped[rule.ID] = true
-		action := "not adding it"
-		if j, ok := storedIndex[rule.ID]; ok {
-			stored[j] = storedByID[rule.ID]
-			action = "keeping its last persisted version"
-		}
-		if _, inFile := fileOrder[holder.ID]; inFile {
-			logger.Warn("routing rule %s (%q) from config.json: priority %d in %s is also set on rule %s (%q) in config.json; %s. Give each rule in a scope its own priority", routingRuleLabel(rule), rule.Name, rule.Priority, routingRuleScopeLabel(rule), routingRuleLabel(holder), holder.Name, action)
-			return
-		}
-		logger.Warn("routing rule %s (%q) from config.json: priority %d in %s is already held by stored rule %s (%q), which is not in config.json; %s. Delete rule %s, or restore the id or name the config entry had before, to apply it", routingRuleLabel(rule), rule.Name, rule.Priority, routingRuleScopeLabel(rule), routingRuleLabel(holder), holder.Name, action, routingRuleLabel(holder))
-	}
-
-	for {
-		groups := make(map[string][]configstoreTables.TableRoutingRule)
-		var order []string
-		addToGroup := func(rule configstoreTables.TableRoutingRule) {
-			key := priorityKey(rule)
-			if _, ok := groups[key]; !ok {
-				order = append(order, key)
-			}
-			groups[key] = append(groups[key], rule)
-		}
-		for _, rule := range stored {
-			if !deleted[rule.ID] {
-				addToGroup(rule)
-			}
-		}
-		for _, rule := range toAdd {
-			if pending[rule.ID] {
-				addToGroup(rule)
-			}
-		}
-
-		changed := false
-		for _, key := range order {
-			group := groups[key]
-			if len(group) < 2 {
-				continue
-			}
-			var writes, settled []configstoreTables.TableRoutingRule
-			for _, rule := range group {
-				if pending[rule.ID] {
-					writes = append(writes, rule)
-				} else {
-					settled = append(settled, rule)
-				}
-			}
-			if len(writes) == 0 {
-				continue
-			}
-			if len(settled) > 0 {
-				for _, rule := range writes {
-					skip(rule, settled[0])
-				}
-				changed = true
-				continue
-			}
-			sort.SliceStable(writes, func(a, b int) bool { return fileOrder[writes[a].ID] < fileOrder[writes[b].ID] })
-			for _, rule := range writes[1:] {
-				skip(rule, writes[0])
-			}
-			changed = true
-		}
-		if !changed {
-			break
-		}
-	}
-
-	if len(skipped) == 0 {
-		return toAdd, toUpdate
-	}
-	keptAdds := make([]configstoreTables.TableRoutingRule, 0, len(toAdd))
-	for _, rule := range toAdd {
-		if !skipped[rule.ID] {
-			keptAdds = append(keptAdds, rule)
-		}
-	}
-	keptUpdates := make([]configstoreTables.TableRoutingRule, 0, len(toUpdate))
-	for _, rule := range toUpdate {
-		if !skipped[rule.ID] {
-			keptUpdates = append(keptUpdates, rule)
-		}
-	}
-	return keptAdds, keptUpdates
-}
-
 // pruneGovernanceConfigToFile removes DB-only governance rows for file-present collections.
 func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData *ConfigData) {
 	if config.ConfigStore == nil || config.GovernanceConfig == nil || configData.Governance == nil {
@@ -6016,8 +5381,6 @@ func pruneGovernanceConfigToFile(ctx context.Context, config *Config, configData
 			}
 			config.GovernanceConfig.VirtualKeys = nextVKs
 		}
-		// Routing rules are pruned in mergeGovernanceConfig instead, where the deletes can run
-		// in the same transaction as the inserts and before them.
 		if configData.governanceSectionPresent("pricing_overrides") {
 			keep := make(map[string]bool, len(configData.Governance.PricingOverrides))
 			for _, row := range configData.Governance.PricingOverrides {
@@ -6168,16 +5531,12 @@ func updateGovernanceConfigInStore(
 	teamsToUpdate []configstoreTables.TableTeam,
 	virtualKeysToAdd []configstoreTables.TableVirtualKey,
 	virtualKeysToUpdate []configstoreTables.TableVirtualKey,
-	routingRulesToAdd []configstoreTables.TableRoutingRule,
-	routingRulesToUpdate []configstoreTables.TableRoutingRule,
-	routingRulesToDelete []string,
 	pricingOverridesToAdd []configstoreTables.TablePricingOverride,
 	pricingOverridesToUpdate []configstoreTables.TablePricingOverride,
 	modelConfigsToAdd []configstoreTables.TableModelConfig,
 	modelConfigsToUpdate []configstoreTables.TableModelConfig,
 	providersToAdd []configstoreTables.TableProvider,
 	providersToUpdate []configstoreTables.TableProvider,
-	complexityAnalyzerConfigToUpdate *configstore.ComplexityAnalyzerConfig,
 	isConfigJSONSourceOfTruth bool,
 	budgetIDsInConfigJSON map[string]bool,
 	governanceInConfigJSON *configstore.GovernanceConfig,
@@ -6673,25 +6032,6 @@ func updateGovernanceConfigInStore(
 			})
 		}
 
-		// Delete before the writes below: a replacement rule usually reuses the priority the
-		// obsolete one is vacating, so inserting first would collide with a row we're removing.
-		for _, ruleID := range routingRulesToDelete {
-			if err := config.ConfigStore.DeleteRoutingRule(ctx, ruleID, tx); err != nil {
-				if errors.Is(err, configstore.ErrNotFound) {
-					continue
-				}
-				return fmt.Errorf("failed to delete routing rule %s: %w", ruleID, err)
-			}
-		}
-
-		// Apply routing rules as a batch so the unique-priority-per-scope check runs against
-		// the final state, not intermediate steps. A valid permutation (e.g. swapping two
-		// rules' priorities) transiently duplicates a priority mid-sync but is not a real
-		// conflict; a genuine end-state duplicate still errors.
-		if err := config.ConfigStore.SyncRoutingRules(ctx, routingRulesToAdd, routingRulesToUpdate, tx); err != nil {
-			return fmt.Errorf("failed to sync routing rules: %w", err)
-		}
-
 		// Create pricing overrides (new from config.json)
 		for _, override := range pricingOverridesToAdd {
 			if err := config.ConfigStore.CreatePricingOverride(ctx, &override, tx); err != nil {
@@ -6811,26 +6151,10 @@ func updateGovernanceConfigInStore(
 			}
 		}
 
-		if complexityAnalyzerConfigToUpdate != nil {
-			// Returned, not logged: the update takes a row lock that inserts both
-			// complexity rows before it writes either of them, so swallowing a
-			// failure here commits whatever part of it landed. Every other branch
-			// in this transaction fails the same way.
-			if err := config.ConfigStore.UpdateComplexityAnalyzerConfig(ctx, complexityAnalyzerConfigToUpdate, tx); err != nil {
-				return fmt.Errorf("failed to sync complexity analyzer config from config file: %w", err)
-			}
-		}
-
 		return nil
 	})
 	if err != nil {
 		return err
-	}
-
-	// Published only after the commit: a rollback would otherwise leave the
-	// in-memory config advertising a complexity config the store never kept.
-	if complexityAnalyzerConfigToUpdate != nil {
-		config.GovernanceConfig.ComplexityAnalyzerConfig = complexityAnalyzerConfigToUpdate
 	}
 
 	return nil
@@ -7869,24 +7193,24 @@ func ResolveFrameworkPricingConfig(
 	}
 
 	return &configstoreTables.TableFrameworkConfig{
-		ID:                     configID,
-		PricingURL:             resolvedPricingURL,
-		PricingSyncInterval:    resolvedSyncSeconds,
-		ModelParametersURL:     resolvedModelParametersURL,
-		MCPLibraryURL:          resolvedMCPLibraryURL,
-		MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
-		LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
-		OpenAPIURL:             resolvedOpenAPIURL,
-		ConfigHash:             persistedHash,
-	}, &modelcatalog.Config{
-		PricingURL:             resolvedPricingURL,
-		PricingSyncInterval:    resolvedSyncSeconds,
-		ModelParametersURL:     resolvedModelParametersURL,
-		MCPLibraryURL:          resolvedMCPLibraryURL,
-		MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
-		LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
-		OpenAPIURL:             resolvedOpenAPIURL,
-	}, needsDBUpdate
+			ID:                     configID,
+			PricingURL:             resolvedPricingURL,
+			PricingSyncInterval:    resolvedSyncSeconds,
+			ModelParametersURL:     resolvedModelParametersURL,
+			MCPLibraryURL:          resolvedMCPLibraryURL,
+			MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
+			LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
+			OpenAPIURL:             resolvedOpenAPIURL,
+			ConfigHash:             persistedHash,
+		}, &modelcatalog.Config{
+			PricingURL:             resolvedPricingURL,
+			PricingSyncInterval:    resolvedSyncSeconds,
+			ModelParametersURL:     resolvedModelParametersURL,
+			MCPLibraryURL:          resolvedMCPLibraryURL,
+			MCPLibrarySyncInterval: resolvedMCPLibrarySyncInterval,
+			LiveModelsSyncInterval: resolvedLiveModelsSyncInterval,
+			OpenAPIURL:             resolvedOpenAPIURL,
+		}, needsDBUpdate
 }
 
 // nonEmptyOpenAPIURL is the stored form of an openapi_url: nil for the build's

@@ -273,17 +273,16 @@ func TestModelRouterStoreCRUD(t *testing.T) {
 }
 
 // TestModelRouterStaysApartFromComplexityConfig pins that routers and the
-// Complexity Router page's config never touch each other: saving either
-// leaves the other as it was, and a router keeps its own suggestions block.
+// stored Complexity Router settings never touch each other: saving or deleting
+// a router leaves the stored settings as they were, and a router keeps its own
+// suggestions block.
 func TestModelRouterStaysApartFromComplexityConfig(t *testing.T) {
 	store := setupRDBTestStore(t)
 	ctx := context.Background()
 
-	cfg := testSemanticAnalyzerConfig()
-	require.NoError(t, store.UpdateComplexityAnalyzerConfig(ctx, cfg))
-	routers, err := store.GetModelRouters(ctx)
-	require.NoError(t, err)
-	assert.Empty(t, routers, "saving the complexity config creates no router")
+	storeComplexityAnalyzerConfig(t, store.DB(), testSemanticAnalyzerConfig())
+	settingsRows := complexitySettingsRows(t, store.DB())
+	require.Len(t, settingsRows, 2)
 
 	router := testModelRouter("support", "Support")
 	router.Suggestions = &ComplexitySuggestionsConfig{Enabled: true, SampleRate: 0.25, LookbackDays: 14, Provider: "openai", Model: "gpt-5"}
@@ -299,14 +298,19 @@ func TestModelRouterStaysApartFromComplexityConfig(t *testing.T) {
 	update := testModelRouter("support", "Support")
 	update.Keywords.SimpleKeywords = []string{"router only"}
 	require.NoError(t, store.UpdateModelRouter(ctx, update))
-	stored, err := store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, cfg.Normalized().Keywords, stored.Keywords, "saving a router leaves the complexity config as it was")
+	assert.Equal(t, settingsRows, complexitySettingsRows(t, store.DB()), "saving a router leaves the stored settings as they were")
 
 	require.NoError(t, store.DeleteModelRouter(ctx, "support"))
-	stored, err = store.GetComplexityAnalyzerConfig(ctx)
-	require.NoError(t, err)
-	assert.NotNil(t, stored, "deleting a router leaves the complexity config in place")
+	assert.Equal(t, settingsRows, complexitySettingsRows(t, store.DB()), "deleting a router leaves the stored settings in place")
+}
+
+// complexitySettingsRows returns the governance_config rows that hold the stored Complexity
+// Router settings, ordered by key.
+func complexitySettingsRows(t *testing.T, db *gorm.DB) []tables.TableGovernanceConfig {
+	t.Helper()
+	var rows []tables.TableGovernanceConfig
+	require.NoError(t, db.Where("key IN ?", []string{tables.ConfigComplexityAnalyzerConfigKey, tables.ConfigComplexitySemanticConfigKey}).Order("key").Find(&rows).Error)
+	return rows
 }
 
 // TestModelRouterSaveCarriesOverBookkeeping pins that a save that omits the
@@ -763,9 +767,9 @@ func TestDeleteModelRouterFreesNameAndPriority(t *testing.T) {
 }
 
 // TestModelRouterReadsHonorQueryScope pins that router reads honor a row-visibility QueryScope on
-// ctx, as routing rule reads do, so the enterprise DAC wrapper can hide routers whose routing is
-// outside the caller's scope. The scope names model_routers columns, so it narrows only the router
-// rows: a visible router still comes back with its targets. A ctx without a scope reads every router.
+// ctx, so the enterprise DAC wrapper can hide routers whose routing is outside the caller's scope.
+// The scope names model_routers columns, so it narrows only the router rows: a visible router
+// still comes back with its targets. A ctx without a scope reads every router.
 func TestModelRouterReadsHonorQueryScope(t *testing.T) {
 	ctx := context.Background()
 	store := setupRDBTestStore(t)

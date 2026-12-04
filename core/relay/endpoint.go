@@ -4,7 +4,7 @@
 // the caller's, pins the upstream host, prices each counted call with the mapping and hands the
 // result to the Relays hooks, where governance charges the caller's overall budgets
 // and logging writes the Relay Logs row. Endpoints are not providers: there is no key
-// selection, no routing rule and no model budget on this path.
+// selection, no model router and no model budget on this path.
 package relay
 
 import (

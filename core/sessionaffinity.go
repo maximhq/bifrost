@@ -375,7 +375,7 @@ func (bifrost *Bifrost) resolveSessionRoute(ctx *schemas.BifrostContext, request
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineSessionAffinity, schemas.LogLevelInfo, moved)
 }
 
-// routingKeyPinFromContext returns the key a matched routing rule pinned for the primary attempt,
+// routingKeyPinFromContext returns the key a matched model router's target pinned for the primary attempt,
 // as the routing plugin recorded it and RunPreRequestHooks committed it, or "" when none did.
 func routingKeyPinFromContext(ctx *schemas.BifrostContext) string {
 	pin, _ := ctx.Value(schemas.BifrostContextKeyRoutingPinnedAPIKeyID).(string)
@@ -383,10 +383,10 @@ func routingKeyPinFromContext(ctx *schemas.BifrostContext) string {
 }
 
 // callerPinsKeyOf reports whether the caller pinned the request, by key id or name, to one of
-// provider's keys. A routing rule's pin takes the primary attempt over entirely: RunPreRequestHooks
+// provider's keys. A model router's pin takes the primary attempt over entirely: RunPreRequestHooks
 // commits it into the same api-key-id and key selection reads that id before any name, so with a
-// rule pin present the caller's pins say nothing about the primary, and the session moves the rule's
-// pin with its route as usual.
+// router pin present the caller's pins say nothing about the primary, and the session moves the
+// router's pin with its route as usual.
 func (bifrost *Bifrost) callerPinsKeyOf(ctx *schemas.BifrostContext, provider schemas.ModelProvider) bool {
 	if routingKeyPinFromContext(ctx) != "" {
 		return false

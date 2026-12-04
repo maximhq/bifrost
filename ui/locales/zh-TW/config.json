@@ -480,7 +480,7 @@
 		"modelDiscoveryIntervalHelp": "後臺重新拉取各供應商模型列表的頻率，以便供應商新開放的模型無需重啟即可使用。設為 0 可關閉後臺重新整理，僅在「模型供應商」頁面手動重新整理。",
 		"modelDiscoveryOffHelp": "後臺發現已關閉。模型列表僅在啟動、金鑰變更以及手動重新整理時更新。",
 		"routingChainMaxDepth": "路由鏈最大深度",
-		"routingChainMaxDepthHelp": "每個請求允許的鏈式路由規則評估次數上限，用於防止迴圈規則定義造成死迴圈。",
+		"routingChainMaxDepthHelp": "每個請求中，鏈式模型路由器的選擇結果被再次路由的次數上限，用於防止相互鏈式呼叫的路由器之間形成迴圈。",
 		"urlScheme": "URL 必須以 http://、https:// 或 file:// 開頭",
 		"pricingSyncRequired": "請填寫定價同步間隔",
 		"pricingSyncMin": "同步間隔不能少於 1 小時",
@@ -1102,14 +1102,14 @@
 			"title": "設定工具",
 			"description": "Warp 可以讀取 Bifrost 的設定。請選擇它還可以進行哪些類型的變更；每項變更仍需等待使用者確認。",
 			"reads": "讀取設定",
-			"readsHelp": "供應商、虛擬金鑰、團隊、預算、路由規則等。",
+			"readsHelp": "供應商、虛擬金鑰、團隊、預算、模型路由器等。",
 			"alwaysOn": "一律開啟",
 			"size_one": "{{count}} 個工具 · 約 {{tokens}} 個 token",
 			"size_other": "{{count}} 個工具 · 約 {{tokens}} 個 token",
 			"kinds": {
 				"create": {
 					"label": "建立",
-					"help": "新增虛擬金鑰、團隊、路由規則等。"
+					"help": "新增虛擬金鑰、團隊、模型路由器等。"
 				},
 				"update": {
 					"label": "更新",
@@ -1132,7 +1132,7 @@
 		"mcpNotice": {
 			"title": "Warp 現在透過 Bifrost MCP 運作",
 			"intro": "以下是變更內容及控制它的設定。",
-			"changeReads": "讀取你的設定：供應商、虛擬金鑰、團隊、預算、路由規則等。",
+			"changeReads": "讀取你的設定：供應商、虛擬金鑰、團隊、預算、模型路由器等。",
 			"changeWrites": "只進行管理員在 Warp 設定中允許的變更，每次都需使用者確認。預設只讀取。",
 			"changeAccess": "以每位使用者自己的權限執行，並將讀取的內容傳送給 Warp 的模型供應商，不包含虛擬金鑰的值。",
 			"settingsHeading": "你的設定",

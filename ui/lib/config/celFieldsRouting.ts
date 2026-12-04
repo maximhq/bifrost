@@ -1,11 +1,11 @@
 /**
- * CEL Fields Configuration for Routing Rules
- * Defines available fields for building routing rule expressions
+ * CEL Fields Configuration for routing conditions
+ * Defines available fields for building a model router's condition
  */
 
 import { getProviderLabel } from "@/lib/constants/logs";
 import i18n from "@/lib/i18n";
-import { COMPLEXITY_TIER_VALUES } from "@/lib/types/complexityRouter";
+import { COMPLEXITY_TIER_VALUES } from "@/lib/types/modelRouters";
 import type { ParseKeys } from "i18next";
 
 export interface CELFieldDefinition {

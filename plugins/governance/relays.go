@@ -17,7 +17,7 @@ var _ jobaccounting.RelayUsageReporter = (*GovernancePlugin)(nil)
 
 // PreRelayHook governs a relay call the way a tool execution is
 // governed: the same evaluation (identity, then every budget and rate limit the caller's holders
-// carry), with no provider or model gate, since an endpoint has neither. Routing rules, provider
+// carry), with no provider or model gate, since an endpoint has neither. Model routers, provider
 // configs and model budgets therefore never apply. What evaluation cannot answer is the endpoint
 // itself, which the access decides: a key holding no grant for it is refused before any upstream
 // effect. A request carrying no access is unrestricted, as it is for MCP tools.

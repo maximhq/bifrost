@@ -6,31 +6,24 @@ import (
 	"testing"
 )
 
+// TestDefaultEditableKeywordConfigIsExemplarsOnly checks that each tier's default phrases are
+// exactly the semantic exemplars, in review order.
 func TestDefaultEditableKeywordConfigIsExemplarsOnly(t *testing.T) {
 	cfg := DefaultEditableKeywordConfig()
 	exemplars := DefaultComplexityExemplars()
 	tiers := []struct {
 		name      string
 		values    []string
-		keywords  []string
 		exemplars []string
 	}{
-		{name: TierSimple, values: cfg.SimpleKeywords, keywords: simpleKeywords, exemplars: exemplars.SimpleKeywords},
-		{name: TierMedium, values: cfg.MediumKeywords, keywords: mediumKeywords, exemplars: exemplars.MediumKeywords},
-		{name: TierComplex, values: cfg.ComplexKeywords, keywords: complexKeywords, exemplars: exemplars.ComplexKeywords},
+		{name: TierSimple, values: cfg.SimpleKeywords, exemplars: exemplars.SimpleKeywords},
+		{name: TierMedium, values: cfg.MediumKeywords, exemplars: exemplars.MediumKeywords},
+		{name: TierComplex, values: cfg.ComplexKeywords, exemplars: exemplars.ComplexKeywords},
 	}
 
 	for _, tier := range tiers {
-		// The editable lists are the administrator-facing reference phrases, so
-		// they hold the exemplars in review order and nothing else. The lexical
-		// matcher's own keyword vocabulary must not leak in.
 		if !slices.Equal(tier.values, tier.exemplars) {
 			t.Fatalf("%s defaults are not exactly the semantic exemplars in review order", tier.name)
-		}
-		for _, keyword := range tier.keywords {
-			if slices.Contains(tier.values, keyword) {
-				t.Fatalf("%s defaults contain lexical keyword %q", tier.name, keyword)
-			}
 		}
 	}
 }

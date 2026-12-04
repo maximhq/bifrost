@@ -100,7 +100,7 @@ func hasResponsesFileBlock(blocks []schemas.ResponsesMessageContentBlock) bool {
 }
 
 // newUnsupportedDocumentError is an Anthropic-shaped invalid_request_error that
-// explicitly permits fallbacks, so a routing rule with an enumerated next
+// explicitly permits fallbacks, so a model router with an enumerated next
 // provider carries the untouched request onward instead of failing the caller.
 func newUnsupportedDocumentError() *schemas.BifrostError {
 	statusCode := 400

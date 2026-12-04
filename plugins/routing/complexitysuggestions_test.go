@@ -851,7 +851,6 @@ func TestComplexitySuggestionsJobWhenTurnedOffRecordsTheSkip(t *testing.T) {
 		p, store, _ := suggestionPlugin(t)
 		runID := uuid.NewString()
 		require.NoError(t, recordQueuedSuggestionRun(context.Background(), store, complexitySuggestionJobMeta{RunID: runID, RouterID: complexity.DefaultRouterID, TriggeredBy: logstore.ComplexitySuggestionTriggerSchedule}))
-		require.NoError(t, p.storeComplexityAnalyzerConfig(captureTestConfig(nil)))
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		_, err := p.RunComplexitySuggestionsJob(ctx, job(runID), nil)
@@ -865,7 +864,6 @@ func TestComplexitySuggestionsJobWhenTurnedOffRecordsTheSkip(t *testing.T) {
 		p, store, _ := suggestionPlugin(t)
 		runID := uuid.NewString()
 		require.NoError(t, recordQueuedSuggestionRun(context.Background(), store, complexitySuggestionJobMeta{RunID: runID, RouterID: complexity.DefaultRouterID, TriggeredBy: logstore.ComplexitySuggestionTriggerSchedule}))
-		require.NoError(t, p.storeComplexityAnalyzerConfig(captureTestConfig(nil)))
 		p.SetComplexitySuggestionStore(refusingRunStore{store}, func(context.Context, []string, int) (map[string]string, error) { return nil, nil })
 		meta, err := p.RunComplexitySuggestionsJob(context.Background(), job(runID), nil)
 		require.ErrorContains(t, err, "log store unavailable")
@@ -927,7 +925,7 @@ func TestComplexitySuggestionsRunNow(t *testing.T) {
 func TestComplexitySuggestionsRunNowNeedsAServingBank(t *testing.T) {
 	ctx := context.Background()
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
-	p := &RoutingPlugin{logger: logger, semanticClassifier: complexity.NewSemanticClassifier(ctx, logger)}
+	p := &RoutingPlugin{logger: logger}
 	p.routerMatcher = newTestRouterMatcher(t)
 	p.startComplexityCapture(ctx, time.Hour, time.Hour)
 	startTestSuggestions(t, ctx, p)
@@ -1607,7 +1605,7 @@ func TestSuggestionScheduleViewGoesWithItsRouter(t *testing.T) {
 }
 
 // startTestSuggestions starts p's suggestion runner, its schedule view in a new live store closed
-// when the test ends, as InitFromStore does in the rule store's.
+// when the test ends.
 func startTestSuggestions(t *testing.T, ctx context.Context, p *RoutingPlugin) {
 	t.Helper()
 	live, err := livestore.New()
