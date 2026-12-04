@@ -313,13 +313,13 @@ func (progress *converseStreamProgress) observe(message eventstream.Message, eve
 	}
 }
 
-func (progress *converseStreamProgress) incompleteError(usage *schemas.BifrostLLMUsage) *schemas.BifrostError {
-	streamError := providerUtils.NewBifrostUpstreamConnectionError(
+// incompleteError reports a stream Bedrock ended before messageStop. It is the
+// provider failing the turn, so it carries no billed usage.
+func (progress *converseStreamProgress) incompleteError() *schemas.BifrostError {
+	return providerUtils.NewBifrostUpstreamConnectionError(
 		fmt.Sprintf("Bedrock Converse stream ended before messageStop (events: %d, last event: %q)", progress.eventCount, progress.lastEventType),
 		io.ErrUnexpectedEOF,
 	)
-	streamError.ExtraFields.BilledUsage = usage
-	return streamError
 }
 
 // newBedrockStreamException builds a BifrostError from an AWS EventStream
@@ -1538,7 +1538,7 @@ func (provider *BedrockProvider) ChatCompletionStream(ctx *schemas.BifrostContex
 					if !progress.messageStopped {
 						normalizeUsage()
 						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-						streamErr := providerUtils.EnrichError(ctx, progress.incompleteError(usage), jsonData, progress.lastPayload, provider.sendBackRawRequest, provider.sendBackRawResponse, time.Since(startTime))
+						streamErr := providerUtils.EnrichError(ctx, progress.incompleteError(), jsonData, progress.lastPayload, provider.sendBackRawRequest, provider.sendBackRawResponse, time.Since(startTime))
 						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, streamErr, responseChan, provider.logger, postHookSpanFinalizer)
 						return
 					}
@@ -2037,7 +2037,7 @@ func (provider *BedrockProvider) ResponsesStream(ctx *schemas.BifrostContext, po
 					if !progress.messageStopped {
 						normalizeUsage()
 						ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-						streamErr := providerUtils.EnrichError(ctx, progress.incompleteError(billedUsage), jsonData, progress.lastPayload, provider.sendBackRawRequest, provider.sendBackRawResponse, time.Since(startTime))
+						streamErr := providerUtils.EnrichError(ctx, progress.incompleteError(), jsonData, progress.lastPayload, provider.sendBackRawRequest, provider.sendBackRawResponse, time.Since(startTime))
 						providerUtils.ProcessAndSendBifrostError(ctx, postHookRunner, streamErr, responseChan, provider.logger, postHookSpanFinalizer)
 						return
 					}

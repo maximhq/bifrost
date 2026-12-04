@@ -42127,8 +42127,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "// A non-streaming request that fails AFTER the provider processed input",
-                  "// tokens (timeout / 5xx after input) must still be billed. The dbverify",
+                  "// A non-streaming request whose turn Bifrost ends after the provider processed",
+                  "// input tokens (a timeout) must still be billed. The dbverify",
                   "// reporter verifies logs cost>0 && total_tokens>0 for x-request-id.",
                   "pm.test('[Costing] non-stream request reached the provider', function () {",
                   "  pm.expect(pm.response.code).to.not.equal(404);",
@@ -377325,6 +377325,243 @@
               "path": [
                 "api",
                 "config"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "430. Streams the provider fails bill nothing (stream failure billing) (provider error fixture)",
+      "description": "Local fixture regression, no live provider calls. Start provider-error-fixture.mjs and an isolated gateway on provider-error-fixture.config.json, and run with providerErrorFixture=1; every case is skipped otherwise. The fixture prices upstream-usage-truncated in its datasheet (input 0.001, output 0.002 per token). Streamed, that model sends the role, 'hello' and a usage frame (10 prompt, 1 completion), then ends with no finish_reason and no [DONE], so the gateway reports a truncated upstream stream (502 class). A provider does not charge for a turn it failed, so the log row must be an error with no cost; before the fix the usage frame was billed as cost 0.012. Only a turn Bifrost ended (client cancellation, deadline, idle timeout) bills the usage reported so far, which run-stream-cancellation.mjs covers. 430.3 is the control: the same model answered without streaming is logged with cost 0.012, proving the price loads.",
+      "item": [
+        {
+          "name": "430.1 openai openai/upstream-usage-truncated /v1/chat/completions truncated after usage logs no cost (stream failure billing)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set('sfb_req_id', 'stream-failure-billing-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('430.1: stream starts with the fixture content', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + raw).to.equal(200);",
+                  "  pm.expect(raw, 'fixture content missing: ' + raw).to.include('hello');",
+                  "});",
+                  "pm.test('430.1: the truncated stream ends in an error', function () {",
+                  "  pm.expect(raw, 'truncation was not reported: ' + raw).to.include('provider closed the stream before sending a completion marker');",
+                  "  pm.expect(raw, 'truncated stream completed: ' + raw).to.not.include('[DONE]');",
+                  "});",
+                  "var reqId = pm.variables.get('sfb_req_id');",
+                  "function readLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var row = (!err && res.code === 200) ? res.json() : null;",
+                  "    if (row && row.status && row.status !== 'processing') {",
+                  "      pm.test('430.1: the failed turn is logged as an error with no cost', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row)).to.equal('error');",
+                  "        pm.expect(row.cost === undefined || row.cost === null || row.cost === 0, 'a provider-failed stream was billed: cost=' + row.cost + ' ' + JSON.stringify(row)).to.be.true;",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { readLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('430.1: log row was written', function () { pm.expect.fail('log ' + reqId + ' not final after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text()))); });",
+                  "  });",
+                  "}",
+                  "readLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{sfb_req_id}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-usage-truncated\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "430.2 openai upstream-usage-truncated /openai/v1/chat/completions truncated after usage logs no cost (stream failure billing)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set('sfb_req_id', 'stream-failure-billing-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('430.2: stream starts with the fixture content', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + raw).to.equal(200);",
+                  "  pm.expect(raw, 'fixture content missing: ' + raw).to.include('hello');",
+                  "});",
+                  "pm.test('430.2: the truncated stream ends in an error', function () {",
+                  "  pm.expect(raw, 'truncation was not reported: ' + raw).to.include('provider closed the stream before sending a completion marker');",
+                  "  pm.expect(raw, 'truncated stream completed: ' + raw).to.not.include('[DONE]');",
+                  "});",
+                  "var reqId = pm.variables.get('sfb_req_id');",
+                  "function readLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var row = (!err && res.code === 200) ? res.json() : null;",
+                  "    if (row && row.status && row.status !== 'processing') {",
+                  "      pm.test('430.2: the failed turn is logged as an error with no cost', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row)).to.equal('error');",
+                  "        pm.expect(row.cost === undefined || row.cost === null || row.cost === 0, 'a provider-failed stream was billed: cost=' + row.cost + ' ' + JSON.stringify(row)).to.be.true;",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { readLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('430.2: log row was written', function () { pm.expect.fail('log ' + reqId + ' not final after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text()))); });",
+                  "  });",
+                  "}",
+                  "readLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{sfb_req_id}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"upstream-usage-truncated\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8,\n  \"stream\": true,\n  \"stream_options\": {\n    \"include_usage\": true\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/openai/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openai",
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "430.3 openai openai/upstream-usage-truncated /v1/chat/completions answered without streaming logs its cost (stream failure billing)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.variables.get('providerErrorFixture') !== '1') {",
+                  "  pm.execution.skipRequest();",
+                  "}",
+                  "pm.variables.set('sfb_req_id', 'stream-failure-billing-' + Date.now() + '-' + Math.floor(Math.random() * 1e9));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var raw = pm.response.text() || '';",
+                  "pm.test('430.3: the completion succeeds', function () {",
+                  "  pm.expect(pm.response.code, 'unexpected status: ' + raw).to.equal(200);",
+                  "  pm.expect(raw, raw).to.include('hello');",
+                  "});",
+                  "var reqId = pm.variables.get('sfb_req_id');",
+                  "function readLog(attempt) {",
+                  "  pm.sendRequest({ url: pm.variables.get('baseUrl') + '/api/logs/' + reqId, method: 'GET' }, function (err, res) {",
+                  "    var row = (!err && res.code === 200) ? res.json() : null;",
+                  "    if (row && row.status && row.status !== 'processing') {",
+                  "      pm.test('430.3: the successful turn is logged with its datasheet cost', function () {",
+                  "        pm.expect(row.status, JSON.stringify(row)).to.equal('success');",
+                  "        pm.expect(row.cost, 'cost=' + row.cost + ' ' + JSON.stringify(row)).to.be.closeTo(0.012, 1e-9);",
+                  "      });",
+                  "      return;",
+                  "    }",
+                  "    if (attempt < 30) { setTimeout(function () { readLog(attempt + 1); }, 1000); return; }",
+                  "    pm.test('430.3: log row was written', function () { pm.expect.fail('log ' + reqId + ' not final after 30 reads: ' + (err ? String(err) : (res.code + ' ' + res.text()))); });",
+                  "  });",
+                  "}",
+                  "readLog(0);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-request-id",
+                "value": "{{sfb_req_id}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai/upstream-usage-truncated\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"max_tokens\": 8\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
               ]
             }
           }
