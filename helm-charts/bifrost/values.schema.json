@@ -605,6 +605,10 @@
               "type": "string",
               "description": "ID of one of the provider's configured keys to pin Warp to. Omit to load-balance across the provider's keys."
             },
+            "virtualKeyId": {
+              "type": "string",
+              "description": "ID of a virtual key (governance.virtualKeys[].id) that Warp's model calls present when the caller has no user identity of their own: the local admin, or a deployment without an identity provider. Required for that caller while client.enforceAuthOnInference is true. Its permits, budgets and rate limits apply and Warp's spend is attributed to it. Omitted keeps the stored value; an empty string clears it. Renders into warp.virtual_key_id."
+            },
             "additionalModels": {
               "type": "array",
               "maxItems": 20,
@@ -3278,6 +3282,12 @@
                   },
                   "store_raw_request_response": {
                     "type": "boolean"
+                  },
+                  "raw_request_response_mode": {
+                    "type": "string",
+                    "enum": ["all", "errors_only"],
+                    "default": "all",
+                    "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to: all (default), or errors_only for requests that reached the provider and failed. A per-request override still gets raw data on success."
                   },
                   "ignore_provider_cost": {
                     "type": "boolean",
@@ -6698,6 +6708,12 @@
                 "enabled": {
                   "type": "boolean"
                 },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "description": "Names this store on the log rows whose payloads it holds (object_store_id). Required when objectStoragePeers is set; give each region's store a different id. Renders into logs_store.object_storage.id."
+                },
                 "type": {
                   "type": "string",
                   "enum": ["s3", "gcs", "azure"]
@@ -6842,6 +6858,31 @@
               },
               "then": {
                 "required": ["type", "bucket"]
+              }
+            },
+            "objectStoragePeers": {
+              "type": "array",
+              "description": "Other regions' object stores that share this logs database, written in config.json form (snake_case keys, the same fields as logs_store.object_storage plus a required id). This node never writes to them: it reads and deletes a row's payload in the store its object_store_id names, so give it read and delete access, for example through role_arn. Credentials go inline or as env.VAR references; existingSecret is not supported here. Requires objectStorage.enabled and objectStorage.id. Renders into logs_store.object_storage_peers.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": ["s3", "gcs", "azure"]
+                  },
+                  "bucket": {
+                    "anyOf": [
+                      { "type": "string", "minLength": 1 },
+                      { "$ref": "#/$defs/azureStorageSecret", "type": "object" }
+                    ]
+                  }
+                },
+                "required": ["id", "type", "bucket"]
               }
             }
           }
@@ -8947,6 +8988,12 @@
         "store_raw_request_response": {
           "type": "boolean",
           "description": "Capture raw request/response for plugins only; stripped before returning to client"
+        },
+        "raw_request_response_mode": {
+          "type": "string",
+          "enum": ["all", "errors_only"],
+          "default": "all",
+          "description": "Which requests send_back_raw_request, send_back_raw_response and store_raw_request_response apply to: all (default), or errors_only for requests that reached the provider and failed. A per-request override still gets raw data on success."
         },
         "ignore_provider_cost": {
           "type": "boolean",
