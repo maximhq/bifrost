@@ -4264,9 +4264,17 @@ func TestAddMCPClient_CustomCAOAuthLifecycle(t *testing.T) {
 				server, calls := newLoopbackOAuthMCPServerWithTLS(t, false, true)
 				ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
 				store := newRealOAuth2Store(t)
-				provider := newTestOAuthProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
-				cfg := &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, OAuthProvider: provider}
-				h := &MCPHandler{store: cfg, mcpManager: failingMCPManager{}, oauthHandler: NewOAuthHandler(provider, nil, cfg, nil)}
+				logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+				provider := newTestOAuthProvider(t, store, logger)
+				cfg := libtest.FromStore(t, &lib.Config{
+					ConfigStore:              store,
+					ClientConfig:             &configstore.ClientConfig{},
+					OAuthProvider:            provider,
+					MCPPerUserDiscoveryStore: newTestPerUserDiscovery(t, store, logger),
+				})
+				oauthHandler, err := NewOAuthHandler(provider, cfg, failingMCPManager{})
+				require.NoError(t, err)
+				h := &MCPHandler{store: cfg, manager: failingMCPManager{}, oauthHandler: oauthHandler}
 				payload := map[string]any{"name": "tls_oauth", "connection_type": connectionType, "connection_string": server.URL + "/mcp", "auth_type": authType, "oauth_config": map[string]any{}}
 				create := func() *fasthttp.RequestCtx {
 					body, err := providerUtils.MarshalSorted(payload)
@@ -4312,7 +4320,7 @@ func TestAddMCPClient_CustomCAOAuthLifecycle(t *testing.T) {
 				if authType == "per_user_oauth" {
 					caller := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 					caller.SetValue(schemas.BifrostContextKeyMCPSessionID, "tls-caller")
-					flow, _, err := provider.InitiateUserOAuthFlow(caller, response.ID, pending.ID, "https://bifrost.example.com/callback", schemas.MCPAuthModeSession)
+					flow, _, err := provider.InitiateUserOAuthFlow(caller, response.ID, pending.ID, "https://bifrost.example.com/callback", schemas.MCPAuthModeSession, "")
 					require.NoError(t, err)
 					completion, err := provider.CompleteUserOAuthFlow(caller, flow.State, "caller-test-code")
 					require.NoError(t, err)
@@ -4337,7 +4345,8 @@ func TestInitiateMCPClientVerification_UsesCustomCA(t *testing.T) {
 		t.Run(string(authType), func(t *testing.T) {
 			server, calls := newLoopbackOAuthMCPServerWithTLS(t, false, true)
 			store := newRealOAuth2Store(t)
-			provider := newTestOAuthProvider(t, store, bifrost.NewDefaultLogger(schemas.LogLevelError))
+			logger := bifrost.NewDefaultLogger(schemas.LogLevelError)
+			provider := newTestOAuthProvider(t, store, logger)
 			client := &schemas.MCPClientConfig{
 				ID: "configured-tls", Name: "configured_tls", ConnectionType: schemas.MCPConnectionTypeHTTP,
 				ConnectionString: schemas.NewSecretVar(server.URL + "/mcp"), AuthType: authType,
@@ -4345,8 +4354,15 @@ func TestInitiateMCPClientVerification_UsesCustomCA(t *testing.T) {
 				TLSConfig: &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar(string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})))},
 			}
 			require.NoError(t, store.CreateMCPClientConfig(context.Background(), client))
-			cfg := libtest.FromStore(t, &lib.Config{ConfigStore: store, ClientConfig: &configstore.ClientConfig{}, OAuthProvider: provider})
-			h := &MCPHandler{store: cfg, mcpManager: failingMCPManager{}, oauthHandler: NewOAuthHandler(provider, nil, cfg, nil)}
+			cfg := libtest.FromStore(t, &lib.Config{
+				ConfigStore:              store,
+				ClientConfig:             &configstore.ClientConfig{},
+				OAuthProvider:            provider,
+				MCPPerUserDiscoveryStore: newTestPerUserDiscovery(t, store, logger),
+			})
+			oauthHandler, err := NewOAuthHandler(provider, cfg, failingMCPManager{})
+			require.NoError(t, err)
+			h := &MCPHandler{store: cfg, manager: failingMCPManager{}, oauthHandler: oauthHandler}
 			var req fasthttp.Request
 			req.Header.SetMethod(fasthttp.MethodPost)
 			req.Header.SetHost("bifrost.example.com")

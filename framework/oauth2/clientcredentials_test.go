@@ -140,54 +140,54 @@ func TestPrepareClientCredentials(t *testing.T) {
 
 	t.Run("discovers the endpoint and the body auth method", func(t *testing.T) {
 		s := newClientCredentialsServer(t, ccMetadata(cc, []string{"client_secret_post"}, nil))
-		got, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, ccSecretConfig())
+		got, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, ccSecretConfig(), nil)
 		require.NoError(t, err)
 		assert.Equal(t, s.server.URL+"/token", got.TokenURL)
 		assert.Equal(t, schemas.ClientSecretPost, got.AuthMethod)
 	})
 	t.Run("defaults to basic", func(t *testing.T) {
 		s := newClientCredentialsServer(t, ccMetadata(cc, nil, nil))
-		got, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, ccSecretConfig())
+		got, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, ccSecretConfig(), nil)
 		require.NoError(t, err)
 		assert.Equal(t, schemas.ClientSecretBasic, got.AuthMethod)
 	})
 	t.Run("refuses a server that does not list the grant", func(t *testing.T) {
 		s := newClientCredentialsServer(t, ccMetadata(nil, nil, nil))
-		_, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, ccSecretConfig())
+		_, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, ccSecretConfig(), nil)
 		require.ErrorContains(t, err, "does not advertise the client_credentials grant")
 	})
 	t.Run("refuses an unadvertised auth method", func(t *testing.T) {
 		s := newClientCredentialsServer(t, ccMetadata(cc, []string{"private_key_jwt"}, nil))
-		_, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, ccSecretConfig())
+		_, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, ccSecretConfig(), nil)
 		require.ErrorContains(t, err, "does not accept client_secret_basic")
 	})
 	t.Run("derives ES384 from a P-384 key", func(t *testing.T) {
 		s := newClientCredentialsServer(t, ccMetadata(cc, []string{"private_key_jwt"}, []string{"ES384"}))
-		got, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, keyConfig(ecKey, ""))
+		got, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, keyConfig(ecKey, ""), nil)
 		require.NoError(t, err)
 		assert.Equal(t, "ES384", got.SigningAlgorithm)
 	})
 	t.Run("derives the advertised RSA algorithm", func(t *testing.T) {
 		s := newClientCredentialsServer(t, ccMetadata(cc, nil, []string{"PS256"}))
-		got, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, keyConfig(rsaKey, ""))
+		got, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, keyConfig(rsaKey, ""), nil)
 		require.NoError(t, err)
 		assert.Equal(t, "PS256", got.SigningAlgorithm)
 	})
 	t.Run("refuses an unadvertised algorithm", func(t *testing.T) {
 		s := newClientCredentialsServer(t, ccMetadata(cc, nil, []string{"PS256"}))
-		_, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, keyConfig(rsaKey, "RS256"))
+		_, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, keyConfig(rsaKey, "RS256"), nil)
 		require.ErrorContains(t, err, "does not accept the RS256 signing algorithm")
 	})
 	t.Run("refuses a key that cannot sign the algorithm", func(t *testing.T) {
 		s := newClientCredentialsServer(t, ccMetadata(cc, nil, nil))
-		_, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, keyConfig(ecKey, "RS256"))
+		_, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, keyConfig(ecKey, "RS256"), nil)
 		require.ErrorContains(t, err, "needs an RSA private key")
 	})
 	t.Run("a configured token_url skips discovery", func(t *testing.T) {
 		s := newClientCredentialsServer(t, nil)
 		cfg := ccSecretConfig()
 		cfg.TokenURL = s.server.URL + "/token"
-		got, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, cfg)
+		got, err := PrepareClientCredentials(context.Background(), s.server.URL+"/mcp", false, cfg, nil)
 		require.NoError(t, err)
 		assert.Equal(t, s.server.URL+"/token", got.TokenURL)
 		assert.Equal(t, schemas.ClientSecretBasic, got.AuthMethod)
@@ -331,7 +331,7 @@ func BenchmarkGetClientCredentialsAccessToken(b *testing.B) {
 func TestResolveClientCredentialsRequestsAToken(t *testing.T) {
 	s := newClientCredentialsServer(t, ccMetadata([]string{"client_credentials"}, nil, nil))
 	p := newCCProvider(t)
-	got, err := p.ResolveClientCredentials(context.Background(), s.server.URL+"/mcp", false, ccSecretConfig())
+	got, err := p.ResolveClientCredentials(context.Background(), s.server.URL+"/mcp", false, ccSecretConfig(), nil)
 	require.NoError(t, err)
 	assert.Equal(t, s.server.URL+"/token", got.TokenURL)
 	assert.Equal(t, 1, s.tokenRequests())
@@ -339,7 +339,7 @@ func TestResolveClientCredentialsRequestsAToken(t *testing.T) {
 	s.mu.Lock()
 	s.reject = true
 	s.mu.Unlock()
-	_, err = p.ResolveClientCredentials(context.Background(), s.server.URL+"/mcp", false, ccSecretConfig())
+	_, err = p.ResolveClientCredentials(context.Background(), s.server.URL+"/mcp", false, ccSecretConfig(), nil)
 	require.ErrorContains(t, err, "the token endpoint refused the client credentials: invalid_client: unknown client")
 }
 
@@ -369,7 +369,7 @@ func TestClientCredentialsErrorsHideUpstreamText(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			status, body = tc.status, "<html>internal diagnostics</html>"
-			_, err := p.ResolveClientCredentials(context.Background(), upstream.URL+"/mcp", false, cfg)
+			_, err := p.ResolveClientCredentials(context.Background(), upstream.URL+"/mcp", false, cfg, nil)
 			require.ErrorContains(t, err, tc.want)
 			assert.NotContains(t, err.Error(), "internal diagnostics")
 			config.ID = "cc-hide-" + name
@@ -390,7 +390,7 @@ func TestClientCredentialsErrorsHideUpstreamText(t *testing.T) {
 			status, body = http.StatusTeapot, "nope"
 			withQuery := ccSecretConfig()
 			withQuery.TokenURL = tokenURL
-			_, err := p.ResolveClientCredentials(context.Background(), upstream.URL+"/mcp", false, withQuery)
+			_, err := p.ResolveClientCredentials(context.Background(), upstream.URL+"/mcp", false, withQuery, nil)
 			require.Error(t, err)
 			assert.NotContains(t, err.Error(), "SECRET")
 			_, err = p.GetClientCredentialsAccessToken(context.Background(), &schemas.MCPClientConfig{ID: "cc-q-" + name, Name: "cc", AuthType: schemas.MCPAuthTypeClientCredentials, ConnectionString: schemas.NewSecretVar(upstream.URL + "/mcp"), ClientCredentials: withQuery})
@@ -404,9 +404,76 @@ func TestClientCredentialsErrorsHideUpstreamText(t *testing.T) {
 		"grant not offered":  s.server.URL + "/mcp?api_key=SECRET",
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := PrepareClientCredentials(context.Background(), serverURL, false, ccSecretConfig())
+			_, err := PrepareClientCredentials(context.Background(), serverURL, false, ccSecretConfig(), nil)
 			require.Error(t, err)
 			assert.NotContains(t, err.Error(), "SECRET")
 		})
 	}
+}
+
+// TestClientCredentials_UsesMCPClientTLSConfig pins that client_credentials
+// honours the MCP client's tls_config across endpoint discovery, save-time
+// verification and runtime token minting/refresh.
+func TestClientCredentials_UsesMCPClientTLSConfig(t *testing.T) {
+	var mu sync.Mutex
+	var minted int
+	var server *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+server.URL+`/prm"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	mux.HandleFunc("/prm", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"resource": server.URL + "/mcp", "authorization_servers": []string{server.URL}})
+	})
+	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(ccMetadata([]string{"client_credentials"}, nil, nil)(server.URL))
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		minted++
+		n := minted
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tls-cc-token-" + string(rune('0'+n)), "token_type": "Bearer", "expires_in": 3600})
+	})
+	server = httptest.NewTLSServer(mux)
+	t.Cleanup(server.Close)
+
+	ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	tlsCfg := &schemas.MCPTLSConfig{CACertPEM: schemas.NewSecretVar(ca)}
+	p := newCCProvider(t)
+	mcpURL := server.URL + "/mcp"
+
+	_, err := PrepareClientCredentials(context.Background(), mcpURL, false, ccSecretConfig(), nil)
+	require.ErrorContains(t, err, "certificate signed by unknown authority")
+
+	explicitCfg := ccSecretConfig()
+	explicitCfg.TokenURL = server.URL + "/token"
+	_, err = p.ResolveClientCredentials(context.Background(), mcpURL, false, explicitCfg, nil)
+	require.ErrorContains(t, err, "certificate signed by unknown authority")
+
+	resolved, err := p.ResolveClientCredentials(context.Background(), mcpURL, false, ccSecretConfig(), tlsCfg)
+	require.NoError(t, err)
+	assert.Equal(t, server.URL+"/token", resolved.TokenURL)
+
+	noTLSClient := &schemas.MCPClientConfig{
+		ID: "cc-no-tls", Name: "cc_no_tls", AuthType: schemas.MCPAuthTypeClientCredentials,
+		ConnectionString: schemas.NewSecretVar(mcpURL), ClientCredentials: resolved,
+	}
+	_, err = p.GetClientCredentialsAccessToken(context.Background(), noTLSClient)
+	require.ErrorContains(t, err, "certificate signed by unknown authority")
+
+	tlsClient := &schemas.MCPClientConfig{
+		ID: "cc-tls", Name: "cc_tls", AuthType: schemas.MCPAuthTypeClientCredentials,
+		ConnectionString: schemas.NewSecretVar(mcpURL), ClientCredentials: resolved, TLSConfig: tlsCfg,
+	}
+	token, err := p.GetClientCredentialsAccessToken(context.Background(), tlsClient)
+	require.NoError(t, err)
+	assert.Equal(t, "tls-cc-token-2", token)
+
+	require.NoError(t, p.forceRefreshClientCredentials(context.Background(), tlsClient))
+	refreshed, err := p.GetClientCredentialsAccessToken(context.Background(), tlsClient)
+	require.NoError(t, err)
+	assert.Equal(t, "tls-cc-token-3", refreshed)
 }

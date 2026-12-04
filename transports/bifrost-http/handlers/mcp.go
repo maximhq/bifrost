@@ -3443,7 +3443,7 @@ func (h *MCPHandler) addMCPClient(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, "client_credentials is required for client_credentials auth type")
 			return
 		}
-		resolved, err := h.store.OAuthProvider.ResolveClientCredentials(ctx, strings.TrimSpace(req.ConnectionString.GetValue()), req.RequirePublicTarget, req.ClientCredentials)
+		resolved, err := h.store.OAuthProvider.ResolveClientCredentials(ctx, strings.TrimSpace(req.ConnectionString.GetValue()), req.RequirePublicTarget, req.ClientCredentials, req.TLSConfig)
 		if err != nil {
 			SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 			return
@@ -3975,7 +3975,7 @@ func (h *MCPHandler) updateMCPClient(ctx *fasthttp.RequestCtx) {
 			if authBypassed, _ := ctx.UserValue(schemas.BifrostContextKeyAuthBypassed).(bool); authBypassed {
 				requirePublicTarget = true
 			}
-			resolved, err := h.store.OAuthProvider.ResolveClientCredentials(ctx, strings.TrimSpace(existingConfig.ConnectionString.GetValue()), requirePublicTarget, req.ClientCredentials)
+			resolved, err := h.store.OAuthProvider.ResolveClientCredentials(ctx, strings.TrimSpace(existingConfig.ConnectionString.GetValue()), requirePublicTarget, req.ClientCredentials, tlsConfig)
 			if err != nil {
 				SendError(ctx, fasthttp.StatusBadRequest, err.Error())
 				return
