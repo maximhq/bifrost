@@ -2481,6 +2481,24 @@
         "developer-tools"
       ],
       "icon_url": "https://spala.ai/brand/spala-logo-512.png"
+    },
+    {
+      "name": "Kling AI",
+      "description": "Connect AI agents to Kling AI (Global) to generate 1080p videos, keyframe images, Motion Control animations, Omni-Reference multi-shot scenes, manage reusable character/product Elements, and track credits and task status. Hosted remotely by KLING AI Pte Ltd.",
+      "category": "AI Tools",
+      "connection_type": "http",
+      "connection_url": "https://kling.ai/mcp/plugin",
+      "auth_type": "oauth",
+      "docs_url": "https://kling.ai/app/mcp/guide",
+      "publisher": "KLING AI Pte Ltd",
+      "tags": [
+        "kling-ai",
+        "video-generation",
+        "image-generation",
+        "motion-control",
+        "storyboard",
+        "creative-ai"
+      ]
     }
   ]
 }
